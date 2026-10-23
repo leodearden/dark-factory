@@ -13,12 +13,13 @@ categories keep the full window: their label is structural, not text-derived.
 from __future__ import annotations
 
 import errno
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from test_workflow_verify_infra_resume import _infra_category_result, _make
 
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import VerifyInfraError, VerifyResult
 from orchestrator.verify_categories import (
     INDETERMINATE_VERDICT_CATEGORIES,
@@ -211,3 +212,65 @@ class TestInfraTransientSameSignatureFalsification:
         assert result is None
         assert verify.await_count == 5
         _assert_loud_infra_hold(wf)
+
+
+def _waste_emissions(store: MagicMock) -> list:
+    return [
+        call for call in store.emit.call_args_list
+        if call.args and call.args[0] == EventType.waste_detected
+    ]
+
+
+class TestFalsificationIsObservableInRunsDb:
+
+    @pytest.mark.asyncio
+    async def test_falsification_emits_one_waste_event_counting_the_save(self):
+        wf = _make(
+            verify_infra_retry_max_attempts=5,
+            verify_infra_retry_max_signature_repeat=2,
+        )
+        store = MagicMock(spec_set=EventStore)
+        wf.event_store = store
+        verify = AsyncMock(return_value=_infra_category_result(
+            category=FailureCategory.SEMAPHORE_TIMEOUT, cause_hint=LINT_HINT,
+        ))
+
+        await _run_wrapper(wf, verify)
+
+        [emission] = _waste_emissions(store)
+        assert emission.kwargs['task_id'] == wf.task_id
+        assert emission.kwargs['phase'] == 'verify'
+        assert emission.kwargs['data'] == {
+            'waste_type': 'infra_transient_falsified',
+            'category': 'semaphore_timeout',
+            'signature_repeat': 2,
+            'attempts_used': 2,
+            'attempts_saved': wf.config.verify_infra_retry_max_attempts - 2,
+        }
+
+    @pytest.mark.asyncio
+    async def test_genuine_exhaustion_emits_no_waste_event(self):
+        wf = _make(
+            verify_infra_retry_max_attempts=5,
+            verify_infra_retry_max_signature_repeat=2,
+        )
+        store = MagicMock(spec_set=EventStore)
+        wf.event_store = store
+        verify = AsyncMock(side_effect=_stalls(*(f'stall #{n}' for n in range(5))))
+
+        assert await _run_wrapper(wf, verify) is None
+
+        assert _waste_emissions(store) == []
+
+    @pytest.mark.asyncio
+    async def test_falsification_without_an_event_store_still_returns(self):
+        wf = _make(
+            verify_infra_retry_max_attempts=5,
+            verify_infra_retry_max_signature_repeat=2,
+        )
+        assert wf.event_store is None
+        failing = _infra_category_result(category='semaphore_timeout', cause_hint=LINT_HINT)
+        verify = AsyncMock(return_value=failing)
+
+        assert await _run_wrapper(wf, verify) is failing
+        assert verify.await_count == 2
