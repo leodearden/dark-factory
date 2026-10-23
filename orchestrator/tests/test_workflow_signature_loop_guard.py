@@ -10,8 +10,10 @@ sequences, collapses whitespace, and lowercases the hint so superficial
 textual variation (shifting line numbers, colour codes) does not defeat the
 equality check.
 
-Two test classes:
+Three test classes:
   TestNormalizeCauseHint  — pure-unit tests for the normaliser helper.
+  TestVerifyFailureSignature — pure-unit tests for the signature helper both
+    the debugfix guard and the infra-retry falsification guard key on.
   TestSignatureRepeatLoopGuard — integration tests driving
     ``_verify_debugfix_loop`` with injected VerifyResult sequences, mirroring
     the test_workflow_verify_retry.py fixture structure exactly.
@@ -30,7 +32,13 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, _normalize_cause_hint
+from orchestrator.verify_categories import FailureCategory
+from orchestrator.workflow import (
+    TaskWorkflow,
+    WorkflowOutcome,
+    _normalize_cause_hint,
+    _verify_failure_signature,
+)
 
 # ---------------------------------------------------------------------------
 # Unit tests for _normalize_cause_hint
@@ -77,6 +85,45 @@ class TestNormalizeCauseHint:
     def test_none_returns_empty_string(self):
         """None input returns empty string (no exception)."""
         assert _normalize_cause_hint(None) == ''
+
+
+def _failed(category: str, cause_hint: str) -> VerifyResult:
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='',
+        summary='s', category=category, cause_hint=cause_hint,
+    )
+
+
+class TestVerifyFailureSignature:
+    """The one derivation of a verify failure's (category, cause) signature."""
+
+    def test_signature_is_category_and_normalised_hint(self):
+        hint = 'FAILED tests/test_x.py:12'
+        assert _verify_failure_signature(_failed('test_failure', hint)) == (
+            'test_failure', _normalize_cause_hint(hint),
+        )
+
+    @pytest.mark.parametrize(
+        ('hint_a', 'hint_b'),
+        [
+            ('FAILED tests/test_x.py:12 boom', 'FAILED tests/test_x.py:99 boom'),
+            ('\x1b[31mFAILED\x1b[0m boom', 'FAILED boom'),
+            ('FAILED   boom\n', 'FAILED boom'),
+        ],
+        ids=['file-line-tail', 'ansi', 'whitespace'],
+    )
+    def test_superficial_hint_variation_yields_equal_signatures(self, hint_a, hint_b):
+        assert _verify_failure_signature(
+            _failed('test_failure', hint_a),
+        ) == _verify_failure_signature(_failed('test_failure', hint_b))
+
+    def test_empty_category_and_hint_yield_empty_signature(self):
+        assert _verify_failure_signature(_failed('', '')) == ('', '')
+
+    def test_enum_member_and_plain_string_category_are_equal(self):
+        assert _verify_failure_signature(
+            _failed(FailureCategory.SEMAPHORE_TIMEOUT, 'stall'),
+        ) == _verify_failure_signature(_failed('semaphore_timeout', 'stall'))
 
 
 # ---------------------------------------------------------------------------
