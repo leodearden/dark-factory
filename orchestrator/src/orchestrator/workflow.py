@@ -343,6 +343,7 @@ from orchestrator.verify import (
 from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import (
+    INDETERMINATE_VERDICT_CATEGORIES,
     INFRA_TRANSIENT_CATEGORIES,
     PREEXISTING_BREAK_SKIP_CATEGORIES,
     FailureCategory,
@@ -11583,6 +11584,7 @@ class TaskWorkflow:
 
         last_infra_exc: VerifyInfraError | None = None
         last_infra_result: VerifyResult | None = None
+        infra_sig_run: list[tuple[str, str]] = []
 
         for infra_attempt in range(max_attempts):
             try:
@@ -11650,6 +11652,25 @@ class TaskWorkflow:
             # SAME bounded window exactly like a caught VerifyInfraError, so
             # it consumes no verify_attempt and never reaches the debugger.
             if not result.passed and (result.category or '') in INFRA_TRANSIENT_CATEGORIES:
+                # A genuine transient essentially never repeats byte-identically,
+                # so a repeat falsifies the transient label: hand the result to
+                # _verify_debugfix_loop's normal routing.  Verdict-indeterminate
+                # labels are structural (verify_categories.py::CategoryPolicy).
+                sig = _verify_failure_signature(result)
+                infra_sig_run.append(sig)
+                repeat = self.config.verify_infra_retry_max_signature_repeat
+                if (
+                    (result.category or '') not in INDETERMINATE_VERDICT_CATEGORIES
+                    and len(infra_sig_run) >= repeat
+                    and all(s == sig for s in infra_sig_run[-repeat:])
+                ):
+                    logger.warning(
+                        'Task %s: %d consecutive identical infra-transient verify failures '
+                        '(sig=%r); transient hypothesis falsified at attempt %d/%d, '
+                        'routing to normal category handling',
+                        self.task_id, repeat, sig, infra_attempt + 1, max_attempts,
+                    )
+                    return result
                 last_infra_exc = None
                 last_infra_result = result
                 delay = min(backoff_base * (2 ** infra_attempt), max_backoff)
