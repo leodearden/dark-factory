@@ -989,7 +989,8 @@ class TestClassifiedInfraTransientOutcome:
         dispatch, and _mark_blocked never called from inside the loop.
         Parametrized over every INFRA_TRANSIENT_CATEGORIES member (task 2591
         amendment, reviewer_comprehensive/test_coverage). The cause varies per
-        attempt; a byte-identical repeat falsifies the transient hypothesis and
+        attempt; an identical normalised signature on consecutive attempts
+        falsifies the transient hypothesis and
         is covered by test_workflow_verify_infra_falsification.py (task 3678).
         """
         wf = _make(verify_infra_retry_max_attempts=3)

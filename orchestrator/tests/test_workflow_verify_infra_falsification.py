@@ -2,9 +2,9 @@
 
 ``TaskWorkflow._run_scoped_verification_with_infra_retry`` retries a RETURNED
 classified-infra-transient ``VerifyResult`` inside a bounded window (task ν).
-A genuine transient essentially never repeats byte-identically, so once
-``verify_infra_retry_max_signature_repeat`` consecutive attempts return the same
-``(category, normalised cause_hint)`` signature the wrapper hands the result to
+A genuine transient essentially never repeats, so once
+``verify_infra_retry_max_signature_repeat`` consecutive attempts return an
+identical normalised ``(category, cause_hint)`` signature the wrapper hands the result to
 ``_verify_debugfix_loop``'s normal routing instead of burning the rest of the
 window into an infra-hold nobody can act on (task 3678). Verdict-indeterminate
 categories keep the full window: their label is structural, not text-derived.
@@ -69,7 +69,7 @@ class TestInfraTransientSameSignatureFalsification:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('category', FALSIFIABLE_CATEGORIES)
-    async def test_byte_identical_repeat_returns_the_failure_early(self, category):
+    async def test_identical_normalised_signature_returns_the_failure_early(self, category):
         wf = _make(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
@@ -198,7 +198,7 @@ class TestInfraTransientSameSignatureFalsification:
         _assert_loud_infra_hold(wf)
 
     @pytest.mark.asyncio
-    async def test_byte_identical_raised_infra_error_still_exhausts(self):
+    async def test_identical_raised_infra_error_still_exhausts(self):
         wf = _make(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,

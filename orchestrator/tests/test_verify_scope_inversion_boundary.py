@@ -963,9 +963,10 @@ class TestRow5WhollyPreexistingMainHealthRedAndCacheHit:
 # INFRA_TRANSIENT_CATEGORIES, e.g. a semaphore-acquisition timeout, 2549
 # pattern) must consume ZERO attempts and dispatch NO debugger/steward at
 # EITHER consumer seam, and must eventually exhaust into a LOUD hold — never
-# a silent infinite retry — at both. At the task-verify seam a byte-identical
-# repeat now falsifies the transient hypothesis and routes to debugfix (task
-# 3678), so that half varies its cause_hint per attempt.
+# a silent infinite retry — at both. At the task-verify seam a repeated
+# identical normalised signature now falsifies the transient hypothesis and
+# routes to debugfix (task 3678), so that half varies its cause_hint per
+# attempt.
 # ---------------------------------------------------------------------------
 
 ROW6_MAIN_SHA: str = 'r6main0000000000000000000000000000000000'

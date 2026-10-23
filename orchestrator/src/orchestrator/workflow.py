@@ -11563,7 +11563,8 @@ class TaskWorkflow:
         VerifyResult
             On a successful run (no infra error, or infra error cleared within
             the retry window), or a classified-infra failure whose transient
-            hypothesis a byte-identical repeat falsified (task 3678).
+            hypothesis a repeated identical normalised signature falsified
+            (task 3678).
         None
             When the retry window is exhausted.  The caller
             (:meth:`_verify_debugfix_loop`) interprets ``None`` as the cue to
@@ -11653,12 +11654,14 @@ class TaskWorkflow:
             # INFRA_TRANSIENT_CATEGORIES — disk_full, semaphore_timeout,
             # pytest_internalerror, env_transient) is retried within this
             # SAME bounded window exactly like a caught VerifyInfraError, so
-            # it consumes no verify_attempt and never reaches the debugger.
+            # it consumes no verify_attempt and never reaches the debugger —
+            # unless a repeat falsifies the transient label (below).
             if not result.passed and (result.category or '') in INFRA_TRANSIENT_CATEGORIES:
-                # A genuine transient essentially never repeats byte-identically,
-                # so a repeat falsifies the transient label: hand the result to
-                # _verify_debugfix_loop's normal routing.  Verdict-indeterminate
-                # labels are structural (verify_categories.py::CategoryPolicy).
+                # A genuine transient essentially never repeats an identical
+                # normalised signature, so a repeat falsifies the transient
+                # label: hand the result to _verify_debugfix_loop's normal
+                # routing.  Verdict-indeterminate labels are structural
+                # (verify_categories.py::CategoryPolicy).
                 sig = _verify_failure_signature(result)
                 infra_sig_run.append(sig)
                 repeat = self.config.verify_infra_retry_max_signature_repeat
