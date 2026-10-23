@@ -39,6 +39,7 @@ def _make(
     verify_infra_retry_max_attempts: int = 3,
     verify_infra_retry_backoff_secs: float = 0.01,
     verify_infra_retry_max_backoff_secs: float = 0.1,
+    verify_infra_retry_max_signature_repeat: int = 2,
     max_consecutive_infra_resumes: int = 3,
     task_verify=None,
 ) -> TaskWorkflow:
@@ -63,6 +64,7 @@ def _make(
     config.verify_infra_retry_max_attempts = verify_infra_retry_max_attempts
     config.verify_infra_retry_backoff_secs = verify_infra_retry_backoff_secs
     config.verify_infra_retry_max_backoff_secs = verify_infra_retry_max_backoff_secs
+    config.verify_infra_retry_max_signature_repeat = verify_infra_retry_max_signature_repeat
     config.max_verify_attempts = 5
     config.max_failure_signature_repeat = 3
     config.max_opaque_timeout_attempts = 3
@@ -902,7 +904,9 @@ class TestExhaustedInfraHoldCarriesExceptionMessage:
 # escalate_to_human=True).
 # ---------------------------------------------------------------------------
 
-def _infra_category_result(category: str = 'semaphore_timeout') -> VerifyResult:
+def _infra_category_result(
+    category: str = 'semaphore_timeout', *, cause_hint: str = '',
+) -> VerifyResult:
     return VerifyResult(
         passed=False,
         test_output='semaphore acquisition timed out',
@@ -910,6 +914,7 @@ def _infra_category_result(category: str = 'semaphore_timeout') -> VerifyResult:
         type_output='',
         summary='semaphore timeout',
         category=category,
+        cause_hint=cause_hint,
     )
 
 
@@ -983,12 +988,20 @@ class TestClassifiedInfraTransientOutcome:
         escalate_to_human=True), zero verify attempts consumed, no debugger
         dispatch, and _mark_blocked never called from inside the loop.
         Parametrized over every INFRA_TRANSIENT_CATEGORIES member (task 2591
-        amendment, reviewer_comprehensive/test_coverage).
+        amendment, reviewer_comprehensive/test_coverage). The cause varies per
+        attempt; a byte-identical repeat falsifies the transient hypothesis and
+        is covered by test_workflow_verify_infra_falsification.py (task 3678).
         """
         wf = _make(verify_infra_retry_max_attempts=3)
 
+        call_count = 0
+
         async def always_infra_category(*args, **kwargs):
-            return _infra_category_result(category=category)
+            nonlocal call_count
+            call_count += 1
+            return _infra_category_result(
+                category=category, cause_hint=f'transient stall #{call_count}',
+            )
 
         with (
             patch(

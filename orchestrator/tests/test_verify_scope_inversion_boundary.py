@@ -963,7 +963,9 @@ class TestRow5WhollyPreexistingMainHealthRedAndCacheHit:
 # INFRA_TRANSIENT_CATEGORIES, e.g. a semaphore-acquisition timeout, 2549
 # pattern) must consume ZERO attempts and dispatch NO debugger/steward at
 # EITHER consumer seam, and must eventually exhaust into a LOUD hold — never
-# a silent infinite retry — at both.
+# a silent infinite retry — at both. At the task-verify seam a byte-identical
+# repeat now falsifies the transient hypothesis and routes to debugfix (task
+# 3678), so that half varies its cause_hint per attempt.
 # ---------------------------------------------------------------------------
 
 ROW6_MAIN_SHA: str = 'r6main0000000000000000000000000000000000'
@@ -1001,7 +1003,10 @@ class TestRow6InfraTransientConsumesNoAttemptBothConsumers:
         async def always_infra_category(*args, **kwargs):
             nonlocal task_call_count
             task_call_count += 1
-            return _infra_category_result(category=ROW6_INFRA_CATEGORY)
+            return _infra_category_result(
+                category=ROW6_INFRA_CATEGORY,
+                cause_hint=f'semaphore stall #{task_call_count}',
+            )
 
         with (
             patch(
