@@ -11629,6 +11629,8 @@ class TaskWorkflow:
             except VerifyInfraError as exc:
                 last_infra_exc = exc
                 last_infra_result = None
+                # A raised infra error is a different failure: it breaks the run.
+                infra_sig_run.clear()
                 delay = min(backoff_base * (2 ** infra_attempt), max_backoff)
                 logger.warning(
                     'Task %s: VerifyInfraError during verify (phase=%r errno=%r), '
