@@ -11708,9 +11708,11 @@ class TaskWorkflow:
             hold_errno = last_infra_exc.errno
         else:
             assert last_infra_result is not None
+            category = str(last_infra_result.category or '')
+            cause = (last_infra_result.cause_hint or last_infra_result.summary or '').strip()
             reason = (
                 f'Verify infra-transient outcome not resolved after {max_attempts} '
-                f'in-process retries (category={last_infra_result.category!r})'
+                f'in-process retries (category={category}): {cause[:200]}'
             )
             detail = last_infra_result.failure_report()
             hold_phase = None
