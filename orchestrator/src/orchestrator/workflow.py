@@ -943,6 +943,11 @@ def _normalize_cause_hint(hint: str | None) -> str:
     return RetryLedger.normalize_cause_hint(hint)
 
 
+def _verify_failure_signature(result: VerifyResult) -> tuple[str, str]:
+    """The (category, normalised cause_hint) tuple verify-repeat guards key on."""
+    return (result.category or '', _normalize_cause_hint(result.cause_hint))
+
+
 def _declared_entries(metadata: Mapping[str, Any], key: str) -> list[Any]:
     """``metadata[key]`` when it IS a list, else ``[]``.
 
@@ -11866,7 +11871,7 @@ class TaskWorkflow:
             # trigger the guard intentionally: if the verifier repeatedly
             # returns opaque output with no category or cause_hint, escalating
             # to L1 is still the right response.
-            _sig = (result.category or '', _normalize_cause_hint(result.cause_hint))
+            _sig = _verify_failure_signature(result)
             self._failure_signature_history.append(_sig)
             _N = self.config.max_failure_signature_repeat
             if (
