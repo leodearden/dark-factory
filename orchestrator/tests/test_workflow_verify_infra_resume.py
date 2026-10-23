@@ -25,7 +25,7 @@ from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.verify import VerifyInfraError, VerifyResult
-from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 # ---------------------------------------------------------------------------
@@ -1208,8 +1208,83 @@ class TestMixedInfraExhaustionLastSeenWins:
         )
         assert wf._infra_hold_info.get('errno') is None
         assert 'category=' in wf._infra_hold_info['reason']
-        assert "'pytest_internalerror'" in wf._infra_hold_info['reason'], (
+        assert 'category=pytest_internalerror' in wf._infra_hold_info['reason'], (
             f"expected the LAST-seen (classified-infra) category in the reason, "
             f"got: {wf._infra_hold_info['reason']!r}"
         )
         mock_invoke.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Task 3678: the classified-exhaustion reason names the plain category value
+# and the last attempt's actual cause, so the human triaging the infra-hold
+# sees the real failure, never a "<FailureCategory.X: 'x'>" repr.
+# ---------------------------------------------------------------------------
+
+def _semaphore_stall(cause_hint: str, *, summary: str = 'semaphore timeout') -> VerifyResult:
+    return VerifyResult(
+        passed=False,
+        test_output='semaphore acquisition timed out',
+        lint_output='',
+        type_output='',
+        summary=summary,
+        category=FailureCategory.SEMAPHORE_TIMEOUT,
+        cause_hint=cause_hint,
+    )
+
+
+def _unused_variable_stalls(count: int) -> list[VerifyResult]:
+    return [
+        _semaphore_stall(f'error: unused variable: `x{n}` (-D warnings)')
+        for n in range(count)
+    ]
+
+
+async def _exhausted_hold(wf: TaskWorkflow, results: list[VerifyResult]) -> dict:
+    with (
+        patch(
+            'orchestrator.workflow.run_scoped_verification',
+            new=AsyncMock(side_effect=results),
+        ),
+        patch('asyncio.sleep', new_callable=AsyncMock),
+    ):
+        assert await wf._run_scoped_verification_with_infra_retry(verify_attempt=0) is None
+    assert wf._infra_hold_info is not None
+    return wf._infra_hold_info
+
+
+class TestInfraHoldReasonIsTruthful:
+
+    @pytest.mark.asyncio
+    async def test_reason_names_the_plain_category_value(self):
+        hold = await _exhausted_hold(
+            _make(verify_infra_retry_max_attempts=3), _unused_variable_stalls(3),
+        )
+        assert '<FailureCategory' not in hold['reason']
+        assert 'category=semaphore_timeout' in hold['reason']
+
+    @pytest.mark.asyncio
+    async def test_reason_carries_the_last_attempts_cause(self):
+        results = _unused_variable_stalls(3)
+        hold = await _exhausted_hold(_make(verify_infra_retry_max_attempts=3), results)
+        assert results[-1].cause_hint in hold['reason']
+
+    @pytest.mark.asyncio
+    async def test_empty_cause_falls_back_to_summary(self):
+        last = _semaphore_stall('', summary='semaphore acquisition stalled for 900s')
+        hold = await _exhausted_hold(
+            _make(verify_infra_retry_max_attempts=3),
+            [_semaphore_stall('stall #1'), _semaphore_stall('stall #2'), last],
+        )
+        assert last.summary in hold['reason']
+        assert '<FailureCategory' not in hold['reason']
+
+    @pytest.mark.asyncio
+    async def test_only_the_reason_changes(self):
+        results = _unused_variable_stalls(3)
+        hold = await _exhausted_hold(_make(verify_infra_retry_max_attempts=3), results)
+        assert hold['detail'] == results[-1].failure_report()
+        assert hold['category'] == 'infra_issue'
+        assert hold['escalate_to_human'] is True
+        assert hold['phase'] is None
+        assert hold['errno'] is None
