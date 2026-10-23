@@ -57,9 +57,11 @@ max_consecutive_infra_resumes: 3
 # max_attempts: total in-process retries before blocking as infra_issue.
 # backoff_secs: base delay (s) for first retry; subsequent: min(b*2^n, max_b).
 # max_backoff_secs: ceiling (s) on a single retry delay.
+# max_signature_repeat: identical consecutive classified signatures that falsify "transient".
 verify_infra_retry_max_attempts: 5
 verify_infra_retry_backoff_secs: 2.0
 verify_infra_retry_max_backoff_secs: 60.0
+verify_infra_retry_max_signature_repeat: 2
 
 # Fix 3 — merge-phase thrash threshold. Counter increments when the merge
 # queue returns the same blocked outcome (signature-keyed) on consecutive

@@ -4579,9 +4579,16 @@ class OrchestratorConfig(BaseSettings):
     # backoff_secs: base delay for the first retry (seconds).  Subsequent
     #   delays are min(backoff * 2^attempt, max_backoff).
     # max_backoff_secs: ceiling on a single retry delay (seconds).
+    # max_signature_repeat: CONSECUTIVE attempts whose returned
+    #   classified-infra-transient failure signature (category, normalised
+    #   cause_hint), the tuple max_failure_signature_repeat keys on, must be
+    #   identical before the transient hypothesis is falsified.  The failure
+    #   then falls through to normal category routing instead of using up the
+    #   rest of max_attempts.  A value above max_attempts disables the guard.
     verify_infra_retry_max_attempts: int = Field(default=5, ge=1)
     verify_infra_retry_backoff_secs: float = Field(default=2.0, gt=0)
     verify_infra_retry_max_backoff_secs: float = Field(default=60.0, gt=0)
+    verify_infra_retry_max_signature_repeat: int = Field(default=2, ge=2)
     # Fix 3 — thrash threshold for repeated steward-resolved merge-phase
     # failures with the same outcome signature.  Counter increments when
     # the merge queue returns a blocked outcome whose signature matches
