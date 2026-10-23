@@ -11562,7 +11562,8 @@ class TaskWorkflow:
         -------
         VerifyResult
             On a successful run (no infra error, or infra error cleared within
-            the retry window).
+            the retry window), or a classified-infra failure whose transient
+            hypothesis a byte-identical repeat falsified (task 3678).
         None
             When the retry window is exhausted.  The caller
             (:meth:`_verify_debugfix_loop`) interprets ``None`` as the cue to
@@ -11672,6 +11673,18 @@ class TaskWorkflow:
                         'routing to normal category handling',
                         self.task_id, repeat, sig, infra_attempt + 1, max_attempts,
                     )
+                    if self.event_store:
+                        self.event_store.emit(
+                            EventType.waste_detected,
+                            task_id=self.task_id, phase='verify',
+                            data={
+                                'waste_type': 'infra_transient_falsified',
+                                'category': str(result.category or ''),
+                                'signature_repeat': repeat,
+                                'attempts_used': infra_attempt + 1,
+                                'attempts_saved': max_attempts - (infra_attempt + 1),
+                            },
+                        )
                     return result
                 last_infra_exc = None
                 last_infra_result = result
