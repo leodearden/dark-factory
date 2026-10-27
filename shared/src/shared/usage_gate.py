@@ -842,11 +842,16 @@ class UsageGate:
         _sweep_stale_probe_dirs_once()
         # Per-(account, pid) probe config dirs (PRD §6 task θ, finding 5).
         # They hold no credential: each probe authenticates from its own
-        # CLAUDE_CODE_OAUTH_TOKEN. pid separates cross-process same-account
-        # probes; acct.name separates same-process cross-account probes.
+        # CLAUDE_CODE_OAUTH_TOKEN. The split remains so that concurrent probes
+        # (across the fleet's processes, and the SIGHUP parallel all-account
+        # gather within one) each keep their own CLI session state: pid
+        # separates cross-process same-account probes; acct.name separates
+        # same-process cross-account probes. The trailing pid is also what
+        # the dead-PID sweep above reads to recognise a dead owner's dir.
         #
         # That per-(account, pid) naming made the dirs unbounded in /tmp,
-        # since nothing reclaimed them once their owner died (task 3086). They are now covered from both ends:
+        # since nothing reclaimed them once their owner died (task 3086).
+        # They are now covered from both ends:
         # cleanup_at_exit handles clean exits — including the constructors
         # that never call shutdown() (orchestrator/evals/runner.py,
         # fused_memory/reconciliation/harness.py) — and the sweep above
