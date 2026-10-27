@@ -1174,28 +1174,28 @@ class TestEdgeCases:
 @pytest.mark.asyncio
 class TestConfigDirIntegrationWithFailover:
 
-    async def test_credentials_written_on_each_attempt(self, tmp_path):
-        """TaskConfigDir.write_credentials called with each account's token."""
+    async def test_each_attempt_dispatches_its_own_token_with_no_credentials_file(
+        self, tmp_path,
+    ):
+        """Each rotation hands the CLI its account token as the per-call token;
+        no ``.credentials.json`` is in the config dir when the CLI would start."""
         gate = make_gate(['A', 'B'])
         config_dir = TaskConfigDir('failover-cred-test', base_dir=tmp_path)
 
-        capped = make_cap_result(stderr=_cap_stderr('A'))
-        ok = make_result(success=True, output='ok')
+        results = iter([
+            make_cap_result(stderr=_cap_stderr('A')),
+            make_result(success=True, output='ok'),
+        ])
+        seen_at_dispatch = []
 
-        tokens_written = []
-        original_write = config_dir.write_credentials
-
-        def tracking_write(token):
-            tokens_written.append(token)
-            original_write(token)
-
-        # Monkeypatch write_credentials to observe which token the retry loop
-        # persists; pyright flags the method-assign because it breaks LSP.
-        config_dir.write_credentials = tracking_write  # type: ignore[method-assign]
+        async def record_dispatch(**kwargs):
+            credentials_file = kwargs['config_dir'] / '.credentials.json'
+            seen_at_dispatch.append((kwargs['oauth_token'], credentials_file.exists()))
+            return next(results)
 
         with (
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[capped, ok]),
+                  side_effect=record_dispatch),
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
         ):
             await invoke_with_cap_retry(
@@ -1204,12 +1204,7 @@ class TestConfigDirIntegrationWithFailover:
                 prompt='work', system_prompt='sys', cwd=Path('/tmp'),
             )
 
-        # Both tokens written (A then B)
-        assert tokens_written == ['fake-token-A', 'fake-token-B']
-
-        # Final credential file has B's token
-        creds = json.loads((config_dir.path / '.credentials.json').read_text())
-        assert creds['claudeAiOauth']['accessToken'] == 'fake-token-B'
+        assert seen_at_dispatch == [('fake-token-A', False), ('fake-token-B', False)]
 
         config_dir.cleanup()
 
