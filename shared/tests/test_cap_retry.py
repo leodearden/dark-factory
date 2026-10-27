@@ -1673,7 +1673,8 @@ class TestCapRetryEdgeCases:
         result = make_result()
         with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result) as mock_inv:
             await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
-        assert mock_inv.await_args.kwargs['config_dir'] is None
+        [dispatch] = mock_inv.await_args_list
+        assert dispatch.kwargs['config_dir'] is None
 
     async def test_no_gate_dispatches_config_dir_without_a_token(self):
         """No gate -> the dispatch carries the config dir path and no token."""
@@ -1684,9 +1685,9 @@ class TestCapRetryEdgeCases:
             await invoke_with_cap_retry(
                 None, 'lbl', config_dir=config_dir, prompt='hi',
             )
-        dispatch_kwargs = mock_inv.await_args.kwargs
-        assert dispatch_kwargs['config_dir'] == '/tmp/test'
-        assert not dispatch_kwargs.get('oauth_token')
+        [dispatch] = mock_inv.await_args_list
+        assert dispatch.kwargs['config_dir'] == '/tmp/test'
+        assert not dispatch.kwargs.get('oauth_token')
 
     async def test_invoke_kwargs_mutated_correctly(self):
         """invoke_kwargs: resume_session_id added/removed, prompt swapped."""
