@@ -2107,7 +2107,6 @@ class TestAuthReprobeDemoteOnCapMessage:
             gate = UsageGate(config)
         gate._probe_config_dir = MagicMock()
         gate._probe_config_dir.path = '/tmp/probe-test'
-        gate._probe_config_dir.write_credentials = MagicMock()
 
         acct = gate._accounts[0]
         acct.auth_failed = True

@@ -1,15 +1,23 @@
 """Per-task isolated Claude Code config directory.
 
-Each task gets its own ``CLAUDE_CONFIG_DIR`` so that:
-- ``.credentials.json`` can be rewritten per-account without races
-- ``--resume`` reads the correct credential (not the global one)
-- Sessions are stored per-task, avoiding cross-task contamination
+Each task (or investigation, or process) gets its own ``CLAUDE_CONFIG_DIR`` so
+that:
+- the CLI's session JSONL lands at
+  ``<dir>/projects/<cwd-slug>/<session_id>.jsonl``, where ``--resume`` and
+  session lookup by session_id find it and :mod:`shared.transcript_archive`
+  can collect it;
+- sessions stay per-task, avoiding cross-task contamination;
+- ``~/.claude`` settings are shared through symlinks.
+
+The dir holds no credential: each call authenticates from the
+``CLAUDE_CODE_OAUTH_TOKEN`` its caller sets.  The CLI also ignores a
+``.credentials.json`` of the shape this module used to write (task 3995,
+CLI 2.1.284).
 """
 
 from __future__ import annotations
 
 import atexit
-import json
 import logging
 import os
 import re
@@ -314,8 +322,9 @@ def reset_sweep_once_state(prefix: str | None = None) -> None:
 class TaskConfigDir:
     """Manages an isolated ``CLAUDE_CONFIG_DIR`` for a single task.
 
-    On creation, symlinks shared config from ``~/.claude/`` and provides
-    a ``write_credentials()`` method to set per-invocation OAuth tokens.
+    On creation, symlinks shared settings from ``~/.claude/``.  The dir holds
+    session state only; the caller authenticates each invocation by setting
+    ``CLAUDE_CODE_OAUTH_TOKEN``.
     """
 
     def __init__(
@@ -365,25 +374,6 @@ class TaskConfigDir:
                     dst.symlink_to(src)
                 except OSError as e:
                     logger.warning('Failed to symlink %s → %s: %s', src, dst, e)
-
-    def write_credentials(self, oauth_token: str) -> None:
-        """Write ``.credentials.json`` with the given OAuth token."""
-        # Recreate dir if a previous `claude` CLI process removed it.
-        # Diagnosed 2026-04-13: reviewer_comprehensive hit FileNotFoundError
-        # on the second review cycle — root cause unclear, but defensive
-        # mkdir prevents the failure.
-        if not self._dir.exists():
-            logger.warning('Config dir %s was deleted — recreating', self._dir)
-        self._dir.mkdir(parents=True, exist_ok=True)
-        creds = {
-            'claudeAiOauth': {
-                'accessToken': oauth_token,
-            },
-        }
-        creds_path = self._dir / '.credentials.json'
-        creds_path.write_text(json.dumps(creds))
-        # Restrict permissions (token is sensitive)
-        creds_path.chmod(0o600)
 
     @property
     def path(self) -> Path:

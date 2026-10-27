@@ -569,49 +569,6 @@ class TestBudgetExhaustionDuringFailover:
 
 
 # ---------------------------------------------------------------------------
-# TestCredentialIsolation
-# ---------------------------------------------------------------------------
-
-
-class TestCredentialIsolation:
-
-    def test_two_config_dirs_different_tokens(self, tmp_path):
-        """Two TaskConfigDirs for different task IDs have correct credentials."""
-        dir1 = TaskConfigDir('task-1', base_dir=tmp_path)
-        dir2 = TaskConfigDir('task-2', base_dir=tmp_path)
-
-        dir1.write_credentials('token-alpha')
-        dir2.write_credentials('token-beta')
-
-        creds1 = json.loads((dir1.path / '.credentials.json').read_text())
-        creds2 = json.loads((dir2.path / '.credentials.json').read_text())
-
-        assert creds1['claudeAiOauth']['accessToken'] == 'token-alpha'
-        assert creds2['claudeAiOauth']['accessToken'] == 'token-beta'
-
-        dir1.cleanup()
-        dir2.cleanup()
-
-    def test_overwrite_credentials(self, tmp_path):
-        """Write token-A then token-B -> file contains token-B."""
-        d = TaskConfigDir('overwrite-test', base_dir=tmp_path)
-        d.write_credentials('token-A')
-        d.write_credentials('token-B')
-
-        creds = json.loads((d.path / '.credentials.json').read_text())
-        assert creds['claudeAiOauth']['accessToken'] == 'token-B'
-        d.cleanup()
-
-    def test_cleanup_removes_directory(self, tmp_path):
-        """Cleanup removes the config directory."""
-        d = TaskConfigDir('cleanup-test', base_dir=tmp_path)
-        d.write_credentials('token')
-        assert d.path.exists()
-        d.cleanup()
-        assert not d.path.exists()
-
-
-# ---------------------------------------------------------------------------
 # TestConfigDirLifecycle
 # ---------------------------------------------------------------------------
 
@@ -625,32 +582,19 @@ class TestConfigDirLifecycle:
         assert d.path.is_dir()
         d.cleanup()
 
-    def test_credentials_json_structure(self, tmp_path):
-        """Credentials file has correct JSON structure."""
-        d = TaskConfigDir('json-test', base_dir=tmp_path)
-        d.write_credentials('my-token-123')
-
-        creds_path = d.path / '.credentials.json'
-        assert creds_path.exists()
-
-        data = json.loads(creds_path.read_text())
-        assert data == {'claudeAiOauth': {'accessToken': 'my-token-123'}}
+    def test_cleanup_removes_directory(self, tmp_path):
+        """Cleanup removes the config directory."""
+        d = TaskConfigDir('cleanup-test', base_dir=tmp_path)
+        assert d.path.exists()
         d.cleanup()
-
-    def test_credentials_file_permissions(self, tmp_path):
-        """Credentials file has 0o600 permissions."""
-        d = TaskConfigDir('perm-test', base_dir=tmp_path)
-        d.write_credentials('token')
-
-        creds_path = d.path / '.credentials.json'
-        mode = creds_path.stat().st_mode & 0o777
-        assert mode == 0o600, f'Expected 0o600, got {oct(mode)}'
-        d.cleanup()
+        assert not d.path.exists()
 
     def test_cleanup_removes_everything(self, tmp_path):
         """Cleanup removes the directory and all contents."""
         d = TaskConfigDir('full-cleanup', base_dir=tmp_path)
-        d.write_credentials('token')
+        session = d.path / 'projects' / '-tmp' / 'session.jsonl'
+        session.parent.mkdir(parents=True)
+        session.write_text('{}\n')
         path = d.path
         d.cleanup()
         assert not path.exists()
@@ -1038,7 +982,7 @@ class TestCapHitHasOneWriter:
 class TestEdgeCases:
 
     async def test_no_config_dir_no_crash(self):
-        """invoke_with_cap_retry with no config_dir -> write_credentials never called."""
+        """invoke_with_cap_retry with no config_dir -> no crash."""
         gate = make_gate(['A'])
 
         ok = make_result(success=True, output='ok')

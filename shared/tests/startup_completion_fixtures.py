@@ -82,9 +82,10 @@ WEDGE_SHAPES = frozenset(
 _TREE_KINDS = frozenset({'file', 'dir', 'symlink', 'vanished'})
 
 #: Filenames whose CONTENT must never appear in a committed row — presence and
-#: size metadata only.  ``TaskConfigDir.write_credentials`` puts a live OAuth
-#: access token in ``.credentials.json``, and the healthy observation is taken
-#: from a config dir that really holds one.
+#: size metadata only.  The committed captures were taken while
+#: ``TaskConfigDir`` still wrote a live OAuth access token to
+#: ``.credentials.json``, so the healthy observations come from a config dir
+#: that really held one.
 CREDENTIAL_FILENAMES = frozenset({'.credentials.json'})
 
 
