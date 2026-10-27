@@ -885,11 +885,10 @@ class TestB8SighupUncaps:
 # own usage-gate-probe-<name>-<pid> dir (producer/isolation side, fully
 # deterministic), and _run_probe injects that account's own token as
 # CLAUDE_CODE_OAUTH_TOKEN into the probe subprocess env alongside its own
-# CLAUDE_CONFIG_DIR (consumer side, the precedence MECHANISM). The live
-# env-vs-config-dir precedence OBSERVATION itself is delegated to the
-# existing guarded MUST-OBSERVE test in test_usage_gate.py (task 2139),
-# which requires a real claude CLI + a live OAuth account and is therefore
-# not re-run here -- see this task's plan design_decisions.
+# CLAUDE_CONFIG_DIR (consumer side). That env token is the probe's only
+# credential: nothing writes one into the probe dir (task 6062), so the live
+# env-vs-config-dir precedence observation task 2139 made has no subject and
+# is run nowhere.
 # ---------------------------------------------------------------------------
 
 
@@ -921,10 +920,9 @@ async def _capture_probe_envs(gate: UsageGate, accts: list[AccountState]) -> lis
 
 
 class TestB9ProbeDirIsolationAndEnvPrecedence:
-    """Deterministic isolation (producer) + env-injection mechanism
-    (consumer) halves of B9; the live env-vs-config-dir precedence
-    observation is delegated to
-    test_usage_gate.TestProbeEnvTokenPrecedenceGuard (task 2139)."""
+    """Deterministic isolation (producer) + env-injection (consumer) halves
+    of B9. There is no live half: the probe dir holds no credential for the
+    env token to take precedence over."""
 
     def test_probe_config_dirs_keyed_by_name_with_distinct_paths(self):
         gate = make_boundary_gate(['acct-a', 'acct-b'])

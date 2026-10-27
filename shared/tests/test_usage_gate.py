@@ -13,7 +13,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _oauth_accounts import available_tokens
 from test_config_dir import PROBE_PREFIX, find_dead_pid, plant
 
 from shared.cli_invoke import AgentResult
@@ -1226,21 +1225,6 @@ class TestProbeConfigDirLeakSweep:
         # Exact count, not a bare '2' substring — a loose match would pass on
         # any unrelated digit a future message happens to carry.
         assert any('reclaimed 2 stale probe config dir(s)' in msg for msg in reclaim_logs)
-
-
-# ---------------------------------------------------------------------------
-# Live-account discovery, single-homed in _oauth_accounts (task 3700). Nothing
-# in this module consumes it since the live env-token precedence guard was
-# deleted (task 6062); test_oauth_accounts.py's
-# TestUsageGateResolvesThroughSingleHome still pins it, so the two go together.
-# ---------------------------------------------------------------------------
-
-_AVAILABLE_TOKENS: list[tuple[str, str]] = available_tokens(os.environ)
-
-_need_one_account = pytest.mark.skipif(
-    len(_AVAILABLE_TOKENS) < 1,
-    reason='Requires at least 1 OAuth account in env',
-)
 
 
 # ---------------------------------------------------------------------------
