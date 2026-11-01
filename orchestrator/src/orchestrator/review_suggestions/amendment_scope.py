@@ -12,12 +12,30 @@ curator by the caller instead of re-arming the amendment loop.
 Sibling of :mod:`orchestrator.review_suggestions.dedup`.  Pure functions —
 no git invocation, no workflow state.  The location-parse convention mirrors
 ``TaskWorkflow._suggestions_in_scope`` (``(location or '').strip()`` then
-split on ``':'``) and the range-membership check reuses the closed-interval
-overlap idea from ``workflow._line_ranges_stackable`` (``s1 <= e2 and
-s2 <= e1``).
+split on ``':'``); :func:`location_file` is the shared seam for a
+location's file part, which other modules reuse.  The range-membership check
+reuses the closed-interval overlap idea from
+``workflow._line_ranges_stackable`` (``s1 <= e2 and s2 <= e1``).
 """
 
 from __future__ import annotations
+
+
+def location_file(location: object) -> str | None:
+    """Return the FILE part of a reviewer ``location``, or ``None``.
+
+    Everything before the first ``:``, so ``file:line``, ``file:start-end``
+    and ``path::symbol`` all name their file.  ``None`` for a non-str, empty
+    or whitespace-only location, or an empty file part (``":"``, ``":42"``).
+    Never raises.
+    """
+    if not isinstance(location, str):
+        return None
+    loc = location.strip()
+    if not loc:
+        return None
+    file_path = loc.split(':', 1)[0].strip()
+    return file_path or None
 
 
 def _parse_location(location: object) -> tuple[str, int | None] | None:
@@ -27,25 +45,19 @@ def _parse_location(location: object) -> tuple[str, int | None] | None:
     convention in ``_suggestions_in_scope``): never raises.
 
     Returns:
-        - ``None`` when the location is unusable: missing, empty, whitespace
-          only, an empty file part (e.g. ``":"`` or ``":42"``), or a ``:line``
-          suffix that does not parse as an integer.
+        - ``None`` when the location is unusable: :func:`location_file` finds
+          no file part, or a ``:line`` suffix does not parse as an integer.
         - ``(file, None)`` for a file-level location (no ``:`` at all).
         - ``(file, line)`` for a well-formed ``file:line``.
     """
-    if not isinstance(location, str):
+    file_path = location_file(location)
+    if file_path is None or not isinstance(location, str):
         return None
-    loc = location.strip()
-    if not loc:
-        return None
-    parts = loc.split(':', 1)
-    file_path = parts[0].strip()
-    if not file_path:
-        return None
-    if len(parts) == 1:
+    _, colon, line_suffix = location.strip().partition(':')
+    if not colon:
         # No ':' at all — file-level location.
         return (file_path, None)
-    line_str = parts[1].strip()
+    line_str = line_suffix.strip()
     try:
         return (file_path, int(line_str))
     except ValueError:
