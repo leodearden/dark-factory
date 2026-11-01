@@ -989,12 +989,11 @@ class TestReviewMisattributionGuard:
         f.wf.git_ops.get_diff_from_main = AsyncMock(return_value=main_diff)
         f.wf.config.reviewer_stagger_secs = 0
         f.wf.config.max_reviewer_retries = 2
-        monkeypatch.setattr(f.wf, '_invoke', AsyncMock(
-            side_effect=_invoke_writes_review_verdict(
-                f, verdict=verdict, issues=issues, summary='Findings.',
-            ),
+        invoke = AsyncMock(side_effect=_invoke_writes_review_verdict(
+            f, verdict=verdict, issues=issues, summary='Findings.',
         ))
-        return f
+        monkeypatch.setattr(f.wf, '_invoke', invoke)
+        return f, invoke
 
     def _mirror(self, f) -> dict:
         return json.loads(
@@ -1005,7 +1004,7 @@ class TestReviewMisattributionGuard:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         """(a) THE DEFECT — three foreign files cited, none changed."""
-        f = self._setup(tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN))
+        f, invoke = self._setup(tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN))
 
         aggregation = await f.wf._review()
 
@@ -1020,14 +1019,14 @@ class TestReviewMisattributionGuard:
         assert aggregation.has_blocking_issues is False
         assert aggregation.blocking_issues == []
         assert triage_reviewer_errors(aggregation.errored_reviews).requeue is False
-        assert f.wf._invoke.call_count == 1
+        assert invoke.call_count == 1
 
     async def test_verdict_citing_the_change_is_mirrored_verbatim(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         """(b) POSITIVE CONTROL — findings on the task's own file pass through."""
         issues = _blocking_issues_at(['src/mine.py:4', 'src/mine.py::helper'])
-        f = self._setup(tmp_path, monkeypatch, issues=issues)
+        f, _ = self._setup(tmp_path, monkeypatch, issues=issues)
 
         aggregation = await f.wf._review()
 
@@ -1042,7 +1041,7 @@ class TestReviewMisattributionGuard:
     ):
         """(c) NO BASIS — with no changed files the guard fails open."""
         issues = _blocking_issues_at(_FOREIGN)
-        f = self._setup(
+        f, _ = self._setup(
             tmp_path, monkeypatch, issues=issues, base_diff='', main_diff='',
         )
 
@@ -1055,7 +1054,7 @@ class TestReviewMisattributionGuard:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         """(d) a PASS cites nothing and is mirrored as PASS."""
-        f = self._setup(tmp_path, monkeypatch, issues=[], verdict='PASS')
+        f, _ = self._setup(tmp_path, monkeypatch, issues=[], verdict='PASS')
 
         aggregation = await f.wf._review()
 
@@ -1066,7 +1065,7 @@ class TestReviewMisattributionGuard:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         """(e) with no stored base, the diff from main is the basis."""
-        f = self._setup(
+        f, _ = self._setup(
             tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN), base_diff='',
         )
         monkeypatch.setattr(f.artifacts, 'read_base_commit', lambda: None)
@@ -1080,7 +1079,7 @@ class TestReviewMisattributionGuard:
         caplog: pytest.LogCaptureFixture,
     ):
         """(f) the discard is a structured fact, not just prose."""
-        f = self._setup(tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN))
+        f, _ = self._setup(tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN))
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
             await f.wf._review()
@@ -1098,7 +1097,7 @@ class TestReviewMisattributionGuard:
     ):
         """(f) the positive control emits no misattribution fact."""
         issues = _blocking_issues_at(['src/mine.py:4', 'src/mine.py::helper'])
-        f = self._setup(tmp_path, monkeypatch, issues=issues)
+        f, _ = self._setup(tmp_path, monkeypatch, issues=issues)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
             await f.wf._review()

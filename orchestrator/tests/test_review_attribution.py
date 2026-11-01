@@ -11,6 +11,7 @@ touches cannot be about that change.
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterable
 
 import pytest
 
@@ -170,7 +171,7 @@ def _payload(*locations: object, verdict: str = 'ISSUES_FOUND'):
     })
 
 
-def _check(*locations: object, changed=_MINE, **kwargs):
+def _check(*locations: object, changed: Iterable[str] = _MINE, **kwargs):
     return _attr().check_review_attribution(_payload(*locations), changed, **kwargs)
 
 

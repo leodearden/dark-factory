@@ -157,6 +157,12 @@ from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import ruling_to_enforce
 from orchestrator.review_inputs import gather_review_subject, review_fork_point
 from orchestrator.review_outcome import review_completed_payload
+from orchestrator.review_payload import ReviewPayloadError, normalize_review
+from orchestrator.review_suggestions.attribution import (
+    changed_files_from_diff,
+    check_review_attribution,
+    misattributed_review,
+)
 from orchestrator.review_suggestions.curator_intake import (
     review_suggestion_submit_arguments,
 )
@@ -11276,6 +11282,7 @@ class TaskWorkflow:
                 f'{", ".join(not_retried)}'
             )
 
+        changed = changed_files_from_diff(diff)
         for role, result in zip(roster, results, strict=True):
             if isinstance(result, Exception):
                 logger.error(
@@ -11288,9 +11295,43 @@ class TaskWorkflow:
                     summary=f'Reviewer exception: {result}',
                 )
             if isinstance(result, dict):
+                result = self._attributed_review(role, result, changed)
                 self.artifacts.write_review(role.name, result)
 
         return self.artifacts.aggregate_reviews()
+
+    def _attributed_review(
+        self, role: AgentRole, review: dict, changed_files: frozenset[str],
+    ) -> dict:
+        """*review*, or a typed ``misattributed`` ERROR if it cites no file of this change.
+
+        Task 4980: a verdict produced for another task's change names the right
+        reviewer, so no name check can see it; the predicate in
+        ``orchestrator/review_suggestions/attribution.py::check_review_attribution``
+        compares its cited files with *changed_files* instead.  A review that
+        does not parse is returned unchanged, keeping ``aggregate_reviews``'s
+        own failure surface.
+        """
+        try:
+            payload = normalize_review(review)
+        except ReviewPayloadError:
+            return review
+        check = check_review_attribution(payload, changed_files)
+        if not check.suspect:
+            return review
+        logger.warning(
+            'Task %s: %s verdict cites no file this change touches — discarding '
+            'as suspected cross-task misattribution: %s',
+            self.task_id, role.name, check.reason,
+            extra={
+                'event': 'reviewer_verdict_misattribution_suspected',
+                'task_id': str(self.task_id),
+                'role': role.name,
+                'cited_files': sorted(check.cited_files)[:10],
+                'changed_file_count': len(check.changed_files),
+            },
+        )
+        return misattributed_review(role.name, check)
 
     async def _context_complete_review_subject(self) -> ReviewSubject:
         """The context-complete reviewer's inputs, from the worktree at a fresh fork point.
