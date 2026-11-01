@@ -148,3 +148,41 @@ class TestPartitionSuggestionsByDelta:
         in_delta, out_of_delta = fn([s], DELTA)
         assert in_delta == [s]
         assert out_of_delta == []
+
+
+def _location_file():
+    from orchestrator.review_suggestions.amendment_scope import location_file
+    return location_file
+
+
+class TestLocationFile:
+    """location_file(location) — the FILE part of a reviewer ``location``."""
+
+    def test_file_and_line(self):
+        """(a) ``file:line`` → the file."""
+        assert _location_file()('src/foo.py:42') == 'src/foo.py'
+
+    def test_file_only(self):
+        """(b) no ``:`` at all → the whole location."""
+        assert _location_file()('src/foo.py') == 'src/foo.py'
+
+    def test_line_range(self):
+        """(c) ``file:start-end`` → the file, though no single line parses."""
+        assert _location_file()('src/foo.py:12-20') == 'src/foo.py'
+
+    def test_path_symbol_citation(self):
+        """(d) the mandated ``path::symbol`` citation form → the path."""
+        fn = _location_file()
+        assert fn('orchestrator/src/orchestrator/workflow.py::_review') == (
+            'orchestrator/src/orchestrator/workflow.py'
+        )
+
+    def test_surrounding_whitespace_is_stripped(self):
+        """(e) surrounding whitespace is not part of the file."""
+        assert _location_file()('  src/foo.py:3  ') == 'src/foo.py'
+
+    def test_unusable_locations_are_none(self):
+        """(f) non-str, empty, whitespace-only or empty file part → None."""
+        fn = _location_file()
+        for unusable in (None, 123, '', '   ', ':42', ':'):
+            assert fn(unusable) is None, unusable
