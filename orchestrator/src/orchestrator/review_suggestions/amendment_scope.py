@@ -21,6 +21,21 @@ reuses the closed-interval overlap idea from
 from __future__ import annotations
 
 
+def _split_location(location: object) -> tuple[str, str | None] | None:
+    """Split a reviewer ``location`` at its first ``:`` into ``(file, rest)``.
+
+    ``rest`` is ``None`` when the location has no ``:`` at all.  ``None`` for
+    a non-str location or an empty file part.  Never raises.
+    """
+    if not isinstance(location, str):
+        return None
+    file_part, colon, rest = location.strip().partition(':')
+    file_path = file_part.strip()
+    if not file_path:
+        return None
+    return (file_path, rest if colon else None)
+
+
 def location_file(location: object) -> str | None:
     """Return the FILE part of a reviewer ``location``, or ``None``.
 
@@ -29,13 +44,8 @@ def location_file(location: object) -> str | None:
     or whitespace-only location, or an empty file part (``":"``, ``":42"``).
     Never raises.
     """
-    if not isinstance(location, str):
-        return None
-    loc = location.strip()
-    if not loc:
-        return None
-    file_path = loc.split(':', 1)[0].strip()
-    return file_path or None
+    split = _split_location(location)
+    return split[0] if split else None
 
 
 def _parse_location(location: object) -> tuple[str, int | None] | None:
@@ -45,21 +55,19 @@ def _parse_location(location: object) -> tuple[str, int | None] | None:
     convention in ``_suggestions_in_scope``): never raises.
 
     Returns:
-        - ``None`` when the location is unusable: :func:`location_file` finds
-          no file part, or a ``:line`` suffix does not parse as an integer.
+        - ``None`` when the location is unusable: it has no file part, or a
+          ``:line`` suffix does not parse as an integer.
         - ``(file, None)`` for a file-level location (no ``:`` at all).
         - ``(file, line)`` for a well-formed ``file:line``.
     """
-    file_path = location_file(location)
-    if file_path is None or not isinstance(location, str):
+    split = _split_location(location)
+    if split is None:
         return None
-    _, colon, line_suffix = location.strip().partition(':')
-    if not colon:
-        # No ':' at all — file-level location.
+    file_path, line_suffix = split
+    if line_suffix is None:
         return (file_path, None)
-    line_str = line_suffix.strip()
     try:
-        return (file_path, int(line_str))
+        return (file_path, int(line_suffix.strip()))
     except ValueError:
         # ':line' present but not an integer — unusable (out of delta).
         return None

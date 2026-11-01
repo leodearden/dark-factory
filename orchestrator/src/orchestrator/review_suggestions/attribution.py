@@ -57,8 +57,8 @@ def changed_files_from_diff(diff_text: str) -> frozenset[str]:
 
 
 def _cited_files(payload: ReviewPayload) -> frozenset[str]:
-    files = (location_file(issue.get('location')) for issue in payload.issues)
-    return frozenset(filter(None, (_normalize_path(f) for f in files if f)))
+    files = (location_file(issue.get('location')) or '' for issue in payload.issues)
+    return frozenset(filter(None, map(_normalize_path, files)))
 
 
 def _matches(cited: str, changed: frozenset[str]) -> bool:
