@@ -10,6 +10,10 @@ touches cannot be about that change.
 
 from __future__ import annotations
 
+import dataclasses
+
+import pytest
+
 
 def _attr():
     from orchestrator.review_suggestions import attribution
@@ -124,3 +128,132 @@ class TestChangedFilesFromDiff:
     def test_unprefixed_diff_yields_no_basis(self):
         """(h) a ``diff.noprefix`` diff yields NO basis rather than a wrong one."""
         assert _attr().changed_files_from_diff(_NO_PREFIX) == frozenset()
+
+
+_ABSENT = object()
+
+_FOREIGN = (
+    'crates/reify-ast/src/scan.rs:12',
+    'crates/reify-audit/src/lib.rs:99',
+    'gui/src-tauri/src/engine.rs:40',
+)
+_FOREIGN_FILES = frozenset({
+    'crates/reify-ast/src/scan.rs',
+    'crates/reify-audit/src/lib.rs',
+    'gui/src-tauri/src/engine.rs',
+})
+_MINE = frozenset({'src/mine.py'})
+
+
+def _issue(location: object) -> dict:
+    """One blocking issue; ``_ABSENT`` omits the ``location`` key entirely."""
+    issue: dict = {
+        'severity': 'blocking',
+        'category': 'bug',
+        'description': 'd',
+        'suggested_fix': 'f',
+    }
+    if location is not _ABSENT:
+        issue['location'] = location
+    return issue
+
+
+def _payload(*locations: object, verdict: str = 'ISSUES_FOUND'):
+    from orchestrator.review_payload import normalize_review
+    return normalize_review({
+        'reviewer': 'reviewer_comprehensive',
+        'verdict': verdict,
+        'issues': [_issue(loc) for loc in locations],
+        'summary': 's',
+    })
+
+
+def _check(*locations: object, changed=_MINE, **kwargs):
+    return _attr().check_review_attribution(_payload(*locations), changed, **kwargs)
+
+
+class TestCheckReviewAttribution:
+    """check_review_attribution(payload, changed_files, *, min_cited_files)."""
+
+    def test_findings_on_the_change_are_attributed(self):
+        """(a) POSITIVE CONTROL — every cited file is changed → not suspect."""
+        check = _check('src/mine.py:1', 'src/mine.py:9', 'src/other.py:2',
+                       changed={'src/mine.py', 'src/other.py'})
+        assert check.suspect is False
+        assert check.reason == ''
+
+    def test_findings_on_no_changed_file_are_suspect(self):
+        """(b) THE DEFECT — three foreign files, none changed → suspect."""
+        check = _check(*_FOREIGN)
+        assert check.suspect is True
+        assert check.cited_files == _FOREIGN_FILES
+        assert 'crates/reify-ast/src/scan.rs' in check.reason
+        assert 'src/mine.py' in check.reason
+
+    def test_no_changed_files_is_no_basis(self):
+        """(c) NO BASIS — an empty changed set never convicts."""
+        assert _check(*_FOREIGN, changed=frozenset()).suspect is False
+
+    @pytest.mark.parametrize('locations', [
+        (),
+        ('', '   ', ':42'),
+        (_ABSENT, _ABSENT),
+        (None, 123),
+    ], ids=['no-issues', 'blank-locations', 'no-location-key', 'non-str'])
+    def test_nothing_cited_is_not_suspect(self, locations):
+        """(d) NOTHING CITED — no usable location never convicts, never raises."""
+        assert _check(*locations).suspect is False
+
+    def test_pass_without_issues_is_not_suspect(self):
+        """(d) a PASS payload carrying no issues cites nothing."""
+        payload = _payload(verdict='PASS')
+        check = _attr().check_review_attribution(payload, _MINE)
+        assert check.suspect is False
+
+    def test_one_foreign_file_is_below_threshold(self):
+        """(e) BELOW THRESHOLD — one distinct foreign file → not suspect."""
+        assert _check('crates/x/src/lib.rs:3').suspect is False
+
+    def test_one_file_cited_thrice_is_still_one_file(self):
+        """(e2) the threshold counts DISTINCT files, not issues."""
+        check = _check('crates/x/src/lib.rs:3', 'crates/x/src/lib.rs:7',
+                       'crates/x/src/lib.rs:9')
+        assert check.suspect is False
+
+    def test_any_overlap_is_not_suspect(self):
+        """(f) PARTIAL OVERLAP — one of three cited files changed → not suspect."""
+        assert _check(*_FOREIGN[:2], 'src/mine.py:5').suspect is False
+
+    @pytest.mark.parametrize('mine', ['src/mine.py::helper', 'src/mine.py:12-20'])
+    def test_symbol_and_range_locations_cite_their_file(self, mine):
+        """(g) LOCATION FORMS — ``path::symbol`` and ``path:a-b`` cite ``path``."""
+        assert _check(mine, 'crates/x/src/lib.rs:3').suspect is False
+
+    def test_absolute_and_dot_prefixed_paths_match_by_suffix(self):
+        """(h) SUFFIX NORMALIZATION — absolute and ``./`` paths still match."""
+        assert _check('/tmp/wt/src/mine.py:3', './src/other.py:9').suspect is False
+
+    def test_bare_basename_matches_a_changed_path(self):
+        """(h2) a bare ``mine.py`` is a component-aligned suffix of ``src/mine.py``."""
+        assert _check('mine.py:3', 'other.py:1').suspect is False
+
+    def test_shared_basename_in_another_directory_is_not_a_match(self):
+        """(i) NOT BASENAME MATCHING — same basename, different directory."""
+        check = _check('crates/a/engine.rs:1', 'crates/b/lib.rs:2',
+                       changed={'gui/src-tauri/src/engine.rs'})
+        assert check.suspect is True
+
+    def test_threshold_is_tunable(self):
+        """(j) case (e) convicts once ``min_cited_files=1``."""
+        assert _check('crates/x/src/lib.rs:3', min_cited_files=1).suspect is True
+
+    @pytest.mark.parametrize(
+        'field_name', ['suspect', 'cited_files', 'changed_files', 'reason'],
+    )
+    def test_check_is_frozen_with_frozenset_fields(self, field_name):
+        """(k) the result is immutable and its file sets are frozensets."""
+        check = _check(*_FOREIGN)
+        assert isinstance(check.cited_files, frozenset)
+        assert isinstance(check.changed_files, frozenset)
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(check, field_name, None)
