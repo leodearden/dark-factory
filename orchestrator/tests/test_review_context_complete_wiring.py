@@ -168,6 +168,56 @@ class TestContextCompleteDispatch:
         assert subject.plan_absent_reason
 
 
+def _cited(*locations: str) -> list[dict]:
+    return [{
+        'severity': 'blocking',
+        'location': location,
+        'category': 'bug',
+        'description': f'blocking at {location}',
+        'suggested_fix': 'fix it',
+    } for location in locations]
+
+
+@pytest.mark.asyncio
+class TestContextCompleteAttributionGuard:
+    """The misattribution guard's basis is the branch's own change (task 4980).
+
+    ``m1.py`` changed on main and was merged in, so it is outside the
+    fork-point diff; only ``a.py`` is this task's change.
+    """
+
+    def _review_citing(self, f: _Fixture, monkeypatch: pytest.MonkeyPatch, issues: list[dict]):
+        monkeypatch.setattr(
+            f.wf, '_invoke',
+            AsyncMock(side_effect=_invoke_writes_review_verdict(
+                f, verdict='ISSUES_FOUND', issues=issues,
+            )),
+        )
+
+    async def test_findings_on_main_s_merged_in_change_are_misattributed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        f, _ = _setup(tmp_path, ReviewBriefing.CONTEXT_COMPLETE, monkeypatch)
+        self._review_citing(f, monkeypatch, _cited('m1.py:1', 'crates/x/src/lib.rs:3'))
+
+        await f.wf._review()
+
+        assert _mirror(f)['failure']['kind'] == 'misattributed'
+
+    async def test_findings_touching_the_branch_s_change_are_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        f, _ = _setup(tmp_path, ReviewBriefing.CONTEXT_COMPLETE, monkeypatch)
+        issues = _cited('a.py:1', 'm1.py:1')
+        self._review_citing(f, monkeypatch, issues)
+
+        await f.wf._review()
+
+        mirror = _mirror(f)
+        assert mirror['verdict'] == 'ISSUES_FOUND'
+        assert mirror['issues'] == issues
+
+
 @pytest.mark.asyncio
 class TestDiffOnlyDispatch:
     async def test_the_incumbent_reviews_the_stored_base_diff(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

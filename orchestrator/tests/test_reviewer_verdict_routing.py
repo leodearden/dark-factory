@@ -28,6 +28,13 @@ salvages a well-formed verdict from a failed-but-not-timed-out run (f1),
 mirroring the architect's ``_finalized_at`` plan salvage, while still
 synthesizing ERROR when nothing valid is on disk (f2) or the run timed out
 (f3).
+
+``TestReviewMisattributionGuard`` (task 4980) pins the content check on the
+mirror: a verdict produced for ANOTHER task's change (cross-task verdict
+misattachment, reify task 5784) names the right reviewer, so every
+name-against-name guard above passes it.  ``_review`` instead compares the
+files its findings cite with the files the task's own diff touches, and
+mirrors a verdict that cites none of them as a typed ``misattributed`` ERROR.
 """
 
 from __future__ import annotations
@@ -46,7 +53,11 @@ from shared.usage_gate import SessionBudgetExhausted
 
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.mcp.verdict_tools import _envelope
-from orchestrator.reviewer_failure import ReviewerFailure, ReviewerFailureKind
+from orchestrator.reviewer_failure import (
+    ReviewerFailure,
+    ReviewerFailureKind,
+    triage_reviewer_errors,
+)
 
 
 class TestReviewerGrantSurface:
@@ -920,6 +931,179 @@ class TestReviewMirrorCarriesSalvagedVerdict:
         # No retry burned => clear_verdict() never destroyed the artifact.
         assert f.wf._invoke.call_count == 1
         assert aggregation.reviewer_errors == []
+
+
+_MINE_DIFF = """\
+diff --git a/src/mine.py b/src/mine.py
+index 1111111..2222222 100644
+--- a/src/mine.py
++++ b/src/mine.py
+@@ -1,3 +1,4 @@
+ a = 1
++b = 2
+ c = 3
+ d = 4
+"""
+
+_FOREIGN = [
+    'crates/reify-ast/src/scan.rs:12',
+    'crates/reify-audit/src/lib.rs:99',
+    'gui/src-tauri/src/engine.rs:40',
+]
+
+
+def _blocking_issues_at(locations: list[str]) -> list[dict]:
+    """One schema-shaped BLOCKING issue per location."""
+    return [{
+        'severity': 'blocking',
+        'location': location,
+        'category': 'bug',
+        'description': f'blocking at {location}',
+        'suggested_fix': 'fix it',
+    } for location in locations]
+
+
+def _misattribution_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if getattr(r, 'event', None) == 'reviewer_verdict_misattribution_suspected'
+    ]
+
+
+@pytest.mark.asyncio
+class TestReviewMisattributionGuard:
+    """``_review`` mirrors a verdict citing no file of THIS change as an ERROR.
+
+    The diff ``_review`` already holds is the basis; the guard runs after
+    the retry loop, so it never re-spawns a reviewer.
+    """
+
+    def _setup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+        issues: list[dict], verdict: str = 'ISSUES_FOUND',
+        base_diff: str = _MINE_DIFF, main_diff: str = _MINE_DIFF,
+    ):
+        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+        f.wf.briefing.build_reviewer_prompt = AsyncMock(return_value='prompt')
+        f.wf.git_ops.get_diff_from_base = AsyncMock(return_value=base_diff)
+        f.wf.git_ops.get_diff_from_main = AsyncMock(return_value=main_diff)
+        f.wf.config.reviewer_stagger_secs = 0
+        f.wf.config.max_reviewer_retries = 2
+        monkeypatch.setattr(f.wf, '_invoke', AsyncMock(
+            side_effect=_invoke_writes_review_verdict(
+                f, verdict=verdict, issues=issues, summary='Findings.',
+            ),
+        ))
+        return f
+
+    def _mirror(self, f) -> dict:
+        return json.loads(
+            (f.artifacts.root / 'reviews' / 'reviewer_comprehensive.json').read_text(),
+        )
+
+    async def test_verdict_citing_no_changed_file_is_a_misattributed_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """(a) THE DEFECT — three foreign files cited, none changed."""
+        f = self._setup(tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN))
+
+        aggregation = await f.wf._review()
+
+        mirror = self._mirror(f)
+        assert mirror['verdict'] == 'ERROR'
+        assert mirror['issues'] == []
+        assert mirror['reviewer'] == 'reviewer_comprehensive'
+        assert mirror['failure']['kind'] == 'misattributed'
+        assert 'crates/reify-ast/src/scan.rs' in mirror['failure']['detail']
+        assert 'src/mine.py' in mirror['failure']['detail']
+        assert aggregation.reviewer_errors == ['reviewer_comprehensive']
+        assert aggregation.has_blocking_issues is False
+        assert aggregation.blocking_issues == []
+        assert triage_reviewer_errors(aggregation.errored_reviews).requeue is False
+        assert f.wf._invoke.call_count == 1
+
+    async def test_verdict_citing_the_change_is_mirrored_verbatim(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """(b) POSITIVE CONTROL — findings on the task's own file pass through."""
+        issues = _blocking_issues_at(['src/mine.py:4', 'src/mine.py::helper'])
+        f = self._setup(tmp_path, monkeypatch, issues=issues)
+
+        aggregation = await f.wf._review()
+
+        mirror = self._mirror(f)
+        assert mirror['verdict'] == 'ISSUES_FOUND'
+        assert mirror['issues'] == issues
+        assert aggregation.reviewer_errors == []
+        assert aggregation.has_blocking_issues is True
+
+    async def test_empty_diff_is_no_basis(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """(c) NO BASIS — with no changed files the guard fails open."""
+        issues = _blocking_issues_at(_FOREIGN)
+        f = self._setup(
+            tmp_path, monkeypatch, issues=issues, base_diff='', main_diff='',
+        )
+
+        aggregation = await f.wf._review()
+
+        assert self._mirror(f)['issues'] == issues
+        assert aggregation.reviewer_errors == []
+
+    async def test_pass_is_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """(d) a PASS cites nothing and is mirrored as PASS."""
+        f = self._setup(tmp_path, monkeypatch, issues=[], verdict='PASS')
+
+        aggregation = await f.wf._review()
+
+        assert self._mirror(f)['verdict'] == 'PASS'
+        assert aggregation.reviewer_errors == []
+
+    async def test_main_diff_source_is_a_basis_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """(e) with no stored base, the diff from main is the basis."""
+        f = self._setup(
+            tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN), base_diff='',
+        )
+        monkeypatch.setattr(f.artifacts, 'read_base_commit', lambda: None)
+
+        await f.wf._review()
+
+        assert self._mirror(f)['failure']['kind'] == 'misattributed'
+
+    async def test_a_discarded_verdict_emits_one_structured_fact(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """(f) the discard is a structured fact, not just prose."""
+        f = self._setup(tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            await f.wf._review()
+
+        [record] = _misattribution_records(caplog)
+        fact = vars(record)
+        assert fact['task_id'] == str(f.wf.task_id)
+        assert fact['role'] == 'reviewer_comprehensive'
+        assert fact['cited_files']
+        assert fact['changed_file_count'] == 1
+
+    async def test_an_attributed_verdict_emits_no_fact(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """(f) the positive control emits no misattribution fact."""
+        issues = _blocking_issues_at(['src/mine.py:4', 'src/mine.py::helper'])
+        f = self._setup(tmp_path, monkeypatch, issues=issues)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            await f.wf._review()
+
+        assert _misattribution_records(caplog) == []
 
 
 @pytest.mark.asyncio
