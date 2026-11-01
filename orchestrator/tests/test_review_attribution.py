@@ -14,6 +14,9 @@ import dataclasses
 
 import pytest
 
+from orchestrator.review_payload import Verdict, normalize_review
+from orchestrator.reviewer_failure import ReviewerFailure
+
 
 def _attr():
     from orchestrator.review_suggestions import attribution
@@ -159,7 +162,6 @@ def _issue(location: object) -> dict:
 
 
 def _payload(*locations: object, verdict: str = 'ISSUES_FOUND'):
-    from orchestrator.review_payload import normalize_review
     return normalize_review({
         'reviewer': 'reviewer_comprehensive',
         'verdict': verdict,
@@ -257,3 +259,22 @@ class TestCheckReviewAttribution:
         assert isinstance(check.changed_files, frozenset)
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(check, field_name, None)
+
+
+class TestMisattributedReview:
+    """misattributed_review(role_name, check) — the ERROR review substituted."""
+
+    def test_is_a_typed_error_review_carrying_the_evidence(self):
+        check = _check(*_FOREIGN)
+        review = _attr().misattributed_review('reviewer_comprehensive', check)
+        assert review['verdict'] == 'ERROR'
+        assert review['issues'] == []
+        assert review['reviewer'] == 'reviewer_comprehensive'
+        assert review['summary']
+        failure = ReviewerFailure.from_review(review)
+        assert failure.kind.value == 'misattributed'
+        assert failure.detail == check.reason
+
+    def test_is_a_well_formed_review_the_aggregator_accepts(self):
+        review = _attr().misattributed_review('reviewer_comprehensive', _check(*_FOREIGN))
+        assert normalize_review(review).verdict is Verdict.ERROR
