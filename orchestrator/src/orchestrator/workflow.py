@@ -11309,10 +11309,9 @@ class TaskWorkflow:
         reviewer, so no name check can see it; the predicate in
         ``orchestrator/review_attribution.py::check_review_attribution``
         compares its cited files with *changed_files* instead.  Those are read
-        from the diff the reviewers were shown, so under DIFF_ONLY a finding
-        on main's merged-in changes counts as attributed.  A review that does
-        not parse is returned unchanged, keeping ``aggregate_reviews``'s own
-        failure surface.
+        from the diff the reviewers were shown, so a reviewer is held only to
+        the change it was given.  A review that does not parse is returned
+        unchanged, keeping ``aggregate_reviews``'s own failure surface.
         """
         try:
             payload = normalize_review(review)
