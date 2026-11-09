@@ -155,22 +155,22 @@ from orchestrator.plan_descope import (
 )
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import ruling_to_enforce
+from orchestrator.review_attribution import (
+    changed_files_from_diff,
+    check_review_attribution,
+    misattributed_review,
+)
 from orchestrator.review_inputs import gather_review_subject, review_fork_point
 from orchestrator.review_outcome import review_completed_payload
 from orchestrator.review_payload import ReviewPayloadError, normalize_review
 from orchestrator.review_suggestions.amendment_scope import (
-    location_file,
     partition_suggestions_by_delta,
-)
-from orchestrator.review_suggestions.attribution import (
-    changed_files_from_diff,
-    check_review_attribution,
-    misattributed_review,
 )
 from orchestrator.review_suggestions.curator_intake import (
     review_suggestion_submit_arguments,
 )
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
+from orchestrator.review_suggestions.location import location_file
 from orchestrator.reviewer_failure import (
     ReviewerFailure,
     classify_reviewer_exception,
@@ -11307,7 +11307,7 @@ class TaskWorkflow:
 
         Task 4980: a verdict produced for another task's change names the right
         reviewer, so no name check can see it; the predicate in
-        ``orchestrator/review_suggestions/attribution.py::check_review_attribution``
+        ``orchestrator/review_attribution.py::check_review_attribution``
         compares its cited files with *changed_files* instead.  A review that
         does not parse is returned unchanged, keeping ``aggregate_reviews``'s
         own failure surface.

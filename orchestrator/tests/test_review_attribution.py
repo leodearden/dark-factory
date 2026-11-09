@@ -20,8 +20,8 @@ from orchestrator.reviewer_failure import ReviewerFailure
 
 
 def _attr():
-    from orchestrator.review_suggestions import attribution
-    return attribution
+    from orchestrator import review_attribution
+    return review_attribution
 
 
 _MODIFY = """\
@@ -297,6 +297,10 @@ class TestCheckReviewAttribution:
         )
         check = _attr().check_review_attribution(payload, {flake})
         assert check.suspect is False
+
+    def test_a_listed_citation_cites_its_first_file(self):
+        """(q) ``a, b`` cites ``a``, so a separator never hides a changed file."""
+        assert _check('src/mine.py, gui/x.rs', 'src/mine.py; y', _FOREIGN[0]).suspect is False
 
     @pytest.mark.parametrize(
         'field_name', ['suspect', 'cited_files', 'changed_files', 'reason'],

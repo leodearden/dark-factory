@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from orchestrator.git_ops import parse_diff_added_line_ranges, parse_diff_line_ranges
 from orchestrator.review_payload import ReviewPayload
-from orchestrator.review_suggestions.amendment_scope import location_file
+from orchestrator.review_suggestions.location import location_file
 from orchestrator.reviewer_failure import ReviewerFailure, ReviewerFailureKind, error_review
 
 MIN_CITED_FILES_FOR_SUSPICION: int = 2
