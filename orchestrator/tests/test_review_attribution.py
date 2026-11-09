@@ -149,10 +149,10 @@ _FOREIGN_FILES = frozenset({
 _MINE = frozenset({'src/mine.py'})
 
 
-def _issue(location: object) -> dict:
-    """One blocking issue; ``_ABSENT`` omits the ``location`` key entirely."""
+def _issue(location: object, *, severity: str = 'blocking') -> dict:
+    """One issue; ``_ABSENT`` omits the ``location`` key entirely."""
     issue: dict = {
-        'severity': 'blocking',
+        'severity': severity,
         'category': 'bug',
         'description': 'd',
         'suggested_fix': 'f',
@@ -162,13 +162,22 @@ def _issue(location: object) -> dict:
     return issue
 
 
-def _payload(*locations: object, verdict: str = 'ISSUES_FOUND'):
+def _review_of(issues: list[dict], verdict: str = 'ISSUES_FOUND'):
     return normalize_review({
         'reviewer': 'reviewer_comprehensive',
         'verdict': verdict,
-        'issues': [_issue(loc) for loc in locations],
+        'issues': issues,
         'summary': 's',
     })
+
+
+def _payload(*locations: object, verdict: str = 'ISSUES_FOUND'):
+    return _review_of([_issue(loc) for loc in locations], verdict)
+
+
+def _mixed(*pairs: tuple[object, str]):
+    """A payload of one issue per ``(location, severity)`` pair."""
+    return _review_of([_issue(loc, severity=severity) for loc, severity in pairs])
 
 
 def _check(*locations: object, changed: Iterable[str] = _MINE, **kwargs):
@@ -258,6 +267,35 @@ class TestCheckReviewAttribution:
         """(m) three annotations of one path are ONE distinct cited file."""
         check = _check('src/x.py (alpha)', 'src/x.py (beta)', 'src/x.py (Gamma.delta)')
         assert check.cited_files == frozenset({'src/x.py'})
+        assert check.suspect is False
+
+    def test_suggestion_only_verdict_is_not_suspect(self):
+        """(n) SUGGESTION-ONLY — a verdict that gates nothing is never discarded."""
+        payload = _mixed(*((loc, 'suggestion') for loc in _FOREIGN))
+        check = _attr().check_review_attribution(payload, _MINE)
+        assert check.suspect is False
+        assert check.reason == ''
+
+    def test_one_blocking_issue_arms_the_guard_and_all_issues_are_cited(self):
+        """(o) ONE BLOCKING — suspect, and cited files are counted over ALL issues."""
+        payload = _mixed(
+            (_FOREIGN[0], 'blocking'),
+            (_FOREIGN[1], 'suggestion'),
+            (_FOREIGN[2], 'suggestion'),
+        )
+        check = _attr().check_review_attribution(payload, _MINE)
+        assert check.suspect is True
+        assert check.cited_files == _FOREIGN_FILES
+
+    def test_archived_2358_shape_is_attributed(self):
+        """(p) THE ARCHIVED 2358 SHAPE — annotated citations of the changed file."""
+        flake = 'orchestrator/src/orchestrator/chronic_flake.py'
+        payload = _mixed(
+            (f'{flake} (_has_open_dedup_match)', 'blocking'),
+            (f'{flake} (FilingLedger.should_file)', 'suggestion'),
+            (f'{flake} (compute_chronic_flakes / read_flaky_ledger)', 'suggestion'),
+        )
+        check = _attr().check_review_attribution(payload, {flake})
         assert check.suspect is False
 
     @pytest.mark.parametrize(

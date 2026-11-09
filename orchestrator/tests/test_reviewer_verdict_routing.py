@@ -963,6 +963,11 @@ def _blocking_issues_at(locations: list[str]) -> list[dict]:
     } for location in locations]
 
 
+def _suggestion_issues_at(locations: list[str]) -> list[dict]:
+    """One schema-shaped SUGGESTION issue per location."""
+    return [{**issue, 'severity': 'suggestion'} for issue in _blocking_issues_at(locations)]
+
+
 def _misattribution_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [
         r for r in caplog.records
@@ -1102,6 +1107,24 @@ class TestReviewMisattributionGuard:
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
             await f.wf._review()
 
+        assert _misattribution_records(caplog) == []
+
+    async def test_suggestion_only_foreign_verdict_is_mirrored_verbatim(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """(g) a verdict that gates nothing is never discarded; (a) is its control."""
+        issues = _suggestion_issues_at(_FOREIGN)
+        f, _ = self._setup(tmp_path, monkeypatch, issues=issues)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            aggregation = await f.wf._review()
+
+        mirror = self._mirror(f)
+        assert mirror['verdict'] == 'ISSUES_FOUND'
+        assert mirror['issues'] == issues
+        assert aggregation.reviewer_errors == []
+        assert aggregation.has_blocking_issues is False
         assert _misattribution_records(caplog) == []
 
 
