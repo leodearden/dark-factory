@@ -158,6 +158,10 @@ from orchestrator.recut_ruling import ruling_to_enforce
 from orchestrator.review_inputs import gather_review_subject, review_fork_point
 from orchestrator.review_outcome import review_completed_payload
 from orchestrator.review_payload import ReviewPayloadError, normalize_review
+from orchestrator.review_suggestions.amendment_scope import (
+    location_file,
+    partition_suggestions_by_delta,
+)
 from orchestrator.review_suggestions.attribution import (
     changed_files_from_diff,
     check_review_attribution,
@@ -10993,10 +10997,6 @@ class TaskWorkflow:
         real reviewer findings (loud-over-silent).
         """
         assert self.worktree is not None
-        from orchestrator.review_suggestions.amendment_scope import (
-            partition_suggestions_by_delta,
-        )
-
         delta_ranges = await self.git_ops.get_new_side_changed_line_ranges(
             self.worktree, ctx.pre_amendment_head,
         )
@@ -11666,11 +11666,7 @@ class TaskWorkflow:
         depth = self.config.lock_depth
         in_scope: list[dict] = []
         for s in suggestions:
-            location = (s.get('location') or '').strip()
-            if not location:
-                continue
-            # Location format is 'src/foo.py:42' — strip the line number
-            file_path = location.split(':', 1)[0].strip()
+            file_path = location_file(s.get('location'))
             if not file_path:
                 continue
             module_key = normalize_lock(file_path, depth)

@@ -10,37 +10,42 @@ suggestions stay in the verdict; out-of-delta suggestions are routed to the
 curator by the caller instead of re-arming the amendment loop.
 
 Sibling of :mod:`orchestrator.review_suggestions.dedup`.  Pure functions —
-no git invocation, no workflow state.  The location-parse convention mirrors
-``TaskWorkflow._suggestions_in_scope`` (``(location or '').strip()`` then
-split on ``':'``); :func:`location_file` is the shared seam for a
-location's file part, which other modules reuse.  The range-membership check
+no git invocation, no workflow state.  :func:`location_file` is the one
+home of the convention for a location's file part;
+``TaskWorkflow._suggestions_in_scope`` and
+:mod:`orchestrator.review_suggestions.attribution` call it.  The range-membership check
 reuses the closed-interval overlap idea from
 ``workflow._line_ranges_stackable`` (``s1 <= e2 and s2 <= e1``).
 """
 
 from __future__ import annotations
 
+import re
+
+_PATH_TOKEN = re.compile(r'[^\s(]+')
+
 
 def _split_location(location: object) -> tuple[str, str | None] | None:
     """Split a reviewer ``location`` at its first ``:`` into ``(file, rest)``.
 
     ``rest`` is ``None`` when the location has no ``:`` at all.  ``None`` for
-    a non-str location or an empty file part.  Never raises.
+    a non-str location or a file part with no leading path token.  Never raises.
     """
     if not isinstance(location, str):
         return None
     file_part, colon, rest = location.strip().partition(':')
-    file_path = file_part.strip()
-    if not file_path:
+    match = _PATH_TOKEN.match(file_part.strip())
+    if match is None:
         return None
-    return (file_path, rest if colon else None)
+    return (match.group(0), rest if colon else None)
 
 
 def location_file(location: object) -> str | None:
     """Return the FILE part of a reviewer ``location``, or ``None``.
 
-    Everything before the first ``:``, so ``file:line``, ``file:start-end``
-    and ``path::symbol`` all name their file.  ``None`` for a non-str, empty
+    The leading path token before the first ``:``, so ``file:line``,
+    ``file:start-end`` and ``path::symbol`` all name their file, and a
+    trailing `` (symbol)`` annotation is dropped.  ``None`` for a non-str, empty
     or whitespace-only location, or an empty file part (``":"``, ``":42"``).
     Never raises.
     """
