@@ -167,27 +167,29 @@ class TestContextCompleteDispatch:
         assert subject.plan_absent_reason
 
 
+def _review_citing(f: _Fixture, monkeypatch: pytest.MonkeyPatch, issues: list[dict]) -> None:
+    monkeypatch.setattr(
+        f.wf, '_invoke',
+        AsyncMock(side_effect=_invoke_writes_review_verdict(
+            f, verdict='ISSUES_FOUND', issues=issues,
+        )),
+    )
+
+
 @pytest.mark.asyncio
 class TestContextCompleteAttributionGuard:
-    """The misattribution guard's basis is the branch's own change (task 4980).
+    """Under CONTEXT_COMPLETE the misattribution guard's basis is the branch's own change (task 4980).
 
     ``m1.py`` changed on main and was merged in, so it is outside the
-    fork-point diff; only ``a.py`` is this task's change.
+    fork-point diff the reviewer is shown; only ``a.py`` is this task's
+    change.  ``TestDiffOnlyAttributionGuard`` is the contrast.
     """
-
-    def _review_citing(self, f: _Fixture, monkeypatch: pytest.MonkeyPatch, issues: list[dict]):
-        monkeypatch.setattr(
-            f.wf, '_invoke',
-            AsyncMock(side_effect=_invoke_writes_review_verdict(
-                f, verdict='ISSUES_FOUND', issues=issues,
-            )),
-        )
 
     async def test_findings_on_main_s_merged_in_change_are_misattributed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         f, _ = _setup(tmp_path, ReviewBriefing.CONTEXT_COMPLETE, monkeypatch)
-        self._review_citing(f, monkeypatch, _blocking_issues_at(['m1.py:1', 'crates/x/src/lib.rs:3']))
+        _review_citing(f, monkeypatch, _blocking_issues_at(['m1.py:1', 'crates/x/src/lib.rs:3']))
 
         await f.wf._review()
 
@@ -198,13 +200,59 @@ class TestContextCompleteAttributionGuard:
     ):
         f, _ = _setup(tmp_path, ReviewBriefing.CONTEXT_COMPLETE, monkeypatch)
         issues = _blocking_issues_at(['a.py:1', 'm1.py:1'])
-        self._review_citing(f, monkeypatch, issues)
+        _review_citing(f, monkeypatch, issues)
 
         await f.wf._review()
 
         mirror = _mirror(f)
         assert mirror['verdict'] == 'ISSUES_FOUND'
         assert mirror['issues'] == issues
+
+
+def _stored_base_diff(f: _Fixture) -> str:
+    """``git diff <creation-time base>...HEAD``: what DIFF_ONLY reviews in the 5695 shape."""
+    assert f.wf.worktree is not None
+    base = _git(f.wf.worktree, 'rev-list', '--max-parents=0', 'HEAD')
+    return _git(f.wf.worktree, 'diff', f'{base}...HEAD')
+
+
+@pytest.mark.asyncio
+class TestDiffOnlyAttributionGuard:
+    """Under DIFF_ONLY the guard's basis is the stored-base diff the reviewer is shown.
+
+    In the 5695 shape that diff also carries main's merged-in ``m1.py``, so a
+    finding there is attributed here, though not under CONTEXT_COMPLETE.  A
+    reviewer is held only to the change it was given; narrowing the basis
+    would block a genuine review of what it was shown.
+    """
+
+    def _setup_on_the_stored_base_diff(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Fixture:
+        f, _ = _setup(tmp_path, ReviewBriefing.DIFF_ONLY, monkeypatch)
+        f.wf.git_ops.get_diff_from_base = AsyncMock(return_value=_stored_base_diff(f))
+        return f
+
+    async def test_findings_on_main_s_merged_in_change_are_attributed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        f = self._setup_on_the_stored_base_diff(tmp_path, monkeypatch)
+        issues = _blocking_issues_at(['m1.py:1', 'crates/x/src/lib.rs:3'])
+        _review_citing(f, monkeypatch, issues)
+
+        await f.wf._review()
+
+        mirror = _mirror(f)
+        assert mirror['verdict'] == 'ISSUES_FOUND'
+        assert mirror['issues'] == issues
+
+    async def test_findings_on_neither_change_are_misattributed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        f = self._setup_on_the_stored_base_diff(tmp_path, monkeypatch)
+        _review_citing(f, monkeypatch, _blocking_issues_at(['crates/x/src/lib.rs:3', 'crates/y/src/lib.rs:4']))
+
+        await f.wf._review()
+
+        assert _mirror(f)['failure']['kind'] == 'misattributed'
 
 
 @pytest.mark.asyncio
