@@ -83,6 +83,8 @@ def check_review_attribution(
     """Judge whether *payload*'s findings cite no file of *changed_files*.
 
     Never suspect:
+    - with no blocking issue — a suggestion-only verdict gates nothing, and
+      ``_suggestions_in_scope`` already keeps foreign suggestions out of an amendment;
     - with no changed files — there is no basis to judge against;
     - with fewer than *min_cited_files* distinct cited files — too little evidence;
     - when any cited file matches a changed one — some finding is about this change.
@@ -90,7 +92,8 @@ def check_review_attribution(
     changed = frozenset(filter(None, map(_normalize_path, changed_files)))
     cited = _cited_files(payload)
     suspect = (
-        bool(changed)
+        bool(payload.blocking_issues)
+        and bool(changed)
         and len(cited) >= min_cited_files
         and not any(_matches(path, changed) for path in cited)
     )
