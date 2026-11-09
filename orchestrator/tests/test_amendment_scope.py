@@ -10,6 +10,8 @@ review to the amendment delta — the reviewer-prompt constraint is advisory.
 
 from __future__ import annotations
 
+import pytest
+
 
 def _sugg(location: str | None, **extras) -> dict:
     """Build a suggestion dict with the fields the filter cares about.
@@ -149,6 +151,16 @@ class TestPartitionSuggestionsByDelta:
         assert in_delta == [s]
         assert out_of_delta == []
 
+    def test_parenthetical_annotation_agrees_with_location_file(self):
+        """(j) ``path (symbol)`` locations partition on ``path``, as location_file reads it."""
+        fn = _partition()
+        file_level = _sugg('src/foo.py (helper)')
+        inside = _sugg('src/foo.py (helper):15')
+        outside = _sugg('src/foo.py (helper):99')
+        in_delta, out_of_delta = fn([file_level, inside, outside], DELTA)
+        assert in_delta == [file_level, inside]
+        assert out_of_delta == [outside]
+
 
 def _location_file():
     from orchestrator.review_suggestions.amendment_scope import location_file
@@ -186,3 +198,28 @@ class TestLocationFile:
         fn = _location_file()
         for unusable in (None, 123, '', '   ', ':42', ':'):
             assert fn(unusable) is None, unusable
+
+    @pytest.mark.parametrize('location', [
+        'src/foo.py (helper)',
+        'src/foo.py(helper)',
+        'src/foo.py\t(x)',
+        'src/foo.py (helper):42',
+    ])
+    def test_parenthetical_annotation_is_not_part_of_the_file(self, location):
+        """(g) a ``path (symbol)`` citation names ``path``."""
+        assert _location_file()(location) == 'src/foo.py'
+
+    def test_slash_inside_annotation_does_not_leak_into_the_path(self):
+        """(g) the real archived form: a ``/`` inside the parenthetical."""
+        location = (
+            'orchestrator/src/orchestrator/chronic_flake.py '
+            '(compute_chronic_flakes / read_flaky_ledger)'
+        )
+        assert _location_file()(location) == (
+            'orchestrator/src/orchestrator/chronic_flake.py'
+        )
+
+    @pytest.mark.parametrize('location', ['(general)', '  (n/a)  '])
+    def test_annotation_only_location_is_none(self, location):
+        """(h) a location that is ONLY an annotation names no file."""
+        assert _location_file()(location) is None

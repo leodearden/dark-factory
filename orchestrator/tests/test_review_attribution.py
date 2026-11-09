@@ -250,6 +250,16 @@ class TestCheckReviewAttribution:
         """(j) case (e) convicts once ``min_cited_files=1``."""
         assert _check('crates/x/src/lib.rs:3', min_cited_files=1).suspect is True
 
+    def test_parenthetical_citation_matches_its_changed_file(self):
+        """(l) ``path (symbol)`` cites ``path``, so a genuine review is not suspect."""
+        assert _check('src/mine.py (helper)', _FOREIGN[0]).suspect is False
+
+    def test_annotations_on_one_file_cite_one_file(self):
+        """(m) three annotations of one path are ONE distinct cited file."""
+        check = _check('src/x.py (alpha)', 'src/x.py (beta)', 'src/x.py (Gamma.delta)')
+        assert check.cited_files == frozenset({'src/x.py'})
+        assert check.suspect is False
+
     @pytest.mark.parametrize(
         'field_name', ['suspect', 'cited_files', 'changed_files', 'reason'],
     )

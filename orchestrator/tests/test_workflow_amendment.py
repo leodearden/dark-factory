@@ -181,6 +181,18 @@ class TestSuggestionsInScope:
         s3 = _sugg('crates/reify-types/src/c.rs:3', description='third')
         assert wf._suggestions_in_scope([s1, s2, s3]) == [s1, s2, s3]
 
+    def test_parenthetical_annotation_is_not_part_of_the_lock_key(self):
+        """A ``path (symbol)`` location is scoped by ``path``, not the whole string."""
+        wf = _make_workflow(modules=['README.md'])
+        s = _sugg('README.md (setup section)')
+        assert wf._suggestions_in_scope([s]) == [s]
+
+    def test_non_str_location_excluded_without_raising(self):
+        """A reviewer-emitted non-str ``location`` names no file; it never raises."""
+        wf = _make_workflow(modules=['crates/reify-types'])
+        s = {**_sugg(None), 'location': 123}
+        assert wf._suggestions_in_scope([s]) == []
+
 
 # ---------------------------------------------------------------------------
 # task 2750: _apply_amendment_delta_scope — deterministic delta partition
