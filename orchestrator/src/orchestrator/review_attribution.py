@@ -7,7 +7,7 @@ for some other change.  Pure — no git invocation, no workflow state.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from orchestrator.git_ops import parse_diff_added_line_ranges, parse_diff_line_ranges
@@ -19,6 +19,7 @@ MIN_CITED_FILES_FOR_SUSPICION: int = 2
 
 _RENAME_TO = 'rename to '
 _REASON_SAMPLE_SIZE = 5
+_EXCERPT_CHARS = 200
 
 
 @dataclass(frozen=True)
@@ -68,10 +69,17 @@ def _matches(cited: str, changed: frozenset[str]) -> bool:
     )
 
 
-def _sample(paths: frozenset[str]) -> str:
-    shown = sorted(paths)[:_REASON_SAMPLE_SIZE]
-    hidden = len(paths) - len(shown)
-    return ', '.join(shown) + (f' (+{hidden} more)' if hidden else '')
+def _sample(items: Sequence[str], separator: str = ', ') -> str:
+    shown = items[:_REASON_SAMPLE_SIZE]
+    hidden = len(items) - len(shown)
+    return separator.join(shown) + (f' (+{hidden} more)' if hidden else '')
+
+
+def _excerpt(issue: Mapping[str, object]) -> str:
+    description = ' '.join(str(issue.get('description', '')).split())
+    if len(description) > _EXCERPT_CHARS:
+        description = description[:_EXCERPT_CHARS - 1] + '…'
+    return f'{issue.get("location")}: {description}'
 
 
 def check_review_attribution(
@@ -99,17 +107,28 @@ def check_review_attribution(
     )
     reason = (
         f'{len(cited)} cited file(s), none among the {len(changed)} changed; '
-        f'cited: {_sample(cited)}; changed: {_sample(changed)}'
+        f'cited: {_sample(sorted(cited))}; changed: {_sample(sorted(changed))}'
         if suspect else ''
     )
     return AttributionCheck(suspect, cited, changed, reason)
 
 
-def misattributed_review(role_name: str, check: AttributionCheck) -> dict:
-    """The ERROR review that replaces a suspect verdict, carrying *check*'s evidence."""
+def misattributed_review(
+    role_name: str, payload: ReviewPayload, check: AttributionCheck,
+) -> dict:
+    """The ERROR review that replaces suspect *payload*, carrying *check*'s evidence.
+
+    The failure detail also excerpts *payload*'s blocking findings, so the
+    escalation that blocks the task shows what the reviewer said.
+    """
+    blocking = payload.blocking_issues
+    detail = (
+        f'{check.reason}; discarded {len(blocking)} blocking finding(s): '
+        f'{_sample([_excerpt(issue) for issue in blocking], separator=" | ")}'
+    )
     return error_review(
         role_name,
-        ReviewerFailure(ReviewerFailureKind.MISATTRIBUTED, check.reason),
+        ReviewerFailure(ReviewerFailureKind.MISATTRIBUTED, detail),
         summary=(
             'Verdict discarded: it cites no file this change touches '
             f'(suspected cross-task misattribution). {check.reason}'

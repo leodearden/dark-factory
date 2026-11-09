@@ -11331,7 +11331,7 @@ class TaskWorkflow:
                 'changed_file_count': len(check.changed_files),
             },
         )
-        return misattributed_review(role.name, check)
+        return misattributed_review(role.name, payload, check)
 
     async def _context_complete_review_subject(self) -> ReviewSubject:
         """The context-complete reviewer's inputs, from the worktree at a fresh fork point.

@@ -16,7 +16,7 @@ from collections.abc import Iterable
 import pytest
 
 from orchestrator.review_payload import Verdict, normalize_review
-from orchestrator.reviewer_failure import ReviewerFailure
+from orchestrator.reviewer_failure import ReviewerFailure, ReviewerFailureKind
 
 
 def _attr():
@@ -314,20 +314,57 @@ class TestCheckReviewAttribution:
             setattr(check, field_name, None)
 
 
+def _discarded(payload) -> dict:
+    check = _attr().check_review_attribution(payload, _MINE)
+    assert check.suspect
+    return _attr().misattributed_review('reviewer_comprehensive', payload, check)
+
+
+def _described(location: str, description: str, severity: str = 'blocking') -> dict:
+    return {**_issue(location, severity=severity), 'description': description}
+
+
 class TestMisattributedReview:
-    """misattributed_review(role_name, check) — the ERROR review substituted."""
+    """misattributed_review(role_name, payload, check) — the ERROR review substituted."""
 
     def test_is_a_typed_error_review_carrying_the_evidence(self):
-        check = _check(*_FOREIGN)
-        review = _attr().misattributed_review('reviewer_comprehensive', check)
+        payload = _payload(*_FOREIGN)
+        check = _attr().check_review_attribution(payload, _MINE)
+        review = _attr().misattributed_review('reviewer_comprehensive', payload, check)
         assert review['verdict'] == 'ERROR'
         assert review['issues'] == []
         assert review['reviewer'] == 'reviewer_comprehensive'
         assert review['summary']
         failure = ReviewerFailure.from_review(review)
-        assert failure.kind.value == 'misattributed'
-        assert failure.detail == check.reason
+        assert failure.kind is ReviewerFailureKind.MISATTRIBUTED
+        assert failure.detail.startswith(check.reason)
 
     def test_is_a_well_formed_review_the_aggregator_accepts(self):
-        review = _attr().misattributed_review('reviewer_comprehensive', _check(*_FOREIGN))
+        review = _discarded(_payload(*_FOREIGN))
         assert normalize_review(review).verdict is Verdict.ERROR
+
+    def test_detail_excerpts_every_discarded_blocking_finding(self):
+        """The block's escalation shows what the reviewer said, so a steward can overrule it."""
+        payload = _review_of([
+            _described(_FOREIGN[0], 'unbounded\nretry loop'),
+            _described(_FOREIGN[1], 'missing lock'),
+            _described(_FOREIGN[2], 'a style nit', severity='suggestion'),
+        ])
+        detail = ReviewerFailure.from_review(_discarded(payload)).detail
+        assert 'discarded 2 blocking finding(s)' in detail
+        assert f'{_FOREIGN[0]}: unbounded retry loop' in detail
+        assert f'{_FOREIGN[1]}: missing lock' in detail
+        assert 'a style nit' not in detail
+        assert '\n' not in detail
+
+    def test_detail_bounds_each_excerpt_and_the_finding_count(self):
+        payload = _review_of(
+            [_described(_FOREIGN[0], 'x' * 1000)]
+            + [_described(_FOREIGN[1], f'finding {n}') for n in range(6)],
+        )
+        detail = ReviewerFailure.from_review(_discarded(payload)).detail
+        assert 'x' * 199 + '…' in detail
+        assert 'x' * 200 not in detail
+        assert 'finding 3' in detail
+        assert 'finding 4' not in detail
+        assert '(+2 more)' in detail

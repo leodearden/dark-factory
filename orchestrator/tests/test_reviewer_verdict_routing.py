@@ -1023,7 +1023,9 @@ class TestReviewMisattributionGuard:
         assert aggregation.reviewer_errors == ['reviewer_comprehensive']
         assert aggregation.has_blocking_issues is False
         assert aggregation.blocking_issues == []
-        assert triage_reviewer_errors(aggregation.errored_reviews).requeue is False
+        triage = triage_reviewer_errors(aggregation.errored_reviews)
+        assert triage.requeue is False
+        assert all(f'blocking at {location}' in triage.detail for location in _FOREIGN)
         assert invoke.call_count == 1
 
     async def test_verdict_citing_the_change_is_mirrored_verbatim(
