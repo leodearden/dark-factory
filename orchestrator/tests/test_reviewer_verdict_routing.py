@@ -714,6 +714,24 @@ class TestExceptionPathSalvage:
             await f.wf._run_reviewer(REVIEWER_COMPREHENSIVE, 'diff')
 
 
+def _review_workflow(tmp_path: Path, *, retries: int = 2, diff: str = 'diff'):
+    """A fixture ready to drive ``_review``, whose diff sources both return *diff*."""
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+    f.wf.briefing.build_reviewer_prompt = AsyncMock(return_value='prompt')
+    f.wf.git_ops.get_diff_from_base = AsyncMock(return_value=diff)
+    f.wf.git_ops.get_diff_from_main = AsyncMock(return_value=diff)
+    f.wf.config.reviewer_stagger_secs = 0
+    f.wf.config.max_reviewer_retries = retries
+    return f
+
+
+def _mirror(f) -> dict:
+    """The ``reviews/reviewer_comprehensive.json`` mirror ``aggregate_reviews`` reads."""
+    return json.loads(
+        (f.artifacts.root / 'reviews' / 'reviewer_comprehensive.json').read_text(),
+    )
+
+
 @pytest.mark.asyncio
 class TestReviewMirrorCarriesSalvagedVerdict:
     """``_review``'s ``reviews/<role>.json`` mirror — the esc-5777-7 surface.
@@ -728,25 +746,11 @@ class TestReviewMirrorCarriesSalvagedVerdict:
     drive the whole panel through one role.)
     """
 
-    def _setup(self, tmp_path: Path, *, retries: int = 2):
-        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
-        f.wf.briefing.build_reviewer_prompt = AsyncMock(return_value='prompt')
-        f.wf.git_ops.get_diff_from_base = AsyncMock(return_value='diff')
-        f.wf.git_ops.get_diff_from_main = AsyncMock(return_value='diff')
-        f.wf.config.reviewer_stagger_secs = 0
-        f.wf.config.max_reviewer_retries = retries
-        return f
-
-    def _mirror(self, f) -> dict:
-        return json.loads(
-            (f.artifacts.root / 'reviews' / 'reviewer_comprehensive.json').read_text(),
-        )
-
     async def test_mirror_carries_verdict_salvaged_from_exception(
         self, tmp_path: Path,
     ):
         """An exception after the verdict was written must not blank the mirror."""
-        f = self._setup(tmp_path)
+        f = _review_workflow(tmp_path)
         issues = _suggestion_issues(6)
         f.wf._invoke = AsyncMock(  # type: ignore[method-assign]
             side_effect=_invoke_writes_then_raises(
@@ -757,7 +761,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
 
         aggregation = await f.wf._review()
 
-        mirror = self._mirror(f)
+        mirror = _mirror(f)
         assert mirror['verdict'] == 'ISSUES_FOUND'
         assert mirror['issues'] == issues
         assert mirror['reviewer'] == 'reviewer_comprehensive'
@@ -773,7 +777,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
         """Regression pin for ``b4fe7171d3``: the non-exception salvage
         (success=False, verdict written, no raise) already reaches the mirror.
         """
-        f = self._setup(tmp_path)
+        f = _review_workflow(tmp_path)
         issues = _suggestion_issues(6)
         f.wf._invoke = AsyncMock(  # type: ignore[method-assign]
             side_effect=_invoke_writes_review_verdict(
@@ -784,7 +788,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
 
         aggregation = await f.wf._review()
 
-        mirror = self._mirror(f)
+        mirror = _mirror(f)
         assert mirror['verdict'] == 'ISSUES_FOUND'
         assert mirror['issues'] == issues
         assert f.wf._invoke.call_count == 1
@@ -794,7 +798,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
         """Fail-safe intact: an exception with no verdict on disk still
         retries and still lands the synthesized ERROR mirror.
         """
-        f = self._setup(tmp_path, retries=2)
+        f = _review_workflow(tmp_path, retries=2)
         f.wf._invoke = AsyncMock(  # type: ignore[method-assign]
             side_effect=_invoke_writes_then_raises(
                 f, RuntimeError('died before deciding'), verdict=None,
@@ -803,7 +807,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
 
         aggregation = await f.wf._review()
 
-        mirror = self._mirror(f)
+        mirror = _mirror(f)
         assert mirror['verdict'] == 'ERROR'
         assert mirror['issues'] == []
         assert mirror['summary'].startswith('Reviewer exception:')
@@ -813,7 +817,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
     async def test_server_error_skips_the_retry_burn(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
-        f = self._setup(tmp_path, retries=2)
+        f = _review_workflow(tmp_path, retries=2)
         invoke = AsyncMock(
             return_value=AgentResult(
                 success=False, output='API Error: 529', api_error_status=529,
@@ -823,7 +827,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
 
         aggregation = await f.wf._review()
 
-        mirror = self._mirror(f)
+        mirror = _mirror(f)
         assert invoke.call_count == 1
         assert mirror['verdict'] == 'ERROR'
         assert mirror['failure']['kind'] == 'server_error'
@@ -834,7 +838,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        f = self._setup(tmp_path, retries=2)
+        f = _review_workflow(tmp_path, retries=2)
         invoke = AsyncMock(
             return_value=AgentResult(
                 success=False, output='API Error: 529', api_error_status=529,
@@ -845,13 +849,13 @@ class TestReviewMirrorCarriesSalvagedVerdict:
         with caplog.at_level(logging.INFO, logger='orchestrator.workflow'):
             await f.wf._review()
 
-        label = ReviewerFailure.from_review(self._mirror(f)).label
+        label = ReviewerFailure.from_review(_mirror(f)).label
         assert f'reviewer_comprehensive ({label})' in caplog.text
 
     async def test_zero_work_keeps_its_free_in_phase_retries(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
-        f = self._setup(tmp_path, retries=2)
+        f = _review_workflow(tmp_path, retries=2)
         invoke = AsyncMock(
             return_value=AgentResult(
                 success=False,
@@ -865,12 +869,12 @@ class TestReviewMirrorCarriesSalvagedVerdict:
         await f.wf._review()
 
         assert invoke.call_count == 3  # initial + 2 retries
-        assert self._mirror(f)['failure']['kind'] == 'zero_work'
+        assert _mirror(f)['failure']['kind'] == 'zero_work'
 
     async def test_persistent_exception_records_its_cause(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
-        f = self._setup(tmp_path, retries=2)
+        f = _review_workflow(tmp_path, retries=2)
         invoke = AsyncMock(
             side_effect=_invoke_writes_then_raises(
                 f, RuntimeError('died before deciding'), verdict=None,
@@ -881,7 +885,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
         await f.wf._review()
 
         assert invoke.call_count == 3  # initial + 2 retries
-        assert self._mirror(f)['failure']['kind'] == 'exception'
+        assert _mirror(f)['failure']['kind'] == 'exception'
 
     @pytest.mark.parametrize('path', ['exception', 'failed_invocation'])
     async def test_salvaged_blocking_issues_reach_the_gate(
@@ -902,7 +906,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
         Both salvage routes are pinned: the exception path added by this
         task, and ``b4fe7171d3``'s failed-but-not-timed-out gate.
         """
-        f = self._setup(tmp_path)
+        f = _review_workflow(tmp_path)
         issues = _blocking_issues(2) + _suggestion_issues(1)
         if path == 'exception':
             side_effect = _invoke_writes_then_raises(
@@ -918,7 +922,7 @@ class TestReviewMirrorCarriesSalvagedVerdict:
 
         aggregation = await f.wf._review()
 
-        assert self._mirror(f)['issues'] == issues
+        assert _mirror(f)['issues'] == issues
         assert aggregation.has_blocking_issues is True
         assert [i['description'] for i in aggregation.blocking_issues] == [
             'blocking 0', 'blocking 1',
@@ -985,25 +989,14 @@ class TestReviewMisattributionGuard:
 
     def _setup(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
-        issues: list[dict], verdict: str = 'ISSUES_FOUND',
-        base_diff: str = _MINE_DIFF, main_diff: str = _MINE_DIFF,
+        issues: list[dict], verdict: str = 'ISSUES_FOUND', diff: str = _MINE_DIFF,
     ):
-        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
-        f.wf.briefing.build_reviewer_prompt = AsyncMock(return_value='prompt')
-        f.wf.git_ops.get_diff_from_base = AsyncMock(return_value=base_diff)
-        f.wf.git_ops.get_diff_from_main = AsyncMock(return_value=main_diff)
-        f.wf.config.reviewer_stagger_secs = 0
-        f.wf.config.max_reviewer_retries = 2
+        f = _review_workflow(tmp_path, diff=diff)
         invoke = AsyncMock(side_effect=_invoke_writes_review_verdict(
             f, verdict=verdict, issues=issues, summary='Findings.',
         ))
         monkeypatch.setattr(f.wf, '_invoke', invoke)
         return f, invoke
-
-    def _mirror(self, f) -> dict:
-        return json.loads(
-            (f.artifacts.root / 'reviews' / 'reviewer_comprehensive.json').read_text(),
-        )
 
     async def test_verdict_citing_no_changed_file_is_a_misattributed_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1013,7 +1006,7 @@ class TestReviewMisattributionGuard:
 
         aggregation = await f.wf._review()
 
-        mirror = self._mirror(f)
+        mirror = _mirror(f)
         assert mirror['verdict'] == 'ERROR'
         assert mirror['issues'] == []
         assert mirror['reviewer'] == 'reviewer_comprehensive'
@@ -1037,7 +1030,7 @@ class TestReviewMisattributionGuard:
 
         aggregation = await f.wf._review()
 
-        mirror = self._mirror(f)
+        mirror = _mirror(f)
         assert mirror['verdict'] == 'ISSUES_FOUND'
         assert mirror['issues'] == issues
         assert aggregation.reviewer_errors == []
@@ -1048,13 +1041,11 @@ class TestReviewMisattributionGuard:
     ):
         """(c) NO BASIS — with no changed files the guard fails open."""
         issues = _blocking_issues_at(_FOREIGN)
-        f, _ = self._setup(
-            tmp_path, monkeypatch, issues=issues, base_diff='', main_diff='',
-        )
+        f, _ = self._setup(tmp_path, monkeypatch, issues=issues, diff='')
 
         aggregation = await f.wf._review()
 
-        assert self._mirror(f)['issues'] == issues
+        assert _mirror(f)['issues'] == issues
         assert aggregation.reviewer_errors == []
 
     async def test_pass_is_untouched(
@@ -1065,21 +1056,20 @@ class TestReviewMisattributionGuard:
 
         aggregation = await f.wf._review()
 
-        assert self._mirror(f)['verdict'] == 'PASS'
+        assert _mirror(f)['verdict'] == 'PASS'
         assert aggregation.reviewer_errors == []
 
     async def test_main_diff_source_is_a_basis_too(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         """(e) with no stored base, the diff from main is the basis."""
-        f, _ = self._setup(
-            tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN), base_diff='',
-        )
+        f, _ = self._setup(tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN))
+        f.wf.git_ops.get_diff_from_base = AsyncMock(return_value='')
         monkeypatch.setattr(f.artifacts, 'read_base_commit', lambda: None)
 
         await f.wf._review()
 
-        assert self._mirror(f)['failure']['kind'] == 'misattributed'
+        assert _mirror(f)['failure']['kind'] == 'misattributed'
 
     async def test_a_discarded_verdict_emits_one_structured_fact(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1122,7 +1112,7 @@ class TestReviewMisattributionGuard:
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
             aggregation = await f.wf._review()
 
-        mirror = self._mirror(f)
+        mirror = _mirror(f)
         assert mirror['verdict'] == 'ISSUES_FOUND'
         assert mirror['issues'] == issues
         assert aggregation.reviewer_errors == []

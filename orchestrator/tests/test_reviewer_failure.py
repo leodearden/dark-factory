@@ -135,7 +135,7 @@ def test_exception_names_its_type_and_message():
 
 class TestKindPolicy:
     REQUEUE_ELIGIBLE = {ReviewerFailureKind.SERVER_ERROR, ReviewerFailureKind.ZERO_WORK}
-    SKIPS_IN_PHASE_RETRY = frozenset({'server_error', 'misattributed'})
+    SKIPS_IN_PHASE_RETRY = {ReviewerFailureKind.SERVER_ERROR, ReviewerFailureKind.MISATTRIBUTED}
 
     @pytest.mark.parametrize('kind', list(ReviewerFailureKind))
     def test_requeue_eligible_only_for_transient_kinds(self, kind: ReviewerFailureKind):
@@ -145,11 +145,10 @@ class TestKindPolicy:
     @pytest.mark.parametrize('kind', list(ReviewerFailureKind))
     def test_in_phase_retry_skipped_only_for_listed_kinds(self, kind: ReviewerFailureKind):
         failure = ReviewerFailure(kind, 'd')
-        assert failure.retry_in_phase is (kind.value not in self.SKIPS_IN_PHASE_RETRY)
+        assert failure.retry_in_phase is (kind not in self.SKIPS_IN_PHASE_RETRY)
 
     def test_misattributed_blocks_and_never_retries_in_phase(self):
-        kind = ReviewerFailureKind('misattributed')
-        failure = ReviewerFailure(kind, 'd')
+        failure = ReviewerFailure(ReviewerFailureKind.MISATTRIBUTED, 'd')
         assert failure.requeue_eligible is False
         assert failure.retry_in_phase is False
         assert not should_retry_reviewer(error_review(ROLE, failure, summary='s'))
@@ -313,7 +312,7 @@ class TestTriageBlocks:
 
     def test_misattributed_triage_blocks_and_carries_the_evidence(self):
         failure = ReviewerFailure(
-            ReviewerFailureKind('misattributed'), 'cited: crates/a.rs; changed: src/mine.py',
+            ReviewerFailureKind.MISATTRIBUTED, 'cited: crates/a.rs; changed: src/mine.py',
         )
         triage = triage_reviewer_errors({ROLE: error_review(ROLE, failure, summary='s')})
         assert not triage.requeue

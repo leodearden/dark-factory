@@ -9,7 +9,6 @@ incumbent keeps today's stored-base diff.
 
 from __future__ import annotations
 
-import json
 import logging
 import subprocess
 from pathlib import Path
@@ -17,7 +16,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _workflow_helpers import FakeBriefing, _Fixture, _make
-from test_reviewer_verdict_routing import _invoke_writes_review_verdict
+from test_reviewer_verdict_routing import (
+    _blocking_issues_at,
+    _invoke_writes_review_verdict,
+    _mirror,
+)
 
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewConvention, ReviewSubject
 from orchestrator.agents.roles import reviewers_for
@@ -100,10 +103,6 @@ def _setup(
     return f, _Spied(f, monkeypatch)
 
 
-def _mirror(f: _Fixture) -> dict:
-    return json.loads((f.artifacts.root / 'reviews' / 'reviewer_comprehensive.json').read_text())
-
-
 @pytest.mark.asyncio
 class TestContextCompleteDispatch:
     async def test_the_subject_is_the_branch_s_own_change(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -168,16 +167,6 @@ class TestContextCompleteDispatch:
         assert subject.plan_absent_reason
 
 
-def _cited(*locations: str) -> list[dict]:
-    return [{
-        'severity': 'blocking',
-        'location': location,
-        'category': 'bug',
-        'description': f'blocking at {location}',
-        'suggested_fix': 'fix it',
-    } for location in locations]
-
-
 @pytest.mark.asyncio
 class TestContextCompleteAttributionGuard:
     """The misattribution guard's basis is the branch's own change (task 4980).
@@ -198,7 +187,7 @@ class TestContextCompleteAttributionGuard:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         f, _ = _setup(tmp_path, ReviewBriefing.CONTEXT_COMPLETE, monkeypatch)
-        self._review_citing(f, monkeypatch, _cited('m1.py:1', 'crates/x/src/lib.rs:3'))
+        self._review_citing(f, monkeypatch, _blocking_issues_at(['m1.py:1', 'crates/x/src/lib.rs:3']))
 
         await f.wf._review()
 
@@ -208,7 +197,7 @@ class TestContextCompleteAttributionGuard:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         f, _ = _setup(tmp_path, ReviewBriefing.CONTEXT_COMPLETE, monkeypatch)
-        issues = _cited('a.py:1', 'm1.py:1')
+        issues = _blocking_issues_at(['a.py:1', 'm1.py:1'])
         self._review_citing(f, monkeypatch, issues)
 
         await f.wf._review()
