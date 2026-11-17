@@ -36,6 +36,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _sibling_leg_fixtures import sibling_without_verdict_session
+from _uv_lock_fixture import minimal_uv_lock
 from _xdist_crash_fixtures import (
     COMPLETE_SESSION_FAILED_NODEID,
     PYTEST_Q_COMPLETE_ONE_FAILED_OUTPUT,
@@ -53,12 +54,13 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 
 
-def _make_config(tmp_path: Path) -> OrchestratorConfig:
+def _make_config(tmp_path: Path, *, test_command: str | None = None) -> OrchestratorConfig:
     """A real minimal OrchestratorConfig (never a bare MagicMock — the
     check_bare_magicmock_config lint gate). run_verification is fully patched
-    in these tests, so only project_root/git are load-bearing.
+    in these tests, so only project_root/git are load-bearing, plus the root
+    *test_command* where given, which outranks the operational yaml's.
     """
-    return OrchestratorConfig(
+    config = OrchestratorConfig(
         project_root=tmp_path,
         max_concurrent_tasks=1,
         git=GitConfig(
@@ -68,6 +70,7 @@ def _make_config(tmp_path: Path) -> OrchestratorConfig:
             worktree_dir='.worktrees',
         ),
     )
+    return config if test_command is None else config.model_copy(update={'test_command': test_command})
 
 
 def _materialize(worktree: Path, *relpaths: str) -> None:
@@ -2727,21 +2730,6 @@ SC_ROOT_TEST_COMMAND = "uv run --locked --extra dev --extra web pytest -m 'not s
 SI_ROOT_TEST_COMMAND = 'uv run pytest'
 
 
-def _root_config(tmp_path: Path, test_command: str) -> OrchestratorConfig:
-    """``_make_config`` with its own root test_command, which outranks the operational yaml's."""
-    return OrchestratorConfig(
-        project_root=tmp_path,
-        max_concurrent_tasks=1,
-        git=GitConfig(
-            main_branch='main',
-            branch_prefix='task/',
-            remote='origin',
-            worktree_dir='.worktrees',
-        ),
-        test_command=test_command,
-    )
-
-
 def _root_rerun_verdict(
     tmp_path: Path,
     config: OrchestratorConfig,
@@ -2810,7 +2798,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
 
         _materialize(tmp_path, 'tests/test_a.py')
 
-        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, root_command), [])
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=root_command), [])
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         assert s.test_ids == ROOT_FAILED_IDS, s.test_ids
@@ -2825,7 +2813,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
         _materialize(tmp_path, 'tests/test_a.py')
 
         s, rv = _root_rerun_verdict(
-            tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [], rerun_passes=False,
+            tmp_path, _make_config(tmp_path, test_command=SCP_ROOT_TEST_COMMAND), [], rerun_passes=False,
         )
 
         assert s.verdict is FlakeVerdict.fails_in_isolation, s
@@ -2839,7 +2827,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
         _materialize(tmp_path, 'tests/test_a.py')
 
         s, rv = _root_rerun_verdict(
-            tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [], call_site='main_probe',
+            tmp_path, _make_config(tmp_path, test_command=SCP_ROOT_TEST_COMMAND), [], call_site='main_probe',
         )
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
@@ -2857,18 +2845,23 @@ class TestRootFallbackRerunWithoutModuleConfigs:
         assert rv.await_count == 0, rv.await_args_list
 
     def test_a_failing_file_missing_at_the_root_stays_unmapped(self, tmp_path: Path) -> None:
-        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [])
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=SI_ROOT_TEST_COMMAND), [])
 
         self._assert_unmapped(s, rv)
 
     @pytest.mark.parametrize(
         'make_config',
         [
-            pytest.param(_make_config, id='operational-cd-chain'),
-            pytest.param(lambda p: _root_config(p, 'cd sub && uv run pytest'), id='cd-subdir'),
-            pytest.param(lambda p: _root_config(p, 'uv run --directory sub pytest tests/'), id='uv-directory'),
-            pytest.param(lambda p: _root_config(p, 'cargo test'), id='not-pytest'),
-            pytest.param(lambda p: _root_config(p, 'uv run --extra dev python -m pytest'), id='opaque-pytest'),
+            pytest.param(
+                lambda p: _make_config(
+                    p, test_command='cd shared && uv run pytest tests/ && cd ../orchestrator && uv run pytest tests/',
+                ),
+                id='cd-chain',
+            ),
+            pytest.param(lambda p: _make_config(p, test_command='cd sub && uv run pytest'), id='cd-subdir'),
+            pytest.param(lambda p: _make_config(p, test_command='uv run --directory sub pytest tests/'), id='uv-directory'),
+            pytest.param(lambda p: _make_config(p, test_command='cargo test'), id='not-pytest'),
+            pytest.param(lambda p: _make_config(p, test_command='uv run --extra dev python -m pytest'), id='opaque-pytest'),
         ],
     )
     def test_a_root_command_that_is_not_one_root_pytest_stays_unmapped(
@@ -2884,7 +2877,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
         _materialize(tmp_path, 'tests/test_a.py')
 
         s, rv = _root_rerun_verdict(
-            tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
+            tmp_path, _make_config(tmp_path, test_command=SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
         )
 
         self._assert_unmapped(s, rv)
@@ -2895,7 +2888,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
         _materialize(tmp_path, 'orchestrator/tests/test_x.py')
 
         s, rv = _root_rerun_verdict(
-            tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
+            tmp_path, _make_config(tmp_path, test_command=SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
             test_output=TEST_OUTPUT,
         )
 
@@ -2904,12 +2897,6 @@ class TestRootFallbackRerunWithoutModuleConfigs:
         rerun = rv.call_args.args[2]
         assert rerun.prefix == 'orchestrator', rerun
         assert '--project orchestrator' in (rerun.test_command or ''), rerun.test_command
-
-
-def _write_uv_lock(worktree: Path, *names: str) -> None:
-    """A minimal valid uv.lock at the worktree root listing one package per *names*."""
-    packages = ''.join(f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n' for name in names)
-    (worktree / 'uv.lock').write_text(f'version = 1\n{packages}')
 
 
 class TestRerunTimeoutFollowsThePytestTimeoutPlugin:
@@ -2932,9 +2919,9 @@ class TestRerunTimeoutFollowsThePytestTimeoutPlugin:
         from orchestrator.flake_ledger import FlakeVerdict
 
         _materialize(tmp_path, 'tests/test_a.py')
-        _write_uv_lock(tmp_path, 'pytest')
+        (tmp_path / 'uv.lock').write_text(minimal_uv_lock('pytest'))
 
-        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [])
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=SCP_ROOT_TEST_COMMAND), [])
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         tokens = self._rerun_tokens(rv)
@@ -2947,9 +2934,9 @@ class TestRerunTimeoutFollowsThePytestTimeoutPlugin:
         from orchestrator.flake_ledger import FlakeVerdict
 
         _materialize(tmp_path, 'tests/test_a.py')
-        _write_uv_lock(tmp_path, 'pytest', 'pytest-timeout')
+        (tmp_path / 'uv.lock').write_text(minimal_uv_lock('pytest', 'pytest-timeout'))
 
-        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [])
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=SCP_ROOT_TEST_COMMAND), [])
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         tokens = self._rerun_tokens(rv)
@@ -2959,7 +2946,7 @@ class TestRerunTimeoutFollowsThePytestTimeoutPlugin:
         from orchestrator.flake_ledger import FlakeVerdict
 
         _materialize(tmp_path, 'orchestrator/tests/test_x.py')
-        _write_uv_lock(tmp_path, 'pytest')
+        (tmp_path / 'uv.lock').write_text(minimal_uv_lock('pytest'))
 
         s, rv = _root_rerun_verdict(
             tmp_path, _make_config(tmp_path), [_module_config('orchestrator')], test_output=TEST_OUTPUT,
@@ -2978,7 +2965,7 @@ class TestRerunTimeoutFollowsThePytestTimeoutPlugin:
         _materialize(tmp_path, 'tests/test_a.py')
         (tmp_path / 'pyproject.toml').write_text('[tool.pytest.ini_options]\naddopts = "-p no:timeout"\n')
 
-        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [])
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=SI_ROOT_TEST_COMMAND), [])
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         assert '--timeout' not in self._rerun_tokens(rv)
