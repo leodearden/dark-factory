@@ -9,6 +9,7 @@ dict of worktree-relative paths to file text.
 from __future__ import annotations
 
 import pytest
+from _uv_lock_fixture import minimal_uv_lock
 
 from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.verify_cmd import parse_config_command
@@ -18,53 +19,66 @@ SUB_PROJECT_RERUN = 'uv run --project sub pytest sub/tests'
 ADDOPTS_BLOCK_PYPROJECT = '[tool.pytest.ini_options]\naddopts = "-p no:timeout"\n'
 
 
-def _lock(*names: str) -> str:
-    packages = ''.join(f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n' for name in names)
-    return f'version = 1\n{packages}'
-
-
 @pytest.mark.parametrize(
     ('command', 'files', 'ruled_out'),
     [
         pytest.param('pytest tests/', {}, False, id='nothing-known-keeps-injection'),
         pytest.param(
             SCOPED_RERUN,
-            {'uv.lock': _lock('pytest', 'pytest-timeout')},
+            {'uv.lock': minimal_uv_lock('pytest', 'pytest-timeout')},
             False,
             id='lock-lists-plugin',
         ),
-        pytest.param(SCOPED_RERUN, {'uv.lock': _lock('pytest')}, True, id='lock-omits-plugin'),
+        pytest.param(SCOPED_RERUN, {'uv.lock': minimal_uv_lock('pytest')}, True, id='lock-omits-plugin'),
+        pytest.param(
+            SCOPED_RERUN,
+            {'uv.lock': 'version = 1\n[[package]]\nname="pytest-timeout"\nversion = "1.0.0"\n'},
+            False,
+            id='lock-lists-plugin-in-another-spelling',
+        ),
         pytest.param(SCOPED_RERUN, {'uv.lock': '[[package]\n'}, False, id='malformed-lock'),
         pytest.param(SCOPED_RERUN, {'uv.lock': 'version = 1\n'}, False, id='lock-without-package-array'),
         pytest.param(
             SCOPED_RERUN,
-            {'uv.lock': _lock('pytest', 'pytest-timeout'), 'pyproject.toml': ADDOPTS_BLOCK_PYPROJECT},
+            {'uv.lock': minimal_uv_lock('pytest', 'pytest-timeout'), 'pyproject.toml': ADDOPTS_BLOCK_PYPROJECT},
             True,
             id='governing-addopts-block-plugin',
         ),
         pytest.param(
             'pytest -p no:timeout tests/',
-            {'uv.lock': _lock('pytest', 'pytest-timeout')},
+            {'uv.lock': minimal_uv_lock('pytest', 'pytest-timeout')},
             True,
             id='argv-blocks-plugin',
         ),
         pytest.param(
             SUB_PROJECT_RERUN,
-            {'sub/uv.lock': _lock('pytest'), 'uv.lock': _lock('pytest', 'pytest-timeout')},
+            {'sub/uv.lock': minimal_uv_lock('pytest'), 'uv.lock': minimal_uv_lock('pytest', 'pytest-timeout')},
             True,
             id='nearest-lock-from-project-dir-wins',
         ),
         pytest.param(
             SUB_PROJECT_RERUN,
-            {'uv.lock': _lock('pytest', 'pytest-timeout')},
+            {'uv.lock': minimal_uv_lock('pytest', 'pytest-timeout')},
             False,
             id='walk-reaches-root-lock',
         ),
         pytest.param(
             'uv run --directory ../x pytest',
-            {'uv.lock': _lock('pytest')},
+            {'uv.lock': minimal_uv_lock('pytest')},
             False,
             id='start-outside-root-is-unknown',
+        ),
+        pytest.param(
+            'uv run --directory a --project b pytest',
+            {'a/b/uv.lock': minimal_uv_lock('pytest'), 'uv.lock': minimal_uv_lock('pytest', 'pytest-timeout')},
+            True,
+            id='project-resolves-under-directory',
+        ),
+        pytest.param(
+            'pytest tests/',
+            {'uv.lock': minimal_uv_lock('pytest')},
+            False,
+            id='bare-pytest-ignores-the-lock',
         ),
     ],
 )

@@ -444,7 +444,8 @@ def _names_a_config_file(flag: str) -> bool:
     return flag.startswith('-c') and not flag.startswith('--')
 
 
-def _escapes_reader_root(path: str) -> bool:
+def escapes_reader_root(path: str) -> bool:
+    """True for a normalised path that is absolute or climbs above a worktree reader's root."""
     return posixpath.isabs(path) or path == '..' or path.startswith('../')
 
 
@@ -499,7 +500,7 @@ def pytest_config_path_for_command(
         return None
     cwd = posixpath.normpath(cmd.cwd_rel or '.')
     paths = [posixpath.normpath(posixpath.join(cwd, target.split('::')[0])) for target in cmd.targets]
-    if _escapes_reader_root(cwd) or any(_escapes_reader_root(path) for path in paths):
+    if escapes_reader_root(cwd) or any(escapes_reader_root(path) for path in paths):
         return None
     start_dirs = [
         posixpath.dirname(path) if worktree_reader(path) is not None else path
