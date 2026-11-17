@@ -1138,9 +1138,9 @@ def _derive_full_suite_runs(
     return runs
 
 
-# Sentinel module_prefix for the fallback (no-module_configs) branch — mirrors
-# _build_fallback_config's own '__fallback__' ModuleConfig.prefix literal.
-_FALLBACK_PREFIX = '__fallback__'
+# THE fallback module prefix: the no-module_configs branch here,
+# verify._build_fallback_config and the isolated rerun's root fallback all use it.
+FALLBACK_PREFIX = '__fallback__'
 
 
 def _fallback_pytest_targets(files: list[str]) -> list[str]:
@@ -1247,7 +1247,7 @@ def _derive_fallback_runs(
     """
     py_files = [f for f in existing_files if f.endswith('.py')]
     if not py_files:
-        return [PlannedRun(_FALLBACK_PREFIX, None, ScopeKind.SKIPPED, 'no .py files touched')]
+        return [PlannedRun(FALLBACK_PREFIX, None, ScopeKind.SKIPPED, 'no .py files touched')]
 
     lint_command = config.lint_command if config is not None else 'ruff check'
     type_check_command = config.type_check_command if config is not None else 'pyright'
@@ -1273,13 +1273,13 @@ def _derive_fallback_runs(
     if lint_command:
         lint_cmd = strip_cwd(scope_to(parse_config_command(lint_command), py_files))
         runs.append(PlannedRun(
-            _FALLBACK_PREFIX, lint_cmd, ScopeKind.FILE_SCOPED,
+            FALLBACK_PREFIX, lint_cmd, ScopeKind.FILE_SCOPED,
             'lint: file-scoped to touched file(s)',
             scoped_targets=tuple(py_files),
         ))
     else:
         runs.append(PlannedRun(
-            _FALLBACK_PREFIX, None, ScopeKind.SKIPPED, 'lint: no lint_command configured',
+            FALLBACK_PREFIX, None, ScopeKind.SKIPPED, 'lint: no lint_command configured',
         ))
 
     # -- pyright: FULL_SUITE (unscoped) when a STRUCTURAL file is present
@@ -1288,19 +1288,19 @@ def _derive_fallback_runs(
         if structural_trigger is not None:
             type_cmd = parse_config_command(type_check_command)
             runs.append(PlannedRun(
-                _FALLBACK_PREFIX, type_cmd, ScopeKind.FULL_SUITE,
+                FALLBACK_PREFIX, type_cmd, ScopeKind.FULL_SUITE,
                 f'pyright: structural file {structural_trigger} requires unscoped type check',
             ))
         else:
             type_cmd = strip_cwd(scope_to(parse_config_command(type_check_command), py_files))
             runs.append(PlannedRun(
-                _FALLBACK_PREFIX, type_cmd, ScopeKind.FILE_SCOPED,
+                FALLBACK_PREFIX, type_cmd, ScopeKind.FILE_SCOPED,
                 'pyright: file-scoped to touched file(s)',
                 scoped_targets=tuple(py_files),
             ))
     else:
         runs.append(PlannedRun(
-            _FALLBACK_PREFIX, None, ScopeKind.SKIPPED, 'pyright: no type_check_command configured',
+            FALLBACK_PREFIX, None, ScopeKind.SKIPPED, 'pyright: no type_check_command configured',
         ))
 
     # -- pytest: D1 (CONFTEST/TEST_DATA -> FULL_SUITE) reconciled against
@@ -1311,7 +1311,7 @@ def _derive_fallback_runs(
             kind_word = 'conftest touched' if conftest_trigger is not None else 'test-data module touched'
             test_cmd = parse_config_command(test_command)
             runs.append(PlannedRun(
-                _FALLBACK_PREFIX, test_cmd, ScopeKind.FULL_SUITE,
+                FALLBACK_PREFIX, test_cmd, ScopeKind.FULL_SUITE,
                 f'pytest: {kind_word} ({trigger}) — full suite required',
             ))
         elif conftest_trigger is not None:
@@ -1320,7 +1320,7 @@ def _derive_fallback_runs(
             targets = _fallback_pytest_targets(py_files)
             test_cmd = scope_to(parse_config_command('pytest'), targets)
             runs.append(PlannedRun(
-                _FALLBACK_PREFIX, test_cmd, ScopeKind.FULL_SUITE,
+                FALLBACK_PREFIX, test_cmd, ScopeKind.FULL_SUITE,
                 f'pytest: conftest touched ({conftest_trigger}) — full suite required '
                 '(directory-scoped, no configured suite)',
             ))
@@ -1329,7 +1329,7 @@ def _derive_fallback_runs(
             # to run and no conftest to anchor a directory target — an
             # explicit reasoned SKIPPED, never a silent drop.
             runs.append(PlannedRun(
-                _FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
+                FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
                 f'pytest: test-data module touched ({test_data_trigger}) — no real suite '
                 'configured (bare pytest default); skipping rather than risking rc=5 '
                 '"no tests ran" (task 1852)',
@@ -1347,20 +1347,20 @@ def _derive_fallback_runs(
             # ever run verbatim or skipped entirely.
             test_cmd = parse_config_command(test_command)
             runs.append(PlannedRun(
-                _FALLBACK_PREFIX, test_cmd, ScopeKind.FULL_SUITE,
+                FALLBACK_PREFIX, test_cmd, ScopeKind.FULL_SUITE,
                 'pytest: configured suite runs verbatim for touched test file(s) '
                 '(non-default test_command is never file-scoped)',
             ))
         else:
             test_cmd = scope_to(parse_config_command(test_command or 'pytest'), collectable_tests)
             runs.append(PlannedRun(
-                _FALLBACK_PREFIX, test_cmd, ScopeKind.FILE_SCOPED,
+                FALLBACK_PREFIX, test_cmd, ScopeKind.FILE_SCOPED,
                 'pytest: file-scoped to touched test file(s)',
                 scoped_targets=tuple(collectable_tests),
             ))
     else:
         runs.append(PlannedRun(
-            _FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
+            FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
             'pytest: no collectable test files touched — nothing to run',
         ))
 
@@ -1512,7 +1512,7 @@ def planned_run_leg(run: PlannedRun) -> Leg | None:
 
 def module_of(run: PlannedRun) -> str | None:
     """The registered module *run* belongs to; None for the fallback and TRIVIAL sentinels."""
-    if run.module_prefix in (_FALLBACK_PREFIX, ''):
+    if run.module_prefix in (FALLBACK_PREFIX, ''):
         return None
     return run.module_prefix
 

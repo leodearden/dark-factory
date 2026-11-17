@@ -4617,7 +4617,7 @@ def _build_fallback_config(
     if config is not None and config.test_command != 'pytest':
         test_cmd: str | None = config.test_command if (collectable_tests or has_conftest or has_test_data) else None
         return ModuleConfig(
-            prefix='__fallback__',
+            prefix=verify_plan.FALLBACK_PREFIX,
             lint_command=lint_cmd,
             type_check_command=type_cmd,
             test_command=test_cmd,
@@ -4672,7 +4672,7 @@ def _build_fallback_config(
             )
 
     return ModuleConfig(
-        prefix='__fallback__',
+        prefix=verify_plan.FALLBACK_PREFIX,
         lint_command=lint_cmd,
         type_check_command=type_cmd,
         test_command=test_cmd,
@@ -11151,6 +11151,70 @@ def _group_node_ids_by_subproject(
     return groups
 
 
+def _root_fallback_rerun_module(test_command: str | None) -> ModuleConfig | None:
+    """The root *test_command* as the one rerun module of a project with no module configs.
+
+    Only a command that, its uv sync flags aside, is one structured pytest run
+    from the worktree root qualifies: it prints root-relative node ids, and
+    ``_node_id_test_config`` can scope it, make it serial and bound it.
+    """
+    if not test_command:
+        return None
+    parsed = parse_config_command(peel_uv_run_sync_flags(test_command).core)
+    if parsed.tool is ToolKind.PYTEST and parsed.raw is None and parsed.cwd_rel is None:
+        return ModuleConfig(prefix=verify_plan.FALLBACK_PREFIX, test_command=test_command)
+    logger.info(
+        'isolated rerun: root test_command %r is not one pytest run from the '
+        'worktree root — no root fallback module',
+        test_command,
+    )
+    return None
+
+
+def _group_node_ids_at_root(
+    worktree: Path, prefix: str, node_ids: list[str], *, log_label: str,
+) -> dict[str, list[str]] | None:
+    """*node_ids* verbatim under *prefix* when every one's file is at the *worktree* root.
+
+    Mirrors ``_group_node_ids_by_subproject``'s contract: ``None`` means unmappable.
+    """
+    for node_id in node_ids:
+        if not (worktree / node_id.split('::', 1)[0]).exists():
+            logger.info(
+                '%s: node-id %r is not a file at the root of %s — unconfirmable',
+                log_label, node_id, worktree,
+            )
+            return None
+    return {prefix: list(node_ids)}
+
+
+def _rerun_groups(
+    worktree: Path,
+    config: 'OrchestratorConfig',
+    module_configs: list[ModuleConfig],
+    node_ids: list[str],
+    *,
+    log_label: str,
+) -> tuple[dict[str, ModuleConfig], dict[str, list[str]] | None]:
+    """The rerun modules by prefix, and *node_ids* grouped under those prefixes.
+
+    Registered *module_configs* map through ``_group_node_ids_by_subproject``;
+    with none, the root test command is the one module when
+    ``_root_fallback_rerun_module`` admits it.
+    """
+    if module_configs:
+        mc_by_prefix = {mc.prefix: mc for mc in module_configs}
+        return mc_by_prefix, _group_node_ids_by_subproject(
+            worktree, mc_by_prefix, node_ids, log_label=log_label,
+        )
+    root = _root_fallback_rerun_module(config.test_command)
+    if root is None:
+        return {}, None
+    return {root.prefix: root}, _group_node_ids_at_root(
+        worktree, root.prefix, node_ids, log_label=log_label,
+    )
+
+
 def _node_id_test_config(
     module_config: ModuleConfig,
     node_ids: Sequence[str],
@@ -12138,8 +12202,11 @@ async def confirm_isolated_rerun_verdict(
     and the sweep pre-filter use. The list -> dict conversion is
     order-preserving on a prefix-deduped list, so candidate iteration and
     first-wins ambiguity resolution are unchanged. The mapping runs over the
-    GIVEN *module_configs* + *worktree*, never re-discovered: empty
-    *module_configs* or files-not-on-disk naturally map nothing, which is an
+    GIVEN *module_configs* + *worktree*, never re-discovered. With no
+    *module_configs*, the root test_command is the one ``__fallback__``
+    subproject when it is one structured pytest run from the root
+    (``_root_fallback_rerun_module``) and every failing file is at the root.
+    Otherwise nothing maps, and files-not-on-disk map nothing either: an
     honest ``unconfirmable`` rather than a guess.
 
     ``test_ids`` carries the extracted node-ids (xdist group suffix already
@@ -12270,14 +12337,8 @@ async def confirm_isolated_rerun_verdict(
                 reason='no_recoverable_node_ids', now=now,
             )
 
-        # Map each node-id to its owning subproject over the given
-        # module_configs + the on-disk worktree, via the SHARED helper (see its
-        # docstring for the probe rules and the ambiguity WARNING).
-        # mc_by_prefix is the single source for both the helper argument and
-        # the per-group lookup below.
-        mc_by_prefix: dict[str, ModuleConfig] = {mc.prefix: mc for mc in module_configs}
-        groups = _group_node_ids_by_subproject(
-            worktree, mc_by_prefix, node_ids, log_label=policy.log_label,
+        mc_by_prefix, groups = _rerun_groups(
+            worktree, config, module_configs, node_ids, log_label=policy.log_label,
         )
         # `not groups`, NOT `is None`: BOTH sentinels must fail closed. Falling
         # into the groups.items() loop with an empty dict would exit having run
@@ -12478,8 +12539,9 @@ async def confirm_merge_verify_flake_suppressible(
     guarantee (an unexpected exception becomes ``fails_in_isolation``, which is
     "merge stays red" rather than "we could not tell").
 
-    Empty *module_configs* / files-not-on-disk (unit-test fakes) naturally map
-    nothing -> ``unconfirmable``, which suppresses nothing and so keeps existing
+    Files-not-on-disk (unit-test fakes), and empty *module_configs* under a root
+    test_command that is not one pytest run from the root, map nothing ->
+    ``unconfirmable``, which suppresses nothing and so keeps existing
     ``LocalRunner.run_merge_verify`` tests byte-identical in outcome.
     """
     return await confirm_isolated_rerun_verdict(
@@ -12556,8 +12618,8 @@ async def _main_probe_failure_is_isolated_flake(
         flavour of ``unconfirmable``: a co-occurring lint/type break on main
         (``other_leg_failed``), no recoverable node-id in
         ``main_result.test_output`` (an opaque/lint/type-only failure), a
-        node-id that maps to no discovered subproject (or *module_configs* is
-        empty), and an infra-sentinel re-run category
+        node-id that maps to no discovered subproject (nor, with *module_configs*
+        empty, to the root fallback), and an infra-sentinel re-run category
         (``INFRA_TRANSIENT_CATEGORIES`` — never trusted as confirmation) after
         ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` attempts. Any unexpected exception
         becomes ``fails_in_isolation`` inside the discriminator (INV-1: it
