@@ -329,3 +329,43 @@ def test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids(tmp_
     assert suppression.test_ids == (
         f'{GROUPED_PROBE_REL}::test_ok[1]', f'{GROUPED_PROBE_REL}::test_ok[a@b]',
     ), suppression.test_ids
+
+
+ROOT_PROBE_REL = 'tests/test_root_probe.py'
+ROOT_PROBE_NODE_ID = f'{ROOT_PROBE_REL}::test_ok'
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_merge_gate_reruns_a_module_less_projects_failure_from_the_worktree_root(tmp_path):
+    """A project with no module configs re-runs its root ``pytest``, scoped to the failure.
+
+    MEASURED RED before task 8410: ``unconfirmable``, reason
+    ``node_ids_unmapped_to_subproject``, with no re-run.
+    """
+    probe = tmp_path / ROOT_PROBE_REL
+    probe.parent.mkdir(parents=True, exist_ok=True)
+    probe.write_text('def test_ok():\n    assert True\n', encoding='utf-8')
+    config = _make_config(tmp_path).model_copy(update={'test_command': 'pytest'})
+    real_run_cmd = verify_module._run_cmd
+    seen: list[str] = []
+
+    async def spy(cmd, *args, **kwargs):
+        seen.append(cmd)
+        return await real_run_cmd(cmd, *args, **kwargs)
+
+    with patch.object(verify_module, '_run_cmd', spy):
+        suppression = asyncio.run(confirm_isolated_rerun_verdict(
+            tmp_path, config, [], _failing_result(node_id=ROOT_PROBE_NODE_ID),
+            call_site='merge_gate',
+        ))
+
+    pytest_argvs = [c for c in seen if 'pytest' in c]
+    rendered = pytest_argvs[-1] if pytest_argvs else ''
+    assert suppression.verdict is FlakeVerdict.passes_in_isolation, (
+        f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}\n'
+        f'commands seen: {seen}'
+    )
+    tokens = shlex.split(rendered)
+    assert ROOT_PROBE_NODE_ID in tokens, rendered
+    assert tokens[tokens.index('--timeout') + 1].isdigit(), rendered

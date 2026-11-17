@@ -2714,3 +2714,192 @@ class TestRegisteredModuleWithUvSyncFlagsIsRerunScoped:
         self._assert_scoped_serial_and_bounded(
             rerun, verify_module._MAIN_PROBE_CONFIRM_TIMEOUT_SECS, self._FAILED,
         )
+
+
+ROOT_FAILED_IDS = ('tests/test_a.py::test_b', 'tests/test_a.py::test_c')
+ROOT_TEST_OUTPUT = (
+    f'FAILED {ROOT_FAILED_IDS[0]}\n'
+    f'FAILED {ROOT_FAILED_IDS[1]}\n'
+    '2 failed, 40 passed in 12.00s\n'
+)
+SCP_ROOT_TEST_COMMAND = "uv run --extra dev pytest -m 'not slow' -n auto --dist loadgroup"
+SC_ROOT_TEST_COMMAND = "uv run --locked --extra dev --extra web pytest -m 'not slow' --ignore=tests/e2e"
+SI_ROOT_TEST_COMMAND = 'uv run pytest'
+
+
+def _root_config(tmp_path: Path, test_command: str) -> OrchestratorConfig:
+    """``_make_config`` with its own root test_command, which outranks the operational yaml's."""
+    return OrchestratorConfig(
+        project_root=tmp_path,
+        max_concurrent_tasks=1,
+        git=GitConfig(
+            main_branch='main',
+            branch_prefix='task/',
+            remote='origin',
+            worktree_dir='.worktrees',
+        ),
+        test_command=test_command,
+    )
+
+
+class TestRootFallbackRerunWithoutModuleConfigs:
+    """A project with no registered modules re-runs its root pytest command.
+
+    scp, sc and si register no module configs, so before task 8410 every one of
+    their failures was ``unconfirmable('node_ids_unmapped_to_subproject')``
+    without a re-run. The fallback applies only when the root command is one
+    pytest run from the worktree root and every failing file is there.
+    """
+
+    def _verdict(
+        self,
+        tmp_path: Path,
+        config: OrchestratorConfig,
+        module_configs: list[ModuleConfig],
+        *,
+        call_site: str = 'merge_gate',
+        rerun_passes: bool = True,
+        test_output: str = ROOT_TEST_OUTPUT,
+    ):
+        from orchestrator import verify as verify_module
+
+        rv = AsyncMock(return_value=_result(rerun_passes))
+        with patch.object(verify_module, 'run_verification', rv):
+            s = asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, config, module_configs,
+                    _failing_result(test_output=test_output),
+                    call_site=call_site,
+                )
+            )
+        return s, rv
+
+    @staticmethod
+    def _assert_root_rerun(rv: AsyncMock, tmp_path: Path, root_command: str, timeout_secs: int) -> None:
+        assert rv.await_count == 1, rv.await_args_list
+        assert rv.call_args.args[0] == tmp_path, rv.call_args
+        rerun = rv.call_args.args[2]
+        assert rerun.prefix == '__fallback__', rerun
+        assert rerun.test_command is not None
+        tokens = shlex.split(rerun.test_command)
+        root_tokens = shlex.split(root_command)
+        wrapper = root_tokens[: root_tokens.index('pytest') + 1]
+        assert tokens[: len(wrapper)] == wrapper, tokens
+        for node_id in ROOT_FAILED_IDS:
+            assert node_id in tokens, tokens
+        assert tokens[tokens.index('--timeout') + 1] == str(timeout_secs), tokens
+        for dropped in ('-n', 'auto', 'loadgroup', 'not slow', '--ignore=tests/e2e'):
+            assert dropped not in tokens, tokens
+        assert rerun.lint_command is None, rerun
+        assert rerun.type_check_command is None, rerun
+
+    @pytest.mark.parametrize(
+        'root_command',
+        [
+            pytest.param(SCP_ROOT_TEST_COMMAND, id='scp'),
+            pytest.param(SC_ROOT_TEST_COMMAND, id='sc'),
+            pytest.param(SI_ROOT_TEST_COMMAND, id='si'),
+        ],
+    )
+    def test_merge_gate_reruns_the_root_command_scoped_to_the_failures(
+        self, tmp_path: Path, root_command: str,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = self._verdict(tmp_path, _root_config(tmp_path, root_command), [])
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert s.test_ids == ROOT_FAILED_IDS, s.test_ids
+        assert s.unconfirmable_reason is None, s.unconfirmable_reason
+        self._assert_root_rerun(
+            rv, tmp_path, root_command, verify_module._MERGE_FLAKE_CONFIRM_TIMEOUT_SECS,
+        )
+
+    def test_a_red_root_rerun_fails_in_isolation(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = self._verdict(
+            tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [], rerun_passes=False,
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s
+        assert s.test_ids == ROOT_FAILED_IDS, s.test_ids
+        assert rv.await_count >= 1, rv.await_args_list
+
+    def test_main_probe_reruns_the_root_command_with_its_own_timeout(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = self._verdict(
+            tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [], call_site='main_probe',
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        self._assert_root_rerun(
+            rv, tmp_path, SCP_ROOT_TEST_COMMAND, verify_module._MAIN_PROBE_CONFIRM_TIMEOUT_SECS,
+        )
+
+    @staticmethod
+    def _assert_unmapped(s, rv: AsyncMock) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'node_ids_unmapped_to_subproject', s
+        assert s.test_ids == ROOT_FAILED_IDS, s.test_ids
+        assert rv.await_count == 0, rv.await_args_list
+
+    def test_a_failing_file_missing_at_the_root_stays_unmapped(self, tmp_path: Path) -> None:
+        s, rv = self._verdict(tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [])
+
+        self._assert_unmapped(s, rv)
+
+    @pytest.mark.parametrize(
+        'make_config',
+        [
+            pytest.param(_make_config, id='operational-cd-chain'),
+            pytest.param(lambda p: _root_config(p, 'cd sub && uv run pytest'), id='cd-subdir'),
+            pytest.param(lambda p: _root_config(p, 'uv run --directory sub pytest tests/'), id='uv-directory'),
+            pytest.param(lambda p: _root_config(p, 'cargo test'), id='not-pytest'),
+            pytest.param(lambda p: _root_config(p, 'uv run --extra dev python -m pytest'), id='opaque-pytest'),
+        ],
+    )
+    def test_a_root_command_that_is_not_one_root_pytest_stays_unmapped(
+        self, tmp_path: Path, make_config,
+    ) -> None:
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = self._verdict(tmp_path, make_config(tmp_path), [])
+
+        self._assert_unmapped(s, rv)
+
+    def test_registered_modules_never_fall_back_to_the_root_command(self, tmp_path: Path) -> None:
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = self._verdict(
+            tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
+        )
+
+        self._assert_unmapped(s, rv)
+
+    def test_registered_modules_map_as_before(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+
+        s, rv = self._verdict(
+            tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
+            test_output=TEST_OUTPUT,
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert rv.await_count == 1, rv.await_args_list
+        rerun = rv.call_args.args[2]
+        assert rerun.prefix == 'orchestrator', rerun
+        assert '--project orchestrator' in (rerun.test_command or ''), rerun.test_command
