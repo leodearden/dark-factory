@@ -335,13 +335,11 @@ ROOT_PROBE_REL = 'tests/test_root_probe.py'
 ROOT_PROBE_NODE_ID = f'{ROOT_PROBE_REL}::test_ok'
 
 
-@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
-@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
-def test_merge_gate_reruns_a_module_less_projects_failure_from_the_worktree_root(tmp_path):
-    """A project with no module configs re-runs its root ``pytest``, scoped to the failure.
+def _confirm_module_less_root_probe(tmp_path: Path) -> tuple[list[str], str]:
+    """Re-run a passing root probe for a project with no module configs; return its tokens and argv.
 
-    MEASURED RED before task 8410: ``unconfirmable``, reason
-    ``node_ids_unmapped_to_subproject``, with no re-run.
+    The project's root test_command is a bare ``pytest``. The verdict must be
+    ``passes_in_isolation``; its failure message names the commands seen.
     """
     probe = tmp_path / ROOT_PROBE_REL
     probe.parent.mkdir(parents=True, exist_ok=True)
@@ -368,4 +366,39 @@ def test_merge_gate_reruns_a_module_less_projects_failure_from_the_worktree_root
     )
     tokens = shlex.split(rendered)
     assert ROOT_PROBE_NODE_ID in tokens, rendered
+    return tokens, rendered
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_merge_gate_reruns_a_module_less_projects_failure_from_the_worktree_root(tmp_path):
+    """A project with no module configs re-runs its root ``pytest``, scoped to the failure.
+
+    MEASURED RED before task 8410: ``unconfirmable``, reason
+    ``node_ids_unmapped_to_subproject``, with no re-run.
+    """
+    tokens, rendered = _confirm_module_less_root_probe(tmp_path)
+
     assert tokens[tokens.index('--timeout') + 1].isdigit(), rendered
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_merge_gate_reruns_a_failure_where_pytest_timeout_is_not_loaded(tmp_path):
+    """A re-run where pytest-timeout is blocked carries no ``--timeout``.
+
+    The root addopts ``-p no:timeout`` stand in for scp's, sc's and si's
+    plugin-less venvs inside dark-factory's own: the serial form re-supplies
+    them, so the plugin really is unloaded. MEASURED RED before task 8410's
+    review fix: ``unconfirmable``, reason
+    ``rerun_command_rejected:pytest_usage_error``, from the argv
+    ``pytest -p no:xdist -o 'addopts=-p no:timeout' --timeout 300 --junitxml
+    <path> tests/test_root_probe.py::test_ok``.
+    """
+    (tmp_path / 'pyproject.toml').write_text(
+        '[tool.pytest.ini_options]\naddopts = "-p no:timeout"\n', encoding='utf-8',
+    )
+
+    tokens, rendered = _confirm_module_less_root_probe(tmp_path)
+
+    assert '--timeout' not in tokens, rendered

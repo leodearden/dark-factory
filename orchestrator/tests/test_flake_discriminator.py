@@ -2742,6 +2742,30 @@ def _root_config(tmp_path: Path, test_command: str) -> OrchestratorConfig:
     )
 
 
+def _root_rerun_verdict(
+    tmp_path: Path,
+    config: OrchestratorConfig,
+    module_configs: list[ModuleConfig],
+    *,
+    call_site: str = 'merge_gate',
+    rerun_passes: bool = True,
+    test_output: str = ROOT_TEST_OUTPUT,
+):
+    """THE discriminator's verdict with every isolated re-run patched; also returns the re-run mock."""
+    from orchestrator import verify as verify_module
+
+    rv = AsyncMock(return_value=_result(rerun_passes))
+    with patch.object(verify_module, 'run_verification', rv):
+        s = asyncio.run(
+            verify_module.confirm_isolated_rerun_verdict(
+                tmp_path, config, module_configs,
+                _failing_result(test_output=test_output),
+                call_site=call_site,
+            )
+        )
+    return s, rv
+
+
 class TestRootFallbackRerunWithoutModuleConfigs:
     """A project with no registered modules re-runs its root pytest command.
 
@@ -2750,29 +2774,6 @@ class TestRootFallbackRerunWithoutModuleConfigs:
     without a re-run. The fallback applies only when the root command is one
     pytest run from the worktree root and every failing file is there.
     """
-
-    def _verdict(
-        self,
-        tmp_path: Path,
-        config: OrchestratorConfig,
-        module_configs: list[ModuleConfig],
-        *,
-        call_site: str = 'merge_gate',
-        rerun_passes: bool = True,
-        test_output: str = ROOT_TEST_OUTPUT,
-    ):
-        from orchestrator import verify as verify_module
-
-        rv = AsyncMock(return_value=_result(rerun_passes))
-        with patch.object(verify_module, 'run_verification', rv):
-            s = asyncio.run(
-                verify_module.confirm_isolated_rerun_verdict(
-                    tmp_path, config, module_configs,
-                    _failing_result(test_output=test_output),
-                    call_site=call_site,
-                )
-            )
-        return s, rv
 
     @staticmethod
     def _assert_root_rerun(rv: AsyncMock, tmp_path: Path, root_command: str, timeout_secs: int) -> None:
@@ -2809,7 +2810,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
 
         _materialize(tmp_path, 'tests/test_a.py')
 
-        s, rv = self._verdict(tmp_path, _root_config(tmp_path, root_command), [])
+        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, root_command), [])
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         assert s.test_ids == ROOT_FAILED_IDS, s.test_ids
@@ -2823,7 +2824,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
 
         _materialize(tmp_path, 'tests/test_a.py')
 
-        s, rv = self._verdict(
+        s, rv = _root_rerun_verdict(
             tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [], rerun_passes=False,
         )
 
@@ -2837,7 +2838,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
 
         _materialize(tmp_path, 'tests/test_a.py')
 
-        s, rv = self._verdict(
+        s, rv = _root_rerun_verdict(
             tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [], call_site='main_probe',
         )
 
@@ -2856,7 +2857,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
         assert rv.await_count == 0, rv.await_args_list
 
     def test_a_failing_file_missing_at_the_root_stays_unmapped(self, tmp_path: Path) -> None:
-        s, rv = self._verdict(tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [])
+        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [])
 
         self._assert_unmapped(s, rv)
 
@@ -2875,14 +2876,14 @@ class TestRootFallbackRerunWithoutModuleConfigs:
     ) -> None:
         _materialize(tmp_path, 'tests/test_a.py')
 
-        s, rv = self._verdict(tmp_path, make_config(tmp_path), [])
+        s, rv = _root_rerun_verdict(tmp_path, make_config(tmp_path), [])
 
         self._assert_unmapped(s, rv)
 
     def test_registered_modules_never_fall_back_to_the_root_command(self, tmp_path: Path) -> None:
         _materialize(tmp_path, 'tests/test_a.py')
 
-        s, rv = self._verdict(
+        s, rv = _root_rerun_verdict(
             tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
         )
 
@@ -2893,7 +2894,7 @@ class TestRootFallbackRerunWithoutModuleConfigs:
 
         _materialize(tmp_path, 'orchestrator/tests/test_x.py')
 
-        s, rv = self._verdict(
+        s, rv = _root_rerun_verdict(
             tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
             test_output=TEST_OUTPUT,
         )
@@ -2903,3 +2904,81 @@ class TestRootFallbackRerunWithoutModuleConfigs:
         rerun = rv.call_args.args[2]
         assert rerun.prefix == 'orchestrator', rerun
         assert '--project orchestrator' in (rerun.test_command or ''), rerun.test_command
+
+
+def _write_uv_lock(worktree: Path, *names: str) -> None:
+    """A minimal valid uv.lock at the worktree root listing one package per *names*."""
+    packages = ''.join(f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n' for name in names)
+    (worktree / 'uv.lock').write_text(f'version = 1\n{packages}')
+
+
+class TestRerunTimeoutFollowsThePytestTimeoutPlugin:
+    """The confirm re-run passes ``--timeout`` only where pytest-timeout can be in play.
+
+    scp, sc and si install no pytest-timeout, so a re-run carrying ``--timeout``
+    exits rc=4 (a usage error) without running a test. The unit tests above
+    patch ``run_verification`` and the end-to-end tests run in dark-factory's
+    venv, which has the plugin, so neither could see that.
+    """
+
+    @staticmethod
+    def _rerun_tokens(rv: AsyncMock) -> list[str]:
+        assert rv.await_count == 1, rv.await_args_list
+        command = rv.call_args.args[2].test_command
+        assert command is not None
+        return shlex.split(command)
+
+    def test_a_lock_without_the_plugin_drops_the_timeout(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+        _write_uv_lock(tmp_path, 'pytest')
+
+        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [])
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        tokens = self._rerun_tokens(rv)
+        for node_id in ROOT_FAILED_IDS:
+            assert node_id in tokens, tokens
+        assert '--timeout' not in tokens, tokens
+
+    def test_a_lock_listing_the_plugin_keeps_the_timeout(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+        _write_uv_lock(tmp_path, 'pytest', 'pytest-timeout')
+
+        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, SCP_ROOT_TEST_COMMAND), [])
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        tokens = self._rerun_tokens(rv)
+        assert tokens[tokens.index('--timeout') + 1] == str(verify_module._MERGE_FLAKE_CONFIRM_TIMEOUT_SECS), tokens
+
+    def test_a_registered_module_without_the_plugin_drops_the_timeout(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        _write_uv_lock(tmp_path, 'pytest')
+
+        s, rv = _root_rerun_verdict(
+            tmp_path, _make_config(tmp_path), [_module_config('orchestrator')], test_output=TEST_OUTPUT,
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        tokens = self._rerun_tokens(rv)
+        rerun = rv.call_args.args[2]
+        assert rerun.prefix == 'orchestrator', rerun
+        assert '--project orchestrator' in (rerun.test_command or ''), rerun.test_command
+        assert '--timeout' not in tokens, tokens
+
+    def test_addopts_blocking_the_plugin_drop_the_timeout(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+        (tmp_path / 'pyproject.toml').write_text('[tool.pytest.ini_options]\naddopts = "-p no:timeout"\n')
+
+        s, rv = _root_rerun_verdict(tmp_path, _root_config(tmp_path, SI_ROOT_TEST_COMMAND), [])
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert '--timeout' not in self._rerun_tokens(rv)
