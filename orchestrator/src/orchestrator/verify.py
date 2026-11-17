@@ -62,6 +62,7 @@ from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 from orchestrator.tree_removal import remove_tree
+from orchestrator.uv_run_sync_flags import peel_uv_run_sync_flags
 from orchestrator.verify_admission_gate import (
     AdmissionGrant,
     AdmissionPlan,
@@ -11158,16 +11159,22 @@ def _node_id_test_config(
     timeout_secs: int,
 ) -> ModuleConfig:
     """The module's test leg alone, scoped to *node_ids*, serial in the confirm form
-    (``verify_cmd.py::serial_confirm_pytest``), with a per-test timeout."""
-    return replace(
-        module_config,
-        test_command=_with_pytest_timeout_str(
+    (``verify_cmd.py::serial_confirm_pytest``), with a per-test timeout; uv sync
+    flags (``uv_run_sync_flags.py``) are set aside around the rewrite and put back."""
+    test_command = module_config.test_command
+    if test_command is not None:
+        peeled = peel_uv_run_sync_flags(test_command)
+        rewritten = _with_pytest_timeout_str(
             _serial_confirm_pytest_str(
-                _scope_to_keyword(module_config.test_command, 'pytest', list(node_ids)),
+                _scope_to_keyword(peeled.core, 'pytest', list(node_ids)),
                 invocation_dir=tree,
             ),
             timeout_secs,
-        ),
+        )
+        test_command = None if rewritten is None else peeled.restore(rewritten)
+    return replace(
+        module_config,
+        test_command=test_command,
         lint_command=None,
         type_check_command=None,
     )
