@@ -2644,3 +2644,73 @@ class TestBothGatesShareOneDiscriminator:
         assert list(merge_out.test_ids) == probe_out == list(_WRAPPER_TEST_IDS), (
             merge_out, probe_out,
         )
+
+
+class TestRegisteredModuleWithUvSyncFlagsIsRerunScoped:
+    """A registered module whose test command carries uv sync flags.
+
+    ``uv run --extra ...`` parses OPAQUE, so without the sync-flag peel the
+    isolated re-run would run the module's whole xdist suite with no node id
+    and no ``--timeout``, and report a pass of it as ``passes_in_isolation``.
+    """
+
+    _MODULE = ModuleConfig(
+        prefix='pkg',
+        test_command='uv run --extra dev --directory pkg pytest tests/ -n auto',
+        lint_command=None,
+        type_check_command=None,
+    )
+    _FAILED = 'pkg/tests/test_x.py::test_y'
+
+    def _rerun_module(self, tmp_path: Path, call_site: str) -> ModuleConfig:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'pkg/tests/test_x.py')
+        rv = AsyncMock(return_value=_result(True))
+        with patch.object(verify_module, 'run_verification', rv):
+            s = asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path), [self._MODULE],
+                    _failing_result(test_output=f'FAILED {self._FAILED}\n1 failed, 3 passed in 2.00s\n'),
+                    call_site=call_site,
+                )
+            )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert rv.await_count == 1, rv.await_args_list
+        rerun = rv.call_args.args[2]
+        assert rerun.prefix == 'pkg', rerun
+        return rerun
+
+    @staticmethod
+    def _assert_scoped_serial_and_bounded(rerun: ModuleConfig, timeout_secs: int, failed: str) -> None:
+        assert rerun.test_command is not None
+        tokens = shlex.split(rerun.test_command)
+        assert tokens[:4] == ['uv', 'run', '--extra', 'dev'], tokens
+        assert 'pytest' in tokens, tokens
+        assert failed in tokens, tokens
+        timeout_at = tokens.index('--timeout')
+        assert tokens[timeout_at + 1] == str(timeout_secs), tokens
+        assert '-p no:xdist' in rerun.test_command, rerun.test_command
+        assert '-n' not in tokens and 'auto' not in tokens, tokens
+        assert rerun.lint_command is None, rerun
+        assert rerun.type_check_command is None, rerun
+
+    def test_merge_gate_rerun_is_scoped_serial_and_bounded(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+
+        rerun = self._rerun_module(tmp_path, 'merge_gate')
+
+        self._assert_scoped_serial_and_bounded(
+            rerun, verify_module._MERGE_FLAKE_CONFIRM_TIMEOUT_SECS, self._FAILED,
+        )
+
+    def test_main_probe_rerun_is_scoped_serial_and_bounded(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+
+        rerun = self._rerun_module(tmp_path, 'main_probe')
+
+        self._assert_scoped_serial_and_bounded(
+            rerun, verify_module._MAIN_PROBE_CONFIRM_TIMEOUT_SECS, self._FAILED,
+        )
