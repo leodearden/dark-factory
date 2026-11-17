@@ -59,6 +59,7 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 # flake_ledger depends only on shared.sqlite_sync_base, so there is no cycle.
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
+from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 from orchestrator.tree_removal import remove_tree
@@ -2472,7 +2473,7 @@ def _warn_serial_flags_unapplied(cmd: str, raw: str, *, flags: str) -> None:
     )
 
 
-def _with_pytest_timeout_str(cmd: str | None, secs: int) -> str | None:
+def _with_pytest_timeout_str(cmd: str | None, secs: int, *, invocation_dir: Path | None) -> str | None:
     """Inject a ``--timeout <secs>`` per-test timeout into every structured
     ``pytest`` invocation in *cmd*, via VerifyCmd.
 
@@ -2488,12 +2489,24 @@ def _with_pytest_timeout_str(cmd: str | None, secs: int) -> str | None:
     ``[tool.pytest.ini_options] timeout`` default is its own ini key, which
     addopts never carries, so neither serial form touches it and it would
     otherwise starve the isolated confirm run into a false non-suppression.
+
+    No ``--timeout`` is added where pytest-timeout is ruled out for *cmd* run
+    from *invocation_dir* (``pytest_timeout_plugin.py::pytest_timeout_ruled_out``);
+    the run is then bounded by the verify command's own wall clock. Every
+    caller must name that directory; ``None`` reads nothing, so nothing is
+    ruled out.
     """
     if cmd is None:
         return None
     parsed = parse_config_command(cmd)
     rewritten = with_pytest_timeout(parsed, secs)
     if rewritten is parsed:
+        return cmd
+    if pytest_timeout_ruled_out(parsed, _worktree_reader(invocation_dir)):
+        logger.info(
+            'Per-test timeout: --timeout omitted from %r because pytest-timeout is not in play there',
+            cmd,
+        )
         return cmd
     return render(rewritten)
 
@@ -11234,6 +11247,7 @@ def _node_id_test_config(
                 invocation_dir=tree,
             ),
             timeout_secs,
+            invocation_dir=tree,
         )
         test_command = None if rewritten is None else peeled.restore(rewritten)
     return replace(
