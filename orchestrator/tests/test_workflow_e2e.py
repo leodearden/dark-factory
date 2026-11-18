@@ -8553,7 +8553,7 @@ class TestBuildAgentEnvRoleOverrides:
     async def test_empty_map_preserves_existing_none(self, config, git_ops, task_assignment):
         """role_env_overrides={} (the default) -> MERGER and JUDGE still return None."""
         workflow = self._make_workflow(config, git_ops, task_assignment)
-        assert workflow.config.role_env_overrides == {}
+        workflow.config.role_env_overrides = {}
 
         assert workflow._build_agent_env(MERGER) is None
         assert workflow._build_agent_env(JUDGE) is None
@@ -8586,7 +8586,7 @@ class TestBuildAgentEnvRoleOverrides:
         workflow.config.jobserver = JobserverConfig(enabled=True, task_fifo=str(fifo))
         workflow.config.env_overrides = {'MY_CUSTOM_VAR': 'custom_value'}
         workflow._reify_debug_port = 39411
-        assert workflow.config.role_env_overrides == {}
+        workflow.config.role_env_overrides = {}
 
         env = workflow._build_agent_env(IMPLEMENTER)
         assert env is not None

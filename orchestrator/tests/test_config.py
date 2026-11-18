@@ -3718,6 +3718,7 @@ class TestRoleEnvOverridesConfig:
         config = OrchestratorConfig()
         assert config.role_env_overrides == {}
 
+    @pytest.mark.usefixtures("code_default_config")
     def test_nested_per_role_map_round_trips(self):
         role_map = {
             'judge': {
@@ -3728,6 +3729,7 @@ class TestRoleEnvOverridesConfig:
         config = OrchestratorConfig(role_env_overrides=role_map)
         assert config.role_env_overrides == role_map
 
+    @pytest.mark.usefixtures("code_default_config")
     def test_unknown_role_key_warns_but_does_not_raise(
         self, caplog: pytest.LogCaptureFixture,
     ):
