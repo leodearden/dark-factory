@@ -39,8 +39,7 @@ async def _patch_id_pairs(
     if not log.strip():
         return ()
     command = ['git', 'patch-id', '--stable']
-    out = await git_read_in(checkout, command, input_text=log)
-    pairs = tuple(_pid_and_sha(line) for line in out.splitlines() if line.strip())
+    pairs = _pid_sha_pairs(await git_read_in(checkout, command, input_text=log))
     stray = next((sha for _, sha in pairs if sha not in fed), None)
     if stray is not None:
         raise GitReadFailed(command, (
@@ -50,10 +49,14 @@ async def _patch_id_pairs(
     return pairs
 
 
-
-def _pid_and_sha(line: str) -> tuple[str, str]:
-    pid, _, sha = line.partition(' ')
-    return pid, sha
+def _pid_sha_pairs(out: str) -> tuple[tuple[str, str], ...]:
+    """``(patch-id, sha)`` per non-blank line of ``git patch-id`` output."""
+    pairs: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        pid, _, sha = line.partition(' ')
+        if pid:
+            pairs.append((pid, sha))
+    return tuple(pairs)
 
 
 @dataclass(frozen=True)
