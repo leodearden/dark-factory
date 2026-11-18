@@ -6,6 +6,9 @@ Every scene is a real repository; only the gate's public names are used.
 """
 from __future__ import annotations
 
+import os
+import shlex
+import shutil
 from pathlib import Path
 
 import pytest
@@ -251,6 +254,71 @@ async def test_revert_whose_commit_never_lands_passes(tmp_path: Path):
     _commit(repo, {'q.txt': 'q1\n'}, 'unrelated task work')
     verdict = await _check(_reverted(x), repo)
     assert verdict.passed
+
+
+# --- ambient git config cannot blind the patch-id arm ----------------------
+
+
+def _rebased_orphan_scene(repo: Path) -> tuple[str, str]:
+    """X on side branch ``old``, then task work, then X cherry-picked onto ``task`` as X'."""
+    x = _on_side_branch(repo, {'p.txt': 'pX\n'}, 'X')
+    _commit(repo, {'r.json': '{"task": 1}\n'}, 'task work')
+    git(repo, 'cherry-pick', x)
+    return x, git(repo, 'rev-parse', 'HEAD')
+
+
+@pytest.mark.parametrize(
+    ('key', 'value'), [('log.abbrevCommit', 'true'), ('format.pretty', 'format:%h')],
+)
+async def test_rebased_orphan_is_refused_whatever_the_log_header_config(
+    tmp_path: Path, key: str, value: str,
+):
+    repo = _repo(tmp_path)
+    x, x_prime = _rebased_orphan_scene(repo)
+    git(repo, 'config', key, value)
+    verdict = await _check(_plan(_entry('step-1', x, 'orphan')), repo)
+    assert not verdict.passed
+    assert verdict.fail_open is None
+    assert [u.landed_as for u in verdict.unhonoured] == [x_prime]
+
+
+def _zero_patch_id_commits(monkeypatch: pytest.MonkeyPatch, bin_dir: Path) -> None:
+    """Put a ``git`` first on PATH whose ``patch-id`` names every commit as 40 zeros."""
+    real_git = shutil.which('git')
+    assert real_git is not None
+    bin_dir.mkdir(parents=True)
+    shim = bin_dir / 'git'
+    shim.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = patch-id ]; then\n'
+        f'  {shlex.quote(real_git)} "$@" | sed \'s/ .*$/ {"0" * 40}/\'\n'
+        '  exit 0\n'
+        'fi\n'
+        f'exec {shlex.quote(real_git)} "$@"\n'
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+
+
+async def test_a_patch_id_line_naming_a_commit_outside_the_range_fails_open_and_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    repo = _repo(tmp_path)
+    x, _ = _rebased_orphan_scene(repo)
+    _zero_patch_id_commits(monkeypatch, tmp_path / 'bin')
+    queue = EscalationQueue(tmp_path / 'esc')
+    tally = DescopeGateTally(clock=_Clock())
+    plan = _plan(_entry('step-1', x, 'orphan'))
+    for _ in range(DescopeGateTally.STORM_THRESHOLD):
+        verdict = await check_descope_dispositions(
+            plan, repo, 'main', escalation_queue=queue, task_id='4033', tally=tally,
+        )
+        assert verdict.passed
+        assert verdict.unhonoured == ()
+        assert isinstance(verdict.fail_open, GitReadFailed)
+        assert verdict.fail_open.command[:2] == ('git', 'patch-id')
+        assert '0' * 40 in verdict.fail_open.stderr
+    assert len(_storm_alarms(queue)) == 1
 
 
 # --- fail-open on a git error, with a storm escape -------------------------
