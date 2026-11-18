@@ -1433,11 +1433,10 @@ usage_cap:
 # One-week trial (task 10452, caching-gap study 2026-11-16 lever 3, approved by
 # Leo): reviewer sessions write message content to the prompt cache at the
 # five-minute rate instead of the one-hour rate. Tools and the system prompt
-# stay at one hour, so the role prefix other sessions read is unaffected. Key
-# is the role's own name: both reviewer generations (diff-only and
-# context-complete) are named `reviewer_comprehensive`. Do not add `judge`
-# (see workflow.py "Judge is safe by OMISSION") and do not set
-# CLAUDE_CODE_PROMPT_CACHE_TTL, which would shorten the role prefix too.
+# stay at one hour, so the role prefix other sessions read is unaffected.
+# Do not add `judge` (see the judge comment in
+# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke) and do not
+# set CLAUDE_CODE_PROMPT_CACHE_TTL, which would shorten the role prefix too.
 role_env_overrides:
   reviewer_comprehensive:
     CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
