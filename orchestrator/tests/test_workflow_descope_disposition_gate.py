@@ -19,6 +19,7 @@ from _git_fixtures import RepoSeed, seed_repo
 from _merged_in_branch import git
 from _workflow_helpers import _make, _make_git_ops
 from escalation.categories import EscalationCategory
+from shared.task_metadata import RetryLedger
 
 from orchestrator.plan_descope import DESCOPED_STEPS_KEY
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -83,6 +84,13 @@ def _entry(commit: str, disposition: str) -> dict:
     }
 
 
+def _reasons(mark_blocked: AsyncMock) -> list[str]:
+    return [
+        call.args[0] if call.args else call.kwargs['reason']
+        for call in mark_blocked.call_args_list
+    ]
+
+
 def _workflow(
     scene: _Scene, monkeypatch: pytest.MonkeyPatch, disposition: str = 'orphan',
 ) -> tuple[TaskWorkflow, AsyncMock, _RaisingQueue]:
@@ -109,8 +117,8 @@ async def test_an_orphan_that_lands_is_refused_before_enqueue(
 
     assert outcome is WorkflowOutcome.BLOCKED
     mark_blocked.assert_awaited_once()
-    args, kwargs = mark_blocked.call_args
-    reason = args[0] if args else kwargs['reason']
+    kwargs = mark_blocked.call_args.kwargs
+    [reason] = _reasons(mark_blocked)
     for part in (scene.x, 'step-1', 'orphan'):
         assert part in reason
     assert kwargs['merge_phase'] is True
@@ -131,7 +139,12 @@ async def test_the_refusal_signature_survives_a_rebase(
     await wf._submit_to_merge_queue('50', merge_phase=True)
 
     assert mark_blocked.await_count == 2
-    assert first
+    reasons = _reasons(mark_blocked)
+    assert reasons[0] == reasons[1]
+    assert first == RetryLedger.compute_merge_outcome_signature(
+        EscalationCategory.DESCOPE_DISPOSITION_NOT_HONOURED.value, reasons[0],
+    )
+    assert first != RetryLedger.compute_merge_outcome_signature('', '', '')
     assert wf._merge_outcome_signature() == first
 
 
