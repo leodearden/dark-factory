@@ -11,14 +11,18 @@ from pathlib import Path
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merged_in_branch import git
+from escalation.categories import EscalationCategory
+from escalation.queue import EscalationQueue
 
 from orchestrator.merge_lane.gates import (
+    DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL,
     DESCOPE_NOT_HONOURED_REASON_PREFIX,
     DescopeDispositionVerdict,
     DescopeGateTally,
     UnhonouredDescope,
     check_descope_dispositions,
 )
+from orchestrator.merge_lane.git_read import GitReadFailed
 from orchestrator.plan_descope import DESCOPED_STEPS_KEY
 
 pytestmark = pytest.mark.asyncio
@@ -247,3 +251,93 @@ async def test_revert_whose_commit_never_lands_passes(tmp_path: Path):
     _commit(repo, {'q.txt': 'q1\n'}, 'unrelated task work')
     verdict = await _check(_reverted(x), repo)
     assert verdict.passed
+
+
+# --- fail-open on a git error, with a storm escape -------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _fail_open_scene(tmp_path: Path) -> tuple[Path, dict]:
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n'}, 'X')
+    return repo, _plan(_entry('step-1', x, 'orphan'))
+
+
+async def _fail_open(
+    repo: Path, plan: dict, *, queue: EscalationQueue | None, tally: DescopeGateTally,
+) -> DescopeDispositionVerdict:
+    return await check_descope_dispositions(
+        plan, repo, 'no-such-main', escalation_queue=queue, task_id='4033', tally=tally,
+    )
+
+
+def _storm_alarms(queue: EscalationQueue) -> list:
+    return queue.get_by_task(DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL, status='pending', level=1)
+
+
+async def test_a_git_error_fails_open_keeping_the_command_and_stderr(tmp_path: Path):
+    repo, plan = _fail_open_scene(tmp_path)
+    verdict = await _fail_open(repo, plan, queue=None, tally=DescopeGateTally())
+    assert verdict.passed
+    assert verdict.unhonoured == ()
+    assert isinstance(verdict.fail_open, GitReadFailed)
+    assert verdict.fail_open.command[:2] == ('git', 'merge-base')
+    assert verdict.fail_open.stderr.strip()
+
+
+async def test_a_fail_open_storm_files_one_deduped_alarm(tmp_path: Path):
+    repo, plan = _fail_open_scene(tmp_path)
+    queue = EscalationQueue(tmp_path / 'esc')
+    tally = DescopeGateTally(clock=_Clock())
+    for _ in range(DescopeGateTally.STORM_THRESHOLD - 1):
+        await _fail_open(repo, plan, queue=queue, tally=tally)
+    assert _storm_alarms(queue) == []
+    await _fail_open(repo, plan, queue=queue, tally=tally)
+    alarms = _storm_alarms(queue)
+    assert len(alarms) == 1
+    assert alarms[0].category == EscalationCategory.DESCOPE_GATE_GIT_ERROR
+    await _fail_open(repo, plan, queue=queue, tally=tally)
+    assert len(_storm_alarms(queue)) == 1
+
+
+async def test_the_storm_window_slides(tmp_path: Path):
+    repo, plan = _fail_open_scene(tmp_path)
+    queue = EscalationQueue(tmp_path / 'esc')
+    clock = _Clock()
+    tally = DescopeGateTally(clock=clock)
+    for _ in range(DescopeGateTally.STORM_THRESHOLD - 1):
+        await _fail_open(repo, plan, queue=queue, tally=tally)
+    clock.now += DescopeGateTally.WINDOW_SECS + 1
+    await _fail_open(repo, plan, queue=queue, tally=tally)
+    assert _storm_alarms(queue) == []
+
+
+async def test_a_storm_without_a_queue_still_fails_open(tmp_path: Path):
+    repo, plan = _fail_open_scene(tmp_path)
+    tally = DescopeGateTally(clock=_Clock())
+    for _ in range(DescopeGateTally.STORM_THRESHOLD):
+        verdict = await _fail_open(repo, plan, queue=None, tally=tally)
+        assert verdict.passed
+        assert verdict.fail_open is not None
+
+
+async def test_the_tally_counts_unresolvable_records(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _commit(repo, {'p.txt': 'pX\n'}, 'task work')
+    tally = DescopeGateTally()
+    before = tally.unresolvable_total
+    plan = _plan(
+        _entry('step-1', 'deadbeefdeadbeef00', 'orphan'),
+        _entry('step-2', 'feedfacefeedface00', 'revert'),
+    )
+    await check_descope_dispositions(
+        plan, repo, 'main', escalation_queue=None, task_id='4033', tally=tally,
+    )
+    assert tally.unresolvable_total == before + 2
