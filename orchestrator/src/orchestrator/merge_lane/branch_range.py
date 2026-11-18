@@ -81,4 +81,83 @@ async def _patch_id_multimap(
     })
 
 
-__all__ = ['BranchRange', 'patch_id_of', 'resolve_recorded_commit', 'snapshot_branch_range']
+def _ls_tree_blobs(out: str) -> dict[str, str]:
+    """``{path: object sha}`` from ``git ls-tree -r -z`` output."""
+    blobs: dict[str, str] = {}
+    for record in out.split('\0'):
+        meta, _, path = record.partition('\t')
+        fields = meta.split()
+        if path and len(fields) == 3:
+            blobs[path] = fields[2]
+    return blobs
+
+
+class RestorationProbe:
+    """Whether any path a commit changed returns to its pre-commit blob before *head*.
+
+    One instance serves one gate call; it memoises every git read it makes.
+    """
+
+    def __init__(self, checkout: Path, head: str) -> None:
+        self._checkout = checkout
+        self._head = head
+        self._paths: dict[str, tuple[str, ...]] = {}
+        self._revs: dict[tuple[str, str], tuple[str, ...]] = {}
+        self._blobs: dict[tuple[str, str], str | None] = {}
+
+    async def any_path_restored_after(self, commit: str) -> bool:
+        paths = await self._paths_of(commit)
+        if not paths:
+            return False
+        before = await self._blobs_in(f'{commit}^', paths)
+        for path in paths:
+            if await self._restored(commit, path, before.get(path)):
+                return True
+        return False
+
+    async def _restored(self, commit: str, path: str, before: str | None) -> bool:
+        for later in await self._revs_touching(commit, path):
+            if await self._blob(later, path) == before:
+                return True
+        return False
+
+    async def _paths_of(self, commit: str) -> tuple[str, ...]:
+        if commit not in self._paths:
+            out = await git_read_in(self._checkout, [
+                'git', 'diff-tree', '-r', '-z', '--no-commit-id', '--name-only',
+                '--no-renames', commit,
+            ])
+            self._paths[commit] = tuple(path for path in out.split('\0') if path)
+        return self._paths[commit]
+
+    async def _revs_touching(self, commit: str, path: str) -> tuple[str, ...]:
+        key = (commit, path)
+        if key not in self._revs:
+            out = await git_read_in(self._checkout, [
+                'git', '--literal-pathspecs', 'rev-list', '--ancestry-path',
+                f'{commit}..{self._head}', '--', path,
+            ])
+            self._revs[key] = tuple(out.split())
+        return self._revs[key]
+
+    async def _blob(self, commit: str, path: str) -> str | None:
+        key = (commit, path)
+        if key not in self._blobs:
+            self._blobs[key] = (await self._blobs_in(commit, (path,))).get(path)
+        return self._blobs[key]
+
+    async def _blobs_in(self, rev: str, paths: tuple[str, ...]) -> dict[str, str]:
+        out = await git_read_in(self._checkout, [
+            'git', '--literal-pathspecs', 'ls-tree', '-r', '-z', rev, '--', *paths,
+        ])
+        wanted = set(paths)
+        return {path: sha for path, sha in _ls_tree_blobs(out).items() if path in wanted}
+
+
+__all__ = [
+    'BranchRange',
+    'RestorationProbe',
+    'patch_id_of',
+    'resolve_recorded_commit',
+    'snapshot_branch_range',
+]

@@ -36,6 +36,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import _INDEX_LOCK_STALE_FLOOR_S, GitOps, _run
 from orchestrator.merge_lane.branch_range import (
     BranchRange,
+    RestorationProbe,
     patch_id_of,
     resolve_recorded_commit,
     snapshot_branch_range,
@@ -3146,10 +3147,13 @@ def _landings(
 
 
 async def _judge(
-    entry: plan_descope.DescopedStep, sha: str, branch: BranchRange, checkout: Path,
+    entry: plan_descope.DescopedStep, sha: str, branch: BranchRange,
+    checkout: Path, probe: RestorationProbe,
 ) -> UnhonouredDescope | None:
     landings = _landings(entry, await patch_id_of(checkout, sha), branch)
     if not landings:
+        return None
+    if entry.disposition == 'revert' and await probe.any_path_restored_after(landings[0]):
         return None
     return UnhonouredDescope(
         step_id=entry.step_id, commit=entry.commit,
@@ -3162,7 +3166,8 @@ async def _judge_all(
     checkout: Path, main_ref: str,
 ) -> tuple[tuple[UnhonouredDescope, ...], str]:
     branch = await snapshot_branch_range(checkout, main_ref)
-    judged = [await _judge(entry, sha, branch, checkout) for entry, sha in resolved]
+    probe = RestorationProbe(checkout, branch.head)
+    judged = [await _judge(entry, sha, branch, checkout, probe) for entry, sha in resolved]
     return tuple(u for u in judged if u is not None), branch.head
 
 
