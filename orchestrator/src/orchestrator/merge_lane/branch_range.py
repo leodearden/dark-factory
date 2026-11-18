@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -11,6 +11,7 @@ from orchestrator.git_ops import _run
 from orchestrator.merge_lane.git_read import GitReadFailed, git_read_in
 
 _EMPTY_PATCH_IDS: Mapping[str, tuple[str, ...]] = MappingProxyType({})
+_PATCH_LOG = ('git', 'log', '-p', '--no-color', '--no-ext-diff', '--format=commit %H')
 
 
 async def resolve_recorded_commit(checkout: Path, commit: str) -> str | None:
@@ -25,15 +26,34 @@ async def resolve_recorded_commit(checkout: Path, commit: str) -> str | None:
 
 
 async def patch_id_of(checkout: Path, sha: str) -> str | None:
-    """The stable patch-id of *sha*'s own diff, or ``None`` when it has none (an empty or merge commit)."""
-    diff = await git_read_in(
-        checkout, ['git', 'log', '-p', '-1', '--no-color', '--no-ext-diff', sha, '--'],
-    )
-    if not diff.strip():
-        return None
-    out = await git_read_in(checkout, ['git', 'patch-id', '--stable'], input_text=diff)
-    tokens = out.split()
-    return tokens[0] if tokens else None
+    """The stable patch-id of full sha *sha*'s own diff, or ``None`` when it has none (an empty or merge commit)."""
+    pairs = await _patch_id_pairs(checkout, ['-1', sha], {sha})
+    return pairs[0][0] if pairs else None
+
+
+async def _patch_id_pairs(
+    checkout: Path, revs: Sequence[str], fed: Container[str],
+) -> tuple[tuple[str, str], ...]:
+    """``(patch-id, sha)`` per commit ``git log`` lists for *revs*; a sha outside *fed* raises."""
+    log = await git_read_in(checkout, [*_PATCH_LOG, *revs, '--'])
+    if not log.strip():
+        return ()
+    command = ['git', 'patch-id', '--stable']
+    out = await git_read_in(checkout, command, input_text=log)
+    pairs = tuple(_pid_and_sha(line) for line in out.splitlines() if line.strip())
+    stray = next((sha for _, sha in pairs if sha not in fed), None)
+    if stray is not None:
+        raise GitReadFailed(command, (
+            f'patch-id named commit {stray!r}, which is not one of the commits it was fed'
+            f' ({" ".join(revs)})'
+        ))
+    return pairs
+
+
+
+def _pid_and_sha(line: str) -> tuple[str, str]:
+    pid, _, sha = line.partition(' ')
+    return pid, sha
 
 
 @dataclass(frozen=True)
@@ -66,16 +86,10 @@ async def snapshot_branch_range(checkout: Path, main_ref: str) -> BranchRange:
 async def _patch_id_multimap(
     checkout: Path, span: str, commits: tuple[str, ...],
 ) -> Mapping[str, tuple[str, ...]]:
-    log = await git_read_in(
-        checkout, ['git', 'log', '-p', '--topo-order', '--no-color', '--no-ext-diff', span, '--'],
-    )
-    ids = await git_read_in(checkout, ['git', 'patch-id', '--stable'], input_text=log)
     order = {sha: index for index, sha in enumerate(commits)}
     grouped: dict[str, list[str]] = {}
-    for line in ids.splitlines():
-        pid, _, sha = line.partition(' ')
-        if sha in order:
-            grouped.setdefault(pid, []).append(sha)
+    for pid, sha in await _patch_id_pairs(checkout, ['--topo-order', span], order):
+        grouped.setdefault(pid, []).append(sha)
     return MappingProxyType({
         pid: tuple(sorted(shas, key=order.__getitem__)) for pid, shas in grouped.items()
     })
