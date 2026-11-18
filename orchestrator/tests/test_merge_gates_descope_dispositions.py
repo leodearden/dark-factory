@@ -179,3 +179,71 @@ async def test_12d_unowned_amend_commits_without_descope_records_pass(tmp_path: 
     verdict = await _check({}, repo)
     assert verdict.passed
     assert verdict.unhonoured == ()
+
+
+# --- revert ----------------------------------------------------------------
+
+
+def _reverted(x: str) -> dict:
+    return _plan(_entry('step-1', x, 'revert'))
+
+
+async def test_11b_revert_with_nothing_restored_is_refused(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n', 'q.txt': 'qX\n'}, 'X')
+    verdict = await _check(_reverted(x), repo)
+    assert not verdict.passed
+    assert [(u.step_id, u.commit, u.disposition) for u in verdict.unhonoured] == [
+        ('step-1', x, 'revert'),
+    ]
+
+
+async def test_11c_a_later_kept_edit_is_not_a_revert(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n', 'q.txt': 'qX\n'}, 'X')
+    _commit(repo, {'p.txt': 'p2\n'}, 'edit p onward')
+    verdict = await _check(_reverted(x), repo)
+    assert not verdict.passed
+
+
+async def test_12b_partial_hand_revert_of_one_file_passes(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'r.json': '{"x": 1}\n', 'p.txt': 'pX\n', 'q.txt': 'qX\n'}, 'X')
+    _commit(repo, {'r.json': '{}\n'}, 'restore r.json by hand')
+    verdict = await _check(_reverted(x), repo)
+    assert verdict.passed
+
+
+async def test_12f_restored_at_some_point_after_x_passes_though_edited_again(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n'}, 'X')
+    _commit(repo, {'p.txt': 'p0\n'}, 'R: restore p')
+    _commit(repo, {'p.txt': 'p3\n'}, 'edit p again')
+    verdict = await _check(_reverted(x), repo)
+    assert verdict.passed
+
+
+async def test_a_file_x_added_and_a_later_commit_deleted_is_restored(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'new.txt': 'new\n'}, 'X adds new.txt')
+    _commit(repo, {'new.txt': None}, 'delete new.txt')
+    verdict = await _check(_reverted(x), repo)
+    assert verdict.passed
+
+
+async def test_the_newest_landing_decides_a_revert(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n'}, 'X')
+    _commit(repo, {'p.txt': 'p0\n'}, 'R: restore p')
+    r2 = _commit(repo, {'p.txt': 'pX\n'}, 'R2: re-apply X')
+    verdict = await _check(_reverted(x), repo)
+    assert not verdict.passed
+    assert [u.landed_as for u in verdict.unhonoured] == [r2]
+
+
+async def test_revert_whose_commit_never_lands_passes(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _on_side_branch(repo, {'p.txt': 'pX\n'}, 'X')
+    _commit(repo, {'q.txt': 'q1\n'}, 'unrelated task work')
+    verdict = await _check(_reverted(x), repo)
+    assert verdict.passed
