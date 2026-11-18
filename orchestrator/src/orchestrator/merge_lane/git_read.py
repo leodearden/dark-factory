@@ -10,6 +10,7 @@ merge content relation must hand git's stderr to its caller (PRD
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
 from orchestrator.git_ops import GitOps, GitQueryFailed, _run
 
@@ -23,14 +24,21 @@ class GitReadFailed(GitQueryFailed):
         self.stderr = stderr
 
 
-async def git_read(
-    git_ops: GitOps, command: list[str], *, input_text: str | None = None,
+async def git_read_in(
+    cwd: Path, command: list[str], *, input_text: str | None = None,
 ) -> str:
-    """*command*'s stdout, run in the project root; a non-zero exit raises :class:`GitReadFailed`."""
-    rc, out, err = await _run(command, cwd=git_ops.project_root, input_text=input_text)
+    """*command*'s stdout, run in *cwd*; a non-zero exit raises :class:`GitReadFailed`."""
+    rc, out, err = await _run(command, cwd=cwd, input_text=input_text)
     if rc != 0:
         raise GitReadFailed(command, err)
     return out
+
+
+async def git_read(
+    git_ops: GitOps, command: list[str], *, input_text: str | None = None,
+) -> str:
+    """:func:`git_read_in` run in the project root."""
+    return await git_read_in(git_ops.project_root, command, input_text=input_text)
 
 
 async def resolve_commit(git_ops: GitOps, rev: str) -> str:
@@ -55,4 +63,4 @@ async def is_ancestor_or_raise(
     raise GitReadFailed(command, err)
 
 
-__all__ = ['GitReadFailed', 'git_read', 'is_ancestor_or_raise', 'resolve_commit']
+__all__ = ['GitReadFailed', 'git_read', 'git_read_in', 'is_ancestor_or_raise', 'resolve_commit']
