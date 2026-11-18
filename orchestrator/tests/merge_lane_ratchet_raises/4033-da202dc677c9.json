@@ -1,0 +1,18 @@
+{
+  "task_id": "4033",
+  "reason": "\u03b3 descope-disposition gate (PRD C6): policy in gates.py beside _check_plan_files_touched_in_branch, git evidence in new merge_lane/branch_range.py over git_read.git_read_in",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/gates.py",
+      "baseline": 384,
+      "current": 413
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5339,
+      "current": 5398
+    }
+  ]
+}
