@@ -40,6 +40,7 @@ class EscalationCategory(StrEnum):
     DEPENDENCY_CAPABILITY = 'dependency_capability'
     DEPENDENCY_DISCOVERED = 'dependency_discovered'
     DESIGN_CONCERN = 'design_concern'
+    DESCOPE_GATE_GIT_ERROR = 'descope_gate_git_error'
     DURABLE_WRITE_DEAD_LETTER = 'durable_write_dead_letter'
     ENTITY_MINT_STORM = 'entity_mint_storm'
     EVAL_REGRESSION = 'eval_regression'

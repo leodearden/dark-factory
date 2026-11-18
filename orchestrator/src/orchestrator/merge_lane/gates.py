@@ -29,7 +29,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from escalation.models import EvidenceEntry
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation, EvidenceEntry
+from shared.storm_counter import StormCounter
 
 from orchestrator import plan_descope
 from orchestrator.event_store import EventStore, EventType
@@ -3100,10 +3102,14 @@ class DescopeDispositionVerdict:
 
 
 class DescopeGateTally:
-    """Process-lifetime counts behind :func:`check_descope_dispositions`."""
+    """Process-lifetime counts behind :func:`check_descope_dispositions`; fail-opens feed its storm escape."""
 
-    def __init__(self) -> None:
+    WINDOW_SECS = 86400.0
+    STORM_THRESHOLD = 2
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._unresolvable = 0
+        self._fail_opens = StormCounter(time_provider=clock)
 
     def record_unresolvable(self, n: int) -> None:
         self._unresolvable += n
@@ -3112,8 +3118,104 @@ class DescopeGateTally:
     def unresolvable_total(self) -> int:
         return self._unresolvable
 
+    def record_fail_open(self) -> int:
+        """Charge one fail-open; return how many fall in the trailing window."""
+        return self._fail_opens.observe(window_seconds=self.WINDOW_SECS)
+
 
 DESCOPE_GATE_TALLY = DescopeGateTally()
+DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL = '__descope_gate_git_error_storm__'
+_DESCOPE_GATE_STORM_ROLE = 'orchestrator-descope-gate'
+_DESCOPE_STORM_STDERR_CHARS = 1000
+
+
+def _descope_gate_storm_escalation(
+    escalation_queue: EscalationQueue, *, observed: int, failure: GitReadFailed,
+) -> Escalation:
+    window_hours = DescopeGateTally.WINDOW_SECS / 3600.0
+    summary = (
+        f'Descope-disposition gate failed open {observed} times in the trailing '
+        f'{window_hours:.0f}h (threshold {DescopeGateTally.STORM_THRESHOLD}): '
+        'orphan/revert dispositions are NOT being checked'
+    )
+    detail = (
+        f'Fail-opens in the window: {observed}\n'
+        f'Window: {DescopeGateTally.WINDOW_SECS:.0f}s; threshold: '
+        f'{DescopeGateTally.STORM_THRESHOLD}\n'
+        f'Latest failing command: {" ".join(failure.command)}\n'
+        f'Its stderr: {failure.stderr.strip()[:_DESCOPE_STORM_STDERR_CHARS]}\n'
+        '\n'
+        'While this holds, the gate at merge submission '
+        '(orchestrator/src/orchestrator/merge_lane/gates.py::check_descope_dispositions, '
+        'PRD plans/task-amendment-delivery-prd.md C6) is NOT checking orphan/revert '
+        'descope dispositions: a descoped commit can land. Filed against a synthetic '
+        f'sentinel ({DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL}), never a real task.'
+    )
+    return Escalation(
+        id=escalation_queue.make_id(DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL),
+        task_id=DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL,
+        agent_role=_DESCOPE_GATE_STORM_ROLE,
+        severity='blocking',
+        category=EscalationCategory.DESCOPE_GATE_GIT_ERROR,
+        summary=summary,
+        detail=detail,
+        suggested_action=(
+            'Investigate git health in the task worktrees (unresolvable main ref, '
+            'index locks, corrupt objects), then resolve this escalation.'
+        ),
+        level=1,
+    )
+
+
+def file_descope_gate_git_error_storm(
+    escalation_queue: EscalationQueue | None, *, observed: int, failure: GitReadFailed,
+) -> bool:
+    """Best-effort, deduped L1 once γ's fail-opens reach the storm threshold (INV-4); True iff filed."""
+    if observed < DescopeGateTally.STORM_THRESHOLD:
+        return False
+    if escalation_queue is None:
+        return False
+    try:
+        if escalation_queue.has_open_l1(
+            DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL,
+            category=EscalationCategory.DESCOPE_GATE_GIT_ERROR,
+        ):
+            return False
+        esc = _descope_gate_storm_escalation(
+            escalation_queue, observed=observed, failure=failure,
+        )
+        escalation_queue.submit(esc)
+    except Exception:
+        logger.warning(
+            'descope-dispositions: failed to file the git-error storm escalation '
+            '(%d fail-opens observed); continuing without it', observed, exc_info=True,
+        )
+        return False
+    logger.warning(
+        'descope-dispositions: filed storm escalation %s (%d fail-opens in %.0fs)',
+        esc.id, observed, DescopeGateTally.WINDOW_SECS,
+    )
+    return True
+
+
+def _failed_open(
+    failure: GitReadFailed,
+    *,
+    task_id: str,
+    tally: DescopeGateTally,
+    escalation_queue: EscalationQueue | None,
+    unresolvable: tuple[plan_descope.DescopedStep, ...],
+    invalid: tuple[str, ...],
+) -> DescopeDispositionVerdict:
+    logger.warning(
+        'descope-dispositions: git error, failing open task_id=%s command=%r stderr=%s',
+        task_id, failure.command, failure.stderr.strip()[:_DESCOPE_STORM_STDERR_CHARS],
+    )
+    observed = tally.record_fail_open()
+    file_descope_gate_git_error_storm(escalation_queue, observed=observed, failure=failure)
+    return DescopeDispositionVerdict(
+        fail_open=failure, unresolvable=unresolvable, invalid_records=invalid,
+    )
 
 
 def _checked_entries(
@@ -3185,11 +3287,21 @@ async def check_descope_dispositions(
     checked = _checked_entries(entries)
     if not checked:
         return DescopeDispositionVerdict(invalid_records=invalid)
-    resolved, unresolvable = await _resolve_entries(checkout, checked)
+    failing_open = functools.partial(
+        _failed_open, task_id=task_id, tally=tally,
+        escalation_queue=escalation_queue, invalid=invalid,
+    )
+    try:
+        resolved, unresolvable = await _resolve_entries(checkout, checked)
+    except GitReadFailed as exc:
+        return failing_open(exc, unresolvable=())
     tally.record_unresolvable(len(unresolvable))
     if not resolved:
         return DescopeDispositionVerdict(unresolvable=unresolvable, invalid_records=invalid)
-    unhonoured, head = await _judge_all(resolved, checkout, main_ref)
+    try:
+        unhonoured, head = await _judge_all(resolved, checkout, main_ref)
+    except GitReadFailed as exc:
+        return failing_open(exc, unresolvable=unresolvable)
     if unhonoured:
         logger.warning(
             'descope-dispositions: not honoured task_id=%s head=%s unhonoured=%r',
