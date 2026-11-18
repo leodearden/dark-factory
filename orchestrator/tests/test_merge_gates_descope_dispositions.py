@@ -1,0 +1,181 @@
+"""γ's descope-disposition gate at submission, driven over real git (task 4033).
+
+``plans/task-amendment-delivery-prd.md`` C6 and §10 rows 11–12: an ``orphan``
+or ``revert`` descope record must be true of the branch that is about to land.
+Every scene is a real repository; only the gate's public names are used.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from _git_fixtures import RepoSeed, seed_repo
+from _merged_in_branch import git
+
+from orchestrator.merge_lane.gates import (
+    DESCOPE_NOT_HONOURED_REASON_PREFIX,
+    DescopeDispositionVerdict,
+    DescopeGateTally,
+    UnhonouredDescope,
+    check_descope_dispositions,
+)
+from orchestrator.plan_descope import DESCOPED_STEPS_KEY
+
+pytestmark = pytest.mark.asyncio
+
+_SEED = RepoSeed(
+    files=(('p.txt', 'p0\n'), ('q.txt', 'q0\n'), ('r.json', '{}\n')),
+    message='base',
+)
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = seed_repo(tmp_path / 'repo', _SEED)
+    git(repo, 'checkout', '-q', '-b', 'task')
+    return repo
+
+
+def _commit(repo: Path, files: dict[str, str | None], message: str) -> str:
+    for rel, text in files.items():
+        target = repo / rel
+        if text is None:
+            target.unlink()
+        else:
+            target.write_text(text)
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-q', '-m', message)
+    return git(repo, 'rev-parse', 'HEAD')
+
+
+def _on_side_branch(repo: Path, files: dict[str, str | None], message: str) -> str:
+    """Commit *files* on a branch ``old`` cut from main, then return to ``task``."""
+    git(repo, 'checkout', '-q', '-b', 'old', 'main')
+    sha = _commit(repo, files, message)
+    git(repo, 'checkout', '-q', 'task')
+    return sha
+
+
+def _entry(step_id: str, commit: str, disposition: str) -> dict:
+    return {
+        'step_id': step_id,
+        'commit': commit,
+        'disposition': disposition,
+        'authority': 'esc-4033-2',
+        'note': 'dropped by a revalidation',
+    }
+
+
+def _plan(*entries: dict) -> dict:
+    return {DESCOPED_STEPS_KEY: list(entries)}
+
+
+async def _check(plan: dict, checkout: Path) -> DescopeDispositionVerdict:
+    return await check_descope_dispositions(
+        plan, checkout, 'main',
+        escalation_queue=None, task_id='4033', tally=DescopeGateTally(),
+    )
+
+
+# --- no orphan/revert entry: no git work at all ----------------------------
+
+
+@pytest.mark.parametrize(
+    'plan',
+    [
+        _plan(_entry('step-1', 'abcdef1234', 'ride-along')),
+        {'steps': 'junk', '_other': [1, 2, 3]},
+    ],
+)
+async def test_no_checked_entry_does_no_git_work(tmp_path: Path, plan: dict):
+    verdict = await _check(plan, tmp_path / 'absent')
+    assert verdict.passed
+    assert verdict.fail_open is None
+
+
+# --- orphan ----------------------------------------------------------------
+
+
+async def test_11a_orphan_on_the_branch_is_refused(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n'}, 'X')
+    verdict = await _check(_plan(_entry('step-1', x, 'orphan')), repo)
+    assert not verdict.passed
+    assert verdict.unhonoured == (
+        UnhonouredDescope(step_id='step-1', commit=x, disposition='orphan', landed_as=x),
+    )
+    reason = verdict.reason()
+    assert reason.startswith(DESCOPE_NOT_HONOURED_REASON_PREFIX)
+    for part in (x, 'step-1', 'orphan'):
+        assert part in reason
+
+
+async def test_abbreviated_orphan_record_is_refused(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n'}, 'X')
+    verdict = await _check(_plan(_entry('step-1', x[:10], 'orphan')), repo)
+    assert not verdict.passed
+    assert [(u.commit, u.landed_as) for u in verdict.unhonoured] == [(x[:10], x)]
+
+
+async def test_11a_rebased_orphan_is_refused_naming_the_recorded_sha_only(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _on_side_branch(repo, {'p.txt': 'pX\n'}, 'X')
+    _commit(repo, {'r.json': '{"task": 1}\n'}, 'task work')
+    git(repo, 'cherry-pick', x)
+    x_prime = git(repo, 'rev-parse', 'HEAD')
+    assert x_prime != x
+    verdict = await _check(_plan(_entry('step-1', x, 'orphan')), repo)
+    assert not verdict.passed
+    assert [u.landed_as for u in verdict.unhonoured] == [x_prime]
+    assert x in verdict.reason()
+    assert x_prime not in verdict.reason()
+
+
+async def test_patch_equivalent_duplicates_are_kept_and_the_newest_decides(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _on_side_branch(repo, {'p.txt': 'pX\n'}, 'X')
+    _commit(repo, {'p.txt': 'pX\n'}, 'apply X by hand')
+    _commit(repo, {'p.txt': 'p0\n'}, 'undo it by hand')
+    reapply = _commit(repo, {'p.txt': 'pX\n'}, 'apply X again')
+    verdict = await _check(_plan(_entry('step-1', x, 'orphan')), repo)
+    assert not verdict.passed
+    assert [u.landed_as for u in verdict.unhonoured] == [reapply]
+
+
+async def test_12a_orphan_absent_from_the_branch_passes(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _on_side_branch(repo, {'p.txt': 'pX\n'}, 'X')
+    _commit(repo, {'q.txt': 'q1\n'}, 'unrelated task work')
+    verdict = await _check(_plan(_entry('step-1', x, 'orphan')), repo)
+    assert verdict.passed
+    assert verdict.unhonoured == ()
+
+
+async def test_12e_twin_already_on_main_is_outside_the_range(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _on_side_branch(repo, {'p.txt': 'pX\n'}, 'X')
+    git(repo, 'checkout', '-q', 'main')
+    git(repo, 'cherry-pick', x)
+    git(repo, 'checkout', '-q', '-B', 'task', 'main')
+    _commit(repo, {'q.txt': 'q1\n'}, 'task work')
+    verdict = await _check(_plan(_entry('step-1', x, 'orphan')), repo)
+    assert verdict.passed
+
+
+async def test_unresolvable_recorded_commit_passes_and_is_reported(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _commit(repo, {'p.txt': 'pX\n'}, 'task work')
+    verdict = await _check(_plan(_entry('step-1', 'deadbeefdeadbeef00', 'orphan')), repo)
+    assert verdict.passed
+    assert [(e.step_id, e.commit) for e in verdict.unresolvable] == [
+        ('step-1', 'deadbeefdeadbeef00'),
+    ]
+
+
+async def test_12d_unowned_amend_commits_without_descope_records_pass(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _commit(repo, {'p.txt': 'p1\n'}, 'amend: first')
+    _commit(repo, {'q.txt': 'q1\n'}, 'amend: second')
+    verdict = await _check({}, repo)
+    assert verdict.passed
+    assert verdict.unhonoured == ()
