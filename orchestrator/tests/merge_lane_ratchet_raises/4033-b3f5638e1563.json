@@ -1,0 +1,30 @@
+{
+  "task_id": "4033",
+  "reason": "\u03b3 review amendments: gates.py logs every invalid and unresolvable descope record (C6 visibility), keys its refusal remedy on the disposition, and guards at import that every DescopeDisposition has a \u03b3 ruling; git_read.py gains resolve_commit_or_none_in, moved from branch_range.py",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/gates.py",
+      "baseline": 413,
+      "current": 418
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/gates.py::DescopeDispositionVerdict::reason",
+      "baseline": 1,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/git_read.py",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5402,
+      "current": 5407
+    }
+  ]
+}
