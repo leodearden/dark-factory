@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterable, Mapping
+from enum import StrEnum
 
 __all__ = [
     'DESCOPED_STEPS_KEY',
     'DESCOPE_DISPOSITIONS',
     'DESCOPE_PLAN_KEYS',
+    'DescopeDisposition',
     'RESCOPED_AT_KEY',
     'RESCOPED_BY_KEY',
     'RESCOPED_BY_UNKNOWN',
@@ -38,7 +40,16 @@ DESCOPE_PLAN_KEYS: tuple[str, ...] = (
 )
 RESCOPED_BY_UNKNOWN = 'unknown'
 
-DESCOPE_DISPOSITIONS: frozenset[str] = frozenset({'orphan', 'revert', 'ride-along'})
+
+class DescopeDisposition(StrEnum):
+    """What a descope record says became of the dropped step's commit."""
+
+    ORPHAN = 'orphan'
+    REVERT = 'revert'
+    RIDE_ALONG = 'ride-along'
+
+
+DESCOPE_DISPOSITIONS: frozenset[str] = frozenset(member.value for member in DescopeDisposition)
 
 _MIN_PREFIX_LEN = 7
 

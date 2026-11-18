@@ -47,6 +47,20 @@ async def resolve_commit(git_ops: GitOps, rev: str) -> str:
     return out.strip()
 
 
+async def resolve_commit_or_none_in(cwd: Path, rev: str) -> str | None:
+    """The full sha of the commit *rev* names in *cwd*, or ``None`` when no commit by that name exists.
+
+    Any other git failure raises :class:`GitReadFailed`.
+    """
+    command = ['git', 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{rev}^{{commit}}']
+    rc, out, err = await _run(command, cwd=cwd)
+    if rc == 0:
+        return out.strip()
+    if rc == 1:
+        return None
+    raise GitReadFailed(command, err)
+
+
 async def is_ancestor_or_raise(
     git_ops: GitOps, *, ancestor: str, descendant: str,
 ) -> bool:
@@ -63,4 +77,11 @@ async def is_ancestor_or_raise(
     raise GitReadFailed(command, err)
 
 
-__all__ = ['GitReadFailed', 'git_read', 'git_read_in', 'is_ancestor_or_raise', 'resolve_commit']
+__all__ = [
+    'GitReadFailed',
+    'git_read',
+    'git_read_in',
+    'is_ancestor_or_raise',
+    'resolve_commit',
+    'resolve_commit_or_none_in',
+]

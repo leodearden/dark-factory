@@ -12271,7 +12271,7 @@ class TaskWorkflow:
             detail=verdict.detail(),
             merge_phase=merge_phase,
             category=EscalationCategory.DESCOPE_DISPOSITION_NOT_HONOURED,
-            suggested_action='drop_revert_or_rerecord_descoped_commit',
+            suggested_action='honour_descope_disposition_on_branch',
             evidence=verdict.evidence(),
         )
 

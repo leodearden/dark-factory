@@ -16,6 +16,7 @@ from orchestrator.plan_descope import (
     RESCOPED_AT_KEY,
     RESCOPED_BY_KEY,
     RESCOPED_NOTE_KEY,
+    DescopeDisposition,
     DescopedStep,
     InvalidDescopeRecord,
     check_done_step_integrity,
@@ -289,6 +290,7 @@ def test_from_mapping_names_a_missing_field(field):
 
 def test_dispositions_are_the_closed_vocabulary():
     assert frozenset({'orphan', 'revert', 'ride-along'}) == DESCOPE_DISPOSITIONS
+    assert frozenset(DescopeDisposition) == DESCOPE_DISPOSITIONS
 
 
 # --- (j) descope_record_of --------------------------------------------------

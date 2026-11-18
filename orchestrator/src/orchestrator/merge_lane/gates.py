@@ -27,6 +27,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from escalation.categories import EscalationCategory
@@ -40,11 +41,10 @@ from orchestrator.merge_lane.branch_range import (
     BranchRange,
     RestorationProbe,
     patch_id_of,
-    resolve_recorded_commit,
     snapshot_branch_range,
 )
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
-from orchestrator.merge_lane.git_read import GitReadFailed
+from orchestrator.merge_lane.git_read import GitReadFailed, resolve_commit_or_none_in
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence
 from orchestrator.merge_lane.reverify_gate_decision import (
     MAX_LOGGED_OVERLAP_PATHS,
@@ -3039,8 +3039,33 @@ async def _attribute_rebase_drops(
 
 
 DESCOPE_NOT_HONOURED_REASON_PREFIX = 'descope disposition not honoured'
-_DESCOPE_CHECKED_DISPOSITIONS: frozenset[str] = frozenset({'orphan', 'revert'})
-_DESCOPE_REMEDY = 'drop the commit, restore one of its files, or re-record the disposition truthfully'
+_DESCOPE_REMEDIES: Mapping[str, str] = MappingProxyType({
+    plan_descope.DescopeDisposition.ORPHAN: (
+        'remove the commit, and any rebased twin of it, from the branch'
+    ),
+    plan_descope.DescopeDisposition.REVERT: (
+        'in a later commit, restore at least one file it changed to its content before it'
+    ),
+})
+_DESCOPE_CHECKED_DISPOSITIONS: frozenset[str] = frozenset(_DESCOPE_REMEDIES)
+_DESCOPE_UNCHECKED_DISPOSITIONS: frozenset[str] = frozenset({
+    plan_descope.DescopeDisposition.RIDE_ALONG,
+})
+
+
+def _require_every_disposition_classified() -> None:
+    unclassified = (
+        plan_descope.DESCOPE_DISPOSITIONS
+        - _DESCOPE_CHECKED_DISPOSITIONS - _DESCOPE_UNCHECKED_DISPOSITIONS
+    )
+    if unclassified:
+        raise RuntimeError(
+            f'descope disposition(s) {sorted(unclassified)} have no γ ruling: give each a '
+            'remedy in _DESCOPE_REMEDIES or list it in _DESCOPE_UNCHECKED_DISPOSITIONS'
+        )
+
+
+_require_every_disposition_classified()
 
 
 @dataclass(frozen=True)
@@ -3082,7 +3107,11 @@ class DescopeDispositionVerdict:
             f'step {u.step_id} commit {u.commit} disposition {u.disposition}'
             for u in self.unhonoured
         )
-        return f'{DESCOPE_NOT_HONOURED_REASON_PREFIX}: {"; ".join(records)}. {_DESCOPE_REMEDY}'
+        remedies = ' '.join(
+            f'To honour {disposition}: {_DESCOPE_REMEDIES[disposition]}.'
+            for disposition in sorted({u.disposition for u in self.unhonoured})
+        )
+        return f'{DESCOPE_NOT_HONOURED_REASON_PREFIX}: {"; ".join(records)}. {remedies}'
 
     def detail(self) -> str:
         lines = [self.reason(), '', f'Measured at HEAD={self.head}.']
@@ -3224,13 +3253,33 @@ def _checked_entries(
     return tuple(e for e in entries if e.disposition in _DESCOPE_CHECKED_DISPOSITIONS)
 
 
+def _log_invalid_records(task_id: str, invalid: tuple[str, ...]) -> None:
+    for message in invalid:
+        logger.warning(
+            'descope-dispositions: invalid descope record, not checked task_id=%s: %s',
+            task_id, message,
+        )
+
+
+def _count_unresolvable(
+    unresolvable: tuple[plan_descope.DescopedStep, ...], *, task_id: str, tally: DescopeGateTally,
+) -> None:
+    tally.record_unresolvable(len(unresolvable))
+    for entry in unresolvable:
+        logger.warning(
+            'descope-dispositions: recorded commit does not resolve, not checked '
+            'task_id=%s step_id=%s commit=%s disposition=%s unresolvable_total=%d',
+            task_id, entry.step_id, entry.commit, entry.disposition, tally.unresolvable_total,
+        )
+
+
 async def _resolve_entries(
     checkout: Path, entries: tuple[plan_descope.DescopedStep, ...],
 ) -> tuple[tuple[tuple[plan_descope.DescopedStep, str], ...], tuple[plan_descope.DescopedStep, ...]]:
     resolved: list[tuple[plan_descope.DescopedStep, str]] = []
     unresolvable: list[plan_descope.DescopedStep] = []
     for entry in entries:
-        sha = await resolve_recorded_commit(checkout, entry.commit)
+        sha = await resolve_commit_or_none_in(checkout, entry.commit)
         if sha is None:
             unresolvable.append(entry)
         else:
@@ -3255,7 +3304,8 @@ async def _judge(
     landings = _landings(entry, await patch_id_of(checkout, sha), branch)
     if not landings:
         return None
-    if entry.disposition == 'revert' and await probe.any_path_restored_after(landings[0]):
+    reverted = entry.disposition == plan_descope.DescopeDisposition.REVERT
+    if reverted and await probe.any_path_restored_after(landings[0]):
         return None
     return UnhonouredDescope(
         step_id=entry.step_id, commit=entry.commit,
@@ -3284,6 +3334,7 @@ async def check_descope_dispositions(
 ) -> DescopeDispositionVerdict:
     """γ: every orphan/revert descope record is true of ``merge-base(main, HEAD)..HEAD`` (PRD C6)."""
     entries, invalid = plan_descope.parse_descoped_steps(plan.get(plan_descope.DESCOPED_STEPS_KEY))
+    _log_invalid_records(task_id, invalid)
     checked = _checked_entries(entries)
     if not checked:
         return DescopeDispositionVerdict(invalid_records=invalid)
@@ -3295,7 +3346,7 @@ async def check_descope_dispositions(
         resolved, unresolvable = await _resolve_entries(checkout, checked)
     except GitReadFailed as exc:
         return failing_open(exc, unresolvable=())
-    tally.record_unresolvable(len(unresolvable))
+    _count_unresolvable(unresolvable, task_id=task_id, tally=tally)
     if not resolved:
         return DescopeDispositionVerdict(unresolvable=unresolvable, invalid_records=invalid)
     try:

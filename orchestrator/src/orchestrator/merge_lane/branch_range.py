@@ -7,22 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
-from orchestrator.git_ops import _run
 from orchestrator.merge_lane.git_read import GitReadFailed, git_read_in
 
 _EMPTY_PATCH_IDS: Mapping[str, tuple[str, ...]] = MappingProxyType({})
 _PATCH_LOG = ('git', 'log', '-p', '--no-color', '--no-ext-diff', '--format=commit %H')
-
-
-async def resolve_recorded_commit(checkout: Path, commit: str) -> str | None:
-    """The full sha *commit* names in *checkout*, or ``None`` when no commit by that name exists."""
-    command = ['git', 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{commit}^{{commit}}']
-    rc, out, err = await _run(command, cwd=checkout)
-    if rc == 0:
-        return out.strip()
-    if rc == 1:
-        return None
-    raise GitReadFailed(command, err)
 
 
 async def patch_id_of(checkout: Path, sha: str) -> str | None:
@@ -175,6 +163,5 @@ __all__ = [
     'BranchRange',
     'RestorationProbe',
     'patch_id_of',
-    'resolve_recorded_commit',
     'snapshot_branch_range',
 ]

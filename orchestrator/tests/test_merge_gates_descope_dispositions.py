@@ -6,6 +6,7 @@ Every scene is a real repository; only the gate's public names are used.
 """
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import shutil
@@ -26,7 +27,7 @@ from orchestrator.merge_lane.gates import (
     check_descope_dispositions,
 )
 from orchestrator.merge_lane.git_read import GitReadFailed
-from orchestrator.plan_descope import DESCOPED_STEPS_KEY
+from orchestrator.plan_descope import DESCOPED_STEPS_KEY, DescopeDisposition
 
 pytestmark = pytest.mark.asyncio
 
@@ -177,6 +178,57 @@ async def test_unresolvable_recorded_commit_passes_and_is_reported(tmp_path: Pat
     assert [(e.step_id, e.commit) for e in verdict.unresolvable] == [
         ('step-1', 'deadbeefdeadbeef00'),
     ]
+
+
+async def test_an_invalid_record_beside_a_valid_orphan_is_reported_and_the_orphan_judged(
+    tmp_path: Path,
+):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n'}, 'X')
+    malformed = {**_entry('step-2', x, 'orphan'), 'note': None}
+    verdict = await _check(_plan(_entry('step-1', x, 'orphan'), malformed), repo)
+    assert not verdict.passed
+    assert [u.step_id for u in verdict.unhonoured] == ['step-1']
+    [message] = verdict.invalid_records
+    assert "'note'" in message
+
+
+async def test_unchecked_records_are_logged_on_a_passing_verdict(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    repo = _repo(tmp_path)
+    _commit(repo, {'p.txt': 'pX\n'}, 'task work')
+    malformed = {**_entry('step-2', 'abcdef1234', 'revert'), 'note': None}
+    plan = _plan(_entry('step-1', 'deadbeefdeadbeef00', 'orphan'), malformed)
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+        verdict = await _check(plan, repo)
+    assert verdict.passed
+    logged = '\n'.join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    assert 'step_id=step-1 commit=deadbeefdeadbeef00' in logged
+    assert "'note'" in logged
+
+
+@pytest.mark.parametrize('disposition', list(DescopeDisposition))
+async def test_every_disposition_but_ride_along_is_refused_when_its_commit_lands_untouched(
+    tmp_path: Path, disposition: DescopeDisposition,
+):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n'}, 'X')
+    verdict = await _check(_plan(_entry('step-1', x, disposition)), repo)
+    assert verdict.passed is (disposition is DescopeDisposition.RIDE_ALONG)
+
+
+async def test_the_reason_names_only_the_remedy_of_each_refused_disposition(tmp_path: Path):
+    repo = _repo(tmp_path)
+    x = _commit(repo, {'p.txt': 'pX\n'}, 'X')
+    orphan = (await _check(_plan(_entry('step-1', x, 'orphan')), repo)).reason()
+    revert = (await _check(_plan(_entry('step-1', x, 'revert')), repo)).reason()
+    both = (await _check(_plan(
+        _entry('step-1', x, 'orphan'), _entry('step-2', x, 'revert'),
+    ), repo)).reason()
+    assert 'To honour orphan' in orphan and 'To honour revert' not in orphan
+    assert 'To honour revert' in revert and 'To honour orphan' not in revert
+    assert 'To honour orphan' in both and 'To honour revert' in both
 
 
 async def test_12d_unowned_amend_commits_without_descope_records_pass(tmp_path: Path):
@@ -358,6 +410,24 @@ async def test_a_git_error_fails_open_keeping_the_command_and_stderr(tmp_path: P
     assert isinstance(verdict.fail_open, GitReadFailed)
     assert verdict.fail_open.command[:2] == ('git', 'merge-base')
     assert verdict.fail_open.stderr.strip()
+
+
+async def test_a_recorded_commit_git_cannot_look_up_fails_open_and_is_counted(tmp_path: Path):
+    not_a_repo = tmp_path / 'notgit'
+    not_a_repo.mkdir()
+    queue = EscalationQueue(tmp_path / 'esc')
+    tally = DescopeGateTally(clock=_Clock())
+    plan = _plan(_entry('step-1', 'abcdef1234', 'orphan'))
+    for _ in range(DescopeGateTally.STORM_THRESHOLD):
+        verdict = await check_descope_dispositions(
+            plan, not_a_repo, 'main', escalation_queue=queue, task_id='4033', tally=tally,
+        )
+        assert verdict.passed
+        assert verdict.unresolvable == ()
+        assert isinstance(verdict.fail_open, GitReadFailed)
+        assert verdict.fail_open.command[:2] == ('git', 'rev-parse')
+        assert verdict.fail_open.stderr.strip()
+    assert len(_storm_alarms(queue)) == 1
 
 
 async def test_a_fail_open_storm_files_one_deduped_alarm(tmp_path: Path):
