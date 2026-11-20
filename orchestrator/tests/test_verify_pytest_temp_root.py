@@ -111,3 +111,81 @@ async def test_a_nested_session_in_a_leg_leaves_the_hosts_default_temp_root_unto
     for root in recorded:
         assert not Path(root).exists(), f'the leg ended but its temp root {root} remains'
     assert list(private_roots_dir().iterdir()) == []
+
+
+BASETEMP_RECORDER = '''\
+from pathlib import Path
+
+
+def test_records_its_basetemp(tmp_path_factory):
+    record = Path(__file__).resolve().parent / 'basetemp'
+    record.write_text(str(tmp_path_factory.getbasetemp()))
+'''
+
+CHAINED_SESSIONS = ('a', 'b', 'c', 'd')
+
+
+class EarlierSessionTreeDeleted(AssertionError):
+    """A later session in the same leg deleted an earlier session's finished tree."""
+
+
+def write_chained_sessions_leg(worktree: Path) -> str:
+    (worktree / 'test_leg.sh').write_text(
+        '#!/usr/bin/env bash\n'
+        f'{shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovider .\n'
+    )
+    for name in CHAINED_SESSIONS:
+        probe = worktree / name
+        probe.mkdir()
+        (probe / 'pytest.ini').write_text('[pytest]\n')
+        (probe / 'test_records_basetemp.py').write_text(BASETEMP_RECORDER)
+    sessions = ' && '.join(f'cd {name} && bash ../test_leg.sh && cd ..' for name in CHAINED_SESSIONS)
+    witness = (
+        f'if test -d "$(cat {CHAINED_SESSIONS[0]}/basetemp)"; then echo present; else echo absent; fi'
+        ' > first-session-tree'
+    )
+    return f'{sessions} && {witness}'
+
+
+@pytest.mark.xfail(  # debt: ticket tkt_0RX7J4FXTAJJ5K2PQTDENT2G9J
+    strict=True,
+    raises=EarlierSessionTreeDeleted,
+    reason='one leg gives all its sessions one temp root; per-session isolation is a follow-up',
+)
+@pytest.mark.asyncio
+async def test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    temp_dir = tmp_path / 'tmp'
+    temp_dir.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
+    worktree = tmp_path / 'worktree'
+    worktree.mkdir()
+    config = OrchestratorConfig(
+        project_root=worktree,
+        verify_admission_enabled=False,
+        verify_use_cgroup_scope=False,
+        verify_cold_preprovision_command='',
+        verify_env={},
+    )
+    module = ModuleConfig(
+        prefix='__fallback__',
+        test_command=write_chained_sessions_leg(worktree),
+        lint_command=None,
+        type_check_command=None,
+    )
+
+    result = await run_verification(
+        worktree, config, module, allow_cold_cache=False, max_retries=0, role='task',
+        segment_chained_test=False,
+    )
+
+    assert result.passed, result.summary
+    basetemps = [(worktree / name / 'basetemp').read_text() for name in CHAINED_SESSIONS]
+    assert len(set(basetemps)) == len(CHAINED_SESSIONS), basetemps
+    if (worktree / 'first-session-tree').read_text().strip() != 'present':
+        raise EarlierSessionTreeDeleted(
+            f'a later pytest session in the same leg deleted {basetemps[0]} before the leg ended: '
+            'the leg shares one PYTEST_DEBUG_TEMPROOT, and each session exit cleans the dead '
+            'numbered dirs more than tmp_path_retention_count behind it'
+        )

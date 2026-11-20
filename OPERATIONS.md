@@ -409,6 +409,12 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
   legs and lane sub-runs no longer write to or clean `/tmp/pytest-of-<user>`.
   Only pytest runs outside verify still use that root: agent shells and
   interactive sessions.
+- **Inside one leg, sessions still share.** Every pytest session in a leg
+  uses the leg's one directory. A later session's exit can still delete an
+  earlier session's finished tree, most often on the unsegmented merge chain,
+  and that delete counts toward the later session's duration. The strict xfail
+  `orchestrator/tests/test_verify_pytest_temp_root.py::test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends`
+  pins this and names its follow-up.
 - **Leaks.** An entry with no running leg leaked from a process killed
   mid-leg. Measure them with `du -sh /tmp/df-pytest-temproots-$(id -u)`.
   Entries older than a day are safe to `rm -rf`. Otherwise the host's
