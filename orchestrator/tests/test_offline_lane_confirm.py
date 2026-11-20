@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -78,6 +79,7 @@ from orchestrator.offline_lane_runs import (
     require_current_pass,
     suite_runner,
 )
+from orchestrator.pytest_temp_root import private_roots_dir
 from orchestrator.verify import parse_pytest_failures
 from orchestrator.verify_cmd import ToolKind, parse_config_command
 
@@ -915,6 +917,9 @@ class TestRealPytestGenericLeg:
         seed_dead_session_dirs(host)
         before = listing(host)
         monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(host))
+        temp_dir = tmp_path / 'tmp'
+        temp_dir.mkdir()
+        monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
         project = lane_project(
             tmp_path / 'wt', 'test_grouped_flaky', 'test_records_its_temp_root', addopts=POOLED_ADDOPTS,
         )
@@ -922,10 +927,16 @@ class TestRealPytestGenericLeg:
         detect = await _detect(store, LANE, project)
 
         assert [f.node for f in detect.failures] == [node_id('test_grouped_flaky')]
-        assert inherited_temp_root(project) == str(host), (
-            'the pooled session never inherited PYTEST_DEBUG_TEMPROOT, so it would '
-            'use the real host temp root and leave the stand-in untouched with or '
-            'without --basetemp: the assertion below would pass vacuously'
+        inherited = inherited_temp_root(project)
+        assert inherited and inherited != str(host), (
+            'the pooled session never got a private temp root from the lane launcher: '
+            f'it inherited {inherited!r}'
+        )
+        assert Path(inherited).parent == private_roots_dir(), (
+            f'the pooled session inherited {inherited!r}, not a root under {private_roots_dir()}'
+        )
+        assert not Path(inherited).exists(), (
+            f'the sub-run ended but its private temp root {inherited} remains'
         )
         after = listing(host)
         assert after == before, (
