@@ -6,9 +6,12 @@ scenarios follow in this file under ``TestRealPytest…`` classes.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import shlex
+import signal
 import sys
 import tempfile
 from collections.abc import Callable
@@ -31,6 +34,7 @@ from _lane_confirm_project import (
     write_script,
 )
 from _serial_recovery_helpers import effective_worker_count
+from shared.proc_group import pid_running
 
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_confirm import (
@@ -76,6 +80,7 @@ from orchestrator.offline_lane_runs import (
     infra_runner,
     junit_failing_node_ids,
     junit_node_outcomes,
+    launch,
     require_current_pass,
     suite_runner,
 )
@@ -1064,6 +1069,48 @@ class TestRealPytestSignalEnded:
         killed = _confirm_record(store, LANE.name)
         assert killed.ended_by == EndedBy.SIGNAL
         assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_SIGNAL_ENDED, str(killed.returncode))
+
+
+async def _wait_for_file(path: Path, *, timeout_secs: float = 30.0) -> str:
+    deadline = asyncio.get_running_loop().time() + timeout_secs
+    while not (path.is_file() and path.read_text().endswith('\n')):
+        assert asyncio.get_running_loop().time() < deadline, f'{path} never appeared'
+        await asyncio.sleep(0.05)
+    return path.read_text().strip()
+
+
+class TestCancelledLaunch:
+    @pytest.mark.asyncio
+    async def test_a_cancelled_sub_run_is_killed_while_its_private_temp_root_still_exists(
+        self, tmp_path: Path, store: RunRecordStore,
+    ) -> None:
+        started, seen, grandchild = tmp_path / 'started', tmp_path / 'seen', tmp_path / 'grandchild.pid'
+        script = (
+            f'trap \'if test -d "$PYTEST_DEBUG_TEMPROOT"; then echo present; else echo absent; fi'
+            f' > {shlex.quote(str(seen))}; exit 143\' TERM; '
+            f'sleep 300 & echo $! > {shlex.quote(str(grandchild))}; '
+            f'echo "$PYTEST_DEBUG_TEMPROOT" > {shlex.quote(str(started))}; wait'
+        )
+        lane_pass = store.allocate_pass('hang', Leg.GENERIC, HEAD)
+        sub_run = asyncio.create_task(launch(
+            ['sh', '-c', script], cwd=tmp_path, env=dict(os.environ), store=store,
+            lane_pass=lane_pass, phase=Phase.DETECT, output_format=OutputFormat.PYTEST,
+        ))
+        root = Path(await _wait_for_file(started))
+        sleeper = int(await _wait_for_file(grandchild))
+        try:
+            sub_run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sub_run
+            assert not pid_running(sleeper), 'the cancelled sub-run left its process group running'
+            assert seen.is_file(), 'the cancelled sub-run was never signalled'
+            assert seen.read_text().strip() == 'present', (
+                'the sub-run was signalled only after its private temp root was removed'
+            )
+            assert not root.exists()
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(sleeper, signal.SIGKILL)
 
 
 def _numeric_stub(worktree: Path, *, confirm_exit: int, printed: str) -> None:

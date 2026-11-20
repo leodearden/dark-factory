@@ -241,7 +241,8 @@ async def launch(
 ) -> Launched:
     """Run *argv* with its output streamed to *lane_pass*'s *phase* log, then record it.
 
-    The child runs under a private pytest temp root that is removed when it exits.
+    The child runs under a private pytest temp root that is removed when it exits;
+    cancelled, its whole process group is killed before the root goes.
     Nothing of the output is held in memory while the child runs; the read,
     the parse, the junit read and the record write happen in one hop off the event loop.
     The whole output comes back as ``text``; ``tail`` is its last ``_TAIL_CHARS`` characters.
@@ -252,9 +253,14 @@ async def launch(
         with output_path.open('wb') as output:
             proc = await asyncio.create_subprocess_exec(
                 *argv, cwd=str(cwd), env=temp_root.export_into(env),
-                stdout=output, stderr=asyncio.subprocess.STDOUT,
+                stdout=output, stderr=asyncio.subprocess.STDOUT, start_new_session=True,
             )
-            await proc.wait()
+            pgid = proc.pid
+            try:
+                await proc.wait()
+            except asyncio.CancelledError:
+                await terminate_process_group(proc, pgid)
+                raise
         ended_at = store.now()
     returncode = proc.returncode or 0
 
