@@ -66,6 +66,27 @@ async def test_the_root_and_everything_under_it_is_removed_on_exit(temp_dir: Pat
     assert private_roots_dir().is_dir()
 
 
+async def test_removal_never_follows_a_symlink_out_of_the_root(
+    tmp_path: Path, temp_dir: Path,
+) -> None:
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'kept').write_text('x')
+    outside.chmod(0o500)
+    try:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            read_only = root.path / 'read-only'
+            read_only.mkdir()
+            (read_only / 'link').symlink_to(outside)
+            read_only.chmod(0o500)
+        assert not root.path.exists()
+        assert outside.stat().st_mode & 0o777 == 0o500
+        assert (outside / 'kept').read_text() == 'x'
+    finally:
+        outside.chmod(0o700)
+
+
 async def test_the_root_is_removed_when_the_body_raises(temp_dir: Path) -> None:
     class Boom(Exception):
         pass
