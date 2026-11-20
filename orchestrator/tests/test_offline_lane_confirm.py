@@ -833,6 +833,14 @@ def _clock_every(step: timedelta) -> Callable[[], datetime]:
     return lambda: T0 + step * next(ticks)
 
 
+@pytest.fixture(autouse=True)
+def private_temp_roots_under_tmp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every lane sub-run here takes its private pytest temp root under tmp_path, not the host's real roots dir."""
+    temp_dir = tmp_path / 'tmp'
+    temp_dir.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
+
+
 @pytest.fixture
 def store(tmp_path: Path) -> RunRecordStore:
     return RunRecordStore(tmp_path / 'records', clock=_clock_every(SPACING))
@@ -917,9 +925,6 @@ class TestRealPytestGenericLeg:
         seed_dead_session_dirs(host)
         before = listing(host)
         monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(host))
-        temp_dir = tmp_path / 'tmp'
-        temp_dir.mkdir()
-        monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
         project = lane_project(
             tmp_path / 'wt', 'test_grouped_flaky', 'test_records_its_temp_root', addopts=POOLED_ADDOPTS,
         )
