@@ -13,6 +13,7 @@ import contextlib
 import logging
 import os
 import shutil
+import stat
 import tempfile
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
@@ -42,7 +43,19 @@ class PytestTempRoot:
 def _allocate() -> Path:
     parent = private_roots_dir()
     parent.mkdir(mode=0o700, exist_ok=True)
+    _require_private_dir(parent)
     return Path(tempfile.mkdtemp(dir=parent))
+
+
+def _require_private_dir(directory: Path) -> None:
+    """Refuse *directory* unless it is a real directory that only this uid can enter."""
+    status = directory.lstat()
+    if not stat.S_ISDIR(status.st_mode):
+        raise NotADirectoryError(f'{directory} is not a real directory')
+    if status.st_uid != os.getuid():
+        raise PermissionError(f'{directory} is owned by uid {status.st_uid}, not {os.getuid()}')
+    if status.st_mode & 0o077:
+        raise PermissionError(f'{directory} is open to other users (mode {stat.S_IMODE(status.st_mode):o})')
 
 
 def _make_dirs_user_writable(root: Path) -> None:
@@ -73,7 +86,7 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
     """A fresh root under :func:`private_roots_dir`, removed off the event loop on exit."""
     path: Path | None
     try:
-        path = _allocate()
+        path = await asyncio.to_thread(_allocate)
     except OSError as exc:
         logger.warning(
             "could not allocate a private pytest temp root; running this leg under "

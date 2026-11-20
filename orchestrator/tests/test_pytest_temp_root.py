@@ -7,6 +7,7 @@ import logging
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -120,3 +121,61 @@ async def test_allocation_failure_runs_the_body_with_env_unchanged(
         record.name == 'orchestrator.pytest_temp_root' and record.levelno == logging.WARNING
         for record in caplog.records
     )
+
+
+def _symlinked_to_a_dir_elsewhere(parent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir(mode=0o700)
+    parent.symlink_to(elsewhere)
+    return elsewhere
+
+
+def _open_to_other_users(parent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    parent.mkdir()
+    parent.chmod(0o755)
+    return parent
+
+
+def _owned_by_another_uid(parent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    real_uid = os.getuid()
+    monkeypatch.setattr(os, 'getuid', lambda: real_uid + 1)
+    return private_roots_dir()
+
+
+@pytest.mark.parametrize(
+    'arrange', [_symlinked_to_a_dir_elsewhere, _open_to_other_users, _owned_by_another_uid],
+)
+async def test_a_roots_dir_another_user_could_control_is_refused(
+    tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, arrange: Any,
+) -> None:
+    where_roots_would_land = arrange(private_roots_dir(), tmp_path, monkeypatch)
+    with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+        async with private_pytest_temp_root() as root:
+            assert root.path is None
+            assert root.export_into({'A': '1'}) == {'A': '1'}
+    assert list(where_roots_would_land.iterdir()) == []
+    assert any(
+        record.name == 'orchestrator.pytest_temp_root' and str(private_roots_dir()) in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root removes entries from a read-only directory')
+async def test_a_root_that_cannot_be_removed_is_named_in_a_warning(
+    temp_dir: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    parent = private_roots_dir()
+    try:
+        with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+            async with private_pytest_temp_root() as root:
+                assert root.path is not None
+                build_pytest_shaped_tree(root.path)
+                parent.chmod(0o500)
+        assert root.path.is_dir()
+        assert any(
+            record.levelno == logging.WARNING and str(root.path) in record.getMessage()
+            for record in caplog.records
+        )
+    finally:
+        parent.chmod(0o700)
