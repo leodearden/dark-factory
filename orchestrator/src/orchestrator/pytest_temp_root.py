@@ -12,12 +12,11 @@ import asyncio
 import contextlib
 import logging
 import os
+import shutil
 import tempfile
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-
-from orchestrator.tree_removal import remove_tree
 
 logger = logging.getLogger(__name__)
 
@@ -58,18 +57,20 @@ def _make_dirs_user_writable(root: Path) -> None:
                     os.chmod(directory, 0o700)
 
 
-async def _remove_root(path: Path) -> None:
+def _remove_tree(path: Path) -> None:
     """Remove *path*, retrying once with its directories made writable; never raises."""
-    try:
-        await remove_tree(path)
-    except OSError:
-        await asyncio.to_thread(_make_dirs_user_writable, path)
-        await remove_tree(path, ignore_errors=True)
+    shutil.rmtree(path, ignore_errors=True)
+    if not os.path.lexists(path):
+        return
+    _make_dirs_user_writable(path)
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.lexists(path):
+        logger.warning('could not fully remove private pytest temp root %s', path)
 
 
 @contextlib.asynccontextmanager
 async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
-    """A fresh root under :func:`private_roots_dir`, removed by ``remove_tree`` on exit."""
+    """A fresh root under :func:`private_roots_dir`, removed off the event loop on exit."""
     path: Path | None
     try:
         path = _allocate()
@@ -83,4 +84,4 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
         yield PytestTempRoot(path)
     finally:
         if path is not None:
-            await _remove_root(path)
+            await asyncio.to_thread(_remove_tree, path)
