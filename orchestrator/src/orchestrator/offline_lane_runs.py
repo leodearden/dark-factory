@@ -39,6 +39,7 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
     classify_exit,
 )
+from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.verify import (
     _extract_failing_test_ids_from_junit,
     extract_test_outcomes_from_junit,
@@ -240,18 +241,21 @@ async def launch(
 ) -> Launched:
     """Run *argv* with its output streamed to *lane_pass*'s *phase* log, then record it.
 
+    The child runs under a private pytest temp root that is removed when it exits.
     Nothing of the output is held in memory while the child runs; the read,
     the parse, the junit read and the record write happen in one hop off the event loop.
     The whole output comes back as ``text``; ``tail`` is its last ``_TAIL_CHARS`` characters.
     """
     output_path = lane_pass.output_path(phase)
     started_at = store.now()
-    with output_path.open('wb') as output:
-        proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=str(cwd), env=env, stdout=output, stderr=asyncio.subprocess.STDOUT,
-        )
-        await proc.wait()
-    ended_at = store.now()
+    async with private_pytest_temp_root() as temp_root:
+        with output_path.open('wb') as output:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, cwd=str(cwd), env=temp_root.export_into(env),
+                stdout=output, stderr=asyncio.subprocess.STDOUT,
+            )
+            await proc.wait()
+        ended_at = store.now()
     returncode = proc.returncode or 0
 
     def record_run() -> Launched:
