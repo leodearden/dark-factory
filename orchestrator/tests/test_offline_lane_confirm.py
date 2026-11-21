@@ -33,6 +33,7 @@ from _lane_confirm_project import (
     write_pytest_config,
     write_script,
 )
+from _poll_responsive import poll_responsive
 from _serial_recovery_helpers import effective_worker_count
 from shared.proc_group import pid_running
 
@@ -1071,11 +1072,11 @@ class TestRealPytestSignalEnded:
         assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_SIGNAL_ENDED, str(killed.returncode))
 
 
-async def _wait_for_file(path: Path, *, timeout_secs: float = 30.0) -> str:
-    deadline = asyncio.get_running_loop().time() + timeout_secs
-    while not (path.is_file() and path.read_text().endswith('\n')):
-        assert asyncio.get_running_loop().time() < deadline, f'{path} never appeared'
-        await asyncio.sleep(0.05)
+async def _wait_for_file(path: Path) -> str:
+    await poll_responsive(
+        lambda: path.is_file() and path.read_text().endswith('\n'),
+        label=f'{path} to be written', interval=0.05,
+    )
     return path.read_text().strip()
 
 
