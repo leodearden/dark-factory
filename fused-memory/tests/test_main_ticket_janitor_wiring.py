@@ -14,6 +14,7 @@ import pytest
 import pytest_asyncio
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TicketJanitorConfig
 from fused_memory.middleware.curation_deferral import DeferReason
@@ -25,13 +26,16 @@ from fused_memory.middleware.curator_types import (
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_janitor import curation_backlog_anchor
-from fused_memory.middleware.ticket_store import AWAITING_CURATION, TicketStore
+from fused_memory.middleware.ticket_store import TicketStatus, TicketStore
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.main import _build_ticket_janitor
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 PROJECT_ROOT = '/project'
 PROJECT_ID = 'project'
 DEADLINE_SECONDS = 5.0
+TINY_BACKOFF_SECONDS = 0.001
 
 
 class _DeferThenHoldCurator:
@@ -47,7 +51,7 @@ class _DeferThenHoldCurator:
     ) -> PreparedCandidate:
         return PreparedCandidate(candidate=candidate, pool=[], pool_sizes={}, prompt_tokens=0)
 
-    async def curate_batch_prepared(
+    async def curate_prepared(
         self, prepared: list[PreparedCandidate], project_id: str, project_root: str,
     ) -> list[CuratorDecision]:
         if self._defer_next:
@@ -61,17 +65,12 @@ class _DeferThenHoldCurator:
         return None
 
 
-@pytest.fixture(autouse=True)
-def _combine_audit_in_tmp(monkeypatch, tmp_path):
-    monkeypatch.setenv('DARK_FACTORY_DATA_DIR', str(tmp_path / 'data'))
-
-
 @pytest.fixture
 def config() -> FusedMemoryConfig:
     cfg = FusedMemoryConfig()
     cfg.curator = CuratorConfig(
-        deferral_backoff_base_seconds=0.001,
-        deferral_backoff_max_seconds=0.001,
+        deferral_backoff_base_seconds=TINY_BACKOFF_SECONDS,
+        deferral_backoff_max_seconds=TINY_BACKOFF_SECONDS,
         janitor=TicketJanitorConfig(curation_backlog_escalation_min_attempts=1),
     )
     return cfg
@@ -112,13 +111,18 @@ async def _park_through(interceptor: TaskInterceptor) -> str:
         interceptor.resolve_ticket(ticket_id, PROJECT_ROOT, timeout_seconds=DEADLINE_SECONDS),
         timeout=DEADLINE_SECONDS + 1,
     )
-    assert answer['status'] == AWAITING_CURATION
+    assert answer['status'] == TicketStatus.AWAITING_CURATION
     return ticket_id
+
+
+async def _let_tiny_backoff_pass() -> None:
+    await asyncio.sleep(TINY_BACKOFF_SECONDS * 5)
 
 
 @pytest.mark.asyncio
 async def test_built_janitor_drains_through_the_interceptor(config, store, make_interceptor):
     ticket_id = await _park_through(make_interceptor(_DeferThenHoldCurator(defer_first=True)))
+    await _let_tiny_backoff_pass()
     curator = _DeferThenHoldCurator(defer_first=False)
     restarted = make_interceptor(curator)
     assert restarted.is_worker_alive(PROJECT_ID) is False
