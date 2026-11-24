@@ -255,8 +255,10 @@ def test_row14_cancel_verify_kills_a_lane_run_and_keeps_the_lane(
     repo, head_sha, lane_root = lane_host
     config = use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
     pgf = pgid_file(GitOps(config.git, repo).worktree_base, 'req-lane')
+    started = tmp_path / 'started'
     child = _spawn_lane_verify_task(
-        tmp_path, repo, lane_root, 1, head_sha, 'sleep 300', '--request-id', 'req-lane',
+        tmp_path, repo, lane_root, 1, head_sha,
+        f'touch {shlex.quote(str(started))} && exec sleep 300', '--request-id', 'req-lane',
     )
     pgid: int | None = None
     try:
@@ -264,6 +266,8 @@ def test_row14_cancel_verify_kills_a_lane_run_and_keeps_the_lane(
         pgid = int(pgf.read_text().strip())
         lane = wait_for_recorded_cold_worktree(pgf, child)
         assert lane == lane_path(lane_root, 0)
+        # cancel-verify's tree snapshot misses a test command spawned after it is taken.
+        assert wait_for_child(child, started.exists), 'the lane run never started its test command'
 
         r = invoke_cancel_verify(tmp_path, 'req-lane')
 
