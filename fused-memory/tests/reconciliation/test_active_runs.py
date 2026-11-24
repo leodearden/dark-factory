@@ -12,6 +12,7 @@ mid-cycle cannot leak a phantom-busy entry.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
@@ -19,8 +20,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from fused_memory.models.reconciliation import StageReport
-from fused_memory.reconciliation.active_runs import ActiveRunRegistry
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry, CycleProgress
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from reconciliation._cycle_progress_fixtures import FakeClock
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
 
 RUN_ID = "run-abc"
@@ -107,6 +109,95 @@ def test_snapshot_returns_json_serializable_independent_copies():
         again = reg.snapshot()
         assert again[0]["stage"] == "stage1_memory_consolidation"
         assert "extra" not in again[0]
+
+
+# ---------------------------------------------------------------------------
+# Progress stamps (task 3767): every entry carries the instant it last
+# advanced and the run whose stage CLI is executing, which the cycle-progress
+# alarm ages. snapshot() keeps its 4-key /health shape.
+# ---------------------------------------------------------------------------
+
+
+def test_track_entry_stamps_progress_at_entry():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    entered_at = clock()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        clock.advance(5)
+        assert reg.progress_snapshot() == (
+            CycleProgress(
+                project_id=PROJECT_ID,
+                run_id=RUN_ID,
+                started_at=STARTED_AT,
+                stage=None,
+                stage_run_id=RUN_ID,
+                progressed_at=entered_at,
+            ),
+        )
+
+
+def test_handle_stage_moves_progress_and_keeps_health_shape():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT) as active:
+        moved_to = clock.advance(30)
+        active.stage("memory_consolidator")
+        (progress,) = reg.progress_snapshot()
+        assert progress.stage == "memory_consolidator"
+        assert progress.progressed_at == moved_to
+        assert reg.snapshot() == [{
+            "project_id": PROJECT_ID,
+            "run_id": RUN_ID,
+            "stage": "memory_consolidator",
+            "started_at": STARTED_AT,
+        }]
+
+
+def test_enter_stage_sets_stage_stage_run_id_and_progress():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        moved_to = clock.advance(90)
+        reg.enter_stage(RUN_ID, "task_knowledge_sync", stage_run_id="child-run")
+        (progress,) = reg.progress_snapshot()
+        assert progress.stage == "task_knowledge_sync"
+        assert progress.stage_run_id == "child-run"
+        assert progress.progressed_at == moved_to
+
+
+def test_enter_stage_on_untracked_run_is_a_noop():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        before = reg.progress_snapshot()
+        clock.advance(10)
+        reg.enter_stage("not-tracked", "integrity_check", stage_run_id="x")
+        assert reg.progress_snapshot() == before
+    reg.enter_stage(RUN_ID, "integrity_check", stage_run_id="x")
+    assert reg.progress_snapshot() == ()
+
+
+def test_cycle_progress_is_frozen_and_cleared_on_exit():
+    reg = ActiveRunRegistry(clock=FakeClock())
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        (progress,) = reg.progress_snapshot()
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            progress.stage = "MUTATED"  # type: ignore[misc]
+    assert reg.progress_snapshot() == ()
+    with pytest.raises(ValueError), reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        raise ValueError("boom")
+    assert reg.progress_snapshot() == ()
+
+
+def test_registry_clock_is_injected_or_tz_aware_utc_by_default():
+    clock = FakeClock()
+    assert ActiveRunRegistry(clock=clock).clock is clock
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        (progress,) = reg.progress_snapshot()
+    assert progress.progressed_at.tzinfo is not None
+    assert progress.progressed_at.utcoffset().total_seconds() == 0
+    assert reg.clock().utcoffset().total_seconds() == 0
 
 
 # ---------------------------------------------------------------------------
