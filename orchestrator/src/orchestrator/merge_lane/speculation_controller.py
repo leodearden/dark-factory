@@ -289,14 +289,14 @@ class LiveTip:
 
 
 def fresh_dequeue_offer(
-    newest_build: LiveTip | None, dead: Container[str], frozen_tip: LiveTip | None,
+    newest_build: LiveTip | None, dead: Container[str], live_tip: LiveTip | None,
 ) -> LiveTip | None:
     """The base offered to a fresh dequeue (task 10851): the merger's newest
-    build awaiting dispatch, else *frozen_tip*. A build whose commit is empty
-    or *dead* offers nothing, so the request never stacks beside it on an
-    older tip, where no dispatch-time check would re-merge it."""
+    build awaiting dispatch, else *live_tip*, the newest live frontier entry
+    (task 11002). A build whose commit is empty or *dead* offers nothing, so
+    the request never stacks beside it on an older tip."""
     if newest_build is None:
-        return frozen_tip
+        return live_tip
     if not newest_build.sha or newest_build.sha in dead:
         return None
     return newest_build

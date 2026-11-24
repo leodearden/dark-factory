@@ -6699,18 +6699,17 @@ class SpeculativeMergeWorker:
         held = [sha for sha in shas if self._speculation_controller.holds_base(sha)]
         if not held:
             return
-        live_tip = self._live_frozen_tip(doomed)
+        live_tip = self._newest_live_tip(doomed)
         for sha in held:
             self._speculation_controller.on_base_invalidated(sha, live_tip)
 
-    def _live_frozen_tip(self, doomed: Collection[str] = ()) -> LiveTip | None:
-        """The frozen-prefix tip the §5.3 detector expects, with its owner,
-        while it is live, else None; *doomed* commits count as dead, and it
-        reads no main (plans/merge-lane-policy-prd.md D1)."""
+    def _newest_live_tip(self, doomed: Collection[str] = ()) -> LiveTip | None:
+        """The base policy's newest live frontier tip, with its owner, else
+        None; *doomed* commits count as dead, and it reads no main
+        (plans/merge-lane-policy-prd.md D1 as amended by task 11002)."""
         frontier = self._verify_frontier_entries()
         tip = choose_remerge_base(
-            '', self._newest_frozen_commit() or '', {*self._dead_base_commits, *doomed}, frontier,
-            permit_available=True,
+            '', {*self._dead_base_commits, *doomed}, frontier, permit_available=True,
         ).tip
         if tip is None:
             return None
@@ -6725,7 +6724,7 @@ class SpeculativeMergeWorker:
             return None
         return fresh_dequeue_offer(
             self._merger_build_awaiting_dispatch(), self._dead_base_commits,
-            self._live_frozen_tip(),
+            self._newest_live_tip(),
         )
 
     def _merger_build_awaiting_dispatch(self) -> LiveTip | None:
@@ -8038,7 +8037,8 @@ class SpeculativeMergeWorker:
         item: SpeculativeItem,
         main_sha: str,
     ) -> VerifyBaseDivergence | None:
-        """Detect, log and escalate a real-verify dispatched off the frozen tip (PRD §5.3).
+        """Detect, log and escalate a real-verify dispatched off both the
+        frozen tip and the newest live tip (PRD §5.3; task 11002).
 
         A DETECTOR, never a refusal (esc-3206-3): it changes no control flow
         and mutates no lane state.  The soundness property §5.3 reaches for is
@@ -8054,9 +8054,11 @@ class SpeculativeMergeWorker:
         one computation.  The policy, fell-to-main carve-out included, is
         :func:`detect_verify_base_divergence`.
         """
+        live_tip = self._newest_live_tip()
         divergence = detect_verify_base_divergence(
             item,
             self.frozen_prefix_tip(main_sha),
+            live_tip=None if live_tip is None else live_tip.sha,
             verify_depth=len(self.frozen_prefix()),
             observed_at=self._clock.now(),
         )
@@ -8065,7 +8067,7 @@ class SpeculativeMergeWorker:
         logger.warning(
             'ε=1890 §5.3 guard (verify-base detector): task %s (rid=%s) dispatched for '
             'real-verify against a base (%r) that is NOT the frozen-prefix tip '
-            "(%r); verify_depth=%d.  Recorded in snapshot()['verify_base_divergences'] "
+            "(%r) nor the newest live tip; verify_depth=%d.  Recorded in snapshot()['verify_base_divergences'] "
             'and filed as an L1 merge_verify_base_divergence; control flow '
             'unchanged (esc-3206-3, PRD §5.3).',
             divergence.task_id,
@@ -12473,23 +12475,30 @@ class SpeculativeMergeWorker:
         """Where *item*'s recovery re-merge goes, decided before its site emits
         the triggering row (plans/merge-lane-policy-prd.md D1).
 
-        *item*'s own commit and the *doomed* commits already count as dead,
-        and its own entry is not part of the frontier.  Synchronous, so the
-        frontier and the dead-base ledger are read with no await between them.
+        The anchor is the newest live entry of the frontier
+        :meth:`_remerge_inputs` builds.  Synchronous, so the frontier and the
+        dead-base ledger are read with no await between them.
         """
+        frontier, dead = self._remerge_inputs(item, doomed)
+        return claim_remerge_base(
+            main_sha=main_sha,
+            dead_bases=dead,
+            frontier=frontier,
+            held_permit=held_permit,
+            ledger=self._speculation_ledger,
+        )
+
+    def _remerge_inputs(
+        self, item: SpeculativeItem, doomed: Collection[str],
+    ) -> tuple[list[InflightEntry], set[str]]:
+        """The verify frontier without *item*'s own request, and the dead
+        bases with *item*'s own commit and the *doomed* commits added."""
         own = item.merge_result.merge_commit if isinstance(item, RealMergeItem) else None
         frontier = [
             e for e in self._verify_frontier_entries()
             if e.item.request.request_id != item.request.request_id
         ]
-        return claim_remerge_base(
-            main_sha=main_sha,
-            frozen_tip=frontier_tip(frontier) or main_sha,
-            dead_bases={*self._dead_base_commits, (own or '').strip(), *doomed} - {''},
-            frontier=frontier,
-            held_permit=held_permit,
-            ledger=self._speculation_ledger,
-        )
+        return frontier, {*self._dead_base_commits, (own or '').strip(), *doomed} - {''}
 
     def _claim_with_entry_permit(
         self,

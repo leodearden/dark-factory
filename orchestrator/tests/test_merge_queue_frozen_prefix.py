@@ -60,6 +60,7 @@ from _merge_lane_fakes import (
     RecordingEscalations,
     lane_scene_config,
     make_lane,
+    pending_verify_task,
 )
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -84,15 +85,6 @@ from orchestrator.merge_lane.worker import (
     SpeculativeItem,
     SpeculativeMergeWorker,
 )
-
-# ── Module-level sentinel for verify_task in pure unit tests ─────────────────
-#
-# _frozen_inflight_entries() only checks `e.verify_task is not None`, so any
-# non-None object doubles as a verifying-entry sentinel in tests that do not
-# need a real asyncio.Task (no event-loop required for the accessor methods
-# themselves).  The type annotation is unenforced at runtime.
-_SENTINEL_VERIFY_TASK = object()  # (not a dataframe)
-
 
 # ── Fixtures (mirrored from test_merge_queue_conflict_graph.py) ───────────────
 
@@ -215,15 +207,15 @@ def _make_inflight_entry(
 ) -> InflightEntry:
     """Build an InflightEntry for unit tests.
 
-    verifying=True  → verify_task set to _SENTINEL_VERIFY_TASK (any non-None
-                       object; frozen_prefix() only checks `is not None`).
+    verifying=True  → a verify that never completes, so the entry is frozen
+                       and its verify is alive.
     verifying=False → verify_task=None (passthrough entry; excluded from the
                        frozen prefix by §5.3 definition).
     """
     return InflightEntry(
         item=item,
         lease=None,
-        verify_task=_SENTINEL_VERIFY_TASK if verifying else None,  # type: ignore[arg-type]
+        verify_task=pending_verify_task() if verifying else None,
         merge_wt=None,
         was_speculative=False,
     )

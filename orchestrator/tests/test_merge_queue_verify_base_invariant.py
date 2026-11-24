@@ -44,7 +44,7 @@ from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _merge_lane_fakes import VerifyTasks, lane_scene_config
+from _merge_lane_fakes import VerifyTasks, lane_scene_config, pending_verify_task
 from _merge_lane_fakes import verifies as verifies
 from test_merge_queue_two_layer_integration import _make_merged_item
 
@@ -70,13 +70,6 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 from orchestrator.verify_runner import HostLease
-
-# ── Module-level sentinel for verify_task in pure unit tests ─────────────────
-#
-# frozen_prefix() only checks `e.verify_task is not None`, so any non-None
-# object doubles as a verifying-entry marker (mirrors test_merge_queue_frozen_prefix.py).
-_SENTINEL_VERIFY_TASK = object()
-
 
 # ── Fixtures (mirrored from test_merge_queue_frozen_prefix.py) ───────────────
 
@@ -206,7 +199,7 @@ def _make_inflight_entry(
     return InflightEntry(
         item=item,
         lease=None,
-        verify_task=_SENTINEL_VERIFY_TASK if verifying else None,  # type: ignore[arg-type]
+        verify_task=pending_verify_task() if verifying else None,
         merge_wt=None,
         was_speculative=False,
     )

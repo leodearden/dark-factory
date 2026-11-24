@@ -640,7 +640,7 @@ class VerifyTasks:
         self._made: list[VerifyTask | GateTask] = []
 
     def pending(self) -> VerifyTask:
-        task = asyncio.create_task(_never_verifies())
+        task = pending_verify_task()
         self._made.append(task)
         return task
 
@@ -673,6 +673,12 @@ class VerifyTasks:
             task.cancel()
         if self._made:
             await asyncio.wait(self._made)
+
+
+def pending_verify_task() -> VerifyTask:
+    """A verify that never completes.  Outside :class:`VerifyTasks`, the
+    leaked-task drain (conftest.py::_drain_leaked_tasks) cancels it."""
+    return asyncio.create_task(_never_verifies())
 
 
 async def _never_verifies() -> InflightVerifyResult:
