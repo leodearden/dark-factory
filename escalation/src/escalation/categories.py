@@ -87,6 +87,7 @@ class EscalationCategory(StrEnum):
     RECON_AUTO_CONSOLIDATION_BACKLOG = 'recon_auto_consolidation_backlog'
     RECON_AUTO_CONSOLIDATION_REFUSED = 'recon_auto_consolidation_refused'
     RECON_BACKLOG_OVERFLOW = 'recon_backlog_overflow'
+    RECON_CYCLE_STALLED = 'recon_cycle_stalled'
     RECON_FAILURE = 'recon_failure'
     RECON_INTEGRITY_ISSUE = 'recon_integrity_issue'
     RECON_MISSING_INDEX = 'recon_missing_index'
