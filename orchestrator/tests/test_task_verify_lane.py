@@ -26,14 +26,14 @@ from pydantic import ValidationError
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.task_verify_lane import LANE_ROOT_MARKER, lane_path
 from orchestrator.task_verify_spec import task_spec_to_json
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import kill_process_tree, pgid_file, worktree_path_file
 from orchestrator.verify_runner import result_from_dict, result_from_json, result_to_json
 
 _LANE_WIRE_KEYS = ('host_lane', 'host_lane_kept', 'host_lane_note')
-_LANE_ROOT_MARKER = '.task-verify-lane-root'
-_LANE_0 = '_task-verify-0'
+_LANE_0_NAME = lane_path(Path(), 0).name
 
 
 def _plain_result(**overrides: object) -> VerifyResult:
@@ -87,7 +87,7 @@ def lane_host(tmp_path: Path) -> tuple[Path, str, Path]:
     repo, head_sha = seed_verify_repo(tmp_path)
     lane_root = tmp_path / 'lanes'
     lane_root.mkdir()
-    (lane_root / _LANE_ROOT_MARKER).write_text(str(repo.resolve()))
+    (lane_root / LANE_ROOT_MARKER).write_text(str(repo.resolve()))
     return repo, head_sha, lane_root
 
 
@@ -158,7 +158,7 @@ class TestLaneRuns:
         assert wt.name.startswith('_merge-')
         assert not wt.exists()
         assert _lane_facts(result) == ('', False, '')
-        assert sorted(p.name for p in lane_root.iterdir()) == [_LANE_ROOT_MARKER]
+        assert sorted(p.name for p in lane_root.iterdir()) == [LANE_ROOT_MARKER]
 
     @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     def test_rows2_3_two_runs_share_lane_0_and_keep_its_build_directory(
@@ -172,12 +172,12 @@ class TestLaneRuns:
 
         second = _verify(tmp_path, sha_b, _observe_tree_command(seen))
 
-        assert _lane_facts(first) == (_LANE_0, False, '')
-        assert _lane_facts(second) == (_LANE_0, True, '')
+        assert _lane_facts(first) == (_LANE_0_NAME, False, '')
+        assert _lane_facts(second) == (_LANE_0_NAME, True, '')
         assert (seen / 'saw_kept').exists()
         assert not (seen / 'saw_stray').exists()
         assert (seen / 'head').read_text().strip() == sha_b
-        lane = lane_root / _LANE_0
+        lane = lane_path(lane_root, 0)
         assert lane.is_dir()
         assert f'worktree {lane.resolve()}\n' in registered_worktrees(repo)
 
@@ -188,7 +188,7 @@ class TestLaneRuns:
         repo, head_sha, lane_root = lane_host
         use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
         _verify(tmp_path, head_sha, 'true')
-        warm = lane_root / _LANE_0 / '.task'
+        warm = lane_path(lane_root, 0) / '.task'
         warm.mkdir(exist_ok=True)
         (warm / 'verify_warmed').touch()
         marker = tmp_path / 'host.marker'
@@ -199,7 +199,7 @@ class TestLaneRuns:
 
         result = _verify(tmp_path, head_sha, 'true')
 
-        assert result.host_lane == _LANE_0
+        assert result.host_lane == _LANE_0_NAME
         assert marker.exists()
 
 
@@ -232,7 +232,7 @@ def test_row14_cancel_verify_kills_a_lane_run_and_keeps_the_lane(
         _wait_for_pgid_file_or_report_crash(pgf, child, timeout=30)
         pgid = int(pgf.read_text().strip())
         lane = wait_for_recorded_cold_worktree(pgf, child)
-        assert lane == lane_root / _LANE_0
+        assert lane == lane_path(lane_root, 0)
 
         r = invoke_cancel_verify(tmp_path, 'req-lane')
 
@@ -245,7 +245,7 @@ def test_row14_cancel_verify_kills_a_lane_run_and_keeps_the_lane(
         assert lane.is_dir()
         assert not pgf.exists()
         assert not worktree_path_file(pgf).exists()
-        assert _verify(tmp_path, head_sha, 'true').host_lane == _LANE_0
+        assert _verify(tmp_path, head_sha, 'true').host_lane == _LANE_0_NAME
     finally:
         if child.stdin is not None:
             child.stdin.close()

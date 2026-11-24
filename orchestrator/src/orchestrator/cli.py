@@ -1016,23 +1016,38 @@ def _merge_lane_gate(ctx: _RemoteVerifyContext) -> Iterator['VerifyResult | None
             release_merge_verify_flock(compat_fd)
 
 
-@contextlib.asynccontextmanager
-async def _verify_worktree_lifetime(
-    ctx: _RemoteVerifyContext, wt: Path,
-) -> AsyncIterator[Path]:
-    """Own *wt* for one remote verify: record it beside the pgid file, always remove it.
-
-    The record lets a cancel-verify, whose SIGKILL skips this ``finally``, reap
-    *wt* instead.
-    """
+@contextlib.contextmanager
+def _worktree_recorded(ctx: _RemoteVerifyContext, wt: Path) -> Iterator[Path]:
+    """Record *wt* beside the pgid file while the run uses it, so cancel-verify can find it."""
     try:
         if ctx.pgid_path is not None:
             write_worktree_path(ctx.pgid_path, wt)
         yield wt
     finally:
-        await ctx.git_ops.cleanup_merge_worktree(wt)
         if ctx.pgid_path is not None:
             remove_worktree_path(ctx.pgid_path)
+
+
+@contextlib.asynccontextmanager
+async def _verify_worktree_lifetime(
+    ctx: _RemoteVerifyContext, wt: Path,
+) -> AsyncIterator[Path]:
+    """Own throwaway *wt* for one remote verify: record it, always remove it, then drop the record.
+
+    The record lets a cancel-verify, whose SIGKILL skips this ``finally``, reap
+    *wt* instead.
+    """
+    from orchestrator.task_verify_lane import is_lane_name
+
+    if is_lane_name(wt.name):
+        raise ValueError(f'a task-verify lane is never removed: {wt} reached a throwaway lifetime')
+    recorded = contextlib.ExitStack()
+    try:
+        recorded.enter_context(_worktree_recorded(ctx, wt))
+        yield wt
+    finally:
+        await ctx.git_ops.cleanup_merge_worktree(wt)
+        recorded.close()
 
 
 async def _verify_merge_body(
@@ -1153,12 +1168,19 @@ def _task_spec_for_sha(sha: str, spec_json: str) -> 'TaskVerifySpec':
 async def _verify_task_body(
     sha: str, ctx: _RemoteVerifyContext, spec: 'TaskVerifySpec',
 ) -> 'VerifyResult':
-    """verify-task's body: a fresh ephemeral worktree at *sha*, then the task-role verify."""
+    """verify-task's body: the task-role verify at *sha* in a claimed lane, else a throwaway worktree."""
+    from orchestrator.task_verify_lane import claim_task_verify_lane
     from orchestrator.task_verify_run import run_task_verify_on_worktree
 
+    async with claim_task_verify_lane(ctx.config, ctx.git_ops, sha) as lane:
+        if lane.path is not None:
+            with _worktree_recorded(ctx, lane.path):
+                result = await run_task_verify_on_worktree(lane.path, ctx.config, spec)
+            return lane.facts.applied_to(result)
     wt = await ctx.git_ops.create_ephemeral_verify_worktree(sha)
     async with _verify_worktree_lifetime(ctx, wt):
-        return await run_task_verify_on_worktree(wt, ctx.config, spec)
+        result = await run_task_verify_on_worktree(wt, ctx.config, spec)
+    return lane.facts.applied_to(result)
 
 
 @main.command('verify-task')
@@ -1171,11 +1193,15 @@ async def _verify_task_body(
                    'pgid and worktree under <worktree_base>/.merge_verify_pgids/ for '
                    '``orchestrator cancel-verify --request-id X``.')
 def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None):
-    """Run a task-role verify of --sha on a fresh ephemeral worktree; print one VerifyResult JSON.
+    """Run a task-role verify of --sha; print one VerifyResult JSON.
 
-    Exit 0 on any verdict; exit 1 on a config, spec or infrastructure error, or
-    when the stdin watchdog fires.  The worktree is recorded beside the pgid
-    file so ``cancel-verify`` reaps it.  Always ephemeral: no lane flock, no
+    With ``git.task_verify_lanes`` > 0 it runs in a persistent task-verify lane,
+    which is never removed; with lanes off, or when no lane can be used, in a
+    throwaway ``_merge-`` worktree, and the result's lane fields say why
+    (plans/task-verify-lanes-prd.md §5 C5–C7).  Exit 0 on any verdict; exit 1
+    on a config, spec or infrastructure error, or when the stdin watchdog
+    fires.  The worktree is recorded beside the pgid file so ``cancel-verify``
+    finds it, and reaps it when it is a throwaway.  No merge-lane flock, no
     unscoped typecheck, no flake suppression.  PRD:
     plans/remote-task-leg-verify-prd.md §5.3.
     """
