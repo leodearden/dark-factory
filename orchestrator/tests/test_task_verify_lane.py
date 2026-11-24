@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shlex
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -21,6 +21,8 @@ from _verify_task_cli import (
     registered_worktrees,
     use_host_config,
     verify_task_child_env,
+    wait_for_child,
+    wait_for_exit,
     wait_for_recorded_cold_worktree,
 )
 from click.testing import CliRunner, Result
@@ -53,10 +55,8 @@ _LANE_WIRE_KEYS = ('host_lane', 'host_lane_kept', 'host_lane_note')
 _LANE_0_NAME = lane_path(Path(), 0).name
 
 
-def _plain_result(**overrides: object) -> VerifyResult:
-    return VerifyResult(
-        passed=True, test_output='', lint_output='', type_output='', summary='ok', **overrides,
-    )
+def _plain_result() -> VerifyResult:
+    return VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
 
 
 class TestLaneConfigKeys:
@@ -69,7 +69,7 @@ class TestLaneConfigKeys:
     @pytest.mark.parametrize('field', ['task_verify_lanes', 'task_verify_lane_min_free_gib'])
     def test_a_negative_count_is_a_load_error(self, field: str) -> None:
         with pytest.raises(ValidationError):
-            GitConfig(**{field: -1})
+            GitConfig.model_validate({field: -1})
 
     @pytest.mark.parametrize('root', ['relative/dir', ''])
     def test_a_bad_root_loads_and_is_reported_at_use(self, root: str) -> None:
@@ -85,7 +85,8 @@ class TestLaneFactsOnTheWire:
         assert result.host_lane_note == ''
 
     def test_lane_facts_survive_the_wire(self) -> None:
-        result = _plain_result(
+        result = dataclasses.replace(
+            _plain_result(),
             host_lane='_task-verify-0', host_lane_kept=True, host_lane_note='lane_recreated',
         )
         assert result_from_json(result_to_json(result)) == result
@@ -120,8 +121,11 @@ def _commit_second_change(repo: Path) -> str:
     return _git(repo, 'rev-parse', 'HEAD')
 
 
-def _lane_git(lane_root: Path | str, *, lanes: int = 1, **extra: object) -> GitConfig:
-    return GitConfig(task_verify_lanes=lanes, task_verify_lane_root=str(lane_root), **extra)
+def _lane_git(lane_root: Path | str, *, lanes: int = 1, min_free_gib: int = 0) -> GitConfig:
+    return GitConfig(
+        task_verify_lanes=lanes, task_verify_lane_root=str(lane_root),
+        task_verify_lane_min_free_gib=min_free_gib,
+    )
 
 
 def _verify(tmp_path: Path, sha: str, test_command: str, *extra: str) -> VerifyResult:
@@ -256,7 +260,7 @@ def test_row14_cancel_verify_kills_a_lane_run_and_keeps_the_lane(
     )
     pgid: int | None = None
     try:
-        _wait_for_pgid_file_or_report_crash(pgf, child, timeout=30)
+        _wait_for_pgid_file_or_report_crash(pgf, child)
         pgid = int(pgf.read_text().strip())
         lane = wait_for_recorded_cold_worktree(pgf, child)
         assert lane == lane_path(lane_root, 0)
@@ -264,11 +268,8 @@ def test_row14_cancel_verify_kills_a_lane_run_and_keeps_the_lane(
         r = invoke_cancel_verify(tmp_path, 'req-lane')
 
         assert r.exit_code == 0, r.output
-        try:
-            child.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            pytest.fail('verify-task did not exit within 20s of cancel-verify')
-        _wait_pgid_gone(pgid, timeout=20)
+        assert wait_for_exit(child), 'verify-task outlived cancel-verify'
+        _wait_pgid_gone(pgid)
         assert lane.is_dir()
         assert not pgf.exists()
         assert not worktree_path_file(pgf).exists()
@@ -278,7 +279,7 @@ def test_row14_cancel_verify_kills_a_lane_run_and_keeps_the_lane(
             child.stdin.close()
         if child.poll() is None:
             kill_process_tree(child.pid, backstop_pgid=pgid)
-            child.wait(timeout=5)
+            child.wait()
 
 
 def _verify_throwaway(
@@ -338,20 +339,18 @@ class TestLaneFallbacks:
         )
         child = _spawn_lane_verify_task(tmp_path, repo, lane_root, 2, head_sha, hold_until_go)
         try:
-            deadline = time.monotonic() + 60
-            while not where.exists() and child.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.1)
-            assert where.exists(), f'run A never started its test command (poll={child.poll()!r})'
+            assert wait_for_child(child, where.exists), 'run A never started its test command'
 
             run_b = _verify(tmp_path, head_sha, 'true')
 
             go.touch()
-            stdout, stderr = child.communicate(timeout=60)
+            stdout, stderr = child.communicate()
         finally:
             go.touch()
             if child.poll() is None:
-                kill_process_tree(child.pid)
-                child.wait(timeout=5)
+                # No --request-id: the child shares pytest's process group, so no group backstop.
+                kill_process_tree(child.pid, backstop_pgid=None)
+                child.wait()
         assert child.returncode == 0, stderr.decode()[-2000:]
         run_a = result_from_json(stdout.decode())
         assert is_lane_name(run_a.host_lane) and is_lane_name(run_b.host_lane)
@@ -464,7 +463,7 @@ class TestLanePrepare:
     ) -> None:
         repo, head_sha, lane = kept_lane
         use_host_config(
-            monkeypatch, repo, git=_lane_git(lane.parent, task_verify_lane_min_free_gib=10 ** 9),
+            monkeypatch, repo, git=_lane_git(lane.parent, min_free_gib=10 ** 9),
         )
         seen = tmp_path / 'seen'
 
@@ -550,7 +549,7 @@ def test_row12_a_lane_a_live_process_still_uses_is_left_alone(
         assert _git(lane, 'rev-parse', 'HEAD') == sha_a
     finally:
         straggler.kill()
-        straggler.wait(timeout=5)
+        straggler.wait()
 
 
 def _invoke_verify_lanes(tmp_path: Path, subcommand: str) -> Result:
@@ -681,4 +680,4 @@ class TestVerifyLanesReset:
             assert kept.read_text() == 'built'
         finally:
             straggler.kill()
-            straggler.wait(timeout=5)
+            straggler.wait()

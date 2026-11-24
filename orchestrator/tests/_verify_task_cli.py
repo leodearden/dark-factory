@@ -7,16 +7,23 @@ test_task_verify_lane.py.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 import subprocess
-import time
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from _verify_merge_cli_fixtures import _communicate_or_empty
 from click.testing import CliRunner, Result
+from shared.testing_own_time import (
+    OwnTimeExceeded,
+    WallLimitExceeded,
+    exited_unreaped,
+    wait_on_own_time,
+)
 
 import orchestrator.cli as cli_module
 import orchestrator.cli_config as cli_config
@@ -26,6 +33,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.verify_cancel import pgid_file, read_worktree_path, worktree_path_file
 
 FAKE_PGID = 55555
+CHILD_OWN_TIME_BUDGET = 30.0
 
 
 def use_host_config(
@@ -108,16 +116,40 @@ def verify_task_child_env() -> dict[str, str]:
     return env
 
 
-def wait_for_recorded_cold_worktree(
-    pgf: Path, child: subprocess.Popen, *, timeout: float = 30.0,
-) -> Path:
-    """Poll until the child has recorded its worktree and given it the cold ``.task/``."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline and child.poll() is None:
+def wait_for_child(
+    child: subprocess.Popen, done: Callable[[], bool], *, budget: float = CHILD_OWN_TIME_BUDGET,
+) -> bool:
+    """Wait until *done* holds or *child* exits, bounded by the child's own time; return ``done()``.
+
+    The child is left unreaped (shared/src/shared/testing_own_time.py::wait_on_own_time).
+    """
+    with contextlib.suppress(OwnTimeExceeded, WallLimitExceeded):
+        wait_on_own_time(child.pid, lambda: done() or exited_unreaped(child.pid), budget=budget)
+    return done()
+
+
+def wait_for_exit(child: subprocess.Popen) -> bool:
+    """Whether *child* exited within its own-time budget, reaping it if so.
+
+    Reaping matters: an unreaped group leader keeps its process group alive.
+    """
+    exited = wait_for_child(child, lambda: exited_unreaped(child.pid))
+    if exited:
+        child.wait()
+    return exited
+
+
+def wait_for_recorded_cold_worktree(pgf: Path, child: subprocess.Popen) -> Path:
+    """Wait until the child has recorded its worktree and given it the cold ``.task/``."""
+
+    def recorded_cold_worktree() -> Path | None:
         wt = read_worktree_path(pgf)
-        if wt is not None and (wt / '.task').is_dir():
-            return wt
-        time.sleep(0.1)
+        return wt if wt is not None and (wt / '.task').is_dir() else None
+
+    if wait_for_child(child, lambda: recorded_cold_worktree() is not None):
+        wt = recorded_cold_worktree()
+        assert wt is not None
+        return wt
     stdout, stderr = _communicate_or_empty(child) if child.poll() is not None else (b'', b'')
     pytest.fail(
         f'verify-task never recorded a worktree holding .task/ (poll={child.poll()!r})\n'
