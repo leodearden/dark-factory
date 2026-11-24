@@ -208,6 +208,15 @@ class _Run:
         assert self.lane.speculation_accounting_violations() == []
         assert self.lane.worktree_ledger_violations() == []
 
+    async def anchor_reason(self, task_id: str, release: asyncio.Event) -> object:
+        """Release *task_id*'s held verify; the base decision its merge_verify row names."""
+        release.set()
+        await _until(
+            lambda: bool(self.scene.events.of(EventType.merge_verify, task_id)),
+            f"{task_id}'s merge_verify row",
+        )
+        return self.scene.events.of(EventType.merge_verify, task_id)[-1]['data'].get('anchor_reason')
+
 
 @contextlib.asynccontextmanager
 async def _running(
@@ -303,6 +312,7 @@ class TestAFreshRequestAfterADivertedConflictStacksOnTheLiveHead:
             )
             assert run.divergence_alarms() == []
             run.assert_accounting_clean()
+            assert await run.anchor_reason('N', release_n) == 'live_tip'
 
 
 class TestAFreshRequestWalksBackPastARedNeighbour:
@@ -350,6 +360,7 @@ class TestAFreshRequestWalksBackPastARedNeighbour:
             assert not await _contains(n_tree, heads['B']), "N was built on B's red commit"
             assert run.divergence_alarms() == []
             run.assert_accounting_clean()
+            assert await run.anchor_reason('N', release_n) == 'live_tip'
 
 
 class TestAMergeWithNothingInFlightIsBuiltOnMain:
@@ -365,3 +376,7 @@ class TestAMergeWithNothingInFlightIsBuiltOnMain:
             assert await _rev(scene.repo, f'{x_commit}^1') == main_before
             assert scene.events.of(EventType.speculative_discard, 'X') == []
             run.assert_accounting_clean()
+            run.release_a.set()
+            landed = await wait_responsive(x.result, timeout=MERGE_GATE_BARRIER_TIMEOUT, label='X landed')
+            assert landed.status == 'done', landed
+            assert await run.anchor_reason('X', run.release_a) == 'no_tip'

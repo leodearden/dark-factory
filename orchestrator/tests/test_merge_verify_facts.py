@@ -3,8 +3,9 @@
 ``orchestrator.merge_verify_facts`` is the closed wire vocabulary the
 merge-lane-policy PRD (``plans/merge-lane-policy-prd.md`` D10) keys on:
 ``runner_reason`` says why a verify ran on the host it ran on,
-``base_relation`` says what the verified merge was built on, and
-``chain_depth_reason`` says why the deep policy chose the verify's depth.
+``base_relation`` says what the verified merge was built on,
+``chain_depth_reason`` says why the deep policy chose the verify's depth, and
+``anchor_reason`` says which base decision the dispatch ran under.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from orchestrator.merge_verify_facts import (
     ChainDepthReason,
     ChainMembers,
     MergeVerifyDispatchFacts,
+    RemergeReason,
     RunnerReason,
     classify_base_relation,
 )
@@ -80,7 +82,7 @@ class TestMergeVerifyDispatchFacts:
         fields = facts.event_fields()
         assert fields == {
             'runner_reason': 'remote_busy', 'base_relation': 'stacked',
-            'chain_depth_reason': None,
+            'chain_depth_reason': None, 'anchor_reason': None,
         }
         assert type(fields['runner_reason']) is str
         assert type(fields['base_relation']) is str
@@ -88,6 +90,7 @@ class TestMergeVerifyDispatchFacts:
     def test_event_fields_of_no_facts_are_present_and_null(self) -> None:
         assert MergeVerifyDispatchFacts().event_fields() == {
             'runner_reason': None, 'base_relation': None, 'chain_depth_reason': None,
+            'anchor_reason': None,
         }
 
     def test_as_retry_marks_the_held_host_and_keeps_the_base(self) -> None:
@@ -192,6 +195,37 @@ class TestChainDepthReasonOnTheRow:
         assert facts.chain_depth_reason == _table_row_reason()
         assert facts.members == members
         assert facts.event_fields()['chain_depth_reason'] == _table_row_reason().wire()
+
+
+class TestAnchorReasonOnTheRow:
+    def test_event_fields_write_the_reason_value(self) -> None:
+        facts = MergeVerifyDispatchFacts(anchor_reason=RemergeReason.NO_PERMIT)
+        assert facts.event_fields()['anchor_reason'] == 'no_permit'
+        assert type(facts.event_fields()['anchor_reason']) is str
+
+    def test_a_default_row_writes_no_reason(self) -> None:
+        assert MergeVerifyDispatchFacts().event_fields()['anchor_reason'] is None
+
+    def test_with_anchor_reason_is_a_new_frozen_value(self) -> None:
+        original = MergeVerifyDispatchFacts(runner_reason=RunnerReason.REMOTE_BUSY)
+        reasoned = original.with_anchor_reason(RemergeReason.LIVE_TIP)
+        assert reasoned is not original
+        assert original.anchor_reason is None
+        assert reasoned.anchor_reason is RemergeReason.LIVE_TIP
+        assert reasoned.runner_reason is RunnerReason.REMOTE_BUSY
+        pytest.raises(
+            dataclasses.FrozenInstanceError, setattr,
+            reasoned, 'anchor_reason', RemergeReason.NO_TIP,
+        )
+
+    def test_reason_survives_covering_and_retry(self) -> None:
+        facts = (
+            MergeVerifyDispatchFacts(runner_reason=RunnerReason.PREFER_REMOTE_FREE)
+            .with_anchor_reason(RemergeReason.NO_PERMIT)
+            .covering(ChainMembers(('mr-a',), ('101',)))
+            .as_retry()
+        )
+        assert facts.event_fields()['anchor_reason'] == 'no_permit'
 
 
 class TestClosedVocabulary:

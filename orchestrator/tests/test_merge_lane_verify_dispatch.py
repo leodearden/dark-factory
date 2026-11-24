@@ -14,8 +14,10 @@ import asyncio
 import contextlib
 import dataclasses
 import importlib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
+from unittest import mock
 
 import pytest
 import pytest_asyncio
@@ -72,6 +74,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
+from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
 _LANE_SECS_PER_READING = 3600.0
@@ -895,6 +898,90 @@ class TestDispatchTimeStacking:
         assert scene.ports.names().count('remerge') == 1
         assert ('record_item_commit_dead', DeadBaseSite.DISPATCH_VOID, False) in scene.ports.calls
         assert 'emit_stale_discard' not in scene.ports.names()
+
+
+@contextlib.contextmanager
+def _anchor_reasons(dispatcher: VerifyDispatcher) -> Iterator[list[object]]:
+    """The anchor reason each launched verify's dispatch facts carry, read at
+    the in-flight verify call."""
+    reasons: list[object] = []
+    real = dispatcher.run_inflight_verify
+
+    async def recording(
+        *args: Any, dispatch_facts: MergeVerifyDispatchFacts | None = None, **kwargs: Any,
+    ) -> InflightVerifyResult:
+        reasons.append(getattr(dispatch_facts, 'anchor_reason', None))
+        return await real(*args, dispatch_facts=dispatch_facts, **kwargs)
+
+    with mock.patch.object(dispatcher, 'run_inflight_verify', recording):
+        yield reasons
+
+
+@pytest.mark.asyncio
+class TestAnchorReasonOnTheVerify:
+    """Every merge_verify row names the base decision its dispatch ran under:
+    a re-merged item's replacement carries its claim's reason, and an item
+    launched as built carries the policy's answer."""
+
+    async def test_a_restacked_item_carries_its_replacements_reason(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        scene.ports.in_verify = True
+        scene.ports.anchors = [_restack(_T1)]
+        scene.ports.remerged = dataclasses.replace(
+            await scene.merged_item(), remerge_base=RemergeBase(_T1, RemergeReason.LIVE_TIP),
+        )
+
+        with _anchor_reasons(dispatcher) as reasons:
+            await _launched(await dispatcher.dispatch(item))
+
+        assert reasons == [RemergeReason.LIVE_TIP]
+
+    async def test_a_contained_item_carries_live_tip(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        scene.ports.in_verify = True
+        scene.ports.anchors = [_contained(_T1)]
+
+        with _anchor_reasons(dispatcher) as reasons:
+            await _launched(await dispatcher.dispatch(await scene.merged_item()))
+
+        assert reasons == [RemergeReason.LIVE_TIP]
+
+    async def test_an_item_with_no_permit_carries_no_permit(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        scene.ports.in_verify = True
+        scene.ports.anchors = [DispatchAnchor(RemergeBase(None, RemergeReason.NO_PERMIT), restack=False)]
+
+        with _anchor_reasons(dispatcher) as reasons:
+            await _launched(await dispatcher.dispatch(await scene.merged_item()))
+
+        assert reasons == [RemergeReason.NO_PERMIT]
+
+    async def test_a_dead_base_remerge_carries_its_claims_reason(self, scene: _Scene) -> None:
+        """The replacement is stamped with the anchor its claim decided
+        (worker.py::SpeculativeMergeWorker._remerge), which here differs from
+        the policy's no_tip answer."""
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = dataclasses.replace(await scene.merged_item(), speculative=True)
+        scene.ports.dead_link = _DEAD_LINK
+        scene.ports.remerged = dataclasses.replace(
+            await scene.merged_item(), remerge_base=RemergeBase(None, RemergeReason.TIP_VACATED),
+        )
+
+        with _anchor_reasons(dispatcher) as reasons:
+            await _launched(await dispatcher.dispatch(item))
+
+        assert reasons == [RemergeReason.TIP_VACATED]
+
+    async def test_no_verify_in_flight_carries_no_tip(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        scene.ports.main = item.base_sha
+
+        with _anchor_reasons(dispatcher) as reasons:
+            await _launched(await dispatcher.dispatch(item))
+
+        assert reasons == [RemergeReason.NO_TIP]
 
 
 _HOMES = {
