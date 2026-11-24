@@ -14,7 +14,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,7 @@ from _merge_lane_fakes import (
     lane_scene_config,
     lane_state,
     make_lane,
+    passes,
     raises,
     running_lane,
     slot_states,
@@ -42,7 +43,7 @@ from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, MergeVerifyLeaseHeld
+from orchestrator.git_ops import GitOps, MergeResult, MergeVerifyLeaseHeld
 from orchestrator.merge_lane import MergeLane, MergeRequest
 from orchestrator.merge_lane.verify_base_detector import VERIFY_BASE_DIVERGENCE_SENTINEL
 from orchestrator.verify import VerifyResult
@@ -54,6 +55,7 @@ _GIT = GitConfig(
     push_after_advance=False,
 )
 _HEAD_HOST = 'head-host'
+_GREEN = passes().result
 _BUILT_AWAITING_A_HOST = frozenset({'awaiting_verify', 'awaiting_host'})
 
 
@@ -93,9 +95,56 @@ class _ScriptsPerTask(FakeVerifier):
         return [call.worktree for call in self.verify_calls if call.task_id == task_id][-1]
 
 
+class _ScriptedHeadHost(FakeRemoteRunner):
+    """The remote 'head-host': each verify plays the next of *scripts*, and
+    once they run out a verify holds until *release* and passes, as
+    FakeRemoteRunner's does."""
+
+    def __init__(
+        self, release: asyncio.Event, entered: asyncio.Event, scripts: Iterable[VerifyScript],
+    ) -> None:
+        super().__init__(_HEAD_HOST, release=release, entered=entered)
+        self.scripts = collections.deque(scripts)
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+        if not self.scripts:
+            return await super().run_merge_verify(merge_sha, spec)
+        script = self.scripts.popleft()
+        self.calls.append(merge_sha)
+        self.live = True
+        try:
+            if script.entered is not None:
+                script.entered.set()
+            if script.release is not None:
+                await script.release.wait()
+            return script.result
+        finally:
+            self.live = False
+
+
+class _MergeCountingGitOps(GitOps):
+    """A real GitOps that counts the lane's merges per branch."""
+
+    def __init__(self, config: GitConfig, project_root: Path) -> None:
+        super().__init__(config, project_root)
+        self.merges: collections.Counter[str] = collections.Counter()
+
+    async def merge_to_main(
+        self, worktree: Path, branch: str, base_sha: str | None = None,
+    ) -> MergeResult:
+        self.merges[branch] += 1
+        return await super().merge_to_main(worktree, branch, base_sha)
+
+    def merges_since(self, before: Mapping[str, int]) -> dict[str, int]:
+        return {
+            branch: count - before.get(branch, 0)
+            for branch, count in self.merges.items() if count > before.get(branch, 0)
+        }
+
+
 @dataclasses.dataclass(frozen=True)
 class _Scene:
-    git_ops: GitOps
+    git_ops: _MergeCountingGitOps
     config: OrchestratorConfig
     events: _RecordingEvents
     escalations: RecordingEscalations
@@ -127,7 +176,7 @@ def _scene(tmp_path: Path) -> _Scene:
         f'the operational yaml switched deep chains on in the scene: {config.merge_deep!r}'
     )
     return _Scene(
-        git_ops=GitOps(_GIT, repo),
+        git_ops=_MergeCountingGitOps(_GIT, repo),
         config=config,
         events=_RecordingEvents(tmp_path / 'events.db', 'stacked-dispatch'),
         escalations=RecordingEscalations(),
@@ -184,7 +233,7 @@ class _Run:
     lane: MergeLane
     queue: asyncio.Queue[Any]
     local: _ScriptsPerTask
-    remote: FakeRemoteRunner
+    remote: _ScriptedHeadHost
     release_a: asyncio.Event
     a_entered: asyncio.Event
 
@@ -221,11 +270,20 @@ class _Run:
 @contextlib.asynccontextmanager
 async def _running(
     scene: _Scene, local: _ScriptsPerTask, *gates: asyncio.Event,
+    head_verdict: VerifyResult = _GREEN,
+    remote_after_head: Sequence[VerifyScript] = (),
 ) -> AsyncIterator[_Run]:
     """A running lane at speculation depth 3; every one of *gates* is
-    released before the lane stops, whatever the body did."""
+    released before the lane stops, whatever the body did.
+
+    The remote's first verify, the head's, ends as *head_verdict* once
+    ``release_a`` is set; its next ones play *remote_after_head*.
+    """
     release_a, a_entered = asyncio.Event(), asyncio.Event()
-    remote = FakeRemoteRunner(_HEAD_HOST, release=release_a, entered=a_entered)
+    remote = _ScriptedHeadHost(release_a, a_entered, [
+        VerifyScript(result=head_verdict, release=release_a, entered=a_entered),
+        *remote_after_head,
+    ])
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
         scene.git_ops, queue, verifier=local, clock=healthy_verify_clock(),
@@ -277,6 +335,63 @@ class TestAFollowerVoidedAtDispatchRestacksOnTheLiveHead:
             assert [void['point'] for void in voids] == ['dispatch'], voids
             assert voids[0]['anchor_reason'] == 'live_tip', voids
             assert run.divergence_alarms() == []
+            run.assert_accounting_clean()
+
+
+class TestAHeadFailureCascadeRestacksItsFollowersInOrder:
+    """Task test 2: when the head fails, the cascade parks its dead-chained
+    followers with their permits, so each re-anchors at its own dispatch, in
+    order. F1 lands on main, and F2 stacks on F1's replacement instead of
+    being re-merged onto main in the cascade and again at its dispatch."""
+
+    async def test_the_second_follower_holds_the_first_followers_replacement(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _scene(tmp_path)
+        a, f1, f2 = [await scene.request(name) for name in ('A', 'F1', 'F2')]
+        main_before = await _rev(scene.repo, 'main')
+        f2_entered, release_f2 = asyncio.Event(), asyncio.Event()
+        f2_again, release_f2_again = asyncio.Event(), asyncio.Event()
+        f1_again, release_f1_again = asyncio.Event(), asyncio.Event()
+        local = _ScriptsPerTask({'F2': [
+            hangs_until(release_f2, entered=f2_entered),
+            hangs_until(release_f2_again, entered=f2_again),
+        ]})
+        async with _running(
+            scene, local, release_f2, release_f2_again, release_f1_again,
+            head_verdict=fails(category='test_failure', summary='A red').result,
+            remote_after_head=[hangs_until(release_f1_again, entered=f1_again)],
+        ) as run:
+            await run.head_verifying(a)
+            run.put(f1)
+            await _until(
+                lambda: bool(scene.events.of(EventType.merge_verify, 'F1')),
+                "F1's green verdict recorded behind A",
+            )
+            run.put(f2)
+            await _entered(f2_entered, 'F2 verifying on local, stacked on F1')
+            merged_before = dict(scene.git_ops.merges)
+
+            run.release_a.set()
+            await _entered(f1_again, "F1's replacement verifying on the remote")
+            await _entered(f2_again, "F2's replacement verifying on local")
+
+            f1_replacement = run.remote.calls[1]
+            assert await _rev(scene.repo, f'{f1_replacement}^1') == main_before, (
+                "F1's replacement was not built on main"
+            )
+            assert await _contains(local.worktree_of('F2'), f1_replacement), (
+                "F2's replacement was not built on F1's replacement"
+            )
+            assert scene.git_ops.merges_since(merged_before) == {'task/F1': 1, 'task/F2': 1}
+            voids = {
+                task: [
+                    (row['data']['point'], row['data']['anchor_reason'])
+                    for row in scene.events.of(EventType.verdict_voided, task)
+                ]
+                for task in ('F1', 'F2')
+            }
+            assert voids == {'F1': [('dispatch', 'no_tip')], 'F2': [('dispatch', 'live_tip')]}
             run.assert_accounting_clean()
 
 
