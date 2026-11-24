@@ -23,12 +23,20 @@ from _verify_task_cli import (
     verify_task_child_env,
     wait_for_recorded_cold_worktree,
 )
+from click.testing import CliRunner, Result
 from pydantic import ValidationError
 
 import orchestrator.task_verify_lane as task_verify_lane
+from orchestrator.cli import main
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.task_verify_lane import LANE_ROOT_MARKER, LaneNote, is_lane_name, lane_path
+from orchestrator.task_verify_lane import (
+    LANE_ROOT_MARKER,
+    LaneNote,
+    LaneResetOutcome,
+    is_lane_name,
+    lane_path,
+)
 from orchestrator.task_verify_spec import task_spec_to_json
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import (
@@ -543,3 +551,134 @@ def test_row12_a_lane_a_live_process_still_uses_is_left_alone(
     finally:
         straggler.kill()
         straggler.wait(timeout=5)
+
+
+def _invoke_verify_lanes(tmp_path: Path, subcommand: str) -> Result:
+    cfg_file = tmp_path / 'dummy.yaml'
+    cfg_file.write_text('')
+    return CliRunner().invoke(main, ['verify-lanes', subcommand, '--config', str(cfg_file)])
+
+
+def _kept_file(lane: Path) -> Path:
+    kept = lane / 'target' / 'f'
+    kept.parent.mkdir(parents=True)
+    kept.write_text('built')
+    return kept
+
+
+def _reset_outcomes(r: Result) -> dict[str, str]:
+    return {entry['name']: entry['outcome'] for entry in json.loads(r.stdout)['lanes']}
+
+
+class TestVerifyLanesStatus:
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row17_status_after_a_lane_run_names_the_kept_lane(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, head_sha, lane_root = lane_host
+        use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+        _verify(tmp_path, head_sha, _WRITE_KEPT_AND_STRAY)
+
+        r = _invoke_verify_lanes(tmp_path, 'status')
+
+        assert r.exit_code == 0, r.output
+        assert json.loads(r.stdout) == {
+            'lane_root': str(lane_root),
+            'marker_valid': True,
+            'root_usable': True,
+            'lanes': [{
+                'name': _LANE_0_NAME, 'exists': True, 'locked': False,
+                'referenced': False, 'has_kept_dirs': True,
+            }],
+        }
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_status_reports_a_held_lane_lock_without_taking_it(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, _, lane_root = lane_host
+        use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+        held = acquire_merge_verify_flock(lane_lock_path(lane_path(lane_root, 0)), 0.0)
+        assert held is not None
+        try:
+            r = _invoke_verify_lanes(tmp_path, 'status')
+        finally:
+            release_merge_verify_flock(held)
+
+        assert r.exit_code == 0, r.output
+        assert [lane['locked'] for lane in json.loads(r.stdout)['lanes']] == [True]
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_status_with_a_missing_marker_reports_the_root_unusable_and_creates_nothing(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, _, lane_root = lane_host
+        (lane_root / LANE_ROOT_MARKER).unlink()
+        use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+
+        r = _invoke_verify_lanes(tmp_path, 'status')
+
+        assert r.exit_code == 0, r.output
+        status = json.loads(r.stdout)
+        assert (status['marker_valid'], status['root_usable']) == (False, False)
+        assert not any(lane_root.glob('*.lock'))
+
+
+class TestVerifyLanesReset:
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row16_reset_drops_a_free_lanes_kept_dirs_and_skips_a_locked_one(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, _, lane_root = lane_host
+        use_host_config(monkeypatch, repo, git=_lane_git(lane_root, lanes=2))
+        free, locked = lane_path(lane_root, 0), lane_path(lane_root, 1)
+        _kept_file(free)
+        locked_kept = _kept_file(locked)
+        held = acquire_merge_verify_flock(lane_lock_path(locked), 0.0)
+        assert held is not None
+        try:
+            r = _invoke_verify_lanes(tmp_path, 'reset')
+        finally:
+            release_merge_verify_flock(held)
+
+        assert r.exit_code == 3, r.output
+        assert not (free / 'target').exists()
+        assert locked_kept.read_text() == 'built'
+        assert _reset_outcomes(r) == {
+            free.name: LaneResetOutcome.RESET, locked.name: LaneResetOutcome.SKIPPED_LOCKED,
+        }
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_reset_with_a_missing_marker_refuses_and_touches_nothing(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, _, lane_root = lane_host
+        (lane_root / LANE_ROOT_MARKER).unlink()
+        use_host_config(monkeypatch, repo, git=_lane_git(lane_root, lanes=2))
+        kept = [_kept_file(lane_path(lane_root, k)) for k in range(2)]
+
+        r = _invoke_verify_lanes(tmp_path, 'reset')
+
+        assert r.exit_code == 1, r.output
+        assert LaneNote.LANE_ROOT_UNAVAILABLE in r.stderr
+        assert all(f.exists() for f in kept)
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_reset_skips_a_lane_a_live_process_still_uses(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, _, lane_root = lane_host
+        use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+        lane = lane_path(lane_root, 0)
+        kept = _kept_file(lane)
+        straggler = subprocess.Popen(['sleep', '300'], cwd=lane, start_new_session=True)
+        try:
+            r = _invoke_verify_lanes(tmp_path, 'reset')
+
+            assert r.exit_code == 3, r.output
+            assert _reset_outcomes(r) == {lane.name: LaneResetOutcome.SKIPPED_REFERENCED}
+            assert straggler.poll() is None
+            assert kept.read_text() == 'built'
+        finally:
+            straggler.kill()
+            straggler.wait(timeout=5)
