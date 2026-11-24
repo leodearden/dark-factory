@@ -427,3 +427,92 @@ class TestLaneFallbacks:
         with pytest.raises(ValueError):
             result_from_json(r.stdout)
         assert not lane_path(lane_root, 0).exists()
+
+
+def _porcelain_entry(repo: Path, lane: Path) -> list[str]:
+    """The lines of `git worktree list --porcelain` describing *lane*; [] when unregistered."""
+    for block in registered_worktrees(repo).split('\n\n'):
+        lines = block.strip().splitlines()
+        if lines and lines[0] == f'worktree {lane.resolve()}':
+            return lines
+    return []
+
+
+class TestLanePrepare:
+    @pytest.fixture
+    def kept_lane(self, tmp_path, monkeypatch, lane_host) -> tuple[Path, str, Path]:
+        """lane_host, after one lane run that wrote ``target/kept``; returns (repo, sha, lane)."""
+        repo, head_sha, lane_root = lane_host
+        use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+        _verify(tmp_path, head_sha, _WRITE_KEPT_AND_STRAY)
+        lane = lane_path(lane_root, 0)
+        assert (lane / 'target' / 'kept').exists()
+        return repo, head_sha, lane
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row8_below_the_free_space_floor_the_kept_directory_is_dropped(
+        self, tmp_path, monkeypatch, kept_lane,
+    ) -> None:
+        repo, head_sha, lane = kept_lane
+        use_host_config(
+            monkeypatch, repo, git=_lane_git(lane.parent, task_verify_lane_min_free_gib=10 ** 9),
+        )
+        seen = tmp_path / 'seen'
+
+        result = _verify(tmp_path, head_sha, _observe_tree_command(seen))
+
+        assert not (seen / 'saw_kept').exists()
+        assert _lane_facts(result) == (_LANE_0_NAME, False, LaneNote.KEPT_DROPPED_LOW_DISK)
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row9_a_present_but_unregistered_lane_is_added_again(
+        self, tmp_path, kept_lane,
+    ) -> None:
+        repo, head_sha, lane = kept_lane
+        subprocess.run(['rm', '-rf', _git(lane, 'rev-parse', '--absolute-git-dir')], check=True)
+        assert _porcelain_entry(repo, lane) == []
+
+        result = _verify(tmp_path, head_sha, 'true')
+
+        assert result.host_lane == _LANE_0_NAME
+        assert _porcelain_entry(repo, lane) != []
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row10a_a_registered_lane_whose_directory_is_gone_is_added_again(
+        self, tmp_path, kept_lane,
+    ) -> None:
+        repo, head_sha, lane = kept_lane
+        subprocess.run(['rm', '-rf', str(lane)], check=True)
+
+        result = _verify(tmp_path, head_sha, 'true')
+
+        assert result.host_lane == _LANE_0_NAME
+        assert lane.is_dir()
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row10b_a_half_made_lane_under_a_locked_registration_is_added_again(
+        self, tmp_path, kept_lane,
+    ) -> None:
+        repo, head_sha, lane = kept_lane
+        _git(repo, 'worktree', 'lock', '--reason', 'initializing', str(lane))
+        (lane / '.git').unlink()
+        (lane / VERIFY_TASK_FILE).unlink()
+
+        result = _verify(tmp_path, head_sha, 'true')
+
+        assert result.host_lane == _LANE_0_NAME
+        entry = _porcelain_entry(repo, lane)
+        assert entry != []
+        assert not any(line.startswith('locked') for line in entry)
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row11_a_lane_whose_checkout_fails_is_recreated(
+        self, tmp_path, kept_lane,
+    ) -> None:
+        _, head_sha, lane = kept_lane
+        (lane / '.git').write_text(f'gitdir: {tmp_path / "nonexistent"}\n')
+
+        result = _verify(tmp_path, head_sha, 'true')
+
+        assert _lane_facts(result) == (_LANE_0_NAME, False, LaneNote.LANE_RECREATED)
+        assert not (lane / 'target' / 'kept').exists()
