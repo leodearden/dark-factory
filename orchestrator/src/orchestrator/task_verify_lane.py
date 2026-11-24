@@ -12,6 +12,7 @@ import contextlib
 import dataclasses
 import enum
 import logging
+import shutil
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from shared.git_async import run_git
 
+from orchestrator.tree_removal import remove_tree
 from orchestrator.verify_cancel import (
     acquire_merge_verify_flock,
     lane_lock_path,
@@ -242,31 +244,86 @@ async def _is_commit(project_root: Path, sha: str) -> bool:
 async def _prepare_lane(
     config: OrchestratorConfig, git_ops: GitOps, lane: Path, sha: str,
 ) -> LaneFacts:
+    """C4 steps 2–4 under the held lock: the floor, the tree at *sha*, then recover once."""
     project_root = Path(config.project_root)
-    registered = lane.resolve() in await _registered_worktrees(project_root)
-    if registered and lane.is_dir():
-        await _reset_in_place(git_ops, lane, sha)
-    elif not registered and not lane.exists():
+    note = await _apply_free_space_floor(config, lane)
+    try:
+        await _bring_to_commit(project_root, git_ops, lane, sha)
+    except Exception:
+        logger.warning('task-verify lane %s: cannot bring it to %s; recreating it', lane, sha, exc_info=True)
+        await _drop_registration(project_root, lane)
         await _add_lane(project_root, lane, sha)
-    else:
-        raise RuntimeError(f'task-verify lane {lane}: registered={registered}, present={lane.exists()}')
+        note = LaneNote.LANE_RECREATED
     kept = any((lane / d).exists() for d in config.git.reap_build_artifact_dirs)
-    return LaneFacts(host_lane=lane.name, host_lane_kept=kept)
+    return LaneFacts(host_lane=lane.name, host_lane_kept=kept, host_lane_note=note)
 
 
-async def _registered_worktrees(project_root: Path) -> set[Path]:
-    result = await _git(['worktree', 'list', '--porcelain'], project_root)
-    return {
-        Path(line.removeprefix('worktree ')).resolve()
-        for line in result.splitlines() if line.startswith('worktree ')
-    }
+async def _apply_free_space_floor(config: OrchestratorConfig, lane: Path) -> LaneNote:
+    floor_gib = config.git.task_verify_lane_min_free_gib
+    if floor_gib == 0 or shutil.disk_usage(lane.parent).free >= floor_gib * 2 ** 30:
+        return LaneNote.NONE
+    for kept_dir in config.git.reap_build_artifact_dirs:
+        await remove_tree(lane / kept_dir)
+    return LaneNote.KEPT_DROPPED_LOW_DISK
+
+
+@dataclass(frozen=True)
+class _LaneState:
+    registered: bool
+    locked: bool
+    present: bool
+
+
+async def _bring_to_commit(project_root: Path, git_ops: GitOps, lane: Path, sha: str) -> None:
+    """C4 step 3: a locked registration is stale, whatever its directory holds."""
+    state = await _lane_state(project_root, lane)
+    if state.registered and state.present and not state.locked:
+        await _reset_in_place(git_ops, lane, sha)
+        return
+    if state.registered:
+        await _drop_registration(project_root, lane)
+    elif state.present:
+        await remove_tree(lane)
+    await _add_lane(project_root, lane, sha)
+
+
+async def _lane_state(project_root: Path, lane: Path) -> _LaneState:
+    attributes = await _registration(project_root, lane)
+    return _LaneState(
+        registered=attributes is not None,
+        locked=attributes is not None and any(a.split(' ', 1)[0] == 'locked' for a in attributes),
+        present=lane.is_dir(),
+    )
+
+
+async def _registration(project_root: Path, lane: Path) -> list[str] | None:
+    """*lane*'s attribute lines in ``git worktree list --porcelain``, or None when unregistered."""
+    porcelain = await _git(['worktree', 'list', '--porcelain'], project_root)
+    for block in porcelain.split('\n\n'):
+        header, *attributes = block.strip().splitlines() or ['']
+        path = header.removeprefix('worktree ')
+        if path != header and Path(path).resolve() == lane.resolve():
+            return attributes
+    return None
 
 
 async def _reset_in_place(git_ops: GitOps, lane: Path, sha: str) -> None:
+    toplevel = (await _git(['-C', str(lane), 'rev-parse', '--show-toplevel'], None)).strip()
+    if Path(toplevel).resolve() != lane.resolve():
+        raise RuntimeError(f'task-verify lane {lane} is not its own worktree: git resolves it to {toplevel}')
+    index_lock = Path((await _git(['-C', str(lane), 'rev-parse', '--git-path', 'index.lock'], None)).strip())
+    (index_lock if index_lock.is_absolute() else lane / index_lock).unlink(missing_ok=True)
     await _git(['-C', str(lane), 'checkout', '-f', '--detach', sha], None)
     ok, err = await git_ops.clean_retaining_build_artifacts(lane, caller='task_verify_lane')
     if not ok:
         raise RuntimeError(f'task-verify lane {lane}: git clean failed: {err}')
+
+
+async def _drop_registration(project_root: Path, lane: Path) -> None:
+    """Directory first: git refuses to remove a locked registration whose directory lacks .git."""
+    await remove_tree(lane)
+    await run_git(['git', 'worktree', 'remove', '--force', '--force', str(lane)], project_root)
+    await _git(['worktree', 'prune'], project_root)
 
 
 async def _add_lane(project_root: Path, lane: Path, sha: str) -> None:
