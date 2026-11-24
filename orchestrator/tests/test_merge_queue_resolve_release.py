@@ -873,13 +873,13 @@ class TestCascadeErrorChokepoint:
 
     Routes the cascade except-handler through _resolve_and_release(_entry,
     outcome, chain_failed=True, cancel_lease=True). Task 2160/η removed the
-    release_resources=not _entry_released guard: the in-body release (lease
-    cancel_and_release + ledger.release(_entry.permit)) still runs before
-    the follower's park (_park_for_reanchor since task 11002; _remerge before)
-    is called, but the except handler now ALWAYS routes through
-    the chokepoint afterward — safe because every release it performs is
-    independently idempotent (permit.released flag, lease FREE-check), so a
-    repeat is a silent no-op rather than requiring the old boolean guard.
+    release_resources=not _entry_released guard: the except handler ALWAYS
+    routes through the chokepoint. For a follower stacked on the failed head,
+    only its lease is released in-body (cancel_and_release); its merge
+    worktree and permit stay with the entry until _park_for_reanchor (task
+    11002) moves them to the parked item. So when that park raises, the
+    chokepoint is the first and only release of the worktree and permit, and
+    a repeat of the lease release is a silent no-op (lease FREE-check).
     """
 
     async def test_cascade_remerge_error_routes_through_chokepoint(
@@ -890,11 +890,12 @@ class TestCascadeErrorChokepoint:
         config: OrchestratorConfig,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Scenario A: in-body release already ran BEFORE the park raises →
-        chokepoint invoked unconditionally (no release_resources flag
-        anymore); the in-body release already freed the permit/lease/
-        worktree, and the chokepoint's own release attempt is a safe,
-        idempotent no-op — only resolve req_b and flag the chain failed.
+        """Scenario A: a dead-chained follower's park raises → chokepoint
+        invoked unconditionally (no release_resources flag anymore). Only
+        the lease was released in-body, so for the lease the chokepoint is
+        an idempotent no-op; for the merge worktree and permit it is the
+        first and only release. It also resolves req_b and flags the chain
+        failed.
 
         Adapted from TestCascadeErrorContainment
         .test_cascade_remerge_error_does_not_kill_verifier_loop
@@ -1053,8 +1054,8 @@ class TestCascadeErrorChokepoint:
         )
         assert 'release_resources' not in calls[0]['kwargs'], (
             f"release_resources no longer exists (task 2160/η: always-release "
-            f"contract; in-body release already ran before the park raised, so "
-            f"this call is a safe idempotent no-op), got "
+            f"contract; the chokepoint releases whatever the in-body path left), "
+            f"got "
             f"kwargs={calls[0]['kwargs']!r}"
         )
         assert calls[0]['kwargs'].get('cancel_lease') is True, (
@@ -1063,8 +1064,8 @@ class TestCascadeErrorChokepoint:
         entry_arg = calls[0]['args'][0]
         assert entry_arg.item.request.task_id == 'rrcas-b'
         assert entry_arg.merge_wt is not None and not entry_arg.merge_wt.exists(), (
-            'downstream merge worktree must be cleaned (by the in-body release; '
-            'the chokepoint must not need to touch it again)'
+            'downstream merge worktree must be cleaned by the chokepoint '
+            '(_resolve_and_release is its only release when the park raises)'
         )
         assert str(entry_arg.merge_wt.resolve()) not in (
             worker.snapshot()['owned_merge_worktrees']
