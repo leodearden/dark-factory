@@ -1,0 +1,18 @@
+{
+  "task_id": "11002",
+  "reason": "anchor_reason on merge_verify rows: the dispatcher decides once which base decision a verify ran under (its re-merge claim, else the base policy), so the SIGNAL can count unstacked overlap by reason, notably no_permit",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 38,
+      "current": 40
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5306,
+      "current": 5308
+    }
+  ]
+}

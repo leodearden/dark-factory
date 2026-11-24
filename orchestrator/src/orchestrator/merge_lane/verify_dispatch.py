@@ -72,6 +72,7 @@ from orchestrator.merge_pool_facts import with_chain_members
 from orchestrator.merge_verify_facts import (
     BaseRelation,
     MergeVerifyDispatchFacts,
+    RemergeReason,
     RunnerReason,
     classify_base_relation,
 )
@@ -139,6 +140,14 @@ def _passthrough(
         was_speculative=was_speculative, passthrough_outcome=item.immediate_outcome,
         started_at=started_at, permit=item.permit,
     )
+
+
+def _anchor_reason(item: RealMergeItem, remerged: bool, stacking: DispatchAnchor) -> RemergeReason:
+    """The base decision *item*'s verify runs under: its re-merge claim's
+    anchor when this dispatch re-merged it, else the base policy's answer."""
+    if remerged and item.remerge_base is not None:
+        return item.remerge_base.reason
+    return stacking.anchor.reason
 
 
 def _predispatch(item: SpeculativeItem, status: InflightStatus) -> InflightEntry:
@@ -415,8 +424,9 @@ class VerifyDispatcher:
                 return _passthrough(replacement, was_speculative, self._clock.now())
             item = replacement
         self._chain_invalidated = cause is not None
+        anchor_reason = _anchor_reason(item, cause is not None, stacking)
         try:
-            return await self._launch(item, allocator, was_speculative)
+            return await self._launch(item, allocator, was_speculative, anchor_reason)
         except BaseException:
             if cause is not None:
                 await self._discard_unlaunched_replacement(item)
@@ -530,6 +540,7 @@ class VerifyDispatcher:
 
     async def _launch(
         self, item: RealMergeItem, allocator: HostAllocator, was_speculative: bool,
+        anchor_reason: RemergeReason,
     ) -> InflightEntry | NoHost:
         """Acquire a host for *item* and launch its verify; :class:`NoHost` when
         the slot seen free was taken meanwhile (the drift check takes slots too).
@@ -547,7 +558,7 @@ class VerifyDispatcher:
         if lease is None:
             return NoHost(item)
         try:
-            placement = await self._place(item, lease)
+            placement = await self._place(item, lease, anchor_reason)
         except BaseException:
             with contextlib.suppress(BaseException):
                 await allocator.release(lease)
@@ -562,7 +573,9 @@ class VerifyDispatcher:
         in-flight verify warm-swaps its worktree."""
         return lambda: placeholder_local_runner(item.merge_wt, item.request, self._verifier)
 
-    async def _place(self, item: RealMergeItem, lease: HostLease) -> _Placement:
+    async def _place(
+        self, item: RealMergeItem, lease: HostLease, anchor_reason: RemergeReason,
+    ) -> _Placement:
         """Decide this held-lease dispatch's facts, depth label and deep chain.
 
         A firing probe relabels only the depth and attributed base, never the
@@ -584,7 +597,7 @@ class VerifyDispatcher:
         depth = probe.depth if probe is not None else self._frontier.frontier_depth()
         deep = await self._chain_planning.deep_chain_placement(item, depth, lease.is_local)
         return _Placement(
-            facts=facts.with_chain_depth_reason(deep.depth_reason),
+            facts=facts.with_chain_depth_reason(deep.depth_reason).with_anchor_reason(anchor_reason),
             depth=depth,
             probe_base=probe.base if probe is not None else None,
             chain=deep.chain,

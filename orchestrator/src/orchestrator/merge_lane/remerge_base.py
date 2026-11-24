@@ -19,9 +19,9 @@ from orchestrator.merge_lane.types import (
     InflightVerifyResult,
     RealMergeItem,
     RemergeBase,
-    RemergeReason,
     SpecPermit,
 )
+from orchestrator.merge_verify_facts import RemergeReason
 
 
 def entry_commit(entry: InflightEntry) -> str | None:

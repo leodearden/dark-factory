@@ -45,6 +45,17 @@ class BaseRelation(StrEnum):
     STALE = 'stale'
 
 
+class RemergeReason(StrEnum):
+    """What an item is built on and why (plans/merge-lane-policy-prd.md D1, §6)."""
+
+    LIVE_TIP = 'live_tip'
+    NO_TIP = 'no_tip'
+    TIP_DEAD = 'tip_dead'
+    TIP_VACATED = 'tip_vacated'
+    TIP_VERIFY_DEAD = 'tip_verify_dead'
+    NO_PERMIT = 'no_permit'
+
+
 class ChainDepthBasis(StrEnum):
     """What the deep policy chose a verify's chain depth from."""
 
@@ -94,17 +105,19 @@ class ChainMembers:
 @dataclasses.dataclass(frozen=True)
 class MergeVerifyDispatchFacts:
     """The allocation decision and base a single verify dispatch ran under,
-    the requests it covers, and why the deep policy chose its depth.
+    the requests it covers, why the deep policy chose its depth, and which
+    base decision the dispatch ran under.
 
     The two ``chain_*`` member keys are written only when *members* is known.
-    ``chain_depth_reason`` is always written, null when the dispatch never
-    consulted the deep policy.
+    ``chain_depth_reason`` and ``anchor_reason`` are always written, null when
+    the dispatch never consulted the deep policy or the base policy.
     """
 
     runner_reason: RunnerReason | None = None
     base_relation: BaseRelation | None = None
     members: ChainMembers | None = None
     chain_depth_reason: ChainDepthReason | None = None
+    anchor_reason: RemergeReason | None = None
 
     def event_fields(self) -> dict[str, object]:
         return {
@@ -113,6 +126,7 @@ class MergeVerifyDispatchFacts:
             'chain_depth_reason': (
                 None if self.chain_depth_reason is None else self.chain_depth_reason.wire()
             ),
+            'anchor_reason': _wire(self.anchor_reason),
             **_member_fields(self.members),
         }
 
@@ -121,6 +135,9 @@ class MergeVerifyDispatchFacts:
 
     def with_chain_depth_reason(self, reason: ChainDepthReason | None) -> MergeVerifyDispatchFacts:
         return dataclasses.replace(self, chain_depth_reason=reason)
+
+    def with_anchor_reason(self, reason: RemergeReason | None) -> MergeVerifyDispatchFacts:
+        return dataclasses.replace(self, anchor_reason=reason)
 
     def as_retry(self) -> MergeVerifyDispatchFacts:
         return dataclasses.replace(self, runner_reason=RunnerReason.RETRY_HELD_HOST)
