@@ -199,11 +199,11 @@ async def _rev(cwd: Path, rev: str) -> str:
     return sha
 
 
-async def _contains(worktree: Path, commit: str) -> bool:
+async def _contains(git_ops: GitOps, worktree: Path, commit: str) -> bool:
     """Whether *worktree*'s HEAD has *commit* in its ancestry."""
-    rc, _ = await _git(worktree, 'merge-base', '--is-ancestor', commit, 'HEAD')
-    assert rc in (0, 1), f'git merge-base --is-ancestor exited {rc} in {worktree}'
-    return rc == 0
+    answer = await git_ops.is_ancestor_checked(commit, await _rev(worktree, 'HEAD'))
+    assert answer is not None, f'git could not relate {commit[:8]} to HEAD in {worktree}'
+    return answer
 
 
 def _records_head(heads: dict[str, str], task_id: str, verdict: VerifyScript) -> VerifyScript:
@@ -330,7 +330,7 @@ class TestAFollowerVoidedAtDispatchRestacksOnTheLiveHead:
             release_b.set()
             await _entered(c_entered, "C's replacement verifying on local")
 
-            assert await _contains(local.worktree_of('C'), a_commit), (
+            assert await _contains(scene.git_ops, local.worktree_of('C'), a_commit), (
                 "C's replacement was not built on A's live commit"
             )
             voids = [row['data'] for row in scene.events.of(EventType.verdict_voided, 'C')]
@@ -382,7 +382,7 @@ class TestAHeadFailureCascadeRestacksItsFollowersInOrder:
             assert await _rev(scene.repo, f'{f1_replacement}^1') == main_before, (
                 "F1's replacement was not built on main"
             )
-            assert await _contains(local.worktree_of('F2'), f1_replacement), (
+            assert await _contains(scene.git_ops, local.worktree_of('F2'), f1_replacement), (
                 "F2's replacement was not built on F1's replacement"
             )
             assert scene.git_ops.merges_since(merged_before) == {'task/F1': 1, 'task/F2': 1}
@@ -424,7 +424,7 @@ class TestAFreshRequestAfterADivertedConflictStacksOnTheLiveHead:
             run.put(n)
             await _entered(n_entered, 'N verifying on local')
 
-            assert await _contains(local.worktree_of('N'), a_commit), (
+            assert await _contains(scene.git_ops, local.worktree_of('N'), a_commit), (
                 "N was not built on A's live commit"
             )
             assert run.divergence_alarms() == []
@@ -473,8 +473,8 @@ class TestAFreshRequestWalksBackPastARedNeighbour:
             await _entered(n_entered, 'N verifying on local')
 
             n_tree = local.worktree_of('N')
-            assert await _contains(n_tree, a_commit), "N was not built on A's live commit"
-            assert not await _contains(n_tree, heads['B']), "N was built on B's red commit"
+            assert await _contains(scene.git_ops, n_tree, a_commit), "N was not built on A's live commit"
+            assert not await _contains(scene.git_ops, n_tree, heads['B']), "N was built on B's red commit"
             assert run.divergence_alarms() == []
             run.assert_accounting_clean()
             assert await run.anchor_reason('N', release_n) == 'live_tip'

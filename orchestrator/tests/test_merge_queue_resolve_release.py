@@ -888,6 +888,7 @@ class TestCascadeErrorChokepoint:
         git_repo: Path,
         git_config: GitConfig,
         config: OrchestratorConfig,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Scenario A: in-body release already ran BEFORE the park raises →
         chokepoint invoked unconditionally (no release_resources flag
@@ -954,7 +955,7 @@ class TestCascadeErrorChokepoint:
                 )
             return _original_park(entry, site)
 
-        worker._park_for_reanchor = _killer_park  # type: ignore[method-assign]
+        monkeypatch.setattr(worker, '_park_for_reanchor', _killer_park)
 
         worker_task = asyncio.create_task(worker.run())
         try:
@@ -1075,6 +1076,7 @@ class TestCascadeErrorChokepoint:
         git_repo: Path,
         git_config: GitConfig,
         config: OrchestratorConfig,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Regression (task 2160/η step-9): reproduces the remote-lease
         cascade double-cancel that η step-8 reintroduced (reviewer_comprehensive
@@ -1166,7 +1168,7 @@ class TestCascadeErrorChokepoint:
                 )
             return _original_park(entry, site)
 
-        worker._park_for_reanchor = _killer_park  # type: ignore[method-assign]
+        monkeypatch.setattr(worker, '_park_for_reanchor', _killer_park)
 
         worker_task = asyncio.create_task(worker.run())
         try:
