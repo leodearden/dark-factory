@@ -542,6 +542,7 @@ class TestDispatchDeadBaseRecheck:
         _, head = _make_fake_item(
             'head2', base_sha=main_sha, merge_commit='headc2', config=config, git_repo=git_repo,
         )
+        assert isinstance(head, RealMergeItem)
         worker._inflight.append(_frontier_entry(head, verifies.pending()))
         _hold_every_slot(worker)
 

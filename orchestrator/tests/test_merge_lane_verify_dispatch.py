@@ -830,7 +830,9 @@ class TestDispatchTimeStacking:
         scene.ports.in_verify = True
         scene.ports.anchors = [DispatchAnchor(RemergeBase(None, RemergeReason.NO_PERMIT), restack=False)]
 
-        entry = await _launched(await asyncio.wait_for(dispatcher.dispatch(item), timeout=10.0))
+        entry = await _launched(await wait_responsive(
+            dispatcher.dispatch(item), label='a no-permit dispatch launches without awaiting a permit',
+        ))
 
         assert entry.item is item
         assert 'remerge' not in scene.ports.names()

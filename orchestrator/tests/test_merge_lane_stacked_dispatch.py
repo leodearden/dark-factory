@@ -219,9 +219,11 @@ async def _entered(event: asyncio.Event, label: str) -> None:
 
 
 async def _until(holds: Callable[[], bool], label: str) -> None:
+    """Wait until *holds* reads true of public lane state, re-reading it on
+    every turn of the event loop rather than after a real-time sleep."""
     async def poll() -> None:
         while not holds():
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
     await wait_responsive(poll(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label=label)
 
 
