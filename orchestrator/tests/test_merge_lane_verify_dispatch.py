@@ -52,7 +52,7 @@ from orchestrator.merge_lane.dispatch_ports import (
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
-from orchestrator.merge_lane.remerge_base import RemergeClaim
+from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
     CapPermit,
@@ -97,6 +97,7 @@ class _Ports:
         self.dead_link: str | None = None
         self.main = 'f' * 40
         self.remerged: Any = None
+        self.anchors: list[DispatchAnchor] = []
         self.placement_error: BaseException | None = None
         self._streak = 0
         self._cap_outs = 0
@@ -136,6 +137,13 @@ class _Ports:
     async def _remerge(self, req: MergeRequest, started: float | None, claim: RemergeClaim) -> Any:
         self.record('remerge', req.task_id)
         return self.remerged
+
+    def _dispatch_anchor(self, item: RealMergeItem, main: str) -> DispatchAnchor:
+        """The next queued answer, else the empty frontier's: no tip, no restack."""
+        self.record('dispatch_anchor', item.request.task_id)
+        if self.anchors:
+            return self.anchors.pop(0)
+        return DispatchAnchor(RemergeBase(None, RemergeReason.NO_TIP), restack=False)
 
     async def _deep_chain_placement(self, item: Any, depth: int, is_local: bool) -> Any:
         self.record('deep_chain_placement', depth)
@@ -198,6 +206,7 @@ class _Ports:
                 'emit_stale_discard', reason,
             ),
             remerge=self._remerge,
+            dispatch_anchor=self._dispatch_anchor,
         )
 
     def main_tip(self) -> MainTip:
@@ -245,6 +254,7 @@ class _Hosts:
 
     def __init__(self) -> None:
         self.free = 1
+        self.misses = 0
         self.acquire_error: BaseException | None = None
         self.acquired: list[HostLease] = []
         self.released: list[HostLease] = []
@@ -255,6 +265,9 @@ class _Hosts:
     async def acquire(self, local_factory: Any, *, policy: Any = None) -> HostLease | None:
         if self.acquire_error is not None:
             raise self.acquire_error
+        if self.misses:
+            self.misses -= 1
+            return None
         if not self.free:
             return None
         lease = _local_lease()
@@ -687,14 +700,18 @@ class TestDispatch:
         assert 'main_sha_or_empty' not in scene.ports.names()
 
     async def test_no_staleness_remerge_while_a_verify_is_in_flight(self, scene: _Scene) -> None:
+        """Mechanism 2 never fires beside an in-flight verify: an item whose
+        tree already holds the live tip launches as built, reading no main."""
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         item = await scene.merged_item()
         scene.ports.in_verify = True
         scene.ports.previous_failed = True
+        scene.ports.anchors = [_contained(_T1)]
         dispatcher.note_chain_invalidated()
 
         await _launched(await dispatcher.dispatch(item))
 
+        assert scene.ports.names().count('dispatch_anchor') == 1
         assert 'remerge' not in scene.ports.names()
         assert 'main_sha_or_empty' not in scene.ports.names()
 
@@ -753,6 +770,130 @@ class TestDispatch:
             ('record_item_commit_dead', DeadBaseSite.DISPATCH_VOID, True),
         ]
         assert scene.hosts.acquired == []
+
+
+_T1, _T2, _T3 = ('1' * 40, '2' * 40, '3' * 40)
+
+
+def _restack(tip: str) -> DispatchAnchor:
+    return DispatchAnchor(RemergeBase(tip, RemergeReason.LIVE_TIP), restack=True)
+
+
+def _contained(tip: str) -> DispatchAnchor:
+    return DispatchAnchor(RemergeBase(tip, RemergeReason.LIVE_TIP), restack=False)
+
+
+def _in_order(calls: list[tuple[Any, ...]], expected: list[tuple[Any, ...]]) -> bool:
+    """Whether *expected* occurs in *calls* as a contiguous run."""
+    width = len(expected)
+    return any(calls[at:at + width] == expected for at in range(len(calls) - width + 1))
+
+
+@pytest.mark.asyncio
+class TestDispatchTimeStacking:
+    """Rule (a) of task 11002: an item dispatched beside an in-flight verify
+    whose tree lacks the live tip is re-merged onto it before it verifies.
+
+    The bound: at most one re-merge per dispatch attempt, made only after a
+    free host was seen, so a tip that keeps moving cannot spin the dispatcher.
+    """
+
+    async def test_a_restack_answer_remerges_before_the_verify(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        replacement = await scene.merged_item()
+        scene.ports.in_verify = True
+        scene.ports.anchors = [_restack(_T1)]
+        scene.ports.remerged = replacement
+
+        entry = await _launched(await dispatcher.dispatch(item))
+
+        assert _in_order(scene.ports.calls, [
+            _INTO_REMERGE,
+            ('cleanup_owned', item.merge_wt),
+            ('emit_stale_discard', 'not_on_live_tip'),
+            ('record_item_commit_dead', DeadBaseSite.STALE_DISCARD, False),
+            ('remerge', 'vd-1'),
+            ('reanchor_merger_on',),
+        ]), scene.ports.calls
+        assert entry.item is replacement
+
+    async def test_no_permit_launches_as_built_without_waiting(self, scene: _Scene) -> None:
+        """Task test 5: with no permit to stack with, the item verifies where
+        it was built, and the dispatcher never waits for one."""
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        scene.ports.in_verify = True
+        scene.ports.anchors = [DispatchAnchor(RemergeBase(None, RemergeReason.NO_PERMIT), restack=False)]
+
+        entry = await _launched(await asyncio.wait_for(dispatcher.dispatch(item), timeout=10.0))
+
+        assert entry.item is item
+        assert 'remerge' not in scene.ports.names()
+        assert 'release_permit' not in scene.ports.names()
+
+    async def test_at_most_one_remerge_per_attempt_and_only_on_a_free_host(
+        self, scene: _Scene,
+    ) -> None:
+        """Task test 6."""
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        replacement = await scene.merged_item()
+        scene.ports.in_verify = True
+        scene.ports.anchors = [_restack(_T1), _restack(_T2), _restack(_T3)]
+        scene.ports.remerged = replacement
+        scene.hosts.free = 0
+
+        assert await dispatcher.dispatch(item) == NoHost(item)
+        assert await dispatcher.dispatch(item) == NoHost(item)
+        assert 'dispatch_anchor' not in scene.ports.names()
+        assert 'remerge' not in scene.ports.names()
+
+        scene.hosts.free = 1
+        scene.hosts.misses = 1
+        parked = await dispatcher.dispatch(item)
+
+        assert parked == NoHost(replacement)
+        assert scene.ports.names().count('dispatch_anchor') == 1
+        assert scene.ports.names().count('remerge') == 1
+
+        scene.ports.anchors = [_contained(_T1)]
+        entry = await _launched(await dispatcher.dispatch(replacement))
+
+        assert entry.item is replacement
+        assert scene.ports.names().count('remerge') == 1
+
+    async def test_a_dead_base_is_voided_even_when_main_could_not_be_read(
+        self, scene: _Scene,
+    ) -> None:
+        """A cascade-parked follower's worktree may be gone, so a failed main
+        read must not let a dead-based item launch."""
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = dataclasses.replace(await scene.merged_item(), speculative=True)
+        scene.ports.dead_link = _DEAD_LINK
+        scene.ports.main = ''
+        scene.ports.remerged = scene.decided_item(item)
+
+        entry = await dispatcher.dispatch(item)
+
+        assert ('emit_dead_base_discard', _DEAD_LINK, VoidPoint.DISPATCH) in scene.ports.calls
+        assert scene.ports.names().count('remerge') == 1
+        assert isinstance(entry, InflightEntry) and entry.passthrough_outcome is not None
+        assert scene.hosts.acquired == []
+
+    async def test_a_dead_base_takes_precedence_over_restacking(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = dataclasses.replace(await scene.merged_item(), speculative=True)
+        scene.ports.in_verify = True
+        scene.ports.dead_link = _DEAD_LINK
+        scene.ports.anchors = [_restack(_T1)]
+        scene.ports.remerged = scene.decided_item(item)
+
+        await dispatcher.dispatch(item)
+
+        assert scene.ports.names().count('remerge') == 1
+        assert ('record_item_commit_dead', DeadBaseSite.DISPATCH_VOID, False) in scene.ports.calls
+        assert 'emit_stale_discard' not in scene.ports.names()
 
 
 _HOMES = {
