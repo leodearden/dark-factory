@@ -144,6 +144,13 @@ def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
     return SpeculativeMergeWorker(git_ops, asyncio.Queue())
 
 
+def _no_permit_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
+    """:func:`_make_worker` with no speculation slot, so an item off the live
+    tip launches as built rather than being restacked onto it first (task
+    11002's dispatch rule needs a permit)."""
+    return SpeculativeMergeWorker(git_ops, asyncio.Queue(), speculation_depth=0)
+
+
 def _make_fake_item(
     task_id: str,
     *,
@@ -621,6 +628,10 @@ class TestAdvisoryContractRegressionPins:
     around it) refuse a dispatch, every test here goes red — which is the
     designed outcome, not a flake to be silenced. Re-derive the evidence in
     PRD §5.3 first.
+
+    The phantom head is also the base policy's live tip, so the mismatch
+    scenes run with no speculation slot: the item launches as built, which
+    is the dispatch the detector judges.
     """
 
     async def test_phantom_frozen_tip_does_not_block_dispatch(
@@ -645,7 +656,7 @@ class TestAdvisoryContractRegressionPins:
         """
         live_main = 'LIVEMAIN'
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
-        worker = _make_worker(git_ops)
+        worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
             worker, config, git_repo, dead_commit='DEADPHANTOM',
         )
@@ -692,7 +703,7 @@ class TestAdvisoryContractRegressionPins:
 
         live_main = 'LIVEMAIN'
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
-        worker = _make_worker(git_ops)
+        worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
             worker, config, git_repo, dead_commit='DEADPHANTOM',
         )
@@ -736,7 +747,7 @@ class TestAdvisoryContractRegressionPins:
         """
         live_main = 'LIVEMAIN'
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
-        worker = _make_worker(git_ops)
+        worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
             worker, config, git_repo, dead_commit='DEADPHANTOM',
         )

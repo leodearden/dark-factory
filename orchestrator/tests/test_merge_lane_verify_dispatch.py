@@ -651,6 +651,7 @@ class TestDispatch:
 
         assert scene.ports.calls == [
             ('main_sha_or_empty', 'dispatch chain check'),
+            ('dispatch_anchor', 'vd-1'),
             _INTO_REMERGE,
             ('cleanup_owned', item.merge_wt),
             ('emit_dead_base_discard', _DEAD_LINK, VoidPoint.DISPATCH),
