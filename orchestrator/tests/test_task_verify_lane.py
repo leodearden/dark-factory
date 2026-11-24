@@ -6,6 +6,7 @@ import json
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -26,10 +27,17 @@ from pydantic import ValidationError
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.task_verify_lane import LANE_ROOT_MARKER, lane_path
+from orchestrator.task_verify_lane import LANE_ROOT_MARKER, LaneNote, is_lane_name, lane_path
 from orchestrator.task_verify_spec import task_spec_to_json
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_cancel import kill_process_tree, pgid_file, worktree_path_file
+from orchestrator.verify_cancel import (
+    acquire_merge_verify_flock,
+    kill_process_tree,
+    lane_lock_path,
+    pgid_file,
+    release_merge_verify_flock,
+    worktree_path_file,
+)
 from orchestrator.verify_runner import result_from_dict, result_from_json, result_to_json
 
 _LANE_WIRE_KEYS = ('host_lane', 'host_lane_kept', 'host_lane_note')
@@ -203,29 +211,39 @@ class TestLaneRuns:
         assert marker.exists()
 
 
+def _spawn_lane_verify_task(
+    tmp_path: Path, repo: Path, lane_root: Path, lanes: int, sha: str, test_command: str,
+    *extra: str,
+) -> subprocess.Popen:
+    """Start a real child verify-task whose host yaml turns *lanes* lanes on."""
+    cfg_file = tmp_path / 'child-config.yaml'
+    cfg_file.write_text(
+        f"project_root: {repo}\nverify_cold_preprovision_command: ''\n"
+        f'git:\n  task_verify_lanes: {lanes}\n  task_verify_lane_root: {lane_root}\n'
+    )
+    return subprocess.Popen(
+        [sys.executable, '-c', 'from orchestrator.cli import main; main()',
+         'verify-task',
+         '--sha', sha,
+         '--spec', task_spec_to_json(task_verify_spec(sha, test_command)),
+         '--config', str(cfg_file),
+         *extra],
+        env=verify_task_child_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 def test_row14_cancel_verify_kills_a_lane_run_and_keeps_the_lane(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane_host,
 ) -> None:
     repo, head_sha, lane_root = lane_host
-    cfg_file = tmp_path / 'config.yaml'
-    cfg_file.write_text(
-        f"project_root: {repo}\nverify_cold_preprovision_command: ''\n"
-        f'git:\n  task_verify_lanes: 1\n  task_verify_lane_root: {lane_root}\n'
-    )
     config = use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
     pgf = pgid_file(GitOps(config.git, repo).worktree_base, 'req-lane')
-    child = subprocess.Popen(
-        [sys.executable, '-c', 'from orchestrator.cli import main; main()',
-         'verify-task',
-         '--sha', head_sha,
-         '--spec', task_spec_to_json(task_verify_spec(head_sha, 'sleep 300')),
-         '--config', str(cfg_file),
-         '--request-id', 'req-lane'],
-        env=verify_task_child_env(),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    child = _spawn_lane_verify_task(
+        tmp_path, repo, lane_root, 1, head_sha, 'sleep 300', '--request-id', 'req-lane',
     )
     pgid: int | None = None
     try:
@@ -252,3 +270,160 @@ def test_row14_cancel_verify_kills_a_lane_run_and_keeps_the_lane(
         if child.poll() is None:
             kill_process_tree(child.pid, backstop_pgid=pgid)
             child.wait(timeout=5)
+
+
+def _verify_throwaway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_ops: GitOps, sha: str,
+) -> VerifyResult:
+    """Run verify-task in-process and check it ran, and removed, a throwaway ``_merge-`` tree."""
+    fake_dispatch_seams(monkeypatch)
+    seen = tmp_path / 'throwaway.record'
+    result = _verify(
+        tmp_path, sha, copy_record_command(git_ops, 'req-throwaway', seen),
+        '--request-id', 'req-throwaway',
+    )
+    wt = Path(seen.read_text().strip())
+    assert wt.name.startswith('_merge-')
+    assert not wt.exists()
+    assert (result.host_lane, result.host_lane_kept) == ('', False)
+    return result
+
+
+def _lane_root_untouched(lane_root: Path) -> bool:
+    return not any(lane_root.glob('*.lock')) and not any(lane_root.glob('_task-verify-*'))
+
+
+class TestLaneFallbacks:
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row4_a_held_lane_lock_falls_back_and_leaves_the_lane_alone(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, sha_a, lane_root = lane_host
+        config = use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+        _verify(tmp_path, sha_a, 'true')
+        lane = lane_path(lane_root, 0)
+        (lane / 'sentinel').write_text('keep me')
+        sha_b = _commit_second_change(repo)
+        held = acquire_merge_verify_flock(lane_lock_path(lane), 0.0)
+        assert held is not None
+        try:
+            result = _verify_throwaway(tmp_path, monkeypatch, GitOps(config.git, repo), sha_b)
+        finally:
+            release_merge_verify_flock(held)
+
+        assert result.host_lane_note == LaneNote.NO_FREE_LANE
+        assert (lane / 'sentinel').read_text() == 'keep me'
+        assert _git(lane, 'rev-parse', 'HEAD') == sha_a
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row5_two_overlapping_runs_take_different_lanes(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, head_sha, lane_root = lane_host
+        use_host_config(monkeypatch, repo, git=_lane_git(lane_root, lanes=2))
+        where, go = tmp_path / 'a.where', tmp_path / 'go'
+        hold_until_go = (
+            f'git rev-parse --show-toplevel > {shlex.quote(str(where))}.tmp && '
+            f'mv {shlex.quote(str(where))}.tmp {shlex.quote(str(where))} && '
+            f'while [ ! -e {shlex.quote(str(go))} ]; do sleep 0.1; done'
+        )
+        child = _spawn_lane_verify_task(tmp_path, repo, lane_root, 2, head_sha, hold_until_go)
+        try:
+            deadline = time.monotonic() + 60
+            while not where.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert where.exists(), f'run A never started its test command (poll={child.poll()!r})'
+
+            run_b = _verify(tmp_path, head_sha, 'true')
+
+            go.touch()
+            stdout, stderr = child.communicate(timeout=60)
+        finally:
+            go.touch()
+            if child.poll() is None:
+                kill_process_tree(child.pid)
+                child.wait(timeout=5)
+        assert child.returncode == 0, stderr.decode()[-2000:]
+        run_a = result_from_json(stdout.decode())
+        assert is_lane_name(run_a.host_lane) and is_lane_name(run_b.host_lane)
+        assert run_a.host_lane != run_b.host_lane
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    @pytest.mark.parametrize('marker_text', [None, '/somewhere/else'], ids=['absent', 'another_checkout'])
+    def test_row6_a_marker_not_naming_this_checkout_falls_back_without_a_lock(
+        self, tmp_path, monkeypatch, lane_host, marker_text: str | None,
+    ) -> None:
+        repo, head_sha, lane_root = lane_host
+        marker = lane_root / LANE_ROOT_MARKER
+        if marker_text is None:
+            marker.unlink()
+        else:
+            marker.write_text(marker_text)
+        config = use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+
+        result = _verify_throwaway(tmp_path, monkeypatch, GitOps(config.git, repo), head_sha)
+
+        assert result.host_lane_note == LaneNote.LANE_ROOT_UNAVAILABLE
+        assert _lane_root_untouched(lane_root)
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row7_a_lane_root_inside_the_worktree_base_falls_back(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, head_sha, _ = lane_host
+        inside = GitOps(GitConfig(), repo).worktree_base / 'lanes'
+        inside.mkdir(parents=True)
+        (inside / LANE_ROOT_MARKER).write_text(str(repo.resolve()))
+        config = use_host_config(monkeypatch, repo, git=_lane_git(inside))
+
+        result = _verify_throwaway(tmp_path, monkeypatch, GitOps(config.git, repo), head_sha)
+
+        assert result.host_lane_note == LaneNote.LANE_ROOT_UNAVAILABLE
+        assert _lane_root_untouched(inside)
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    @pytest.mark.parametrize(
+        ('root', 'cwd'), [('', 'lanes'), ('relative/lanes', '.')], ids=['empty', 'relative'],
+    )
+    def test_row7b_a_root_that_is_not_absolute_falls_back(
+        self, tmp_path, monkeypatch, lane_host, root: str, cwd: str,
+    ) -> None:
+        """The cwd holds a valid marker at *root*, so only the absolute-path rule can refuse it."""
+        repo, head_sha, _ = lane_host
+        resolved_root = tmp_path / cwd / root
+        resolved_root.mkdir(parents=True, exist_ok=True)
+        (resolved_root / LANE_ROOT_MARKER).write_text(str(repo.resolve()))
+        monkeypatch.chdir(tmp_path / cwd)
+        config = use_host_config(monkeypatch, repo, git=_lane_git(root))
+
+        result = _verify_throwaway(tmp_path, monkeypatch, GitOps(config.git, repo), head_sha)
+
+        assert result.host_lane_note == LaneNote.LANE_ROOT_UNAVAILABLE
+        assert _lane_root_untouched(resolved_root)
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_row13_a_lane_lock_that_cannot_be_opened_falls_back(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, head_sha, lane_root = lane_host
+        lane_lock_path(lane_path(lane_root, 0)).mkdir()
+        config = use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+
+        result = _verify_throwaway(tmp_path, monkeypatch, GitOps(config.git, repo), head_sha)
+
+        assert result.host_lane_note == LaneNote.LANE_PREPARE_FAILED
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_an_absent_sha_exits_nonzero_without_touching_a_lane(
+        self, tmp_path, monkeypatch, lane_host,
+    ) -> None:
+        repo, _, lane_root = lane_host
+        use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+        absent = '0' * 40
+
+        r = invoke_verify_task(tmp_path, absent, task_spec_to_json(task_verify_spec(absent, 'true')))
+
+        assert r.exit_code != 0
+        with pytest.raises(ValueError):
+            result_from_json(r.stdout)
+        assert not lane_path(lane_root, 0).exists()
