@@ -8,17 +8,21 @@ PRD: plans/task-verify-lanes-prd.md §5 C2–C7.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import enum
 import logging
+import os
 import shutil
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from shared.git_async import run_git
+from shared.proc_group import scan_process_groups_under_path
 
 from orchestrator.tree_removal import remove_tree
 from orchestrator.verify_cancel import (
@@ -244,8 +248,9 @@ async def _is_commit(project_root: Path, sha: str) -> bool:
 async def _prepare_lane(
     config: OrchestratorConfig, git_ops: GitOps, lane: Path, sha: str,
 ) -> LaneFacts:
-    """C4 steps 2–4 under the held lock: the floor, the tree at *sha*, then recover once."""
+    """C4 under the held lock: drain, the floor, the tree at *sha*, then recover once."""
     project_root = Path(config.project_root)
+    await _wait_for_drain(lane)
     note = await _apply_free_space_floor(config, lane)
     try:
         await _bring_to_commit(project_root, git_ops, lane, sha)
@@ -256,6 +261,33 @@ async def _prepare_lane(
         note = LaneNote.LANE_RECREATED
     kept = any((lane / d).exists() for d in config.git.reap_build_artifact_dirs)
     return LaneFacts(host_lane=lane.name, host_lane_kept=kept, host_lane_note=note)
+
+
+class LaneStillReferencedError(RuntimeError):
+    """A lane some process still used when the drain wait ran out (C4 step 1)."""
+
+
+async def _wait_for_drain(lane: Path) -> None:
+    """Wait, bounded, until no other process group references *lane*; those processes are never touched.
+
+    Compiles a cancelled verify started through a shared sccache server share
+    that server's process group, so killing them would kill every project's
+    builds (PRD §4 decision 8).
+    """
+    if not lane.is_dir():
+        return
+    deadline = time.monotonic() + LANE_DRAIN_WAIT_SECS
+    while True:
+        pgids = await asyncio.to_thread(
+            scan_process_groups_under_path, lane, exclude_pgids={os.getpgrp()},
+        )
+        if not pgids:
+            return
+        if time.monotonic() >= deadline:
+            raise LaneStillReferencedError(
+                f'task-verify lane {lane} is still used by process groups {sorted(pgids)}'
+            )
+        await asyncio.sleep(LANE_DRAIN_POLL_SECS)
 
 
 async def _apply_free_space_floor(config: OrchestratorConfig, lane: Path) -> LaneNote:
