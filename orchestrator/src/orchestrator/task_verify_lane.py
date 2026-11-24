@@ -110,11 +110,57 @@ def is_lane_name(name: str) -> bool:
 
 
 @dataclass(frozen=True)
+class LaneRootCheck:
+    """C1 and C2 for the configured lane root: may it hold lanes, and if not, why."""
+
+    lane_root: Path
+    marker_valid: bool
+    problem: str = ''
+
+    @property
+    def usable(self) -> bool:
+        return not self.problem
+
+
+def check_lane_root(config: OrchestratorConfig, worktree_base: Path) -> LaneRootCheck:
+    """Read-only: the root must be absolute, outside *worktree_base*, and marked for this checkout."""
+    configured = config.git.task_verify_lane_root
+    lane_root = Path(configured)
+    if not lane_root.is_absolute():
+        return LaneRootCheck(lane_root, False, f'task_verify_lane_root {configured!r} is not absolute')
+    marker_valid, marker_problem = _read_marker(lane_root, Path(config.project_root))
+    if lane_root.resolve().is_relative_to(worktree_base.resolve()):
+        return LaneRootCheck(
+            lane_root, marker_valid, f'{lane_root} is inside the worktree base {worktree_base}',
+        )
+    return LaneRootCheck(lane_root, marker_valid, marker_problem)
+
+
+def _read_marker(lane_root: Path, project_root: Path) -> tuple[bool, str]:
+    marker = lane_root / LANE_ROOT_MARKER
+    expected = str(project_root.resolve())
+    try:
+        named = marker.read_text().strip()
+    except OSError as exc:
+        return False, f'cannot read {marker}: {exc}'
+    if named != expected:
+        return False, f'{marker} names {named!r}, not this checkout {expected!r}'
+    return True, ''
+
+
+@dataclass(frozen=True)
 class _Claimed:
     """A claim, and the lane lock it holds (None for a throwaway claim)."""
 
     claim: LaneClaim
     lock_fd: int | None = None
+
+
+class _Skipped(enum.Enum):
+    """Why one lane's turn in the claim scan did not claim it."""
+
+    BUSY = enum.auto()
+    FAILED = enum.auto()
 
 
 @contextlib.asynccontextmanager
@@ -124,12 +170,17 @@ async def claim_task_verify_lane(
     """Yield the lane this verify runs in, held until exit, or a throwaway claim saying why.
 
     Never raises before it yields, so no failure ahead of the verify itself
-    becomes a non-zero exit (C6). With lanes off it touches nothing.
+    becomes a non-zero exit (C6); every throwaway claim holds no lock. With
+    lanes off it touches nothing.
     """
     if config.git.task_verify_lanes == 0:
         yield LaneClaim.throwaway()
         return
-    claimed = await _claim_first_free_lane(config, git_ops, sha)
+    try:
+        claimed = await _claim_first_free_lane(config, git_ops, sha)
+    except Exception:
+        logger.warning('task-verify lane claim failed; running in a throwaway worktree', exc_info=True)
+        claimed = _throwaway(LaneNote.LANE_PREPARE_FAILED)
     try:
         yield claimed.claim
     finally:
@@ -144,29 +195,48 @@ def _throwaway(note: LaneNote) -> _Claimed:
 async def _claim_first_free_lane(
     config: OrchestratorConfig, git_ops: GitOps, sha: str,
 ) -> _Claimed:
-    lane_root = Path(config.git.task_verify_lane_root)
-    if not _marker_names_this_checkout(lane_root, Path(config.project_root)):
+    root = check_lane_root(config, git_ops.worktree_base)
+    if not root.usable:
+        logger.warning('task-verify lanes unavailable: %s', root.problem)
         return _throwaway(LaneNote.LANE_ROOT_UNAVAILABLE)
+    if not await _is_commit(Path(config.project_root), sha):
+        logger.warning('task-verify lanes: %s is not a commit here; leaving every lane untouched', sha)
+        return _throwaway(LaneNote.LANE_PREPARE_FAILED)
+    any_failed = False
     for k in range(config.git.task_verify_lanes):
-        lane = lane_path(lane_root, k)
-        fd = acquire_merge_verify_flock(lane_lock_path(lane), 0.0)
-        if fd is None:
-            continue
-        try:
-            facts = await _prepare_lane(config, git_ops, lane, sha)
-        except BaseException:
-            release_merge_verify_flock(fd)
-            raise
-        return _Claimed(LaneClaim(lane, facts), fd)
-    return _throwaway(LaneNote.NO_FREE_LANE)
+        turn = await _try_lane(config, git_ops, lane_path(root.lane_root, k), sha)
+        if isinstance(turn, _Claimed):
+            return turn
+        any_failed = any_failed or turn is _Skipped.FAILED
+    return _throwaway(LaneNote.LANE_PREPARE_FAILED if any_failed else LaneNote.NO_FREE_LANE)
 
 
-def _marker_names_this_checkout(lane_root: Path, project_root: Path) -> bool:
+async def _try_lane(
+    config: OrchestratorConfig, git_ops: GitOps, lane: Path, sha: str,
+) -> _Claimed | _Skipped:
+    """Lock and prepare *lane*; the lock is released again unless the lane is claimed."""
     try:
-        named = (lane_root / LANE_ROOT_MARKER).read_text().strip()
+        fd = acquire_merge_verify_flock(lane_lock_path(lane), 0.0)
     except OSError:
-        return False
-    return named == str(project_root.resolve())
+        logger.warning('task-verify lane %s: cannot open its lock', lane, exc_info=True)
+        return _Skipped.FAILED
+    if fd is None:
+        return _Skipped.BUSY
+    try:
+        facts = await _prepare_lane(config, git_ops, lane, sha)
+    except Exception:
+        release_merge_verify_flock(fd)
+        logger.warning('task-verify lane %s: prepare failed', lane, exc_info=True)
+        return _Skipped.FAILED
+    except BaseException:
+        release_merge_verify_flock(fd)
+        raise
+    return _Claimed(LaneClaim(lane, facts), fd)
+
+
+async def _is_commit(project_root: Path, sha: str) -> bool:
+    result = await run_git(['git', 'rev-parse', '--verify', '--quiet', f'{sha}^{{commit}}'], project_root)
+    return result.ok
 
 
 async def _prepare_lane(
