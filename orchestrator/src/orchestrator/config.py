@@ -2535,6 +2535,34 @@ class GitConfig(BaseModel):
             'set False; default True keeps reify byte-identical.'
         ),
     )
+    task_verify_lanes: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'Number of persistent task-verify lanes `orchestrator verify-task` '
+            'may run in on this host; 0 = off (a throwaway _merge- worktree, as '
+            'before).  plans/task-verify-lanes-prd.md §5 C1.'
+        ),
+    )
+    task_verify_lane_root: str = Field(
+        default='',
+        description=(
+            'Absolute directory holding the task-verify lanes, outside the '
+            'worktree base.  Checked at use, not at load: with lanes on, an '
+            'empty, relative or in-worktree-base value makes verify-task fall '
+            'back with note lane_root_unavailable.  '
+            'plans/task-verify-lanes-prd.md §5 C1.'
+        ),
+    )
+    task_verify_lane_min_free_gib: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'GiB of free space required on the lane root\'s filesystem before a '
+            'lane keeps its build directories; below it they are dropped before '
+            'the build.  0 = no check.  plans/task-verify-lanes-prd.md §5 C1.'
+        ),
+    )
     persistent_merge_worktree_safety_valve_every_n: int = Field(
         default=0,
         ge=0,

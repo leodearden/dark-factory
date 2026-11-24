@@ -5249,6 +5249,11 @@ class VerifyResult:
     # Task 5653: what this verdict leaves for the verify-result cache. Off-wire:
     # a runner's record is not shipped, and it never enters equality.
     cache_record: CacheRecord | None = remote_gate.off_wire_field(default=None, compare=False)
+    # Task 10736: lane facts of a remote task verify (plans/task-verify-lanes-prd.md
+    # C7); the note vocabulary is orchestrator/src/orchestrator/task_verify_lane.py::LaneNote.
+    host_lane: str = ''
+    host_lane_kept: bool = False
+    host_lane_note: str = ''
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
