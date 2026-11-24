@@ -3,7 +3,8 @@
 ``orchestrator verify-task`` claims the first free lane ``<task_verify_lane_root>/_task-verify-<k>``,
 brings it to the commit under test while keeping the project's build directories, and runs
 there. When no lane can be used it runs in a throwaway worktree, as before, and says why.
-PRD: plans/task-verify-lanes-prd.md §5 C2–C7.
+The same module answers ``orchestrator verify-lanes status | reset``.
+PRD: plans/task-verify-lanes-prd.md §5 C2–C7, C10.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from shared.proc_group import scan_process_groups_under_path
 from orchestrator.tree_removal import remove_tree
 from orchestrator.verify_cancel import (
     acquire_merge_verify_flock,
+    lane_lock_holder_pids_strict,
     lane_lock_path,
     release_merge_verify_flock,
 )
@@ -259,8 +261,7 @@ async def _prepare_lane(
         await _drop_registration(project_root, lane)
         await _add_lane(project_root, lane, sha)
         note = LaneNote.LANE_RECREATED
-    kept = any((lane / d).exists() for d in config.git.reap_build_artifact_dirs)
-    return LaneFacts(host_lane=lane.name, host_lane_kept=kept, host_lane_note=note)
+    return LaneFacts(host_lane=lane.name, host_lane_kept=_has_kept_dirs(config, lane), host_lane_note=note)
 
 
 class LaneStillReferencedError(RuntimeError):
@@ -278,9 +279,7 @@ async def _wait_for_drain(lane: Path) -> None:
         return
     deadline = time.monotonic() + LANE_DRAIN_WAIT_SECS
     while True:
-        pgids = await asyncio.to_thread(
-            scan_process_groups_under_path, lane, exclude_pgids={os.getpgrp()},
-        )
+        pgids = await asyncio.to_thread(_other_process_groups_in, lane)
         if not pgids:
             return
         if time.monotonic() >= deadline:
@@ -290,13 +289,26 @@ async def _wait_for_drain(lane: Path) -> None:
         await asyncio.sleep(LANE_DRAIN_POLL_SECS)
 
 
+def _other_process_groups_in(lane: Path) -> set[int]:
+    """Process groups other than the caller's that reference *lane*: read-only, never raises."""
+    return scan_process_groups_under_path(lane, exclude_pgids={os.getpgrp()})
+
+
 async def _apply_free_space_floor(config: OrchestratorConfig, lane: Path) -> LaneNote:
     floor_gib = config.git.task_verify_lane_min_free_gib
     if floor_gib == 0 or shutil.disk_usage(lane.parent).free >= floor_gib * 2 ** 30:
         return LaneNote.NONE
+    await _drop_kept_dirs(config, lane)
+    return LaneNote.KEPT_DROPPED_LOW_DISK
+
+
+def _has_kept_dirs(config: OrchestratorConfig, lane: Path) -> bool:
+    return any((lane / kept_dir).exists() for kept_dir in config.git.reap_build_artifact_dirs)
+
+
+async def _drop_kept_dirs(config: OrchestratorConfig, lane: Path) -> None:
     for kept_dir in config.git.reap_build_artifact_dirs:
         await remove_tree(lane / kept_dir)
-    return LaneNote.KEPT_DROPPED_LOW_DISK
 
 
 @dataclass(frozen=True)
@@ -369,3 +381,119 @@ async def _git(args: list[str], cwd: Path | None) -> str:
     if not result.ok:
         raise RuntimeError(f'git {" ".join(args)} failed (rc={result.returncode}): {result.stderr.strip()}')
     return result.stdout
+
+
+# ---------------------------------------------------------------------------
+# `orchestrator verify-lanes status | reset` (C10)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LaneStatus:
+    name: str
+    exists: bool
+    locked: bool | None
+    referenced: bool
+    has_kept_dirs: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
+class LaneRootStatus:
+    root: LaneRootCheck
+    lanes: tuple[LaneStatus, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            'lane_root': str(self.root.lane_root),
+            'marker_valid': self.root.marker_valid,
+            'root_usable': self.root.usable,
+            'lanes': [lane.to_dict() for lane in self.lanes],
+        }
+
+
+class LaneResetOutcome(enum.StrEnum):
+    RESET = 'reset'
+    SKIPPED_LOCKED = 'skipped_locked'
+    SKIPPED_REFERENCED = 'skipped_referenced'
+    SKIPPED_LOCK_ERROR = 'skipped_lock_error'
+
+
+@dataclass(frozen=True)
+class LaneResetReport:
+    root: LaneRootCheck
+    lanes: tuple[tuple[str, LaneResetOutcome], ...]
+
+    @property
+    def all_reset(self) -> bool:
+        return all(outcome is LaneResetOutcome.RESET for _, outcome in self.lanes)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            'lane_root': str(self.root.lane_root),
+            'root_usable': self.root.usable,
+            'lanes': [{'name': name, 'outcome': outcome} for name, outcome in self.lanes],
+        }
+
+
+def _configured_lanes(config: OrchestratorConfig, root: LaneRootCheck) -> list[Path]:
+    return [lane_path(root.lane_root, k) for k in range(config.git.task_verify_lanes)]
+
+
+def lane_status(config: OrchestratorConfig, git_ops: GitOps) -> LaneRootStatus:
+    """Read-only: no lane lock is taken and no file is created; an unusable root lists no lanes."""
+    root = check_lane_root(config, git_ops.worktree_base)
+    if not root.usable:
+        return LaneRootStatus(root, ())
+    return LaneRootStatus(root, tuple(
+        LaneStatus(
+            name=lane.name,
+            exists=lane.is_dir(),
+            locked=_lock_is_held(lane),
+            referenced=lane.is_dir() and bool(_other_process_groups_in(lane)),
+            has_kept_dirs=_has_kept_dirs(config, lane),
+        )
+        for lane in _configured_lanes(config, root)
+    ))
+
+
+def _lock_is_held(lane: Path) -> bool | None:
+    """From the kernel lock table; None when it cannot be read (the fail-safe read would say free)."""
+    lock = lane_lock_path(lane)
+    if not lock.exists():
+        return False
+    try:
+        return bool(lane_lock_holder_pids_strict(lock))
+    except OSError:
+        logger.warning('task-verify lane %s: cannot read its lock holders', lane, exc_info=True)
+        return None
+
+
+async def reset_lanes(config: OrchestratorConfig, git_ops: GitOps) -> LaneResetReport:
+    """Drop each free, unreferenced lane's kept directories; an unusable root is left untouched."""
+    root = check_lane_root(config, git_ops.worktree_base)
+    if not root.usable:
+        return LaneResetReport(root, ())
+    outcomes = [
+        (lane.name, await _reset_lane(config, lane)) for lane in _configured_lanes(config, root)
+    ]
+    return LaneResetReport(root, tuple(outcomes))
+
+
+async def _reset_lane(config: OrchestratorConfig, lane: Path) -> LaneResetOutcome:
+    try:
+        fd = acquire_merge_verify_flock(lane_lock_path(lane), 0.0)
+    except OSError:
+        logger.warning('task-verify lane %s: cannot open its lock', lane, exc_info=True)
+        return LaneResetOutcome.SKIPPED_LOCK_ERROR
+    if fd is None:
+        return LaneResetOutcome.SKIPPED_LOCKED
+    try:
+        if lane.is_dir() and await asyncio.to_thread(_other_process_groups_in, lane):
+            return LaneResetOutcome.SKIPPED_REFERENCED
+        await _drop_kept_dirs(config, lane)
+        return LaneResetOutcome.RESET
+    finally:
+        release_merge_verify_flock(fd)

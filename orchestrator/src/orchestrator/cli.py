@@ -1239,6 +1239,46 @@ def _recorded_merge_worktree_remover(git_ops: 'GitOps') -> Callable[[Path], None
     return remove
 
 
+@main.group('verify-lanes')
+def verify_lanes_group():
+    """This host's persistent task-verify lanes (plans/task-verify-lanes-prd.md §5 C10)."""
+
+
+@verify_lanes_group.command('status')
+@pass_config()
+def verify_lanes_status_cmd(config: OrchestratorConfig):
+    """Print one JSON object: the lane root, whether its marker is valid, and each lane's state.
+
+    READ ONLY: it takes no lane lock and creates no file.
+    """
+    from orchestrator.git_ops import GitOps
+    from orchestrator.task_verify_lane import lane_status
+
+    status = lane_status(config, GitOps(config.git, config.project_root))
+    click.echo(json.dumps(status.to_dict()))
+
+
+@verify_lanes_group.command('reset')
+@pass_config()
+def verify_lanes_reset_cmd(config: OrchestratorConfig):
+    """Drop each free lane's kept build directories and print one JSON report.
+
+    A locked lane, or one a live process still uses, is skipped; no process is
+    stopped.  Exit 0 when every lane was reset, 3 when any was skipped, and 1,
+    touching nothing, when the lane root may not hold lanes.
+    """
+    from orchestrator.git_ops import GitOps
+    from orchestrator.task_verify_lane import LaneNote, reset_lanes
+
+    report = asyncio.run(reset_lanes(config, GitOps(config.git, config.project_root)))
+    if not report.root.usable:
+        click.echo(f'Error: {LaneNote.LANE_ROOT_UNAVAILABLE}: {report.root.problem}', err=True)
+        sys.exit(1)
+    click.echo(json.dumps(report.to_dict()))
+    if not report.all_reset:
+        sys.exit(3)
+
+
 @main.command('gate-identity')
 def gate_identity():
     """Print this checkout's gate identity as one JSON line (task 6565, D3).
