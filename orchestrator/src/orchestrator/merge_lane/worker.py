@@ -12125,9 +12125,11 @@ class SpeculativeMergeWorker:
                     continue
 
                 # HEAD-FAILURE CASCADE (γ step-20): when the head fails, abort
-                # all downstream in-flight verifies, re-merge each item onto
-                # its claimed base, and front-queue the re-merged items on the redispatch park
-                # for strictly-ordered re-dispatch.
+                # all downstream in-flight verifies and park each item on the
+                # redispatch park for strictly-ordered re-dispatch.  A follower
+                # stacked on the failed head keeps its permit and re-anchors at
+                # its own dispatch (plans/merge-lane-policy-prd.md D1 as amended
+                # by task 11002); any other is re-merged onto its claimed base.
                 #
                 # This preserves chain-invalidation under overlap: a speculative
                 # N+1 that launched against N's (not-yet-landed) merge commit is
@@ -12205,12 +12207,13 @@ class SpeculativeMergeWorker:
                             _entry_status = await self._tear_down_inflight_entry(
                                 _entry, VerifyCancelCause.CASCADE,
                             )
-                            await self._discard_entry_merge_wt(_entry)
                             # LATE-ARRIVAL ATTACH SYMMETRY (task 1862 step-6): a
                             # downstream entry's permit, attached or prefetched,
-                            # is freed on a skip path below or moves to its
-                            # replacement's claim (plans/merge-lane-policy-prd.md D1).
+                            # is freed on a skip path below, or stays with the
+                            # parked item, or moves to its replacement's claim
+                            # (plans/merge-lane-policy-prd.md D1).
                             if _entry_status == InflightStatus.REQUEUED:
+                                await self._discard_entry_merge_wt(_entry)
                                 self._free_entry_permit(_entry)
                                 continue
                             # Head was REQUEUED (operator halt) and we cancelled
@@ -12222,18 +12225,23 @@ class SpeculativeMergeWorker:
                                 and _entry.verify_task is not None
                                 and _entry.verify_task.cancelled()
                             ):
+                                await self._discard_entry_merge_wt(_entry)
                                 self._free_entry_permit(_entry)
                                 self._give_back_built_item(_entry.item)
                                 continue
                             # MQ-reliability kappa follow-up (task 2441): the
-                            # registry follows the item through MERGING to
-                            # REDISPATCH_PARKED, read dynamically because a
-                            # downstream entry may still be resident at
-                            # GATE_REVERIFY or FINALIZING (the documented
-                            # cascade contract in _LEGAL_TRANSITIONS).
+                            # registry follows the item to REDISPATCH_PARKED,
+                            # read dynamically because a downstream entry may
+                            # still be resident at GATE_REVERIFY or FINALIZING
+                            # (the documented cascade contract in
+                            # _LEGAL_TRANSITIONS).  A follower stacked on the
+                            # failed head is parked in order and re-anchors at
+                            # its own dispatch; the dead-chain test reads no
+                            # main, since the ledger holds every dead link.
                             self._intake.request_redispatch(
-                                await self._remerge_torn_down_entry(
-                                    _entry, 'cascade re-merge', DeadBaseSite.CASCADE_REMERGE,
+                                await self._requeue_torn_down_successor(
+                                    _entry, DeadBaseSite.CASCADE_REMERGE, 'cascade re-merge',
+                                    main_sha='',
                                 ),
                             )
                         except (asyncio.CancelledError, KeyboardInterrupt):
@@ -15238,11 +15246,12 @@ class SpeculativeMergeWorker:
     async def _repark_gate_successors(self, gate: PendingGate) -> list[SpeculativeItem]:
         """Tear down every in-flight successor of a head re-verified as a dispatch.
 
-        Returns, in order, the items to park behind the head.  A successor
-        stacked on the dead chain is parked with its permit and re-anchors at
-        its own dispatch.  Any other is re-merged at once, as the head-failure
-        cascade does; the rebased head is not yet a frontier entry, so that
-        re-merge falls to main.  One whose verify already vacated it is
+        Returns, in order, the items to park behind the head, through
+        :meth:`_requeue_torn_down_successor` as the head-failure cascade does.
+        A successor stacked on the dead chain is parked with its permit and
+        re-anchors at its own dispatch.  Any other is re-merged at once; the
+        rebased head is not yet a frontier entry, so that re-merge falls to
+        main, and its own dispatch re-anchors it on the rebased head.  One whose verify already vacated it is
         dropped: its request is back on the queue, or abandoned.  One whose
         teardown or re-merge raises is resolved blocked, and the rest are
         still parked.
@@ -15270,29 +15279,45 @@ class SpeculativeMergeWorker:
             await self._discard_entry_merge_wt(entry)
             self._free_entry_permit(entry)
             return None
-        if self._chain_dead_link(entry.item, main_sha) is not None:
-            return self._park_for_reanchor(entry)
-        await self._discard_entry_merge_wt(entry)
-        return await self._remerge_torn_down_entry(
-            entry, 'gate successor re-merge', DeadBaseSite.GATE_REANCHOR,
+        return await self._requeue_torn_down_successor(
+            entry, DeadBaseSite.GATE_REANCHOR, 'gate successor re-merge', main_sha=main_sha,
         )
 
-    def _park_for_reanchor(self, entry: InflightEntry) -> SpeculativeItem:
+    async def _requeue_torn_down_successor(
+        self, entry: InflightEntry, site: DeadBaseSite, reader: str, *, main_sha: str,
+    ) -> SpeculativeItem:
+        """The item to re-park for torn-down successor *entry*.
+
+        One stacked on a dead base is parked with its permit to re-anchor at
+        its own dispatch (plans/merge-lane-policy-prd.md D1 as amended by task
+        11002); its worktree is kept for that dispatch's INV-3 re-merge, which
+        cleans it.  Any other is re-merged at once, reading main as *reader*.
+        """
+        if self._chain_dead_link(entry.item, main_sha) is not None:
+            return self._park_for_reanchor(entry, site)
+        await self._discard_entry_merge_wt(entry)
+        return await self._remerge_torn_down_entry(entry, reader, site)
+
+    def _park_for_reanchor(self, entry: InflightEntry, site: DeadBaseSite) -> SpeculativeItem:
         """*entry*'s item, stacked on a dead base and carrying its permit, re-parked
         to re-anchor at its dispatch.
 
         Its dead base is what makes the dispatch-time INV-3 check re-merge it;
         that check cleans its merge worktree first.  Its own commit is recorded
-        dead too, so a successor stacked on it is caught the same way; the
-        merger is re-pointed once the replacement exists.
+        dead too, killed at *site*, so a successor stacked on it is caught the
+        same way; the merger is re-pointed once the replacement exists.  The
+        registry is read dynamically, as :meth:`_remerge_torn_down_entry` reads
+        it: a torn-down entry may be VERIFYING or GATE_REVERIFY.
         """
-        self._record_item_commit_dead(entry.item, DeadBaseSite.GATE_REANCHOR, notify_merger=False)
+        self._record_item_commit_dead(entry.item, site, notify_merger=False)
         item = dataclasses.replace(entry.item, permit=entry.permit)
         entry.permit = None
-        self._note_transition(
-            item.request.request_id, ItemLifecycleState.VERIFYING,
-            ItemLifecycleState.REDISPATCH_PARKED, live_obj=item,
-        )
+        rid = item.request.request_id
+        from_state = self._lifecycle.current(rid)
+        if from_state is not None:
+            self._note_transition(
+                rid, from_state, ItemLifecycleState.REDISPATCH_PARKED, live_obj=item,
+            )
         return item
 
     async def _discard_entry_merge_wt(self, entry: InflightEntry) -> None:

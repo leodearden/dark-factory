@@ -875,7 +875,8 @@ class TestCascadeErrorChokepoint:
     outcome, chain_failed=True, cancel_lease=True). Task 2160/η removed the
     release_resources=not _entry_released guard: the in-body release (lease
     cancel_and_release + ledger.release(_entry.permit)) still runs before
-    _remerge is called, but the except handler now ALWAYS routes through
+    the follower's park (_park_for_reanchor since task 11002; _remerge before)
+    is called, but the except handler now ALWAYS routes through
     the chokepoint afterward — safe because every release it performs is
     independently idempotent (permit.released flag, lease FREE-check), so a
     repeat is a silent no-op rather than requiring the old boolean guard.
@@ -888,7 +889,7 @@ class TestCascadeErrorChokepoint:
         git_config: GitConfig,
         config: OrchestratorConfig,
     ) -> None:
-        """Scenario A: in-body release already ran BEFORE _remerge raises →
+        """Scenario A: in-body release already ran BEFORE the park raises →
         chokepoint invoked unconditionally (no release_resources flag
         anymore); the in-body release already freed the permit/lease/
         worktree, and the chokepoint's own release attempt is a safe,
@@ -939,18 +940,21 @@ class TestCascadeErrorChokepoint:
             config=config, result=event_loop.create_future(), lane='normal',
         )
 
-        # ── Inject killer: _remerge raises RuntimeError for req_b's task_id ─
-        _original_remerge = worker._remerge
+        # ── Inject killer: the cascade's park of req_b raises RuntimeError ─
+        # req_b is stacked on the failed head, so the cascade parks it to
+        # re-anchor at its own dispatch (task 11002) instead of re-merging it:
+        # the park is the per-follower step a fault inside the cascade hits.
+        _original_park = worker._park_for_reanchor
 
-        async def _killer_remerge(req: Any, started_mono: Any, claim: Any = None) -> Any:
-            if req.task_id == 'rrcas-b':
+        def _killer_park(entry: Any, site: Any) -> Any:
+            if entry.item.request.task_id == 'rrcas-b':
                 raise RuntimeError(
                     'Failed to create merge worktree: '
                     '/repo/.worktrees/rrcas-b No space left on device'
                 )
-            return await _original_remerge(req, started_mono, claim=claim)
+            return _original_park(entry, site)
 
-        worker._remerge = _killer_remerge  # type: ignore[method-assign]
+        worker._park_for_reanchor = _killer_park  # type: ignore[method-assign]
 
         worker_task = asyncio.create_task(worker.run())
         try:
@@ -969,7 +973,7 @@ class TestCascadeErrorChokepoint:
                 label='rrcas-b: remote verify entered',
             )
 
-            # N fails → head-failure cascade fires → _killer_remerge raises for N+1.
+            # N fails → head-failure cascade fires → _killer_park raises for N+1.
             gate_a_release.set()
 
             outcome_a = await wait_responsive(
@@ -1048,7 +1052,7 @@ class TestCascadeErrorChokepoint:
         )
         assert 'release_resources' not in calls[0]['kwargs'], (
             f"release_resources no longer exists (task 2160/η: always-release "
-            f"contract; in-body release already ran before _remerge raised, so "
+            f"contract; in-body release already ran before the park raised, so "
             f"this call is a safe idempotent no-op), got "
             f"kwargs={calls[0]['kwargs']!r}"
         )
@@ -1078,11 +1082,11 @@ class TestCascadeErrorChokepoint:
 
         The cascade's in-body release (~:8302-8303) already runs
         ``await _allocator.cancel_and_release(_entry.lease)`` BEFORE
-        ``_remerge`` is called. ``HostAllocator.cancel_and_release`` is NOT
+        the follower is parked. ``HostAllocator.cancel_and_release`` is NOT
         idempotent for a REMOTE lease: it unconditionally re-issues
         ``lease.runner.cancel_verify()`` BEFORE any FREE-check
         (verify_runner.py:2306) — only the nested ``release()`` FREE-checks,
-        and that runs AFTER the RPC. So when ``_remerge`` then raises and the
+        and that runs AFTER the RPC. So when the park then raises and the
         except handler routes through the chokepoint with
         ``cancel_lease=True``, a naive unconditional chokepoint release
         re-issues a SECOND ``cancel_and_release`` on the SAME
@@ -1148,18 +1152,21 @@ class TestCascadeErrorChokepoint:
             config=config, result=event_loop.create_future(), lane='normal',
         )
 
-        # ── Inject killer: _remerge raises RuntimeError for req_b's task_id ─
-        _original_remerge = worker._remerge
+        # ── Inject killer: the cascade's park of req_b raises RuntimeError ─
+        # req_b is stacked on the failed head, so the cascade parks it to
+        # re-anchor at its own dispatch (task 11002) instead of re-merging it:
+        # the park is the per-follower step a fault inside the cascade hits.
+        _original_park = worker._park_for_reanchor
 
-        async def _killer_remerge(req: Any, started_mono: Any, claim: Any = None) -> Any:
-            if req.task_id == 'rrcdc-b':
+        def _killer_park(entry: Any, site: Any) -> Any:
+            if entry.item.request.task_id == 'rrcdc-b':
                 raise RuntimeError(
                     'Failed to create merge worktree: '
                     '/repo/.worktrees/rrcdc-b No space left on device'
                 )
-            return await _original_remerge(req, started_mono, claim=claim)
+            return _original_park(entry, site)
 
-        worker._remerge = _killer_remerge  # type: ignore[method-assign]
+        worker._park_for_reanchor = _killer_park  # type: ignore[method-assign]
 
         worker_task = asyncio.create_task(worker.run())
         try:
@@ -1178,7 +1185,7 @@ class TestCascadeErrorChokepoint:
                 label='rrcdc-b: remote verify entered',
             )
 
-            # N fails → head-failure cascade fires → _killer_remerge raises for N+1.
+            # N fails → head-failure cascade fires → _killer_park raises for N+1.
             gate_a_release.set()
 
             outcome_a = await wait_responsive(

@@ -2485,22 +2485,26 @@ class TestChainInvalidationUnderOverlap:
         # is the actual defect signal.
         assert ItemLifecycleState.MERGING in mid_remerge_state, (
             f'expected the registry to read MERGING at least once while the '
-            f'cascade _remerge() ran for req_b, got {mid_remerge_state!r}'
+            f're-merge of req_b ran, got {mid_remerge_state!r}'
         )
         assert ItemLifecycleState.VERIFYING not in mid_remerge_state, (
             f'registry must never read VERIFYING (the pre-fix stale state) '
-            f'while the cascade _remerge() ran for req_b, got {mid_remerge_state!r}'
+            f'while the re-merge of req_b ran, got {mid_remerge_state!r}'
         )
 
-        # ── RED signal 2: both cascade transitions must be observed for req_b.
-        assert (ItemLifecycleState.VERIFYING, ItemLifecycleState.MERGING) in observed_b, (
-            f'expected VERIFYING -> MERGING in req_b transitions, got {observed_b!r}'
-        )
-        assert (
-            ItemLifecycleState.MERGING, ItemLifecycleState.REDISPATCH_PARKED,
-        ) in observed_b, (
-            f'expected MERGING -> REDISPATCH_PARKED in req_b transitions, got {observed_b!r}'
-        )
+        # ── RED signal 2: req_b is stacked on the failed head, so the cascade
+        # parks it straight to REDISPATCH_PARKED with its permit, and its
+        # re-merge runs at its own dispatch (task 11002,
+        # plans/merge-lane-policy-prd.md D1 as amended).
+        for transition in (
+            (ItemLifecycleState.VERIFYING, ItemLifecycleState.REDISPATCH_PARKED),
+            (ItemLifecycleState.DISPATCHING, ItemLifecycleState.MERGING),
+            (ItemLifecycleState.MERGING, ItemLifecycleState.DISPATCHING),
+        ):
+            assert transition in observed_b, (
+                f'expected {transition[0].value} -> {transition[1].value} in req_b '
+                f'transitions, got {observed_b!r}'
+            )
 
         # ── RED signal 3: no spurious illegal-transition escalation for req_b.
         # (Do NOT assert (REDISPATCH_PARKED, DISPATCHING) in observed_b as a RED

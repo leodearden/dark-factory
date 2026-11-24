@@ -724,8 +724,9 @@ class TestDispatchedRebasedHeadGateAttempts:
             ]
 
             assert outcome_b.status == 'done', outcome_b
-            # B re-anchors on each dispatched rebased head, then the cascade
-            # re-merges it onto main once the cap ends A.
+            # B re-anchors on each dispatched rebased head. Once the cap ends
+            # A, the cascade parks B, stacked on A's dead commit, and B's own
+            # dispatch re-merges it onto main (task 11002).
             assert remote.run_merge_verify.await_count == cap + 1
             reanchors = [
                 d for d in _events(store, EventType.speculative_discard, 'cap-b')
@@ -735,7 +736,8 @@ class TestDispatchedRebasedHeadGateAttempts:
             assert [
                 d['base_relation'] for d in _events(store, EventType.merge_verify, 'cap-b')
             ] == ['rebased_head'] * cap + ['main']
-            assert _events(store, EventType.verdict_voided, 'cap-b') == []
+            voids = _events(store, EventType.verdict_voided, 'cap-b')
+            assert [(d['point'], d['anchor_reason']) for d in voids] == [('dispatch', 'no_tip')], voids
             assert lane.two_layer_invariants(await git_ops.get_main_sha()) == []
 
 
