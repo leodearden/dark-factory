@@ -25,6 +25,7 @@ from _verify_task_cli import (
 )
 from pydantic import ValidationError
 
+import orchestrator.task_verify_lane as task_verify_lane
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.task_verify_lane import LANE_ROOT_MARKER, LaneNote, is_lane_name, lane_path
@@ -516,3 +517,29 @@ class TestLanePrepare:
 
         assert _lane_facts(result) == (_LANE_0_NAME, False, LaneNote.LANE_RECREATED)
         assert not (lane / 'target' / 'kept').exists()
+
+
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_row12_a_lane_a_live_process_still_uses_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane_host,
+) -> None:
+    repo, sha_a, lane_root = lane_host
+    config = use_host_config(monkeypatch, repo, git=_lane_git(lane_root))
+    _verify(tmp_path, sha_a, 'true')
+    lane = lane_path(lane_root, 0)
+    (lane / 'sentinel').write_text('keep me')
+    sha_b = _commit_second_change(repo)
+    # Its own process group: the drain scan excludes the caller's, which the in-process CLI shares.
+    straggler = subprocess.Popen(['sleep', '300'], cwd=lane, start_new_session=True)
+    monkeypatch.setattr(task_verify_lane, 'LANE_DRAIN_WAIT_SECS', 0.5)
+    monkeypatch.setattr(task_verify_lane, 'LANE_DRAIN_POLL_SECS', 0.1)
+    try:
+        result = _verify_throwaway(tmp_path, monkeypatch, GitOps(config.git, repo), sha_b)
+
+        assert result.host_lane_note == LaneNote.LANE_PREPARE_FAILED
+        assert straggler.poll() is None
+        assert (lane / 'sentinel').read_text() == 'keep me'
+        assert _git(lane, 'rev-parse', 'HEAD') == sha_a
+    finally:
+        straggler.kill()
+        straggler.wait(timeout=5)
