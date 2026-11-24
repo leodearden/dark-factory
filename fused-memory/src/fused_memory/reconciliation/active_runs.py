@@ -16,6 +16,11 @@ that a timeout/shutdown raises mid-stage (survey E1). That last case is why
 this is a context manager and not a pair of add/remove calls: a restart
 cancelled mid-cycle must not leak a phantom-busy entry.
 
+Each entry also carries a progress stamp (``progressed_at``, moved on entry
+and on every stage transition) and the ``stage_run_id`` whose stage CLI is
+executing; ``progress_snapshot()`` exposes them for the cycle-progress alarm
+(``cycle_progress_alarm.py``, task 3767) to age.
+
 Pure and stdlib-only: no I/O, no awaits. The harness runs a single-threaded
 asyncio loop, so ``snapshot()`` reads are atomic with respect to the
 ``track``/``stage``/exit mutations (there is no ``await`` between them), and
@@ -23,33 +28,65 @@ asyncio loop, so ``snapshot()`` reads are atomic with respect to the
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class CycleProgress:
+    """An immutable view of one in-flight cycle's progress."""
+
+    project_id: str
+    run_id: str
+    started_at: str
+    stage: str | None
+    stage_run_id: str
+    progressed_at: datetime
+
+
+@dataclass
+class _RunEntry:
+    project_id: str
+    run_id: str
+    started_at: str
+    stage: str | None
+    stage_run_id: str
+    progressed_at: datetime
 
 
 class _RunHandle:
-    """Handle yielded by ``ActiveRunRegistry.track``; ``stage(name)`` mutates
-    the current stage of this run's entry.
-
-    The handle holds the same ``entry`` dict the registry stores, so a
-    ``stage()`` update is visible to ``snapshot()`` immediately.
+    """Handle yielded by ``ActiveRunRegistry.track``; ``stage(name)`` moves
+    this run's entry to stage *name* through ``ActiveRunRegistry.enter_stage``.
     """
 
-    def __init__(self, entry: dict) -> None:
-        self._entry = entry
+    def __init__(self, registry: ActiveRunRegistry, run_id: str) -> None:
+        self._registry = registry
+        self._run_id = run_id
 
     def stage(self, name: str | None) -> None:
         """Set the current stage name for this run's entry."""
-        self._entry["stage"] = name
+        self._registry.enter_stage(self._run_id, name, stage_run_id=self._run_id)
 
 
 class ActiveRunRegistry:
     """Tracks reconciliation full cycles currently in flight, keyed by run_id."""
 
-    def __init__(self) -> None:
-        # run_id -> entry dict. Insertion order is preserved by dict, so
+    def __init__(self, clock: Callable[[], datetime] = _utc_now) -> None:
+        self._clock = clock
+        # run_id -> entry. Insertion order is preserved by dict, so
         # snapshot() reports runs in the order they started.
-        self._runs: dict[str, dict] = {}
+        self._runs: dict[str, _RunEntry] = {}
+
+    @property
+    def clock(self) -> Callable[[], datetime]:
+        """The single clock progress is stamped on (and aged on)."""
+        return self._clock
 
     @contextmanager
     def track(
@@ -63,20 +100,47 @@ class ActiveRunRegistry:
         cycle is cancelled mid-stage. Yields a :class:`_RunHandle` whose
         ``stage(name)`` updates the entry's current stage.
         """
-        entry: dict = {
-            "project_id": project_id,
-            "run_id": run_id,
-            "stage": None,
-            "started_at": started_at,
-        }
-        self._runs[run_id] = entry
+        self._runs[run_id] = _RunEntry(
+            project_id=project_id,
+            run_id=run_id,
+            started_at=started_at,
+            stage=None,
+            stage_run_id=run_id,
+            progressed_at=self._clock(),
+        )
         try:
-            yield _RunHandle(entry)
+            yield _RunHandle(self, run_id)
         finally:
             self._runs.pop(run_id, None)
+
+    def enter_stage(
+        self, run_id: str, stage: str | None, *, stage_run_id: str
+    ) -> None:
+        """Move *run_id*'s entry to *stage*, executed by *stage_run_id*.
+
+        Stamps progress. A no-op for a run that is not tracked.
+        """
+        entry = self._runs.get(run_id)
+        if entry is None:
+            return
+        entry.stage = stage
+        entry.stage_run_id = stage_run_id
+        entry.progressed_at = self._clock()
 
     def snapshot(self) -> list[dict]:
         """Return the in-flight runs as independent, JSON-serializable dicts
         in insertion order. Never raises; the returned dicts are shallow
         copies, so mutating them does not alter registry state."""
-        return [dict(entry) for entry in self._runs.values()]
+        return [
+            {
+                "project_id": entry.project_id,
+                "run_id": entry.run_id,
+                "stage": entry.stage,
+                "started_at": entry.started_at,
+            }
+            for entry in self._runs.values()
+        ]
+
+    def progress_snapshot(self) -> tuple[CycleProgress, ...]:
+        """Return each in-flight run's progress, in insertion order."""
+        return tuple(CycleProgress(**asdict(entry)) for entry in self._runs.values())
