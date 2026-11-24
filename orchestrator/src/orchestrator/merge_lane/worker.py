@@ -172,9 +172,11 @@ from orchestrator.merge_lane.rebased_head import (
     rebased_head_item,
 )
 from orchestrator.merge_lane.remerge_base import (
+    DispatchAnchor,
     RemergeClaim,
     choose_remerge_base,
     claim_remerge_base,
+    dispatch_anchor,
     entry_bases,
     entry_successor_base,
     frontier_tip,
@@ -6139,6 +6141,7 @@ class SpeculativeMergeWorker:
                     EventType.speculative_discard, task_id, reason=reason, **anchor.to_wire(),
                 ),
                 remerge=lambda req, started, claim: self._remerge(req, started, claim=claim),
+                dispatch_anchor=lambda item, main: self._dispatch_anchor(item, main),
             ),
             main_tip=MainTip(
                 main_sha_or_empty=lambda reader: self._main_sha_or_empty(reader),
@@ -12485,6 +12488,16 @@ class SpeculativeMergeWorker:
             dead_bases=dead,
             frontier=frontier,
             held_permit=held_permit,
+            ledger=self._speculation_ledger,
+        )
+
+    def _dispatch_anchor(self, item: RealMergeItem, main_sha: str) -> DispatchAnchor:
+        """The base policy's anchor for *item* at dispatch, and whether its
+        tree lacks it.  Never awaits, acquires or releases: the re-merge's
+        own :meth:`_claim_remerge_base` takes the permit (D1)."""
+        frontier, dead = self._remerge_inputs(item, ())
+        return dispatch_anchor(
+            item, main_sha=main_sha, dead_bases=dead, frontier=frontier,
             ledger=self._speculation_ledger,
         )
 

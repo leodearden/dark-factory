@@ -48,7 +48,7 @@ from orchestrator.merge_lane.post_merge_verify import (
     placeholder_local_runner,
     run_post_merge_verify,
 )
-from orchestrator.merge_lane.remerge_base import RemergeClaim
+from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
 from orchestrator.merge_lane.types import (
     ChainResult,
     DecidedItem,
@@ -406,7 +406,8 @@ class VerifyDispatcher:
         was_speculative = item.speculative
         in_verify = self._frontier.has_inflight_verify()
         main_sha = await self._dispatch_main_sha(item, in_verify)
-        cause = self._remerge_cause(item, main_sha, in_verify)
+        stacking = self._remerge.dispatch_anchor(item, main_sha)
+        cause = self._remerge_cause(item, main_sha, in_verify, stacking)
         if cause is not None:
             replacement = await self._remerge_stale(item, main_sha, cause)
             if isinstance(replacement, DecidedItem):
@@ -437,20 +438,25 @@ class VerifyDispatcher:
         return await self._main_tip.main_sha_or_empty('dispatch chain check')
 
     def _remerge_cause(
-        self, item: RealMergeItem, main_sha: str, in_verify: bool,
+        self, item: RealMergeItem, main_sha: str, in_verify: bool, stacking: DispatchAnchor,
     ) -> _DeadBase | _StaleMerge | None:
         """Why *item* must be re-merged before it is verified, if it must.
 
         INV-3 (plans/merge-verdict-integrity-prd.md §3.3) is checked
-        regardless of in-flight verifies: a straggler built on a commit
-        already re-merged away would burn a whole verify (the 5260 gap).
+        regardless of in-flight verifies, and even when main could not be
+        read: a straggler built on a commit already re-merged away would burn
+        a whole verify (the 5260 gap).  Then the stacking rule: an item whose
+        tree lacks the base policy's live tip is re-merged onto it
+        (plans/merge-lane-policy-prd.md D1 as amended by task 11002).
         Mechanism 2 waits for an empty verify frontier, since a speculative
         item stacked on an in-flight predecessor is the head-failure
         cascade's to re-merge.
         """
-        dead_link = self._dead_bases.chain_dead_link(item, main_sha) if main_sha else None
+        dead_link = self._dead_bases.chain_dead_link(item, main_sha)
         if dead_link is not None:
             return _DeadBase(dead_link, self._dead_bases)
+        if stacking.restack:
+            return _StaleMerge('not_on_live_tip', self._remerge)
         if in_verify:
             return None
         reason = self._stale_merge_reason(item, main_sha)
