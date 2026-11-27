@@ -11,6 +11,9 @@ who drops them:
   age the later gates order by, survives dispatch and re-pend and is dropped
   only once the task is done or cancelled (``drop_first_eligible``).
 
+The first-eligible table is seeded once per project (``seed``), from older
+evidence for tasks that predate it; a marker row makes that once-only.
+
 Because candidacy already requires satisfied dependencies, the age measured
 from either stamp excludes any dependency wait before the task's first
 candidacy.  A wait after it is counted: a still-pending task that loses
@@ -32,7 +35,9 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
@@ -54,7 +59,25 @@ CREATE TABLE IF NOT EXISTS first_eligible (
     seeded_from     TEXT,
     PRIMARY KEY (project_root, task_id)
 );
+CREATE TABLE IF NOT EXISTS first_eligible_seed (
+    project_root    TEXT PRIMARY KEY,
+    seeded_at       TEXT NOT NULL
+);
 """
+
+
+class SeedSource(StrEnum):
+    """The evidence a seeded first-eligible stamp was taken from."""
+
+    ELIGIBILITY_ANCHOR = 'eligibility_anchor'
+    DISPATCH_EVENT = 'dispatch_event'
+    UPDATED_AT = 'updated_at'
+
+
+@dataclass(frozen=True)
+class SeededStamp:
+    at: datetime
+    source: SeedSource
 
 
 @dataclass(frozen=True)
@@ -62,7 +85,17 @@ class FirstEligibleRow:
     """One stored first-eligible stamp; *seeded_from* is None when observed."""
 
     at: datetime
-    seeded_from: str | None
+    seeded_from: SeedSource | None
+
+
+class FirstEligibleAlreadySeeded(Exception):
+    def __init__(self, project_root: str, seeded_at: datetime) -> None:
+        super().__init__(
+            f'first_eligible for {project_root} was already seeded at '
+            f'{seeded_at.isoformat()}; a project is seeded once',
+        )
+        self.project_root = project_root
+        self.seeded_at = seeded_at
 
 
 def _stored_instant(at: datetime) -> str:
@@ -112,10 +145,72 @@ class EligibilityClockStore:
             ).fetchall()
         finally:
             conn.close()
-        return {
-            task_id: FirstEligibleRow(datetime.fromisoformat(at), seeded_from)
-            for task_id, at, seeded_from in rows
-        }
+        unknown: set[str] = set()
+        loaded: dict[str, FirstEligibleRow] = {}
+        for task_id, at, seeded_from in rows:
+            source = None
+            if seeded_from is not None:
+                try:
+                    source = SeedSource(seeded_from)
+                except ValueError:
+                    unknown.add(seeded_from)
+            loaded[task_id] = FirstEligibleRow(datetime.fromisoformat(at), source)
+        if unknown:
+            logger.warning(
+                'eligibility clock: unknown first_eligible seeded_from value(s) '
+                '%s in %s; loaded as observed stamps', sorted(unknown), self.db_path,
+            )
+        return loaded
+
+    def seeded_at(self, project_root: str) -> datetime | None:
+        conn = self._connect()
+        try:
+            return self._read_seeded_at(conn, project_root)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _read_seeded_at(conn: sqlite3.Connection, project_root: str) -> datetime | None:
+        row = conn.execute(
+            'SELECT seeded_at FROM first_eligible_seed WHERE project_root=?',
+            (project_root,),
+        ).fetchone()
+        return None if row is None else datetime.fromisoformat(row[0])
+
+    def seed_first_eligible(
+        self, project_root: str, stamps: Mapping[str, SeededStamp], *,
+        seeded_at: datetime,
+    ) -> None:
+        """Write the once-only marker and *stamps* in one transaction.
+
+        The marker's primary key refuses a second seed, which rolls back
+        whole; a task that already has a stamp keeps it.
+        """
+        conn = self._connect()
+        try:
+            try:
+                with conn:
+                    conn.execute(
+                        'INSERT INTO first_eligible_seed (project_root, seeded_at) '
+                        'VALUES (?, ?)',
+                        (project_root, _stored_instant(seeded_at)),
+                    )
+                    conn.executemany(
+                        'INSERT OR IGNORE INTO first_eligible '
+                        '(project_root, task_id, at, seeded_from) VALUES (?, ?, ?, ?)',
+                        [
+                            (project_root, task_id, _stored_instant(stamp.at),
+                             stamp.source.value)
+                            for task_id, stamp in stamps.items()
+                        ],
+                    )
+            except sqlite3.IntegrityError:
+                earlier = self._read_seeded_at(conn, project_root)
+                if earlier is None:
+                    raise
+                raise FirstEligibleAlreadySeeded(project_root, earlier) from None
+        finally:
+            conn.close()
 
     def stamp(self, project_root: str, anchors: Mapping[str, datetime]) -> None:
         """Persist *anchors* as both stamps; a task keeps any stamp it has."""
@@ -174,6 +269,7 @@ class EligibilityClock:
         self._project_root = project_root
         self._anchors: dict[str, datetime] = {}
         self._first_eligible: dict[str, datetime] = {}
+        self._seeded_at: datetime | None = None
         self._load()
 
     def _load(self) -> None:
@@ -182,6 +278,7 @@ class EligibilityClock:
         try:
             anchors = self._store.load(self._project_root)
             rows = self._store.first_eligible_rows(self._project_root)
+            seeded_at = self._store.seeded_at(self._project_root)
         except sqlite3.Error:
             logger.warning(
                 'eligibility clock: cannot load stamps from %s; starting empty',
@@ -190,6 +287,7 @@ class EligibilityClock:
             return
         self._anchors = anchors
         self._first_eligible = {tid: row.at for tid, row in rows.items()}
+        self._seeded_at = seeded_at
 
     def observe(self, task_ids: Iterable[str], now: datetime) -> None:
         """Stamp *now* for every candidate missing either stamp."""
@@ -254,3 +352,39 @@ class EligibilityClock:
                 'eligibility clock: cannot drop %d first-eligible stamp(s) '
                 'durably; a restart will reload them', len(gone), exc_info=True,
             )
+
+    @property
+    def first_eligible_seeded(self) -> bool:
+        return self._seeded_at is not None
+
+    def anchors(self) -> Mapping[str, datetime]:
+        """The watchdog anchors, read-only."""
+        return MappingProxyType(self._anchors)
+
+    def seed(
+        self, stamps: Mapping[str, SeededStamp], *, now: datetime,
+    ) -> dict[SeedSource, int]:
+        """Adopt *stamps* for tasks with no first-eligible stamp, once per project.
+
+        Unlike ``observe``, a store fault propagates and nothing is adopted:
+        a swallowed fault would let the first tick stamp ``now`` durably
+        where the seed's older stamp belongs.  Returns the adopted count per
+        source.
+        """
+        if self._seeded_at is not None:
+            raise FirstEligibleAlreadySeeded(self._project_root, self._seeded_at)
+        naive = sorted(tid for tid, stamp in stamps.items() if stamp.at.tzinfo is None)
+        if naive:
+            raise ValueError(f'first_eligible seed: naive stamp for task(s) {naive}')
+        new = {
+            tid: stamp for tid, stamp in stamps.items()
+            if tid not in self._first_eligible
+        }
+        if self._store is not None:
+            self._store.seed_first_eligible(self._project_root, new, seeded_at=now)
+        counts = dict.fromkeys(SeedSource, 0)
+        for tid, stamp in new.items():
+            self._first_eligible[tid] = stamp.at
+            counts[stamp.source] += 1
+        self._seeded_at = now
+        return counts
