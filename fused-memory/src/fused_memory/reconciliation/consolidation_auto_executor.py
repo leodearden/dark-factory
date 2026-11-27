@@ -19,28 +19,54 @@ import json
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.task_backend_errors import DuplicateCandidateKeyError
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.reconciliation.consolidation_adjudicator import (
+    Adjudication,
+    AdjudicationFailure,
+    AdjudicationRequest,
+    ClaimCheck,
+    Decision,
+    adjudicate,
+    keep_rule_holds,
+)
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     CalibrationRecord,
     CalibrationResult,
     run_calibration,
 )
 from fused_memory.reconciliation.consolidation_auto import (
+    REASON_CODE_CLASSES,
     UNREADABLE,
     AutoOutcome,
     AutoProposal,
     AutoReasonCode,
     AutoVerdict,
+    FlowReasonCode,
+    ReasonCodeClass,
     build_auto_canonical,
     evaluate_auto_predicate,
+    is_incumbent,
 )
-from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
+from fused_memory.reconciliation.consolidation_auto_adjudication import (
+    AdjudicatorWiring,
+    ReadFailed,
+    Waiver,
+    adjudication_record,
+    build_request,
+    derive_waivers,
+    request_context_key,
+)
+from fused_memory.reconciliation.consolidation_auto_code_ruling import (
+    CodeRuling,
+    RulingKind,
+    rule_by_code,
+)
 from fused_memory.reconciliation.consolidation_auto_switches import (
     AutoMode,
     Switches,
@@ -62,10 +88,12 @@ from fused_memory.reconciliation.consolidation_gate import (
 )
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
+    AdjudicationRecord,
     ConsolidationProposal,
     ProposalOutcome,
     ProposalState,
     from_ledger_record,
+    members_key,
     newest_per_topic,
     outcome_from_record,
     record_outcome,
@@ -184,6 +212,12 @@ class _Cycle:
     def outcome(self, state: ProposalState, **fields: Any) -> ProposalOutcome:
         return ProposalOutcome(
             state=state, acted_run_id=self.run_id, acted_at=self.now.isoformat(), **fields,
+        )
+
+    async def record(self, row: ReconLedgerRecord, outcome: ProposalOutcome) -> bool:
+        """Move *row* to *outcome*; a row left unwritten expires ``outcome_retention_days`` on (K6)."""
+        return await record_outcome(
+            self.ledger, row, outcome, retention=timedelta(days=self.config.outcome_retention_days),
         )
 
 
@@ -340,12 +374,16 @@ async def _calibrate(
         ledger=ledger,
         settings=wiring.settings,
         model_call=wiring.model_call,
-        claim_check=functools.partial(claim_problems, limits=ProposalLimits.from_config(config)),
+        claim_check=_claim_check(config),
         now=now,
         eval_set_path=wiring.eval_set_path,
         wall_time_limit_s=wiring.calibration_wall_time_s,
         retry_delay_s=wiring.calibration_retry_delay_s,
     )
+
+
+def _claim_check(config: ConsolidationAutoConfig) -> ClaimCheck:
+    return functools.partial(claim_problems, limits=ProposalLimits.from_config(config))
 
 
 def _record_calibration(cycle: _Cycle, calibration: CalibrationResult) -> None:
@@ -485,7 +523,7 @@ async def _live_proposals(
     cycle.stats['auto_consolidation_proposals_expired'] = len(rows) - len(live)
     keep, superseded = newest_per_topic(live)
     for row in superseded:
-        if await record_outcome(cycle.ledger, row, cycle.outcome(ProposalState.SUPERSEDED)):
+        if await cycle.record(row, cycle.outcome(ProposalState.SUPERSEDED)):
             cycle.stats['auto_consolidation_proposals_superseded'] += 1
     decoded: dict[str, tuple[ReconLedgerRecord, ConsolidationProposal]] = {}
     for row in keep:
@@ -524,6 +562,54 @@ def _expired(row: ReconLedgerRecord, now: datetime) -> bool:
         return True
 
 
+@dataclass(frozen=True)
+class _Judged:
+    """One proposal as code ruled on it (K4 step 1)."""
+
+    record: ReconLedgerRecord
+    proposal: ConsolidationProposal
+    facts: ClusterFacts
+    members_key: str
+    ruling: CodeRuling
+
+    def fields(self) -> dict[str, Any]:
+        """What every outcome of a ruled proposal records."""
+        return {'members_key': self.members_key, 'repaired': self.ruling.repaired}
+
+
+@dataclass(frozen=True)
+class _Proceed:
+    """A ``proceed`` whose kept list held the keep rule (K4 step 5)."""
+
+    kept_ids: tuple[str, ...]
+    waivers: tuple[Waiver, ...]
+    claim: str | None
+    adjudication: AdjudicationRecord
+
+    def fields(self) -> dict[str, Any]:
+        return {'kept_ids': self.kept_ids, 'adjudication': self.adjudication}
+
+
+@dataclass(frozen=True)
+class _Approved:
+    """What K4 step 7 executes: the re-read over the kept members and its passing verdict."""
+
+    proceed: _Proceed
+    facts: ClusterFacts
+    verdict: AutoVerdict
+    #: The claim a mint leads with; None on a tag-only, which never rewrites the incumbent.
+    claim: str | None
+    category: str
+
+    def fields(self) -> dict[str, Any]:
+        return {
+            **self.proceed.fields(),
+            **_verdict_fields(self.verdict),
+            'effective_claim': self.claim,
+            'effective_category': self.category,
+        }
+
+
 async def _evaluate(
     cycle: _Cycle, record: ReconLedgerRecord, proposal: ConsolidationProposal,
 ) -> None:
@@ -533,7 +619,8 @@ async def _evaluate(
         topic=proposal.topic,
         member_ids=proposal.member_ids,
     )
-    verdict = evaluate_auto_predicate(
+    settings = cycle.wiring.settings
+    ruling = rule_by_code(
         AutoProposal(
             topic=proposal.topic,
             member_ids=proposal.member_ids,
@@ -544,13 +631,23 @@ async def _evaluate(
         open_gate_id=cycle.open_gates.get(proposal.topic),
         existing_canonical_slugs=cycle.canonical_slugs,
         config=cycle.config,
+        member_min=settings.member_min,
+        member_max=settings.member_max,
     )
-    if verdict.outcome is AutoOutcome.NOOP:
-        await _record_noop(cycle, record, verdict)
-    elif verdict.outcome is AutoOutcome.FAIL:
-        await _gate_hazard(cycle, record, proposal, verdict)
+    judged = _Judged(record, proposal, facts, members_key(proposal.member_ids, facts.members), ruling)
+    _count_repairs(cycle, ruling)
+    if ruling.kind is RulingKind.NOOP:
+        await _record_noop(cycle, judged, ruling.verdict)
+    elif ruling.kind is RulingKind.ADJUDICATE:
+        await _adjudicate(cycle, judged)
     else:
-        await _execute(cycle, record, proposal, verdict, facts)
+        await _gate_hazard(cycle, record, proposal, ruling.verdict)
+
+
+def _count_repairs(cycle: _Cycle, ruling: CodeRuling) -> None:
+    repairs = cycle.stats['auto_consolidation_repairs']
+    for code in ruling.repaired:
+        repairs[code] = repairs.get(code, 0) + 1
 
 
 async def read_cluster_facts(
@@ -588,20 +685,23 @@ def _verdict_fields(verdict: AutoVerdict) -> dict[str, Any]:
     }
 
 
-async def _record_noop(cycle: _Cycle, record: ReconLedgerRecord, verdict: AutoVerdict) -> None:
+async def _record_noop(
+    cycle: _Cycle, judged: _Judged, verdict: AutoVerdict, **fields: Any,
+) -> None:
     gate_ids = [
         reason.ids[0]
         for reason in verdict.reasons
         if reason.code is AutoReasonCode.already_gated and reason.ids
     ]
-    state = ProposalState.ADDRESSED if cycle.config.enabled else ProposalState.DRY_RUN
-    moved = await record_outcome(
-        cycle.ledger,
-        record,
+    state = ProposalState.ADDRESSED if cycle.mode is AutoMode.live else ProposalState.DRY_RUN
+    moved = await cycle.record(
+        judged.record,
         cycle.outcome(
             state,
             gate_task_id=gate_ids[0] if gate_ids else None,
             **_verdict_fields(verdict),
+            **judged.fields(),
+            **fields,
         ),
     )
     if moved:
@@ -610,69 +710,211 @@ async def _record_noop(cycle: _Cycle, record: ReconLedgerRecord, verdict: AutoVe
             cycle.stats['auto_consolidations_dry_run'] += 1
 
 
-async def _execute(
-    cycle: _Cycle,
-    record: ReconLedgerRecord,
-    proposal: ConsolidationProposal,
-    verdict: AutoVerdict,
-    facts: ClusterFacts,
+async def _record_unwritten(
+    cycle: _Cycle, judged: _Judged, state: ProposalState, stat: str, **fields: Any,
 ) -> None:
-    if cycle.executions >= cycle.config.max_auto_per_cycle:
+    """Record an outcome that wrote nothing, and count it under *stat* once the row moved."""
+    if await cycle.record(judged.record, cycle.outcome(state, **judged.fields(), **fields)):
+        cycle.stats[stat] += 1
+
+
+async def _adjudicate(cycle: _Cycle, judged: _Judged) -> None:
+    """K4 steps 2 and 3: no call for a write this cycle cannot make, else one call."""
+    if cycle.mode is AutoMode.live and cycle.executions >= cycle.config.max_auto_per_cycle:
         cycle.stats['auto_consolidation_unexecuted'] += 1
         return
-    cycle.executions += 1
-    if not cycle.config.enabled:
-        if await record_outcome(
-            cycle.ledger,
-            record,
-            cycle.outcome(ProposalState.DRY_RUN, **_verdict_fields(verdict)),
-        ):
-            cycle.stats['auto_consolidations_dry_run'] += 1
+    proposal = judged.proposal
+    request = await build_request(
+        cycle.memory_service,
+        cycle.project_id,
+        topic=proposal.topic,
+        claim=proposal.claim,
+        ruling=judged.ruling,
+        members=judged.facts.members,
+        canonical_count=judged.facts.canonical_count,
+    )
+    if isinstance(request, ReadFailed):
+        logger.warning(
+            'auto_consolidation: the %s read for topic %r failed (%s); row left proposed',
+            request.kind.value,
+            request.topic,
+            request.detail,
+            extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
+        )
         return
+    result = await adjudicate(
+        request,
+        settings=cycle.wiring.settings,
+        model_call=cycle.wiring.model_call,
+        claim_check=_claim_check(cycle.config),
+    )
+    _count_call(cycle, result)
+    if isinstance(result, AdjudicationFailure):
+        logger.warning(
+            'auto_consolidation: the adjudicator failed for topic %r (%s: %s); row left proposed',
+            proposal.topic,
+            result.kind.value,
+            result.detail,
+            extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
+        )
+        return
+    await _apply_verdict(cycle, judged, request, result)
 
+
+def _count_call(cycle: _Cycle, result: Adjudication | AdjudicationFailure) -> None:
+    stats = cycle.stats
+    key = (
+        'auto_consolidation_adjudications'
+        if isinstance(result, Adjudication)
+        else 'auto_consolidation_adjudicator_failures'
+    )
+    stats[key] += 1
+    if result.meta is not None and result.meta.cost_usd is not None:
+        stats['auto_consolidation_adjudication_cost_usd'] += result.meta.cost_usd
+
+
+async def _apply_verdict(
+    cycle: _Cycle, judged: _Judged, request: AdjudicationRequest, result: Adjudication,
+) -> None:
+    """K4 steps 4 and 5: a drop or unresolved ends the proposal; a proceed must hold the keep rule."""
+    verdict = result.verdict
+    waivers = derive_waivers(judged.ruling.hazards, verdict)
+    adjudication = adjudication_record(
+        request,
+        verdict,
+        result.meta,
+        members=judged.facts.members,
+        waivers=waivers,
+        context_key=request_context_key(cycle.wiring.identity, judged.members_key, request),
+        field_chars=cycle.wiring.settings.field_chars,
+    )
+    if verdict.decision is Decision.drop:
+        await _record_unwritten(
+            cycle, judged, ProposalState.DROPPED, 'auto_consolidation_dropped', adjudication=adjudication,
+        )
+        return
+    if verdict.decision is Decision.unresolved:
+        await _record_unwritten(
+            cycle, judged, ProposalState.UNRESOLVED, 'auto_consolidation_unresolved',
+            adjudication=adjudication,
+        )
+        return
+    kept = verdict.keep_member_ids
+    if not keep_rule_holds(len(kept), judged.ruling.proposed, member_min=cycle.wiring.settings.member_min):
+        await _record_unwritten(
+            cycle, judged, ProposalState.DROPPED, 'auto_consolidation_dropped',
+            reason_codes=(FlowReasonCode.too_few_kept.value,),
+            kept_ids=kept,
+            adjudication=adjudication,
+        )
+        return
+    await _recheck(cycle, judged, _Proceed(kept, waivers, verdict.claim, adjudication))
+
+
+async def _recheck(cycle: _Cycle, judged: _Judged, proceed: _Proceed) -> None:
+    """K4 step 6: re-read the kept members and rule over them again, with the derived waivers."""
+    topic = judged.proposal.topic
+    member_ids = tuple(
+        member_id
+        for member_id in judged.proposal.member_ids
+        if member_id in proceed.kept_ids or is_incumbent(judged.facts.members.get(member_id), topic)
+    )
+    facts = await read_cluster_facts(
+        cycle.memory_service, project_id=cycle.project_id, topic=topic, member_ids=member_ids,
+    )
+    category = judged.ruling.category
+    verdict = evaluate_auto_predicate(
+        AutoProposal(topic=topic, member_ids=member_ids, category=category),
+        members=facts.members,
+        canonical_count=facts.canonical_count,
+        open_gate_id=cycle.open_gates.get(topic),
+        existing_canonical_slugs=cycle.canonical_slugs,
+        config=cycle.config,
+        waived=frozenset(proceed.waivers),
+    )
+    if any(REASON_CODE_CLASSES[r.code] is ReasonCodeClass.RETRY for r in verdict.reasons):
+        logger.warning(
+            'auto_consolidation: the re-read for topic %r did not answer; row left proposed',
+            topic,
+            extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
+        )
+        return
+    if verdict.outcome is AutoOutcome.FAIL:
+        await _refuse(
+            cycle,
+            judged.record,
+            tuple(dict.fromkeys(r.code.value for r in verdict.reasons)),
+            detail='the kept members, re-read after the adjudication',
+            **judged.fields(),
+            **proceed.fields(),
+        )
+        return
+    if verdict.outcome is AutoOutcome.NOOP:
+        await _record_noop(cycle, judged, verdict, **proceed.fields())
+        return
+    minted = verdict.outcome is AutoOutcome.PASS
+    approved = _Approved(
+        proceed=proceed,
+        facts=facts,
+        verdict=verdict,
+        claim=(proceed.claim or judged.proposal.claim) if minted else None,
+        category=category,
+    )
+    if cycle.mode is AutoMode.dry_run:
+        await _record_unwritten(
+            cycle, judged, ProposalState.DRY_RUN, 'auto_consolidations_dry_run', **approved.fields(),
+        )
+        return
+    await _execute(cycle, judged, approved)
+
+
+async def _execute(cycle: _Cycle, judged: _Judged, approved: _Approved) -> None:
+    """K4 step 7, over the kept members, the effective claim and the effective category."""
+    cycle.executions += 1
+    topic = judged.proposal.topic
     try:
         arm = await apply_auto_verdict(
             cycle.memory_service,
             project_id=cycle.project_id,
             run_id=cycle.run_id,
             now=cycle.now,
-            topic=proposal.topic,
-            claim=proposal.claim,
-            category=proposal.category,
-            verdict=verdict,
-            members=facts.members,
+            topic=topic,
+            claim=approved.claim,
+            category=approved.category,
+            verdict=approved.verdict,
+            members=approved.facts.members,
             agent_id=_EXECUTOR_AGENT_ID,
             source=_SOURCE,
+            adjudicator_identity=cycle.wiring.identity,
         )
     except Exception as exc:
         # The arm raises only from the canonical write, before any peer patch.
         logger.warning(
             'auto_consolidation: the retain arm raised for topic %r',
-            proposal.topic,
+            topic,
             exc_info=True,
             extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
         )
         await _refuse(
-            cycle, record, (RefusalCode.EXECUTION_REFUSED,), detail=type(exc).__name__,
+            cycle, judged.record, (RefusalCode.EXECUTION_REFUSED,), detail=type(exc).__name__,
+            **judged.fields(), **approved.proceed.fields(),
         )
         return
     if isinstance(arm, RetainArmRefused):
         await _refuse(
             cycle,
-            record,
+            judged.record,
             (RefusalCode.EXECUTION_REFUSED,),
             detail=str(arm.response.get('error_type')),
+            **judged.fields(),
+            **approved.proceed.fields(),
         )
         return
-    await _record_execution(cycle, record, proposal, verdict, arm)
+    await _record_execution(cycle, judged, approved, arm)
 
 
 async def _record_execution(
-    cycle: _Cycle,
-    record: ReconLedgerRecord,
-    proposal: ConsolidationProposal,
-    verdict: AutoVerdict,
-    arm: RetainArmApplied,
+    cycle: _Cycle, judged: _Judged, approved: _Approved, arm: RetainArmApplied,
 ) -> None:
     """Record writes that have landed: addressed, or gated when the topic is not closed.
 
@@ -680,12 +922,17 @@ async def _record_execution(
     home and the reversal source, so it must not depend on the pointer write.
     A run counts as a consolidation only once its row has moved.
     """
-    closure = await _closure(cycle, proposal)
-    minted = verdict.outcome is AutoOutcome.PASS
-    gate_id = None if closure.closed else await _gate_unclosed(cycle, record, proposal, verdict, closure)
+    proposal, kept = judged.proposal, approved.proceed.kept_ids
+    closure = await _closure(cycle, proposal.topic, kept)
+    minted = approved.verdict.outcome is AutoOutcome.PASS
+    gate_id = (
+        None if closure.closed
+        else await _gate_unclosed(cycle, judged.record, proposal, approved.verdict, closure)
+    )
     outcome = cycle.outcome(
         ProposalState.ADDRESSED if closure.closed else ProposalState.GATED,
-        **_verdict_fields(verdict),
+        **approved.fields(),
+        **judged.fields(),
         canonical_id=arm.canonical_id,
         canonical_minted=minted,
         tagged_ids=tuple(arm.retained),
@@ -693,13 +940,13 @@ async def _record_execution(
         gate_task_id=gate_id,
         closure_codes=tuple(str(r.get('code')) for r in closure.reasons),
     )
-    if await _record_landed(cycle, record, outcome, topic=proposal.topic) and closure.closed:
+    if await _record_landed(cycle, judged.record, outcome, topic=proposal.topic) and closure.closed:
         cycle.stats['auto_consolidations' if minted else 'auto_consolidations_tag_only'] += 1
     cycle.stats['auto_consolidation_pointers'].append(
         {'topic': proposal.topic, 'canonical_id': arm.canonical_id, 'run_id': cycle.run_id},
     )
     try:
-        await _write_system_record(cycle, proposal, arm)
+        await _write_system_record(cycle, proposal.topic, kept, arm)
     except Exception:
         logger.warning(
             'auto_consolidation: the system record for topic %r failed; the ledger row holds the facts',
@@ -760,7 +1007,7 @@ async def _record_landed(
     with the facts a reversal needs; the pointer and system record remain.
     """
     try:
-        moved = await record_outcome(cycle.ledger, record, outcome)
+        moved = await cycle.record(record, outcome)
     except Exception:
         logger.warning(
             'auto_consolidation: recording the outcome for topic %r raised',
@@ -879,8 +1126,11 @@ async def _refuse(
     codes: Sequence[str],
     *,
     detail: str,
+    **fields: Any,
 ) -> None:
     """Record a benign refusal on the row, count each code, and escalate it.
+
+    *fields* are the outcome's other facts (the members key, the adjudication).
 
     The topic's refusal streak is read from its own rows BEFORE this refusal is
     recorded. Routine refusals are ``info`` and fold per (project, topic); at
@@ -893,8 +1143,8 @@ async def _refuse(
             cycle.project_id, RECORD_KIND_CONSOLIDATION_PROPOSAL, record.flag_type,
         ),
     )
-    moved = await record_outcome(
-        cycle.ledger, record, cycle.outcome(ProposalState.REFUSED, reason_codes=names),
+    moved = await cycle.record(
+        record, cycle.outcome(ProposalState.REFUSED, reason_codes=names, **fields),
     )
     if not moved:
         return
@@ -989,10 +1239,12 @@ async def apply_auto_verdict(
     members: Mapping[str, Any],
     agent_id: str,
     source: str,
+    adjudicator_identity: str | None = None,
 ) -> RetainArmApplied | RetainArmRefused:
     """Mint (PASS) or resolve (PASS_TAG_ONLY) the canonical; tag only unstamped members.
 
-    *members* is the :class:`ClusterFacts` read the verdict was ruled over.
+    *members* is the :class:`ClusterFacts` read the verdict was ruled over. A
+    minted canonical's stamp names *adjudicator_identity* when one approved it.
     Raises ``ValueError`` before any read or write for a verdict that is not
     actionable, or for a PASS with no *claim* to mint from.
     """
@@ -1030,6 +1282,11 @@ async def apply_auto_verdict(
                     'predicate_version': verdict.predicate_version,
                     'members_count': len(verdict.retain_ids),
                     'at': now.isoformat(),
+                    **(
+                        {}
+                        if adjudicator_identity is None
+                        else {'adjudicator_identity': adjudicator_identity}
+                    ),
                 },
             }
             if mint
@@ -1040,16 +1297,16 @@ async def apply_auto_verdict(
     )
 
 
-async def _closure(cycle: _Cycle, proposal: ConsolidationProposal) -> ClosureVerdict:
-    """Task 4808's closure check over the topic after this run's writes."""
+async def _closure(cycle: _Cycle, topic: str, member_ids: Sequence[str]) -> ClosureVerdict:
+    """Task 4808's closure check over the topic after this run's writes, observing *member_ids*."""
     closure = await read_topic_closure(
         cycle.memory_service,
         project_id=cycle.project_id,
-        topic=proposal.topic,
+        topic=topic,
         run_id=cycle.run_id,
     )
     gate_block = build_consolidation_gate_task(
-        topic=proposal.topic, observed_members=proposal.member_ids,
+        topic=topic, observed_members=member_ids,
     ).metadata[GATE_METADATA_KEY]
     try:
         live = await resolve_unstamped_live_ids(
@@ -1061,7 +1318,7 @@ async def _closure(cycle: _Cycle, proposal: ConsolidationProposal) -> ClosureVer
     except Exception:
         logger.warning(
             'auto_consolidation: the unstamped-member probe failed for topic %r',
-            proposal.topic,
+            topic,
             exc_info=True,
             extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
         )
@@ -1083,13 +1340,13 @@ async def _closure(cycle: _Cycle, proposal: ConsolidationProposal) -> ClosureVer
 
 
 async def _write_system_record(
-    cycle: _Cycle, proposal: ConsolidationProposal, arm: RetainArmApplied,
+    cycle: _Cycle, topic: str, member_ids: Sequence[str], arm: RetainArmApplied,
 ) -> None:
-    """The run's pointer record. Its facts are nested so it never joins the topic."""
+    """The run's pointer record over the kept *member_ids*. Its facts are nested so it never joins the topic."""
     await cycle.memory_service.add_system_record(
         content=(
             f'Auto-consolidation run {cycle.run_id} consolidated topic '
-            f'{proposal.topic} under canonical {arm.canonical_id}.'
+            f'{topic} under canonical {arm.canonical_id}.'
         ),
         project_id=cycle.project_id,
         agent_id=_EXECUTOR_AGENT_ID,
@@ -1097,10 +1354,10 @@ async def _write_system_record(
         metadata={
             'record_kind': _SYSTEM_RECORD_KIND,
             _SYSTEM_RECORD_FACTS_KEY: {
-                'topic': proposal.topic,
+                'topic': topic,
                 'canonical_id': arm.canonical_id,
                 'run_id': cycle.run_id,
-                'member_ids': list(proposal.member_ids),
+                'member_ids': list(member_ids),
                 'tagged_ids': list(arm.retained),
             },
         },
