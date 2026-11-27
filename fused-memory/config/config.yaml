@@ -731,7 +731,7 @@ link_heal:
 # Deterministic auto-consolidation of Mem0 near-duplicate clusters (task 5237,
 # plans/memory-auto-consolidation-prd.md). Recon Stage 1 proposes a cluster, a
 # pure predicate rules on it, and a passing cluster is consolidated WITH NO
-# HUMAN IN THE LOOP. All twenty-two leaves are green-tier hot-reloadable: they
+# HUMAN IN THE LOOP. All twenty-one leaves are green-tier hot-reloadable: they
 # are registered in `config/reload.py::RELOADABLE_FIELDS`, which is the
 # authoritative list, and `mcp__escalation__reload_config` applies a change to
 # any of them to a RUNNING server with no restart.
@@ -773,14 +773,13 @@ link_heal:
 #   # Cap on the LLM-supplied claim, which becomes the canonical's FIRST
 #   # PARAGRAPH verbatim. Inclusive — a claim of exactly this length is accepted.
 #   claim_max_chars: 200
-#   # Blast-radius caps, per reconciliation cycle. 0 is legal on both and is the
-#   # narrow off switch: it stops execution (or gate filing) while leaving the
-#   # rest of the pipeline proposing and recording.
+#   # Blast-radius cap, per reconciliation cycle. 0 is legal and is the narrow
+#   # off switch: it stops execution while leaving the rest of the pipeline
+#   # proposing and recording.
 #   max_auto_per_cycle: 3
-#   max_gate_filings_per_cycle: 3
-#   # Proposals above (max_auto_per_cycle + max_gate_filings_per_cycle) x this
-#   # trip the backlog regime: the cycle executes and files nothing and emits
-#   # ONE aggregate escalation.
+#   # Proposals above max_adjudications_per_cycle x this trip the backlog
+#   # regime: the cycle adjudicates and executes nothing and emits ONE aggregate
+#   # escalation.
 #   backlog_multiplier: 5
 #   # Ranking multiplier for a cluster whose topic has no canonical yet. Orders
 #   # the slice only; it never raises how much a cycle executes. At least 1.0.

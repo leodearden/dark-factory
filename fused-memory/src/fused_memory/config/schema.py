@@ -3730,26 +3730,15 @@ class ConsolidationAutoConfig(BaseModel):
             "supervised dry-run posture. Green-tier hot-reloadable."
         ),
     )
-    max_gate_filings_per_cycle: int = Field(
-        default=3,
-        ge=0,
-        description=(
-            'Most human gates filed in one cycle for refused clusters. Without '
-            'it a systematically-refusing predicate would file a gate per '
-            'cluster per cycle and bury the human sitting it is meant to '
-            'serve. 0 is a legal off switch (refusals are still recorded, no '
-            'gate is filed). Green-tier hot-reloadable.'
-        ),
-    )
     backlog_multiplier: int = Field(
         default=5,
         ge=1,
         description=(
-            'Proposals above (max_auto_per_cycle + max_gate_filings_per_cycle) '
-            'x this trip the backlog regime: the cycle executes and files '
-            'nothing and emits ONE aggregate escalation, so a flooding proposer '
-            'costs one human-visible record per cycle rather than a gate per '
-            'cluster. Applied by '
+            'Proposals above max_adjudications_per_cycle x this trip the '
+            'backlog regime: the cycle adjudicates and executes nothing and '
+            'emits ONE aggregate escalation, so a flooding proposer costs one '
+            'human-visible record per cycle rather than one per cluster. '
+            'Applied by '
             'reconciliation/consolidation_flood_control.py::rank_and_cap. '
             'Green-tier hot-reloadable.'
         ),
