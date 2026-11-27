@@ -19,6 +19,7 @@ import dataclasses
 import importlib.util
 import json
 import sqlite3
+import sys
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
@@ -41,21 +42,26 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
-_EXECUTOR_FAKES_PATH = (
-    Path(__file__).resolve().parents[2] / 'fused-memory' / 'tests' / '_auto_consolidation_fakes.py'
-)
+_EXECUTOR_TESTS = Path(__file__).resolve().parents[2] / 'fused-memory' / 'tests'
 
 
-def _load_executor_fakes() -> ModuleType:
-    """Load the executor suite's fakes by path: fused-memory/tests is not on this suite's sys.path."""
-    spec = importlib.util.spec_from_file_location('_auto_consolidation_fakes', _EXECUTOR_FAKES_PATH)
-    assert spec is not None and spec.loader is not None, _EXECUTOR_FAKES_PATH
+def _load_executor_test_module(name: str) -> ModuleType:
+    """Load one of the executor suite's helpers by path: fused-memory/tests is not on this suite's sys.path.
+
+    It is registered under its own name, so a later helper's import of it resolves.
+    """
+    path = _EXECUTOR_TESTS / f'{name}.py'
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None, path
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
 
-executor_fakes = _load_executor_fakes()
+# The fakes import the scripted adjudicator doubles, so those load first.
+_load_executor_test_module('_adjudicator_doubles')
+executor_fakes = _load_executor_test_module('_auto_consolidation_fakes')
 
 PROJECT_ID: str = executor_fakes.PROJECT_ID
 CATEGORY: str = executor_fakes.CATEGORY
