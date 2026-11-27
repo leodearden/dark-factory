@@ -7,7 +7,8 @@ switches (``consolidation_auto_switches.py``), ranks the rows under the shared
 flood policy (``consolidation_flood_control.py``), reads each selected cluster
 deterministically, rules with the pure predicate (``consolidation_auto.py``),
 and executes, gates or records the verdict on the proposal row
-(``consolidation_proposal.py``). Every stat it reports has one home,
+(``consolidation_proposal.py``), reverting an execution the closure check
+rejects. Every stat it reports has one home,
 :func:`auto_consolidation_initial_stats`.
 """
 
@@ -148,9 +149,17 @@ REFUSED_CATEGORY = 'recon_auto_consolidation_refused'
 BACKLOG_CATEGORY = 'recon_auto_consolidation_backlog'
 _ESCALATION_KEY = 'auto-consolidation'
 _ESCALATION_ROLE = 'reconciliation-stage1'
-_STREAK_FINDING = 'refusal_streak'
-_UNGATED_FINDING = 'closure_gate_unfiled'
 _REVERT_SOURCE = 'auto_consolidation_revert'
+
+
+class ExecutorFinding(StrEnum):
+    """What a non-routine record the executor files under :data:`REFUSED_CATEGORY` found."""
+
+    STORE_INCONSISTENT = 'store_inconsistent'
+    ADJUDICATOR_UNREACHABLE = 'adjudicator_unreachable'
+    CLOSURE_FAILED_REVERTED = 'closure_failed_reverted'
+    CLOSURE_FAILED_REVERT_FAILED = 'closure_failed_revert_failed'
+    REFUSAL_STREAK = 'refusal_streak'
 
 
 class RefusalCode(StrEnum):
@@ -225,11 +234,14 @@ class _Cycle:
             state=state, acted_run_id=self.run_id, acted_at=self.now.isoformat(), **fields,
         )
 
+    @property
+    def retention(self) -> timedelta:
+        """How long a row left unwritten is kept past its ``acted_at`` (K6)."""
+        return timedelta(days=self.config.outcome_retention_days)
+
     async def record(self, row: ReconLedgerRecord, outcome: ProposalOutcome) -> bool:
-        """Move *row* to *outcome*; a row left unwritten expires ``outcome_retention_days`` on (K6)."""
-        return await record_outcome(
-            self.ledger, row, outcome, retention=timedelta(days=self.config.outcome_retention_days),
-        )
+        """Move *row* to *outcome*, retained :attr:`retention` when it wrote nothing."""
+        return await record_outcome(self.ledger, row, outcome, retention=self.retention)
 
 
 @dataclass(frozen=True)
@@ -672,10 +684,14 @@ async def _evaluate(
     _count_repairs(cycle, ruling)
     if ruling.kind is RulingKind.NOOP:
         await _record_noop(cycle, judged, ruling.verdict)
-    elif ruling.kind is RulingKind.ADJUDICATE:
-        await _adjudicate(cycle, judged)
-    else:
+    elif ruling.kind is not RulingKind.ADJUDICATE:
         await _gate_hazard(cycle, record, proposal, ruling.verdict)
+    elif (reverted := cycle.memo.revert(judged.members_key)) is not None:
+        await _refuse_from_memo(
+            cycle, judged, (FlowReasonCode.closure_failed_previously,), reverted,
+        )
+    else:
+        await _adjudicate(cycle, judged)
 
 
 def _count_repairs(cycle: _Cycle, ruling: CodeRuling) -> None:
@@ -750,6 +766,22 @@ async def _record_unwritten(
     """Record an outcome that wrote nothing, and count it under *stat* once the row moved."""
     if await cycle.record(judged.record, cycle.outcome(state, **judged.fields(), **fields)):
         cycle.stats[stat] += 1
+
+
+async def _refuse_from_memo(
+    cycle: _Cycle, judged: _Judged, codes: Sequence[str], original: MemoEntry,
+) -> None:
+    """A refusal the memo already holds for these members: recorded and counted, filed nowhere."""
+    names = tuple(str(c) for c in codes)
+    moved = await cycle.record(
+        judged.record,
+        cycle.outcome(
+            ProposalState.REFUSED, reason_codes=names, reused_from=original.ref, **judged.fields(),
+        ),
+    )
+    if moved:
+        cycle.stats['auto_consolidation_memo_hits'] += 1
+        _count_refusals(cycle, names)
 
 
 async def _adjudicate(cycle: _Cycle, judged: _Judged) -> None:
@@ -1013,31 +1045,32 @@ async def _execute(cycle: _Cycle, judged: _Judged, approved: _Approved) -> None:
 async def _record_execution(
     cycle: _Cycle, judged: _Judged, approved: _Approved, arm: RetainArmApplied,
 ) -> None:
-    """Record writes that have landed: addressed, or gated when the topic is not closed.
+    """Record writes that have landed, and revert them when the topic is not closed (K4 step 8).
 
-    The ledger row is written before the system record: it is the authoritative
-    home and the reversal source, so it must not depend on the pointer write.
-    A run counts as a consolidation only once its row has moved.
+    The ledger row is written first: it is the authoritative home and the
+    reversal source, so the revert reads it and it must not depend on the
+    pointer write. A run counts as a consolidation only once its row has moved
+    over a closed topic; a reverted run leaves no pointer and no system record.
     """
     proposal, kept = judged.proposal, approved.proceed.kept_ids
     closure = await _closure(cycle, proposal.topic, kept)
     minted = approved.verdict.outcome is AutoOutcome.PASS
-    gate_id = (
-        None if closure.closed
-        else await _gate_unclosed(cycle, judged.record, proposal, approved.verdict, closure)
-    )
     outcome = cycle.outcome(
-        ProposalState.ADDRESSED if closure.closed else ProposalState.GATED,
+        ProposalState.ADDRESSED,
         **approved.fields(),
         **judged.fields(),
         canonical_id=arm.canonical_id,
         canonical_minted=minted,
         tagged_ids=tuple(arm.retained),
         tag_failure_ids=tuple(str(f.get('id')) for f in arm.retain_failures),
-        gate_task_id=gate_id,
         closure_codes=tuple(str(r.get('code')) for r in closure.reasons),
     )
-    if await _record_landed(cycle, judged.record, outcome, topic=proposal.topic) and closure.closed:
+    landed = await _record_landed(cycle, judged.record, outcome, topic=proposal.topic)
+    if not closure.closed:
+        cycle.stats['auto_consolidation_closure_failures'] += 1
+        if await _revert_unclosed(cycle, judged.record, closure, landed=landed):
+            return
+    elif landed:
         cycle.stats['auto_consolidations' if minted else 'auto_consolidations_tag_only'] += 1
     cycle.stats['auto_consolidation_pointers'].append(
         {'topic': proposal.topic, 'canonical_id': arm.canonical_id, 'run_id': cycle.run_id},
@@ -1053,46 +1086,77 @@ async def _record_execution(
         )
 
 
-async def _gate_unclosed(
-    cycle: _Cycle,
-    record: ReconLedgerRecord,
-    proposal: ConsolidationProposal,
-    verdict: AutoVerdict,
-    closure: ClosureVerdict,
-) -> str | None:
-    """File the gate a topic this run left unclosed needs, past the filing budget.
+async def _revert_unclosed(
+    cycle: _Cycle, record: ReconLedgerRecord, closure: ClosureVerdict, *, landed: bool,
+) -> bool:
+    """Undo an execution that left its topic unclosed; ``True`` once it is undone.
 
-    The writes have landed and nothing re-files an unfiled closure gate, so
-    when none can be filed a ``blocking`` record names the closure codes.
+    One record is filed either way: ``info`` when the revert landed, else
+    ``blocking`` naming what failed. An outcome that never reached the row is
+    not reverted, since the row is what names the writes to undo.
     """
-    cycle.stats['auto_consolidation_closure_failures'] += 1
-    reason_codes = {str(r.get('code')): list(r.get('ids') or []) for r in closure.reasons}
-    gate_id = await _file_hazard_gate(
-        cycle,
-        proposal,
-        reason_codes=reason_codes,
-        predicate_version=verdict.predicate_version,
-        rationale=closure.message,
-        within_budget=False,
+    failures = (
+        await _revert_failures(cycle, record) if landed
+        else ('the executed outcome was not recorded on the row',)
     )
-    if gate_id is None:
-        _escalate(
-            cycle,
-            category=REFUSED_CATEGORY,
-            severity='blocking',
-            finding=_UNGATED_FINDING,
-            affected=[f'{cycle.project_id}:{proposal.topic}'],
-            summary=f'{proposal.topic}: {_UNGATED_FINDING} ({", ".join(reason_codes)})',
-            detail='\n'.join([
-                f'project_id: {cycle.project_id}',
-                f'ledger_key: {_ledger_key(record)}',
-                f'executor_run_id: {cycle.run_id}',
-                'writes: landed; hazard gate: not filed',
-                *(f'{code}: {", ".join(ids)}' for code, ids in reason_codes.items()),
-                f'closure: {closure.message}',
-            ]),
+    reverted = not failures
+    if reverted:
+        cycle.stats['auto_consolidation_reverted'] += 1
+    finding = (
+        ExecutorFinding.CLOSURE_FAILED_REVERTED if reverted
+        else ExecutorFinding.CLOSURE_FAILED_REVERT_FAILED
+    )
+    codes = [str(r.get('code')) for r in closure.reasons]
+    _escalate(
+        cycle,
+        category=REFUSED_CATEGORY,
+        severity='info' if reverted else 'blocking',
+        finding=finding,
+        affected=[f'{cycle.project_id}:{record.flag_type}'],
+        summary=f'{record.flag_type}: {finding} ({", ".join(codes)})',
+        detail='\n'.join([
+            f'project_id: {cycle.project_id}',
+            f'ledger_key: {_ledger_key(record)}',
+            f'executor_run_id: {cycle.run_id}',
+            *(
+                f'{r.get("code")}: {", ".join(str(i) for i in r.get("ids") or ())}'
+                for r in closure.reasons
+            ),
+            f'closure: {closure.message}',
+            *(f'revert_failure: {failure}' for failure in failures),
+        ]),
+    )
+    return reverted
+
+
+async def _revert_failures(cycle: _Cycle, record: ReconLedgerRecord) -> tuple[str, ...]:
+    """Revert the execution recorded on *record*'s row; what failed, empty once it is undone."""
+    try:
+        row = await cycle.ledger.get_by_identity(
+            project_id=record.project_id,
+            record_kind=record.record_kind,
+            task_id=record.task_id,
+            flag_type=record.flag_type,
+            run_id=record.run_id,
         )
-    return gate_id
+        if row is None:
+            return ('the executed row could not be re-read',)
+        result = await revert_auto_consolidation(
+            cycle.memory_service, row, agent_id=_EXECUTOR_AGENT_ID, retention=cycle.retention,
+        )
+    except Exception as exc:
+        logger.warning(
+            'auto_consolidation: reverting topic %r raised',
+            record.flag_type,
+            exc_info=True,
+            extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
+        )
+        return (f'{type(exc).__name__}: {exc}',)
+    if result.reverted:
+        return ()
+    return tuple(
+        f'{f.get("id")}: {f.get("error_type")}: {f.get("error")}' for f in result.failures
+    ) or ('the reverted outcome was not recorded on the row',)
 
 
 async def _record_landed(
@@ -1150,7 +1214,6 @@ async def _gate_hazard(
         reason_codes=reason_codes,
         predicate_version=verdict.predicate_version,
         rationale='; '.join(r.detail for r in verdict.reasons if r.detail),
-        within_budget=True,
     )
     if gate_id is not None:
         await record_outcome(
@@ -1167,14 +1230,13 @@ async def _file_hazard_gate(
     reason_codes: Mapping[str, Sequence[str]],
     predicate_version: str,
     rationale: str,
-    within_budget: bool,
 ) -> str | None:
     """File the PRD C6 gate through the raw backend; its id, or ``None`` if unfiled.
 
     The task_kind / always_escalates / gate markers travel inside the metadata
     JSON: ``SqliteTaskBackend.add_task`` takes no parameters for them.
     """
-    if within_budget and cycle.filings >= cycle.config.max_gate_filings_per_cycle:
+    if cycle.filings >= cycle.config.max_gate_filings_per_cycle:
         cycle.stats['auto_consolidation_unfiled'] += 1
         return None
     if cycle.taskmaster is None:
@@ -1245,11 +1307,9 @@ async def _refuse(
     )
     if not moved:
         return
-    refusals = cycle.stats['auto_consolidation_refusals']
-    for name in names:
-        refusals[name] = refusals.get(name, 0) + 1
+    _count_refusals(cycle, names)
     blocking = prior_streak >= cycle.config.refusal_streak_threshold
-    severity, finding = ('blocking', _STREAK_FINDING) if blocking else ('info', '')
+    severity, finding = ('blocking', ExecutorFinding.REFUSAL_STREAK) if blocking else ('info', '')
     _escalate(
         cycle,
         category=REFUSED_CATEGORY,
@@ -1267,6 +1327,12 @@ async def _refuse(
             f'detail: {detail}',
         ]),
     )
+
+
+def _count_refusals(cycle: _Cycle, names: Sequence[str]) -> None:
+    refusals = cycle.stats['auto_consolidation_refusals']
+    for name in names:
+        refusals[name] = refusals.get(name, 0) + 1
 
 
 def _ledger_key(record: ReconLedgerRecord) -> str:
@@ -1490,6 +1556,7 @@ async def revert_auto_consolidation(
     ledger_row: ReconLedgerRecord,
     *,
     agent_id: str,
+    retention: timedelta | None = None,
 ) -> RevertResult:
     """Undo one executed auto-consolidation recorded on *ledger_row* (PRD C4, D7).
 
@@ -1497,7 +1564,9 @@ async def revert_auto_consolidation(
     only if that run minted it; an incumbent is never touched. Members go
     first, so a failed delete leaves a lone canonical rather than stamped
     members without one. The row moves to ``reverted`` only when every step
-    succeeded. Raises ``ValueError`` for a row that records no execution and
+    succeeded, and then expires *retention* past the execution's ``acted_at``
+    (no *retention*: it keeps the executed row's, which is none). Raises
+    ``ValueError`` for a row that records no execution and
     :class:`RevertNotAuthorized` before any write.
     """
     outcome = outcome_from_record(ledger_row)
@@ -1542,7 +1611,10 @@ async def revert_auto_consolidation(
     ledger = getattr(memory_service, 'recon_ledger', None)
     if reverted and ledger is not None:
         reverted = await record_outcome(
-            ledger, ledger_row, dataclasses.replace(outcome, state=ProposalState.REVERTED),
+            ledger,
+            ledger_row,
+            dataclasses.replace(outcome, state=ProposalState.REVERTED),
+            retention=retention,
         )
     return RevertResult(
         canonical_deleted=canonical_deleted,
