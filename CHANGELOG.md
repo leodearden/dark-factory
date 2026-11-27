@@ -20,6 +20,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+#### The later gates age a task from its first-eligible stamp (task 9934)
+
+The scheduler keeps each task's first-eligible stamp in a new `first_eligible`
+table in `scheduler_eligibility.db`, taken the first tick the task is a dispatch
+candidate. Dispatch, re-pend, metadata writes and restarts leave it unchanged.
+It is dropped only after a live status read answers `done` or `cancelled` for a
+task gone from the active fetch: one `get_statuses` read per tick, never on
+absence alone.
+
+- `Scheduler.task_priority` answers the stamp as `age_anchor`, so
+  `merge_queued.age_from` is `anchor` for a task the scheduler has ranked.
+- A one-time start-up step, `2c0-first-eligible-seed`, runs before `2c`/`2d`
+  and seeds the table once per project (`first_eligible_seed` marker table).
+  Candidates are seeded from their watchdog anchor. In-progress, review,
+  merge-deferred and blocked tasks are seeded from their first `lock_acquired`
+  or `task_started` event, whichever is earlier, across runs, else from
+  `updatedAt`. Seeded rows carry `seeded_from`, and one INFO line logs the
+  count per source. A failed task read fails the step and the next start
+  retries it.
+
 #### The filing curator can combine two candidates of one batch (task 8416)
 
 The curator may now combine two candidates the worker drains in one batch,
