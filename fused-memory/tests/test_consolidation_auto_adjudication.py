@@ -110,21 +110,20 @@ class TestWiring:
 
 
 class TestContextKey:
-    BASE = ('identity-1', 'members-1', ('a', 'b'), 'incumbent-1')
+    @staticmethod
+    def _key(identity='identity-1', members='members-1', excluded=('a', 'b'), incumbent='inc-1'):
+        return context_key(identity, members, excluded, incumbent)
 
-    def test_every_input_changes_the_key(self):
-        base = context_key(*self.BASE)
-        for index, changed in enumerate(('identity-2', 'members-2', ('a',), 'incumbent-2')):
-            inputs = list(self.BASE)
-            inputs[index] = changed
-            assert context_key(*inputs) != base, index
+    @pytest.mark.parametrize(
+        'changed',
+        [{'identity': 'identity-2'}, {'members': 'members-2'}, {'excluded': ('a',)}, {'incumbent': 'inc-2'}],
+        ids=['identity', 'members', 'excluded', 'incumbent'],
+    )
+    def test_every_input_changes_the_key(self, changed):
+        assert self._key(**changed) != self._key()
 
     def test_excluded_order_is_ignored(self):
-        identity, members, excluded, incumbent = self.BASE
-
-        assert context_key(identity, members, tuple(reversed(excluded)), incumbent) == context_key(
-            *self.BASE,
-        )
+        assert self._key(excluded=('b', 'a')) == self._key()
 
 
 class TestWaivers:
