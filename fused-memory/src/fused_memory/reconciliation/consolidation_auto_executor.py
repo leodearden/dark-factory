@@ -6,9 +6,9 @@ adjudicator's identity, takes the calibration one step and resolves K4's
 switches (``consolidation_auto_switches.py``), ranks the rows under the shared
 flood policy (``consolidation_flood_control.py``), reads each selected cluster
 deterministically, rules with the pure predicate (``consolidation_auto.py``),
-and executes, gates or records the verdict on the proposal row
+and executes or records the verdict on the proposal row
 (``consolidation_proposal.py``), reverting an execution the closure check
-rejects. Every stat it reports has one home,
+rejects. It files no task: a proposal code cannot let through is refused. Every stat it reports has one home,
 :func:`auto_consolidation_initial_stats`.
 """
 
@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import json
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -24,7 +23,6 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from fused_memory.backends.task_backend_errors import DuplicateCandidateKeyError
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.reconciliation.consolidation_adjudicator import (
@@ -143,7 +141,6 @@ _RUN_STAMP_KEY = 'x_auto_consolidated_run'
 _CANONICAL_STAMP_KEY = 'x_auto_consolidated'
 _SYSTEM_RECORD_KIND = 'auto_consolidation'
 _SYSTEM_RECORD_FACTS_KEY = 'x_auto_consolidation'
-_GATE_DETECTOR = 'auto-consolidation'
 
 REFUSED_CATEGORY = 'recon_auto_consolidation_refused'
 BACKLOG_CATEGORY = 'recon_auto_consolidation_backlog'
@@ -180,10 +177,8 @@ def auto_consolidation_initial_stats() -> dict[str, Any]:
         'auto_consolidations_skipped_project': 0,
         'auto_consolidation_skipped_unavailable': None,
         'auto_consolidation_refusals': {},
-        'auto_consolidation_gates_filed': 0,
         'auto_consolidation_applied_cap': 0,
         'auto_consolidation_unexecuted': 0,
-        'auto_consolidation_unfiled': 0,
         'auto_consolidation_backlog_tripped': False,
         'auto_consolidation_proposals_listed': 0,
         'auto_consolidation_proposals_expired': 0,
@@ -210,11 +205,9 @@ class _Cycle:
     """One cycle's inputs, plus the budgets and stats its walk consumes."""
 
     memory_service: Any
-    taskmaster: Any
     escalation_queue: Any
     ledger: Any
     project_id: str
-    project_root: str
     run_id: str
     config: ConsolidationAutoConfig
     now: datetime
@@ -227,7 +220,6 @@ class _Cycle:
     canonical_slugs: tuple[str, ...] = ()
     memo: MemoIndex = field(default_factory=MemoIndex.empty)
     executions: int = 0
-    filings: int = 0
 
     def outcome(self, state: ProposalState, **fields: Any) -> ProposalOutcome:
         return ProposalOutcome(
@@ -275,7 +267,9 @@ async def run_auto_consolidation(
 
     *adjudicator* is what the cycle adjudicates and calibrates through; None
     builds the production one from ``memory_service.config``. Its identity is
-    published on every cycle, staged or not.
+    published on every cycle, staged or not. *taskmaster* and *project_root*
+    are read by nothing: the executor files no task, and the Stage 1 call site
+    still passes them.
 
     Fails closed: a project outside ``config.enabled_projects`` is skipped; a
     missing ledger or adjudicator, a calibration that does not allow
@@ -287,10 +281,8 @@ async def run_auto_consolidation(
     try:
         await _run(
             memory_service,
-            taskmaster,
             escalation_queue,
             project_id=project_id,
-            project_root=project_root,
             run_id=run_id,
             config=config,
             active_tasks=active_tasks,
@@ -304,11 +296,9 @@ async def run_auto_consolidation(
 
 async def _run(
     memory_service: Any,
-    taskmaster: Any,
     escalation_queue: Any,
     *,
     project_id: str,
-    project_root: str,
     run_id: str,
     config: ConsolidationAutoConfig,
     active_tasks: list[dict[str, Any]] | None,
@@ -333,11 +323,9 @@ async def _run(
     switches = resolve_switches(staged=True, enabled=config.enabled, calibration=calibration)
     cycle = _Cycle(
         memory_service=memory_service,
-        taskmaster=taskmaster,
         escalation_queue=escalation_queue,
         ledger=ledger,
         project_id=project_id,
-        project_root=project_root,
         run_id=run_id,
         config=config,
         now=now,
@@ -659,6 +647,38 @@ class _Approved:
 async def _evaluate(
     cycle: _Cycle, record: ReconLedgerRecord, proposal: ConsolidationProposal,
 ) -> None:
+    """K4 step 1, then the step its ruling names."""
+    judged = await _judge(cycle, record, proposal)
+    if judged.ruling.store_inconsistent:
+        # A code saying the store is wrong is believed only on a second read (A9).
+        judged = await _judge(cycle, record, proposal)
+    ruling = judged.ruling
+    _count_repairs(cycle, ruling)
+    if ruling.kind is RulingKind.NOOP:
+        await _record_noop(cycle, judged, ruling.verdict)
+    elif ruling.kind is RulingKind.RETRY:
+        await _retry(cycle, judged, FlowReasonCode.unreadable)
+    elif ruling.kind is RulingKind.REFUSE:
+        await _refuse(
+            cycle,
+            record,
+            ruling.codes,
+            detail=_ruling_detail(ruling),
+            store_inconsistent=ruling.store_inconsistent,
+            **judged.fields(),
+        )
+    elif (reverted := cycle.memo.revert(judged.members_key)) is not None:
+        await _record_memo_refusal(
+            cycle, record, (FlowReasonCode.closure_failed_previously,), reverted, **judged.fields(),
+        )
+    else:
+        await _adjudicate(cycle, judged)
+
+
+async def _judge(
+    cycle: _Cycle, record: ReconLedgerRecord, proposal: ConsolidationProposal,
+) -> _Judged:
+    """Read the cluster's facts and rule on them by code."""
     facts = await read_cluster_facts(
         cycle.memory_service,
         project_id=cycle.project_id,
@@ -680,18 +700,13 @@ async def _evaluate(
         member_min=settings.member_min,
         member_max=settings.member_max,
     )
-    judged = _Judged(record, proposal, facts, members_key(proposal.member_ids, facts.members), ruling)
-    _count_repairs(cycle, ruling)
-    if ruling.kind is RulingKind.NOOP:
-        await _record_noop(cycle, judged, ruling.verdict)
-    elif ruling.kind is not RulingKind.ADJUDICATE:
-        await _gate_hazard(cycle, record, proposal, ruling.verdict)
-    elif (reverted := cycle.memo.revert(judged.members_key)) is not None:
-        await _refuse_from_memo(
-            cycle, judged, (FlowReasonCode.closure_failed_previously,), reverted,
-        )
-    else:
-        await _adjudicate(cycle, judged)
+    return _Judged(record, proposal, facts, members_key(proposal.member_ids, facts.members), ruling)
+
+
+def _ruling_detail(ruling: CodeRuling) -> str:
+    codes = set(ruling.codes)
+    details = [r.detail for r in ruling.verdict.reasons if r.code in codes and r.detail]
+    return '; '.join(details) or 'refused by code'
 
 
 def _count_repairs(cycle: _Cycle, ruling: CodeRuling) -> None:
@@ -768,16 +783,18 @@ async def _record_unwritten(
         cycle.stats[stat] += 1
 
 
-async def _refuse_from_memo(
-    cycle: _Cycle, judged: _Judged, codes: Sequence[str], original: MemoEntry,
+async def _record_memo_refusal(
+    cycle: _Cycle,
+    record: ReconLedgerRecord,
+    codes: Sequence[str],
+    original: MemoEntry,
+    **fields: Any,
 ) -> None:
     """A refusal the memo already holds for these members: recorded and counted, filed nowhere."""
     names = tuple(str(c) for c in codes)
     moved = await cycle.record(
-        judged.record,
-        cycle.outcome(
-            ProposalState.REFUSED, reason_codes=names, reused_from=original.ref, **judged.fields(),
-        ),
+        record,
+        cycle.outcome(ProposalState.REFUSED, reason_codes=names, reused_from=original.ref, **fields),
     )
     if moved:
         cycle.stats['auto_consolidation_memo_hits'] += 1
@@ -1197,126 +1214,61 @@ async def _record_landed(
     return moved
 
 
-async def _gate_hazard(
-    cycle: _Cycle,
-    record: ReconLedgerRecord,
-    proposal: ConsolidationProposal,
-    verdict: AutoVerdict,
-) -> None:
-    """A predicate FAIL: file a curator gate under the filing budget, else leave the row."""
-    reason_codes: dict[str, list[str]] = {}
-    for reason in verdict.reasons:
-        ids = reason_codes.setdefault(reason.code.value, [])
-        ids.extend(i for i in reason.ids if i not in ids)
-    gate_id = await _file_hazard_gate(
-        cycle,
-        proposal,
-        reason_codes=reason_codes,
-        predicate_version=verdict.predicate_version,
-        rationale='; '.join(r.detail for r in verdict.reasons if r.detail),
-    )
-    if gate_id is not None:
-        await record_outcome(
-            cycle.ledger,
-            record,
-            cycle.outcome(ProposalState.GATED, gate_task_id=gate_id, **_verdict_fields(verdict)),
-        )
-
-
-async def _file_hazard_gate(
-    cycle: _Cycle,
-    proposal: ConsolidationProposal,
-    *,
-    reason_codes: Mapping[str, Sequence[str]],
-    predicate_version: str,
-    rationale: str,
-) -> str | None:
-    """File the PRD C6 gate through the raw backend; its id, or ``None`` if unfiled.
-
-    The task_kind / always_escalates / gate markers travel inside the metadata
-    JSON: ``SqliteTaskBackend.add_task`` takes no parameters for them.
-    """
-    if cycle.filings >= cycle.config.max_gate_filings_per_cycle:
-        cycle.stats['auto_consolidation_unfiled'] += 1
-        return None
-    if cycle.taskmaster is None:
-        cycle.stats['auto_consolidation_unfiled'] += 1
-        return None
-    spec = build_consolidation_gate_task(
-        topic=proposal.topic,
-        observed_members=proposal.member_ids,
-        report_run=proposal.run_id,
-        detector=_GATE_DETECTOR,
-        reason_codes=reason_codes,
-        auto_predicate_version=predicate_version,
-        category=proposal.category,
-        rationale=rationale,
-    )
-    try:
-        added = await cycle.taskmaster.add_task(
-            project_root=cycle.project_root,
-            title=spec.title,
-            description=spec.description,
-            priority=spec.priority,
-            metadata=json.dumps(spec.metadata),
-        )
-    except DuplicateCandidateKeyError as exc:
-        if exc.existing_id is not None:
-            return str(exc.existing_id)
-        cycle.stats['auto_consolidation_unfiled'] += 1
-        return None
-    except Exception:
-        logger.warning(
-            'auto_consolidation: filing the gate for topic %r failed',
-            proposal.topic,
-            exc_info=True,
-            extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
-        )
-        cycle.stats['auto_consolidation_unfiled'] += 1
-        return None
-    cycle.filings += 1
-    cycle.stats['auto_consolidation_gates_filed'] += 1
-    return str(added['id'])
-
-
 async def _refuse(
     cycle: _Cycle,
     record: ReconLedgerRecord,
     codes: Sequence[str],
     *,
     detail: str,
+    members_key: str | None = None,
+    store_inconsistent: bool = False,
     **fields: Any,
 ) -> None:
-    """Record a benign refusal on the row, count each code, and escalate it.
+    """Record a refusal on the row, count each code, and escalate it.
 
-    *fields* are the outcome's other facts (the members key, the adjudication).
+    *fields* are the outcome's other facts (the repairs, the adjudication). A
+    refusal of the members *members_key* names for codes the memo already holds
+    is a copy of that original: recorded with ``reused_from``, filed nowhere
+    (K4 "Memo"). A row with no members key (a shape, undecodable or
+    flood-excluded row) is always an original.
 
     The topic's refusal streak is read from its own rows BEFORE this refusal is
     recorded. Routine refusals are ``info`` and fold per (project, topic); at
     the threshold the record is ``blocking`` under its own fingerprint, so it
-    never folds into the pending info parent.
+    never folds into the pending info parent. A *store_inconsistent* refusal
+    files one ``blocking`` record of that finding instead.
     """
     names = tuple(str(c) for c in codes)
+    original = None if members_key is None else cycle.memo.refusal(members_key, names)
+    if original is not None:
+        await _record_memo_refusal(
+            cycle, record, names, original, members_key=members_key, **fields,
+        )
+        return
     prior_streak = refusal_streak(
         await cycle.ledger.list_by_flag_type(
             cycle.project_id, RECORD_KIND_CONSOLIDATION_PROPOSAL, record.flag_type,
         ),
     )
     moved = await cycle.record(
-        record, cycle.outcome(ProposalState.REFUSED, reason_codes=names, **fields),
+        record,
+        cycle.outcome(ProposalState.REFUSED, reason_codes=names, members_key=members_key, **fields),
     )
     if not moved:
         return
     _count_refusals(cycle, names)
-    blocking = prior_streak >= cycle.config.refusal_streak_threshold
-    severity, finding = ('blocking', ExecutorFinding.REFUSAL_STREAK) if blocking else ('info', '')
+    severity, finding = _refusal_filing(
+        store_inconsistent=store_inconsistent,
+        streak_escaped=prior_streak >= cycle.config.refusal_streak_threshold,
+    )
+    headline = f'{record.flag_type}: {", ".join(names)}'
     _escalate(
         cycle,
         category=REFUSED_CATEGORY,
         severity=severity,
         finding=finding,
         affected=[f'{cycle.project_id}:{record.flag_type}'],
-        summary=f'{record.flag_type}: {", ".join(names)}',
+        summary=f'{headline} ({finding})' if finding else headline,
         detail='\n'.join([
             f'project_id: {cycle.project_id}',
             f'ledger_key: {_ledger_key(record)}',
@@ -1327,6 +1279,15 @@ async def _refuse(
             f'detail: {detail}',
         ]),
     )
+
+
+def _refusal_filing(*, store_inconsistent: bool, streak_escaped: bool) -> tuple[str, str]:
+    """The severity and finding of a refusal's one record; a routine one has no finding."""
+    if store_inconsistent:
+        return 'blocking', ExecutorFinding.STORE_INCONSISTENT
+    if streak_escaped:
+        return 'blocking', ExecutorFinding.REFUSAL_STREAK
+    return 'info', ''
 
 
 def _count_refusals(cycle: _Cycle, names: Sequence[str]) -> None:
