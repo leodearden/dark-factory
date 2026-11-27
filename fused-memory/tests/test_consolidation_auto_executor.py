@@ -10,7 +10,6 @@ the escalation queue are real.
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta
 from typing import Final, Literal
 
@@ -46,7 +45,6 @@ from _auto_consolidation_wiring import (
 )
 from _code_writer_links import assert_writes_c5
 from escalation.queue import EscalationQueue
-from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from fused_memory.config.schema import Mem0UpdateConfig
 from fused_memory.models.reconciliation import StageId, StageReport
@@ -93,6 +91,7 @@ from fused_memory.reconciliation.consolidation_proposal import (
     members_key,
     outcome_from_record,
     record_outcome,
+    refusal_streak,
 )
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.services.consolidation_ops import RetainArmApplied
@@ -145,9 +144,10 @@ async def run(
     now=NOW,
 ):
     report = _report()
+    taskmaster = taskmaster if taskmaster is not None else FakeTaskBackend()
     await run_auto_consolidation(
         svc,
-        taskmaster if taskmaster is not None else FakeTaskBackend(),
+        taskmaster,
         queue,
         project_id=project_id,
         project_root=tmp_root,
@@ -162,6 +162,7 @@ async def run(
             else adjudicator
         ),
     )
+    taskmaster.add_task.assert_not_awaited()
     return report
 
 
@@ -530,6 +531,30 @@ class TestUnreadableMember:
         assert report.stats['auto_consolidations'] == 0
         _assert_stats_complete(report)
 
+    @pytest.mark.asyncio
+    async def test_it_is_retried_with_no_call_and_the_third_cycle_ends_unresolved(
+        self, svc, ledger, queue,
+    ):
+        members = svc.seed_many(4)
+        svc.read_errors[members[1]] = TimeoutError('read timed out')
+        read = {**{m: svc.snapshot(m) for m in members}, members[1]: UNREADABLE}
+        wiring = _wiring(svc)
+        states = []
+        for n in (1, 2, 3):
+            await propose(ledger, topic=TOPIC, member_ids=members, run_id=f'run-p{n}')
+
+            await run(svc, queue=queue, adjudicator=wiring, run_id=f'run-exec-{n}')
+
+            attempts = await _attempts(ledger, members, read)
+            assert attempts is not None
+            assert (attempts.count, attempts.code) == (n, FlowReasonCode.unreadable)
+            states.append((await _row(ledger, run_id=f'run-p{n}')).state)
+        assert states == ['proposed', 'proposed', 'unresolved']
+        assert _outcome(await _row(ledger, run_id='run-p3')).reason_codes == ('unreadable',)
+        assert requests_of(wiring) == []
+        assert svc.write_awaits() == (0, 0, 0, 0)
+        assert queue.get_pending() == []
+
 
 GATE_TOPIC_TASK_ID = 55
 
@@ -579,99 +604,120 @@ class TestRegrowthIsTaggedOnly:
         assert report.stats['auto_consolidations'] == 0
 
 
-class TestHazardGate:
-    """PRD B4."""
+class TestRefuseByCode:
+    """K1's refuse class: the row is refused by code, and no curator gate is filed."""
 
     async def _seed_hazard(self, svc, ledger):
         canonical = svc.seed(topic=TOPIC, canonical=True, superseded_by='x')
         members = svc.seed_many(3)
-        member_ids = [*members, canonical]
-        await propose(ledger, topic=TOPIC, member_ids=member_ids)
-        return member_ids
+        await propose(ledger, topic=TOPIC, member_ids=[*members, canonical])
 
+    @pytest.mark.parametrize('enabled', [True, False])
     @pytest.mark.asyncio
-    async def test_a_corrected_incumbent_files_one_curator_gate(self, svc, ledger, queue):
-        member_ids = await self._seed_hazard(svc, ledger)
+    async def test_a_corrected_incumbent_is_refused_with_one_info_record(
+        self, ledger, queue, enabled,
+    ):
+        svc = FakeMemoryService(ledger, consolidation_auto=enabled_config(enabled=enabled))
+        await self._seed_hazard(svc, ledger)
         taskmaster = FakeTaskBackend()
+        wiring = _wiring(svc)
 
-        report = await run(svc, queue=queue, taskmaster=taskmaster, tmp_root='/proj')
+        report = await run(svc, queue=queue, taskmaster=taskmaster, adjudicator=wiring)
 
+        taskmaster.add_task.assert_not_awaited()
+        assert requests_of(wiring) == []
         assert svc.write_awaits() == (0, 0, 0, 0)
-        (call,) = taskmaster.calls
-        assert call['project_root'] == '/proj'
-        assert isinstance(call['metadata'], str)
-        meta = json.loads(call['metadata'])
-        assert meta['task_kind'] == 'deterministic'
-        assert meta['always_escalates'] is True
-        assert meta['operational_mode'] == 'gate'
-        assert meta[HUMAN_CURATOR_GATE_KEY] is True
-        block = meta[GATE_METADATA_KEY]
-        assert block['topic'] == TOPIC
-        assert block['provenance']['observed_members'] == member_ids
-        assert block['provenance']['authoritative'] is False
-        assert 'canonical_carries_correction' in block['auto_refusal']['reason_codes']
-        assert 'canonical_carries_correction' in call['description']
         row = await _row(ledger)
-        assert row.state == 'gated'
-        assert _outcome(row).gate_task_id == '1001'
-        assert report.stats['auto_consolidation_gates_filed'] == 1
+        assert row.state == 'refused'
+        assert 'canonical_carries_correction' in _outcome(row).reason_codes
+        (esc,) = queue.get_pending()
+        assert (esc.category, esc.severity) == (REFUSED_CATEGORY, 'info')
+        assert report.stats['auto_consolidation_refusals']['canonical_carries_correction'] == 1
 
     @pytest.mark.asyncio
-    async def test_a_hazard_still_files_in_the_supervised_cycle(self, ledger, queue):
-        svc = FakeMemoryService(ledger, consolidation_auto=enabled_config(enabled=False))
-        await self._seed_hazard(svc, ledger)
-        taskmaster = FakeTaskBackend()
+    async def test_two_canonicals_still_two_on_the_re_read_are_a_store_inconsistency(
+        self, svc, ledger, queue,
+    ):
+        """A9."""
+        svc.seed(topic=TOPIC, canonical=True)
+        svc.seed(topic=TOPIC, canonical=True)
+        await propose(ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+        wiring = _wiring(svc)
 
-        await run(svc, queue=queue, taskmaster=taskmaster)
+        await run(svc, queue=queue, adjudicator=wiring)
 
-        assert len(taskmaster.calls) == 1
-        assert (await _row(ledger)).state == 'gated'
-
-    @pytest.mark.asyncio
-    async def test_a_duplicate_candidate_key_reuses_the_existing_gate(self, svc, ledger, queue):
-        await self._seed_hazard(svc, ledger)
-
-        await run(svc, queue=queue, taskmaster=FakeTaskBackend(duplicate_of=77))
-
+        assert svc.count_memories_by_metadata.await_count == 2, 'the facts are re-read once'
+        assert requests_of(wiring) == []
+        assert svc.write_awaits() == (0, 0, 0, 0)
         row = await _row(ledger)
-        assert row.state == 'gated'
-        assert _outcome(row).gate_task_id == '77'
+        assert row.state == 'refused'
+        assert _outcome(row).reason_codes == ('multiple_canonicals',)
+        (esc,) = queue.get_pending()
+        assert (esc.category, esc.severity) == (REFUSED_CATEGORY, 'blocking')
+        assert 'store_inconsistent' in esc.summary
 
     @pytest.mark.asyncio
-    async def test_a_zero_filing_budget_leaves_the_row_proposed(self, ledger, queue):
-        svc = FakeMemoryService(
-            ledger, consolidation_auto=enabled_config(max_gate_filings_per_cycle=0),
-        )
-        await self._seed_hazard(svc, ledger)
-        taskmaster = FakeTaskBackend()
+    async def test_a_second_canonical_gone_by_the_re_read_goes_to_the_adjudicator(
+        self, svc, ledger, queue,
+    ):
+        canonical, stamped = _seed_consolidated(svc, n=3)
+        second = svc.seed(topic=TOPIC, canonical=True)
+        await propose(ledger, topic=TOPIC, member_ids=[*stamped, *svc.seed_many(2), canonical])
+        count = svc.count_memories_by_metadata.side_effect
 
-        report = await run(svc, queue=queue, taskmaster=taskmaster)
+        async def count_then_lose_the_second(**kwargs):
+            counted = await count(**kwargs)
+            svc.records.pop(second, None)
+            return counted
 
-        assert taskmaster.calls == []
-        assert (await _row(ledger)).state == 'proposed'
-        assert report.stats['auto_consolidation_unfiled'] == 1
+        svc.count_memories_by_metadata.side_effect = count_then_lose_the_second
+        wiring = _wiring(svc)
+
+        await run(svc, queue=queue, adjudicator=wiring)
+
+        assert len(requests_of(wiring)) == 1
+        assert (await _row(ledger)).state == 'addressed'
+        assert queue.get_pending() == []
+
+
+class TestRefusalMemo:
+    """K4 "Memo", code refusals: the same codes for the same members file nothing."""
 
     @pytest.mark.asyncio
-    async def test_no_task_backend_counts_as_unfiled(self, svc, ledger, queue):
-        await self._seed_hazard(svc, ledger)
-        report = _report()
+    async def test_a_repeat_refusal_files_nothing_and_a_fixed_cluster_is_adjudicated(
+        self, svc, ledger, queue,
+    ):
+        """A8."""
+        members = [*svc.seed_many(2), svc.seed(category='observations_and_summaries')]
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        wiring = _wiring(svc)
+        await run(svc, queue=queue, adjudicator=wiring)
+        first = await _row(ledger)
+        assert first.state == 'refused'
+        assert _outcome(first).reason_codes == ('mixed_category',)
+        (esc,) = queue.get_pending()
+        assert esc.severity == 'info'
 
-        await run_auto_consolidation(
-            svc,
-            None,
-            queue,
-            project_id=PROJECT_ID,
-            project_root='/proj',
-            run_id=EXEC_RUN,
-            config=svc.config.consolidation_auto,
-            active_tasks=[],
-            report=report,
-            now=NOW,
-            adjudicator=scripted_wiring(config=svc.config.consolidation_auto),
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p2')
+        await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-2')
+
+        second = await _row(ledger, run_id='run-p2')
+        assert second.state == 'refused'
+        assert _outcome(second).reason_codes == ('mixed_category',)
+        assert _outcome(second).reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
+        (esc,) = queue.get_pending()
+        assert esc.dedupe_count == 0
+        topic_rows = await ledger.list_by_flag_type(
+            PROJECT_ID, RECORD_KIND_CONSOLIDATION_PROPOSAL, TOPIC,
         )
+        assert refusal_streak(topic_rows) == 1
 
-        assert (await _row(ledger)).state == 'proposed'
-        assert report.stats['auto_consolidation_unfiled'] == 1
+        svc.metadata_of(members[2])['category'] = CATEGORY
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p3')
+        await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-3')
+
+        assert len(requests_of(wiring)) == 1
+        assert (await _row(ledger, run_id='run-p3')).state == 'addressed'
 
 
 class TestAlreadyGated:
@@ -1670,6 +1716,12 @@ class TestRowSelection:
 
 
 class TestVocabulary:
+    def test_no_gate_filing_is_counted(self):
+        stats = auto_consolidation_initial_stats()
+
+        assert 'auto_consolidation_gates_filed' not in stats
+        assert 'auto_consolidation_unfiled' not in stats
+
     def test_every_filed_category_is_registered(self):
         categories = pytest.importorskip('escalation.categories')
         assert REFUSED_CATEGORY in categories.EscalationCategory
