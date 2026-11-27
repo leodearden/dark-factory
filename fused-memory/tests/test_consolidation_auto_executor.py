@@ -31,11 +31,13 @@ from _auto_consolidation_fakes import (
     VALID_CLAIM,
     FakeMemoryService,
     FakeTaskBackend,
-    answer_eval_cases,
     enabled_config,
-    keep_shown_reply,
     new_id,
     propose,
+)
+from _auto_consolidation_wiring import (
+    answer_eval_cases,
+    keep_shown_reply,
     requests_of,
     scripted_wiring,
     seed_passed_calibration,

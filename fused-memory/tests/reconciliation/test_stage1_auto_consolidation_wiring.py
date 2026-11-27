@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-from _auto_consolidation_fakes import scripted_wiring, seed_passed_calibration
+from _auto_consolidation_wiring import scripted_wiring, seed_passed_calibration
 from escalation.queue import EscalationQueue
 
 from fused_memory.config.schema import ConsolidationAutoConfig

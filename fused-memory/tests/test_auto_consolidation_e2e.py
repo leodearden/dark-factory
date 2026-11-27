@@ -45,10 +45,8 @@ from _auto_consolidation_fakes import (
     enabled_config,
     new_id,
     propose,
-    scripted_wiring,
-    seed_passed_calibration,
-    settings_for,
 )
+from _auto_consolidation_wiring import scripted_wiring, seed_passed_calibration, settings_for
 from _fastmcp_tool_result import tool_result_dict
 from _fused_memory_tool_surface import (
     FUSED_MEMORY_TOOL_PREFIX,
