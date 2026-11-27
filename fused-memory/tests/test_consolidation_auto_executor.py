@@ -1247,72 +1247,116 @@ class TestDrift:
         assert calibration.state == 'stale'
 
 
+#: What ``update_memory`` answers for a member that vanished before it could be tagged.
+GONE = {'error': 'gone', 'error_type': 'MemoryNotFound'}
+
+
+def _untaggable_cluster(svc, n=4):
+    """*n* fresh members, the second of which cannot be tagged, so the topic cannot close."""
+    members = svc.seed_many(n)
+    svc.update_returns[members[1]] = GONE
+    return members
+
+
+def _fail_the_minted_canonicals_delete(svc):
+    write_canonical = svc.add_memory.side_effect
+
+    async def write_then_refuse_its_delete(**kwargs):
+        added = await write_canonical(**kwargs)
+        for memory_id in added.memory_ids:
+            svc.delete_errors[memory_id] = TimeoutError('delete timed out')
+        return added
+
+    svc.add_memory.side_effect = write_then_refuse_its_delete
+
+
 class TestClosureFailure:
+    """plans/consolidation-adjudicator-prd.md K4 step 8 and A17: an unclosed topic is reverted."""
+
     @pytest.mark.asyncio
-    async def test_a_member_that_could_not_be_tagged_files_a_gate_past_the_budget(
-        self, ledger, queue,
-    ):
-        svc = FakeMemoryService(
-            ledger, consolidation_auto=enabled_config(max_gate_filings_per_cycle=0),
-        )
-        members = svc.seed_many(4)
-        svc.update_returns[members[1]] = {'error': 'gone', 'error_type': 'MemoryNotFound'}
+    async def test_an_unclosed_topic_is_reverted_with_one_info_record(self, svc, ledger, queue):
+        members = _untaggable_cluster(svc)
         await propose(ledger, topic=TOPIC, member_ids=members)
         taskmaster = FakeTaskBackend()
 
         report = await run(svc, queue=queue, taskmaster=taskmaster)
 
-        (call,) = taskmaster.calls
-        reason_codes = json.loads(call['metadata'])[GATE_METADATA_KEY]['auto_refusal'][
-            'reason_codes'
-        ]
-        assert reason_codes['unstamped_cluster_member'] == [members[1]]
-        assert len(svc.system_records) == 1
+        assert svc.canonical_ids() == []
+        for member in members:
+            assert 'topic' not in svc.metadata_of(member)
+            assert 'x_auto_consolidated_run' not in svc.metadata_of(member)
         row = await _row(ledger)
-        assert row.state == 'gated'
-        assert row.expires_at is None
+        assert row.state == 'reverted'
         outcome = _outcome(row)
-        (canonical_id,) = svc.canonical_ids()
-        assert outcome.canonical_id == canonical_id
+        assert outcome.closure_codes == ('unstamped_cluster_member',)
         assert outcome.tagged_ids == (members[0], members[2], members[3])
-        assert outcome.gate_task_id == '1001'
+        assert row.expires_at is not None
+        assert datetime.fromisoformat(row.expires_at) == _retained_until(
+            svc.config.consolidation_auto.outcome_retention_days,
+        )
+        (esc,) = queue.get_pending()
+        assert esc.category == REFUSED_CATEGORY
+        assert esc.severity == 'info'
+        assert 'closure_failed_reverted' in esc.summary
+        assert 'unstamped_cluster_member' in esc.detail
+        assert members[1] in esc.detail
+        assert taskmaster.calls == []
+        assert report.stats['auto_consolidation_reverted'] == 1
         assert report.stats['auto_consolidation_closure_failures'] == 1
-        assert report.stats['auto_consolidation_gates_filed'] == 1
+        assert report.stats['auto_consolidations'] == 0
+        assert report.stats['auto_consolidations_tag_only'] == 0
 
     @pytest.mark.asyncio
-    async def test_an_unfiled_closure_gate_keeps_the_row_and_escalates_blocking(
+    async def test_the_same_members_reproposed_are_refused_without_a_call(
         self, svc, ledger, queue,
     ):
-        members = svc.seed_many(4)
-        svc.update_returns[members[1]] = {'error': 'gone', 'error_type': 'MemoryNotFound'}
+        """A17."""
+        members = _untaggable_cluster(svc)
         await propose(ledger, topic=TOPIC, member_ids=members)
-        report = _report()
+        await run(svc, queue=queue)
+        pending_before = [e.id for e in queue.get_pending()]
+        del svc.update_returns[members[1]]
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p2')
+        wiring = _wiring(svc)
+        taskmaster = FakeTaskBackend()
 
-        await run_auto_consolidation(
-            svc,
-            None,
-            queue,
-            project_id=PROJECT_ID,
-            project_root='/proj',
-            run_id=EXEC_RUN,
-            config=svc.config.consolidation_auto,
-            active_tasks=[],
-            report=report,
-            now=NOW,
-            adjudicator=scripted_wiring(config=svc.config.consolidation_auto),
+        report = await run(
+            svc, queue=queue, taskmaster=taskmaster, adjudicator=wiring, run_id='run-exec-2',
         )
 
-        outcome = _outcome(await _row(ledger))
+        assert requests_of(wiring) == []
+        row = await _row(ledger, run_id='run-p2')
+        assert row.state == 'refused'
+        outcome = _outcome(row)
+        assert outcome.reason_codes == ('closure_failed_previously',)
+        assert outcome.reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
+        assert svc.canonical_ids() == []
+        assert [e.id for e in queue.get_pending()] == pending_before
+        assert taskmaster.calls == []
+        assert report.stats['auto_consolidation_reverted'] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_revert_that_cannot_delete_the_canonical_files_one_blocking_record(
+        self, svc, ledger, queue,
+    ):
+        members = _untaggable_cluster(svc)
+        _fail_the_minted_canonicals_delete(svc)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        taskmaster = FakeTaskBackend()
+
+        report = await run(svc, queue=queue, taskmaster=taskmaster)
+
         (canonical_id,) = svc.canonical_ids()
-        assert outcome.executed
-        assert outcome.canonical_id == canonical_id
-        assert outcome.gate_task_id is None
-        (esc,) = _pending(queue)
+        (esc,) = queue.get_pending()
+        assert esc.category == REFUSED_CATEGORY
         assert esc.severity == 'blocking'
-        assert 'unstamped_cluster_member' in esc.summary
-        assert members[1] in esc.detail
-        assert report.stats['auto_consolidation_unfiled'] == 1
-        assert report.stats['auto_consolidation_closure_failures'] == 1
+        assert 'closure_failed_revert_failed' in esc.summary
+        assert canonical_id in esc.detail
+        assert 'TimeoutError' in esc.detail
+        assert (await _row(ledger)).state == 'addressed'
+        assert taskmaster.calls == []
+        assert report.stats['auto_consolidation_reverted'] == 0
+        assert report.stats['auto_consolidations'] == 0
 
 
 class TestLostLedgerRow:
@@ -1703,6 +1747,32 @@ class TestReversal:
         assert [f['id'] for f in result.failures] == [canonical_id]
         assert canonical_id in svc.records
         assert (await _row(ledger)).state == 'addressed'
+
+    @pytest.mark.asyncio
+    async def test_a_retention_stamps_the_reverted_rows_expiry(self, svc, ledger, queue):
+        await propose(ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+        await run(svc, queue=queue)
+
+        result = await revert_auto_consolidation(
+            svc, await _row(ledger), agent_id=REVERT_AGENT, retention=timedelta(days=90),
+        )
+
+        assert result.reverted is True
+        row = await _row(ledger)
+        assert row.state == 'reverted'
+        assert row.expires_at is not None
+        assert datetime.fromisoformat(row.expires_at) == _retained_until(90)
+
+    @pytest.mark.asyncio
+    async def test_without_a_retention_the_reverted_row_never_expires(self, svc, ledger, queue):
+        await propose(ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+        await run(svc, queue=queue)
+
+        await revert_auto_consolidation(svc, await _row(ledger), agent_id=REVERT_AGENT)
+
+        row = await _row(ledger)
+        assert row.state == 'reverted'
+        assert row.expires_at is None
 
     @pytest.mark.parametrize('state', ['refused', 'dry_run', 'proposed'])
     @pytest.mark.asyncio
