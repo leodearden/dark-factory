@@ -36,6 +36,8 @@ from fused_memory.reconciliation.consolidation_auto import (
     ReasonCodeClass,
     build_auto_canonical,
     evaluate_auto_predicate,
+    is_incumbent,
+    shared_category,
 )
 from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
 
@@ -1823,3 +1825,66 @@ class TestPredicateWaivers:
 
         with pytest.raises(ValueError, match='not_a_code'):
             _judge(members, waived=frozenset({('not_a_code', 'm1')}))
+
+
+class TestFlowHelpers:
+    """``is_incumbent`` and ``shared_category``: the predicate's own definitions, public.
+
+    The executor's code ruling and request build need both, and re-deriving
+    either there would be a second home that can drift from the one the
+    predicate rules with.
+    """
+
+    def test_both_are_exported(self):
+        from fused_memory.reconciliation import consolidation_auto
+
+        assert 'is_incumbent' in consolidation_auto.__all__
+        assert 'shared_category' in consolidation_auto.__all__
+
+    def test_a_canonical_of_this_topic_is_the_incumbent(self):
+        assert is_incumbent(_member('c', topic=TOPIC, canonical=True), TOPIC)
+
+    @pytest.mark.parametrize(
+        'record',
+        [
+            _member('c', topic='another-topic', canonical=True),
+            _member('c', canonical=True),
+            _member('m', topic=TOPIC),
+            None,
+            UNREADABLE,
+        ],
+        ids=['other-topic-canonical', 'canonical-without-topic', 'plain-member', 'none', 'unreadable'],
+    )
+    def test_nothing_else_is(self, record):
+        assert not is_incumbent(record, TOPIC)
+
+    def test_the_one_category_every_member_carries(self):
+        members = _members(_member('m1'), _member('m2', category='procedural_knowledge'))
+
+        assert shared_category(_proposal(('m1', 'm2')), members) == 'procedural_knowledge'
+
+    def test_two_categories_share_none(self):
+        members = _members(_member('m1'), _member('m2', category='observations_and_summaries'))
+
+        assert shared_category(_proposal(('m1', 'm2')), members) is None
+
+    def test_no_category_shares_none(self):
+        members = _members(_member('m1', category=None), _member('m2', category=None))
+
+        assert shared_category(_proposal(('m1', 'm2')), members) is None
+
+    def test_the_incumbent_category_is_ignored(self):
+        members = _members(
+            _member('c', topic=TOPIC, canonical=True, category='observations_and_summaries'),
+            _member('m1'),
+            _member('m2'),
+        )
+
+        assert shared_category(_proposal(('c', 'm1', 'm2')), members) == 'procedural_knowledge'
+
+    def test_unreadable_and_missing_members_are_ignored(self):
+        members: dict[str, Any] = _members(_member('m1'))
+        members['m2'] = UNREADABLE
+        members['m3'] = None
+
+        assert shared_category(_proposal(('m1', 'm2', 'm3')), members) == 'procedural_knowledge'
