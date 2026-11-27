@@ -1,17 +1,20 @@
 """The auto-consolidation executor post-step (``plans/memory-auto-consolidation-prd.md`` C4).
 
 :func:`run_auto_consolidation` runs once per full recon Stage-1 cycle, after the
-LLM turn has emitted its ``propose_consolidation`` rows. It ranks the rows under
-the shared flood policy (``consolidation_flood_control.py``), reads each selected
-cluster deterministically, rules with the pure predicate
-(``consolidation_auto.py``), and executes, gates or records the verdict on the
-proposal row (``consolidation_proposal.py``). Every stat it reports has one home,
+LLM turn has emitted its ``propose_consolidation`` rows. It publishes the
+adjudicator's identity, takes the calibration one step and resolves K4's
+switches (``consolidation_auto_switches.py``), ranks the rows under the shared
+flood policy (``consolidation_flood_control.py``), reads each selected cluster
+deterministically, rules with the pure predicate (``consolidation_auto.py``),
+and executes, gates or records the verdict on the proposal row
+(``consolidation_proposal.py``). Every stat it reports has one home,
 :func:`auto_consolidation_initial_stats`.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import logging
 from collections.abc import Mapping, Sequence
@@ -21,7 +24,13 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.task_backend_errors import DuplicateCandidateKeyError
+from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
+    CalibrationRecord,
+    CalibrationResult,
+    run_calibration,
+)
 from fused_memory.reconciliation.consolidation_auto import (
     UNREADABLE,
     AutoOutcome,
@@ -30,6 +39,13 @@ from fused_memory.reconciliation.consolidation_auto import (
     AutoVerdict,
     build_auto_canonical,
     evaluate_auto_predicate,
+)
+from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
+from fused_memory.reconciliation.consolidation_auto_switches import (
+    AutoMode,
+    Switches,
+    UnavailableReason,
+    resolve_switches,
 )
 from fused_memory.reconciliation.consolidation_flood_control import (
     FloodCandidate,
@@ -59,7 +75,11 @@ from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
 )
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord
-from fused_memory.server.consolidation import ProposalLimits, proposal_shape_codes
+from fused_memory.server.consolidation import (
+    ProposalLimits,
+    claim_problems,
+    proposal_shape_codes,
+)
 from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorization
 from fused_memory.services.consolidation_ops import (
     RetainArmApplied,
@@ -124,6 +144,17 @@ def auto_consolidation_initial_stats() -> dict[str, Any]:
         'auto_consolidation_closure_failures': 0,
         'auto_consolidation_unrecorded': 0,
         'auto_consolidation_pointers': [],
+        'auto_consolidation_adjudicator_identity': None,
+        'auto_consolidation_mode': None,
+        'auto_consolidation_calibration': None,
+        'auto_consolidation_adjudications': 0,
+        'auto_consolidation_memo_hits': 0,
+        'auto_consolidation_adjudicator_failures': 0,
+        'auto_consolidation_dropped': 0,
+        'auto_consolidation_unresolved': 0,
+        'auto_consolidation_repairs': {},
+        'auto_consolidation_reverted': 0,
+        'auto_consolidation_adjudication_cost_usd': 0.0,
     }
 
 
@@ -141,6 +172,10 @@ class _Cycle:
     config: ConsolidationAutoConfig
     now: datetime
     stats: dict[str, Any]
+    wiring: AdjudicatorWiring
+    mode: AutoMode
+    #: The identity's calibration row as this cycle's step left it.
+    calibration: CalibrationRecord | None
     open_gates: dict[str, str] = field(default_factory=dict)
     canonical_slugs: tuple[str, ...] = ()
     executions: int = 0
@@ -177,13 +212,19 @@ async def run_auto_consolidation(
     active_tasks: list[dict[str, Any]] | None,
     report: StageReport,
     now: datetime | None = None,
+    adjudicator: AdjudicatorWiring | None = None,
 ) -> None:
     """Run one cycle's auto-consolidation; the full stat set lands in ``report.stats``.
 
-    Fails closed: a project outside ``config.enabled_projects`` is skipped, and a
-    missing ledger, task tree or canonical-slug list skips the cycle naming the
-    missing input. With ``config.enabled`` false every would-be write is
-    recorded as ``dry_run`` instead.
+    *adjudicator* is what the cycle adjudicates and calibrates through; None
+    builds the production one from ``memory_service.config``. Its identity is
+    published on every cycle, staged or not.
+
+    Fails closed: a project outside ``config.enabled_projects`` is skipped; a
+    missing ledger or adjudicator, a calibration that does not allow
+    adjudication (K4's switches), or a missing task tree or canonical-slug list
+    skips the cycle naming what is missing. With ``config.enabled`` false every
+    would-be write is recorded as ``dry_run`` instead.
     """
     stats = auto_consolidation_initial_stats()
     try:
@@ -196,6 +237,7 @@ async def run_auto_consolidation(
             run_id=run_id,
             config=config,
             active_tasks=active_tasks,
+            adjudicator=adjudicator,
             stats=stats,
             now=now or datetime.now(UTC),
         )
@@ -213,24 +255,25 @@ async def _run(
     run_id: str,
     config: ConsolidationAutoConfig,
     active_tasks: list[dict[str, Any]] | None,
+    adjudicator: AdjudicatorWiring | None,
     stats: dict[str, Any],
     now: datetime,
 ) -> None:
+    wiring = adjudicator if adjudicator is not None else wiring_from_config(memory_service)
+    stats['auto_consolidation_adjudicator_identity'] = None if wiring is None else wiring.identity
     if project_id not in config.enabled_projects:
         stats['auto_consolidations_skipped_project'] = 1
+        _publish_switches(stats, resolve_switches(staged=False, enabled=config.enabled, calibration=None))
         return
     ledger = getattr(memory_service, 'recon_ledger', None)
     if ledger is None:
-        stats['auto_consolidation_skipped_unavailable'] = 'ledger'
+        _skip(stats, UnavailableReason.ledger)
         return
-    if active_tasks is None:
-        stats['auto_consolidation_skipped_unavailable'] = 'task_tree'
+    if wiring is None:
+        _skip(stats, UnavailableReason.adjudicator_settings)
         return
-    slugs = await read_canonical_slugs(memory_service, project_id)
-    if slugs is None:
-        stats['auto_consolidation_skipped_unavailable'] = 'canonical_slugs'
-        return
-
+    calibration = await _calibrate(ledger, wiring, config=config, now=now)
+    switches = resolve_switches(staged=True, enabled=config.enabled, calibration=calibration)
     cycle = _Cycle(
         memory_service=memory_service,
         taskmaster=taskmaster,
@@ -242,9 +285,101 @@ async def _run(
         config=config,
         now=now,
         stats=stats,
-        open_gates=_open_gate_topics(active_tasks),
-        canonical_slugs=slugs,
+        wiring=wiring,
+        mode=switches.mode,
+        calibration=calibration.record,
     )
+    _record_calibration(cycle, calibration)
+    _publish_switches(stats, switches)
+    if not switches.adjudicates:
+        return
+    if active_tasks is None:
+        _skip(stats, UnavailableReason.task_tree)
+        return
+    slugs = await read_canonical_slugs(memory_service, project_id)
+    if slugs is None:
+        _skip(stats, UnavailableReason.canonical_slugs)
+        return
+    await _walk(
+        dataclasses.replace(cycle, open_gates=_open_gate_topics(active_tasks), canonical_slugs=slugs),
+    )
+
+
+def wiring_from_config(memory_service: Any) -> AdjudicatorWiring | None:
+    """The production adjudicator over ``memory_service.config``; None when it cannot be built."""
+    config = getattr(memory_service, 'config', None)
+    if not isinstance(config, FusedMemoryConfig):
+        logger.warning(
+            'auto_consolidation: the memory service config is a %s, not a FusedMemoryConfig; '
+            'no adjudicator',
+            type(config).__name__,
+        )
+        return None
+    try:
+        return AdjudicatorWiring.from_config(config)
+    except Exception:
+        logger.exception('auto_consolidation: building the adjudicator from the config failed')
+        return None
+
+
+def _skip(stats: dict[str, Any], reason: UnavailableReason) -> None:
+    stats['auto_consolidation_skipped_unavailable'] = reason.value
+
+
+def _publish_switches(stats: dict[str, Any], switches: Switches) -> None:
+    stats['auto_consolidation_mode'] = switches.mode.value
+    if switches.skip is not None:
+        _skip(stats, switches.skip)
+
+
+async def _calibrate(
+    ledger: Any, wiring: AdjudicatorWiring, *, config: ConsolidationAutoConfig, now: datetime,
+) -> CalibrationResult:
+    """K5's step for this cycle, awaited inline; a run it starts is scored before it returns."""
+    return await run_calibration(
+        ledger=ledger,
+        settings=wiring.settings,
+        model_call=wiring.model_call,
+        claim_check=functools.partial(claim_problems, limits=ProposalLimits.from_config(config)),
+        now=now,
+        eval_set_path=wiring.eval_set_path,
+        wall_time_limit_s=wiring.calibration_wall_time_s,
+        retry_delay_s=wiring.calibration_retry_delay_s,
+    )
+
+
+def _record_calibration(cycle: _Cycle, calibration: CalibrationResult) -> None:
+    """The state of a run that ended this cycle, and the one filing of what it found."""
+    if calibration.ran and calibration.state is not None:
+        cycle.stats['auto_consolidation_calibration'] = calibration.state.value
+    if calibration.finding is None:
+        return
+    identity = cycle.wiring.identity
+    state = 'none' if calibration.state is None else calibration.state.value
+    _escalate(
+        cycle,
+        category=REFUSED_CATEGORY,
+        severity='blocking',
+        finding=calibration.finding.value,
+        affected=[identity],
+        summary=(
+            f'{calibration.finding.value}: adjudicator {identity[:12]} '
+            f'({cycle.wiring.settings.model}), calibration {state}'
+        ),
+        detail='\n'.join([
+            f'project_id: {cycle.project_id}',
+            f'executor_run_id: {cycle.run_id}',
+            f'adjudicator_identity: {identity}',
+            f'calibration_state: {state}',
+            f'failed_bounds: {", ".join(calibration.failed_bounds) or "none"}',
+            *([f'detail: {calibration.detail}'] if calibration.detail else []),
+        ]),
+    )
+
+
+async def _walk(cycle: _Cycle) -> None:
+    """Rank this cycle's proposals and rule on each selected one."""
+    config, stats = cycle.config, cycle.stats
     proposals = await _live_proposals(cycle)
     cap = config.max_auto_per_cycle + config.max_gate_filings_per_cycle
     plan = rank_and_cap(
@@ -298,7 +433,7 @@ async def _run(
             logger.exception(
                 'auto_consolidation: proposal for topic %r failed; row left as it was',
                 proposal.topic,
-                extra={'project_id': project_id, 'run_id': run_id, 'topic': proposal.topic},
+                extra={'project_id': cycle.project_id, 'run_id': cycle.run_id, 'topic': proposal.topic},
             )
 
 

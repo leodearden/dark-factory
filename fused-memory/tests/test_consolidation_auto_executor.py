@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from typing import Final, Literal
 
 import pytest
 import pytest_asyncio
@@ -50,6 +51,7 @@ from fused_memory.reconciliation.consolidation_auto import (
     build_auto_canonical,
     evaluate_auto_predicate,
 )
+from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
 from fused_memory.reconciliation.consolidation_auto_executor import (
     BACKLOG_CATEGORY,
     CANONICAL_SLUG_LIMIT,
@@ -78,7 +80,7 @@ from fused_memory.services.consolidation_ops import RetainArmApplied
 TOPIC = 'auto-topic-alpha'
 EXEC_RUN = 'run-exec'
 #: ``run``'s default: a scripted adjudicator for the service's own config.
-SCRIPTED = 'scripted'
+SCRIPTED: Final = 'scripted'
 
 
 @pytest_asyncio.fixture
@@ -119,7 +121,7 @@ async def run(
     run_id=EXEC_RUN,
     active_tasks=(),
     tmp_root='/tmp/project-root',
-    adjudicator=SCRIPTED,
+    adjudicator: AdjudicatorWiring | Literal['scripted'] | None = SCRIPTED,
     now=NOW,
 ):
     report = _report()
