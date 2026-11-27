@@ -58,6 +58,14 @@ class MemoIndex:
     refusals: Mapping[RefusalKey, MemoEntry]
     reverts: Mapping[str, MemoEntry]
 
+    @classmethod
+    def empty(cls) -> MemoIndex:
+        return cls(
+            adjudications=MappingProxyType({}),
+            refusals=MappingProxyType({}),
+            reverts=MappingProxyType({}),
+        )
+
     def adjudication(self, context_key: str) -> MemoEntry | None:
         return self.adjudications.get(context_key)
 

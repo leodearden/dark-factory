@@ -32,12 +32,14 @@ from fused_memory.reconciliation.consolidation_adjudicator import (
     AdjudicationRequest,
     ClaimCheck,
     Decision,
+    Verdict,
     adjudicate,
     keep_rule_holds,
 )
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     CalibrationRecord,
     CalibrationResult,
+    mark_stale_if_drifted,
     run_calibration,
 )
 from fused_memory.reconciliation.consolidation_auto import (
@@ -61,11 +63,18 @@ from fused_memory.reconciliation.consolidation_auto_adjudication import (
     build_request,
     derive_waivers,
     request_context_key,
+    verdict_from_record,
 )
+from fused_memory.reconciliation.consolidation_auto_attempts import count_attempt, read_attempts
 from fused_memory.reconciliation.consolidation_auto_code_ruling import (
     CodeRuling,
     RulingKind,
     rule_by_code,
+)
+from fused_memory.reconciliation.consolidation_auto_memo import (
+    MemoEntry,
+    MemoIndex,
+    load_memo_index,
 )
 from fused_memory.reconciliation.consolidation_auto_switches import (
     AutoMode,
@@ -91,6 +100,7 @@ from fused_memory.reconciliation.consolidation_proposal import (
     AdjudicationRecord,
     ConsolidationProposal,
     ProposalOutcome,
+    ProposalRef,
     ProposalState,
     from_ledger_record,
     members_key,
@@ -206,6 +216,7 @@ class _Cycle:
     calibration: CalibrationRecord | None
     open_gates: dict[str, str] = field(default_factory=dict)
     canonical_slugs: tuple[str, ...] = ()
+    memo: MemoIndex = field(default_factory=MemoIndex.empty)
     executions: int = 0
     filings: int = 0
 
@@ -335,7 +346,12 @@ async def _run(
         _skip(stats, UnavailableReason.canonical_slugs)
         return
     await _walk(
-        dataclasses.replace(cycle, open_gates=_open_gate_topics(active_tasks), canonical_slugs=slugs),
+        dataclasses.replace(
+            cycle,
+            open_gates=_open_gate_topics(active_tasks),
+            canonical_slugs=slugs,
+            memo=await load_memo_index(ledger, project_id, now=now, memo_days=config.memo_days),
+        ),
     )
 
 
@@ -578,16 +594,34 @@ class _Judged:
 
 
 @dataclass(frozen=True)
+class _Decided:
+    """The adjudicator's verdict on one proposal: from this cycle's call, or reused from a memo."""
+
+    verdict: Verdict
+    adjudication: AdjudicationRecord
+    reused_from: ProposalRef | None = None
+
+    def fields(self) -> dict[str, Any]:
+        return {'adjudication': self.adjudication, 'reused_from': self.reused_from}
+
+
+@dataclass(frozen=True)
 class _Proceed:
     """A ``proceed`` whose kept list held the keep rule (K4 step 5)."""
 
-    kept_ids: tuple[str, ...]
+    decided: _Decided
     waivers: tuple[Waiver, ...]
-    claim: str | None
-    adjudication: AdjudicationRecord
+
+    @property
+    def kept_ids(self) -> tuple[str, ...]:
+        return self.decided.verdict.keep_member_ids
+
+    @property
+    def claim(self) -> str | None:
+        return self.decided.verdict.claim
 
     def fields(self) -> dict[str, Any]:
-        return {'kept_ids': self.kept_ids, 'adjudication': self.adjudication}
+        return {**self.decided.fields(), 'kept_ids': self.kept_ids}
 
 
 @dataclass(frozen=True)
@@ -719,7 +753,7 @@ async def _record_unwritten(
 
 
 async def _adjudicate(cycle: _Cycle, judged: _Judged) -> None:
-    """K4 steps 2 and 3: no call for a write this cycle cannot make, else one call."""
+    """K4 steps 2 and 3: no call for a write this cycle cannot make; a memo; else one call."""
     if cycle.mode is AutoMode.live and cycle.executions >= cycle.config.max_auto_per_cycle:
         cycle.stats['auto_consolidation_unexecuted'] += 1
         return
@@ -735,30 +769,88 @@ async def _adjudicate(cycle: _Cycle, judged: _Judged) -> None:
     )
     if isinstance(request, ReadFailed):
         logger.warning(
-            'auto_consolidation: the %s read for topic %r failed (%s); row left proposed',
+            'auto_consolidation: the %s read for topic %r failed (%s)',
             request.kind.value,
             request.topic,
             request.detail,
             extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
         )
+        await _retry(cycle, judged, FlowReasonCode.unreadable)
         return
-    result = await adjudicate(
-        request,
-        settings=cycle.wiring.settings,
-        model_call=cycle.wiring.model_call,
-        claim_check=_claim_check(cycle.config),
-    )
+    context_key = request_context_key(cycle.wiring.identity, judged.members_key, request)
+    reused = _memo_decision(cycle.memo.adjudication(context_key))
+    if reused is not None:
+        cycle.stats['auto_consolidation_memo_hits'] += 1
+        await _apply_verdict(cycle, judged, reused)
+        return
+    attempts = await read_attempts(cycle.ledger, cycle.project_id, judged.members_key, now=cycle.now)
+    if attempts is not None and attempts.exhausted:
+        await _record_exhausted(cycle, judged, attempts.code)
+        return
+    decided = await _call(cycle, judged, request, context_key)
+    if decided is None:
+        await _retry(cycle, judged, FlowReasonCode.adjudicator_failed)
+        return
+    await _apply_verdict(cycle, judged, decided)
+
+
+def _memo_decision(entry: MemoEntry | None) -> _Decided | None:
+    """An original decision's verdict, reused; None when there is none or it no longer parses."""
+    if entry is None or entry.outcome.adjudication is None:
+        return None
+    verdict = verdict_from_record(entry.outcome.adjudication, entry.outcome.kept_ids)
+    if verdict is None:
+        return None
+    return _Decided(verdict=verdict, adjudication=entry.outcome.adjudication, reused_from=entry.ref)
+
+
+async def _call(
+    cycle: _Cycle, judged: _Judged, request: AdjudicationRequest, context_key: str,
+) -> _Decided | None:
+    """The one adjudicator call; None when it failed, whatever raised (flow decision 5)."""
+    topic = judged.proposal.topic
+    try:
+        result = await adjudicate(
+            request,
+            settings=cycle.wiring.settings,
+            model_call=cycle.wiring.model_call,
+            claim_check=_claim_check(cycle.config),
+        )
+    except Exception:
+        logger.exception(
+            'auto_consolidation: the adjudicator call for topic %r raised',
+            topic,
+            extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
+        )
+        cycle.stats['auto_consolidation_adjudicator_failures'] += 1
+        return None
     _count_call(cycle, result)
+    if result.meta is not None and cycle.calibration is not None:
+        await mark_stale_if_drifted(
+            cycle.ledger, cycle.calibration, result.meta.resolved_model, now=cycle.now,
+        )
     if isinstance(result, AdjudicationFailure):
         logger.warning(
-            'auto_consolidation: the adjudicator failed for topic %r (%s: %s); row left proposed',
-            proposal.topic,
+            'auto_consolidation: the adjudicator failed for topic %r (%s: %s)',
+            topic,
             result.kind.value,
             result.detail,
             extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
         )
-        return
-    await _apply_verdict(cycle, judged, request, result)
+        return None
+    verdict = result.verdict
+    return _Decided(
+        verdict=verdict,
+        adjudication=adjudication_record(
+            request,
+            verdict,
+            result.meta,
+            members=judged.facts.members,
+            waivers=derive_waivers(judged.ruling.hazards, verdict),
+            context_key=context_key,
+            field_chars=cycle.wiring.settings.field_chars,
+        ),
+    )
 
 
 def _count_call(cycle: _Cycle, result: Adjudication | AdjudicationFailure) -> None:
@@ -773,30 +865,34 @@ def _count_call(cycle: _Cycle, result: Adjudication | AdjudicationFailure) -> No
         stats['auto_consolidation_adjudication_cost_usd'] += result.meta.cost_usd
 
 
-async def _apply_verdict(
-    cycle: _Cycle, judged: _Judged, request: AdjudicationRequest, result: Adjudication,
-) -> None:
-    """K4 steps 4 and 5: a drop or unresolved ends the proposal; a proceed must hold the keep rule."""
-    verdict = result.verdict
-    waivers = derive_waivers(judged.ruling.hazards, verdict)
-    adjudication = adjudication_record(
-        request,
-        verdict,
-        result.meta,
-        members=judged.facts.members,
-        waivers=waivers,
-        context_key=request_context_key(cycle.wiring.identity, judged.members_key, request),
-        field_chars=cycle.wiring.settings.field_chars,
+async def _retry(cycle: _Cycle, judged: _Judged, code: FlowReasonCode) -> None:
+    """K4's bounded retry: count the attempt, and at the limit end the proposal unresolved."""
+    attempts = await count_attempt(
+        cycle.ledger, cycle.project_id, judged.members_key, code, now=cycle.now,
     )
+    if attempts is not None and attempts.exhausted:
+        await _record_exhausted(cycle, judged, attempts.code)
+
+
+async def _record_exhausted(cycle: _Cycle, judged: _Judged, code: FlowReasonCode) -> None:
+    await _record_unwritten(
+        cycle, judged, ProposalState.UNRESOLVED, 'auto_consolidation_unresolved',
+        reason_codes=(code.value,),
+    )
+
+
+async def _apply_verdict(cycle: _Cycle, judged: _Judged, decided: _Decided) -> None:
+    """K4 steps 4 and 5: a drop or unresolved ends the proposal; a proceed must hold the keep rule."""
+    verdict = decided.verdict
     if verdict.decision is Decision.drop:
         await _record_unwritten(
-            cycle, judged, ProposalState.DROPPED, 'auto_consolidation_dropped', adjudication=adjudication,
+            cycle, judged, ProposalState.DROPPED, 'auto_consolidation_dropped', **decided.fields(),
         )
         return
     if verdict.decision is Decision.unresolved:
         await _record_unwritten(
             cycle, judged, ProposalState.UNRESOLVED, 'auto_consolidation_unresolved',
-            adjudication=adjudication,
+            **decided.fields(),
         )
         return
     kept = verdict.keep_member_ids
@@ -805,10 +901,10 @@ async def _apply_verdict(
             cycle, judged, ProposalState.DROPPED, 'auto_consolidation_dropped',
             reason_codes=(FlowReasonCode.too_few_kept.value,),
             kept_ids=kept,
-            adjudication=adjudication,
+            **decided.fields(),
         )
         return
-    await _recheck(cycle, judged, _Proceed(kept, waivers, verdict.claim, adjudication))
+    await _recheck(cycle, judged, _Proceed(decided, derive_waivers(judged.ruling.hazards, verdict)))
 
 
 async def _recheck(cycle: _Cycle, judged: _Judged, proceed: _Proceed) -> None:
@@ -834,10 +930,11 @@ async def _recheck(cycle: _Cycle, judged: _Judged, proceed: _Proceed) -> None:
     )
     if any(REASON_CODE_CLASSES[r.code] is ReasonCodeClass.RETRY for r in verdict.reasons):
         logger.warning(
-            'auto_consolidation: the re-read for topic %r did not answer; row left proposed',
+            'auto_consolidation: the re-read for topic %r did not answer',
             topic,
             extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
         )
+        await _retry(cycle, judged, FlowReasonCode.unreadable)
         return
     if verdict.outcome is AutoOutcome.FAIL:
         await _refuse(
