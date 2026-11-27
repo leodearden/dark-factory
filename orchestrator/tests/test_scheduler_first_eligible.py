@@ -7,6 +7,7 @@ session saw.  The wall clock is injected and drives every stamp.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,8 +18,8 @@ import pytest
 from _orch_helpers import HermeticMcpSession
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
-from orchestrator.eligibility_clock import EligibilityClockStore
-from orchestrator.event_store import EventStore
+from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
@@ -57,10 +58,13 @@ class _Rig:
     wall: list[datetime]
     mono: list[float]
     session: _RecordingSession
+    get_tasks: AsyncMock
     get_statuses: AsyncMock
     status_faults: list[Exception]
     # Ids get_tasks leaves out while get_statuses still answers them.
     hidden: set[str]
+    # How many coming task reads fail (get_tasks answers None).
+    failing_task_reads: list[int]
 
     def at(self, hours: float) -> datetime:
         self.wall[0] = T0 + timedelta(hours=hours)
@@ -123,6 +127,7 @@ def _rig(
     task_list: list[dict[str, Any]] = tasks if tasks is not None else []
     status_faults: list[Exception] = []
     hidden: set[str] = set()
+    failing_task_reads = [0]
     scheduler = Scheduler(
         config,
         event_store=EventStore(tmp_path / 'runs.db', run_id=run_id),
@@ -134,6 +139,9 @@ def _rig(
     )
 
     async def get_tasks(*, statuses: Any = None, **_: Any) -> list[dict[str, Any]] | None:
+        if failing_task_reads[0]:
+            failing_task_reads[0] -= 1
+            return None
         wanted = None if statuses is None else set(statuses)
         return [
             dict(t) for t in task_list
@@ -149,12 +157,14 @@ def _rig(
             str(t['id']): t['status'] for t in task_list if ids is None or str(t['id']) in ids
         }, None
 
+    get_tasks_mock = AsyncMock(side_effect=get_tasks)
     get_statuses_mock = AsyncMock(side_effect=get_statuses)
-    scheduler.get_tasks = AsyncMock(side_effect=get_tasks)
+    scheduler.get_tasks = get_tasks_mock
     scheduler.get_statuses = get_statuses_mock
     scheduler.finish_startup()
     return _Rig(
-        scheduler, task_list, wall, mono, session, get_statuses_mock, status_faults, hidden,
+        scheduler, task_list, wall, mono, session, get_tasks_mock, get_statuses_mock,
+        status_faults, hidden, failing_task_reads,
     )
 
 
@@ -414,3 +424,124 @@ async def test_a_stamping_tick_writes_nothing_to_the_task_store(tmp_path: Path) 
     assert rig.anchor('N3') == stamped_at
     assert len(rig.status_reads()) <= 1
     assert rig.write_tools() == set()
+
+
+# ---------------------------------------------------------------------------
+# The one-time seed, before the first tick
+# ---------------------------------------------------------------------------
+
+T_ANCHOR = T0 - timedelta(hours=5)
+T_UPDATED = T0 - timedelta(hours=7)
+T_BLOCKED = T0 - timedelta(hours=9)
+
+
+def _seed_scene(tmp_path: Path) -> list[dict[str, Any]]:
+    """A previous process's anchor for C and dispatch events for D1; the task list."""
+    previous = EligibilityClock(
+        EligibilityClockStore(tmp_path / 'scheduler_eligibility.db'), str(tmp_path),
+    )
+    previous.observe({'C'}, now=T_ANCHOR)
+    # A deploy predating the first-eligible table left the watchdog anchor alone.
+    previous.drop_first_eligible({'C'})
+    earlier_run = EventStore(tmp_path / 'runs.db', run_id='run-before-the-deploy')
+    earlier_run.emit(EventType.task_started, task_id='D1')
+    earlier_run.emit(EventType.lock_acquired, task_id='D1')
+
+    def with_status(task: dict[str, Any], status: str, **extra: Any) -> dict[str, Any]:
+        return {**task, 'status': status, **extra}
+
+    return [
+        _task('C', 'medium', 'free/c.py'),
+        with_status(_task('D1', 'medium', 'free/d1.py'), 'in-progress',
+                    updatedAt=T0.isoformat()),
+        with_status(_task('D2', 'medium', 'free/d2.py'), 'in-progress',
+                    updatedAt=T_UPDATED.isoformat()),
+        with_status(_task('B', 'medium', 'free/b.py'), 'blocked',
+                    updatedAt=T_BLOCKED.isoformat()),
+        with_status(_task('F', 'medium', 'free/f.py'), 'deferred',
+                    updatedAt=T_BLOCKED.isoformat()),
+        _task('P', 'medium', 'free/p.py'),
+    ]
+
+
+def _d1_task_started(tmp_path: Path) -> datetime:
+    store = EventStore(tmp_path / 'runs.db', run_id='run-reader')
+    [row] = store.fetch_events_by_type_all_runs(EventType.task_started, task_id='D1')
+    return datetime.fromisoformat(row['timestamp'])
+
+
+def _seeded(rig: _Rig) -> dict[str, datetime | None]:
+    return {tid: rig.anchor(tid) for tid in ('C', 'D1', 'D2', 'B', 'F', 'P')}
+
+
+def _expected_seed(tmp_path: Path) -> dict[str, datetime | None]:
+    return {
+        'C': T_ANCHOR, 'D1': _d1_task_started(tmp_path), 'D2': T_UPDATED,
+        'B': T_BLOCKED, 'F': None, 'P': None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_seed_stamps_candidates_and_dispatched_tasks_from_their_evidence(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    rig = _rig(tmp_path, tasks=_seed_scene(tmp_path))
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.scheduler'):
+        await rig.scheduler.seed_first_eligible()
+
+    assert _seeded(rig) == _expected_seed(tmp_path)
+    [line] = [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.scheduler' and 'first_eligible seed' in r.getMessage()
+    ]
+    for count in ('eligibility_anchor=1', 'dispatch_event=1', 'updated_at=2'):
+        assert count in line
+
+
+@pytest.mark.asyncio
+async def test_the_first_tick_after_the_seed_moves_no_seeded_stamp(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, tasks=_seed_scene(tmp_path))
+    await rig.scheduler.seed_first_eligible()
+
+    await rig.tick()
+
+    seeded = _seeded(rig)
+    expected = _expected_seed(tmp_path)
+    assert {tid: seeded[tid] for tid in ('C', 'D1', 'D2', 'B')} == {
+        tid: expected[tid] for tid in ('C', 'D1', 'D2', 'B')
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_seed_runs_once_per_project(tmp_path: Path) -> None:
+    wall = [T0]
+    rig = _rig(tmp_path, tasks=_seed_scene(tmp_path), wall=wall)
+    await rig.scheduler.seed_first_eligible()
+    rig.get_tasks.reset_mock()
+    rig.tasks.append({**_task('LATE', 'medium', 'free/late.py'), 'status': 'in-progress',
+                      'updatedAt': T0.isoformat()})
+
+    await rig.scheduler.seed_first_eligible()
+    restarted = _rig(tmp_path, tasks=rig.tasks, wall=wall, run_id='run-restarted')
+    await restarted.scheduler.seed_first_eligible()
+
+    assert rig.get_tasks.await_count == 0
+    assert restarted.get_tasks.await_count == 0
+    assert _seeded(restarted) == _expected_seed(tmp_path)
+    assert restarted.anchor('LATE') is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_task_read_seeds_nothing_and_a_later_start_seeds(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path, tasks=_seed_scene(tmp_path))
+    rig.failing_task_reads[0] = 1
+
+    with pytest.raises(RuntimeError, match='task read failed'):
+        await rig.scheduler.seed_first_eligible()
+
+    assert _seeded(rig) == dict.fromkeys(('C', 'D1', 'D2', 'B', 'F', 'P'))
+    await rig.scheduler.seed_first_eligible()
+    assert _seeded(rig) == _expected_seed(tmp_path)
