@@ -10,7 +10,7 @@ import pytest
 import pytest_asyncio
 from _auto_consolidation_fakes import CATEGORY, NOW, PROJECT_ID, VALID_CLAIM
 
-from fused_memory.reconciliation.consolidation_auto_memo import MemoEntry, load_memo_index
+from fused_memory.reconciliation.consolidation_auto_memo import MemoEntry, MemoIndex, load_memo_index
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     AdjudicationRecord,
@@ -221,6 +221,15 @@ class TestRefusalsAndReverts:
         index = await _index(ledger)
 
         assert index.revert(MEMBERS_KEY) is None
+
+
+class TestEmpty:
+    def test_the_empty_index_finds_nothing(self):
+        memo = MemoIndex.empty()
+
+        assert memo.adjudication('k') is None
+        assert memo.refusal('m', ['mixed_category']) is None
+        assert memo.revert('m') is None
 
 
 class TestUndecodableRows:

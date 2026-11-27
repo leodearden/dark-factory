@@ -16,7 +16,13 @@ from typing import Final, Literal
 
 import pytest
 import pytest_asyncio
-from _adjudicator_doubles import EvalAnswerKey, keep_all_reply, reply_json, verdict_reply
+from _adjudicator_doubles import (
+    EvalAnswerKey,
+    connection_error,
+    keep_all_reply,
+    reply_json,
+    verdict_reply,
+)
 from _auto_consolidation_fakes import (
     CATEGORY,
     NOW,
@@ -55,10 +61,12 @@ from fused_memory.reconciliation.consolidation_auto import (
     UNREADABLE,
     AutoOutcome,
     AutoProposal,
+    FlowReasonCode,
     build_auto_canonical,
     evaluate_auto_predicate,
 )
 from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
+from fused_memory.reconciliation.consolidation_auto_attempts import read_attempts
 from fused_memory.reconciliation.consolidation_auto_executor import (
     BACKLOG_CATEGORY,
     CANONICAL_SLUG_LIMIT,
@@ -76,6 +84,7 @@ from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     ProposalOutcome,
+    ProposalRef,
     ProposalState,
     adjudicator_calibration_key,
     content_sha256,
@@ -1050,6 +1059,190 @@ class TestStaleFacts:
         assert _outcome(row).reason_codes == ('member_not_found',)
         assert svc.write_awaits() == (0, 0, 0, 0)
         assert svc.canonical_ids() == []
+
+#: A second wording of the same cluster, under another topic.
+OTHER_TOPIC = 'auto-topic-beta'
+OTHER_CLAIM = 'The same duplicate cluster keeps coming back under a fresh topic name'
+
+
+async def _attempts(ledger, members, svc_records):
+    return await read_attempts(ledger, PROJECT_ID, members_key(members, svc_records), now=NOW)
+
+
+class TestAdjudicatorMemo:
+    """K4 "Memo": an original decision is reused for the same members, not asked again."""
+
+    @pytest.mark.asyncio
+    async def test_an_unresolved_cluster_reproposed_elsewhere_reuses_the_decision(
+        self, svc, ledger, queue,
+    ):
+        """A10."""
+        members = svc.seed_many(3)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        wiring = _wiring(svc, verdict_reply(Decision.unresolved))
+        await run(svc, queue=queue, adjudicator=wiring)
+        await propose(
+            ledger, topic=OTHER_TOPIC, member_ids=members, claim=OTHER_CLAIM, run_id='run-p2',
+        )
+
+        report = await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-2')
+
+        assert len(requests_of(wiring)) == 1
+        row = await _row(ledger, topic=OTHER_TOPIC, run_id='run-p2')
+        assert row.state == 'unresolved'
+        assert _outcome(row).reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
+        assert report.stats['auto_consolidation_memo_hits'] == 1
+        assert report.stats['auto_consolidation_adjudications'] == 0
+        assert report.stats['auto_consolidation_adjudication_cost_usd'] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_proceed_executes_once_writes_are_on_with_no_second_call(
+        self, ledger, queue,
+    ):
+        svc = FakeMemoryService(ledger, consolidation_auto=enabled_config(enabled=False))
+        members = svc.seed_many(3)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        wiring = _wiring(svc)
+        await run(svc, queue=queue, adjudicator=wiring)
+        assert (await _row(ledger)).state == 'dry_run'
+        svc.config.consolidation_auto.enabled = True
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p2')
+
+        await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-2')
+
+        assert len(requests_of(wiring)) == 1
+        row = await _row(ledger, run_id='run-p2')
+        assert row.state == 'addressed'
+        assert _outcome(row).reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
+        for member in members:
+            assert svc.metadata_of(member)['topic'] == TOPIC
+
+
+class TestBoundedRetry:
+    """K4 "Bounded retry", A12's attempt row."""
+
+    @pytest.mark.asyncio
+    async def test_three_failed_calls_end_unresolved_and_a_fourth_proposal_calls_nothing(
+        self, svc, ledger, queue,
+    ):
+        members = svc.seed_many(3)
+        read = {m: svc.snapshot(m) for m in members}
+        wiring = _wiring(svc, connection_error())
+        states = []
+        for n in (1, 2, 3):
+            await propose(ledger, topic=TOPIC, member_ids=members, run_id=f'run-p{n}')
+
+            report = await run(svc, queue=queue, adjudicator=wiring, run_id=f'run-exec-{n}')
+
+            attempts = await _attempts(ledger, members, read)
+            assert attempts is not None
+            assert attempts.count == n
+            assert report.stats['auto_consolidation_adjudicator_failures'] == 1
+            states.append((await _row(ledger, run_id=f'run-p{n}')).state)
+        assert states == ['proposed', 'proposed', 'unresolved']
+        assert _outcome(await _row(ledger, run_id='run-p3')).reason_codes == ('adjudicator_failed',)
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p4')
+
+        await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-4')
+
+        assert len(requests_of(wiring)) == 3
+        fourth = await _row(ledger, run_id='run-p4')
+        assert fourth.state == 'unresolved'
+        assert _outcome(fourth).reason_codes == ('adjudicator_failed',)
+        assert svc.write_awaits() == (0, 0, 0, 0)
+
+    @pytest.mark.asyncio
+    async def test_a_model_call_raising_counts_as_one_failure(self, svc, ledger, queue):
+        members = svc.seed_many(3)
+        read = {m: svc.snapshot(m) for m in members}
+        await propose(ledger, topic=TOPIC, member_ids=members)
+
+        report = await run(svc, queue=queue, adjudicator=_wiring(svc, RuntimeError('sdk bug')))
+
+        assert (await _row(ledger)).state == 'proposed'
+        attempts = await _attempts(ledger, members, read)
+        assert attempts is not None
+        assert (attempts.count, attempts.code) == (1, FlowReasonCode.adjudicator_failed)
+        assert report.stats['auto_consolidation_adjudicator_failures'] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_incumbent_read_counts_as_unreadable(self, svc, ledger, queue):
+        canonical = svc.seed(topic=TOPIC, canonical=True)
+        svc.read_errors[canonical] = TimeoutError('read timed out')
+        members = svc.seed_many(3)
+        read = {m: svc.snapshot(m) for m in members}
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        wiring = _wiring(svc)
+
+        await run(svc, queue=queue, adjudicator=wiring)
+
+        assert requests_of(wiring) == []
+        assert (await _row(ledger)).state == 'proposed'
+        attempts = await _attempts(ledger, members, read)
+        assert attempts is not None
+        assert (attempts.count, attempts.code) == (1, FlowReasonCode.unreadable)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_excluded_canonical_read_counts_as_unreadable(
+        self, svc, ledger, queue,
+    ):
+        other = svc.seed(topic=ELSEWHERE_TOPIC, canonical=True)
+        svc.read_errors[other] = TimeoutError('read timed out')
+        members = [*svc.seed_many(2), svc.seed(topic=ELSEWHERE_TOPIC)]
+        read = {m: svc.snapshot(m) for m in members}
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        wiring = _wiring(svc)
+
+        await run(svc, queue=queue, adjudicator=wiring)
+
+        assert requests_of(wiring) == []
+        attempts = await _attempts(ledger, members, read)
+        assert attempts is not None
+        assert (attempts.count, attempts.code) == (1, FlowReasonCode.unreadable)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_re_read_after_the_call_counts_as_unreadable(
+        self, svc, ledger, queue,
+    ):
+        members = svc.seed_many(3)
+        read = {m: svc.snapshot(m) for m in members}
+        await propose(ledger, topic=TOPIC, member_ids=members)
+
+        def answer(request):
+            svc.read_errors[members[0]] = TimeoutError('read timed out')
+            return keep_shown_reply(request)
+
+        await run(svc, queue=queue, adjudicator=_wiring(svc, answer))
+
+        assert (await _row(ledger)).state == 'proposed'
+        attempts = await _attempts(ledger, members, read)
+        assert attempts is not None
+        assert (attempts.count, attempts.code) == (1, FlowReasonCode.unreadable)
+        assert svc.write_awaits() == (0, 0, 0, 0)
+
+
+class TestDrift:
+    """K5 "Drift", called by the executor (flow decision 10)."""
+
+    @pytest.mark.asyncio
+    async def test_a_reply_from_another_model_marks_the_pass_stale_and_still_counts(
+        self, svc, ledger, queue,
+    ):
+        await propose(ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+
+        def answer(request):
+            return verdict_reply(
+                Decision.proceed, shown_member_ids(request), resolved_model='gpt-6.1-sol-2027-01-01',
+            )
+
+        wiring = _wiring(svc, answer)
+
+        await run(svc, queue=queue, adjudicator=wiring)
+
+        assert (await _row(ledger)).state == 'addressed'
+        calibration = await ledger.get_by_identity(**adjudicator_calibration_key(wiring.identity))
+        assert calibration is not None
+        assert calibration.state == 'stale'
 
 
 class TestClosureFailure:
