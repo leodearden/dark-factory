@@ -72,6 +72,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
 from fused_memory.reconciliation.consolidation_auto_executor import (
     auto_consolidation_initial_stats,
 )
+from fused_memory.reconciliation.consolidation_auto_switches import AutoMode
 from fused_memory.reconciliation.live_workflow_section import NO_PER_TASK_SIGNAL_TOKEN
 from fused_memory.reconciliation.preservation_specimen_guard import (
     CANDIDATE_TASK_IDS_STAT,
@@ -2405,8 +2406,9 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'unlanded_path_check_flags_emitted': 0,
             # The auto-consolidation post-step's keys (task 5240). This bare
             # AsyncMock memory's enabled_projects contains nothing, so the
-            # post-step stops at its project gate.
+            # post-step stops at its project gate and publishes that mode.
             **auto_consolidation_initial_stats(),
+            'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
             # THIRTEEN keys from the two stale-edge sweeps, not the four this
             # task added (task 4386).  The count is what needs explaining: the
@@ -2632,8 +2634,9 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'unlanded_path_check_flags_emitted': 0,
             # The auto-consolidation post-step's keys (task 5240). This bare
             # AsyncMock memory's enabled_projects contains nothing, so the
-            # post-step stops at its project gate.
+            # post-step stops at its project gate and publishes that mode.
             **auto_consolidation_initial_stats(),
+            'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
             # THIRTEEN keys from the two stale-edge sweeps, not the four this
             # task added (task 4386).  The count is what needs explaining: the
