@@ -24,6 +24,7 @@ from orchestrator.scheduler import Scheduler
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
 HOUR = 3600.0
+READ_TOOLS = frozenset({'get_tasks', 'get_statuses', 'get_task', 'get_external_statuses'})
 
 pytestmark = pytest.mark.usefixtures('forbid_live_mcp')
 
@@ -86,6 +87,20 @@ class _Rig:
     def finish(self, task_id: str, status: str = 'done') -> None:
         self.scheduler.release(task_id)
         self.set_status(task_id, status)
+
+    def status_reads(self) -> list[list[str]]:
+        """The ids of every awaited ``get_statuses`` read since the last ``forget_reads``."""
+        return [
+            list(call.args[0] if call.args else call.kwargs['ids'])
+            for call in self.get_statuses.await_args_list
+        ]
+
+    def forget_reads(self) -> None:
+        self.get_statuses.reset_mock()
+        self.session.tool_names.clear()
+
+    def write_tools(self) -> set[str]:
+        return set(self.session.tool_names) - READ_TOOLS
 
 
 def _rig(
@@ -223,3 +238,179 @@ async def test_a_task_no_tick_ranked_has_no_anchor(tmp_path: Path) -> None:
 
     assert rig.anchor('A') == T0
     assert rig.anchor('ghost') is None
+
+
+# ---------------------------------------------------------------------------
+# Row 10 and A2: a stamp is dropped only on a live done/cancelled answer
+# ---------------------------------------------------------------------------
+
+
+def _keeper() -> dict[str, Any]:
+    """Keeps the active fetch non-empty, so every tick runs its phases; never a candidate."""
+    task = _task('K', 'low', 'free/k.py')
+    task['status'] = 'deferred'
+    return task
+
+
+async def _stamped_and_running(tmp_path: Path, wall: list[datetime] | None = None) -> _Rig:
+    rig = _rig(tmp_path, tasks=[_keeper(), _task('T', 'medium', 'free/t.py')], wall=wall)
+    assert await rig.tick() == 'T'
+    assert rig.anchor('T') == T0
+    return rig
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['done', 'cancelled'])
+async def test_a_finished_task_loses_its_stamp_after_one_status_read(
+    tmp_path: Path, status: str,
+) -> None:
+    wall = [T0]
+    rig = await _stamped_and_running(tmp_path, wall)
+    rig.finish('T', status)
+    rig.forget_reads()
+
+    rig.at(1)
+    await rig.tick()
+
+    assert rig.status_reads() == [['T']]
+    assert rig.anchor('T') is None
+    assert _rig(tmp_path, tasks=rig.tasks, wall=wall).anchor('T') is None
+
+    rig.forget_reads()
+    rig.at(2)
+    await rig.tick()
+    assert rig.status_reads() == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_status_read_keeps_the_stamp_and_the_next_tick_retries(
+    tmp_path: Path,
+) -> None:
+    rig = await _stamped_and_running(tmp_path)
+    rig.finish('T')
+    rig.status_faults.append(RuntimeError('fused-memory unreachable'))
+    rig.forget_reads()
+
+    rig.at(1)
+    await rig.tick()
+    assert rig.status_reads() == [['T']]
+    assert rig.anchor('T') == T0
+
+    rig.at(2)
+    await rig.tick()
+    assert rig.status_reads() == [['T'], ['T']]
+    assert rig.anchor('T') is None
+
+
+@pytest.mark.asyncio
+async def test_an_id_the_store_no_longer_knows_keeps_its_stamp(tmp_path: Path) -> None:
+    rig = await _stamped_and_running(tmp_path)
+    rig.scheduler.release('T')
+    rig.tasks.remove(rig.find('T'))
+    rig.forget_reads()
+
+    rig.at(1)
+    await rig.tick()
+
+    assert rig.status_reads() == [['T']]
+    assert rig.anchor('T') == T0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['deferred', 'infra-hold'])
+async def test_a_live_non_terminal_answer_keeps_the_stamp(tmp_path: Path, status: str) -> None:
+    rig = await _stamped_and_running(tmp_path)
+    rig.finish('T', status)
+    rig.hidden.add('T')
+    rig.forget_reads()
+
+    rig.at(1)
+    await rig.tick()
+
+    assert rig.status_reads() == [['T']]
+    assert rig.anchor('T') == T0
+
+
+@pytest.mark.asyncio
+async def test_a_task_back_in_the_fetch_keeps_its_original_stamp(tmp_path: Path) -> None:
+    rig = await _stamped_and_running(tmp_path)
+    rig.finish('T', 'pending')
+    rig.hidden.add('T')
+
+    rig.at(1)
+    await rig.tick()
+    assert rig.anchor('T') == T0
+
+    rig.hidden.discard('T')
+    rig.at(2)
+    await rig.tick()
+    assert rig.anchor('T') == T0
+
+
+@pytest.mark.asyncio
+async def test_no_status_read_while_every_stamped_task_is_in_the_fetch(tmp_path: Path) -> None:
+    rig = await _stamped_and_running(tmp_path)
+    rig.forget_reads()
+
+    for hours in (1, 2):
+        rig.at(hours)
+        await rig.tick()
+
+    assert rig.status_reads() == []
+    assert rig.anchor('T') == T0
+
+
+@pytest.mark.asyncio
+async def test_a_task_returned_after_a_tick_saw_it_cancelled_ages_from_its_next_candidacy(
+    tmp_path: Path,
+) -> None:
+    rig = await _stamped_and_running(tmp_path)
+    rig.finish('T', 'cancelled')
+    rig.at(1)
+    await rig.tick()
+
+    returned_at = rig.at(2)
+    rig.set_status('T', 'pending')
+    await rig.tick()
+
+    assert rig.anchor('T') == returned_at
+
+
+@pytest.mark.asyncio
+async def test_a_task_cancelled_and_returned_between_ticks_keeps_its_stamp(
+    tmp_path: Path,
+) -> None:
+    rig = await _stamped_and_running(tmp_path)
+    rig.finish('T', 'cancelled')
+    rig.set_status('T', 'pending')
+
+    rig.at(2)
+    await rig.tick()
+
+    assert rig.anchor('T') == T0
+
+
+@pytest.mark.asyncio
+async def test_a_stamping_tick_writes_nothing_to_the_task_store(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, tasks=[_task('0', 'critical', 'hot/a.py'), _task('X', 'low', 'hot/a.py')])
+    assert await rig.tick() == '0'
+    rig.tasks.extend([_task('N1', 'medium', 'hot/a.py'), _task('N2', 'low', 'hot/a.py')])
+    rig.forget_reads()
+
+    stamped_at = rig.at(1)
+    assert await rig.tick() is None
+
+    assert (rig.anchor('N1'), rig.anchor('N2')) == (stamped_at, stamped_at)
+    assert rig.write_tools() == set()
+    assert rig.status_reads() == []
+
+    rig.set_status('X', 'done')
+    rig.tasks.append(_task('N3', 'low', 'hot/a.py'))
+    rig.forget_reads()
+
+    stamped_at = rig.at(2)
+    assert await rig.tick() is None
+
+    assert rig.anchor('N3') == stamped_at
+    assert len(rig.status_reads()) <= 1
+    assert rig.write_tools() == set()
