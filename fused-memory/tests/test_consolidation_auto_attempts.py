@@ -102,16 +102,18 @@ class TestCounting:
         assert attempts == Attempts(count=1, code=FAILED, exhausted=False)
 
     @pytest.mark.asyncio
-    async def test_a_lost_compare_and_set_is_not_an_increment(self, ledger, caplog):
-        class _Racing:
-            async def get_by_identity(self, **key):
-                return await ledger.get_by_identity(**key)
-
+    async def test_a_lost_compare_and_set_is_not_an_increment(self, ledger, tmp_path, caplog):
+        class _Racing(ReconLedgerStore):
             async def upsert_if_state(self, record, *, existing_state):
                 return False
 
-        with caplog.at_level(logging.WARNING):
-            attempts = await count_attempt(_Racing(), PROJECT_ID, MEMBERS_KEY, FAILED, now=NOW)
+        racing = _Racing(tmp_path / 'reconciliation.db')
+        await racing.initialize()
+        try:
+            with caplog.at_level(logging.WARNING):
+                attempts = await count_attempt(racing, PROJECT_ID, MEMBERS_KEY, FAILED, now=NOW)
+        finally:
+            await racing.close()
 
         assert attempts is None
         assert await _stored(ledger) is None
