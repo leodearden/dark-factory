@@ -76,10 +76,14 @@ from fused_memory.reconciliation.consolidation_auto_memo import (
     load_memo_index,
 )
 from fused_memory.reconciliation.consolidation_auto_switches import (
+    OUTAGE_CYCLES,
     AutoMode,
     Switches,
     UnavailableReason,
+    adjudicator_unreachable,
+    read_previous_stage1_stats,
     resolve_switches,
+    tried_without_verdict,
 )
 from fused_memory.reconciliation.consolidation_flood_control import (
     FloodCandidate,
@@ -489,6 +493,50 @@ async def _walk(cycle: _Cycle) -> None:
                 proposal.topic,
                 extra={'project_id': cycle.project_id, 'run_id': cycle.run_id, 'topic': proposal.topic},
             )
+    await _report_outage(cycle)
+
+
+async def _report_outage(cycle: _Cycle) -> None:
+    """K4 "Outage": one ``blocking`` record once :data:`OUTAGE_CYCLES` Stage 1 cycles got no verdict.
+
+    Read only when this cycle tried and got none. This cycle's own summary is
+    written after the executor returns, so its stats are appended to the
+    persisted ones rather than read back.
+    """
+    if not tried_without_verdict(cycle.stats):
+        return
+    try:
+        previous = await read_previous_stage1_stats(
+            cycle.ledger, cycle.project_id, OUTAGE_CYCLES - 1,
+        )
+    except Exception:
+        logger.warning(
+            'auto_consolidation: the previous Stage 1 summaries could not be read',
+            exc_info=True,
+            extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
+        )
+        return
+    if not adjudicator_unreachable([*previous, cycle.stats]):
+        return
+    identity = cycle.wiring.identity
+    finding = ExecutorFinding.ADJUDICATOR_UNREACHABLE
+    _escalate(
+        cycle,
+        category=REFUSED_CATEGORY,
+        severity='blocking',
+        finding=finding,
+        affected=[cycle.project_id],
+        summary=(
+            f'{cycle.project_id}: {finding}: adjudicator {identity[:12]} '
+            f'({cycle.wiring.settings.model}) gave no verdict in {OUTAGE_CYCLES} Stage 1 cycles'
+        ),
+        detail='\n'.join([
+            f'project_id: {cycle.project_id}',
+            f'executor_run_id: {cycle.run_id}',
+            f'adjudicator_identity: {identity}',
+            f'adjudicator_failures_this_cycle: {cycle.stats["auto_consolidation_adjudicator_failures"]}',
+        ]),
+    )
 
 
 async def read_canonical_slugs(memory_service: Any, project_id: str) -> tuple[str, ...] | None:
