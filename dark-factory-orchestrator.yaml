@@ -1357,11 +1357,10 @@ effort:
 
 # Model routing (Leo ruling D6, 2026-09-10; applied 2026-09-12). Admits Fable for exactly
 # one role: the merger (via models.merger above). Since Leo's 2026-11-17 ruling the merger
-# runs on claude-fable-5-2; claude-fable-5-1 stays admitted for rollback. No steward rule
-# is in the list below. The reviewer stays opus: the D5 campaign's
-# pre-registered paired three-repeat F1 rule FAILED for Fable (Δ +0.028 / -0.062 /
-# -0.052); task 5438 reruns it on the D2 briefing. The architect and implementer are
-# out of scope by ruling.
+# runs on claude-fable-5-2; claude-fable-5-1 stays admitted for rollback. The reviewer
+# stays opus: the D5 campaign's pre-registered paired three-repeat F1 rule FAILED for
+# Fable (Δ +0.028 / -0.062 / -0.052); task 5438 reruns it on the D2 briefing. The
+# architect and implementer are out of scope by ruling.
 #
 # DELIBERATE DEVIATION from P4-06's "ladder top = fable": the ladder is left at
 # [haiku, sonnet, opus] because the shipped `retry-tier-up` rule bumps implementer,
@@ -1369,8 +1368,9 @@ effort:
 # excluded roles' retries to fable. Absolute model strings are used instead.
 #
 # A project-level `rules:` list REPLACES the fleet default list (config._deep_merge only
-# recurses into dicts), so the four shipped rules from orchestrator/defaults.yaml are
-# restated verbatim here; keep them in step with that file.
+# recurses into dicts), so the pre-experiment-1 rule table from
+# orchestrator/src/orchestrator/defaults.yaml is restated here (dark-factory is out of
+# experiment 1; see the comment above `large-plan-modules-4` there).
 # `usage_cap.scoped_cap_models` (restart-tier) is set below so Fable's cap hits stay
 # scoped once the daemon restarts. Green-tier fields hot-reload.
 routing:
@@ -1425,8 +1425,9 @@ usage_cap:
   accounts_file: "${USAGE_ACCOUNTS_FILE:/home/leo/src/dark-factory/config/usage-accounts.yaml}"
   # Restart-tier (not hot-reloadable): keeps claude-fable-5-1 and claude-fable-5-2 cap hits
   # scoped to that model per account instead of marking the whole account capped (ruling D6,
-  # 2026-09-12; 5-2 added 2026-11-17). The gate matches by exact string, so until the next
-  # restart a Fable cap hit counts against the general scope.
+  # 2026-09-12; 5-2 added 2026-11-17). shared/src/shared/usage_gate.py::scope_for matches
+  # by exact string, so every Fable id that models.* can dispatch must be listed here; an
+  # id added here stays in the general scope until the next restart.
   scoped_cap_models: [claude-fable-5, claude-fable-5-1, claude-fable-5-2]
 
 # Project root (absolute path)
