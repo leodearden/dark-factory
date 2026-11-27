@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, MutableMapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,7 +13,10 @@ import pytest
 from orchestrator.eligibility_clock import (
     EligibilityClock,
     EligibilityClockStore,
+    FirstEligibleAlreadySeeded,
     FirstEligibleRow,
+    SeededStamp,
+    SeedSource,
 )
 
 ROOT = '/proj'
@@ -204,6 +207,202 @@ class TestFirstEligible:
         assert EligibilityClock(EligibilityClockStore(db), ROOT).first_eligible_ids() == (
             frozenset({'OLD', 'NEW'})
         )
+
+
+class _BrokenSeedStore(EligibilityClockStore):
+    def seed_first_eligible(
+        self, project_root: str, stamps: Mapping[str, SeededStamp], *,
+        seeded_at: datetime,
+    ) -> None:
+        raise sqlite3.OperationalError('disk I/O error')
+
+
+def _three_sources() -> dict[str, SeededStamp]:
+    return {
+        'A': SeededStamp(_at(-10), SeedSource.ELIGIBILITY_ANCHOR),
+        'B': SeededStamp(_at(-20), SeedSource.DISPATCH_EVENT),
+        'C': SeededStamp(_at(-30), SeedSource.UPDATED_AT),
+    }
+
+
+class TestSeed:
+    def test_seed_stamps_counts_every_source_and_flips_the_marker(
+        self, tmp_path: Path,
+    ) -> None:
+        clock = EligibilityClock(_store(tmp_path), ROOT)
+        assert clock.first_eligible_seeded is False
+
+        counts = clock.seed(_three_sources(), now=_at(0))
+
+        assert counts == {
+            SeedSource.ELIGIBILITY_ANCHOR: 1,
+            SeedSource.DISPATCH_EVENT: 1,
+            SeedSource.UPDATED_AT: 1,
+        }
+        assert clock.first_eligible_at('A') == _at(-10)
+        assert clock.first_eligible_at('B') == _at(-20)
+        assert clock.first_eligible_at('C') == _at(-30)
+        assert clock.first_eligible_seeded is True
+
+    def test_counts_carry_every_source_even_at_zero(self, tmp_path: Path) -> None:
+        clock = EligibilityClock(_store(tmp_path), ROOT)
+
+        counts = clock.seed(
+            {'A': SeededStamp(_at(-1), SeedSource.UPDATED_AT)}, now=_at(0),
+        )
+
+        assert counts == {
+            SeedSource.ELIGIBILITY_ANCHOR: 0,
+            SeedSource.DISPATCH_EVENT: 0,
+            SeedSource.UPDATED_AT: 1,
+        }
+
+    def test_seeded_rows_are_marked_with_their_source(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        clock = EligibilityClock(store, ROOT)
+        clock.observe({'O'}, now=_at(-1))
+        clock.seed(_three_sources(), now=_at(0))
+
+        assert store.first_eligible_rows(ROOT) == {
+            'A': FirstEligibleRow(_at(-10), SeedSource.ELIGIBILITY_ANCHOR),
+            'B': FirstEligibleRow(_at(-20), SeedSource.DISPATCH_EVENT),
+            'C': FirstEligibleRow(_at(-30), SeedSource.UPDATED_AT),
+            'O': FirstEligibleRow(_at(-1), None),
+        }
+
+    def test_an_observed_stamp_is_kept_uncounted_and_unmarked(
+        self, tmp_path: Path,
+    ) -> None:
+        store = _store(tmp_path)
+        clock = EligibilityClock(store, ROOT)
+        clock.observe({'A'}, now=_at(-1))
+
+        counts = clock.seed(_three_sources(), now=_at(0))
+
+        assert counts[SeedSource.ELIGIBILITY_ANCHOR] == 0
+        assert clock.first_eligible_at('A') == _at(-1)
+        assert store.first_eligible_rows(ROOT)['A'] == FirstEligibleRow(_at(-1), None)
+
+    def test_a_restarted_clock_reads_the_marker_and_the_seeded_stamps(
+        self, tmp_path: Path,
+    ) -> None:
+        EligibilityClock(_store(tmp_path), ROOT).seed(_three_sources(), now=_at(0))
+
+        restarted = EligibilityClock(_store(tmp_path), ROOT)
+
+        assert restarted.first_eligible_seeded is True
+        assert restarted.first_eligible_at('B') == _at(-20)
+        assert _store(tmp_path).seeded_at(ROOT) == _at(0)
+
+    def test_a_second_seed_on_the_same_clock_is_refused(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        clock = EligibilityClock(store, ROOT)
+        clock.seed(_three_sources(), now=_at(0))
+
+        with pytest.raises(FirstEligibleAlreadySeeded) as raised:
+            clock.seed({'D': SeededStamp(_at(-5), SeedSource.UPDATED_AT)}, now=_at(1))
+
+        assert ROOT in str(raised.value)
+        assert _at(0).isoformat() in str(raised.value)
+        assert clock.first_eligible_at('D') is None
+        assert 'D' not in store.first_eligible_rows(ROOT)
+
+    def test_a_second_seed_after_a_restart_is_refused(self, tmp_path: Path) -> None:
+        EligibilityClock(_store(tmp_path), ROOT).seed(_three_sources(), now=_at(0))
+        restarted = EligibilityClock(_store(tmp_path), ROOT)
+
+        with pytest.raises(FirstEligibleAlreadySeeded) as raised:
+            restarted.seed(
+                {'D': SeededStamp(_at(-5), SeedSource.UPDATED_AT)}, now=_at(1),
+            )
+
+        assert ROOT in str(raised.value)
+        assert _at(0).isoformat() in str(raised.value)
+        assert 'D' not in _store(tmp_path).first_eligible_rows(ROOT)
+
+    def test_the_marker_refuses_a_second_writer_the_clock_could_not_see(
+        self, tmp_path: Path,
+    ) -> None:
+        first = EligibilityClock(_store(tmp_path), ROOT)
+        second = EligibilityClock(_store(tmp_path), ROOT)
+        first.seed(_three_sources(), now=_at(0))
+
+        with pytest.raises(FirstEligibleAlreadySeeded) as raised:
+            second.seed(
+                {'D': SeededStamp(_at(-5), SeedSource.UPDATED_AT)}, now=_at(1),
+            )
+
+        assert ROOT in str(raised.value)
+        assert _at(0).isoformat() in str(raised.value)
+        assert second.first_eligible_at('D') is None
+        assert 'D' not in _store(tmp_path).first_eligible_rows(ROOT)
+        assert _store(tmp_path).seeded_at(ROOT) == _at(0)
+
+    def test_a_store_fault_propagates_and_leaves_everything_unseeded(
+        self, tmp_path: Path,
+    ) -> None:
+        db = tmp_path / 'scheduler_eligibility.db'
+        clock = EligibilityClock(_BrokenSeedStore(db), ROOT)
+
+        with pytest.raises(sqlite3.OperationalError):
+            clock.seed(_three_sources(), now=_at(0))
+
+        assert clock.first_eligible_seeded is False
+        assert clock.first_eligible_ids() == frozenset()
+        assert EligibilityClockStore(db).seeded_at(ROOT) is None
+        assert EligibilityClockStore(db).first_eligible_rows(ROOT) == {}
+
+    def test_the_memory_only_clock_seeds_in_memory(self) -> None:
+        clock = EligibilityClock(None, ROOT)
+
+        clock.seed(_three_sources(), now=_at(0))
+
+        assert clock.first_eligible_seeded is True
+        assert clock.first_eligible_at('C') == _at(-30)
+        with pytest.raises(FirstEligibleAlreadySeeded):
+            clock.seed(_three_sources(), now=_at(1))
+
+    def test_a_naive_stamp_is_refused_by_name(self, tmp_path: Path) -> None:
+        clock = EligibilityClock(_store(tmp_path), ROOT)
+
+        with pytest.raises(ValueError, match='NAIVE'):
+            clock.seed(
+                {'NAIVE': SeededStamp(datetime(2026, 1, 1), SeedSource.UPDATED_AT)},
+                now=_at(0),
+            )
+
+        assert clock.first_eligible_seeded is False
+
+    def test_an_unknown_stored_source_loads_as_unseeded_with_a_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = _store(tmp_path)
+        conn = sqlite3.connect(str(store.db_path))
+        with conn:
+            conn.execute(
+                'INSERT INTO first_eligible VALUES (?, ?, ?, ?)',
+                (ROOT, 'X', _at(0).isoformat(), 'bogus'),
+            )
+        conn.close()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.eligibility_clock'):
+            rows = store.first_eligible_rows(ROOT)
+
+        assert rows == {'X': FirstEligibleRow(_at(0), None)}
+        assert sum(r.levelno == logging.WARNING for r in caplog.records) == 1
+
+    def test_anchors_is_a_read_only_view_of_the_watchdog_anchors(
+        self, tmp_path: Path,
+    ) -> None:
+        clock = EligibilityClock(_store(tmp_path), ROOT)
+        clock.observe({'A'}, now=_at(0))
+        clock.forget({'A'})
+        clock.observe({'B'}, now=_at(1))
+
+        anchors = clock.anchors()
+
+        assert dict(anchors) == {'B': _at(1)}
+        assert not isinstance(anchors, MutableMapping)
 
 
 class TestFailOpen:
