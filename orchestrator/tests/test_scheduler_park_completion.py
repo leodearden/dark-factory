@@ -21,6 +21,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
+from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import event_data_for, event_payloads, make_task, make_withheld_task
 from _recording_event_store import _RecordingEventStore
 
@@ -39,7 +40,9 @@ def _scheduler() -> tuple[Scheduler, _RecordingEventStore]:
     config = OrchestratorConfig(max_per_module=1, lock_depth=2)
     config.fairness.skip_threshold = 1
     store = _RecordingEventStore()
-    scheduler = Scheduler(config, event_store=store)  # type: ignore[arg-type]
+    scheduler = Scheduler(
+        config, event_store=store, mcp_session=HermeticMcpSession(),  # type: ignore[arg-type]
+    )
     scheduler.finish_startup()
     return scheduler, store
 

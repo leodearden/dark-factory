@@ -6845,7 +6845,10 @@ class TestOverrideEventEmission:
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
-        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(
+            config, override_store=store, event_store=event_store,  # type: ignore[arg-type]
+            mcp_session=HermeticMcpSession(),
+        )
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 

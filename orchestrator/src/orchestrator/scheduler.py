@@ -4208,6 +4208,26 @@ class Scheduler:
         self._eligibility.forget(gone)
         self._watchdog_state.forget(gone)
 
+    async def _drop_finished_first_eligible(self, ctx: TickContext) -> None:
+        """One status read for the stamped tasks this tick's active fetch left out.
+
+        A stamp is dropped only on a ``done`` or ``cancelled`` answer; a failed
+        read, a missing answer or any other status keeps it.
+        """
+        absent = sorted(self._eligibility.first_eligible_ids() - ctx.tasks_by_id.keys())
+        if not absent:
+            return
+        statuses, err = await self.get_statuses(absent)
+        if err is not None:
+            logger.warning(
+                'first_eligible cleanup: status read for %d stamped task(s) failed '
+                '(%s); keeping their stamps until the next tick', len(absent), err,
+            )
+            return
+        self._eligibility.drop_first_eligible(
+            [tid for tid in absent if statuses.get(tid) in TERMINAL_STATUSES],
+        )
+
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
 
@@ -6233,7 +6253,9 @@ class Scheduler:
         terminal-or-absent ``stale_ids`` sweep: neither has a born-at-L2
         escalation that a transient-absence reset could permanently
         suppress, so narrowing them would only keep their counters alive
-        unnecessarily. Always continues.
+        unnecessarily. It also drops the first-eligible stamp of a task that a
+        live status read shows done or cancelled, and never on absence alone
+        (plans/priority-at-later-gates-prd.md §6.2). Always continues.
         """
         stale_ids: set[str] = set()
         terminal_ids: set[str] = set()
@@ -6254,6 +6276,7 @@ class Scheduler:
                 stale_ids.add(tid_str)
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
+        await self._drop_finished_first_eligible(ctx)
         starvation_non_eligible = {
             tid for tid in self._starvation_escalated
             if ctx.status_map.get(tid) in _STARVATION_NON_ELIGIBLE

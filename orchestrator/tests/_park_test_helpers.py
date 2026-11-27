@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from _orch_helpers import HermeticMcpSession
 from _recording_event_store import _RecordingEventStore
 
 from orchestrator.config import OrchestratorConfig
@@ -67,6 +68,7 @@ def park_world(
         time_source=time_source,
         park_eviction_store=park_eviction_store,
         state_snapshot_path=state_snapshot_path,
+        mcp_session=HermeticMcpSession(),
     )
     scheduler.finish_startup()
     return ParkWorld(scheduler, store, overrides, root)

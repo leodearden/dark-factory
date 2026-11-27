@@ -44,6 +44,7 @@ from unittest.mock import AsyncMock
 
 import _psi_admission_yaml
 import pytest
+from _orch_helpers import HermeticMcpSession
 from _psi_admission_yaml import cpu_arm_cfg
 from shared.psi import PsiSample, read_psi_sample
 
@@ -208,7 +209,10 @@ class _Driver:
         psi_feed: _PsiFeed | None = None,
     ) -> _Driver:
         """Without *psi_feed* the scheduler keeps the reader bound at construction."""
-        scheduler = Scheduler(config, event_store=event_store, time_source=time_source)
+        scheduler = Scheduler(
+            config, event_store=event_store, time_source=time_source,
+            mcp_session=HermeticMcpSession(),
+        )
         scheduler.finish_startup()
         if psi_feed is not None:
             scheduler._read_psi_sample = psi_feed

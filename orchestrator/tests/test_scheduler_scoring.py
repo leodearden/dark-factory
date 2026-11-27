@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _orch_helpers import HermeticMcpSession
 from _scheduler_candidate_fixture import (
     fixture_as_tasks,
     fixture_captured_at,
@@ -280,7 +281,8 @@ def _task(task_id: str, *, priority: str = 'medium', pending_since: str | None =
 
 def _frozen_scheduler(event_store: EventStore | None = None) -> Scheduler:
     scheduler = Scheduler(OrchestratorConfig(max_per_module=1, max_concurrent_tasks=50, scoring=ScoringConfig()),
-                          event_store=event_store, wall_time_source=lambda: NOW)
+                          event_store=event_store, wall_time_source=lambda: NOW,
+                          mcp_session=HermeticMcpSession())
     scheduler.finish_startup()
     return scheduler
 
