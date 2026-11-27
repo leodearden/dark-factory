@@ -1334,7 +1334,11 @@ models:
   # in half the turns (p50 17 vs 24) and half the wall clock (p50 7 min vs 14), with no
   # drop-guard violation and +23% per run ($1.64 vs $1.33 median) on ~18-79 runs/month.
   # Cache read is $0.25/Mtok (measured), so the swap premium is output + cache-create only.
-  merger: claude-fable-5-1
+  # Moved to claude-fable-5-2 (Leo ruling, 2026-11-17): a replay of the same 16 conflicts per
+  # model resolved 15/16 on 5.2 vs 16/16 on 5.1, neither dropped a file; on the 15 both
+  # resolved, 5.2 cost 72% of 5.1 and took 77% of the time. claude-fable-5-1 stays admitted
+  # (routing.allowed_models), so rollback is this one line plus a reload.
+  merger: claude-fable-5-2
 
 # Every role that runs Opus here drops effort max -> xhigh (Leo, 2026-09-24): early
 # reports on the newly released Opus show max burning many times the reasoning tokens
@@ -1351,9 +1355,10 @@ effort:
   merger: high
   deep_reviewer: xhigh
 
-# Model routing (Leo ruling D6, 2026-09-10; applied 2026-09-12). Admits claude-fable-5-1
-# for exactly two roles: the merger (via models.merger above) and the steward on its
-# second attempt (the steward rule below). The reviewer stays opus: the D5 campaign's
+# Model routing (Leo ruling D6, 2026-09-10; applied 2026-09-12). Admits Fable for exactly
+# one role: the merger (via models.merger above). Since Leo's 2026-11-17 ruling the merger
+# runs on claude-fable-5-2; claude-fable-5-1 stays admitted for rollback. No steward rule
+# is in the list below. The reviewer stays opus: the D5 campaign's
 # pre-registered paired three-repeat F1 rule FAILED for Fable (Δ +0.028 / -0.062 /
 # -0.052); task 5438 reruns it on the D2 briefing. The architect and implementer are
 # out of scope by ruling.
@@ -1365,14 +1370,15 @@ effort:
 #
 # A project-level `rules:` list REPLACES the fleet default list (config._deep_merge only
 # recurses into dicts), so the four shipped rules from orchestrator/defaults.yaml are
-# restated verbatim here ahead of the steward rule; keep them in step with that file.
+# restated verbatim here; keep them in step with that file.
 # `usage_cap.scoped_cap_models` (restart-tier) is set below so Fable's cap hits stay
 # scoped once the daemon restarts. Green-tier fields hot-reload.
 routing:
-  allowed_models: [haiku, sonnet, opus, claude-fable-5-1]
+  allowed_models: [haiku, sonnet, opus, claude-fable-5-1, claude-fable-5-2]
   ladder: [haiku, sonnet, opus]
   per_model_daily_ceiling_usd:
     claude-fable-5-1: 150.0
+    claude-fable-5-2: 150.0
   rules:
     - id: large-plan-steps
       match:
@@ -1417,10 +1423,11 @@ watcher_daily_cost_ceiling_usd: 150.0
 usage_cap:
   enabled: true
   accounts_file: "${USAGE_ACCOUNTS_FILE:/home/leo/src/dark-factory/config/usage-accounts.yaml}"
-  # Restart-tier (not hot-reloadable): keeps claude-fable-5-1 cap hits scoped to that
-  # model per account instead of marking the whole account capped (ruling D6, 2026-09-12).
-  # Until the next restart a Fable cap hit counts against the general scope.
-  scoped_cap_models: [claude-fable-5, claude-fable-5-1]
+  # Restart-tier (not hot-reloadable): keeps claude-fable-5-1 and claude-fable-5-2 cap hits
+  # scoped to that model per account instead of marking the whole account capped (ruling D6,
+  # 2026-09-12; 5-2 added 2026-11-17). The gate matches by exact string, so until the next
+  # restart a Fable cap hit counts against the general scope.
+  scoped_cap_models: [claude-fable-5, claude-fable-5-1, claude-fable-5-2]
 
 # Project root (absolute path)
 project_root: "${PROJECT_ROOT:/home/leo/src/dark-factory}"
