@@ -11,12 +11,12 @@ the escalation queue are real.
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Final, Literal
 
 import pytest
 import pytest_asyncio
-from _adjudicator_doubles import EvalAnswerKey, keep_all_reply
+from _adjudicator_doubles import EvalAnswerKey, keep_all_reply, reply_json, verdict_reply
 from _auto_consolidation_fakes import (
     CATEGORY,
     NOW,
@@ -27,12 +27,14 @@ from _auto_consolidation_fakes import (
     FakeTaskBackend,
     answer_eval_cases,
     enabled_config,
+    keep_shown_reply,
     new_id,
     propose,
     requests_of,
     scripted_wiring,
     seed_passed_calibration,
     settings_for,
+    shown_member_ids,
 )
 from _code_writer_links import assert_writes_c5
 from escalation.queue import EscalationQueue
@@ -40,6 +42,11 @@ from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from fused_memory.config.schema import Mem0UpdateConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.reconciliation.consolidation_adjudicator import (
+    INPUT_TEMPLATE,
+    Decision,
+    VerdictReasonCode,
+)
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     EVAL_SET_PATH,
     load_eval_set,
@@ -71,6 +78,8 @@ from fused_memory.reconciliation.consolidation_proposal import (
     ProposalOutcome,
     ProposalState,
     adjudicator_calibration_key,
+    content_sha256,
+    members_key,
     outcome_from_record,
     record_outcome,
 )
@@ -189,6 +198,7 @@ class TestFreshClusterPasses:
             'predicate_version': '1',
             'members_count': 5,
             'at': NOW.isoformat(),
+            'adjudicator_identity': scripted_wiring(config=svc.config.consolidation_auto).identity,
         }
         assert taskmaster.calls == []
         assert queue.get_pending() == []
@@ -690,6 +700,356 @@ class TestExecutionBudget:
         assert states == {'auto-topic-one': 'addressed', 'auto-topic-two': 'proposed'}
         assert report.stats['auto_consolidations'] == 1
         assert report.stats['auto_consolidation_unexecuted'] == 1
+
+#: A banner ``consolidation_auto.py::CORRECTION_BANNER_RE`` matches.
+BANNERED = '[CORRECTION 2026-11-01] The drain runs before the watchdog, not after it.'
+REPLACEMENT_CLAIM = 'The watchdog revives a wedged unit only after the scheduler drains its queue'
+#: A topic sharing no slug token with TOPIC, so no near collision fires.
+ELSEWHERE_TOPIC = 'scheduler-watchdog-drain'
+
+
+def _wiring(svc, answer=None):
+    return scripted_wiring(answer, config=svc.config.consolidation_auto)
+
+
+def _proceed(keep, *, claim=None):
+    return reply_json({
+        'decision': 'proceed', 'keep_member_ids': list(keep), 'claim': claim,
+        'reason_code': 'same_lesson', 'reason': 'scripted',
+    })
+
+
+def _retained_until(days):
+    return NOW + timedelta(days=days)
+
+
+class TestAdjudicatedPass:
+    """plans/consolidation-adjudicator-prd.md A1, K4 steps 3 to 7."""
+
+    @pytest.mark.asyncio
+    async def test_a_clean_pass_makes_one_call_and_records_what_was_shown(
+        self, svc, ledger, queue,
+    ):
+        members = svc.seed_many(3)
+        read = {m: svc.snapshot(m) for m in members}
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        wiring = _wiring(svc)
+        taskmaster = FakeTaskBackend()
+
+        report = await run(svc, queue=queue, taskmaster=taskmaster, adjudicator=wiring)
+
+        assert len(requests_of(wiring)) == 1
+        row = await _row(ledger)
+        assert row.state == 'addressed'
+        outcome = _outcome(row)
+        assert outcome.members_key == members_key(members, read)
+        assert outcome.kept_ids == tuple(members)
+        assert outcome.effective_claim == VALID_CLAIM
+        assert outcome.effective_category == CATEGORY
+        adjudication = outcome.adjudication
+        assert adjudication is not None
+        assert adjudication.decision == 'proceed'
+        assert adjudication.identity == wiring.identity
+        assert len(adjudication.context_key) == 64
+        assert adjudication.cost_usd == pytest.approx(0.003)
+        assert adjudication.latency_s is not None
+        assert [(m.id, m.content_sha256, m.text) for m in adjudication.shown] == [
+            (m, content_sha256(read[m]), read[m]['content']) for m in members
+        ]
+        (canonical_id,) = svc.canonical_ids()
+        stamp = svc.metadata_of(canonical_id)['x_auto_consolidated']
+        assert stamp['adjudicator_identity'] == wiring.identity
+        assert taskmaster.calls == []
+        assert queue.get_pending() == []
+        assert report.stats['auto_consolidation_adjudications'] == 1
+        assert report.stats['auto_consolidation_adjudication_cost_usd'] == pytest.approx(0.003)
+
+    @pytest.mark.asyncio
+    async def test_bannered_members_kept_execute_with_their_waivers(self, svc, ledger, queue):
+        """A2."""
+        bannered = [svc.seed(content=f'{BANNERED} ({n})') for n in range(2)]
+        members = [*bannered, svc.seed()]
+        await propose(ledger, topic=TOPIC, member_ids=members)
+
+        await run(svc, queue=queue)
+
+        row = await _row(ledger)
+        assert row.state == 'addressed'
+        adjudication = _outcome(row).adjudication
+        assert adjudication is not None
+        assert sorted(adjudication.waivers) == sorted(
+            ('member_carries_correction_banner', member) for member in bannered
+        )
+        for member in members:
+            assert svc.metadata_of(member)['topic'] == TOPIC
+
+    @pytest.mark.asyncio
+    async def test_a_bannered_member_left_out_is_neither_waived_nor_tagged(
+        self, svc, ledger, queue,
+    ):
+        """A3."""
+        bannered = svc.seed(content=BANNERED)
+        plain = svc.seed_many(2)
+        await propose(ledger, topic=TOPIC, member_ids=[bannered, *plain])
+
+        await run(svc, queue=queue, adjudicator=_wiring(svc, verdict_reply(Decision.proceed, plain)))
+
+        row = await _row(ledger)
+        assert row.state == 'addressed'
+        outcome = _outcome(row)
+        assert outcome.kept_ids == tuple(plain)
+        assert outcome.tagged_ids == tuple(plain)
+        assert outcome.adjudication is not None
+        assert outcome.adjudication.waivers == ()
+        assert 'topic' not in svc.metadata_of(bannered)
+
+    @pytest.mark.asyncio
+    async def test_keeping_two_of_three_executes_over_the_two(self, svc, ledger, queue):
+        """A5."""
+        members = svc.seed_many(3)
+        kept = members[:2]
+        await propose(ledger, topic=TOPIC, member_ids=members)
+
+        await run(svc, queue=queue, adjudicator=_wiring(svc, verdict_reply(Decision.proceed, kept)))
+
+        row = await _row(ledger)
+        assert row.state == 'addressed', 'the closure must be checked over the kept members'
+        outcome = _outcome(row)
+        assert outcome.tagged_ids == tuple(kept)
+        assert outcome.closure_codes == ()
+        (record,) = svc.system_records
+        assert record['metadata']['x_auto_consolidation']['member_ids'] == kept
+        assert 'topic' not in svc.metadata_of(members[2])
+
+    @pytest.mark.asyncio
+    async def test_a_subset_rescue_below_the_keep_rule_is_dropped(self, svc, ledger, queue):
+        """A4."""
+        members = svc.seed_many(6)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+
+        report = await run(
+            svc, queue=queue, adjudicator=_wiring(svc, verdict_reply(Decision.proceed, members[:3])),
+        )
+
+        row = await _row(ledger)
+        assert row.state == 'dropped'
+        assert _outcome(row).reason_codes == ('too_few_kept',)
+        assert svc.write_awaits() == (0, 0, 0, 0)
+        assert report.stats['auto_consolidation_dropped'] == 1
+
+    @pytest.mark.parametrize(
+        ('decision', 'state', 'stat'),
+        [
+            (Decision.drop, 'dropped', 'auto_consolidation_dropped'),
+            (Decision.unresolved, 'unresolved', 'auto_consolidation_unresolved'),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_drop_or_unresolved_writes_and_files_nothing(
+        self, svc, ledger, queue, decision, state, stat,
+    ):
+        await propose(ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+        taskmaster = FakeTaskBackend()
+
+        report = await run(
+            svc, queue=queue, taskmaster=taskmaster, adjudicator=_wiring(svc, verdict_reply(decision)),
+        )
+
+        row = await _row(ledger)
+        assert row.state == state
+        assert row.expires_at is not None
+        retention = svc.config.consolidation_auto.outcome_retention_days
+        assert datetime.fromisoformat(row.expires_at) == _retained_until(retention)
+        adjudication = _outcome(row).adjudication
+        assert adjudication is not None
+        assert adjudication.decision == decision.value
+        assert svc.write_awaits() == (0, 0, 0, 0)
+        assert queue.get_pending() == []
+        assert taskmaster.calls == []
+        assert report.stats[stat] == 1
+        assert report.stats['auto_consolidation_adjudications'] == 1
+
+
+class TestReplacementClaim:
+    """K4 step 7: a replacement claim is applied on a mint and only suggested on a tag-only."""
+
+    @pytest.mark.asyncio
+    async def test_a_mint_leads_its_canonical_with_the_replacement(self, svc, ledger, queue):
+        members = svc.seed_many(3)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+
+        await run(
+            svc, queue=queue, adjudicator=_wiring(svc, _proceed(members, claim=REPLACEMENT_CLAIM)),
+        )
+
+        (canonical_id,) = svc.canonical_ids()
+        assert svc.records[canonical_id]['content'] == build_auto_canonical(
+            REPLACEMENT_CLAIM, TOPIC, 3, EXEC_RUN,
+        )
+        outcome = _outcome(await _row(ledger))
+        assert outcome.effective_claim == REPLACEMENT_CLAIM
+        assert outcome.adjudication is not None
+        assert outcome.adjudication.claim_suggestion == REPLACEMENT_CLAIM
+
+    @pytest.mark.asyncio
+    async def test_a_tag_only_records_it_as_a_suggestion(self, svc, ledger, queue):
+        canonical, stamped = _seed_consolidated(svc)
+        fresh = svc.seed_many(3)
+        before = svc.snapshot(canonical)
+        await propose(ledger, topic=TOPIC, member_ids=[*stamped, *fresh, canonical])
+
+        def answer(request):
+            return _proceed(shown_member_ids(request), claim=REPLACEMENT_CLAIM)
+
+        await run(svc, queue=queue, adjudicator=_wiring(svc, answer))
+
+        row = await _row(ledger)
+        assert row.state == 'addressed'
+        outcome = _outcome(row)
+        assert outcome.canonical_id == canonical
+        assert outcome.effective_claim is None
+        assert outcome.adjudication is not None
+        assert outcome.adjudication.claim_suggestion == REPLACEMENT_CLAIM
+        assert svc.snapshot(canonical) == before
+
+
+class TestAdjudicatorRequest:
+    """K3's request as the executor builds it: repairs, excluded members, the incumbent."""
+
+    @pytest.mark.asyncio
+    async def test_a_missing_member_is_repaired_and_two_are_shown(self, svc, ledger, queue):
+        """A6."""
+        present = svc.seed_many(2)
+        missing = new_id()
+        await propose(ledger, topic=TOPIC, member_ids=[*present, missing])
+        wiring = _wiring(svc)
+
+        report = await run(svc, queue=queue, adjudicator=wiring)
+
+        (request,) = requests_of(wiring)
+        assert shown_member_ids(request) == present
+        row = await _row(ledger)
+        assert row.state == 'addressed'
+        assert dict(_outcome(row).repaired) == {'member_not_found': (missing,)}
+        assert report.stats['auto_consolidation_repairs'] == {'member_not_found': 1}
+
+    @pytest.mark.asyncio
+    async def test_an_other_topic_member_is_shown_excluded_and_a_drop_mints_nothing(
+        self, svc, ledger, queue,
+    ):
+        """A11."""
+        other = svc.seed(
+            topic=ELSEWHERE_TOPIC, canonical=True,
+            content='The scheduler drains before the watchdog fires.\n\nLonger body.',
+        )
+        elsewhere = svc.seed(topic=ELSEWHERE_TOPIC)
+        present = svc.seed_many(2)
+        await propose(ledger, topic=TOPIC, member_ids=[*present, elsewhere])
+        drop = reply_json({
+            'decision': 'drop', 'keep_member_ids': [], 'claim': None,
+            'reason_code': VerdictReasonCode.same_referent_as_existing_topic.value,
+            'reason': 'scripted',
+        })
+        wiring = _wiring(svc, drop)
+
+        await run(svc, queue=queue, adjudicator=wiring)
+
+        (request,) = requests_of(wiring)
+        assert shown_member_ids(request) == present
+        assert INPUT_TEMPLATE.excluded_member.format(
+            id=elsewhere, topic=ELSEWHERE_TOPIC,
+            first_paragraph='The scheduler drains before the watchdog fires.',
+        ) in request['user_content']
+        assert (await _row(ledger)).state == 'dropped'
+        assert svc.canonical_ids() == [other]
+
+    @pytest.mark.asyncio
+    async def test_a_tag_only_request_carries_the_incumbent(self, svc, ledger, queue):
+        canonical = svc.seed(topic=TOPIC, canonical=True, content='The incumbent index note.')
+        stamped = svc.seed_many(3, topic=TOPIC)
+        fresh = svc.seed_many(2)
+        await propose(ledger, topic=TOPIC, member_ids=[*stamped, *fresh, canonical])
+        wiring = _wiring(svc)
+
+        await run(svc, queue=queue, adjudicator=wiring)
+
+        (request,) = requests_of(wiring)
+        assert (
+            INPUT_TEMPLATE.incumbent_header + '\nThe incumbent index note.'
+        ) in request['user_content']
+        assert canonical not in shown_member_ids(request)
+
+
+class TestAdjudicatedBudgets:
+    """A16 and A18."""
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_records_the_adjudication_and_spends_no_execution(
+        self, ledger, queue,
+    ):
+        svc = FakeMemoryService(
+            ledger, consolidation_auto=enabled_config(enabled=False, max_auto_per_cycle=1),
+        )
+        topics = ('auto-topic-one', 'auto-topic-two')
+        for topic in topics:
+            await propose(ledger, topic=topic, member_ids=svc.seed_many(3))
+        wiring = _wiring(svc)
+        taskmaster = FakeTaskBackend()
+
+        report = await run(svc, queue=queue, taskmaster=taskmaster, adjudicator=wiring)
+
+        assert len(requests_of(wiring)) == 2
+        for topic in topics:
+            row = await _row(ledger, topic=topic)
+            assert row.state == 'dry_run'
+            assert _outcome(row).adjudication is not None
+        assert svc.write_awaits() == (0, 0, 0, 0)
+        assert taskmaster.calls == []
+        assert report.stats['auto_consolidations_dry_run'] == 2
+        assert report.stats['auto_consolidation_unexecuted'] == 0
+
+    @pytest.mark.asyncio
+    async def test_no_call_is_made_for_a_write_past_the_execution_cap(self, ledger, queue):
+        svc = FakeMemoryService(ledger, consolidation_auto=enabled_config(max_auto_per_cycle=3))
+        topics = [f'auto-topic-{n}' for n in ('one', 'two', 'three', 'four', 'five')]
+        for topic in topics:
+            await propose(ledger, topic=topic, member_ids=svc.seed_many(3))
+        before = {topic: await _row(ledger, topic=topic) for topic in topics}
+        wiring = _wiring(svc)
+
+        report = await run(svc, queue=queue, adjudicator=wiring)
+
+        assert len(requests_of(wiring)) == 3
+        after = {topic: await _row(ledger, topic=topic) for topic in topics}
+        assert sorted(row.state for row in after.values()) == [
+            'addressed', 'addressed', 'addressed', 'proposed', 'proposed',
+        ]
+        for topic, row in after.items():
+            if row.state == 'proposed':
+                assert row == before[topic]
+        assert report.stats['auto_consolidations'] == 3
+        assert report.stats['auto_consolidation_unexecuted'] == 2
+
+
+class TestStaleFacts:
+    """A19, K4 step 6."""
+
+    @pytest.mark.asyncio
+    async def test_a_kept_member_deleted_after_the_call_is_refused(self, svc, ledger, queue):
+        members = svc.seed_many(3)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+
+        def answer(request):
+            svc.records.pop(members[0])
+            return keep_shown_reply(request)
+
+        await run(svc, queue=queue, adjudicator=_wiring(svc, answer))
+
+        row = await _row(ledger)
+        assert row.state == 'refused'
+        assert _outcome(row).reason_codes == ('member_not_found',)
+        assert svc.write_awaits() == (0, 0, 0, 0)
+        assert svc.canonical_ids() == []
 
 
 class TestClosureFailure:
