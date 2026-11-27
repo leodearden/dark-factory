@@ -1,15 +1,20 @@
-"""The auto-consolidation executor post-step (``plans/memory-auto-consolidation-prd.md`` C4).
+"""The auto-consolidation executor post-step (``plans/consolidation-adjudicator-prd.md`` K4).
 
 :func:`run_auto_consolidation` runs once per full recon Stage-1 cycle, after the
 LLM turn has emitted its ``propose_consolidation`` rows. It publishes the
 adjudicator's identity, takes the calibration one step and resolves K4's
-switches (``consolidation_auto_switches.py``), ranks the rows under the shared
-flood policy (``consolidation_flood_control.py``), reads each selected cluster
-deterministically, rules with the pure predicate (``consolidation_auto.py``),
-and executes or records the verdict on the proposal row
-(``consolidation_proposal.py``), reverting an execution the closure check
-rejects. It files no task: a proposal code cannot let through is refused. Every stat it reports has one home,
-:func:`auto_consolidation_initial_stats`.
+switches (``consolidation_auto_switches.py``), then ranks the rows under the
+shared flood policy (``consolidation_flood_control.py``) and takes each
+selected cluster through three tiers. Code reads the facts, repairs what is
+decidable and refuses or retries what code can rule on
+(``consolidation_auto_code_ruling.py``); the adjudicator judges every proposal
+that would write, reused from the memo when its context is unchanged
+(``consolidation_auto_adjudication.py``, ``consolidation_auto_memo.py``); and a
+human is reached only through a ``blocking`` queue record. The verdict is
+applied under the pure predicate (``consolidation_auto.py``) and recorded on
+the proposal row (``consolidation_proposal.py``), and an execution the closure
+check rejects is reverted. It files no task. Every stat it reports has one
+home, :func:`auto_consolidation_initial_stats`.
 """
 
 from __future__ import annotations
@@ -439,7 +444,6 @@ async def _walk(cycle: _Cycle) -> None:
     """Rank this cycle's proposals and rule on each selected one."""
     config, stats = cycle.config, cycle.stats
     proposals = await _live_proposals(cycle)
-    cap = config.max_auto_per_cycle + config.max_gate_filings_per_cycle
     plan = rank_and_cap(
         [
             FloodCandidate(
@@ -450,7 +454,7 @@ async def _walk(cycle: _Cycle) -> None:
             )
             for topic, (_, proposal) in proposals.items()
         ],
-        cap=cap,
+        cap=config.max_adjudications_per_cycle,
         config=config,
     )
     stats['auto_consolidation_applied_cap'] = plan.cap
