@@ -120,8 +120,9 @@ from orchestrator.early_start_selection import (
     judged_row,
     picture_deps_verdict,
 )
-from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore
+from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore, SeedSource
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.first_eligible_seed import first_dispatch_reader, seed_stamps
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.hold_history import HoldHistory
 from orchestrator.id_tie_break import id_tie_break
@@ -9893,6 +9894,31 @@ class Scheduler:
         self._started = True
         if self.event_store:
             self._hold_history.seed_from_event_store(self.event_store)
+
+    async def seed_first_eligible(self) -> None:
+        """Start-up step: seed the first-eligible table once per project, before the first tick.
+
+        The planning rules live in first_eligible_seed.py
+        (plans/priority-at-later-gates-prd.md §6.2).  Raises when the active
+        task read fails, leaving the project unseeded for the next start.
+        """
+        if self._eligibility.first_eligible_seeded:
+            return
+        tasks = await self.get_tasks(statuses=ACTIVE_TASK_STATUSES, distinguish_failure=True)
+        if tasks is None:
+            raise RuntimeError('first_eligible seed: the active task read failed; nothing seeded')
+        stamps = await asyncio.to_thread(
+            seed_stamps, self._eligibility.anchors(), tasks,
+            first_dispatch_reader(self.event_store),
+        )
+        counts = self._eligibility.seed(stamps, now=self._wall_now())
+        logger.info(
+            'first_eligible seed for %s: wrote %d row(s): eligibility_anchor=%d '
+            'dispatch_event=%d updated_at=%d',
+            self._project_root, sum(counts.values()),
+            counts[SeedSource.ELIGIBILITY_ANCHOR], counts[SeedSource.DISPATCH_EVENT],
+            counts[SeedSource.UPDATED_AT],
+        )
 
     async def aclose(self) -> None:
         """Stop the scheduler's background work; call once at shutdown."""
