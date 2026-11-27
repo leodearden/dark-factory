@@ -100,6 +100,29 @@ The watcher pre-gated, but you re-assert defensively (state can change between t
    must always be routed to a human. This skill will therefore never reach this class's proposals;
    the gate aborts them upstream.
 
+## Defect fixes
+
+When step 3's fix is for a defect (wrong runtime behaviour), it is made test-first.
+The rule's one home is `orchestrator/src/orchestrator/agents/roles.py::DEFECT_TEST_RULE`,
+the text the factory's fixing agents are given. The excerpt below is rendered
+from it and kept equal to it by `tests/scripts/test_defect_rule_mirror.py`.
+
+<!-- defect-test-rule-mirror:begin  rendered from orchestrator/src/orchestrator/agents/roles.py::DEFECT_TEST_RULE; pinned by tests/scripts/test_defect_rule_mirror.py -->
+```text
+## Fixing a defect
+
+A defect is wrong runtime behaviour. A defect fix starts from a test that fails
+without the fix and passes with it: write that test first and watch it fail.
+In a pytest project, when the defect is declared, mark that test
+`@pytest.mark.defect("<ref>")` with the defect's ref. A test carrying
+`@pytest.mark.defect` is a defect's reproducing test.
+
+Never weaken a failing test (loosen or delete an assertion, skip it, mark it
+xfail, or delete the test) without stating in the commit message why the test,
+not the code, was wrong.
+```
+<!-- defect-test-rule-mirror:end -->
+
 ## Procedure
 
 Run these strictly in order. Stop and ABORT at the first step that is not cleanly satisfied.
@@ -130,6 +153,7 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
    direct test files). The moment the correct fix demands touching a file outside that set — or any
    of `main`-only paths, CI config, infra, or `dark-factory-orchestrator.yaml`/`.mcp.json`/systemd units —
    the change is no longer low-risk: **ABORT**. Do not commit `.task/`.
+   A defect fix follows [Defect fixes](#defect-fixes).
 
 4. **Rebase onto main.** `git -C <worktree> rebase main` (main may have moved). On **any conflict** →
    run [Rebase recovery preflight](#rebase-recovery-preflight) to leave the worktree clean, then
@@ -168,7 +192,7 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
    Note: once `charged: true` is returned the slot is consumed even if the merge does not succeed.
    Completion is observed via `merge_status` polling (not a blocking return); outcomes that cost a
    slot: `{'error': ...}` (orchestrator down), or a polled/resolved state of `conflict`, `blocked`,
-   `abandoned`, `failed`, `unknown_branch`, or an epistemic merge_status answer that step 9 aborts
+   `abandoned`, `error`, `unknown_branch`, or an epistemic merge_status answer that step 9 aborts
    on. These post-charge aborts cost a slot. This is the accepted §4.2 tradeoff. A hand-off,
    whether at step 8's deadline or from step 9's `superseded` arm, consumes no further slot,
    because resume mode never charges.
@@ -202,8 +226,9 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
      The six worker-internal outcomes (`wip_halted`, `done_wip_recovery`,
      `wip_recovery_no_advance`, `unmerged_state`, `stash_failed`, `error`) are rare;
      `merge_status` collapses all of them except `done_wip_recovery` to `blocked` when
-     observed by polling (`escalation/src/escalation/server.py::_map_terminal_state`) —
-     handle them as `blocked`. (`failed`, which this list named until task 4829, is not a
+     observed by polling (`escalation/src/escalation/merge_status_answer.py::map_terminal_state`) —
+     handle all of them but `done_wip_recovery` (which landed — treat it as `done`) as
+     `blocked`. (`failed`, which this list named until task 4829, is not a
      value the server ever returns; the real one is `error`.)
      The call returns a `request_id` in all
      cases except the `already_merged` ancestor fast-path, which short-circuits before entry
@@ -278,9 +303,10 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
      answer that reaches step 9 is therefore not a wait state.
 
 9. **Handle the outcome.** The `merge_request` (in-window) and `merge_status` (polled) vocabularies
-   overlap but differ: `failed`/`unknown_branch` appear only as `merge_request` statuses (the server
-   collapses them to `blocked` when observed via polling); `abandoned` is a polled-only state that
-   `merge_request` never returns; the epistemic states are poll-only.
+   overlap but differ: `error`/`unknown_branch` and the other worker-internal outcomes appear only
+   as `merge_request` statuses (the server collapses them to `blocked`, and `done_wip_recovery` to
+   `done`, when observed via polling); `abandoned` is a polled-only state that `merge_request`
+   never returns; the epistemic states are poll-only.
 
    <!-- merge-status-route:begin answer=done -->
    - **`done` (polled state) or `already_merged` (submit-time):** **ACCEPT** — success.
@@ -336,9 +362,9 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
      d. `mcp__escalation__resolve_issue(escalation_id, resolution="Auto-merged low-risk fix
         (unblock-low-risk): <what changed + merge sha>", resolved_by="unblock-low-risk")`.
 
-   - **`conflict` | `blocked` | `abandoned` | `failed` | `unknown_branch`:**
+   - **`conflict` | `blocked` | `abandoned` | `error` | `unknown_branch`:**
      call `mcp__escalation__merge_cancel(request_id)` then **ABORT**. Do not resolve, do not
-     retry, do not direct-merge. (`failed`/`unknown_branch` appear only on the in-window
+     retry, do not direct-merge. (`error`/`unknown_branch` appear only on the in-window
      `merge_request` path; `abandoned` appears only on the polled `merge_status` path.)
 
    - **`superseded`:** **not a failure, and never handled as one.** `superseded` is
@@ -633,9 +659,9 @@ stamp is an available option on every failing arm.
 
 Some proposals originate from a **post-merge-verify block**, not an ordinary
 agent-block: the task's solution already passed its own verify **and**
-review, but landing on `main` jammed (e.g. a rebase conflict, or an
-import/type/lint break introduced by whatever landed on `main` after this
-branch was verified). Recognize this mode from
+review, but landing on `main` jammed (the only kind this mode completes is
+an import/type/lint break introduced by whatever landed on `main` after this
+branch was verified; a rebase conflict is never completed here). Recognize this mode from
 `latest['block_class'] == 'merge_verify_red'` (present on the same
 `dry_run_proposals[-1]` entry precondition 1 already reads).
 
@@ -651,9 +677,10 @@ unchanged — there is nothing extra for you to check.
 
 Two refinements to the Procedure for this mode specifically:
 
-- **Step 3 (apply the fix — scoped)** is, in practice, either a **rebase/
-  conflict resolution** confined to files already in the task's own diff,
-  or an **import/type/lint repair** against the new `main` tip. If the fix
+- **Step 3 (apply the fix — scoped)** is, in this mode, an
+  **import/type/lint repair** against the new `main` tip only. A conflict
+  at step 4 aborts in this mode exactly as in every other: this mode never
+  resolves conflicts. If the fix
   demands anything beyond that (a logic change, a genuinely new and
   unrelated test failure, a cross-module edit), the investigator's
   labelling guidance (`skills/unblock-auto/SKILL.md`) says that should
@@ -685,7 +712,7 @@ On any ABORT:
   `merge_request` submission (a `request_id` was returned — which excludes the `already_merged`
   fast-path), call `mcp__escalation__merge_cancel(request_id)` FIRST, before anything else, on:
   - an entry still `queued` at step 8's polling deadline;
-  - step 9's `conflict` | `blocked` | `abandoned` | `failed` | `unknown_branch` arm;
+  - step 9's `conflict` | `blocked` | `abandoned` | `error` | `unknown_branch` arm;
   - step 9's epistemic-state arm, on the answers its catch-all routes to `merge_cancel` (not
     `landing_unattributable`, which takes [this skill's dispositions](#ladder-dispositions));
   - the ladder's genuine not-landed outcome ([this skill's dispositions](#ladder-dispositions)).

@@ -92,6 +92,7 @@ from fused_memory.server.grouped_read import (
 # sync.)
 from fused_memory.server.near_duplicate_guard import cosine_of
 from fused_memory.server.near_verbatim import is_near_verbatim
+from fused_memory.services.provider_billing import classify_billing_exhaustion
 from fused_memory.utils.clip_disclosure import TruncationFact
 
 if TYPE_CHECKING:
@@ -888,10 +889,15 @@ class TriageFailOpenCounter:
     """
 
     def __init__(self, time_provider: Callable[[], float] = time.time) -> None:
+        self._time_provider = time_provider
         self._counter = StormCounter(time_provider=time_provider)
+        self._billing_exhausted = StormCounter(time_provider=time_provider)
+        self._billing_by_alarm_category: dict[str, StormCounter] = {}
         self._pending_storm: dict[str, Any] | None = None
 
-    def record(self, *, project: str | None = None) -> dict[str, Any] | None:
+    def record(
+        self, *, project: str | None = None, billing_alarm_category: str | None = None,
+    ) -> dict[str, Any] | None:
         """Record one fail-open; return a storm summary iff a burst just fired.
 
         The summary renames ``StormCounter``'s generic ``labels`` to
@@ -900,7 +906,18 @@ class TriageFailOpenCounter:
         the reader to know the label convention. A project that could not be
         resolved still counts toward the burst — there is simply nothing to
         name it against.
+
+        *billing_alarm_category* marks a fail-open caused by an exhausted
+        provider allowance and names the L2 that pages it. The summary's
+        ``billing_exhausted_in_window`` counts every such fail-open in the
+        same window, and ``billing_alarm_categories_in_window`` lists the
+        categories behind them; neither changes when the burst fires.
         """
+        if billing_alarm_category is not None:
+            self._billing_exhausted.observe(window_seconds=_FAIL_OPEN_STORM_WINDOW_SECONDS)
+            self._billing_by_alarm_category.setdefault(
+                billing_alarm_category, StormCounter(time_provider=self._time_provider),
+            ).observe(window_seconds=_FAIL_OPEN_STORM_WINDOW_SECONDS)
         summary = self._counter.record(
             threshold=_FAIL_OPEN_STORM_THRESHOLD,
             window_seconds=_FAIL_OPEN_STORM_WINDOW_SECONDS,
@@ -913,6 +930,13 @@ class TriageFailOpenCounter:
             'threshold': summary['threshold'],
             'window_seconds': summary['window_seconds'],
             'projects': summary['labels'],
+            'billing_exhausted_in_window': self._billing_exhausted.prune(
+                _FAIL_OPEN_STORM_WINDOW_SECONDS,
+            ),
+            'billing_alarm_categories_in_window': sorted(
+                category for category, counter in self._billing_by_alarm_category.items()
+                if counter.prune(_FAIL_OPEN_STORM_WINDOW_SECONDS)
+            ),
             'hint': _FAIL_OPEN_HINT,
         }
         # Stashed as well as returned. Most fail-opens are recorded DEEP inside
@@ -1418,14 +1442,22 @@ def _record_fail_open(
     """
     level = logging.ERROR if isinstance(exc, _WIRING_BUG_CLASSES) else logging.WARNING
     try:
+        exhaustion = classify_billing_exhaustion(exc)
+        cause = (
+            type(exc).__name__ if exhaustion is None
+            else f'billing_exhausted:{exhaustion.source.value}'
+        )
         logger.log(
             level,
-            'write_triage fail-open at stage=%s project=%s exc=%s — write stored '
-            'WITHOUT triage (contract C1: never block a write)',
-            stage, project_id, type(exc).__name__,
+            'write_triage fail-open at stage=%s project=%s exc=%s cause=%s — write '
+            'stored WITHOUT triage (contract C1: never block a write)',
+            stage, project_id, type(exc).__name__, cause,
             exc_info=exc,
         )
-        return counter.record(project=project_id)
+        return counter.record(
+            project=project_id,
+            billing_alarm_category=exhaustion.alarm_category if exhaustion else None,
+        )
     except Exception:  # the alarm must not break the write path.
         logger.exception('write_triage fail-open counter itself failed')
         return None
@@ -1471,6 +1503,8 @@ def emit_triage_fail_open_storm_escalation(
     """
     count = storm.get('count')
     window_seconds = storm.get('window_seconds')
+    billing_exhausted = storm.get('billing_exhausted_in_window', 0)
+    billing_categories = storm.get('billing_alarm_categories_in_window') or []
     detail = '\n'.join([
         f'project_root={project_root!r}',
         f'fail_opens_in_window={count!r}',
@@ -1482,6 +1516,8 @@ def emit_triage_fail_open_storm_escalation(
         # whichever write happened to cross the threshold.
         f'projects_in_window={storm.get("projects")!r}',
         f'mem0_intents_in_window={storm.get("mem0_intents_in_window")!r}',
+        f'billing_exhausted_in_window={billing_exhausted!r}',
+        f'billing_alarm_categories_in_window={billing_categories!r}',
         '',
         'add_memory write triage (PRD leaf beta, task 3127) FAILED OPEN '
         'repeatedly inside one rolling window. This is a DEGRADATION; data loss '
@@ -1531,11 +1567,7 @@ def emit_triage_fail_open_storm_escalation(
         agent_role=_AGENT_ROLE,
         category=_CATEGORY,
         severity='blocking',
-        summary=(
-            f'{count} add_memory write(s) triaged WITHOUT triage in '
-            f'{window_seconds}s — write triage is failing open '
-            f'(see {_PRD_PATH})'
-        ),
+        summary=_storm_summary(count, window_seconds, billing_exhausted, billing_categories),
         detail=detail,
         suggested_action=(
             'check MemoryService.search / mem0 reachability, then the '
@@ -1548,3 +1580,26 @@ def emit_triage_fail_open_storm_escalation(
         context=f'fail-open storm {storm!r}',
         level=1,
     )
+
+
+def _storm_summary(
+    count: Any, window_seconds: Any, billing_exhausted: Any, billing_categories: Any,
+) -> str:
+    summary = (
+        f'{count} add_memory write(s) triaged WITHOUT triage in '
+        f'{window_seconds}s — write triage is failing open (see {_PRD_PATH})'
+    )
+    if not (isinstance(billing_exhausted, int) and billing_exhausted > 0):
+        return summary
+    return (
+        f'Provider credits exhausted or plan capped behind {billing_exhausted} of '
+        f'these fail-opens; not a transient outage, see {_billing_l2s(billing_categories)} '
+        f'for the provider and key. {summary}'
+    )
+
+
+def _billing_l2s(categories: Any) -> str:
+    named = [str(category) for category in categories] if isinstance(categories, list) else []
+    if not named:
+        return "the open billing L2"
+    return f"the {' and '.join(named)} L2{'s' if len(named) > 1 else ''}"

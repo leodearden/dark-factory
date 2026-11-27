@@ -32,8 +32,10 @@ Usage:
         A run with no heal still applied (a plan run, an undo run, an apply run
         already undone) is refused.
     status [--limit N]
-        List recent runs, and the latest plan of each source with its document,
-        sha and whether it is still the pending plan. Never creates the ledger.
+        List recent runs, each with the invocations-ledger run id its
+        adjudicator calls were written under, and the latest plan of each
+        source with its document, sha and whether it is still the pending
+        plan. Never creates the ledger.
     sweep [--since ISO_DATETIME] [--project P ...] [--dry-run]
         The scheduled sweep: plan from the adjudicator over the links whose
         child was created since the last complete sweep (or since
@@ -42,16 +44,18 @@ Usage:
         link_heal.projects, else the home project). It then heals what it
         staged only when link_heal.writes is on, --dry-run is absent and the
         adjudicator's exact model and prompt have a passing calibration. It
-        writes a JSON and Markdown report under the reports dir and files an
-        info escalation naming it.
+        writes a JSON and Markdown report under the reports dir, leaves its
+        metric series and summary.json under METRICS_ROOT/link-heal, and files
+        an info escalation naming them.
     calibrate --ratings PATH --items PATH
         Score the adjudicator against blind-rated pairs (the soak's
         adjudications.jsonl and items_all.json), record the result for its
         model and prompt, and write a report. A failed calibration is escalated.
 
-Exit codes: 0 when the run is complete, or partial only by the cap or stale
-skips; 1 when a heal, read or adjudication failed, the run stopped, or a
-calibration failed; 2 when the command was refused before any run started.
+Exit codes: 0 when the run is complete, or partial only by the write or
+adjudication cap or stale skips; 1 when a heal, read or adjudication failed, the
+run stopped, a calibration failed, or a sweep could not write its report or
+metrics; 2 when the command was refused before any run started.
 """
 
 from __future__ import annotations
@@ -62,6 +66,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -69,6 +74,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from shared.cost_store import CostStore
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
@@ -113,6 +120,7 @@ from fused_memory.maintenance.link_heal_ledger import (
     UnknownRun,
     plan_document_path,
 )
+from fused_memory.maintenance.link_heal_metrics import SweepMetricsTarget
 from fused_memory.maintenance.link_heal_report import run_headline
 from fused_memory.maintenance.link_heal_store import (
     CensusFailed,
@@ -124,6 +132,11 @@ from fused_memory.maintenance.link_heal_store import (
     server_tool_caller,
 )
 from fused_memory.maintenance.link_heal_sweep import SweepReport, SweepSettings, run_sweep
+from fused_memory.models.invocation_ledger import (
+    InvocationLedger,
+    LedgerRole,
+    invocations_ledger_path,
+)
 from fused_memory.models.scope import resolve_project_id
 
 EXIT_OK = 0
@@ -133,11 +146,15 @@ EXIT_REFUSED = 2
 NO_WRITING_RUN = 'no link-heal run has written here'
 STATUS_COUNTS = (
     'planned', 'applied', 'failed', 'skipped_stale', 'skipped_cap', 'adjudication_failed',
-    'withheld_uncalibrated', 'superseded',
+    'adjudication_capped', 'withheld_uncalibrated', 'superseded',
 )
 PLAN_SOURCES = (
     RunSource.CORPUS, RunSource.ADJUDICATOR, RunSource.DETERMINISTIC, RunSource.SWEEP,
 )
+METRICS_ROOT = Path(__file__).resolve().parent.parent / 'data' / 'memory-evals'
+"""``fused-memory/data/memory-evals`` (M1 §3), resolved off this file rather than the
+cwd, so the timer's main-checkout run writes where gate θ reads. Precedent:
+``memory_eval_staleness_sweep.py::_DEFAULT_METRICS_ROOT``."""
 
 
 def load_config(config_path: str | None) -> FusedMemoryConfig:
@@ -173,8 +190,8 @@ async def qdrant_census(config: FusedMemoryConfig) -> AsyncIterator[LinkCensus]:
         await backend.close()
 
 
-def config_adjudicator(config: FusedMemoryConfig) -> LinkAdjudicator:
-    return configured_adjudicator(config.link_heal)
+def config_adjudicator(config: FusedMemoryConfig, ledger: InvocationLedger) -> LinkAdjudicator:
+    return configured_adjudicator(config.link_heal, ledger=ledger)
 
 
 @dataclass(frozen=True)
@@ -183,8 +200,9 @@ class LinkHealEnv:
 
     ``home_root_for`` names the server's own project: escapes file into its queue,
     and a run with no project of its own probes it. ``reports_dir_for`` is where
-    sweep and calibration reports go; ``now`` is the clock a sweep's window ends at
-    and both kinds of report are dated by.
+    sweep and calibration reports go; ``metrics_root`` is where a sweep's metric
+    series and summary go; ``now`` is the clock a sweep's window ends at and both
+    kinds of report are dated by.
     """
 
     config_loader: Callable[[str | None], FusedMemoryConfig] = load_config
@@ -196,8 +214,11 @@ class LinkHealEnv:
     )
     ledger_dir_for: Callable[[FusedMemoryConfig], Path] = config_ledger_dir
     home_root_for: Callable[[FusedMemoryConfig], str] = home_project_root
-    adjudicator_for: Callable[[FusedMemoryConfig], LinkAdjudicator] = config_adjudicator
+    adjudicator_for: Callable[[FusedMemoryConfig, InvocationLedger], LinkAdjudicator] = (
+        config_adjudicator
+    )
     reports_dir_for: Callable[[FusedMemoryConfig], Path] = config_reports_dir
+    metrics_root: Path = METRICS_ROOT
     now: Callable[[], datetime] = utc_now
 
 
@@ -318,6 +339,7 @@ def sweep_document(report: SweepReport) -> dict[str, Any]:
         'report_json': str(report.json_path),
         'escalation_id': report.escalation_id,
         'report_unwritten': report.report_unwritten,
+        **report.metrics.as_detail(),
         'counts': {
             'plan': view.plan.counts.as_json(),
             'apply': None if view.apply is None else view.apply.counts.as_json(),
@@ -369,7 +391,8 @@ def _status_line(run: RunRow) -> str:
     would_escape = ', '.join(counts.get('would_escape') or ()) or 'none'
     return (
         f'{run.run_id[:8]}  {run.source.value}  writes {"yes" if run.writes else "no"}  '
-        f'finished {run.finished_at or "never"}  {tallies}  would_escape {would_escape}'
+        f'finished {run.finished_at or "never"}  {tallies}  would_escape {would_escape}  '
+        f'invocations {run.invocation_run_id or "none"}'
     )
 
 
@@ -411,6 +434,7 @@ class _Session:
     ledger: LinkHealLedger
     ledger_dir: Path
     server_url: str
+    invocation_run_id: str
 
     @property
     def limits(self) -> RunLimits:
@@ -419,6 +443,20 @@ class _Session:
     @property
     def home_root(self) -> str:
         return self.env.home_root_for(self.config)
+
+    @contextlib.asynccontextmanager
+    async def adjudicator(self) -> AsyncIterator[LinkAdjudicator]:
+        """The run's adjudicator, each call it makes landing a row in the invocations ledger.
+
+        Only the commands that adjudicate open that ledger.
+        """
+        async with CostStore(invocations_ledger_path(self.ledger_dir)) as cost_store:
+            yield self.env.adjudicator_for(self.config, InvocationLedger(
+                cost_store,
+                LedgerRole.LINK_ADJUDICATOR,
+                run_id=self.invocation_run_id,
+                project_id=resolve_project_id(self.home_root),
+            ))
 
     async def probe(self, first_project: str | None) -> None:
         """Refuse unless the server reads the run's first project, else its own."""
@@ -473,9 +511,12 @@ async def _plan_from_adjudicator(args: argparse.Namespace, session: _Session) ->
     plan_path_for = _plan_path_for(args.out, session.ledger_dir)
     projects = _named_projects(args, session)
     await session.probe(projects[0])
-    async with session.env.census_for(session.config) as census:
+    async with (
+        session.env.census_for(session.config) as census,
+        session.adjudicator() as adjudicate,
+    ):
         return await run_adjudicator_plan(
-            adjudicate=session.env.adjudicator_for(session.config),
+            adjudicate=adjudicate,
             store=session.store,
             census=census,
             ledger=session.ledger,
@@ -580,9 +621,12 @@ async def _sweep(args: argparse.Namespace, session: _Session) -> CommandOutcome:
     since = _since(args.since, now)
     settings = _sweep_settings(args, session)
     await session.probe(settings.projects[0])
-    async with session.env.census_for(session.config) as census:
+    async with (
+        session.env.census_for(session.config) as census,
+        session.adjudicator() as adjudicate,
+    ):
         report = await run_sweep(
-            adjudicate=session.env.adjudicator_for(session.config),
+            adjudicate=adjudicate,
             store=session.store,
             census=census,
             ledger=session.ledger,
@@ -590,11 +634,14 @@ async def _sweep(args: argparse.Namespace, session: _Session) -> CommandOutcome:
             settings=settings,
             filer=FoldedEscapeFiler(session.home_root),
             reports_dir=session.env.reports_dir_for(session.config),
+            metrics=SweepMetricsTarget(
+                root=session.env.metrics_root, project_id=resolve_project_id(session.home_root),
+            ),
             now=now,
             since=since,
         )
     code = max(_counts_exit_code(run.counts) for run in report.view.runs)
-    if report.report_unwritten is not None:
+    if report.report_unwritten is not None or report.metrics.unwritten is not None:
         code = EXIT_FAILED
     return CommandOutcome(sweep_document(report), code)
 
@@ -613,16 +660,17 @@ def _calibration_input(ratings: Path, items: Path) -> tuple[tuple[CalibrationIte
 
 async def _calibrate(args: argparse.Namespace, session: _Session) -> CommandOutcome:
     population, population_sha256 = _calibration_input(args.ratings, args.items)
-    report = await run_calibration(
-        population,
-        adjudicate=session.env.adjudicator_for(session.config),
-        ledger=session.ledger,
-        settings=CalibrationSettings.from_config(session.config.link_heal),
-        filer=FoldedEscapeFiler(session.home_root),
-        reports_dir=session.env.reports_dir_for(session.config),
-        population_sha256=population_sha256,
-        now=session.env.now(),
-    )
+    async with session.adjudicator() as adjudicate:
+        report = await run_calibration(
+            population,
+            adjudicate=adjudicate,
+            ledger=session.ledger,
+            settings=CalibrationSettings.from_config(session.config.link_heal),
+            filer=FoldedEscapeFiler(session.home_root),
+            reports_dir=session.env.reports_dir_for(session.config),
+            population_sha256=population_sha256,
+            now=session.env.now(),
+        )
     return CommandOutcome(calibration_document(report), EXIT_OK if report.passed else EXIT_FAILED)
 
 
@@ -645,6 +693,11 @@ _RUN_COMMANDS: Mapping[str, _RunCommand] = {
 }
 
 
+def _invocation_run_id(args: argparse.Namespace, env: LinkHealEnv) -> str:
+    """The run id this run's adjudicator calls are written under in the invocations ledger."""
+    return f'link-heal-{args.command}-{env.now():%Y%m%dT%H%M%SZ}-{os.getpid()}'
+
+
 async def _run_command(
     args: argparse.Namespace, config: FusedMemoryConfig, env: LinkHealEnv, ledger_dir: Path,
 ) -> CommandOutcome:
@@ -661,6 +714,7 @@ async def _run_command(
                     ledger=ledger,
                     ledger_dir=ledger_dir,
                     server_url=server_url,
+                    invocation_run_id=_invocation_run_id(args, env),
                 )
                 return await _RUN_COMMANDS[args.command](args, session)
         finally:

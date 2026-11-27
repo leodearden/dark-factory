@@ -210,6 +210,75 @@ def test_main_refresh_sets_status(
     assert record.status == session_records.Status.RUNNING
 
 
+@pytest.mark.parametrize('live_status', ['running', 'idle', 'awaiting-input'])
+def test_main_refresh_clears_exit_code_when_record_leaves_terminal_status(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    live_status: str,
+) -> None:
+    """A live session falsely swept EXITED/ORPHAN_EXIT_CODE then flipped back
+    by a hook must not keep the sweep's terminal exit code."""
+    _set_env(monkeypatch, _launching_env(tmp_path))
+    sr.main(['launching'])
+    record_dir = capsys.readouterr().out.strip()
+    slug = session_records.build_session_slug('unblock', 'df', '2085', 4242)
+    session_records.update_status(
+        slug, root=tmp_path, status=session_records.Status.EXITED, exit_code=session_reaper.ORPHAN_EXIT_CODE
+    )
+
+    rc = sr.main(['refresh', '--record', record_dir, '--status', live_status])
+
+    assert rc == 0
+    record = session_records.read_record(slug, root=tmp_path)
+    assert record.status == session_records.Status(live_status)
+    assert record.exit_code is None
+
+
+def test_main_refresh_repairs_a_live_record_left_holding_an_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A record already on disk as running/ORPHAN_EXIT_CODE has a non-terminal
+    prior, yet its next refresh still drops the stale exit code."""
+    _set_env(monkeypatch, _launching_env(tmp_path))
+    sr.main(['launching'])
+    record_dir = capsys.readouterr().out.strip()
+    slug = session_records.build_session_slug('unblock', 'df', '2085', 4242)
+    launched = session_records.read_record(slug, root=tmp_path)
+    session_records.write_record(
+        dataclasses.replace(
+            launched, status=session_records.Status.RUNNING, exit_code=session_reaper.ORPHAN_EXIT_CODE
+        ),
+        root=tmp_path,
+    )
+
+    rc = sr.main(['refresh', '--record', record_dir, '--status', 'idle'])
+
+    assert rc == 0
+    record = session_records.read_record(slug, root=tmp_path)
+    assert (record.status, record.exit_code) == (session_records.Status.IDLE, None)
+
+
+def test_main_refresh_keeps_exit_code_while_record_stays_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _set_env(monkeypatch, _launching_env(tmp_path))
+    sr.main(['launching'])
+    record_dir = capsys.readouterr().out.strip()
+    slug = session_records.build_session_slug('unblock', 'df', '2085', 4242)
+    session_records.update_status(slug, root=tmp_path, status=session_records.Status.EXITED, exit_code=3)
+
+    rc = sr.main(['refresh', '--record', record_dir, '--status', 'exited'])
+
+    assert rc == 0
+    record = session_records.read_record(slug, root=tmp_path)
+    assert (record.status, record.exit_code) == (session_records.Status.EXITED, 3)
+
+
 def test_main_set_display_stamps_and_is_preserved(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1851,8 +1920,8 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
             'decision_cli.py imports this module at module scope as a bare sibling, '
             'and session_registry.py imports decision_cli the same way, when '
             'skills/spawn/spawn-claude.sh, the watcher SKILL.md verb lines '
-            '(write-decision, reap-decisions, close-decision, reopen-decision, '
-            'migrate-decision-projects) and scripts/sitting/payloads.py run '
+            '(write-decision, reap-decisions, close-decision, file-and-close-decision, '
+            'reopen-decision, migrate-decision-projects) and scripts/sitting/payloads.py run '
             'session_registry.py by absolute path with no venv, no install and no '
             'PYTHONPATH. A non-stdlib import here breaks every decision verb.'
         ),
@@ -1866,9 +1935,10 @@ _BARE_SHELL_ENTRYPOINTS: tuple[_BareShellEntrypoint, ...] = (
         probe='from orchestrator import stop_instruction',
         callers=(
             'session_registry.py imports this module at module scope as a bare '
-            'sibling and hands it the five decision verbs (write-decision, '
-            'reap-decisions, close-decision, reopen-decision, '
-            'migrate-decision-projects) when skills/spawn/spawn-claude.sh, the '
+            'sibling and hands it the six decision verbs (write-decision, '
+            'reap-decisions, close-decision, file-and-close-decision, '
+            'reopen-decision, migrate-decision-projects) when '
+            'skills/spawn/spawn-claude.sh, the '
             'watcher SKILL.md verb lines and scripts/sitting/payloads.py run '
             'session_registry.py by absolute path with no venv, no install and no '
             'PYTHONPATH. A non-stdlib import here breaks every decision verb.'
@@ -2555,6 +2625,12 @@ class TestStdlibOnlySelfContainment:
                  '--escalations-dir', _BARE_SHELL_QUEUE],
                 dr.DecisionState.DROPPED, 'esc-1-1', dr.DecisionState.OPEN,
                 id='reopen-decision',
+            ),
+            pytest.param(
+                ['file-and-close-decision', '--id', 'esc-1-1', '--project', 'df', '--text', 'approve?',
+                 '--escalations-dir', _BARE_SHELL_QUEUE, '--state', 'answered', '--evidence', EVIDENCE],
+                None, 'dark_factory-esc-1-1', dr.DecisionState.ANSWERED,
+                id='file-and-close-decision',
             ),
             pytest.param(
                 ['reap-decisions', '--project', 'df', '--escalations-dir', _BARE_SHELL_QUEUE],

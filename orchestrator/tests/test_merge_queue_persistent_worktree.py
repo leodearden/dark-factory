@@ -3,9 +3,9 @@
 All tests in this file relate to PRD κ Phase 1 of reify warmer-builds-merge-verify.
 
 The routing tests are real-git and observe the lane through an injected
-``VerifyPort`` (``ScriptedVerifier``).  What that does and does NOT stub of
+``VerifyPort`` (``FakeVerifier``).  What that does and does NOT stub of
 the post-merge gate chain is stated once, with the measurement behind it, in
-``_merge_lane_verifier_doubles.py``'s module docstring.
+``orchestrator/tests/_merge_lane_fakes.py::FakeVerifier``'s docstring.
 """
 
 from __future__ import annotations
@@ -15,13 +15,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
-from _merge_lane_fakes import lane_scene_config
-from _merge_lane_verifier_doubles import ScriptedVerifier
+from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _orch_helpers import make_placeholder_future, wait_responsive
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest, SpeculativeMergeWorker
 
@@ -30,21 +30,9 @@ from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest, Speculati
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -359,7 +347,7 @@ class TestPersistentWorktreeVerifyRouting:
         wt = await _make_branch_with_file(git_ops, 'warm-test', 'warm.py', 'x = 1\n')
         req = _make_merge_request('warm-test', 'warm-test', wt, cfg)
 
-        verifier = ScriptedVerifier()
+        verifier = FakeVerifier()
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=verifier)
@@ -374,11 +362,11 @@ class TestPersistentWorktreeVerifyRouting:
         assert outcome.status == 'done', f'Expected done, got: {outcome}'
 
         # The warm worktree must have been used for verify
-        assert len(verifier.worktrees) == 1, 'Expected exactly one verify call'
+        assert len(verifier.verify_calls) == 1, 'Expected exactly one verify call'
         warm_path = git_ops.persistent_merge_worktree_path
-        assert verifier.worktrees[0].resolve() == warm_path.resolve(), (
+        assert verifier.verify_calls[0].worktree.resolve() == warm_path.resolve(), (
             f'verify must run in warm worktree {warm_path}; '
-            f'got: {verifier.worktrees[0]}'
+            f'got: {verifier.verify_calls[0].worktree}'
         )
 
         # The warm worktree PERSISTS after a successful advance (cleanup is no-op on it)
@@ -399,7 +387,7 @@ class TestPersistentWorktreeVerifyRouting:
         wt = await _make_branch_with_file(git_ops, 'cold-test', 'cold.py', 'y = 2\n')
         req = _make_merge_request('cold-test', 'cold-test', wt, cfg)
 
-        verifier = ScriptedVerifier()
+        verifier = FakeVerifier()
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=verifier)
@@ -414,13 +402,13 @@ class TestPersistentWorktreeVerifyRouting:
         assert outcome.status == 'done', f'Expected done, got: {outcome}'
 
         # Verify ran in an ephemeral worktree (not _merge-verify)
-        assert len(verifier.worktrees) == 1, 'Expected exactly one verify call'
+        assert len(verifier.verify_calls) == 1, 'Expected exactly one verify call'
         warm_path = git_ops.persistent_merge_worktree_path
-        assert verifier.worktrees[0].resolve() != warm_path.resolve(), (
+        assert verifier.verify_calls[0].worktree.resolve() != warm_path.resolve(), (
             'knob OFF: verify must NOT run in the warm worktree'
         )
-        assert verifier.worktrees[0].name.startswith('_merge-'), (
-            f'expected ephemeral _merge-<uuid>; got: {verifier.worktrees[0].name}'
+        assert verifier.verify_calls[0].worktree.name.startswith('_merge-'), (
+            f'expected ephemeral _merge-<uuid>; got: {verifier.verify_calls[0].worktree.name}'
         )
 
         # No _merge-verify should have been created
@@ -523,7 +511,7 @@ class TestSafetyValveIntegration:
         wt = await _make_branch_with_file(git_ops, 'valve-test', 'valve.py', 'z = 3\n')
         req = _make_merge_request('valve-test', 'valve-test', wt, cfg)
 
-        verifier = ScriptedVerifier()
+        verifier = FakeVerifier()
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=verifier)
@@ -539,9 +527,9 @@ class TestSafetyValveIntegration:
 
         # With safety_valve_every_n=1, the FIRST verifying attempt (count=1)
         # is due → must bypass the warm swap and use the ephemeral path.
-        assert len(verifier.worktrees) == 1
+        assert len(verifier.verify_calls) == 1
         warm_path = git_ops.persistent_merge_worktree_path
-        assert verifier.worktrees[0].resolve() != warm_path.resolve(), (
+        assert verifier.verify_calls[0].worktree.resolve() != warm_path.resolve(), (
             f'safety_valve_every_n=1: first attempt must use ephemeral, not warm; '
-            f'got: {verifier.worktrees[0]}'
+            f'got: {verifier.verify_calls[0].worktree}'
         )
