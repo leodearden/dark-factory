@@ -929,7 +929,7 @@ class TestMemberHazards:
 
         MEASURED before the fix, with the rule scoped to canonical-AND-foreign-
         topic: members {m1, X(canonical=True, no topic)} at canonical_count=0
-        -> PASS, retain_ids=('m1', 'X'). `_is_incumbent` rejects X (its topic is
+        -> PASS, retain_ids=('m1', 'X'). `is_incumbent` rejects X (its topic is
         not this one), so nothing stripped it either, and the executor would
         fold or re-stamp an index entry nobody asked it to touch.
 
@@ -1206,7 +1206,7 @@ class TestCountAndMemberSetContradictions:
 
         A canonical of some other topic is ``member_already_canonical`` — a
         member-level hazard — and says nothing about how many canonicals THIS
-        topic has. ``_is_incumbent`` already draws that line and the new rung
+        topic has. ``is_incumbent`` already draws that line and the new rung
         must not blur it.
         """
         members = _members(
@@ -1286,7 +1286,7 @@ class TestCountAndMemberSetContradictions:
         PRD B2's re-emission — one canonical, named in the member list, count
         of one — is the majority verdict over time, so it must stay reachable.
         `>` rather than `>=` is what keeps `canonical_count_contradicted` off
-        it, and `_is_incumbent` is what keeps the widened
+        it, and `is_incumbent` is what keeps the widened
         `member_already_canonical` off it. Either rule over-firing here would
         send every re-emission to a human and make PASS_TAG_ONLY unreachable.
         """
