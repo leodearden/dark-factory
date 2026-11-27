@@ -11,7 +11,8 @@ the post-step reads what the tool wrote. The Mem0 corpus is the stateful fake
 from ``tests/_auto_consolidation_fakes.py`` grafted onto the stage's memory
 service, and the tool server is built over that same service, so the tool and
 the executor share one config object. The recon ledger and the escalation
-queue are real, on ``tmp_path``.
+queue are real, on ``tmp_path``. The adjudicator is a scripted wiring
+(``World.adjudicator``) whose identity the ledger fixture calibrates.
 
 INV-10: every row that depends on the executor runs twice. Its ``reverted``
 twin replaces the stage's ``run_auto_consolidation`` with a no-op and must fail
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import json
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
@@ -43,6 +45,9 @@ from _auto_consolidation_fakes import (
     enabled_config,
     new_id,
     propose,
+    scripted_wiring,
+    seed_passed_calibration,
+    settings_for,
 )
 from _fastmcp_tool_result import tool_result_dict
 from _fused_memory_tool_surface import (
@@ -67,6 +72,7 @@ from fused_memory.middleware.deterministic_task_guard import deterministic_task_
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.reconciliation.consolidation_auto import AutoOutcome, build_auto_canonical
+from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
 from fused_memory.reconciliation.consolidation_auto_executor import (
     BACKLOG_CATEGORY,
     REFUSED_CATEGORY,
@@ -160,6 +166,7 @@ class World:
     project_id: str
     project_root: str
     accepted_tasks: list[tuple[dict[str, Any], str]]
+    adjudicator: AdjudicatorWiring
 
     async def cycle(
         self,
@@ -168,7 +175,11 @@ class World:
         emit: Sequence[Emission] = (),
         active_tasks: Sequence[dict[str, Any]] = (),
     ) -> CycleResult:
-        """One full Stage-1 cycle whose LLM turn emits *emit*, over *active_tasks*."""
+        """One full Stage-1 cycle whose LLM turn emits *emit*, over *active_tasks*.
+
+        The stage's executor binding, whichever it is (INV-10's no-op twin
+        included), is called with this world's adjudicator.
+        """
         self.stage.filtered_task_tree = filter_task_tree({'tasks': list(active_tasks)})
         emissions: list[dict[str, Any]] = []
 
@@ -180,7 +191,13 @@ class World:
                 stage=StageId.memory_consolidator, started_at=now, completed_at=now, stats={},
             )
 
-        with patch.object(BaseStage, 'run', new=llm_turn):
+        executor = functools.partial(
+            memory_consolidator_module.run_auto_consolidation, adjudicator=self.adjudicator,
+        )
+        with (
+            patch.object(BaseStage, 'run', new=llm_turn),
+            patch.object(memory_consolidator_module, 'run_auto_consolidation', new=executor),
+        ):
             report = await self.stage.run(
                 events=[],
                 watermark=Watermark(project_id=self.project_id),
@@ -326,6 +343,7 @@ def build_world(
         project_id=project_id,
         project_root=stage.project_root,
         accepted_tasks=accepted,
+        adjudicator=scripted_wiring(config=fake.config.consolidation_auto),
     )
 
 
@@ -404,8 +422,10 @@ async def _no_executor(*_args: Any, **_kwargs: Any) -> None:
 
 @pytest_asyncio.fixture
 async def ledger(tmp_path):
+    """The ledger with every world's adjudicator identity calibrated (``pass``)."""
     store = ReconLedgerStore(tmp_path / 'ledger.db')
     await store.initialize()
+    await seed_passed_calibration(store, settings_for(enabled_config()), now=datetime.now(UTC))
     yield store
     await store.close()
 

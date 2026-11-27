@@ -15,6 +15,7 @@ from datetime import timedelta
 
 import pytest
 import pytest_asyncio
+from _adjudicator_doubles import EvalAnswerKey, keep_all_reply
 from _auto_consolidation_fakes import (
     CATEGORY,
     NOW,
@@ -23,9 +24,14 @@ from _auto_consolidation_fakes import (
     VALID_CLAIM,
     FakeMemoryService,
     FakeTaskBackend,
+    answer_eval_cases,
     enabled_config,
     new_id,
     propose,
+    requests_of,
+    scripted_wiring,
+    seed_passed_calibration,
+    settings_for,
 )
 from _code_writer_links import assert_writes_c5
 from escalation.queue import EscalationQueue
@@ -33,6 +39,10 @@ from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from fused_memory.config.schema import Mem0UpdateConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
+    EVAL_SET_PATH,
+    load_eval_set,
+)
 from fused_memory.reconciliation.consolidation_auto import (
     UNREADABLE,
     AutoOutcome,
@@ -58,6 +68,7 @@ from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     ProposalOutcome,
     ProposalState,
+    adjudicator_calibration_key,
     outcome_from_record,
     record_outcome,
 )
@@ -66,14 +77,23 @@ from fused_memory.services.consolidation_ops import RetainArmApplied
 
 TOPIC = 'auto-topic-alpha'
 EXEC_RUN = 'run-exec'
+#: ``run``'s default: a scripted adjudicator for the service's own config.
+SCRIPTED = 'scripted'
 
 
 @pytest_asyncio.fixture
-async def ledger(tmp_path):
+async def uncalibrated_ledger(tmp_path):
     store = ReconLedgerStore(tmp_path / 'reconciliation.db')
     await store.initialize()
     yield store
     await store.close()
+
+
+@pytest_asyncio.fixture
+async def ledger(uncalibrated_ledger):
+    """The ledger with the scripted adjudicator's identity already calibrated (``pass``)."""
+    await seed_passed_calibration(uncalibrated_ledger, settings_for(enabled_config()), now=NOW)
+    return uncalibrated_ledger
 
 
 @pytest.fixture
@@ -99,6 +119,8 @@ async def run(
     run_id=EXEC_RUN,
     active_tasks=(),
     tmp_root='/tmp/project-root',
+    adjudicator=SCRIPTED,
+    now=NOW,
 ):
     report = _report()
     await run_auto_consolidation(
@@ -111,7 +133,12 @@ async def run(
         config=svc.config.consolidation_auto,
         active_tasks=None if active_tasks is None else list(active_tasks),
         report=report,
-        now=NOW,
+        now=now,
+        adjudicator=(
+            scripted_wiring(config=svc.config.consolidation_auto)
+            if adjudicator == SCRIPTED
+            else adjudicator
+        ),
     )
     return report
 
@@ -250,6 +277,152 @@ class TestProjectScoping:
         svc.get_memories_by_metadata.assert_not_awaited()
         assert (await _row(ledger, project_id='reify')).state == 'proposed'
         _assert_stats_complete(report)
+
+
+def _blocking(queue, finding):
+    return [
+        e for e in queue.get_pending()
+        if e.category == REFUSED_CATEGORY and e.severity == 'blocking' and finding in e.summary
+    ]
+
+
+class TestSwitches:
+    """plans/consolidation-adjudicator-prd.md K4's switches table, A13, A14 and A21."""
+
+    @pytest.mark.asyncio
+    async def test_an_unstaged_project_publishes_the_identity_and_calls_nothing(
+        self, uncalibrated_ledger, queue,
+    ):
+        svc = FakeMemoryService(uncalibrated_ledger)
+        wiring = scripted_wiring(config=svc.config.consolidation_auto)
+
+        report = await run(svc, queue=queue, project_id='reify', adjudicator=wiring)
+
+        assert report.stats['auto_consolidation_adjudicator_identity'] == wiring.identity
+        assert report.stats['auto_consolidation_mode'] == 'unstaged'
+        assert report.stats['auto_consolidations_skipped_project'] == 1
+        assert requests_of(wiring) == []
+        assert await uncalibrated_ledger.get_by_identity(
+            **adjudicator_calibration_key(wiring.identity),
+        ) is None
+        _assert_stats_complete(report)
+
+    @pytest.mark.asyncio
+    async def test_a_first_calibration_skips_its_cycle_and_the_next_is_live(
+        self, uncalibrated_ledger, queue,
+    ):
+        svc = FakeMemoryService(uncalibrated_ledger)
+        await propose(uncalibrated_ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+        wiring = scripted_wiring(
+            answer_eval_cases(EvalAnswerKey(load_eval_set())),
+            config=svc.config.consolidation_auto,
+        )
+
+        first = await run(svc, queue=queue, adjudicator=wiring)
+
+        assert requests_of(wiring), 'the calibration ran no case'
+        assert first.stats['auto_consolidation_calibration'] == 'pass'
+        assert first.stats['auto_consolidation_mode'] == 'uncalibrated'
+        assert first.stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_calibrating'
+        assert first.stats['auto_consolidation_adjudicator_identity'] == wiring.identity
+        assert (await _row(uncalibrated_ledger)).state == 'proposed'
+        assert svc.write_awaits() == (0, 0, 0, 0)
+        _assert_stats_complete(first)
+
+        second = await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-2')
+
+        assert second.stats['auto_consolidation_mode'] == 'live'
+        assert second.stats['auto_consolidation_calibration'] is None
+        assert second.stats['auto_consolidation_skipped_unavailable'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_calibration_failing_twice_skips_naming_the_failure(
+        self, uncalibrated_ledger, queue,
+    ):
+        svc = FakeMemoryService(uncalibrated_ledger)
+        await propose(uncalibrated_ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+        wiring = scripted_wiring(
+            answer_eval_cases(EvalAnswerKey(load_eval_set(), answer=keep_all_reply)),
+            config=svc.config.consolidation_auto,
+        )
+
+        first = await run(svc, queue=queue, adjudicator=wiring)
+        second = await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-2')
+        calls = len(requests_of(wiring))
+        third = await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-3')
+
+        assert first.stats['auto_consolidation_calibration'] == 'fail_first_run'
+        assert first.stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_calibrating'
+        assert second.stats['auto_consolidation_calibration'] == 'fail'
+        for report in (second, third):
+            assert report.stats['auto_consolidation_mode'] == 'uncalibrated'
+            assert report.stats['auto_consolidation_skipped_unavailable'] == (
+                'adjudicator_calibration_failed'
+            )
+        assert len(requests_of(wiring)) == calls, 'a third calibration run started'
+        (record,) = _blocking(queue, 'adjudicator_calibration_failed')
+        assert record.dedupe_count == 0
+        assert (await _row(uncalibrated_ledger)).state == 'proposed'
+        assert svc.write_awaits() == (0, 0, 0, 0)
+
+    @pytest.mark.asyncio
+    async def test_a_tampered_eval_set_files_one_blocking_record_and_calls_nothing(
+        self, uncalibrated_ledger, queue, tmp_path,
+    ):
+        tampered = tmp_path / 'eval.jsonl'
+        tampered.write_bytes(EVAL_SET_PATH.read_bytes() + b'\n')
+        svc = FakeMemoryService(uncalibrated_ledger)
+        await propose(uncalibrated_ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+        wiring = scripted_wiring(config=svc.config.consolidation_auto, eval_set_path=tampered)
+
+        report = await run(svc, queue=queue, adjudicator=wiring)
+
+        assert report.stats['auto_consolidation_skipped_unavailable'] == (
+            'adjudicator_eval_set_invalid'
+        )
+        assert report.stats['auto_consolidation_mode'] == 'uncalibrated'
+        (record,) = _blocking(queue, 'adjudicator_eval_set_invalid')
+        assert record.level == 1
+        assert requests_of(wiring) == []
+        assert (await _row(uncalibrated_ledger)).state == 'proposed'
+
+    @pytest.mark.asyncio
+    async def test_writes_off_is_the_dry_run_mode(self, ledger, queue):
+        svc = FakeMemoryService(ledger, consolidation_auto=enabled_config(enabled=False))
+
+        report = await run(svc, queue=queue)
+
+        assert report.stats['auto_consolidation_mode'] == 'dry_run'
+        assert report.stats['auto_consolidation_skipped_unavailable'] is None
+
+    @pytest.mark.asyncio
+    async def test_writes_on_is_the_live_mode(self, svc, queue):
+        report = await run(svc, queue=queue)
+
+        assert report.stats['auto_consolidation_mode'] == 'live'
+        assert report.stats['auto_consolidation_adjudicator_identity'] == scripted_wiring(
+            config=svc.config.consolidation_auto,
+        ).identity
+
+    @pytest.mark.asyncio
+    async def test_no_adjudicator_settings_skips_a_staged_cycle(self, svc, ledger, queue):
+        await propose(ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+
+        report = await run(svc, queue=queue, adjudicator=None)
+
+        assert report.stats['auto_consolidation_adjudicator_identity'] is None
+        assert report.stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_settings'
+        assert report.stats['auto_consolidation_mode'] is None
+        assert (await _row(ledger)).state == 'proposed'
+        svc.get_memory_by_id.assert_not_awaited()
+        _assert_stats_complete(report)
+
+    @pytest.mark.asyncio
+    async def test_the_switches_are_resolved_before_the_task_tree_is_checked(self, svc, queue):
+        report = await run(svc, queue=queue, active_tasks=None)
+
+        assert report.stats['auto_consolidation_mode'] == 'live'
+        assert report.stats['auto_consolidation_skipped_unavailable'] == 'task_tree'
 
 
 class TestSupervisedDryRun:
@@ -471,6 +644,7 @@ class TestHazardGate:
             active_tasks=[],
             report=report,
             now=NOW,
+            adjudicator=scripted_wiring(config=svc.config.consolidation_auto),
         )
 
         assert (await _row(ledger)).state == 'proposed'
@@ -568,6 +742,7 @@ class TestClosureFailure:
             active_tasks=[],
             report=report,
             now=NOW,
+            adjudicator=scripted_wiring(config=svc.config.consolidation_auto),
         )
 
         outcome = _outcome(await _row(ledger))

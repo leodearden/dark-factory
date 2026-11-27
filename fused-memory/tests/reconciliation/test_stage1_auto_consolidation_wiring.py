@@ -6,24 +6,31 @@ queue is a real ``EscalationQueue`` on ``tmp_path`` attached the way
 ``reconciliation/harness.py`` attaches it, and the memory service is the
 fixture's bare AsyncMock with a real ``ConsolidationAutoConfig`` and a real
 ledger set on it. The base report flags nothing, so the real ``dedup_flags``
-has no flag to read or write.
+has no flag to read or write. The adjudicator is the scripted wiring, bound
+into the stage's ``run_auto_consolidation`` (the e2e file's INV-10 seam), and
+its identity is calibrated on the ledger.
 """
 
 from __future__ import annotations
 
+import functools
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+from _auto_consolidation_fakes import scripted_wiring, seed_passed_calibration
 from escalation.queue import EscalationQueue
 
 from fused_memory.config.schema import ConsolidationAutoConfig
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
 from fused_memory.reconciliation.consolidation_auto_executor import (
     auto_consolidation_initial_stats,
+    run_auto_consolidation,
 )
 from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+from fused_memory.reconciliation.stages import memory_consolidator as memory_consolidator_module
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from reconciliation.consolidator_fixtures import make_consolidator
@@ -49,16 +56,27 @@ def _base_report() -> StageReport:
     )
 
 
+@pytest.fixture
+def wiring() -> AdjudicatorWiring:
+    return scripted_wiring(config=ConsolidationAutoConfig())
+
+
 @pytest_asyncio.fixture
-async def ledger(tmp_path):
+async def ledger(tmp_path, wiring):
     store = ReconLedgerStore(tmp_path / 'reconciliation.db')
     await store.initialize()
+    await seed_passed_calibration(store, wiring.settings, now=datetime.now(UTC))
     yield store
     await store.close()
 
 
 @pytest.fixture
-def stage(tmp_path, ledger):
+def stage(tmp_path, ledger, wiring, monkeypatch):
+    monkeypatch.setattr(
+        memory_consolidator_module,
+        'run_auto_consolidation',
+        functools.partial(run_auto_consolidation, adjudicator=wiring),
+    )
     stage = make_consolidator(project_root='/tmp/auto-consolidation-wiring')
     stage._escalation_queue = EscalationQueue(tmp_path / 'esc')
     stage.filtered_task_tree = _tree()
@@ -86,6 +104,14 @@ async def test_a_full_cycle_runs_the_post_step(stage):
 
 
 @pytest.mark.asyncio
+async def test_an_unstaged_full_cycle_publishes_the_adjudicator_identity(stage, wiring):
+    report = await _run(stage)
+
+    assert report.stats['auto_consolidation_adjudicator_identity'] == wiring.identity
+    assert report.stats['auto_consolidation_mode'] == 'unstaged'
+
+
+@pytest.mark.asyncio
 async def test_a_remediation_pass_still_publishes_every_key(stage):
     stage.remediation_findings = []
 
@@ -104,6 +130,7 @@ async def test_the_config_is_read_live_each_cycle(stage):
 
     assert first.stats['auto_consolidations_skipped_project'] == 1
     assert second.stats['auto_consolidations_skipped_project'] == 0
+    assert second.stats['auto_consolidation_mode'] == 'dry_run'
     assert second.stats['auto_consolidation_proposals_listed'] == 0
     assert second.stats['auto_consolidation_skipped_unavailable'] is None
 
