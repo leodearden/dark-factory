@@ -94,6 +94,7 @@ from fused_memory.reconciliation.consolidation_proposal import (
     refusal_streak,
 )
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+from fused_memory.reconciliation.summary_pool import write_cycle_summary
 from fused_memory.services.consolidation_ops import RetainArmApplied
 
 TOPIC = 'auto-topic-alpha'
@@ -1314,6 +1315,86 @@ def _fail_the_minted_canonicals_delete(svc):
         return added
 
     svc.add_memory.side_effect = write_then_refuse_its_delete
+
+
+def _cycle_stats(*, adjudications=0, failures=0):
+    return {
+        **auto_consolidation_initial_stats(),
+        'auto_consolidation_adjudications': adjudications,
+        'auto_consolidation_adjudicator_failures': failures,
+    }
+
+
+async def _summarise(svc, run_id, stats, *, hours_ago, stage=StageId.memory_consolidator):
+    """A persisted Stage summary row, through the writer Stage 1 itself uses."""
+    at = NOW - timedelta(hours=hours_ago)
+    report = StageReport(stage=stage, started_at=at, completed_at=at, stats=stats)
+    assert await write_cycle_summary(
+        svc, PROJECT_ID, report, run_id,
+        stage=stage.value, recon_pool='test_cycle_summary', trim_source='test', cap=100, now=at,
+    )
+
+
+class TestOutage:
+    """K4 "Outage", A12's blocking record."""
+
+    async def _one_failing_call(self, svc, ledger, queue):
+        await propose(ledger, topic=TOPIC, member_ids=svc.seed_many(3))
+        return await run(svc, queue=queue, adjudicator=_wiring(svc, connection_error()))
+
+    @pytest.mark.asyncio
+    async def test_a_third_cycle_with_no_verdict_files_one_blocking_record(
+        self, svc, ledger, queue,
+    ):
+        await _summarise(svc, 'run-s1', _cycle_stats(failures=1), hours_ago=2)
+        await _summarise(svc, 'run-s2', _cycle_stats(failures=1), hours_ago=1)
+
+        await self._one_failing_call(svc, ledger, queue)
+
+        (esc,) = queue.get_pending()
+        assert (esc.category, esc.severity) == (REFUSED_CATEGORY, 'blocking')
+        assert 'adjudicator_unreachable' in esc.summary
+
+    @pytest.mark.asyncio
+    async def test_a_newer_stage2_summary_is_not_a_stage1_cycle(self, svc, ledger, queue):
+        await _summarise(svc, 'run-s1', _cycle_stats(failures=1), hours_ago=3)
+        await _summarise(svc, 'run-s2', _cycle_stats(failures=1), hours_ago=2)
+        await _summarise(svc, 'run-s3', {'stage2': 1}, hours_ago=1, stage=StageId.task_knowledge_sync)
+
+        await self._one_failing_call(svc, ledger, queue)
+
+        (esc,) = queue.get_pending()
+        assert 'adjudicator_unreachable' in esc.summary
+
+    @pytest.mark.asyncio
+    async def test_a_prior_cycle_with_a_verdict_files_nothing(self, svc, ledger, queue):
+        await _summarise(svc, 'run-s1', _cycle_stats(adjudications=1), hours_ago=2)
+        await _summarise(svc, 'run-s2', _cycle_stats(failures=1), hours_ago=1)
+
+        await self._one_failing_call(svc, ledger, queue)
+
+        assert queue.get_pending() == []
+
+    @pytest.mark.asyncio
+    async def test_a_cycle_that_tried_nothing_reads_no_summaries(
+        self, svc, ledger, queue, monkeypatch,
+    ):
+        await _summarise(svc, 'run-s1', _cycle_stats(failures=1), hours_ago=2)
+        await _summarise(svc, 'run-s2', _cycle_stats(failures=1), hours_ago=1)
+        list_by_kind = ledger.list_by_kind
+        kinds = []
+
+        async def recording(project_id, record_kind, state):
+            kinds.append(record_kind)
+            return await list_by_kind(project_id, record_kind, state)
+
+        monkeypatch.setattr(ledger, 'list_by_kind', recording)
+
+        report = await run(svc, queue=queue)
+
+        assert report.stats['auto_consolidation_adjudications'] == 0
+        assert 'cycle_summary' not in kinds
+        assert queue.get_pending() == []
 
 
 class TestClosureFailure:

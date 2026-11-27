@@ -2,13 +2,17 @@
 
 Public names of ``fused_memory.reconciliation.consolidation_auto_switches``
 only: :func:`resolve_switches` is pure over the staging, ``enabled`` and the
-cycle's :class:`CalibrationResult`.
+cycle's :class:`CalibrationResult`; :func:`adjudicator_unreachable` is pure
+over Stage 1 cycle stats, and :func:`read_previous_stage1_stats` reads them
+from a real ledger.
 """
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import pytest_asyncio
 
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     CalibrationFinding,
@@ -17,11 +21,15 @@ from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     CalibrationState,
 )
 from fused_memory.reconciliation.consolidation_auto_switches import (
+    OUTAGE_CYCLES,
     AutoMode,
     Switches,
     UnavailableReason,
+    adjudicator_unreachable,
+    read_previous_stage1_stats,
     resolve_switches,
 )
+from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 
 NOW = datetime(2026, 7, 1, 12, 0, tzinfo=UTC)
 
@@ -147,3 +155,77 @@ class TestVocabulary:
         assert {'ledger', 'task_tree', 'canonical_slugs', 'adjudicator_settings'} <= {
             reason.value for reason in UnavailableReason
         }
+
+
+def _cycle(*, adjudications: int = 0, failures: int = 0) -> dict[str, int]:
+    return {
+        'auto_consolidation_adjudications': adjudications,
+        'auto_consolidation_adjudicator_failures': failures,
+    }
+
+
+class TestAdjudicatorUnreachable:
+    """K4 "Outage": three Stage 1 cycles that each tried the adjudicator and never got a verdict."""
+
+    def test_three_cycles_of_only_failures_hold(self) -> None:
+        assert OUTAGE_CYCLES == 3
+        assert adjudicator_unreachable([_cycle(failures=1), _cycle(failures=2), _cycle(failures=1)])
+
+    def test_a_cycle_with_no_attempt_breaks_it(self) -> None:
+        assert not adjudicator_unreachable([_cycle(failures=1), _cycle(), _cycle(failures=1)])
+
+    def test_a_cycle_with_one_success_breaks_it(self) -> None:
+        assert not adjudicator_unreachable(
+            [_cycle(failures=1), _cycle(adjudications=1, failures=2), _cycle(failures=1)],
+        )
+
+    def test_fewer_than_three_cycles_do_not_hold(self) -> None:
+        assert not adjudicator_unreachable([_cycle(failures=1), _cycle(failures=1)])
+
+    def test_an_older_summary_without_the_keys_does_not_hold(self) -> None:
+        assert not adjudicator_unreachable([{}, _cycle(failures=1), _cycle(failures=1)])
+
+
+PROJECT = 'dark_factory'
+
+
+@pytest_asyncio.fixture
+async def ledger(tmp_path):
+    store = ReconLedgerStore(tmp_path / 'reconciliation.db')
+    await store.initialize()
+    yield store
+    await store.close()
+
+
+async def _summary(
+    ledger, run_id: str, *, at: datetime, stage: str = 'memory_consolidator', payload=None,
+):
+    await ledger.upsert(ReconLedgerRecord(
+        project_id=PROJECT,
+        record_kind='cycle_summary',
+        task_id='',
+        flag_type=stage,
+        run_id=run_id,
+        payload_json=payload if payload is not None else json.dumps({'stats': {'run': run_id}}),
+        state='active',
+        created_at=at.isoformat(),
+        expires_at=(at + timedelta(days=30)).isoformat(),
+    ))
+
+
+class TestReadPreviousStage1Stats:
+    @pytest.mark.asyncio
+    async def test_the_newest_stage1_summaries_oldest_first(self, ledger) -> None:
+        for n in range(3):
+            await _summary(ledger, f'run-{n}', at=NOW - timedelta(hours=3 - n))
+        await _summary(ledger, 'run-stage2', at=NOW, stage='task_knowledge_sync')
+
+        stats = await read_previous_stage1_stats(ledger, PROJECT, 2)
+
+        assert stats == [{'run': 'run-1'}, {'run': 'run-2'}]
+
+    @pytest.mark.asyncio
+    async def test_an_undecodable_payload_reads_as_empty_stats(self, ledger) -> None:
+        await _summary(ledger, 'run-bad', at=NOW, payload='not json')
+
+        assert await read_previous_stage1_stats(ledger, PROJECT, 2) == [{}]
