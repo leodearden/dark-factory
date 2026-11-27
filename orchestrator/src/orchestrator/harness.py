@@ -2929,6 +2929,9 @@ class Harness:
                 ),
             )
             task_tree_steps = (
+                # First: 2d returns stranded in-progress tasks to pending, which would
+                # hide them from the seed's dispatched rule (plans/priority-at-later-gates-prd.md §6.2).
+                StartupStep('2c0-first-eligible-seed', self.scheduler.seed_first_eligible),
                 StartupStep('2c', self._recover_crashed_tasks),
                 StartupStep('2c2', self._reconcile_lane_checkouts),
                 StartupStep('2c3-streak-alarms', self._inherit_pending_streak_alarms),
