@@ -645,7 +645,7 @@ async def test_b7_an_aged_oversized_row_is_refused_in_stage_and_the_streak_escal
 @REQUIRES_EXECUTOR
 @pytest.mark.asyncio
 async def test_b9_a_backlog_trip_executes_nothing_and_escalates_once(tmp_path, ledger):
-    config = enabled_config(max_auto_per_cycle=1, max_gate_filings_per_cycle=0, backlog_multiplier=2)
+    config = enabled_config(max_adjudications_per_cycle=1, backlog_multiplier=2)
     world = build_world(tmp_path, ledger, config=config)
     topics = ['e2e-backlog-one', 'e2e-backlog-two', 'e2e-backlog-three']
     emissions = [Emission(topic, world.fake.seed_many(3)) for topic in topics]

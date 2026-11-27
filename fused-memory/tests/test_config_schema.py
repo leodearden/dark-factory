@@ -1394,10 +1394,8 @@ class TestConsolidationAutoConfig:
     def test_default_claim_max_chars_is_200(self):
         assert ConsolidationAutoConfig().claim_max_chars == 200
 
-    def test_default_per_cycle_caps_are_3(self):
-        cfg = ConsolidationAutoConfig()
-        assert cfg.max_auto_per_cycle == 3
-        assert cfg.max_gate_filings_per_cycle == 3
+    def test_default_execution_cap_is_3(self):
+        assert ConsolidationAutoConfig().max_auto_per_cycle == 3
 
     def test_default_backlog_multiplier_is_5(self):
         assert ConsolidationAutoConfig().backlog_multiplier == 5
@@ -1457,7 +1455,6 @@ class TestConsolidationAutoConfig:
             member_max=8,
             claim_max_chars=120,
             max_auto_per_cycle=1,
-            max_gate_filings_per_cycle=0,
             backlog_multiplier=2,
             refusal_streak_threshold=3,
             slug_collision_jaccard=0.8,
@@ -1469,7 +1466,7 @@ class TestConsolidationAutoConfig:
         assert cfg.predicate_version == '2'
         assert (cfg.member_min, cfg.member_max) == (3, 8)
         assert cfg.claim_max_chars == 120
-        assert (cfg.max_auto_per_cycle, cfg.max_gate_filings_per_cycle) == (1, 0)
+        assert cfg.max_auto_per_cycle == 1
         assert cfg.backlog_multiplier == 2
         assert cfg.refusal_streak_threshold == 3
         assert cfg.slug_collision_jaccard == 0.8
@@ -1540,19 +1537,15 @@ class TestConsolidationAutoConfig:
         with pytest.raises(ValidationError):
             ConsolidationAutoConfig(refusal_streak_threshold=0)
 
-    def test_negative_per_cycle_caps_rejected(self):
+    def test_a_negative_execution_cap_is_rejected(self):
         with pytest.raises(ValidationError):
             ConsolidationAutoConfig(max_auto_per_cycle=-1)
-        with pytest.raises(ValidationError):
-            ConsolidationAutoConfig(max_gate_filings_per_cycle=-1)
 
-    def test_zero_per_cycle_caps_accepted_as_off_switches(self):
-        """0 is a LEGAL value on both caps, not a bounds violation: it is the
-        narrow off switch that stops auto-execution (or gate filing) while
-        leaving the rest of the pipeline observing."""
-        cfg = ConsolidationAutoConfig(max_auto_per_cycle=0, max_gate_filings_per_cycle=0)
-        assert cfg.max_auto_per_cycle == 0
-        assert cfg.max_gate_filings_per_cycle == 0
+    def test_a_zero_execution_cap_is_accepted_as_an_off_switch(self):
+        """0 is a LEGAL value, not a bounds violation: it is the narrow off
+        switch that stops auto-execution while leaving the rest of the
+        pipeline observing."""
+        assert ConsolidationAutoConfig(max_auto_per_cycle=0).max_auto_per_cycle == 0
 
     # --- the adjudicator's leaves (plans/consolidation-adjudicator-prd.md K7) ---
 
@@ -1567,11 +1560,9 @@ class TestConsolidationAutoConfig:
         assert cfg.outcome_retention_days == 90
         assert cfg.memo_days == 30
 
-    def test_gate_filing_cap_survives_until_the_executor_stops_reading_it(self):
-        """K7 retires max_gate_filings_per_cycle together with the executor
-        code that reads it (task γ), not in the change that adds the new
-        leaves."""
-        assert 'max_gate_filings_per_cycle' in ConsolidationAutoConfig.model_fields
+    def test_the_gate_filing_cap_is_retired(self):
+        """K7: the executor files no curator gate, so nothing caps its filings."""
+        assert 'max_gate_filings_per_cycle' not in ConsolidationAutoConfig.model_fields
 
     @pytest.mark.parametrize(
         ('leaf', 'value'),

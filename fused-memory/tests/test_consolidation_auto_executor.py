@@ -759,6 +759,25 @@ class TestExecutionBudget:
         assert report.stats['auto_consolidations'] == 1
         assert report.stats['auto_consolidation_unexecuted'] == 1
 
+    @pytest.mark.asyncio
+    async def test_the_ranked_slice_is_the_adjudication_cap(self, ledger, queue):
+        svc = FakeMemoryService(
+            ledger, consolidation_auto=enabled_config(max_adjudications_per_cycle=2),
+        )
+        topics = ['auto-topic-one', 'auto-topic-two', 'auto-topic-three', 'auto-topic-four']
+        for topic in topics:
+            await propose(ledger, topic=topic, member_ids=svc.seed_many(3))
+        wiring = _wiring(svc)
+
+        report = await run(svc, queue=queue, adjudicator=wiring)
+
+        assert len(requests_of(wiring)) == 2
+        states = sorted([(await _row(ledger, topic=topic)).state for topic in topics])
+        assert states == ['addressed', 'addressed', 'proposed', 'proposed']
+        assert report.stats['auto_consolidation_applied_cap'] == 2
+        assert report.stats['auto_consolidation_unexecuted'] == 2
+
+
 #: A banner ``consolidation_auto.py::CORRECTION_BANNER_RE`` matches.
 BANNERED = '[CORRECTION 2026-11-01] The drain runs before the watchdog, not after it.'
 REPLACEMENT_CLAIM = 'The watchdog revives a wedged unit only after the scheduler drains its queue'
@@ -1726,9 +1745,7 @@ class TestBacklog:
     def _svc(self, ledger):
         return FakeMemoryService(
             ledger,
-            consolidation_auto=enabled_config(
-                max_auto_per_cycle=1, max_gate_filings_per_cycle=0, backlog_multiplier=2,
-            ),
+            consolidation_auto=enabled_config(max_adjudications_per_cycle=1, backlog_multiplier=2),
         )
 
     @pytest.mark.asyncio
@@ -1797,6 +1814,18 @@ class TestRowSelection:
 
 
 class TestVocabulary:
+    def test_the_stats_carry_every_k6_key(self):
+        k6 = {
+            f'auto_consolidation_{name}'
+            for name in (
+                'adjudicator_identity', 'mode', 'adjudications', 'memo_hits',
+                'adjudicator_failures', 'dropped', 'unresolved', 'repairs', 'reverted',
+                'adjudication_cost_usd', 'calibration',
+            )
+        }
+
+        assert k6 <= set(auto_consolidation_initial_stats())
+
     def test_no_gate_filing_is_counted(self):
         stats = auto_consolidation_initial_stats()
 
