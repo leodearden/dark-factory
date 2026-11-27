@@ -46,6 +46,10 @@ _NOW = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)
 _PERIOD = 3600.0
 
 
+# The scenes' wall clock: a task a tick ranks as a candidate is first eligible here.
+_TICK_AT = datetime(2026, 11, 1, tzinfo=UTC)
+
+
 def _pending(
     task_id: str, priority: str, *, deps: tuple[str, ...] = (), status: str = 'pending',
 ) -> dict:
@@ -70,6 +74,7 @@ def _scheduler(
     store = store_type(tmp_path / 'overrides.db') if with_store else None
     scheduler = Scheduler(
         config, event_store, override_store=store, time_source=time_source,
+        wall_time_source=lambda: _TICK_AT,
         state_snapshot_path=tmp_path / 'scheduler_state.json',
     )
     scheduler.finish_startup()
@@ -174,10 +179,10 @@ class TestSchedulerTaskPriority:
         await scheduler.acquire_next()
 
         assert scheduler.task_priority('P') == TaskPriority(
-            tier=PINNED, pinned=True, base_tier='low', pin_order=1,
+            tier=PINNED, pinned=True, base_tier='low', pin_order=1, age_anchor=_TICK_AT,
         )
         assert scheduler.task_priority('A') == TaskPriority(
-            tier='high', pinned=False, base_tier='high',
+            tier='high', pinned=False, base_tier='high', age_anchor=_TICK_AT,
         )
         assert scheduler.task_priority('unranked') == TaskPriority(tier=None, pinned=False)
         effective = scheduler.get_state_snapshot().effective_priorities
@@ -219,7 +224,7 @@ class TestSchedulerTaskPriority:
         await scheduler.acquire_next()
 
         assert scheduler.task_priority('A') == TaskPriority(
-            tier='medium', pinned=None, base_tier='medium',
+            tier='medium', pinned=None, base_tier='medium', age_anchor=_TICK_AT,
         )
 
     @pytest.mark.asyncio
@@ -247,7 +252,7 @@ class TestSchedulerTaskPriority:
 
         await scene.poll_after(60.0)
         assert scene.scheduler.task_priority('A') == TaskPriority(
-            tier=PINNED, pinned=True, base_tier='high', pin_order=1,
+            tier=PINNED, pinned=True, base_tier='high', pin_order=1, age_anchor=_TICK_AT,
         )
 
     @pytest.mark.asyncio

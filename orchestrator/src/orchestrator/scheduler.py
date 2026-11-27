@@ -8207,9 +8207,14 @@ class Scheduler:
         The base tier is the one :meth:`get_state_snapshot` exports as
         ``effective_priorities`` (unknown for a task no tick ranked); the pin
         comes from the lookup's own pin map (unknown when no override store is
-        wired). A pure dict read: never touches the override store.
+        wired); the age anchor is the task's first-eligible stamp, also read
+        from memory (eligibility_clock.py::EligibilityClock.first_eligible_at).
+        A pure dict read: never touches the override store.
         """
-        return self._lookup_pins.priority(task_id, self._last_effective_priorities.get(task_id))
+        return replace(
+            self._lookup_pins.priority(task_id, self._last_effective_priorities.get(task_id)),
+            age_anchor=self._eligibility.first_eligible_at(task_id),
+        )
 
     def get_state_snapshot(self) -> SchedulerStateSnapshot:
         """Return a frozen copy of the scheduler's current state.
