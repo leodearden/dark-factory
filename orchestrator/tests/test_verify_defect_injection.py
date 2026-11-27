@@ -20,6 +20,7 @@ import os
 import shlex
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,6 +32,7 @@ from shared.defect_plugin_location import DEFECT_PLUGIN_DIR
 from orchestrator import verify as verify_module
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
+from orchestrator.pytest_temp_root import private_roots_dir
 from orchestrator.verify import (
     VerifyResult,
     _archive_junit_report,
@@ -406,6 +408,9 @@ class TestVerifyLegInjectionEndToEnd:
         seed_dead_session_dirs(host)
         before = listing(host)
         monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(host))
+        temp_dir = tmp_path / 'tmp'
+        temp_dir.mkdir()
+        monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
         worktree = _make_fixture_project(tmp_path / 'worktree')
         recorded = worktree / 'pkg' / 'tests' / 'inherited-env.json'
         (recorded.parent / 'test_session_env.py').write_text(
@@ -424,10 +429,9 @@ class TestVerifyLegInjectionEndToEnd:
 
         assert result.passed, result.test_output
         session_env = json.loads(recorded.read_text(encoding='utf-8'))
-        assert session_env['temproot'] == str(host), (
-            'the nested session never inherited PYTEST_DEBUG_TEMPROOT, so it would '
-            'use the real host temp root and leave the stand-in untouched with or '
-            'without --basetemp: the assertion below would pass vacuously'
+        assert Path(session_env['temproot']).parent == private_roots_dir(), (
+            'verify handed the leg the inherited PYTEST_DEBUG_TEMPROOT instead of a '
+            f"private root of its own: the nested session ran under {session_env['temproot']!r}"
         )
         assert session_env['xdist_workerid'].startswith('gw'), (
             'the recorder ran outside any xdist worker, so the leg had no xdist '
