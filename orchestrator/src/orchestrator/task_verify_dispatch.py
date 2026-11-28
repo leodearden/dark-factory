@@ -50,7 +50,7 @@ from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_plan import (
     derive_verify_plan,
     executed_module_prefixes,
-    with_artifact_consumer_modules,
+    with_demanded_modules,
 )
 from orchestrator.verify_runner import RunnerUnavailable
 
@@ -735,13 +735,11 @@ class TaskVerifyDispatcher(DispatchRecords):
         base_sha = await self._git_ops.merge_base_with_main(tip_sha)
         files = await self._task_files(call, tip_sha, base_sha)
         existing = [f for f in files if (call.worktree / f).is_file()]
-        modules = tuple(with_artifact_consumer_modules(
-            call.config, call.module_configs, existing, 'task',
+        reader = _worktree_reader(call.worktree)
+        modules = tuple(with_demanded_modules(
+            call.config, call.module_configs, existing, 'task', reader,
         ))
-        plan = derive_verify_plan(
-            existing, list(modules), call.config,
-            _worktree_reader(call.worktree), role='task',
-        )
+        plan = derive_verify_plan(existing, list(modules), call.config, reader, role='task')
         return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(plan))
 
     async def _task_files(
