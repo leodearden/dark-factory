@@ -596,6 +596,7 @@ class TestReverifyGateRecordsItsDecision:
             'task_id': rebased.request.task_id,
             'reason': 'overlap',
             'reverify': True,
+            'full_gate': True,
             'merge_sha': rebased.rebased_sha,
             'verified_merge_sha': rebased.verified,
             'rebased_from': rebased.rebased_from,
@@ -603,6 +604,10 @@ class TestReverifyGateRecordsItsDecision:
             'overlap': ['shared.txt'],
             'overlap_total': 1,
             'blockers': [],
+            'docs_paths': [],
+            'docs_paths_total': 0,
+            'docs_commands': None,
+            'docs_miss': None,
         }]
         [verify] = scene.verify_rows(rebased.rebased_sha)
         assert verify['passed'] is True

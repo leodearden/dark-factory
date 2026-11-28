@@ -3,18 +3,22 @@
 ``gates.py::_reverify_rebased_tree`` decides, for a request whose verified
 merge was rebased onto a moved main, whether that rebased tree may advance
 without a fresh verify. ``ReverifyGateReason`` names every way the decision
-can go, and is the one home of which reasons skip the verify and which
-``GateClearance`` a skip yields. ``ReverifyGateDecision`` records the facts
-the decision was made on, and carries the history leg command a
-``same_tree_history_leg`` decision runs; ``event_data`` renders the facts as
-the row's payload.
+can go, and is the one home of which reasons skip the verify, which run the
+full gate, and which ``GateClearance`` a skip or a passing verify yields.
+``ReverifyGateDecision`` records the facts the decision was made on, and
+carries what an inline verify runs: the history leg command of a
+``same_tree_history_leg`` decision, or the docs checks of a ``docs_delta`` one;
+``event_data`` renders the facts as the row's payload.
 
 The row is written BEFORE any re-verify runs, so it states what the gate
 decided, not how a fired re-verify ended: that verdict is the ``merge_verify``
 row with the same task id and merge sha, and the clearance a request advanced
 on is its ``merge_attempt{gate_retry}`` row. A re-verify handed back as a
 ``ReverifyDispatch`` runs as the rebased head's own dispatch, so its verdict is
-that dispatch's ordinary ``merge_verify`` row.
+that dispatch's ordinary ``merge_verify`` row. A ``docs_delta`` decision's docs
+checks run inline, never as a dispatch (task 6661): their verdict is that
+verify's ``merge_verify`` and ``merge_gate_resolution`` rows, which follow the
+gate row.
 """
 
 from __future__ import annotations
@@ -24,6 +28,8 @@ from collections.abc import Mapping
 from enum import StrEnum
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.narrow_gate_class import GateMiss, MergeGateResolution
+from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
 
 MAX_RECORDED_OVERLAP_PATHS = 10
 MAX_LOGGED_OVERLAP_PATHS = 5
@@ -40,10 +46,12 @@ class GateClearance(StrEnum):
     """A full re-verify of the rebased tree passed."""
     history_leg = 'history_leg'
     """The rebased tree is the verified tree, and the project's declared history leg passed."""
+    docs_delta = 'docs_delta'
+    """The intervening main delta was docs-class and the docs checks passed on the rebased tree."""
 
 
 class ReverifyGateReason(StrEnum):
-    """How the gate decided one rebased tree; only the skips map to a ``GateClearance``."""
+    """How the gate decided one rebased tree: a skip clears at once, any other reason clears on a passing verify."""
 
     same_tree = 'same_tree'
     """The rebased tree is the verified tree (only under ``merge_gate_history_pure``)."""
@@ -58,6 +66,9 @@ class ReverifyGateReason(StrEnum):
     same_tree_history_leg = 'same_tree_history_leg'
     """The rebased tree is the verified tree, but the project declares a history leg, so only
     that leg runs (``merge_gate_history_pure`` with ``merge_gate_history_test_command``)."""
+    docs_delta = 'docs_delta'
+    """The intervening main delta and the rebased tree's own delta are docs-class, so only the
+    docs checks run, inline (``narrow_merge_gate.reverify_docs_delta``, task 6661)."""
 
     @property
     def skip_clearance(self) -> GateClearance | None:
@@ -67,11 +78,28 @@ class ReverifyGateReason(StrEnum):
     def reverifies(self) -> bool:
         return self not in _SKIP_CLEARANCE
 
+    @property
+    def runs_full_gate(self) -> bool:
+        """It re-verifies the rebased tree under the full merge gate, not an inline leg."""
+        return self.reverifies and self not in _INLINE_VERIFY_CLEARANCE
+
+    @property
+    def verified_clearance(self) -> GateClearance:
+        """The clearance a passing verify under this reason earns; a skip runs no verify, so has none."""
+        if not self.reverifies:
+            raise ValueError(f'reason {self} skips the verify, so no verify clears it')
+        return _INLINE_VERIFY_CLEARANCE.get(self, GateClearance.reverified)
+
 
 _SKIP_CLEARANCE: Mapping[ReverifyGateReason, GateClearance] = {
     ReverifyGateReason.same_tree: GateClearance.same_tree,
     ReverifyGateReason.disjoint: GateClearance.disjoint,
 }
+_INLINE_VERIFY_CLEARANCE: Mapping[ReverifyGateReason, GateClearance] = {
+    ReverifyGateReason.same_tree_history_leg: GateClearance.history_leg,
+    ReverifyGateReason.docs_delta: GateClearance.docs_delta,
+}
+_DOCS_MISS_REASONS = frozenset({ReverifyGateReason.overlap, ReverifyGateReason.disjoint_untrusted})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,6 +113,8 @@ class ReverifyGateDecision:
     overlap: tuple[str, ...] = ()
     blockers: tuple[str, ...] = ()
     history_leg_command: str | None = None
+    docs_gate: NarrowGateDecision | None = None
+    docs_miss: GateMiss | None = None
 
     def __post_init__(self) -> None:
         overlap_fits = bool(self.overlap) == (self.reason is ReverifyGateReason.overlap)
@@ -95,13 +125,21 @@ class ReverifyGateDecision:
         leg_fits = (leg is not None) == (
             self.reason is ReverifyGateReason.same_tree_history_leg
         ) and (leg is None or bool(leg.strip()))
-        if not (overlap_fits and blockers_fit and leg_fits):
+        docs_gate = None if self.docs_gate is None else self.docs_gate.resolution.value
+        docs_gate_fits = (docs_gate is not None) == (
+            self.reason is ReverifyGateReason.docs_delta
+        ) and docs_gate in (None, MergeGateResolution.DOCS.value)
+        docs_miss_fits = self.docs_miss is None or self.reason in _DOCS_MISS_REASONS
+        if not (overlap_fits and blockers_fit and leg_fits and docs_gate_fits and docs_miss_fits):
             raise ValueError(
                 f'ReverifyGateDecision for task {self.task_id}: reason {self.reason} '
                 f'requires overlap paths exactly for overlap, blockers exactly for '
-                f'disjoint_untrusted and a non-blank history leg command exactly for '
-                f'same_tree_history_leg; got overlap={self.overlap!r}, '
-                f'blockers={self.blockers!r}, history_leg_command={leg!r}'
+                f'disjoint_untrusted, a non-blank history leg command exactly for '
+                f'same_tree_history_leg, a docs_gate docs decision exactly for docs_delta '
+                f'and a docs_miss only for overlap or disjoint_untrusted; got '
+                f'overlap={self.overlap!r}, blockers={self.blockers!r}, '
+                f'history_leg_command={leg!r}, docs_gate={docs_gate!r}, '
+                f'docs_miss={self.docs_miss!r}'
             )
 
     @property
@@ -110,13 +148,16 @@ class ReverifyGateDecision:
 
     @property
     def dispatches(self) -> bool:
-        """A full re-verify of the rebased tree: it re-verifies and runs no history leg."""
-        return self.reverifies and self.history_leg_command is None
+        """A full re-verify of the rebased tree, which a single-branch caller runs as a dispatch."""
+        return self.reason.runs_full_gate
 
     def event_data(self) -> dict:
+        docs_paths = () if self.docs_gate is None else self.docs_gate.changed_paths
+        docs_plan = None if self.docs_gate is None else self.docs_gate.plan
         return {
             'reason': str(self.reason),
             'reverify': self.reverifies,
+            'full_gate': self.reason.runs_full_gate,
             'merge_sha': self.merge_sha,
             'verified_merge_sha': self.verified_merge_sha,
             'rebased_from': self.rebased_from,
@@ -124,6 +165,12 @@ class ReverifyGateDecision:
             'overlap': list(self.overlap[:MAX_RECORDED_OVERLAP_PATHS]),
             'overlap_total': len(self.overlap),
             'blockers': list(self.blockers),
+            'docs_paths': list(docs_paths[:MAX_RECORDED_OVERLAP_PATHS]),
+            'docs_paths_total': len(docs_paths),
+            'docs_commands': None if docs_plan is None else list(planned_commands(docs_plan)),
+            'docs_miss': None if self.docs_miss is None else {
+                'reason': str(self.docs_miss.reason), 'path': self.docs_miss.path,
+            },
         }
 
 
@@ -138,7 +185,7 @@ class ReverifyDispatch:
             raise ValueError(
                 f'ReverifyDispatch for task {self.decision.task_id}: reason '
                 f'{self.decision.reason} does not dispatch; only a decision that '
-                f're-verifies with no history leg can be handed back as a dispatch'
+                f'runs the full gate can be handed back as a dispatch'
             )
 
 
