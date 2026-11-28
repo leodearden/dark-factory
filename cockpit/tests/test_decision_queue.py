@@ -671,6 +671,45 @@ class TestOrderQueue:
         assert len(items) == 1
         assert items[0].target == DisplayTarget(kind='wm', wm_title='unblock:df#2085 slug')
 
+    def test_session_item_target_carries_the_t3_thread_and_environment(self):
+        from cockpit.backends import DisplayTarget
+        from cockpit.panes.decision_queue import order_queue
+        from cockpit.priority import Priorities
+
+        display = session_records.Display(
+            kind='t3', wm_title='unblock:df#7489 t', t3_thread_id='th-1', t3_environment_id='env-1'
+        )
+        session = _make_session(
+            session_slug='awaiting-t3', status=session_records.Status.AWAITING_INPUT, display=display
+        )
+
+        items = order_queue([], [session], Priorities.default(), _NOW)
+
+        assert len(items) == 1
+        assert items[0].target == DisplayTarget(
+            kind='t3', wm_title='unblock:df#7489 t', t3_thread_id='th-1', t3_environment_id='env-1'
+        )
+
+    def test_decision_item_target_carries_the_linked_t3_thread_and_environment(self):
+        from cockpit.backends import DisplayTarget
+        from cockpit.panes.decision_queue import order_queue
+        from cockpit.priority import Priorities
+
+        display = session_records.Display(
+            kind='t3', wm_title='unblock:df#7489 t', t3_thread_id='th-1', t3_environment_id='env-1'
+        )
+        linked_session = _make_session(
+            session_slug='linked-t3', status=session_records.Status.RUNNING, display=display
+        )
+        decision = _make_decision(session_id='linked-t3', state=dr.DecisionState.OPEN)
+
+        items = order_queue([decision], [linked_session], Priorities.default(), _NOW)
+
+        assert len(items) == 1
+        assert items[0].target == DisplayTarget(
+            kind='t3', wm_title='unblock:df#7489 t', t3_thread_id='th-1', t3_environment_id='env-1'
+        )
+
     def test_decision_item_target_resolved_from_linked_session_display(self):
         from cockpit.backends import DisplayTarget
         from cockpit.panes.decision_queue import order_queue
