@@ -1305,7 +1305,10 @@ class SessionResumeConfig(BaseModel):
         description=(
             'A task whose sidecar resume_count has reached this cap degrades '
             'to fresh dispatch with a session_resume_capped event (by-design '
-            'throttling — does NOT feed the fallback-storm streak). Must be '
+            'throttling — does NOT feed the fallback-storm streak). Every '
+            'adopted --resume increments the sidecar resume_count, both a '
+            'crash-recovery resume and an in-process progress-resume of a '
+            'ceiling-killed implementer, so both consume this cap. Must be '
             '>= 1. Default 3 matches the 8h restart cadence against a '
             'multi-day (~30h) task legitimately resuming ~3x.'
         ),
