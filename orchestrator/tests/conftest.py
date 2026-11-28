@@ -506,6 +506,27 @@ def _isolate_warm_lane_script_dir(monkeypatch):
     )
 
 
+#: Guaranteed-absent T3 home for the autouse pin below; fixed like _ABSENT_WARM_LANE_SCRIPT_DIR above.
+_ABSENT_T3_HOME = "/nonexistent/df-t3-home"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_t3_home(monkeypatch):
+    """Pin T3CODE_HOME ABSENT so no test reaches the workstation's real T3 server.
+
+    The orchestrator-startup T3 session sweep
+    (``orchestrator/src/orchestrator/harness.py::Harness._sweep_t3_sessions``)
+    would otherwise read the real ``~/.t3/userdata/server-runtime.json``, call
+    the live T3 server and mark records in the real ``~/.claude/fleet``.  With
+    the home absent, ``spawn_t3_lane.py::read_server_runtime`` finds nothing and
+    the sweep answers ``no-launcher reason=server-runtime-missing`` before any
+    network or fleet access.  ``tests/scripts/test_spawn_claude.py`` pins
+    T3CODE_HOME to a /nonexistent path the same way; a test needing a T3 home
+    sets its own with ``monkeypatch.setenv``, which wins.
+    """
+    monkeypatch.setenv("T3CODE_HOME", _ABSENT_T3_HOME)
+
+
 #: The repr of every unittest.mock class, plus its sqlite -wal/-shm/-journal sidecars.
 _MOCK_REPR_ENTRY_GLOB = '<*Mock *'
 
