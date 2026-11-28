@@ -1193,6 +1193,54 @@ class TestLaunchFailures:
         assert line.startswith('no-launcher reason=descriptor-unreachable detail=')
 
 
+class TestSweepT3Sessions:
+    """``sweep_t3_sessions``: the sweep the orchestrator runs at startup, outside any verb."""
+
+    def test_a_gone_threads_record_is_marked_and_the_sweep_reports_it(
+        self, env: Env, t3: FakeT3Server, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        stale_dir = stale_t3_record(env)
+        t3.tool_replies['t3_thread_read'] = ToolFailure('thread_not_found', 'Thread th-vanished was not found.')
+
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
+            verdict = lane.sweep_t3_sessions(os.environ)
+
+        assert verdict == f'swept environment_id={ENVIRONMENT_ID} marked=1'
+        stale = session_records.read_record(Path(stale_dir).name, root=env.fleet)
+        assert (stale.status, stale.exit_code) == (session_records.Status.EXITED, session_reaper.ORPHAN_EXIT_CODE)
+        assert t3.tool_calls('t3_thread_list') == [{'allProjects': True, 'limit': 100}]
+        assert sweep_line_levels(caplog) == [logging.INFO]
+
+    def test_an_unpaired_host_is_reported_and_never_self_pairs(
+        self, env: Env, t3_server: FakeT3Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        point_runtime_at(env, t3_server)
+        put_fake_t3_cli_on_path(t3_server, tmp_path, monkeypatch, version_line='t3 v0.1.6')
+
+        verdict = lane.sweep_t3_sessions(os.environ)
+
+        assert verdict.startswith('no-launcher reason=t3-mcp-unpaired')
+        assert t3_mcp_client.read_credential_status(ENVIRONMENT_ID, root=env.fleet).credential is None
+        assert t3_server.mcp_requests() == []
+
+    def test_an_incomplete_listing_is_sweep_skipped(self, env: Env, t3: FakeT3Server) -> None:
+        stale_dir = stale_t3_record(env)
+        t3.tool_replies['t3_thread_list'] = ToolFailure('orchestration_error', 'listing lost')
+
+        verdict = lane.sweep_t3_sessions(os.environ)
+
+        assert verdict == 'sweep-skipped'
+        assert session_records.read_record(Path(stale_dir).name, root=env.fleet).status == session_records.Status.LAUNCHING
+
+    def test_no_server_runtime_is_no_launcher(self, env: Env, t3: FakeT3Server) -> None:
+        remove_runtime(env)
+
+        verdict = lane.sweep_t3_sessions(os.environ)
+
+        assert verdict.startswith('no-launcher reason=server-runtime-missing')
+        assert t3.mcp_requests() == []
+
+
 # ---------------------------------------------------------------------------
 # Transcripts, await-started, binding
 # ---------------------------------------------------------------------------
