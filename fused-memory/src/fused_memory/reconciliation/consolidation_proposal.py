@@ -351,6 +351,10 @@ class ProposalOutcome:
 
     An outcome that touched the corpus (``executed``) is the authoritative
     record of the run and the source a reversal reads, so its row never expires.
+
+    ``reused_from`` marks a row whose decision is a memo copy of that row's.
+    ``adjudication_reused_from`` marks a row whose adjudication came from that
+    row's, so no adjudicator call was made for it.
     """
 
     state: ProposalState
@@ -372,9 +376,12 @@ class ProposalOutcome:
     effective_claim: str | None = None
     effective_category: str | None = None
     reused_from: ProposalRef | None = None
+    adjudication_reused_from: ProposalRef | None = None
     adjudication: AdjudicationRecord | None = None
 
     def __post_init__(self) -> None:
+        if self.adjudication_reused_from is not None and self.adjudication is None:
+            raise ValueError('adjudication_reused_from is set but the row carries no adjudication')
         frozen = MappingProxyType({code: tuple(ids) for code, ids in self.repaired.items()})
         object.__setattr__(self, 'repaired', frozen)
 
@@ -406,7 +413,11 @@ class ProposalOutcome:
             'effective_claim': self.effective_claim,
             'effective_category': self.effective_category,
             'reused_from': None if self.reused_from is None else self.reused_from.to_payload(),
-            'adjudication': None if self.adjudication is None else self.adjudication.to_payload(),
+            'adjudication_reused_from': (
+                None if self.adjudication_reused_from is None
+                else self.adjudication_reused_from.to_payload()
+            ),
+            'adjudication':None if self.adjudication is None else self.adjudication.to_payload(),
         }
 
     @classmethod
@@ -442,6 +453,9 @@ class ProposalOutcome:
             effective_claim=_optional_str(payload, 'effective_claim'),
             effective_category=_optional_str(payload, 'effective_category'),
             reused_from=_optional_object(payload, 'reused_from', ProposalRef.from_payload),
+            adjudication_reused_from=_optional_object(
+                payload, 'adjudication_reused_from', ProposalRef.from_payload,
+            ),
             adjudication=_optional_object(payload, 'adjudication', AdjudicationRecord.from_payload),
         )
 

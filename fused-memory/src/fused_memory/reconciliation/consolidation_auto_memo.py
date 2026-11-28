@@ -3,8 +3,11 @@
 ``plans/consolidation-adjudicator-prd.md`` K4. Once per cycle the executor
 indexes the project's unexpired proposal rows decided in the last
 ``memo_days``: adjudications by context key, code refusals by members key and
-codes, reverts by members key. Only ORIGINAL decisions are indexed; a row
-copied from a memo (``reused_from``) never extends one.
+codes, reverts by members key. Only ORIGINAL decisions are indexed, and a row
+carries two markers of what it copied: ``adjudication_reused_from`` when its
+adjudication came from the memo, ``reused_from`` when its decision did. An
+adjudication is indexed unless it was reused; a refusal or revert unless the
+decision was. A copy therefore never extends a memo.
 """
 
 from __future__ import annotations
@@ -95,12 +98,14 @@ def build_memo_index(
     refusals: dict[RefusalKey, MemoEntry] = {}
     reverts: dict[str, MemoEntry] = {}
     since = now - timedelta(days=memo_days)
-    for acted, members_key, entry in sorted(_originals(rows, now=now), key=lambda o: o[0]):
+    for acted, members_key, entry in sorted(_keyed_decisions(rows, now=now), key=lambda o: o[0]):
         if acted < since:
             continue
         outcome = entry.outcome
-        if outcome.adjudication is not None:
+        if outcome.adjudication is not None and outcome.adjudication_reused_from is None:
             adjudications[outcome.adjudication.context_key] = entry
+        if outcome.reused_from is not None:
+            continue
         if outcome.state is ProposalState.REFUSED:
             refusals[(members_key, frozenset(outcome.reason_codes))] = entry
         if outcome.state is ProposalState.REVERTED:
@@ -112,10 +117,10 @@ def build_memo_index(
     )
 
 
-def _originals(
+def _keyed_decisions(
     rows: Iterable[ReconLedgerRecord], *, now: datetime,
 ) -> Iterator[tuple[datetime, str, MemoEntry]]:
-    """``(acted_at, members_key, entry)`` per unexpired row recording an original keyed decision."""
+    """``(acted_at, members_key, entry)`` per unexpired, decodable row with a members key."""
     for row in rows:
         if _expired(row, now):
             continue
@@ -123,7 +128,7 @@ def _originals(
         if decoded is None:
             continue
         acted, outcome = decoded
-        if outcome.reused_from is None and outcome.members_key is not None:
+        if outcome.members_key is not None:
             yield acted, outcome.members_key, MemoEntry(ref=ProposalRef.from_record(row), outcome=outcome)
 
 
