@@ -11,7 +11,7 @@ from _fm_helpers import seed_resolved_ticket
 from shared.async_sqlite_base import CheckpointResult
 from test_daemon_connect_consolidation import assert_connection_thread_is_daemon
 
-from fused_memory.middleware.curation_deferral import CurationRetryPolicy, DeferReason
+from fused_memory.middleware.curation_deferral import BacklogKind, CurationRetryPolicy, DeferReason
 from fused_memory.middleware.ticket_store import (
     CurationBacklog,
     OrphanedPendingRecovery,
@@ -1260,14 +1260,19 @@ class TestCurationParking:
 
         backlog = await store.summarise_awaiting_curation()
 
+        nothing = BacklogKind.NOTHING_CURATED
         assert backlog == [
-            CurationBacklog(project_id='p', defer_reason=auth_failed, count=1,
-                            oldest_created_at='2026-10-18T10:00:00+00:00', max_attempts=1),
-            CurationBacklog(project_id='p', defer_reason=capped, count=2,
-                            oldest_created_at='2026-10-18T09:00:00+00:00', max_attempts=2),
-            CurationBacklog(project_id='q', defer_reason=capped, count=1,
-                            oldest_created_at='2026-10-18T08:00:00+00:00', max_attempts=1),
+            CurationBacklog(project_id='p', defer_reason=auth_failed, kind=nothing, count=1,
+                            oldest_created_at='2026-10-18T10:00:00+00:00', max_attempts=1,
+                            max_reason_attempts=1, curated_meanwhile=0),
+            CurationBacklog(project_id='p', defer_reason=capped, kind=nothing, count=2,
+                            oldest_created_at='2026-10-18T09:00:00+00:00', max_attempts=2,
+                            max_reason_attempts=2, curated_meanwhile=0),
+            CurationBacklog(project_id='q', defer_reason=capped, kind=nothing, count=1,
+                            oldest_created_at='2026-10-18T08:00:00+00:00', max_attempts=1,
+                            max_reason_attempts=1, curated_meanwhile=0),
         ]
+        assert all(type(group.kind) is BacklogKind for group in backlog)
         assert all(type(group.defer_reason) is DeferReason for group in backlog)
 
     @pytest.mark.asyncio
@@ -1289,7 +1294,9 @@ class TestCurationParking:
         ]:
             _rewrite_row(db_path, tid, created_at=created_at)
 
-        rows = await store.oldest_awaiting_curation('p', defer_reason=capped, limit=2)
+        rows = await store.oldest_awaiting_curation(
+            'p', defer_reason=capped, kind=BacklogKind.NOTHING_CURATED, limit=2,
+        )
 
         assert [row['ticket_id'] for row in rows] == [oldest, middle]
 
@@ -1319,6 +1326,162 @@ class TestCurationParking:
         assert row['resolved_at'] is not None
         assert row['next_attempt_at'] is None
         assert await store.requeue_awaiting_curation(tid) is False
+
+
+# ---------------------------------------------------------------------------
+# Whether a parked ticket kept failing while its project's others curated (task 7365)
+# ---------------------------------------------------------------------------
+
+
+_BETWEEN = datetime(2026, 10, 18, 12, 15, 0, tzinfo=UTC)
+
+
+async def _failing_between(
+    store: TicketStore, project: str, first: datetime, last: datetime,
+    *, reason: DeferReason = DeferReason.CORPUS_FAILED,
+) -> str:
+    """A ticket of *project* parked for *reason* at *first* and again at *last*."""
+    tid = await store.submit(project, '{}')
+    await _park(store, tid, reason=reason, error='RuntimeError: first', now=first)
+    await _park_requeued(store, tid, reason=reason, error='RuntimeError: last', now=last)
+    return tid
+
+
+async def _resolved(
+    store: TicketStore, db_path, project: str, *, status: str = 'created', at: datetime = _T2,
+) -> str:
+    tid = await store.submit(project, '{}')
+    assert await store.mark_resolved(tid, status=status, task_id='7') is True
+    _rewrite_row(db_path, tid, resolved_at=at.isoformat())
+    return tid
+
+
+async def _kinds(store: TicketStore) -> list[tuple[str, BacklogKind, int, int]]:
+    return [
+        (group.project_id, group.kind, group.count, group.curated_meanwhile)
+        for group in await store.summarise_awaiting_curation()
+    ]
+
+
+class TestCuratedWhileFailing:
+    @pytest.fixture
+    def db_path(self, tmp_path):
+        return tmp_path / 'tickets.db'
+
+    @pytest.mark.asyncio
+    async def test_a_ticket_failing_around_others_verdicts_is_others_curated(self, store, db_path):
+        parked = await _failing_between(store, 'p', _T1, _T3)
+        await _resolved(store, db_path, 'p', status='created')
+        await _resolved(store, db_path, 'p', status='combined')
+        created_at = (await store.get(parked))['created_at']
+
+        backlog = await store.summarise_awaiting_curation()
+
+        assert backlog == [
+            CurationBacklog(
+                project_id='p', defer_reason=DeferReason.CORPUS_FAILED,
+                kind=BacklogKind.OTHERS_CURATED, count=1, oldest_created_at=created_at,
+                max_attempts=2, max_reason_attempts=2, curated_meanwhile=2,
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('project', 'status', 'at'),
+        [
+            ('p', 'created', _T1 - timedelta(minutes=1)),
+            ('p', 'created', _T1),
+            ('p', 'created', _T3),
+            ('p', 'created', _T3 + timedelta(minutes=1)),
+            ('p', 'failed', _T2),
+            ('p', 'refused', _T2),
+            ('p', 'cancelled', _T2),
+            ('q', 'created', _T2),
+        ],
+        ids=[
+            'before-the-window', 'at-its-start', 'at-its-end', 'after-the-window',
+            'failed', 'refused', 'cancelled', 'another-project',
+        ],
+    )
+    async def test_only_a_verdict_of_the_same_project_strictly_inside_the_window_counts(
+        self, store, db_path, project, status, at,
+    ):
+        await _failing_between(store, 'p', _T1, _T3)
+        await _resolved(store, db_path, project, status=status, at=at)
+
+        assert await _kinds(store) == [('p', BacklogKind.NOTHING_CURATED, 1, 0)]
+
+    @pytest.mark.asyncio
+    async def test_a_single_deferral_has_an_empty_window(self, store, db_path):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, now=_T2)
+        await _resolved(store, db_path, 'p', at=_T2)
+
+        assert await _kinds(store) == [('p', BacklogKind.NOTHING_CURATED, 1, 0)]
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_row_without_a_window_is_nothing_curated(self, store, db_path):
+        tid = await _failing_between(store, 'p', _T1, _T3)
+        _rewrite_row(
+            db_path, tid, reason_attempts=0, reason_first_deferred_at=None, last_deferred_at=None,
+        )
+        await _resolved(store, db_path, 'p')
+
+        [group] = await store.summarise_awaiting_curation()
+
+        assert (group.kind, group.max_reason_attempts, group.curated_meanwhile) == (
+            BacklogKind.NOTHING_CURATED, 0, 0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_one_reason_splits_into_a_stalled_and_an_others_curated_group(self, store, db_path):
+        long_streak = await _failing_between(store, 'p', _T1, _T3)
+        await _resolved(store, db_path, 'p', at=_T2)
+        inside_outage = await _failing_between(store, 'p', _T2 + timedelta(minutes=5), _T3)
+
+        backlog = await store.summarise_awaiting_curation()
+        stalled = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.CORPUS_FAILED, kind=BacklogKind.NOTHING_CURATED, limit=10,
+        )
+        others = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.CORPUS_FAILED, kind=BacklogKind.OTHERS_CURATED, limit=10,
+        )
+
+        assert [(g.defer_reason, g.kind, g.count) for g in backlog] == [
+            (DeferReason.CORPUS_FAILED, BacklogKind.NOTHING_CURATED, 1),
+            (DeferReason.CORPUS_FAILED, BacklogKind.OTHERS_CURATED, 1),
+        ]
+        assert [row['ticket_id'] for row in stalled] == [inside_outage]
+        assert [row['ticket_id'] for row in others] == [long_streak]
+
+    @pytest.mark.asyncio
+    async def test_a_group_counts_each_curated_other_once(self, store, db_path):
+        await _failing_between(store, 'p', _T1, _T3)
+        await _failing_between(store, 'p', _T1, _T3)
+        await _resolved(store, db_path, 'p')
+
+        assert await _kinds(store) == [('p', BacklogKind.OTHERS_CURATED, 2, 1)]
+
+    @pytest.mark.asyncio
+    async def test_oldest_awaiting_curation_reads_one_kind_oldest_first_and_limited(
+        self, store, db_path,
+    ):
+        oldest, middle, newest = [await _failing_between(store, 'p', _T1, _T3) for _ in range(3)]
+        stalled = await _failing_between(store, 'p', _BETWEEN, _T3)
+        await _resolved(store, db_path, 'p', at=_T2 - timedelta(minutes=20))
+        for tid, created_at in [
+            (oldest, '2026-10-18T08:00:00+00:00'), (middle, '2026-10-18T09:00:00+00:00'),
+            (newest, '2026-10-18T10:00:00+00:00'), (stalled, '2026-10-18T07:00:00+00:00'),
+        ]:
+            _rewrite_row(db_path, tid, created_at=created_at)
+
+        rows = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.CORPUS_FAILED, kind=BacklogKind.OTHERS_CURATED, limit=2,
+        )
+
+        assert [row['ticket_id'] for row in rows] == [oldest, middle]
+        assert [row['curated_meanwhile'] for row in rows] == [1, 1]
+        assert _history(rows[0]) == ('RuntimeError: last', 2, _T1.isoformat(), _T3.isoformat())
 
 
 # ---------------------------------------------------------------------------
