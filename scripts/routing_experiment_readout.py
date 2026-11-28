@@ -435,6 +435,11 @@ def _plan_shape(decisions: Sequence[_Event]) -> tuple[int | None, int | None]:
     return None, None
 
 
+def _exp2_arm_key(metadata: Mapping[str, object]) -> str | None:
+    """The create-time candidate_key the curator stamped: experiment 2's arm was drawn from it."""
+    return _text(metadata.get(ARM_KEY_METADATA_KEY))
+
+
 def _record(
     project: str, task_id: str, key: str, bucket: int, ledger: _TaskLedger,
     metadata: Mapping[str, object],
@@ -457,7 +462,7 @@ def _record(
         ),
         complexity=_text(metadata.get('complexity')),
         curator_complexity_hint=_text(metadata.get(COMPLEXITY_HINT_METADATA_KEY)),
-        exp2_arm_key=_text(metadata.get(ARM_KEY_METADATA_KEY)),
+        exp2_arm_key=_exp2_arm_key(metadata),
         final_outcome=ledger.results[-1].outcome,
         blocked_or_escalated=any(result.outcome in BLOCKED_OUTCOMES for result in ledger.results),
         max_review_cycles=max(result.review_cycles for result in ledger.results),
@@ -528,7 +533,7 @@ def _split_key(task_id: str, metadata: Mapping[str, object], kind: KeyKind) -> s
     """
     if kind is KeyKind.TASK_ID:
         return task_id
-    return _text(metadata.get(ARM_KEY_METADATA_KEY))
+    return _exp2_arm_key(metadata)
 
 
 def _keyed_records(
@@ -1299,6 +1304,11 @@ def _warn(message: str) -> None:
     print(f'routing_experiment_readout: {message}', file=sys.stderr)
 
 
+def table_unproven(settings: Settings, evidence: ProducerEvidence) -> bool:
+    """No table can be computed: the subset or the key needs a producer that wrote nothing."""
+    return subset_unproven(settings.subset, evidence) or key_unproven(settings.key, evidence)
+
+
 def table_unproven_reasons(settings: Settings, evidence: ProducerEvidence) -> list[str]:
     """Why no table can be computed: each producer the subset or key needs that wrote nothing."""
     reasons = []
@@ -1319,7 +1329,7 @@ def table_unproven_reasons(settings: Settings, evidence: ProducerEvidence) -> li
 def build_report(settings: Settings, source: RootSource, load: FleetLoad) -> Report:
     """The report over *load*: no comparison when the subset or the key cannot be formed."""
     tasks, exclusions = select_subset(load, settings.subset)
-    comparisons = () if table_unproven_reasons(settings, load.evidence) else compare_arms(
+    comparisons = () if table_unproven(settings, load.evidence) else compare_arms(
         tasks, METRICS, settings.buckets, settings.resamples, random.Random(settings.seed)
     )
     verdict = aa_verdict(comparisons) if settings.aa and comparisons else None
