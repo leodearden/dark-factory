@@ -96,9 +96,10 @@ def run_command(argv: Sequence[str]) -> CommandResult:
 class FocusArrangeBackend(Protocol):
     """Uniform focus/arrange surface for a session's terminal (PRD §6.2 / C4).
 
-    wm/X11 (WmBackend) and tmux (TmuxBackend) each implement this; a future
-    kdotool/KWin (Wayland) backend only needs to satisfy this Protocol — no
-    cockpit change required (PRD §5.7).
+    wm/X11 (WmBackend), tmux (TmuxBackend) and T3 Code threads (T3Backend)
+    each implement this; a future kdotool/KWin (Wayland) backend only needs
+    to satisfy this Protocol and a row in backends/routing.py's table (PRD
+    §5.7).
     """
 
     def focus(self, target: DisplayTarget) -> FocusResult:

@@ -79,8 +79,9 @@ class TestIsRoutedKind:
 
     def test_the_routed_kinds_are_exactly_the_registry_display_kinds(self):
         """A DisplayKind member added without a cockpit backend fails here, not at Enter."""
-        from cockpit.backends import is_routed_kind
         from orchestrator.session_records import DisplayKind
+
+        from cockpit.backends import is_routed_kind
 
         wire_kinds = {kind.value for kind in DisplayKind}
         candidates = {'wm', 'tmux', 't3', 'weird'} | wire_kinds
