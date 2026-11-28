@@ -15406,8 +15406,11 @@ class Harness:
 
         return any(l1_id not in promoted for l1_id in l1_ids)
 
-    async def _watcher_supervisor_loop(self) -> None:
+    async def _watcher_supervisor_loop(self, clock: Callable[[], float] = time.monotonic) -> None:
         """Supervisor loop — restart watcher rotations until shutdown.
+
+        *clock* is the monotonic time source for rotation durations and guard
+        windows, injectable so tests can script it.
 
         Classification:
           clean exit (success=True and not timed_out) → immediate restart,
@@ -15461,7 +15464,7 @@ class Harness:
             # rotation launch entirely when the L1 queue has no actionable
             # work; fails open (see _watcher_has_actionable_l1) so a precheck
             # bug can never silently stop real L1 handling.  Deliberately
-            # placed before `start = time.monotonic()` and does not touch the
+            # placed before `start = clock()` and does not touch the
             # clean/unclean/degenerate counters or the guards — this is a pure
             # pre-boot bypass, not a rotation outcome.  It is also genuinely
             # unaffected by the digest check, which now runs ABOVE it (task
@@ -15483,7 +15486,7 @@ class Harness:
                     raise  # clean shutdown
                 continue
 
-            start = time.monotonic()
+            start = clock()
             try:
                 result = await self._run_watcher_rotation()
             except asyncio.CancelledError:
@@ -15494,7 +15497,7 @@ class Harness:
                 )
                 # Treat as unclean: backoff below
                 result = None  # sentinel for unclean path
-            end = time.monotonic()  # captured after rotation; reused as 'now' below
+            end = clock()  # captured after rotation; reused as 'now' below
 
             clean = (
                 result is not None
