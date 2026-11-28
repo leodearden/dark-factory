@@ -19,6 +19,7 @@ from shared.followup_items import (
     FollowupItem,
     read_items,
 )
+from shared.invocation_outcome import scrub_credentials
 from shared.task_complexity import SIMPLE_COMPLEXITY
 from shared.task_statuses import TaskStatus
 
@@ -96,9 +97,11 @@ def exception_summary(exc: BaseException) -> str:
     ``<ExcType>: <first line of the message>``, the line cut to
     ``_EXCEPTION_SUMMARY_MAX_CHARS``: diagnostic enough to name a missing
     binary, yet bounded, so identical failures group under one reason.
+    Credentials are masked before the cut, which could otherwise slice a key
+    below its scrub pattern's match floor and leak the surviving prefix.
     """
     lines = str(exc).strip().splitlines()
-    first_line = lines[0][:_EXCEPTION_SUMMARY_MAX_CHARS] if lines else ''
+    first_line = scrub_credentials(lines[0])[:_EXCEPTION_SUMMARY_MAX_CHARS] if lines else ''
     name = type(exc).__name__
     return f'{name}: {first_line}' if first_line else name
 

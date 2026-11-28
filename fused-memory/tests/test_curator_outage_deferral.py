@@ -139,6 +139,18 @@ class TestCurateDefersOnCuratorOutage:
         assert 'unexpected-exception' in escalator.report_failure.await_args.kwargs['subtype']
 
     @pytest.mark.asyncio
+    async def test_a_key_straddling_the_summary_cut_is_masked_in_the_deferral_error(self):
+        straddling = RuntimeError('x' * 110 + ' sk-ant-api03-SECRETSECRETSECRET')
+        curator = _curator(AsyncMock(side_effect=straddling), escalator_double())
+
+        decision = await _curate(curator, prepared('T'))
+
+        assert decision.defer_reason is DeferReason.LLM_FAILED
+        assert decision.defer_error is not None
+        assert decision.defer_error.startswith('RuntimeError: ')
+        assert 'sk-ant' not in decision.defer_error
+
+    @pytest.mark.asyncio
     async def test_an_open_breaker_defers_without_calling_the_llm(self):
         invoke = AsyncMock(return_value=zot_agent_result())
         curator = _curator(invoke, escalator_double())

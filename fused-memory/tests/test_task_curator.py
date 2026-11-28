@@ -1931,6 +1931,14 @@ class TestExceptionSummary:
     def test_an_empty_message_leaves_the_type(self):
         assert exception_summary(TimeoutError()) == 'TimeoutError'
 
+    def test_a_credential_straddling_the_cut_is_masked_before_it(self):
+        straddling = 'x' * 110 + ' sk-ant-api03-SECRETSECRETSECRET'
+
+        summary = exception_summary(RuntimeError(straddling))
+
+        assert 'sk-ant' not in summary
+        assert summary.startswith('RuntimeError: ' + 'x' * 110 + ' [REDACTED')
+
 
 async def _invocation_rows(db_path: Path) -> list[dict]:
     import aiosqlite
