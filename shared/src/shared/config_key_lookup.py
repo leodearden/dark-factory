@@ -10,8 +10,9 @@ from types import MappingProxyType
 from typing import Literal, get_args, get_origin
 
 from pydantic import BaseModel
+from pydantic.fields import FieldInfo
 
-from shared.config_fields import DeclaredField, Submodel, declared_fields
+from shared.config_fields import DeclaredField, Leaf, Submodel, Table, declared_fields
 
 Segments = tuple[str, ...]
 
@@ -57,49 +58,77 @@ class NoSuchConfigKey:
     if_set: IfSet
 
 
+@dataclass(frozen=True)
+class _TableRow:
+    segments: Segments
+    info: FieldInfo
+    shape: Submodel
+
+    @property
+    def path(self) -> str:
+        return '.'.join(self.segments)
+
+
+_Node = DeclaredField | _TableRow
+
+
 def describe_config_key(
     path: str, model_cls: type[BaseModel], reloadable: frozenset[str]
 ) -> ConfigKey | NoSuchConfigKey:
     segments = tuple(path.split('.'))
     index = _by_segments(model_cls)
-    fields = declared_fields(model_cls)
-    declared = index.get(segments)
-    if declared is None:
+    nodes = _nodes(model_cls)
+    node = index.get(segments)
+    if node is None:
         parent = _nearest_parent(segments, index)
-        declared_spelling = _declared_case_variant(segments, fields)
+        declared_spelling = _declared_case_variant(segments, nodes)
         folded_name = segments[-1].lower()
         return NoSuchConfigKey(
             path=path,
             declared_spelling=declared_spelling,
-            value_of=_fields_accepting(folded_name, fields),
-            same_name_at=_fields_named(folded_name, fields, excluding=declared_spelling),
+            value_of=_paths_accepting(folded_name, nodes),
+            same_name_at=_paths_named(folded_name, nodes, excluding=declared_spelling),
             nearest_parent=None if parent is None else parent.path,
             if_set=_if_set(model_cls, parent),
         )
     return ConfigKey(
-        path=declared.path,
-        type_name=_type_name(declared.info.annotation),
-        accepted_values=_accepted_values(declared.info.annotation),
-        reload_tier=_reload_tier(declared.segments, fields, reloadable),
-        child_keys=_child_keys(declared.segments, fields),
-        description=declared.info.description,
-        deprecated=bool(declared.info.deprecated),
+        path=node.path,
+        type_name=_type_name(node.info.annotation),
+        accepted_values=_values_of(node),
+        reload_tier=_reload_tier(node.segments, nodes, reloadable),
+        child_keys=_child_keys(node.segments, nodes),
+        description=node.info.description,
+        deprecated=bool(node.info.deprecated),
     )
 
 
 @functools.cache
-def _by_segments(model_cls: type[BaseModel]) -> Mapping[Segments, DeclaredField]:
-    return MappingProxyType({declared.segments: declared for declared in declared_fields(model_cls)})
+def _nodes(model_cls: type[BaseModel]) -> tuple[_Node, ...]:
+    return tuple(_with_table_rows(declared_fields(model_cls)))
 
 
-def _declared_case_variant(segments: Segments, fields: tuple[DeclaredField, ...]) -> str | None:
+def _with_table_rows(fields: tuple[DeclaredField, ...]) -> Iterator[_Node]:
+    for declared in fields:
+        yield declared
+        if isinstance(declared.shape, Table):
+            row_cls = declared.shape.row_cls
+            for member in declared.shape.key_enum:
+                yield _TableRow(
+                    (*declared.segments, member.value),
+                    FieldInfo.from_annotation(row_cls),
+                    Submodel(row_cls, optional=False),
+                )
+
+
+@functools.cache
+def _by_segments(model_cls: type[BaseModel]) -> Mapping[Segments, _Node]:
+    return MappingProxyType({node.segments: node for node in _nodes(model_cls)})
+
+
+def _declared_case_variant(segments: Segments, nodes: tuple[_Node, ...]) -> str | None:
     folded = tuple(segment.lower() for segment in segments)
     return next(
-        (
-            declared.path
-            for declared in fields
-            if tuple(segment.lower() for segment in declared.segments) == folded
-        ),
+        (node.path for node in nodes if tuple(segment.lower() for segment in node.segments) == folded),
         None,
     )
 
@@ -119,27 +148,29 @@ def _accepted_values(annotation: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(nested))
 
 
-def _fields_accepting(folded_value: str, fields: tuple[DeclaredField, ...]) -> tuple[str, ...]:
+def _values_of(node: _Node) -> tuple[str, ...]:
+    return _accepted_values(node.info.annotation) if isinstance(node.shape, Leaf) else ()
+
+
+def _paths_accepting(folded_value: str, nodes: tuple[_Node, ...]) -> tuple[str, ...]:
     return tuple(
-        declared.path
-        for declared in fields
-        if folded_value in (value.lower() for value in _accepted_values(declared.info.annotation))
+        node.path
+        for node in nodes
+        if folded_value in (value.lower() for value in _values_of(node))
     )
 
 
-def _fields_named(
-    folded_name: str, fields: tuple[DeclaredField, ...], *, excluding: str | None
+def _paths_named(
+    folded_name: str, nodes: tuple[_Node, ...], *, excluding: str | None
 ) -> tuple[str, ...]:
     return tuple(
-        declared.path
-        for declared in fields
-        if declared.segments[-1].lower() == folded_name and declared.path != excluding
+        node.path
+        for node in nodes
+        if node.segments[-1].lower() == folded_name and node.path != excluding
     )
 
 
-def _nearest_parent(
-    segments: Segments, index: Mapping[Segments, DeclaredField]
-) -> DeclaredField | None:
+def _nearest_parent(segments: Segments, index: Mapping[Segments, _Node]) -> _Node | None:
     for depth in range(len(segments) - 1, 0, -1):
         declared = index.get(segments[:depth])
         if declared is not None:
@@ -147,35 +178,37 @@ def _nearest_parent(
     return None
 
 
-def _if_set(model_cls: type[BaseModel], parent: DeclaredField | None) -> IfSet:
+def _if_set(model_cls: type[BaseModel], parent: _Node | None) -> IfSet:
     if parent is None:
         holder = model_cls
     elif isinstance(parent.shape, Submodel):
         holder = parent.shape.model_cls
+    elif isinstance(parent.shape, Table):
+        return IfSet.REJECTED
     else:
         return IfSet.INSIDE_A_VALUE
     return _IF_SET_BY_EXTRA[holder.model_config.get('extra') or 'ignore']
 
 
-def _child_keys(segments: Segments, fields: tuple[DeclaredField, ...]) -> tuple[str, ...]:
+def _child_keys(segments: Segments, nodes: tuple[_Node, ...]) -> tuple[str, ...]:
     depth = len(segments)
     below = (
-        declared.segments[depth]
-        for declared in fields
-        if len(declared.segments) > depth and declared.segments[:depth] == segments
+        node.segments[depth]
+        for node in nodes
+        if len(node.segments) > depth and node.segments[:depth] == segments
     )
     return tuple(dict.fromkeys(below))
 
 
 def _reload_tier(
-    segments: Segments, fields: tuple[DeclaredField, ...], reloadable: frozenset[str]
+    segments: Segments, nodes: tuple[_Node, ...], reloadable: frozenset[str]
 ) -> ReloadTier:
     if any('.'.join(segments[:depth]) in reloadable for depth in range(1, len(segments) + 1)):
         return ReloadTier.GREEN
-    children = _child_keys(segments, fields)
+    children = _child_keys(segments, nodes)
     if not children:
         return ReloadTier.RESTART
-    tiers = {_reload_tier((*segments, child), fields, reloadable) for child in children}
+    tiers = {_reload_tier((*segments, child), nodes, reloadable) for child in children}
     return tiers.pop() if len(tiers) == 1 else ReloadTier.MIXED
 
 

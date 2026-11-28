@@ -1,5 +1,6 @@
 """Tests for shared.config_key_lookup: is a dotted path a key of a config class, and what kind."""
 
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Literal
 
@@ -51,6 +52,17 @@ class _Stage(StrEnum):
     ENFORCE = 'enforce'
 
 
+class _Role(StrEnum):
+    ARCHITECT = 'architect'
+    REVIEWER = 'reviewer'
+
+
+class _Row(BaseModel):
+    model_config = ConfigDict(extra='allow')
+    model: str = 'opus'
+    effort: Literal['low', 'high'] = 'low'
+
+
 class _Schema(BaseModel):
     max_tasks: int = Field(4, description='How many tasks run at once.')
     host_policy: Literal['prefer_local', 'prefer_remote'] = 'prefer_local'
@@ -64,9 +76,12 @@ class _Schema(BaseModel):
     quiet: _Quiet = Field(default_factory=_Quiet)
     strict: _Strict = Field(default_factory=_Strict)
     loose: _Loose = Field(default_factory=_Loose)
+    roles: Mapping[_Role, _Row] = Field(default_factory=dict)
 
 
-_RELOADABLE = frozenset({'host_policy', 'archive.enabled', 'archive.retention', 'lanes.lane_mode'})
+_RELOADABLE = frozenset(
+    {'host_policy', 'archive.enabled', 'archive.retention', 'lanes.lane_mode', 'roles.reviewer'}
+)
 
 
 def _describe(path: str) -> ConfigKey | NoSuchConfigKey:
@@ -119,6 +134,40 @@ class TestSections:
         assert _key('lanes.main_branch').child_keys == ()
 
 
+class TestTableSections:
+    def test_a_table_lists_its_rows_as_child_keys_and_accepts_no_values(self):
+        table = _key('roles')
+        assert table.child_keys == ('architect', 'reviewer')
+        assert table.accepted_values == ()
+
+    def test_a_row_is_a_section_of_the_row_model(self):
+        assert _key('roles.architect') == ConfigKey(
+            path='roles.architect',
+            type_name='_Row',
+            accepted_values=(),
+            reload_tier=ReloadTier.RESTART,
+            child_keys=('model', 'effort'),
+            description=None,
+            deprecated=False,
+        )
+
+    def test_a_row_field_is_a_key(self):
+        assert _key('roles.architect.effort').accepted_values == ('low', 'high')
+
+    def test_a_row_name_is_not_a_value_but_has_a_home(self):
+        missing = _missing('architect')
+        assert missing.value_of == ()
+        assert missing.same_name_at == ('roles.architect',)
+
+    def test_a_name_under_a_row_has_the_row_as_parent(self):
+        assert _missing('roles.architect.bogus').nearest_parent == 'roles.architect'
+
+    def test_a_case_variant_row_names_its_declared_spelling(self):
+        missing = _missing('roles.ARCHITECT')
+        assert missing.declared_spelling == 'roles.architect'
+        assert missing.if_set is IfSet.REJECTED
+
+
 class TestReloadTier:
     @pytest.mark.parametrize(
         ('path', 'tier'),
@@ -131,6 +180,10 @@ class TestReloadTier:
             ('archive.retention.max_age_days', ReloadTier.GREEN),
             ('quiet', ReloadTier.RESTART),
             ('env', ReloadTier.RESTART),
+            ('roles', ReloadTier.MIXED),
+            ('roles.architect', ReloadTier.RESTART),
+            ('roles.reviewer', ReloadTier.GREEN),
+            ('roles.reviewer.effort', ReloadTier.GREEN),
         ],
     )
     def test_tier(self, path, tier):
@@ -240,6 +293,9 @@ class TestWhatSettingAnUndeclaredNameDoes:
             ('loose.bogus', IfSet.KEPT_AS_EXTRA),
             ('env.FOO', IfSet.INSIDE_A_VALUE),
             ('lanes.main_branch.x', IfSet.INSIDE_A_VALUE),
+            ('roles.bogus', IfSet.REJECTED),
+            ('roles.architect.bogus', IfSet.KEPT_AS_EXTRA),
+            ('roles.architect.model.x', IfSet.INSIDE_A_VALUE),
         ],
     )
     def test_follows_the_extra_policy_of_the_model_that_would_hold_it(self, path, if_set):
