@@ -121,8 +121,10 @@ Leo, 2026-11-13 (sitting item 561, option A):
 - keep remote task legs on (`verify_task_host_policy: remote_modules`, `[orchestrator]`);
 - `verify_task_remote_red_confirms_locally: false`;
 - keep `verify_task_remote_cross_check_every_n: 5` until task 7030 lands (until then the laptop can
-  silently skip three reify-dependent guards), then set it to 0 (set to 0 by task 9950 on
-  2026-11-27: Leo's ruling on esc-11681-1 meets the condition by a route other than 7030, which is
-  cancelled as superseded, since after tasks 11623 and 11630 no merge-gate test reads reify);
+  silently skip three reify-dependent guards), then set it to 0 (set to 0 by task 9950, under Leo's
+  ruling on esc-11681-1, 2026-11-27: the condition is met by a route other than 7030, which is
+  cancelled as superseded. Tasks 11623 and 11630 took the lock-charter and verify-plan reify reads
+  off the merge gate. The one reify read left, in the watchdog port test, always skips on the
+  workstation, so it can red only the laptop and cannot cause a false laptop green);
 - task eta (the binary pressure hold) is NOT flipped: there is no overload signal;
 - file a task to attribute and reclaim the laptop's 16G disk loss.
