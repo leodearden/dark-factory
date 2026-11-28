@@ -4,10 +4,11 @@ from enum import StrEnum
 from typing import Literal
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from shared.config_key_lookup import (
     ConfigKey,
+    IfSet,
     NoSuchConfigKey,
     ReloadTier,
     describe_config_key,
@@ -35,6 +36,16 @@ class _Quiet(BaseModel):
     enabled: bool = False
 
 
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    level: int = 0
+
+
+class _Loose(BaseModel):
+    model_config = ConfigDict(extra='allow')
+    level: int = 0
+
+
 class _Stage(StrEnum):
     OBSERVE = 'observe'
     ENFORCE = 'enforce'
@@ -51,6 +62,8 @@ class _Schema(BaseModel):
     git: _Git = Field(default_factory=_Git)
     archive: _Archive = Field(default_factory=_Archive)
     quiet: _Quiet = Field(default_factory=_Quiet)
+    strict: _Strict = Field(default_factory=_Strict)
+    loose: _Loose = Field(default_factory=_Loose)
 
 
 _RELOADABLE = frozenset({'host_policy', 'archive.enabled', 'archive.retention', 'git.lane_mode'})
@@ -193,6 +206,23 @@ class TestNotAKeyHints:
         assert (missing.value_of, missing.same_name_at, missing.nearest_parent) == ((), (), None)
 
 
+class TestWhatSettingAnUndeclaredNameDoes:
+    @pytest.mark.parametrize(
+        ('path', 'if_set'),
+        [
+            ('totally_absent', IfSet.IGNORED),
+            ('git.bogus', IfSet.IGNORED),
+            ('git.bogus.deeper', IfSet.IGNORED),
+            ('strict.bogus', IfSet.REJECTED),
+            ('loose.bogus', IfSet.KEPT_AS_EXTRA),
+            ('env.FOO', IfSet.INSIDE_A_VALUE),
+            ('git.main_branch.x', IfSet.INSIDE_A_VALUE),
+        ],
+    )
+    def test_follows_the_extra_policy_of_the_model_that_would_hold_it(self, path, if_set):
+        assert _missing(path).if_set is if_set
+
+
 def _rendered(path: str) -> str:
     return render_config_key_lookup(_describe(path))
 
@@ -234,3 +264,18 @@ class TestRendering:
         assert len(lines) == 1
         assert 'totally_absent' in lines[0]
         assert 'not' in lines[0].lower()
+
+
+class TestRenderingWhatSettingDoes:
+    def test_an_ignored_name_says_it_is_silently_ignored(self):
+        assert 'silently ignored' in _rendered('totally_absent')
+
+    def test_a_forbidden_name_says_it_fails_validation(self):
+        rendered = _rendered('strict.bogus')
+        assert 'validation' in rendered
+        assert 'silently ignored' not in rendered
+
+    def test_a_name_inside_a_data_field_names_that_field_and_is_not_ignored(self):
+        first_line = _rendered('env.FOO').splitlines()[0]
+        assert 'env' in first_line.removeprefix('env.FOO')
+        assert 'silently ignored' not in first_line

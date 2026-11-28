@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from types import MappingProxyType
@@ -11,7 +11,7 @@ from typing import Literal, get_args, get_origin
 
 from pydantic import BaseModel
 
-from shared.config_fields import DeclaredField, declared_fields
+from shared.config_fields import DeclaredField, Submodel, declared_fields
 
 Segments = tuple[str, ...]
 
@@ -20,6 +20,20 @@ class ReloadTier(StrEnum):
     GREEN = 'green'
     RESTART = 'restart'
     MIXED = 'mixed'
+
+
+class IfSet(StrEnum):
+    IGNORED = 'ignored'
+    REJECTED = 'rejected'
+    KEPT_AS_EXTRA = 'kept_as_extra'
+    INSIDE_A_VALUE = 'inside_a_value'
+
+
+_IF_SET_BY_EXTRA = MappingProxyType({
+    'ignore': IfSet.IGNORED,
+    'forbid': IfSet.REJECTED,
+    'allow': IfSet.KEPT_AS_EXTRA,
+})
 
 
 @dataclass(frozen=True)
@@ -39,6 +53,7 @@ class NoSuchConfigKey:
     value_of: tuple[str, ...]
     same_name_at: tuple[str, ...]
     nearest_parent: str | None
+    if_set: IfSet
 
 
 def describe_config_key(
@@ -49,11 +64,13 @@ def describe_config_key(
     fields = declared_fields(model_cls)
     declared = index.get(segments)
     if declared is None:
+        parent = _nearest_parent(segments, index)
         return NoSuchConfigKey(
             path=path,
             value_of=_fields_accepting(segments[-1], fields),
             same_name_at=_fields_named(segments[-1], fields),
-            nearest_parent=_nearest_parent(segments, index),
+            nearest_parent=None if parent is None else parent.path,
+            if_set=_if_set(model_cls, parent),
         )
     return ConfigKey(
         path=declared.path,
@@ -105,12 +122,24 @@ def _fields_named(folded_name: str, fields: tuple[DeclaredField, ...]) -> tuple[
     return tuple(declared.path for declared in fields if declared.segments[-1].lower() == folded_name)
 
 
-def _nearest_parent(segments: Segments, index: Mapping[Segments, DeclaredField]) -> str | None:
+def _nearest_parent(
+    segments: Segments, index: Mapping[Segments, DeclaredField]
+) -> DeclaredField | None:
     for depth in range(len(segments) - 1, 0, -1):
         declared = index.get(segments[:depth])
         if declared is not None:
-            return declared.path
+            return declared
     return None
+
+
+def _if_set(model_cls: type[BaseModel], parent: DeclaredField | None) -> IfSet:
+    if parent is None:
+        holder = model_cls
+    elif isinstance(parent.shape, Submodel):
+        holder = parent.shape.model_cls
+    else:
+        return IfSet.INSIDE_A_VALUE
+    return _IF_SET_BY_EXTRA[holder.model_config.get('extra') or 'ignore']
 
 
 def _child_keys(segments: Segments, fields: tuple[DeclaredField, ...]) -> tuple[str, ...]:
@@ -133,3 +162,55 @@ def _reload_tier(
         return ReloadTier.RESTART
     tiers = {_reload_tier((*segments, child), fields, reloadable) for child in children}
     return tiers.pop() if len(tiers) == 1 else ReloadTier.MIXED
+
+
+_TIER_MEANING = MappingProxyType({
+    ReloadTier.GREEN: 'green (an edit hot-reloads into a running process)',
+    ReloadTier.RESTART: 'restart (an edit takes effect only after a restart)',
+    ReloadTier.MIXED: 'mixed (the tier is per key, so describe a child key)',
+})
+
+
+def render_config_key_lookup(result: ConfigKey | NoSuchConfigKey) -> str:
+    match result:
+        case ConfigKey():
+            lines = _key_lines(result)
+        case NoSuchConfigKey():
+            lines = _not_a_key_lines(result)
+    return '\n'.join(lines)
+
+
+def _key_lines(key: ConfigKey) -> Iterator[str]:
+    yield f'{key.path}: a config {"section" if key.child_keys else "key"}'
+    yield f'  type: {key.type_name}'
+    if key.accepted_values:
+        yield f'  accepted values: {", ".join(key.accepted_values)}'
+    if key.deprecated:
+        yield '  DEPRECATED'
+    yield f'  reload tier: {_TIER_MEANING[key.reload_tier]}'
+    if key.child_keys:
+        yield f'  child keys: {", ".join(key.child_keys)}'
+    if key.description:
+        yield f'  description: {key.description}'
+
+
+def _not_a_key_lines(missing: NoSuchConfigKey) -> Iterator[str]:
+    yield f'{missing.path}: NOT a config key \u2014 {_if_set_meaning(missing)}'
+    if missing.value_of:
+        yield f'  accepted as a VALUE of: {", ".join(missing.value_of)}'
+    if missing.same_name_at:
+        yield f'  a key of that name exists at: {", ".join(missing.same_name_at)}'
+    if missing.nearest_parent:
+        yield f'  nearest existing key: {missing.nearest_parent}'
+
+
+def _if_set_meaning(missing: NoSuchConfigKey) -> str:
+    match missing.if_set:
+        case IfSet.IGNORED:
+            return 'a config file that sets it is silently ignored'
+        case IfSet.REJECTED:
+            return 'a config file that sets it fails validation'
+        case IfSet.KEPT_AS_EXTRA:
+            return 'a config file that sets it keeps it as an undeclared extra'
+        case IfSet.INSIDE_A_VALUE:
+            return f'it is data inside the value of {missing.nearest_parent}, checked by that field\'s type'
