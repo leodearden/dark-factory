@@ -1112,6 +1112,31 @@ def b16_sitting(walk: Walk) -> str:
     return 'Q1+Q2 on one screen with recommendations and draft, Q3 closing; Q2 alone after rulings; then nothing'
 
 
+SITTING_FIXTURE = FIXTURE_DIR / 'sitting'
+
+
+def _sitting_run(walk: Walk) -> ProgramRun:
+    """S1 authored and amended, and S3 authored with its two sitting questions: wave 1's five questions."""
+    run = walk.new_run('b17-sitting-document')
+    run.init()
+    run.apply_returns('S1.author.json')
+    run.apply_returns('S1.author.amend.json', amend=True)
+    run.apply_returns('S3.author.sitting.json')
+    return run
+
+
+def _triaged(run: ProgramRun) -> Invocation:
+    return expect_exit(run.run('triage.py', '--run', run.run_id, SITTING_FIXTURE / 'triage.json'), 0,
+                       'triage.py records the fixture triage draft')
+
+
+def b17_sitting_document(walk: Walk) -> str:
+    run = _sitting_run(walk)
+    triaged = _triaged(run)
+    expect(str(run.home / 'triage.json') in triaged.stdout, 'triage.py names the record it wrote', triaged)
+    return 'triage recorded'
+
+
 def _entry_points() -> list[Path]:
     """Every executable script directly under the program dir, plus the fake store: found by exec bit."""
     return [*sorted(path for path in PROGRAM_DIR.glob('*.py') if os.access(path, os.X_OK)), FAKE_STORE]
@@ -1164,6 +1189,7 @@ SCENARIOS = (
     Scenario('B12', 'rulings', b12_rulings),
     Scenario('B13', 'clerk ingest', b13_clerk_ingest),
     Scenario('B16', 'sitting', b16_sitting),
+    Scenario('B17', 'sitting document', b17_sitting_document),
     Scenario('B14', 'stdlib and any-cwd', b14_stdlib_and_any_cwd),
 )
 
