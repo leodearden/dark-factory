@@ -77,6 +77,7 @@ from orchestrator import (
     pure_gate_resolution,
     recovery_pins,
     recut_ruling,
+    spawn_t3_lane,
     substrate_gate,
 )
 from orchestrator import digest as digest_mod
@@ -2899,6 +2900,7 @@ class Harness:
                 StartupStep('1c0b', self._file_restored_pause_escalation),
                 StartupStep('1c1g', self._run_interactive_worktree_reaper_pass),
                 StartupStep('1c1h', self._run_leftover_verify_scope_reaper_pass),
+                StartupStep('1c1h-t3-sweep', self._sweep_t3_sessions),
                 StartupStep(
                     '1c1i',
                     functools.partial(
@@ -9481,6 +9483,13 @@ class Harness:
                 type(exc).__name__,
                 exc,
             )
+
+    async def _sweep_t3_sessions(self) -> None:
+        """The orchestrator-start trigger of the T3 thread sweep, beside the
+        lane's own launch and wait triggers
+        (plans/spawn-t3-lane-mcp-and-host-registry-prd.md §9)."""
+        verdict = await asyncio.to_thread(spawn_t3_lane.sweep_t3_sessions, dict(os.environ))
+        logger.info('T3 session sweep at startup: %s', verdict)
 
     async def _ensure_project_slice_weight(self, requested: bool) -> None:
         """Give this project's slice its CPUWeight, only on the daemon's opt-in;
