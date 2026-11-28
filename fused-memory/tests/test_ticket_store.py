@@ -1447,6 +1447,22 @@ class TestCuratedWhileFailing:
         assert await _kinds(store) == [('p', BacklogKind.NOTHING_CURATED, 1, 0)]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['failed', 'refused', 'cancelled'])
+    async def test_a_model_verdict_bit_on_a_ticket_that_landed_no_task_does_not_count(
+        self, store, db_path, status,
+    ):
+        parked = await _failing_between(store, 'p', _T1, _T3)
+        unlanded = await _resolved(store, db_path, 'p', status=status, at=_T2, model_verdict=False)
+        _rewrite_row(db_path, unlanded, model_verdict=1)
+
+        rows = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.CORPUS_FAILED, kind=BacklogKind.NOTHING_CURATED, limit=10,
+        )
+
+        assert await _kinds(store) == [('p', BacklogKind.NOTHING_CURATED, 1, 0)]
+        assert [(row['ticket_id'], row['curated_meanwhile']) for row in rows] == [(parked, 0)]
+
+    @pytest.mark.asyncio
     async def test_a_single_deferral_has_an_empty_window(self, store, db_path):
         tid = await store.submit('p', '{}')
         await _park(store, tid, now=_T2)
