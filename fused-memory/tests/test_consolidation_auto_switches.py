@@ -63,6 +63,17 @@ class TestUnstaged:
             resolve_switches(staged=True, enabled=True, calibration=None)
 
 
+class TestUnavailable:
+    @pytest.mark.parametrize(
+        'reason', [UnavailableReason.ledger, UnavailableReason.adjudicator_settings],
+    )
+    def test_a_staged_cycle_that_cannot_calibrate_is_uncalibrated(self, reason) -> None:
+        switches = Switches.unavailable(reason)
+
+        assert switches == Switches(mode=AutoMode.uncalibrated, skip=reason)
+        assert switches.adjudicates is False
+
+
 class TestCalibrating:
     @pytest.mark.parametrize(
         'state',

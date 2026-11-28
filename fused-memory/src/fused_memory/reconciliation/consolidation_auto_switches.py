@@ -2,7 +2,8 @@
 
 :func:`resolve_switches` maps a project's staging, the ``enabled`` leaf and
 this cycle's calibration step to the cycle's :class:`AutoMode` and, when the
-cycle adjudicates nothing, the reason it is skipped. K4's outage rule,
+cycle adjudicates nothing, the reason it is skipped; :meth:`Switches.unavailable`
+is the row of a staged cycle that cannot reach that step. K4's outage rule,
 :func:`adjudicator_unreachable`, is pure over Stage 1 cycle stats, and
 :func:`read_previous_stage1_stats` reads the persisted ones. Imports no
 executor code.
@@ -80,6 +81,11 @@ class Switches:
     mode: AutoMode
     #: Why a staged cycle adjudicates nothing; None when it does, or when unstaged.
     skip: UnavailableReason | None
+
+    @classmethod
+    def unavailable(cls, skip: UnavailableReason) -> Switches:
+        """A staged cycle without *skip*, an input its calibration step needs: it cannot adjudicate."""
+        return cls(mode=AutoMode.uncalibrated, skip=skip)
 
     @property
     def adjudicates(self) -> bool:

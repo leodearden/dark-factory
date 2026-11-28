@@ -438,7 +438,7 @@ class TestSwitches:
 
         assert report.stats['auto_consolidation_adjudicator_identity'] is None
         assert report.stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_settings'
-        assert report.stats['auto_consolidation_mode'] is None
+        assert report.stats['auto_consolidation_mode'] == 'uncalibrated'
         assert (await _row(ledger)).state == 'proposed'
         svc.get_memory_by_id.assert_not_awaited()
         _assert_stats_complete(report)
@@ -490,6 +490,7 @@ class TestFailClosedInputs:
         report = await run(svc, queue=queue)
 
         self._assert_nothing_done(svc, report, 'ledger')
+        assert report.stats['auto_consolidation_mode'] == 'uncalibrated'
 
     @pytest.mark.asyncio
     async def test_no_task_tree(self, svc, ledger, queue):

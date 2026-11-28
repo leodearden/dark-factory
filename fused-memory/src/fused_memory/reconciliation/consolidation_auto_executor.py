@@ -323,10 +323,10 @@ async def _run(
         return
     ledger = getattr(memory_service, 'recon_ledger', None)
     if ledger is None:
-        _skip(stats, UnavailableReason.ledger)
+        _publish_switches(stats, Switches.unavailable(UnavailableReason.ledger))
         return
     if wiring is None:
-        _skip(stats, UnavailableReason.adjudicator_settings)
+        _publish_switches(stats, Switches.unavailable(UnavailableReason.adjudicator_settings))
         return
     calibration = await _calibrate(ledger, wiring, config=config, now=now)
     switches = resolve_switches(staged=True, enabled=config.enabled, calibration=calibration)
