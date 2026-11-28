@@ -18,7 +18,6 @@ from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1, resolve_senti
 from orchestrator.task_meta_gc import (
     MAX_FAILED_PATHS_IN_FACTS,
     TASK_META_GC_SENTINEL,
-    GcFailureKind,
     TaskMetaGc,
     TaskMetaGcPass,
     sweep_task_roots,
@@ -186,7 +185,7 @@ class TestSweepTaskRoots:
         assert root.is_dir()
         assert result.reclaimed == ()
         [failure] = result.failures
-        assert failure.kind is GcFailureKind.STATUS_READ
+        assert failure.kind == 'status_read'
         assert failure.path == tmp_path / '.task-meta'
         assert failure.errno is None
         assert 'fm down' in failure.reason
@@ -200,7 +199,7 @@ class TestSweepTaskRoots:
         assert root.is_dir()
         assert result.reclaimed == ()
         [failure] = result.failures
-        assert failure.kind is GcFailureKind.STATUS_READ
+        assert failure.kind == 'status_read'
         assert failure.path == root
 
     @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory modes')
@@ -218,7 +217,7 @@ class TestSweepTaskRoots:
         assert stuck.is_dir()
         assert result.reclaimed == ('6',)
         [failure] = result.failures
-        assert failure.kind is GcFailureKind.REMOVE
+        assert failure.kind == 'remove'
         assert failure.errno == errno.EACCES
         assert failure.path == stuck or stuck in failure.path.parents
 

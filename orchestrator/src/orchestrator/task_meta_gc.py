@@ -12,10 +12,9 @@ import stat
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 
-from escalation.models import TaskMetaGcFailureFacts
+from escalation.models import TaskMetaGcFailureFacts, TaskMetaGcFailureKind
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import TASK_META_DIRNAME
@@ -32,15 +31,9 @@ _RECOVERED_RESOLUTION = 'a task-meta gc pass completed with no failures'
 StatusReader = Callable[[list[str]], Awaitable[tuple[Mapping[str, str], Exception | None]]]
 
 
-class GcFailureKind(StrEnum):
-    LIST = 'list'
-    STATUS_READ = 'status_read'
-    REMOVE = 'remove'
-
-
 @dataclass(frozen=True)
 class GcFailure:
-    kind: GcFailureKind
+    kind: TaskMetaGcFailureKind
     path: Path
     errno: int | None
     reason: str
@@ -83,15 +76,17 @@ def _aged_roots(worktree_base: Path, grace_secs: float, now: float) -> dict[str,
     return aged
 
 
-def _failed(kind: GcFailureKind, path: Path, errno: int | None, reason: str) -> TaskMetaGcPass:
+def _failed(
+    kind: TaskMetaGcFailureKind, path: Path, errno: int | None, reason: str,
+) -> TaskMetaGcPass:
     return TaskMetaGcPass(failures=(GcFailure(kind, path, errno, reason),))
 
 
 def _status_read_failed(path: Path, err: Exception) -> TaskMetaGcPass:
-    return _failed(GcFailureKind.STATUS_READ, path, None, str(err))
+    return _failed('status_read', path, None, str(err))
 
 
-def _os_failed(kind: GcFailureKind, path: Path, exc: OSError) -> TaskMetaGcPass:
+def _os_failed(kind: TaskMetaGcFailureKind, path: Path, exc: OSError) -> TaskMetaGcPass:
     return _failed(kind, path, exc.errno, exc.strerror or str(exc))
 
 
@@ -109,9 +104,9 @@ async def _remove_root(task_id: str, root: Path) -> TaskMetaGcPass:
     except FileNotFoundError as exc:
         if exc.filename is not None and Path(exc.filename) == root:
             return TaskMetaGcPass()
-        return _os_failed(GcFailureKind.REMOVE, Path(exc.filename or root), exc)
+        return _os_failed('remove', Path(exc.filename or root), exc)
     except OSError as exc:
-        return _os_failed(GcFailureKind.REMOVE, Path(exc.filename or root), exc)
+        return _os_failed('remove', Path(exc.filename or root), exc)
     return TaskMetaGcPass(reclaimed=(task_id,))
 
 
@@ -140,7 +135,7 @@ async def sweep_task_roots(
     try:
         aged = await asyncio.to_thread(_aged_roots, worktree_base, grace_secs, now)
     except OSError as exc:
-        return _os_failed(GcFailureKind.LIST, meta_dir, exc)
+        return _os_failed('list', meta_dir, exc)
     if not aged:
         return TaskMetaGcPass()
     snapshot, err = await read_statuses(sorted(aged))
@@ -160,7 +155,7 @@ def _failure_facts(result: TaskMetaGcPass, streak: int, threshold: int) -> TaskM
         'threshold': threshold,
         'failed_total': len(result.failures),
         'failed': [
-            {'kind': f.kind.value, 'path': str(f.path), 'errno': f.errno, 'reason': f.reason}
+            {'kind': f.kind, 'path': str(f.path), 'errno': f.errno, 'reason': f.reason}
             for f in result.failures[:MAX_FAILED_PATHS_IN_FACTS]
         ],
     }

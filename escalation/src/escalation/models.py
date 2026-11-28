@@ -278,6 +278,9 @@ class ParkStopTripFacts(TypedDict):
     threshold: int             # the configured trip threshold
 
 
+TaskMetaGcFailureKind = Literal['list', 'status_read', 'remove']
+
+
 class TaskMetaGcFailedPath(TypedDict):
     """One path the task-meta GC sweep could not list, read status for, or remove.
 
@@ -285,7 +288,7 @@ class TaskMetaGcFailedPath(TypedDict):
     orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc.
     """
 
-    kind: str                  # 'list', 'status_read' or 'remove'
+    kind: TaskMetaGcFailureKind
     path: str                  # the path the failure is about
     errno: int | None          # the OSError errno; None for a status-read error
     reason: str                # the error's own message
