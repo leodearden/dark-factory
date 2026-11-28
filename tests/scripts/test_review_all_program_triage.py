@@ -146,25 +146,93 @@ def test_check_reports_the_counts_and_writes_nothing(seeded: SittingHome) -> Non
     assert seeded.env.snapshot() == before
 
 
+def _only(ref: str, **fields: Any) -> Callable[[Rows], None]:
+    """Narrow the draft to *ref*'s row, with *fields* changed."""
+    def narrowed(rows: Rows) -> None:
+        rows[:] = [{**_row(rows, ref), **fields}]
+    return narrowed
+
+
+S1_Q3_PROMOTED = _only('S1:Q3', **{'class': 'human'}, ruling='', reason='it changes behaviour')
+PROMOTED_ORDER = [(ref, 'human' if ref == 'S1:Q3' else cls, twin) for ref, cls, twin in RECORDED_ORDER]
+
+
 def test_a_second_draft_replaces_only_its_rows(seeded: SittingHome) -> None:
     _recorded_ok(seeded, _draft(seeded))
 
-    def promoted(rows: Rows) -> None:
-        rows[:] = [{**_row(rows, 'S1:Q3'), 'class': 'human', 'ruling': '', 'reason': 'it changes behaviour'}]
+    _recorded_ok(seeded, _draft(seeded, S1_Q3_PROMOTED))
 
-    _recorded_ok(seeded, _draft(seeded, promoted))
-
-    expected = [(ref, 'human' if ref == 'S1:Q3' else cls, twin) for ref, cls, twin in RECORDED_ORDER]
-    assert _recorded(seeded) == expected
+    assert _recorded(seeded) == PROMOTED_ORDER
 
 
-def test_a_hand_edited_record_in_a_refused_shape_stops_a_later_run(seeded: SittingHome) -> None:
+def _sitting(home: SittingHome) -> subprocess.CompletedProcess[str]:
+    return home.run('program_doc.py', '--run', RUN_ID, '--sitting', '1')
+
+
+def _flipped(home: SittingHome) -> None:
+    """The fixture draft recorded, then S1:Q3, classed lead there, re-recorded as needs_human."""
+    _recorded_ok(home, _draft(home))
+    home.amend_question('S1:Q3', needs_human=True)
+
+
+def test_a_question_flipped_to_needs_human_stops_the_sitting_until_retriaged(seeded: SittingHome) -> None:
+    _flipped(seeded)
+
+    stopped = _sitting(seeded)
+
+    assert stopped.returncode == COULD_NOT_RUN, stopped.stdout + stopped.stderr
+    assert str(seeded.home.triage) in stopped.stderr and 'S1:Q3' in stopped.stderr, stopped.stderr
+
+    _recorded_ok(seeded, _draft(seeded, S1_Q3_PROMOTED))
+
+    assert _recorded(seeded) == PROMOTED_ORDER
+    resumed = _sitting(seeded)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert any(line.startswith('S1:Q3 ') for line in resumed.stdout.splitlines()), resumed.stdout
+
+
+def test_a_draft_that_leaves_the_broken_row_is_refused_naming_it(seeded: SittingHome) -> None:
+    _flipped(seeded)
+    before = seeded.home.triage.read_bytes()
+
+    proc = _triage(seeded, _draft(seeded, _only('S1:Q2')))
+
+    assert proc.returncode == REFUSED, proc.stdout + proc.stderr
+    named = [line for line in proc.stderr.splitlines() if 'S1:Q3' in line and 'needs_human' in line]
+    assert named, proc.stderr
+    assert seeded.home.triage.read_bytes() == before
+
+
+def test_check_previews_the_repair_and_writes_nothing(seeded: SittingHome) -> None:
+    _flipped(seeded)
+    before = seeded.env.snapshot()
+
+    proc = _triage(seeded, '--check', _draft(seeded, S1_Q3_PROMOTED))
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert seeded.env.snapshot() == before
+
+
+def test_a_hand_edited_breach_stops_every_reader(seeded: SittingHome) -> None:
     _recorded_ok(seeded, _draft(seeded))
     record = json.loads(seeded.home.triage.read_text())
     _row(record['rows'], 'S1:Q1').update({'class': 'lead', 'ruling': 'alpha owns it'})
     seeded.home.triage.write_text(json.dumps(record, indent=2))
 
-    proc = _triage(seeded, '--check', _draft(seeded))
+    proc = _sitting(seeded)
 
     assert proc.returncode == COULD_NOT_RUN, proc.stdout + proc.stderr
     assert str(seeded.home.triage) in proc.stderr and 'S1:Q1' in proc.stderr, proc.stderr
+
+
+NOT_A_ROWS_OBJECT = {'not JSON': 'rows: S1:Q1 human\n', 'rows not a list': json.dumps({'rows': {}})}
+
+
+@pytest.mark.parametrize('text', NOT_A_ROWS_OBJECT.values(), ids=list(NOT_A_ROWS_OBJECT))
+def test_a_record_that_is_not_a_rows_object_stops_triage(seeded: SittingHome, text: str) -> None:
+    seeded.home.triage.write_text(text)
+
+    proc = _triage(seeded, '--check', _draft(seeded))
+
+    assert proc.returncode == COULD_NOT_RUN, proc.stdout + proc.stderr
+    assert str(seeded.home.triage) in proc.stderr, proc.stderr

@@ -90,6 +90,21 @@ class SittingHome:
         shutil.copyfile(source, target)
         return target
 
+    def amend_question(self, ref: str, **fields: Any) -> None:
+        """Append one ``question`` line re-recording *ref* with *fields* changed, as ``apply_return --amend`` does."""
+        ledger = state.read_ledger(self.home)
+        recorded = questions.recorded_questions(ledger)[state.ItemRef.parse(ref)]
+        amended = dataclasses.replace(state.OpenQuestion(
+            id=recorded.ref.question, question=recorded.question, options=recorded.options,
+            recommendation=recorded.recommendation, needs_human=recorded.needs_human,
+            source=recorded.source, lead_rulable=recorded.lead_rulable,
+        ), **fields)
+        entry = questions.question_entry(recorded.ref.stream, amended, recorded.return_name)
+        state.append_ledger(self.home, [{
+            'seq': state.next_seq(ledger), 'at': SEEDED_AT, 'by': SEEDED_BY,
+            'op': str(state.LedgerOp.QUESTION), **entry,
+        }])
+
     def put_triage_draft(self) -> Path:
         """A scratch copy of the fixture triage draft, outside the home."""
         target = self.scratch / 'triage-draft.json'
