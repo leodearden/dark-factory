@@ -1798,7 +1798,7 @@ class RetentionConfig(BaseModel):
         ),
     )
     max_task_dirs: int = Field(
-        default=50000,
+        default=100000,
         description=(
             'Soft cap on the number of per-task archive dirs kept; the GC '
             'sweep (δ/task 2731) prunes oldest-first beyond this. A DERIVED '
@@ -1813,7 +1813,8 @@ class RetentionConfig(BaseModel):
             'reports the full window. Such a bind is now LOUD: the sweep '
             'emits a WARNING and a count_cap block in its JSON report. '
             'Raised 5,000 -> 50,000 by plans/transcript-preservation-seam-prd.md '
-            'D8 (task 3621).'
+            'D8 (task 3621); re-derived by task 11829 against the recorded '
+            'peak in scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY.'
         ),
     )
 
