@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 import pytest
+from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.task_meta_gc import GcFailureKind, TaskMetaGcPass, sweep_task_roots
+from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1, resolve_sentinel_l1
+from orchestrator.task_meta_gc import (
+    MAX_FAILED_PATHS_IN_FACTS,
+    TASK_META_GC_SENTINEL,
+    GcFailureKind,
+    TaskMetaGc,
+    TaskMetaGcPass,
+    sweep_task_roots,
+)
 
 DAY = 86400.0
 GRACE_SECS = 14 * DAY
@@ -211,3 +221,148 @@ class TestSweepTaskRoots:
 
         assert result == TaskMetaGcPass()
         assert reader.calls == []
+
+
+class _PassReader:
+    """Every id reads done; within a failing pass, every re-read after the bulk snapshot errors."""
+
+    def __init__(self) -> None:
+        self._failing = False
+        self._calls_this_pass = 0
+
+    def start_pass(self, *, failing: bool) -> None:
+        self._failing = failing
+        self._calls_this_pass = 0
+
+    async def __call__(self, ids: list[str]) -> tuple[Mapping[str, str], Exception | None]:
+        self._calls_this_pass += 1
+        if self._failing and self._calls_this_pass > 1:
+            return {}, RuntimeError('fm down')
+        return {task_id: 'done' for task_id in ids}, None
+
+
+@pytest.fixture
+def queue(tmp_path) -> EscalationQueue:
+    return EscalationQueue(tmp_path / 'esc')
+
+
+@pytest.fixture
+def base(tmp_path) -> Path:
+    return tmp_path / 'worktrees'
+
+
+def _gc(base: Path, queue: EscalationQueue, reader: _PassReader, *, threshold: int = 2) -> TaskMetaGc:
+    return TaskMetaGc(
+        base,
+        read_statuses=reader,
+        grace_secs=GRACE_SECS,
+        failure_threshold=threshold,
+        escalate=lambda l1: file_sentinel_l1(queue, l1),
+        resolve=lambda sentinel, resolution: resolve_sentinel_l1(queue, sentinel, resolution),
+    )
+
+
+async def _run(gc: TaskMetaGc, reader: _PassReader, *, failing: bool) -> None:
+    reader.start_pass(failing=failing)
+    await gc.run_pass()
+
+
+def _pending(queue: EscalationQueue):
+    return queue.get_by_task(TASK_META_GC_SENTINEL, status='pending')
+
+
+@pytest.mark.asyncio
+class TestTaskMetaGcRunPass:
+    async def test_every_pass_logs_its_reclaimed_count(self, base, queue, caplog):
+        caplog.set_level(logging.INFO, logger='orchestrator.task_meta_gc')
+        reader = _PassReader()
+        gc = _gc(base, queue, reader)
+        _root(base, '5', age_days=20)
+
+        await _run(gc, reader, failing=False)
+        _root(base, '6', age_days=20)
+        await _run(gc, reader, failing=True)
+
+        messages = [r.getMessage() for r in caplog.records if r.name == 'orchestrator.task_meta_gc']
+        assert any('task-meta gc: reclaimed 1 task roots' in m for m in messages)
+        assert any('task-meta gc: reclaimed 0 task roots' in m for m in messages)
+
+    async def test_the_threshold_th_consecutive_failed_pass_files_one_l1_with_facts(
+        self, base, queue,
+    ):
+        reader = _PassReader()
+        gc = _gc(base, queue, reader)
+        root = _root(base, '5', age_days=20)
+
+        await _run(gc, reader, failing=True)
+        assert _pending(queue) == []
+
+        await _run(gc, reader, failing=True)
+        [record] = _pending(queue)
+        assert record.level == 1
+        assert record.category == 'infra_issue'
+        facts = record.task_meta_gc_failure
+        assert facts is not None
+        [failed] = facts['failed']
+        assert 'fm down' in failed['reason']
+        assert facts == {
+            'reclaimed': 0,
+            'consecutive_failed_passes': 2,
+            'threshold': 2,
+            'failed_total': 1,
+            'failed': [{
+                'kind': 'status_read', 'path': str(root), 'errno': None, 'reason': failed['reason'],
+            }],
+        }
+
+        await _run(gc, reader, failing=True)
+        assert len(_pending(queue)) == 1
+
+    async def test_a_clean_pass_resolves_it_and_resets_the_streak(self, base, queue):
+        reader = _PassReader()
+        gc = _gc(base, queue, reader)
+        _root(base, '5', age_days=20)
+        await _run(gc, reader, failing=True)
+        await _run(gc, reader, failing=True)
+        [record] = _pending(queue)
+
+        await _run(gc, reader, failing=False)
+
+        resolved = queue.get(record.id)
+        assert resolved is not None
+        assert resolved.status == 'resolved'
+        _root(base, '6', age_days=20)
+        await _run(gc, reader, failing=True)
+        assert _pending(queue) == []
+
+    async def test_a_previous_process_l1_is_resolved_by_the_first_clean_pass(self, base, queue):
+        file_sentinel_l1(queue, SentinelL1(
+            sentinel=TASK_META_GC_SENTINEL,
+            category='infra_issue',
+            summary='task-meta gc: 3 consecutive passes failed',
+            detail='Filed by a previous orchestrator process.',
+            suggested_action='none',
+        ))
+        [record] = _pending(queue)
+        reader = _PassReader()
+        gc = _gc(base, queue, reader)
+
+        await _run(gc, reader, failing=False)
+
+        resolved = queue.get(record.id)
+        assert resolved is not None
+        assert resolved.status == 'resolved'
+
+    async def test_failed_paths_are_capped_while_the_total_is_kept(self, base, queue):
+        reader = _PassReader()
+        gc = _gc(base, queue, reader, threshold=1)
+        for task_id in range(25):
+            _root(base, str(task_id), age_days=20)
+
+        await _run(gc, reader, failing=True)
+
+        [record] = _pending(queue)
+        facts = record.task_meta_gc_failure
+        assert facts is not None
+        assert facts['failed_total'] == 25
+        assert len(facts['failed']) == MAX_FAILED_PATHS_IN_FACTS
