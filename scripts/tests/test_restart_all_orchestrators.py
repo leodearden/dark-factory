@@ -2810,18 +2810,21 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     would allow; UNIT_SELF still gets its request and is restarted at its first
     acknowledged poll instead of awaited.
 
-    Runs on the script's virtual clock (script_virtual_clock): time advances
-    only through the gate's own poll sleeps, and UNIT_R's drained heartbeat
-    lands inside the sleep that reaches its second, so every poll is exactly
-    one second of the ceiling however loaded the host."""
+    Runs on the script's virtual clock (script_virtual_clock): the gate's
+    deadlines advance only through its own poll sleeps, and UNIT_R's drained
+    heartbeat lands inside the sleep that reaches its second, so each poll is
+    exactly one second of the ceiling. drain_check.py still classifies on the
+    wall clock, so the heartbeats' freshness window and their verifies' own
+    deadlines are put an hour out, where no run's wall-clock length can change
+    a verdict."""
     ceiling_secs = 8
     unit_r_polls = ceiling_secs * 5 // 8
+    wall_clock_horizon_secs = 3600
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
         {
-            UNIT_R: _hb_drain([_verifying_entry(deadline_in=3600)]),
-            UNIT_S: _hb_drain([_verifying_entry(deadline_in=3600)]),
-            UNIT_SELF: _hb_drain([_verifying_entry(deadline_in=3600)]),
+            unit: _hb_drain([_verifying_entry(deadline_in=wall_clock_horizon_secs)])
+            for unit in (UNIT_R, UNIT_S, UNIT_SELF)
         },
     )
     clock = install_virtual_clock(bin_dir, tmp_path / "virtual-clock")
@@ -2829,6 +2832,7 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     _write_heartbeat(staged_dir, UNIT_R, **_hb_drain([]))
     clock.replace_at(unit_r_polls, staged_dir / f"{UNIT_R}.json", fleet_dir / f"{UNIT_R}.json")
     env.update(clock.env)
+    env["ORCH_DRAIN_FRESH_WINDOW_SECS"] = str(wall_clock_horizon_secs)
     env["ORCH_DRAIN_VERIFY_MAX_WAIT_SECS"] = "600"
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
 
