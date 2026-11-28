@@ -20,8 +20,9 @@ plan), tickets would otherwise sit or terminalise silently in
    re-stamp metadata and retriage if it chooses.
 4. **Curation backlog.** One folded ``infra_issue`` per
    ``(project_id, defer_reason, kind)`` once a parked ticket there has
-   deferred for that reason more than once in a row, under
-   :func:`curation_backlog_anchor`. The kind
+   deferred for that reason ``curation_backlog_min_attempts`` times in a row
+   (twice by default), or five times that many in all whatever its reasons,
+   under :func:`curation_backlog_anchor`. The kind
    (:class:`~fused_memory.middleware.curation_deferral.BacklogKind`) says
    whether other submissions of the project curated while those tickets kept
    failing; reason and kind choose the record's
@@ -124,6 +125,9 @@ _ANCHOR_TASK_ID: str = 'task-curator'
 _CURATION_BACKLOG = '_curation_backlog_'
 CURATION_BACKLOG_ANCHOR: Final = 'curation-backlog'
 _CURATION_BACKLOG_DETAIL_TICKETS: Final = 20
+# A ticket whose reason changes at every deferral never builds a reason streak,
+# so it also surfaces once its deferrals in all reach this multiple of the gate.
+_OSCILLATING_BACKLOG_GATE_FACTOR: Final = 5
 
 
 def curation_backlog_anchor(reason: DeferReason, kind: BacklogKind) -> str:
@@ -490,7 +494,7 @@ class TicketJanitor:
             logger.exception('ticket_janitor: summarise_awaiting_curation failed')
             return
         for backlog in backlogs:
-            if backlog.max_reason_attempts < self._curation_backlog_min_attempts:
+            if not self._curation_backlog_is_due(backlog):
                 continue
             try:
                 await self._escalate_one_curation_backlog(backlog)
@@ -499,6 +503,13 @@ class TicketJanitor:
                     'ticket_janitor: curation-backlog escalation failed for %s/%s/%s',
                     backlog.project_id, backlog.defer_reason, backlog.kind,
                 )
+
+    def _curation_backlog_is_due(self, backlog: CurationBacklog) -> bool:
+        gate = self._curation_backlog_min_attempts
+        return (
+            backlog.max_reason_attempts >= gate
+            or backlog.max_attempts >= gate * _OSCILLATING_BACKLOG_GATE_FACTOR
+        )
 
     async def _escalate_one_curation_backlog(self, backlog: CurationBacklog) -> None:
         now = time.monotonic()

@@ -36,6 +36,7 @@ from fused_memory.middleware.curation_deferral import (
     CurationRetryPolicy,
     DeferReason,
     backlog_remediation,
+    backlog_severity,
 )
 from fused_memory.middleware.ticket_janitor import (
     CURATION_BACKLOG_ANCHOR,
@@ -1863,6 +1864,41 @@ class TestCurationBacklogEscalation:
         await self._janitor(store, tmp_path, pid, curation_backlog_min_attempts=2).tick()
 
         assert self._all_records(tmp_path) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('min_attempts', 'deferrals', 'files'),
+        [(2, 9, False), (2, 10, True), (3, 14, False), (3, 15, True)],
+        ids=['default-gate-one-short', 'default-gate-five-fold', 'gate-3-one-short', 'gate-3-five-fold'],
+    )
+    async def test_a_ticket_whose_reason_changes_every_deferral_surfaces_at_five_times_the_gate(
+        self, store, tmp_path, pid, min_attempts, deferrals, files,
+    ):
+        alternating = [DeferReason.CORPUS_FAILED, DeferReason.ALL_ACCOUNTS_CAPPED]
+        reasons = [alternating[n % 2] for n in range(deferrals)]
+        parked_at = datetime.now(UTC) - timedelta(hours=1)
+        ticket_id = await store.submit(project_id=pid, candidate_json=_candidate_blob(title='flip'))
+        for n, reason in enumerate(reasons):
+            if n:
+                assert await store.requeue_awaiting_curation(ticket_id)
+            await store.mark_awaiting_curation(
+                ticket_id, reason=reason, policy=_PARK_POLICY, error=f'RuntimeError: {reason}',
+                now=parked_at + timedelta(minutes=n),
+            )
+
+        await self._janitor(store, tmp_path, pid, curation_backlog_min_attempts=min_attempts).tick()
+
+        current = reasons[-1]
+        records = self._all_records(tmp_path)
+        assert len(records) == int(files)
+        if files:
+            [record] = self._pending(tmp_path, current)
+            assert record.severity == backlog_severity(current, BacklogKind.NOTHING_CURATED)
+            detail = json.loads(record.detail)
+            assert (detail['max_attempts'], detail['max_reason_attempts']) == (deferrals, 1)
+            assert [(t['ticket_id'], t['last_error']) for t in detail['tickets']] == [
+                (ticket_id, f'RuntimeError: {current}'),
+            ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('reason', list(DeferReason))
