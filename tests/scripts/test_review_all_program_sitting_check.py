@@ -18,12 +18,9 @@ import pytest
 from review_all_program_cli import RUN_ID
 from review_all_program_fixture import FIXTURE_DIR, running_fake_store
 from review_all_program_sitting_home import (
-    SEEDED_AT,
-    SEEDED_BY,
     UNREACHABLE_STORE,
     WAVE,
     SittingHome,
-    questions,
     sitting_home,
     state,
 )
@@ -182,23 +179,8 @@ def test_a_changed_recommendation_passes_once_the_lead_says_why(seeded: SittingH
     assert proc.returncode == 0, _output(proc)
 
 
-def _re_record_s1_q1(home: SittingHome, recommendation: str) -> None:
-    """A later ``question`` line for S1:Q1 whose recommendation is *recommendation*."""
-    ledger = state.read_ledger(home.home)
-    (latest,) = [question for ref, question in questions.recorded_questions(ledger).items()
-                 if str(ref) == 'S1:Q1']
-    asked = state.OpenQuestion(
-        id='Q1', question=latest.question, options=latest.options, recommendation=recommendation,
-        needs_human=latest.needs_human, source=latest.source, lead_rulable=latest.lead_rulable,
-    )
-    state.append_ledger(home.home, [{
-        'seq': len(ledger) + 1, 'at': SEEDED_AT, 'by': SEEDED_BY, 'op': str(state.LedgerOp.QUESTION),
-        **questions.question_entry('S1', asked, latest.return_name),
-    }])
-
-
 def test_a_recommendation_naming_no_option_is_reported(seeded: SittingHome) -> None:
-    _re_record_s1_q1(seeded, 'a third module owns C1')
+    seeded.amend_question('S1:Q1', recommendation='a third module owns C1')
 
     problem = _one_problem(seeded, _s1(seeded), 'questions[0].recommended_letter')
 
@@ -206,10 +188,29 @@ def test_a_recommendation_naming_no_option_is_reported(seeded: SittingHome) -> N
 
 
 def test_a_recommendation_naming_no_option_passes_once_the_lead_says_why(seeded: SittingHome) -> None:
-    _re_record_s1_q1(seeded, 'a third module owns C1')
+    seeded.amend_question('S1:Q1', recommendation='a third module owns C1')
     _edit(_s1(seeded), lambda data: _question(data).update({
         'recommendation_changed_by_lead': 'The source names no option, so the lead chose the first.',
     }))
+
+    proc = _check(seeded)
+
+    assert proc.returncode == 0, _output(proc)
+
+
+NESTED_OPTIONS = ('alpha owns C1', 'alpha owns C1 and its shim')
+
+
+def test_a_recommendation_starting_with_nested_options_names_the_longest(seeded: SittingHome) -> None:
+    seeded.amend_question('S1:Q1', options=NESTED_OPTIONS,
+                          recommendation=f'{NESTED_OPTIONS[1]}, because the shim reads C1')
+
+    def nested(data: Data) -> None:
+        for option, source in zip(_question(data)['options'], NESTED_OPTIONS, strict=True):
+            option['source_option'] = source
+        _question(data)['recommended_letter'] = 'B'
+
+    _edit(_s1(seeded), nested)
 
     proc = _check(seeded)
 

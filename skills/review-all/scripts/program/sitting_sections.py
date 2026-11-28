@@ -324,12 +324,17 @@ def parse_carried(data: Any, path: Path) -> tuple[list[Problem], CarriedPoints |
 
 
 def source_recommended_index(question: questions.RecordedQuestion) -> int | None:
-    """The recorded option the recommendation names: the one equal to it, else the unique one it starts with."""
+    """The recorded option the recommendation names: the one equal to it, else the longest one it starts
+    with, when no other is as long."""
     options, recommendation = question.options, question.recommendation
     if recommendation in options:
         return options.index(recommendation)
     starting = [i for i, option in enumerate(options) if recommendation.startswith(option)]
-    return starting[0] if len(starting) == 1 else None
+    if not starting:
+        return None
+    longest = max(len(options[i]) for i in starting)
+    tied = [i for i in starting if len(options[i]) == longest]
+    return tied[0] if len(tied) == 1 else None
 
 
 def _skeleton(spec: _Record) -> dict[str, Any]:
