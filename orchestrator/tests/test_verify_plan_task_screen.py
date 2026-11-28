@@ -304,6 +304,29 @@ def test_p(p):
 """
 
 
+BOUND_FILE = 'scripts/tests/test_bound.py'
+BOUND_CONTENT = """\
+from helpers import TestBase as TestImported, test_shared
+
+test_generated = make_case()
+test_left, *test_rest = make_cases()
+
+if True:
+    def test_conditional():
+        pass
+
+
+class TestChild(Base):
+    pass
+
+
+class TestClosed:
+    def test_present(self):
+        pass
+"""
+STAR_FILE = 'scripts/tests/test_star.py'
+
+
 class TestScreenNotes:
     def test_a_node_id_whose_file_is_absent_is_noted_and_dropped(self):
         absent = 'scripts/tests/test_absent.py::test_a'
@@ -322,6 +345,30 @@ class TestScreenNotes:
         _assert_noted_and_dropped(plan, 'missing', missing, 'test_missing is not defined in scripts/tests/test_gate.py')
         assert _test_run(plan, 'scripts').scoped_targets == (GATE_ID, class_id, param_id)
         assert [note.check for note in plan.screen_notes] == ['missing']
+        _assert_base_checks_run(plan)
+
+    def test_names_bound_by_import_assignment_condition_inheritance_or_star_import_are_kept(self):
+        kept = [
+            *(
+                f'{BOUND_FILE}::{name}'
+                for name in (
+                    'test_shared', 'TestImported::test_x', 'test_generated', 'test_rest', 'test_conditional',
+                    'TestChild::test_inherited', 'TestClosed::test_present',
+                )
+            ),
+            f'{STAR_FILE}::test_anything',
+        ]
+        tree = _tree(('bound', 'scripts', kept), **{BOUND_FILE: BOUND_CONTENT, STAR_FILE: 'from helpers import *\n'})
+        plan = _plan([PROSE], reader=tree.get)
+
+        assert set(kept) <= set(_test_run(plan, 'scripts').scoped_targets)
+        assert plan.screen_notes == ()
+
+    def test_a_name_missing_from_a_class_without_bases_is_still_noted(self):
+        missing = f'{BOUND_FILE}::TestClosed::test_missing'
+        plan = _plan([PROSE], reader=_tree(('closed', 'scripts', [missing]), **{BOUND_FILE: BOUND_CONTENT}).get)
+
+        _assert_noted_and_dropped(plan, 'closed', missing, f'test_missing is not defined in {BOUND_FILE}')
         _assert_base_checks_run(plan)
 
     def test_a_node_id_whose_file_does_not_parse_is_noted_and_dropped(self):

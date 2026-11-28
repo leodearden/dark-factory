@@ -23,6 +23,7 @@ from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.pytest_markers import (
+    _module_scope_statements,
     addopts_tokens,
     deselecting_expression_for_targets,
     locate_pytest_config,
@@ -1875,9 +1876,9 @@ def _node_id_path(node_id: str) -> str:
 def _node_id_uncollectable_cause(node_id: str, worktree_reader: Callable[[str], str | None]) -> str | None:
     """Why pytest could not collect *node_id* from the tree, else None.
 
-    The names after the path are looked up as module-level, then
-    class-nested, function or class definitions, with any ``[...]``
-    parameter suffix stripped. A file id needs only to exist.
+    The names after the path, with any ``[...]`` parameter suffix stripped,
+    are looked up in the file's bindings (:class:`_Bindings`). A file id
+    needs only to exist.
     """
     path, *names = node_id.partition('[')[0].split('::')
     content = worktree_reader(path)
@@ -1885,36 +1886,96 @@ def _node_id_uncollectable_cause(node_id: str, worktree_reader: Callable[[str], 
         return f'{node_id}: {path} is not in the tree'
     if not names:
         return None
-    defined = _defined_names(content)
-    if defined is None:
+    bindings = _bindings_of(content)
+    if bindings is None:
         return f'{node_id}: {path} does not parse'
-    for depth, name in enumerate(names, start=1):
-        if tuple(names[:depth]) not in defined:
-            return f'{node_id}: {name} is not defined in {path}'
-    return None
+    unbound = bindings.first_unbound(names)
+    return None if unbound is None else f'{node_id}: {unbound} is not defined in {path}'
+
+
+@dataclass(frozen=True)
+class _Bindings:
+    """The name paths a test file's source binds, and which of them it cannot list the members of.
+
+    A name bound by import or assignment, and a class with bases or a
+    metaclass, may carry members the source does not show, so its path is
+    *open*: any name below it may be collectable. A star import opens ``()``,
+    the whole module. A screen probe fails open, so it keeps such an id
+    rather than drop one the merge screen would run.
+    """
+
+    paths: frozenset[tuple[str, ...]]
+    open: frozenset[tuple[str, ...]]
+
+    def first_unbound(self, names: Sequence[str]) -> str | None:
+        """The first of *names*, a test's name path, that the source shows is not bound, else None."""
+        for depth, name in enumerate(names, start=1):
+            if tuple(names[:depth - 1]) in self.open:
+                return None
+            if tuple(names[:depth]) not in self.paths:
+                return name
+        return None
 
 
 @functools.lru_cache(maxsize=16)
-def _defined_names(content: str) -> frozenset[tuple[str, ...]] | None:
-    """The name paths of *content*'s module-level and class-nested definitions, else None when it does not parse.
+def _bindings_of(content: str) -> _Bindings | None:
+    """*content*'s :class:`_Bindings`, else None when it does not parse.
 
     Cached by content, so a screen file is parsed once across evaluations
     while it is unchanged.
     """
     try:
-        body = ast.parse(content).body
+        tree = ast.parse(content)
     except (SyntaxError, ValueError):
         return None
-    return frozenset(_definition_paths(body, ()))
+    bound = list(_bound_paths(tree, ()))
+    return _Bindings(
+        paths=frozenset(path for path, _ in bound),
+        open=frozenset(path for path, is_open in bound if is_open),
+    )
 
 
-def _definition_paths(body: Sequence[ast.stmt], outer: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
-    for stmt in body:
-        if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+def _bound_paths(scope: ast.AST, outer: tuple[str, ...]) -> Iterator[tuple[tuple[str, ...], bool]]:
+    """Each name path *scope* binds where pytest looks for tests, and whether its members are open.
+
+    The statements are those pytest_markers.py::_module_scope_statements
+    yields: through ``if``/``try``/``with``/``for``, never into a function.
+    """
+    for stmt in _module_scope_statements(scope):
+        if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef):
+            yield (*outer, stmt.name), False
+        elif isinstance(stmt, ast.ClassDef):
             path = (*outer, stmt.name)
-            yield path
-            if isinstance(stmt, ast.ClassDef):
-                yield from _definition_paths(stmt.body, path)
+            yield path, bool(stmt.bases or stmt.keywords)
+            yield from _bound_paths(stmt, path)
+        else:
+            for name in _bound_names(stmt):
+                yield (outer if name == '*' else (*outer, name)), True
+
+
+def _bound_names(stmt: ast.stmt) -> Iterator[str]:
+    """The names a non-definition *stmt* binds in its own scope, ``'*'`` for a star import."""
+    if isinstance(stmt, ast.Import | ast.ImportFrom):
+        yield from (alias.asname or alias.name.split('.')[0] for alias in stmt.names)
+    elif isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            yield from _target_names(target)
+    elif isinstance(stmt, ast.AnnAssign | ast.AugAssign | ast.For | ast.AsyncFor):
+        yield from _target_names(stmt.target)
+    elif isinstance(stmt, ast.With | ast.AsyncWith):
+        for item in stmt.items:
+            if item.optional_vars is not None:
+                yield from _target_names(item.optional_vars)
+
+
+def _target_names(target: ast.expr) -> Iterator[str]:
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, ast.Starred):
+        yield from _target_names(target.value)
+    elif isinstance(target, ast.Tuple | ast.List):
+        for element in target.elts:
+            yield from _target_names(element)
 
 
 def _root_relative(cwd_rel: str | None, node_id: str) -> str:
