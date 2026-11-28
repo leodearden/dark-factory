@@ -335,6 +335,26 @@ class TestReadyToMergeHappyPath:
         f.scheduler.set_task_status.assert_awaited_once()  # no retry
         assert f.status_forcing_updates() == []  # and no forced re-write
 
+    @pytest.mark.parametrize(('row', 'observed'), [
+        ('pending', WorkflowOutcome.SOFT_CANCELLED),
+        ('cancelled', WorkflowOutcome.CANCELLED),
+    ])
+    async def test_park_yields_to_an_owning_action_teardown(
+        self, tmp_path: Path, row: str, observed: WorkflowOutcome,
+    ):
+        """A restart ('pending') or abandon ('cancelled') teardown owns the
+        row and absorbs the 'blocked' park: the exit is the teardown's, and
+        the enqueued merge is never undone."""
+        f = _make(tmp_path=tmp_path)
+        f.scheduler.blocked_writes_suppressed = MagicMock(return_value=True)
+        f.scheduler.get_status = AsyncMock(return_value=row)
+
+        await _report(f, _TIP)
+
+        assert f.outcome == observed
+        assert f.merge_queue.qsize() == 1
+        f.mark_blocked.assert_not_awaited()
+
     async def test_status_write_failure_never_fails_the_enqueue(
         self, tmp_path: Path,
     ):
