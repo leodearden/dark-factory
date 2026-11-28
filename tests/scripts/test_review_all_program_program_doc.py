@@ -596,10 +596,9 @@ def test_a_ruling_closes_the_question_on_the_roster(decomposed: DocRun) -> None:
     assert _roster_line(_roster(decomposed), 'S1 · ').endswith(' · open questions 1')
 
 
-SCREEN = re.compile(r'^screen (\d+) of (\d+)$')
-CLOSING = 'lead_rulable — one uncontested yes/no block'
 ITEM = re.compile(r'^(\S+:\S+) \[(\w+)\] ')
 UNREACHABLE_STORE = 'http://127.0.0.1:9/mcp'
+RETIRED_CLOSING_BLOCK = 'lead_rulable — one uncontested yes/no block'
 
 
 def _sitting(run: DocRun, wave: int, env: ProgramEnv | None = None) -> list[str]:
@@ -608,20 +607,9 @@ def _sitting(run: DocRun, wave: int, env: ProgramEnv | None = None) -> list[str]
     return proc.stdout.splitlines()
 
 
-def _blocks(lines: list[str]) -> tuple[list[list[str]], list[str] | None]:
-    """The item refs of each screen, in order, and of the closing block (None when it is absent)."""
-    screens: list[list[str]] = []
-    closing: list[str] | None = None
-    current: list[str] | None = None
-    for line in lines:
-        if SCREEN.match(line):
-            current = []
-            screens.append(current)
-        elif line == CLOSING:
-            current = closing = []
-        elif (item := ITEM.match(line)) and current is not None:
-            current.append(item[1])
-    return screens, closing
+def _items(lines: list[str]) -> list[str]:
+    """The item refs the sitting lists for the human, in order."""
+    return [item[1] for line in lines if (item := ITEM.match(line))]
 
 
 def _item(lines: list[str], ref: str) -> list[str]:
@@ -661,54 +649,80 @@ def folded(run: DocRun) -> DocRun:
     return run
 
 
-def test_b16_the_sitting_puts_the_waves_pending_items_on_screens(folded: DocRun) -> None:
+def _triage_row(ref: str, class_: str, ruling: str = '') -> dict[str, object]:
+    stream, question = ref.split(':')
+    return {'stream': stream, 'id': question, 'class': class_, 'twin': None, 'ruling': ruling,
+            'reason': f'{ref} is {class_}'}
+
+
+@pytest.fixture
+def triaged(folded: DocRun) -> DocRun:
+    """The folded run with Q1 and Q2 triaged to the human and Q3 to the lead, recorded by triage.py."""
+    draft = folded.env.cwd / 'triage-draft.json'
+    rows = [_triage_row('S1:Q1', 'human'), _triage_row('S1:Q2', 'human'),
+            _triage_row('S1:Q3', 'lead', 'name it new_name.py')]
+    draft.write_text(json.dumps({'rows': rows}))
+    proc = folded.env.run('triage.py', '--run', RUN_ID, draft)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return folded
+
+
+def test_b16_with_no_triage_every_pending_item_is_the_humans_and_marked(folded: DocRun) -> None:
     lines = _sitting(folded, 1)
 
-    assert lines[0] == 'sitting wave 1: 2 pending on 1 screen(s), 1 lead_rulable'
-    assert _blocks(lines) == ([['S1:Q1', 'S1:Q2']], ['S1:Q3'])
-    draft = f'draft: {folded.home}/prds/S1/review-all-fixture-s1-prd.md'
+    assert lines[0] == 'sitting wave 1: 3 for the human, 3 untriaged, 0 for the lead'
+    assert _items(lines) == ['S1:Q1', 'S1:Q2', 'S1:Q3']
+    for ref in _items(lines):
+        assert re.match(rf'^{ref} \[\w+\] \[untriaged\] ', _item(lines, ref)[0]), lines
+
+
+def test_b16_the_triaged_sitting_lists_the_humans_items_and_names_the_leads(triaged: DocRun) -> None:
+    lines = _sitting(triaged, 1)
+
+    assert lines[0] == 'sitting wave 1: 2 for the human, 0 untriaged, 1 for the lead'
+    assert _items(lines) == ['S1:Q1', 'S1:Q2']
+    draft = f'draft: {triaged.home}/prds/S1/review-all-fixture-s1-prd.md'
     q1, q2 = _item(lines, 'S1:Q1'), _item(lines, 'S1:Q2')
     assert 'recommendation: alpha owns C1' in q1 and draft in q1
     assert q2[0].startswith('S1:Q2 [critic] ')
     assert 'recommendation: hold until S2 releases C1' in q2 and draft in q2
     assert any(line.startswith('options: ') and 'retire now' in line for line in q2)
+    output = '\n'.join(lines)
+    assert 'Name the new module' not in output and 'renamed.py' not in output
+    assert lines[-1] == 'for the lead: S1:Q3 (lead)'
+    assert RETIRED_CLOSING_BLOCK not in lines
 
 
-def test_b16_a_ruled_item_leaves_the_sitting_and_a_reask_stays(folded: DocRun) -> None:
-    _rule(folded, 'alpha owns C1', '--by', 'human', '--answers', 'S1:Q1')
-    _rule(folded, 'new_name.py', '--by', 'lead', '--answers', 'S1:Q3')
-    _rule(folded, 'probe it first', '--by', 'human', '--answers', 'S1:Q2', '--reask')
+def test_b16_a_ruled_item_leaves_the_sitting_and_a_reask_stays(triaged: DocRun) -> None:
+    _rule(triaged, 'alpha owns C1', '--by', 'human', '--answers', 'S1:Q1')
+    _rule(triaged, 'new_name.py', '--by', 'lead', '--answers', 'S1:Q3')
+    _rule(triaged, 'probe it first', '--by', 'human', '--answers', 'S1:Q2', '--reask')
 
-    assert _blocks(_sitting(folded, 1)) == ([['S1:Q2']], None)
+    lines = _sitting(triaged, 1)
 
-    folded.applied('S1.investigate-Q2.json')
+    assert _items(lines) == ['S1:Q2']
+    assert not [line for line in lines if line.startswith('for the lead:')]
 
-    assert _sitting(folded, 1) == ['nothing pending']
+    triaged.applied('S1.investigate-Q2.json')
 
-
-def test_screens_hold_at_most_four_items_in_recorded_order(folded: DocRun) -> None:
-    _applied_variant(folded, 'S3.author.json',
-                     lambda data: data.update(open_questions=_questions(6, 'S3')))
-
-    screens, _ = _blocks(_sitting(folded, 1))
-
-    assert all(len(screen) <= 4 for screen in screens)
-    assert [ref for screen in screens for ref in screen] == [
-        'S1:Q1', 'S1:Q2', *(f'S3:Q{n}' for n in range(1, 7))]
+    assert _sitting(triaged, 1) == ['nothing pending']
 
 
-def test_the_sitting_is_one_waves(folded: DocRun) -> None:
-    _applied_variant(folded, 'S2.author.json',
+def test_the_sitting_is_one_waves(triaged: DocRun) -> None:
+    _applied_variant(triaged, 'S2.author.json',
                      lambda data: data.update(open_questions=_questions(1, 'S2')))
 
-    assert not [line for line in _sitting(folded, 1) if line.startswith('S2:')]
-    assert _blocks(_sitting(folded, 2)) == ([['S2:Q1']], None)
+    assert not [line for line in _sitting(triaged, 1) if line.startswith('S2:')]
+    assert _items(_sitting(triaged, 2)) == ['S2:Q1']
 
 
-def test_the_sitting_reads_the_home_alone(folded: DocRun) -> None:
-    offline = dataclasses.replace(folded.env, store_url=UNREACHABLE_STORE)
+def test_the_sitting_reads_the_home_alone(triaged: DocRun) -> None:
+    offline = dataclasses.replace(triaged.env, store_url=UNREACHABLE_STORE)
 
-    assert _blocks(_sitting(folded, 1, offline))[0] == [['S1:Q1', 'S1:Q2']]
+    lines = _sitting(triaged, 1, offline)
+
+    assert _items(lines) == ['S1:Q1', 'S1:Q2']
+    assert lines[-1] == 'for the lead: S1:Q3 (lead)'
 
 
 def test_an_unknown_wave_names_the_programs_waves(run: DocRun) -> None:
