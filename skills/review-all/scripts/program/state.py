@@ -801,6 +801,12 @@ class SittingFiles:
     def section(self, stream: str) -> Path:
         return self.root / 'sections' / f'{_segment(stream, "stream")}.json'
 
+    def sections_present(self) -> Mapping[str, Path]:
+        """Each section file the round holds, by the stream its name gives, in name order."""
+        return types.MappingProxyType({
+            path.stem: path for path in sorted((self.root / 'sections').glob('*.json'))
+        })
+
     def brief(self, stream: str) -> Path:
         return self.root / 'briefs' / f'{_segment(stream, "stream")}.md'
 

@@ -219,7 +219,8 @@ def test_a_recommendation_naming_no_option_passes_once_the_lead_says_why(seeded:
 def _mint_ruling(home: SittingHome) -> str:
     minted = home.run(
         'record.py', 'rule', '--run', RUN_ID, '--by', 'human', '--question', 'Who owns the contract?',
-        '--ruling', 'Alpha owns it.', '--source', 'chat',
+        '--ruling', 'Alpha owns it.', '--source', 'chat', '--option', 'alpha owns it', '--option', 'beta owns it',
+        '--consequence', 'Beta reads the contract alpha publishes.',
     )
     assert minted.returncode == 0, _output(minted)
     match = RULING_MINTED.search(minted.stdout)
