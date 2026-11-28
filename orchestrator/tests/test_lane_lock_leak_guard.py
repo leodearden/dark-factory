@@ -174,9 +174,9 @@ _FOREIGN_HOLDER_ATTRIBUTION_SECS = 12.0
 #: so a starved host never trips it, while a holder stuck in state D does.
 _FOREIGN_HOLDER_REAP_OWN_TIME_SECS = 5.0
 
-#: Wall-clock backstop of that same reap, and a term of both ceiling models
-#: below.  It equals the 5.0 kill-wait plus the 5.0 release poll the teardown
-#: used to spend on the same fact, so neither ceiling stack moved.
+#: Wall-clock backstop of that same reap: how long a starved host may keep the
+#: SIGKILLed holder queued for a CPU before teardown fails.  A term of both
+#: ceiling models below, which pin it, so raising it moves both stacks.
 _FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS = 10.0
 
 #: The acquire wait a consumer shortens ``_RESET_WARM_LANE_LOCK_WAIT_SECS`` /
@@ -1396,15 +1396,9 @@ def test_foreign_holder_fixture_survives_a_transient_empty_holder_read(
     ``assert 658016 in []`` observed under 16-worker xdist load — and
     delegates to the real probe on every later call.
 
-    Today, :func:`foreign_lane_lock_holder` never reads
-    ``lane_lock_holder_pids`` before yielding — its startup gate checks a
-    probe *acquire* instead, and its only read of ``lane_lock_holder_pids``
-    is in TEARDOWN, after the child is already dead.  So the injected empty
-    snapshot is consumed by THIS test's own single read below, and the
-    assertion fails exactly as the reported flake did:
-    ``assert <child.pid> in []``.  Once the fixture itself polls for
-    attribution (step-4), it is the one that absorbs the bad read, and this
-    test's single read lands on a settled, real snapshot instead.
+    :func:`foreign_lane_lock_holder`'s attribution gate reads
+    ``lane_lock_holder_pids`` before it yields and absorbs the injected empty
+    read, so this test's single bare read lands on a settled, real snapshot.
     """
     calls: list[Path] = []
     real_reader = lane_lock_holder_pids
@@ -1507,7 +1501,7 @@ def test_reaping_the_yielded_foreign_holder_frees_the_lane(tmp_path: Path):
             f'fixture\'s teardown can prove a release only by reaping its own '
             f'child, so a second process sharing the locked open file '
             f'description leaves it guessing at that process\'s exit by wall '
-            f'clock — the task-11645 flake'
+            f'clock'
         )
         release_merge_verify_flock(probe)
 
