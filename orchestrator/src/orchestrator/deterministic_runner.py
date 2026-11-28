@@ -567,9 +567,10 @@ def _is_scheduled_self_deploy_complete(task: dict | None) -> bool:
     is a dict with ``kind == 'deterministic-deploy-scheduled'`` OR
     ``metadata['before_done_scheduled_at']`` is truthy.
 
-    Fail-safe (mirrors ``harness._is_terminal_merged``'s shape): a ``None``
-    *task* (``get_task`` failure or absence) or a missing/non-dict ``metadata``
-    is treated as non-matching rather than raising — the caller then falls
+    Fail-safe (mirrors the shape of
+    ``orchestrator/src/orchestrator/escalation_moot.py::subject_state``): a
+    ``None`` *task* (``get_task`` failure or absence) or a missing/non-dict
+    ``metadata`` is treated as non-matching rather than raising — the caller then falls
     through to the unchanged crash-window re-escalation path, so a genuine
     crash-window is never silently dismissed.
 

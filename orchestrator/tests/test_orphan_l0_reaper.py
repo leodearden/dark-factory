@@ -954,9 +954,10 @@ class TestDivergenceL0FollowsTheFilingIncarnationAlone:
             pytest.param(_merge_phase_stamp, id='fresh-merge-phase'),
         ],
     )
-    async def test_a_signal_less_divergence_l0_is_promoted_without_reading_its_stamps(
+    async def test_a_signal_less_divergence_l0_is_promoted_whatever_its_stamps(
         self, harness: Harness, stamp,
     ) -> None:
+        """The row is read once, by the landing check, and its stamps change nothing."""
         esc = _submit_aged_divergence(
             harness, 'T1', 120.0, filing_claimant_run_id=_FILER_ID,
         )
@@ -970,7 +971,7 @@ class TestDivergenceL0FollowsTheFilingIncarnationAlone:
         assert refreshed.status == 'dismissed'
         assert refreshed.resolved_by == 'harness-orphan-reaper'
         assert len(_pending_l1s(harness, 'T1')) == 1
-        getter.assert_not_awaited()
+        getter.assert_awaited_once_with('T1')
 
     async def test_a_live_in_slot_reviewers_divergence_l0_is_deferred_however_old_its_dispatch(
         self, harness: Harness,

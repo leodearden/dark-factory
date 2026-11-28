@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
 from escalation.categories import EscalationCategory
-from escalation.classify import is_done_step_commit_orphan
 from escalation.disposition import ExitKind
 from escalation.file_or_refresh import RefreshableAlarm, file_or_refresh
 from escalation.grant_delivery import (
@@ -130,6 +129,7 @@ from orchestrator.deterministic_runner import (
     read_human_gate_facts,
 )
 from orchestrator.eligibility_clock import EligibilityClockStore
+from orchestrator.escalation_moot import MootClass, SubjectState, moot_class, subject_state
 from orchestrator.escalation_moot_sweep import MootSweep, SchedulerMootEvidence
 from orchestrator.escalation_router import InfoL0Sweep, RouterPorts, read_hold, router_owns
 from orchestrator.event_store import EventStore, EventType
@@ -862,27 +862,15 @@ def _deterministic_gate_stranded(metadata: dict | None) -> bool:
     )
 
 
-# The "merged family" of done_provenance.kind values that positively confirm
-# a done task's content actually landed on main (task 2725). Deliberately
-# EXCLUDES:
-#   'found_on_main'                 — the class this reaper's skip must NOT
-#                                      mask (a done task whose content did
-#                                      not land); it already has its own
-#                                      dedicated landing guards (PRD
-#                                      5dd39a4c42, batch 2674-2683), so this
-#                                      reaper is not that safety net.
-#   'dispatch-gate-already-on-main' — not in the Leo-ratified list; left out
-#                                      to avoid scope creep.
-#   commitless kinds (e.g. 'operational-verified', 'deterministic-deploy',
-#   'deterministic-deploy-scheduled', 'deterministic-milestone') — these
-#   never had a step commit to orphan in the first place.
-# Used only by _is_terminal_merged to gate the orphan-L0 reaper's
-# done-step-commit dismiss branch.
-_MERGED_DONE_PROVENANCE_KINDS: frozenset[str] = frozenset({
-    'merged',
-    'dispatch-gate-marker-found',
-    'dispatch-gate-content-equivalent',
-})
+# The subject states that moot a landing-keyed L0 for the orphan reaper, each
+# with the reason its dismissal note gives.  Plain DONE is absent on purpose:
+# a found_on_main subject may not have landed (task 2725).
+_REAPER_LANDED_SUBJECT_REASONS: dict[SubjectState, str] = {
+    SubjectState.DONE_MERGED: (
+        'its content landed on main under a new SHA via the merge (rebase-superseded)'
+    ),
+    SubjectState.CANCELLED: 'its content will never land',
+}
 
 
 # Session-resume reasons that are BY DESIGN and therefore excluded from the
@@ -983,36 +971,6 @@ _MAX_RECORDED_RESUME_FAILURES: int = 20
 # the producer owning the interface is the direction that composes; only the
 # CLASSIFICATION (what is by design, above) belongs here.
 
-
-
-def _is_terminal_merged(task: dict | None) -> bool:
-    """Return True iff *task* is a done task whose content is confirmed merged.
-
-    Task 2725: used by the orphan-L0 reaper to recognise a
-    rebase-superseded done-step-commit orphan as benign — the step's
-    recorded commit SHA is a pre-rebase intermediate no longer reachable
-    from main, but its content landed on main under a new SHA via the
-    merge. True iff ``task['status'] == 'done'`` AND
-    ``task['metadata']['done_provenance']`` is a dict whose ``kind`` is in
-    :data:`_MERGED_DONE_PROVENANCE_KINDS`.
-
-    Fail-safe: a ``None`` *task* (``get_task`` failure or absence), a
-    missing/non-dict ``metadata``, and a missing/non-dict
-    ``done_provenance`` are all treated as non-matching rather than
-    raising — the caller promotes (surfaces) instead of silently
-    dismissing whenever terminal+merged cannot be positively confirmed.
-    """
-    if task is None:
-        return False
-    if task.get('status') != 'done':
-        return False
-    metadata = task.get('metadata')
-    if not isinstance(metadata, dict):
-        return False
-    provenance = metadata.get('done_provenance')
-    if not isinstance(provenance, dict):
-        return False
-    return provenance.get('kind') in _MERGED_DONE_PROVENANCE_KINDS
 
 
 def _acquire_project_lock(project_root: Path) -> IO:
@@ -2671,9 +2629,9 @@ class Harness:
         """Async ``pass_fn`` wrapper for the orphan-L0 pass.
 
         ``_reap_orphan_l0_escalations`` is itself async (task 2725 — it
-        needs to ``await scheduler.get_task`` to check for a
-        terminal+merged subject task on the done-step-commit orphan
-        class); ``BackgroundService`` requires an ``Awaitable[None]``
+        needs to ``await scheduler.get_task`` to check for a merged or
+        cancelled subject task on a landing-keyed record);
+        ``BackgroundService`` requires an ``Awaitable[None]``
         pass_fn (task 2241, W10-η).
         """
         await self._reap_orphan_l0_escalations()
@@ -14637,10 +14595,9 @@ class Harness:
         live workflow, so a re-dispatched task's prior-incarnation L0 was
         IMMORTAL — perpetually deferred, never promoted, never consumed.
 
-        Async (task 2725): the done-step-commit orphan class needs to
+        Async (task 2725): a landing-keyed record needs to
         ``await self.scheduler.get_task(...)`` to check whether its
-        subject task is terminal+merged (rebase-superseded false
-        positive) before promoting.  Task 3541's liveness arm reuses that same
+        subject task is merged or cancelled before promoting.  Task 3541's liveness arm reuses that same
         read rather than adding a second RPC.
         """
         if self._escalation_queue is None:
@@ -14695,7 +14652,7 @@ class Harness:
                 continue
 
             # The task row, fetched AT MOST ONCE per record and shared by the
-            # liveness arm below with the router call and the done-step-commit
+            # liveness arm below with the router call and the landing-keyed
             # branch further down.  `_UNFETCHED` distinguishes "not read yet"
             # from a genuine `get_task` -> None (no such row).
             task: dict | None | object = self._UNFETCHED
@@ -14780,32 +14737,33 @@ class Harness:
             if self._escalation_queue.dismiss_if_covered(esc, resolver='harness-orphan-reaper'):
                 continue
 
-            # Rebase-superseded false positive (task 2725): a done-step-commit
-            # orphan (is_done_step_commit_orphan) whose subject task is done
-            # is a false positive — the step's recorded commit is a
-            # pre-rebase intermediate no longer reachable from main, but its
-            # content landed on main under a new SHA via the merge. Dismiss
-            # rather than promote a duplicate manual-triage L1.
-            if is_done_step_commit_orphan(esc):
-                task = await _task_row()
-                if _is_terminal_merged(task):
+            # A landing-keyed record (task 2725, task 3587) asks for something
+            # that only matters until the subject's content lands, so a merged
+            # or cancelled subject moots it. The reaper holds no git evidence,
+            # hence landed=False: a merged subject not yet flipped to done is
+            # caught later, at L1, by the moot sweep.
+            if (
+                moot_class(esc, self.config.escalation_revalidation_allowlist)
+                is MootClass.LANDING_KEYED
+            ):
+                row = await _task_row()
+                state = subject_state((row or {}).get('status'), row, landed=False)
+                why = _REAPER_LANDED_SUBJECT_REASONS.get(state)
+                if why is not None:
                     self._escalation_queue.resolve(
                         esc.id,
                         (
-                            'Dismissed by orphan reaper — done-step-commit '
-                            f'orphan for task_id={esc.task_id} is '
-                            'rebase-superseded: subject task is done, so '
-                            'the step content landed on main under a new '
-                            'SHA via the merge'
+                            f'Dismissed by orphan reaper — landing-keyed '
+                            f'{esc.suggested_action} orphan for task_id={esc.task_id}: '
+                            f'subject task is {state}, so {why}'
                         ),
                         dismiss=True,
                         resolved_by='harness-orphan-reaper',
                     )
                     logger.info(
-                        'Orphan L0 reaper: dismissed rebase-superseded '
-                        'done-step-commit orphan for task_id=%s (subject '
-                        'task is done)',
-                        esc.task_id,
+                        'Orphan L0 reaper: dismissed landing-keyed %s orphan for '
+                        'task_id=%s (subject task is %s)',
+                        esc.suggested_action, esc.task_id, state,
                     )
                     continue
 
