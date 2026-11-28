@@ -1167,6 +1167,37 @@ def with_artifact_consumer_modules(
     ]
 
 
+def with_demanded_modules(
+    config: OrchestratorConfig,
+    module_configs: list[ModuleConfig],
+    existing_files: Sequence[str],
+    role: Literal['merge', 'task'],
+    worktree_reader: Callable[[str], str | None],
+) -> list[ModuleConfig]:
+    """*module_configs* widened by every registered module the verify plan demands: the one home of the task-role module set.
+
+    Two sources demand a module: the consumers of a touched behavioural
+    artifact (:func:`with_artifact_consumer_modules`), and the registered
+    modules holding runnable merge-screen ids
+    (``plans/merge-pre-verify-screen-prd.md`` decision 2, task 7920). The
+    screen side asks the same :func:`_task_screen_applies` that
+    :func:`derive_verify_plan` consults, so the executor and the planner agree
+    by construction. Merge role and the kill switch leave the artifact
+    widening unchanged. Idempotent, so a boundary may resolve it once and the
+    executor's own call is then a no-op.
+    """
+    widened = with_artifact_consumer_modules(config, module_configs, existing_files, role)
+    if not _task_screen_applies(existing_files, widened, config, role):
+        return widened
+    registry = list(config.module_configs_or_empty.values())
+    screen = _task_screen(config, registry, worktree_reader)
+    present = {mc.prefix for mc in widened}
+    return [
+        *widened,
+        *(mc for mc in registry if mc.prefix in screen.node_ids_by_module and mc.prefix not in present),
+    ]
+
+
 def _derive_full_suite_runs(
     mc: ModuleConfig,
     role: Literal['merge', 'task'] = 'merge',
