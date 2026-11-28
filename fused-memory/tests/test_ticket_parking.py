@@ -338,6 +338,12 @@ async def _park(interceptor: TaskInterceptor, title: str) -> str:
     return ticket_id
 
 
+async def _last_defer_error(store: TicketStore, ticket_id: str) -> str | None:
+    row = await store.get(ticket_id)
+    assert row is not None
+    return row['last_defer_error']
+
+
 async def _parked_row(store: TicketStore, ticket_id: str) -> dict:
     row = await store.get(ticket_id)
     assert row is not None
@@ -449,6 +455,53 @@ class TestParking:
         ]
         assert await _parked_row(store, duplicate) == _parked(DeferReason.ACCOUNTS_AUTH_FAILED)
         assert taskmaster.add_task_calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_parked_ticket_stores_the_error_its_deferral_carried(self, make_interceptor, store):
+        error = 'CuratorFailureError: subtype=error_max_turns'
+        interceptor = make_interceptor(_ScriptedCurator({
+            'Failing work': [CuratorDecision.deferred(DeferReason.LLM_FAILED, error=error)],
+        }))
+
+        ticket_id = await _submit(interceptor, 'Failing work')
+
+        assert await _resolve(interceptor, ticket_id) == _parked_answer(ticket_id, DeferReason.LLM_FAILED)
+        assert await _last_defer_error(store, ticket_id) == error
+
+    @pytest.mark.asyncio
+    async def test_a_pool_error_raised_out_of_the_pipeline_stores_its_error(self, make_interceptor, store):
+        curator = _ScriptedCurator({'Capped work': []})
+        curator.batch_raises.append(
+            AllAccountsCappedException(retries=3, elapsed_secs=120.0, label='curator'),
+        )
+        interceptor = make_interceptor(curator)
+
+        ticket_id = await _park(interceptor, 'Capped work')
+
+        assert (await _last_defer_error(store, ticket_id) or '').startswith('AllAccountsCappedException')
+
+    @pytest.mark.asyncio
+    async def test_a_drop_onto_a_parked_sibling_stores_the_siblings_error(self, make_interceptor, store):
+        sibling_error = 'PoolFrozen: no account admissible'
+        curator = _ScriptedCurator({
+            'Sibling': [CuratorDecision.deferred(DeferReason.ACCOUNTS_AUTH_FAILED, error=sibling_error)],
+            'Sibling again': [CuratorDecision(
+                action='drop', batch_target_index=0, justification='same as the sibling',
+            )],
+        })
+        curator.hold_prepare['Sibling'] = release = asyncio.Event()
+        interceptor = make_interceptor(curator)
+
+        sibling = await _submit(interceptor, 'Sibling')
+        duplicate = await _submit(interceptor, 'Sibling again')
+        release.set()
+        for ticket_id in (sibling, duplicate):
+            await _resolve(interceptor, ticket_id)
+
+        assert await _parked_row(store, duplicate) == _parked(DeferReason.ACCOUNTS_AUTH_FAILED)
+        assert await _last_defer_error(store, duplicate) == (
+            f'batch target ticket {sibling} parked: {sibling_error}'
+        )
 
     @pytest.mark.asyncio
     async def test_cancel_withdraws_a_parked_ticket(self, make_interceptor, store):
@@ -655,6 +708,9 @@ class TestCuratorFailuresDecidedByThePipeline:
 
         assert await _resolve(interceptor, ticket_id) == _parked_answer(ticket_id, DeferReason.CURATOR_RAISED)
         assert await _parked_row(store, ticket_id) == _parked(DeferReason.CURATOR_RAISED)
+        assert await _last_defer_error(store, ticket_id) == (
+            'curate_prepared returned 0 decision(s) for 1 bundle(s)'
+        )
         assert taskmaster.add_task_calls == []
 
     @pytest.mark.asyncio
