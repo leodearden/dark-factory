@@ -534,12 +534,12 @@ class TestPostMergeVerify:
         assert outcome is None
         assert verifier.verified == ['vd-1']
 
-    async def test_a_gate_history_leg_verifies_locally_without_a_slot(self, scene: _Scene) -> None:
+    async def test_a_gate_inline_verify_runs_locally_without_a_slot(self, scene: _Scene) -> None:
         verifier = FakeVerifier(passes())
         dispatcher = scene.dispatcher(verifier)
         item = await scene.merged_item()
 
-        outcome = await dispatcher.gate_history_leg(
+        outcome = await dispatcher.gate_inline_verify(
             scene.git_ops, item.request, item.merge_wt,
             timeouts={}, enospc_retries={}, max_timeouts=3, max_enospc=1,
             merge_sha=item.merge_result.merge_commit,
@@ -596,12 +596,12 @@ class TestNarrowGateBase:
         [call] = calls
         assert (call['narrow_gate_base'], call['main_sha']) == (item.base_sha, probe_base)
 
-    async def test_a_gate_history_leg_offers_no_base(self, scene: _Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_a_gate_inline_verify_offers_no_base(self, scene: _Scene, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         calls = _recorded_per_call(dispatcher, monkeypatch)
         item = await scene.merged_item()
 
-        await dispatcher.gate_history_leg(
+        await dispatcher.gate_inline_verify(
             scene.git_ops, item.request, item.merge_wt,
             timeouts={}, enospc_retries={}, max_timeouts=3, max_enospc=1,
             merge_sha=item.merge_result.merge_commit,
@@ -996,7 +996,7 @@ class TestTheTestedTree:
 
 
 _HOMES = {
-    'orchestrator.merge_lane.verify_dispatch': ('VerifyDispatcher', 'GATE_HISTORY_LEG_FACTS'),
+    'orchestrator.merge_lane.verify_dispatch': ('VerifyDispatcher', 'GATE_INLINE_VERIFY_FACTS'),
     'orchestrator.merge_lane.inflight_verify': (
         'InflightVerifyRun', 'InflightVerifyCall', 'InflightVerifyCounters',
         'resolve_dispatch_time_merge_base',

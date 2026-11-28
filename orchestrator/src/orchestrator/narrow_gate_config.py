@@ -16,6 +16,13 @@ class NarrowMergeGateConfig(BaseModel):
         default=False,
         description='True lets a docs-only or comments-only merge run the narrow command set instead of the full gate.',
     )
+    reverify_docs_delta: bool = Field(
+        default=False,
+        description=(
+            'True lets a request whose verified tree was moved under by a docs-only change of main run the '
+            'docs checks on its rebased tree instead of the full gate; it takes effect only while enabled is true.'
+        ),
+    )
     docs_paths: list[str] = Field(
         default_factory=list,
         description="Repo-relative globs of prose files; '*' stays within one path segment and '**' spans any depth.",

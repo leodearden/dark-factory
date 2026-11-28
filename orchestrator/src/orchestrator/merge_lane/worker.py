@@ -6935,7 +6935,10 @@ class SpeculativeMergeWorker:
         STILL-LIVE pipeline items.  We enforce that by the base link only: the
         chain is DEAD iff ``item.base_sha`` is a known-dead commit (recorded in
         :attr:`_dead_base_commits`) AND is not current main.  Returns that dead
-        ``base_sha`` when broken, else None.
+        ``base_sha`` when broken, else None.  A commit superseded by a rebase
+        that landed through a docs-class gate is released from the ledger, so
+        a chain on it is intact here (task 6661); a red verdict on it is still
+        voided at adoption, by :meth:`_adoption_void_link`.
 
         DEPTH-AGNOSTIC by construction: a LIVE deep base — a still-in-flight
         predecessor's merge_commit — is NOT in the dead set, so a deep
@@ -6958,6 +6961,24 @@ class SpeculativeMergeWorker:
         if base in self._dead_base_commits:
             return base
         return None
+
+    def _adoption_void_link(
+        self, item: SpeculativeItem, vr: InflightVerifyResult | None, main_sha: str,
+    ) -> str | None:
+        """The base link whose verdict is voided at adoption, else None (INV-3).
+
+        :meth:`_chain_dead_link` for every verdict.  A red one is voided on a
+        base released modulo docs too (task 6661): a PASS there is re-checked
+        over that docs-class delta by the successor's own CAS-rebase gate, but
+        nothing re-checks a FAIL, which the delta may have cured, so a red is
+        re-merged exactly as it was before the release.
+        """
+        dead = self._chain_dead_link(item, main_sha)
+        red = isinstance(item, RealMergeItem) and vr is not None and vr.outcome is not None
+        if dead is not None or not red:
+            return dead
+        base = (item.base_sha or '').strip()
+        return base if self._dead_base_commits.landed_modulo_docs(base) else None
 
     def _frozen_base_chain(self) -> Iterator[tuple[RealMergeItem, str | None]]:
         """Walk the frozen prefix's real merges as (item, predecessor_commit), oldest first.
@@ -6992,10 +7013,7 @@ class SpeculativeMergeWorker:
         breaks: list[str] = []
         dead = self._chain_dead_link(item, main_sha)
         if dead is not None:
-            breaks.append(
-                f'INV-3 chain broken at {rid}: base {dead!r} is a recorded dead '
-                f'commit, so its verdict will be voided at adoption'
-            )
+            breaks.append(self._dead_link_break(rid, dead))
         base = item.base_sha.strip() if item.base_sha else ''
         if predecessor is not None and base != predecessor:
             anchor = item.remerge_base
@@ -7008,6 +7026,25 @@ class SpeculativeMergeWorker:
                 f'expected base {predecessor!r} but item has {base!r}{annotation}'
             )
         return breaks
+
+    def _dead_link_break(self, rid: str, dead: str) -> str:
+        """The INV-3 report for *rid* built on the dead commit *dead*.
+
+        A commit a gate rebase superseded is released if that rebase lands
+        through a docs-class gate (task 6661), and then only a red verdict on
+        it is voided, so the report says so rather than predicting a void.
+        """
+        report = (
+            f'INV-3 chain broken at {rid}: base {dead!r} is a recorded dead '
+            f'commit, so its verdict will be voided at adoption'
+        )
+        killer = self._dead_base_commits.killer_of(dead)
+        if killer is None or killer.site is not DeadBaseSite.GATE_REBASED:
+            return report
+        return (
+            f'{report} unless task {killer.task_id} lands its rebase through a '
+            f'docs-class gate, which releases the base for a passing verdict (task 6661)'
+        )
 
     def check_frozen_prefix_invariant(self, main_sha: str) -> list[str]:
         """Return frozen-prefix violations as human-readable strings (empty = healthy) (ε=1890).
@@ -14631,7 +14668,7 @@ class SpeculativeMergeWorker:
             # next dispatch-time re-check (enforcement point (a)).
             _void_main = await self._main_sha_or_empty('INV-3 adoption check')
             _dead_link = (
-                self._chain_dead_link(item, _void_main) if _void_main else None
+                self._adoption_void_link(item, vr, _void_main) if _void_main else None
             )
             if _dead_link is not None:
                 _n_failed_val = False  # voided ≠ failed → no false cascade
@@ -14929,7 +14966,9 @@ class SpeculativeMergeWorker:
                 base_sha=await self._git_ops.get_main_sha(),
                 remerge_base=None,
             )
-            candidate = candidate.reanchored(item, candidate.sha)
+            candidate = candidate.reanchored(
+                item, candidate.sha, docs_superseded=candidate.docs_superseded,
+            )
             logger.info(
                 f'Task {req.task_id}: CAS failed (attempt {total}/'
                 f'{self.MAX_CAS_RETRIES}), retrying'
@@ -14939,8 +14978,10 @@ class SpeculativeMergeWorker:
     async def _land_advanced_candidate(
         self, entry: InflightEntry, candidate: LandingCandidate, advanced_sha: str | None,
     ) -> None:
-        """Finish a *candidate* the CAS has just put on main: resolve its request,
-        run the post-landing hooks, then land the rest of its chain in order."""
+        """Finish a *candidate* the CAS has just put on main: release the commits it
+        superseded through docs-class gates, resolve its request, run the
+        post-landing hooks, then land the rest of its chain in order."""
+        self._dead_base_commits.release_landed_modulo_docs(*candidate.docs_superseded)
         item = candidate.item
         req = item.request
         merge_wt = candidate.merge_wt
@@ -15056,6 +15097,14 @@ class SpeculativeMergeWorker:
         Otherwise the rebased tree's gate re-verify is launched and parked on
         ``entry.gate``, and this returns False with no await after the park,
         so the caller sees the gate the moment this returns.
+
+        The pre-rebase commit is recorded dead before the gate runs. If the
+        gate clears it as ``GateClearance.docs_delta``, the commit is released
+        again once the rebased head has actually landed
+        (:meth:`_land_advanced_candidate`, task 6661), never before: a head
+        that never lands must not let a successor carry its commits to main.
+        A successor's PASS on a released commit is adopted; its FAIL is still
+        voided (:meth:`_adoption_void_link`).
         """
         item = candidate.item
         req = item.request
@@ -15101,7 +15150,7 @@ class SpeculativeMergeWorker:
                     # worktrees while this gate runs, and a disk-pressure prune
                     # must spare them.
                     keep_worktrees=self._owned_merge_worktrees,
-                    run_post_merge_verify=self._verify_dispatch.gate_history_leg,
+                    run_post_merge_verify=self._verify_dispatch.gate_inline_verify,
                     event_store=self._event_store,
                     dispatch_reverify=True,
                 ),
@@ -15173,7 +15222,13 @@ class SpeculativeMergeWorker:
             req.request_id, ItemLifecycleState.GATE_REVERIFY,
             ItemLifecycleState.FINALIZING, live_obj=entry,
         )
-        return candidate.reanchored(item, gate.rebased_sha)
+        # Task 6661: only a docs-class supersession keeps a chain on the old commit
+        # intact; any other clearance breaks it, so its successors keep INV-3's void.
+        docs_superseded = (
+            (*candidate.docs_superseded, candidate.sha)
+            if cleared is GateClearance.docs_delta else ()
+        )
+        return candidate.reanchored(item, gate.rebased_sha, docs_superseded=docs_superseded)
 
     def _note_rebased_head_cleared(self, item: RealMergeItem) -> None:
         """A gate-rebased head's verify passed: record the clearance it advances on.

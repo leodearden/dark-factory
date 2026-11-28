@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import patch
 
 import pytest
@@ -17,11 +17,26 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.narrow_gate_class import GateMiss, MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.narrow_gate_plan import NarrowGateDecision
-from orchestrator.verify import VerifyResult, narrow_merge_gate_decision, run_scoped_verification
+from orchestrator.verify import (
+    VerifyResult,
+    narrow_merge_gate_decision,
+    rebase_docs_gate_decision,
+    run_scoped_verification,
+)
 from orchestrator.verify_cmd import VerifyCmd, parse_config_command
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 
 _GUARD_SCRIPT = '#!/bin/sh\nexit 0\n'
+
+
+class _Rebased(NamedTuple):
+    """A verified merge rebased onto a moved main: the shas the re-verify gate decides over."""
+
+    worktree: Path
+    verified: str
+    rebased_from: str
+    rebased_onto: str
+    rebased_sha: str
 
 
 class _Scene:
@@ -49,14 +64,35 @@ class _Scene:
         worktree = self.tmp_path / f'wt{self._merges}'
         self.repo.git('worktree', 'add', '-q', '--detach', str(worktree), 'main')
         self.repo.git('-C', str(worktree), 'merge', '--no-ff', '-q', '-m', f'merge {branch}', branch)
-        return worktree, base, self.repo.git('-C', str(worktree), 'rev-parse', 'HEAD')
+        return worktree, base, self.head(worktree)
 
-    def config(self, *, enabled: bool = True, full_gate_globs: list[str] | None = None) -> OrchestratorConfig:
+    def head(self, worktree: Path) -> str:
+        return self.repo.git('-C', str(worktree), 'rev-parse', 'HEAD')
+
+    def rebased(self, drift: dict[str, str]) -> _Rebased:
+        """A verified merge of a non-docs change, then main moves by *drift* and the merge worktree rebases onto it."""
+        worktree, rebased_from, verified = self.merge({'b.txt': 'b\n'})
+        self.on_main(drift)
+        rebased_onto = self.repo.sha('main')
+        self.repo.git('-C', str(worktree), 'rebase', '-q', rebased_onto)
+        return _Rebased(worktree, verified, rebased_from, rebased_onto, self.head(worktree))
+
+    def commit_in(self, worktree: Path, files: dict[str, str]) -> str:
+        for rel, text in files.items():
+            (worktree / rel).write_text(text)
+        self.repo.git('-C', str(worktree), 'commit', '-q', '-am', 'merge worktree moves')
+        return self.head(worktree)
+
+    def config(
+        self, *, enabled: bool = True, reverify_docs_delta: bool = False, full_gate_globs: list[str] | None = None,
+    ) -> OrchestratorConfig:
         path = self.tmp_path / 'dark-factory-orchestrator.yaml'
         path.write_text(yaml.safe_dump({
             'project_root': str(self.repo.root),
             'git': {'merge_config_only_full_gate_globs': full_gate_globs or []},
-            'narrow_merge_gate': {'enabled': enabled, 'docs_paths': ['docs/**', '*.md']},
+            'narrow_merge_gate': {
+                'enabled': enabled, 'reverify_docs_delta': reverify_docs_delta, 'docs_paths': ['docs/**', '*.md'],
+            },
         }))
         return load_config(path)
 
@@ -190,6 +226,100 @@ class TestNarrowMergeGateDecision:
         decision = await narrow_merge_gate_decision(worktree, config, base_sha=base, merge_sha=merge_sha)
 
         assert _outcome(decision) == _full(MissReason.DECISION_FAULT)
+
+
+async def _rebase_decide(
+    scene: _Scene, rebased: _Rebased, *, merge_sha: str | None = None,
+    enabled: bool = True, reverify_docs_delta: bool = True,
+) -> NarrowGateDecision:
+    return await rebase_docs_gate_decision(
+        rebased.worktree, scene.config(enabled=enabled, reverify_docs_delta=reverify_docs_delta),
+        verified_merge_sha=rebased.verified, rebased_from=rebased.rebased_from,
+        rebased_onto=rebased.rebased_onto,
+        merge_sha=rebased.rebased_sha if merge_sha is None else merge_sha,
+    )
+
+
+@pytest.mark.asyncio
+class TestRebaseDocsGateDecision:
+    """Task 6661: the re-verify gate's docs-class decision over a rebased merge worktree."""
+
+    async def test_a_docs_move_of_main_takes_the_docs_gate_with_the_guard_family(self, scene: _Scene) -> None:
+        decision = await _rebase_decide(scene, scene.rebased({'docs/n.md': 'n\n'}))
+
+        assert (decision.resolution, decision.miss) == (MergeGateResolution.DOCS, None)
+        assert decision.changed_paths == ('docs/n.md',)
+        pytest_run = _run(decision, 'pytest')
+        assert (pytest_run.scope_kind, pytest_run.scoped_targets) == (ScopeKind.FILE_SCOPED, (_GUARD,))
+        assert _run(decision, 'lint').scope_kind is ScopeKind.SKIPPED
+
+    async def test_a_move_with_a_code_path_is_the_full_gate(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n', _SOURCE: '"""Module."""\nx = 2\n'})
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.NOT_ALLOWLISTED, _SOURCE)
+
+    async def test_a_comments_only_move_is_not_admitted(self, scene: _Scene) -> None:
+        rebased = scene.rebased({_SOURCE: '"""Reworded."""\nx = 1  # why\n'})
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.NOT_ALLOWLISTED, _SOURCE)
+
+    async def test_a_non_allowlisted_yaml_move_is_the_full_gate(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'pkg/x.yaml': 'a: 1\n'})
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.NOT_ALLOWLISTED, 'pkg/x.yaml')
+
+    async def test_an_unmoved_main_is_an_empty_delta(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+        unmoved = rebased._replace(
+            verified=rebased.rebased_sha, rebased_from=rebased.rebased_onto,
+        )
+
+        assert _outcome(await _rebase_decide(scene, unmoved)) == _full(MissReason.EMPTY_DELTA)
+
+    async def test_an_unknown_rebased_from_is_an_unreadable_delta(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})._replace(rebased_from='0' * 40)
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.DELTA_UNREADABLE)
+
+    @pytest.mark.parametrize(('enabled', 'reverify_docs_delta'), [(True, False), (False, True)])
+    async def test_either_flag_off_is_disabled(
+        self, scene: _Scene, enabled: bool, reverify_docs_delta: bool,
+    ) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+
+        decision = await _rebase_decide(scene, rebased, enabled=enabled, reverify_docs_delta=reverify_docs_delta)
+
+        assert _outcome(decision) == _full(MissReason.DISABLED)
+
+    async def test_a_worktree_not_at_the_merge_is_absent_evidence(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+
+        decision = await _rebase_decide(scene, rebased, merge_sha=rebased.verified)
+
+        assert _outcome(decision) == _full(MissReason.EVIDENCE_ABSENT)
+
+    async def test_a_guard_test_missing_from_disk_is_absent_evidence(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+        (rebased.worktree / _GUARD).unlink()
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.EVIDENCE_ABSENT, _GUARD)
+
+    async def test_a_code_move_is_rejected_on_its_class_before_any_evidence_is_read(self, scene: _Scene) -> None:
+        rebased = scene.rebased({_SOURCE: '"""Module."""\nx = 2\n'})
+        (rebased.worktree / _GUARD).unlink()
+
+        decision = await _rebase_decide(scene, rebased)
+
+        assert _outcome(decision) == _full(MissReason.NOT_ALLOWLISTED, _SOURCE)
+        assert decision.changed_paths == (_SOURCE,)
+
+    async def test_a_rebased_tree_that_is_not_the_verified_tree_plus_a_docs_move_is_the_full_gate(
+        self, scene: _Scene,
+    ) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+        moved = rebased._replace(rebased_sha=scene.commit_in(rebased.worktree, {_SOURCE: '"""Module."""\nx = 3\n'}))
+
+        assert _outcome(await _rebase_decide(scene, moved)) == _full(MissReason.NOT_ALLOWLISTED, _SOURCE)
 
 
 class _Execution:

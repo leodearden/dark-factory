@@ -69,7 +69,14 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 # flake_ledger depends only on shared.sqlite_sync_base, so there is no cycle.
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
-from orchestrator.narrow_gate_class import ChangedPath, GateMiss, MergeGateResolution, MissReason
+from orchestrator.narrow_gate_class import (
+    ChangedPath,
+    GateClassification,
+    GateMiss,
+    MergeGateResolution,
+    MissReason,
+    classify_docs_change,
+)
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
@@ -4482,8 +4489,88 @@ async def _narrow_merge_gate_decision_body(
     if await narrow_gate_delta.read_head(worktree) != merge_sha:
         return NarrowGateDecision.full(GateMiss(MissReason.EVIDENCE_ABSENT))
     delta = await narrow_gate_delta.read_tree_delta(worktree, base_sha, merge_sha)
+    if delta is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
+
+    async def classify() -> GateClassification:
+        return await narrow_gate_delta.classify_tree_delta(
+            worktree, base_sha, merge_sha, config.narrow_merge_gate.docs_paths,
+        )
+
+    return await _narrow_gate_decision_over_delta(worktree, config, merge_sha, delta, classify)
+
+
+async def rebase_docs_gate_decision(
+    worktree: Path,
+    config: OrchestratorConfig,
+    *,
+    verified_merge_sha: str,
+    rebased_from: str,
+    rebased_onto: str,
+    merge_sha: str,
+) -> NarrowGateDecision:
+    """The docs gate for the rebased tree *merge_sha* at *worktree*, when its only difference from the verified tree is docs-class.
+
+    DOCS only when both the intervening main delta (*rebased_from*..*rebased_onto*) and the
+    realized delta (*verified_merge_sha*..*merge_sha*) are class A and the narrow gate's evidence
+    checks hold; otherwise the full gate with the miss (docs/narrow-merge-gate.md, task 6661).
+    Off, reading no git, unless both ``narrow_merge_gate.enabled`` and ``reverify_docs_delta`` are
+    set. Never raises: a fault degrades to the full gate.
+    """
+    gate = config.narrow_merge_gate
+    if not (gate.enabled and gate.reverify_docs_delta):
+        return NarrowGateDecision.full(GateMiss(MissReason.DISABLED))
+    try:
+        return await _rebase_docs_gate_decision_body(
+            worktree, config, verified_merge_sha, rebased_from, rebased_onto, merge_sha,
+        )
+    except Exception:
+        logger.warning('rebase_docs_gate_decision: unexpected error for %s; full gate', worktree, exc_info=True)
+        return NarrowGateDecision.full(GateMiss(MissReason.DECISION_FAULT))
+
+
+async def _rebase_docs_gate_decision_body(
+    worktree: Path, config: OrchestratorConfig,
+    verified_merge_sha: str, rebased_from: str, rebased_onto: str, merge_sha: str,
+) -> NarrowGateDecision:
+    if await narrow_gate_delta.read_head(worktree) != merge_sha:
+        return NarrowGateDecision.full(GateMiss(MissReason.EVIDENCE_ABSENT))
+    intervening = await narrow_gate_delta.read_tree_delta(worktree, rebased_from, rebased_onto)
+    realized = await narrow_gate_delta.read_tree_delta(worktree, verified_merge_sha, merge_sha)
+    if intervening is None or realized is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
+    intervening_paths = {change.path for change in intervening}
+    delta = (*intervening, *(change for change in realized if change.path not in intervening_paths))
+    # Pure and cheap, so it runs before the evidence scan: most moves of main are code, and miss here.
+    classification = _classify_docs_deltas((intervening, realized), config.narrow_merge_gate.docs_paths)
+    if classification.miss is not None:
+        return NarrowGateDecision.full(classification.miss, tuple(change.path for change in delta))
+
+    async def classified() -> GateClassification:
+        return classification
+
+    return await _narrow_gate_decision_over_delta(worktree, config, merge_sha, delta, classified)
+
+
+def _classify_docs_deltas(deltas: Sequence[Sequence[ChangedPath]], docs_paths: Sequence[str]) -> GateClassification:
+    """DOCS when ``classify_docs_change`` admits every one of *deltas*; otherwise the first one's miss."""
+    for delta in deltas:
+        classification = classify_docs_change(delta, docs_paths)
+        if classification.miss is not None:
+            return classification
+    return GateClassification(MergeGateResolution.DOCS)
+
+
+async def _narrow_gate_decision_over_delta(
+    worktree: Path,
+    config: OrchestratorConfig,
+    merge_sha: str,
+    delta: Sequence[ChangedPath],
+    classify: Callable[[], Awaitable[GateClassification]],
+) -> NarrowGateDecision:
+    """The narrow decision for *delta* landing as *merge_sha*: evidence first, then *classify*, then the command set."""
     tree_paths = await narrow_gate_delta.list_tree_paths(worktree, merge_sha)
-    if delta is None or tree_paths is None:
+    if tree_paths is None:
         return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
     changed = tuple(change.path for change in delta)
     if not delta:
@@ -4493,9 +4580,7 @@ async def _narrow_merge_gate_decision_body(
     miss = await _narrow_gate_evidence_miss(worktree, config, delta, [t for mc in modules for t in lister(mc.prefix)])
     if miss is not None:
         return NarrowGateDecision.full(miss, changed)
-    classification = await narrow_gate_delta.classify_tree_delta(
-        worktree, base_sha, merge_sha, config.narrow_merge_gate.docs_paths,
-    )
+    classification = await classify()
     if classification.miss is not None:
         return NarrowGateDecision.full(classification.miss, changed)
     # The guard-family scan reads and parses thousands of test files: keep it off the event loop (INV-8).

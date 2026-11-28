@@ -36,7 +36,8 @@ file.
   - Queue order belongs to the docs lane, task 10996. This gate adds no order
     bypass.
   - The gate-delta re-verify, task 6661, reuses this gate's command set on a
-    rebased tree.
+    rebased tree (see
+    [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661)).
   - Direct-to-main docs commits continue until migration task 8260 lands.
 
 ## The two classes
@@ -207,8 +208,104 @@ formers take their ids from it:
 
 Queue order is unchanged: the docs lane is task 10996. That lane classifies a
 request before its verify with `narrow_gate_delta.py::classify_branch_change`
-and `narrow_gate_class.py::classify_docs_change`. Task 6661 takes the command
-set from `narrow_gate_plan.py::narrow_gate_plan`.
+and `narrow_gate_class.py::classify_docs_change`. The re-verify gate's use of
+this command set is described in
+[The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661).
+
+## The re-verify gate's docs-class main delta (task 6661)
+
+When main moves under a verified request, the CAS rebases the request's tree,
+and `orchestrator/src/orchestrator/merge_lane/gates.py::_reverify_rebased_tree`
+decides whether the rebased tree needs a fresh verify. Without this arm, every
+move the gate cannot skip runs the full gate. In the single-branch lane that
+full re-verify is a dispatch of the rebased head, which tears down every verify
+stacked on it.
+
+- **Where the arm sits.** It is consulted only on the two arms that would
+  otherwise run the full gate: an overlap, and untrusted disjointness
+  (`disjoint_untrusted`). The same-tree arm, the trusted disjoint skip and an
+  unknown overlap (`overlap_unknown`, where git could not answer) are
+  unchanged. `gates.py::_docs_class_or_full_gate` makes the choice.
+- **The two deltas.** `orchestrator/src/orchestrator/verify.py::rebase_docs_gate_decision`
+  gives the docs gate only when `narrow_gate_class.py::classify_docs_change`
+  admits both:
+  - the intervening main delta, `rebased_from..rebased_onto`;
+  - the realized delta, from the verified tree to the rebased tree. This checks
+    that the rebased tree is the verified tree plus a docs-class delta, rather
+    than trusting the rebase.
+
+  Both deltas are classified first, before anything is read from disk, since
+  most moves of main are code and miss there. A docs-class pair then goes
+  through the narrow merge gate's own evidence checks and command set
+  (`verify.py::_narrow_gate_decision_over_delta`), so it runs the docs command
+  set of `narrow_gate_plan.py::narrow_gate_plan`. Its never-raise wrapper is
+  its own, with the same contract: a fault degrades to the full gate.
+- **Fail-closed cases.** The arm keeps the full gate, and the gate row records
+  the miss as `docs_miss`, when:
+  - `narrow_merge_gate.reverify_docs_delta` or `enabled` is off (`disabled`);
+  - either delta has a non-docs path, or a deleted or mode-changed one;
+  - the delta is a comments-only change, because class B is not admitted;
+  - the range is empty or unreadable;
+  - the evidence is absent: the merge worktree's HEAD is not the rebased tree,
+    or a changed path or a registered module's test file is missing from disk;
+  - a 2838 glob or reify's guard forces the full gate;
+  - the command set is empty, or the decision faults.
+- **Inline, on the local host.** The docs checks run inside the parked gate,
+  through `orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher.gate_inline_verify`
+  and `post_merge_verify.py::run_post_merge_verify(decided_gate=...)`, never as
+  a `ReverifyDispatch`, so no successor is torn down. Like every narrow
+  decision they run on the local host. A pass clears as
+  `GateClearance.docs_delta`. A red check is an ordinary failed re-verify.
+  Trains run the same arm inline.
+- **The records.** The `merge_reverify_gate` row is written before the check
+  runs. A docs-class row carries `reason: docs_delta`, `reverify: true`,
+  `full_gate: false`, `docs_paths` and `docs_paths_total` (the classified
+  paths, bounded like `overlap`), and `docs_commands`, the command set the
+  check runs. It also names the full-gate arm it replaced, `docs_replaced`
+  (`overlap` or `disjoint_untrusted`), and keeps that arm's `overlap` paths or
+  `blockers`, so the row still shows that the branch and main edited the same
+  docs file. Every row carries `full_gate`, `docs_miss` and `docs_replaced`.
+  The check's own `merge_gate_resolution` event carries its changed paths,
+  commands, verdict and `duration_ms`, the wall time of its dispatch attempts.
+  Its `base_sha` is the verified tree, where the classified delta starts, and
+  its `decided_by` is `reverify_gate`. Every `merge_gate_resolution` event now
+  carries `duration_ms` and `decided_by`; a gate the merge verify decided
+  itself is `merge_verify`, with `base_sha` the main it was built on.
+- **Stacked verifies are kept.** The pre-rebase commit is recorded dead
+  (`DeadBaseSite.GATE_REBASED`) before the gate runs. Once the head lands on a
+  `docs_delta` clearance,
+  `orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_advanced_candidate`
+  releases the commits it superseded (`LandingCandidate.docs_superseded`)
+  through
+  `orchestrator/src/orchestrator/merge_lane/dead_base_ledger.py::DeadBaseLedger.release_landed_modulo_docs`.
+  A successor built on one keeps a passing verdict at adoption, and its own
+  CAS rebase re-gates the same docs-class delta, so a code move in between
+  still sends it to the full gate.
+  - A red verdict on a released commit is still voided and re-merged, as
+    before the release
+    (`worker.py::SpeculativeMergeWorker._adoption_void_link`). Nothing
+    re-checks a red, and the docs move may be what cures it: docs-reading
+    detector suites are exactly the checks a docs delta can turn from red to
+    green. The ledger keeps a released commit's killer for that reason, and
+    for the `verdict_voided` row.
+  - The release waits for the head's landing. If the head never lands, a
+    successor's rebase would carry the head's commits onto main, which is the
+    phantom INV-3 guards against.
+  - The commit leaves the ledger itself, so every INV-3 reader agrees, rather
+    than one reader being special-cased.
+  - Consecutive `docs_delta` clearances accumulate. Any other clearance resets
+    the list, and the successors of that head keep INV-3's void.
+  - While the docs check runs, the successor's base is still dead, so the
+    INV-3 report in `two_layer_invariants` lists it. The report then says the
+    base is released if the head lands through a docs-class gate
+    (`worker.py::SpeculativeMergeWorker._dead_link_break`); it clears once the
+    head lands.
+- **Backstops.** The landed tree, the verified tree plus the docs delta, is
+  checked after the fact only by the main-tip sweep. The both-hosts drift
+  check (`orchestrator/src/orchestrator/merge_lane/drift.py`) and the shadow
+  compare run on the candidate's verified commit, which for any rebased
+  landing is the pre-rebase tree: it already passed the full gate and never
+  reached main.
 
 ## Accepted residual risk
 
@@ -234,6 +331,8 @@ family and out of the narrow set. The same backstops apply.
 To roll back, set `narrow_merge_gate.enabled: false` in
 `dark-factory-orchestrator.yaml` and apply it with
 `mcp__escalation__reload_config`. No restart is needed. The code default is off.
+`narrow_merge_gate.reverify_docs_delta: false` rolls back only the re-verify
+gate's docs-class arm, and it too defaults off.
 
 ## Not yet: Rust and Reify
 

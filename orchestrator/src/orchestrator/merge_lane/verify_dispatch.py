@@ -81,10 +81,10 @@ from orchestrator.verify_runner import HostAllocator, HostLease, LocalRunner
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
-GATE_HISTORY_LEG_FACTS = MergeVerifyDispatchFacts(
+GATE_INLINE_VERIFY_FACTS = MergeVerifyDispatchFacts(
     runner_reason=RunnerReason.LOCAL_ONLY_RULE, base_relation=BaseRelation.MAIN,
 )
-"""A gate's history leg verifies the head rebased onto main, on the local-only runner."""
+"""A gate's inline verify checks the head rebased onto main, on the local-only runner."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -357,19 +357,20 @@ class VerifyDispatcher:
             **per_call,
         )
 
-    async def gate_history_leg(
+    async def gate_inline_verify(
         self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, **gate_kwargs: Any,
     ) -> MergeOutcome | None:
-        """Run a parked gate's history leg, the only verify a single-branch gate runs.
+        """Run a parked gate's inline leg: the only verify a single-branch gate runs itself.
 
         A full re-verify leaves the gate as a dispatch of the rebased head
         (task 8525), so what a parked gate still verifies is a declared
-        history leg on a same tree. Its runner is local-only, so it runs on
-        local whatever host the head holds, and acquires no slot.
+        history leg on a same tree, or the docs checks of a docs-class main
+        delta (task 6661). Its runner is local-only, so it runs on local
+        whatever host the head holds, and acquires no slot.
         """
         return await self.post_merge_verify(
             git_ops, req, merge_wt,
-            dispatch_facts=with_chain_members(GATE_HISTORY_LEG_FACTS, req, None), **gate_kwargs,
+            dispatch_facts=with_chain_members(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
         )
 
     async def dispatch(self, item: SpeculativeItem) -> InflightEntry | NoHost:
