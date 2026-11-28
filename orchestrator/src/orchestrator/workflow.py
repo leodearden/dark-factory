@@ -4077,24 +4077,16 @@ class TaskWorkflow:
           forcibly-torn-down workflow leaves the row as it was — the harness
           R3 grace window and reconcile sweep own it;
         * an in-flight Table-B action teardown (restart/abandon), which owns
-          the row: ``orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status``.
+          the row (:meth:`_action_teardown_owns_row`).
 
-        A raising ``get_status`` (its contract is ``str | None``, so only a
-        non-conforming double does this) reads as an unknown row.
+        An unreadable row (:meth:`_read_status_or_none`) also leaves the
+        outcome<->status half unjudged.
         """
         if self._worktree_external or cancel_kind == 'hard':
             return None, None
-        if self.scheduler.blocked_writes_suppressed(self.task_id) is True:
+        if self._action_teardown_owns_row():
             return None, None
-        try:
-            status_row = await self.scheduler.get_status(self.task_id)
-        except Exception:
-            logger.exception(
-                'Task %s: get_status failed during the run()-exit contract '
-                'check; the outcome<->status half goes unjudged',
-                self.task_id,
-            )
-            status_row = None
+        status_row = await self._read_status_or_none('the run()-exit contract check')
         return status_row, self._exit_status_write_failure
 
     def _note_exit_status_write(
@@ -6018,8 +6010,9 @@ class TaskWorkflow:
             category='design_concern',
             dry_run_spawn=DryRunSpawn.NEVER,
         )
-        # Cleared only once the escalation is filed, so a raising
-        # _mark_blocked leaves the evidence for the next attempt.
+        # Cleared once _mark_blocked returns (it files the L1, or yields to
+        # an owning action teardown), so a raising _mark_blocked leaves the
+        # evidence for the next attempt.
         clear_exit_reports(self.artifacts, conflict.reports)
         return outcome
 
@@ -9048,8 +9041,9 @@ class TaskWorkflow:
                 merge_phase=merge_phase,
                 dry_run_spawn=DryRunSpawn.NEVER,
             )
-        # Clear only after the L1 escalation has been successfully submitted —
-        # if _mark_blocked raises, the artifact survives for the next retry.
+        # Cleared once _mark_blocked returns (it files the L1, or yields to
+        # an owning action teardown) — if it raises, the artifact survives
+        # for the next retry.
         self.artifacts.clear_false_premise()
         return result
 
@@ -17819,24 +17813,40 @@ class TaskWorkflow:
             return WorkflowOutcome.CANCELLED
         return WorkflowOutcome.DONE
 
+    def _action_teardown_owns_row(self) -> bool:
+        """Whether a Table-B action teardown (restart/abandon) owns this task's
+        row: ``orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status``.
+
+        Compared ``is True`` so a MagicMock scheduler, whose every attribute is
+        truthy, reads as not owned.
+        """
+        return self.scheduler.blocked_writes_suppressed(self.task_id) is True
+
+    async def _read_status_or_none(self, during: str) -> str | None:
+        """The task row, or ``None`` when the read raises.
+
+        ``get_status``'s contract is ``str | None``, so only a non-conforming
+        double raises; that reads as an unknown row.
+        """
+        try:
+            return await self.scheduler.get_status(self.task_id)
+        except Exception:
+            logger.exception(
+                'Task %s: get_status failed during %s; reading the row as unknown',
+                self.task_id, during,
+            )
+            return None
+
     async def _action_teardown_exit(self) -> WorkflowOutcome | None:
-        """While a Table-B action teardown owns the row
-        (``orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status``),
+        """While an action teardown owns the row (:meth:`_action_teardown_owns_row`),
         the exit its own soft cancel would have reported; ``None`` otherwise.
 
         A non-terminal row is the park/teardown target of
         ``docs/task-escalation-state-spec.md`` §5's soft-cancelled row.
         """
-        if self.scheduler.blocked_writes_suppressed(self.task_id) is not True:
+        if not self._action_teardown_owns_row():
             return None
-        try:
-            status = await self.scheduler.get_status(self.task_id)
-        except Exception:
-            logger.exception(
-                'Task %s: get_status failed while yielding to an action teardown',
-                self.task_id,
-            )
-            status = None
+        status = await self._read_status_or_none('a yield to an action teardown')
         logger.info(
             'Task %s: a Table-B action teardown owns the row (status=%r); '
             'this exit yields to it',
@@ -19491,13 +19501,7 @@ class TaskWorkflow:
         takeover) is unaffected — ``release_workflow`` always follows a
         ``SOFT_CANCELLED`` exit with an explicit ``set_task_status`` park.
         """
-        try:
-            status = await self.scheduler.get_status(self.task_id)
-        except Exception:
-            logger.exception(
-                f'Task {self.task_id}: get_status failed during soft-cancel'
-            )
-            status = None
+        status = await self._read_status_or_none(f'a soft-cancel during {phase}')
         logger.info(
             f'Task {self.task_id}: soft-cancel during {phase} — '
             f'scheduler status={status!r}'
