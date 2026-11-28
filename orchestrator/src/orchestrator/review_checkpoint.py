@@ -20,7 +20,11 @@ from shared.cli_invoke import (
 )
 
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.agents.roles import DEEP_REVIEWER, submit_only_instructions
+from orchestrator.agents.roles import (
+    DEEP_REVIEW_DEFECT_FILING,
+    DEEP_REVIEWER,
+    submit_only_instructions,
+)
 from orchestrator.config import OrchestratorConfig
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.relocated_venv import retire_relocated_venvs
@@ -575,6 +579,7 @@ class ReviewCheckpoint:
             project_root_expr=f'"{project_root}"',
             step_label='1',
             caller_indent='     ',
+            defects=DEEP_REVIEW_DEFECT_FILING,
         )
 
         scope_block = ''

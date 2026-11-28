@@ -298,6 +298,7 @@ class TestHelperIndentationAlignment:
             step_label='a',
             extra_submit_guidance='Line1\nLine2',
             caller_indent='   ',
+            defects=None,
         )
         # After 3-space caller_indent, "b": 2} continuation must sit at column 6
         # (same column as 'metadata=' which is at '   ' + '   metadata=').
@@ -344,6 +345,7 @@ class TestSubmitOnlyHelper:
             outcome_target='SENTINEL_OUTCOME_XYZ',
             step_label='1',
             project_root_expr='"/tmp"',
+            defects=None,
         )
         assert 'submit_task' in result
         # outcome_target should appear at least twice (error-shape + success path).
@@ -359,6 +361,7 @@ class TestSubmitOnlyHelper:
             '{"source": "X"}',
             outcome_target='t',
             caller_indent='   ',
+            defects=None,
         )
         # Every non-empty line should start with the indent.
         for line in result.splitlines():
