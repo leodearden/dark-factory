@@ -20,7 +20,7 @@ import tempfile
 import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -463,10 +463,7 @@ def _pending_item(seat: _Seat) -> questions.RecordedQuestion:
 
 def _draft_path(seat: _Briefed) -> str:
     """Where the stream's draft PRD lives in the home, as ``program_doc.py --sitting`` shows it."""
-    prd_path = seat.view.prd_path
-    if prd_path is None:
-        return f'no PRD is recorded for {seat.stream}'
-    return str(program_doc.draft_copy(seat.run, seat.stream, PurePosixPath(prd_path).name).source)
+    return program_doc.draft_path(seat.run, seat.stream)
 
 
 def _investigate_section(seat: _Seat) -> tuple[Section, list[str]]:

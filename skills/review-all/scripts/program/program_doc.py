@@ -562,7 +562,8 @@ NOTHING_PENDING = 'nothing pending'
 UNTRIAGED = '[untriaged]'
 
 
-def _draft(run: run_cli.Run, stream: str) -> str:
+def draft_path(run: run_cli.Run, stream: str) -> str:
+    """Where *stream*'s draft PRD lives in the home, or why there is none."""
     prd_path = run.views[stream].prd_path
     if prd_path is None:
         return f'no PRD is recorded for {stream}'
@@ -576,7 +577,7 @@ def _sitting_item(run: run_cli.Run, question: questions.RecordedQuestion, *, unt
         f'{question.ref} {marks} {_line(question.question)}',
         f'  options: {" · ".join(map(_line, question.options)) or NONE}',
         f'  recommendation: {_line(question.recommendation)}',
-        f'  draft: {_draft(run, question.ref.stream)}',
+        f'  draft: {draft_path(run, question.ref.stream)}',
     ]
 
 
