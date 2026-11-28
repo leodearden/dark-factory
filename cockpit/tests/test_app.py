@@ -61,6 +61,17 @@ def _count_ui_config_writes(monkeypatch) -> list[str | None]:
     return recorded
 
 
+def _record_notifications(app: CockpitApp, monkeypatch) -> list[tuple[str, str]]:
+    """Replace *app*'s public App.notify with a recorder of (message, severity), newest last."""
+    recorded: list[tuple[str, str]] = []
+
+    def _recording(message, *, severity='information', **_kwargs):
+        recorded.append((str(message), severity))
+
+    monkeypatch.setattr(app, 'notify', _recording)
+    return recorded
+
+
 def _debounce_running_records() -> list:
     """Three RUNNING records with distinct, ascending start_ts (no ties).
 
@@ -1663,6 +1674,53 @@ class TestEnterFocus:
                 DisplayTarget(kind='wm', wm_title='escalation-watcher df')
             ]
 
+    @staticmethod
+    def _write_awaiting_wm_session(root):
+        session = make_record(
+            session_slug='awaiting-focus',
+            status=session_records.Status.AWAITING_INPUT,
+            display=session_records.Display(kind='wm', wm_title='awaiting-focus title'),
+            question=session_records.Question(text='Ready?', asked_at='2026-07-07T00:00:00+00:00'),
+        )
+        session_records.write_record(session, root=root)
+
+    @pytest.mark.timeout(10)
+    async def test_a_failed_focus_is_reported_to_the_operator(self, tmp_path, monkeypatch):
+        from cockpit.backends import FakeBackend, FocusResult
+
+        self._write_awaiting_wm_session(tmp_path)
+        backend = FakeBackend(focus_result=FocusResult(ok=False, note='window not found'))
+        app = CockpitApp(fleet_root=tmp_path, backend=backend, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            assert len(backend.focus_calls) == 1
+            assert len(notifications) == 1
+            message, severity = notifications[0]
+            assert severity == 'warning'
+            assert 'window not found' in message
+
+    @pytest.mark.timeout(10)
+    async def test_a_successful_focus_posts_no_toast(self, tmp_path, monkeypatch):
+        from cockpit.backends import FakeBackend
+
+        self._write_awaiting_wm_session(tmp_path)
+        backend = FakeBackend()
+        app = CockpitApp(fleet_root=tmp_path, backend=backend, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            assert len(backend.focus_calls) == 1
+            assert notifications == []
+
 
 class TestBoostReordersAndPersists:
     @pytest.mark.timeout(10)
@@ -2635,6 +2693,36 @@ class TestSessionTableEnterFocus:
             await pilot.pause()
 
             assert backend.focus_calls == []
+
+    @pytest.mark.timeout(10)
+    async def test_a_failed_focus_is_reported_to_the_operator(self, tmp_path, monkeypatch):
+        from cockpit.backends import FakeBackend, FocusResult
+        from cockpit.panes.session_table import SessionTable
+
+        session = make_record(
+            session_slug='session-gone',
+            status=session_records.Status.RUNNING,
+            display=session_records.Display(kind='wm', wm_title='session-gone title'),
+        )
+        session_records.write_record(session, root=tmp_path)
+
+        backend = FakeBackend(focus_result=FocusResult(ok=False, note='window not found'))
+        app = CockpitApp(fleet_root=tmp_path, backend=backend, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            table = app.query_one(SessionTable)
+            table.focus()
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            assert len(backend.focus_calls) == 1
+            assert len(notifications) == 1
+            message, severity = notifications[0]
+            assert severity == 'warning'
+            assert 'window not found' in message
 
 
 class TestRefreshWriteDiscipline:
