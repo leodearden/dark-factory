@@ -29,6 +29,7 @@ from orchestrator.config import (
     OrchestratorConfig,
     PriceEntry,
     SccacheConfig,
+    TaskMetaGcConfig,
     TimeoutsConfig,
     TurnsConfig,
     _deep_merge,
@@ -2904,6 +2905,37 @@ class TestWarmLaneGcConfig:
             f'lane_stale_report_days must default to 7.0 days; '
             f'got {config.lane_stale_report_days}'
         )
+
+
+class TestTaskMetaGcConfig:
+    """The task-meta GC sweep's knobs (task 3159): one submodel on OrchestratorConfig."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_ships_enabled_with_six_hour_cadence_and_fourteen_day_grace(self):
+        config = OrchestratorConfig()
+
+        gc = config.task_meta_gc
+        assert gc.enabled is True
+        assert gc.interval_secs == 21600.0
+        assert gc.grace_days == 14.0
+        assert gc.failure_streak_threshold == 3
+
+    @pytest.mark.parametrize(
+        'field', ['grace_days', 'interval_secs', 'failure_streak_threshold'],
+    )
+    def test_zero_is_rejected(self, field: str):
+        with pytest.raises(ValidationError):
+            TaskMetaGcConfig(**{field: 0})
+
+    def test_yaml_stanza_overrides_the_defaults(self, monkeypatch, tmp_path: Path):
+        config_path = tmp_path / 'orchestrator.yaml'
+        config_path.write_text(yaml.dump({'task_meta_gc': {'grace_days': 21, 'enabled': False}}))
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
+
+        gc = OrchestratorConfig().task_meta_gc
+
+        assert gc.grace_days == 21.0
+        assert gc.enabled is False
 
 
 # ---------------------------------------------------------------------------
