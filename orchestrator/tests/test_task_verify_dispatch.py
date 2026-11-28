@@ -1171,6 +1171,21 @@ class TestMergeScreenWidening:
         spec = _sent_spec(h.transport)
         assert tuple(vc.prefix for vc in spec.verify_commands) == ('orchestrator', 'scripts')
 
+    async def test_the_dispatchers_log_names_each_noted_checks_cause(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_all'),
+            transport=_Transport(verify=_answers(_result(True))),
+            modules=[ARTIFACT_ORCH_MC], config=_screen_config(), extra_seed=_with_ghost(_SCREEN_SEED),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await h.call()
+
+        messages = [record.getMessage() for record in caplog.records if 'merge screen' in record.getMessage()]
+        assert any('ghost: ' in message and 'tests/scripts/test_ghost.py is not in the tree' in message for message in messages)
+
     async def test_a_diff_whose_source_no_module_owns_evaluates_no_screen(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:

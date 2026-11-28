@@ -1781,7 +1781,7 @@ def _warn_screen_notes(notes: Sequence[ScreenNote]) -> None:
     if notes:
         logger.warning(
             'merge screen: %d check note(s) at task role, those ids do not run (fail open): %s',
-            len(notes), ', '.join(dict.fromkeys(note.check for note in notes)),
+            len(notes), '; '.join(f'{note.check}: {note.message}' for note in notes),
         )
 
 
