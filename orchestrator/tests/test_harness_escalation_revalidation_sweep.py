@@ -8,14 +8,14 @@ auto-closed — five because their SUBJECT task became terminal (done or
 cancelled), one because the cited defect landed on main (a main-tip-sweep
 integrity gate whose fix commits are now ancestors of main).
 
-This file generalizes the revalidation sweep to auto-close ALL stale open L2
+This file generalizes the revalidation sweep to auto-close stale open
 escalations using only POSITIVE, fail-safe evidence, split across two homes:
 
-  Source C — terminal-subject closure (criterion a, general, all
-  categories/task_kinds): hosted inside the EXISTING
-  ``_run_deterministic_recon_sweep`` pass.  For each pending L2 escalation,
-  reads the subject task's status via ``scheduler.get_statuses`` and closes
-  when the status is terminal (``done`` or ``cancelled``).
+  Source C — moot-subject closure (criterion a): hosted inside the EXISTING
+  ``_run_deterministic_recon_sweep`` pass.  Which pending L1/L2 records are
+  moot is decided by ``orchestrator/src/orchestrator/escalation_moot.py::judge``
+  and applied by ``orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep``
+  (task 3587).
 
   Main-tip-sweep self-heal (criterion b, the main-tip integrity cluster):
   hosted inside ``_run_main_tip_sweep``'s ``vr.passed`` branch.  Closes any
@@ -308,6 +308,26 @@ class TestReconSweepSourceCWiring:
 
         spy = _async_mock(h._revalidate_open_deterministic_escalation)
         assert [call.args[0].id for call in spy.await_args_list] == ['esc-tid-live-1']
+
+    async def test_an_allowlist_reload_takes_effect_on_the_next_pass(self, tmp_path):
+        h = _real_queue_harness(
+            tmp_path, statuses={'100': 'done'},
+            config=OrchestratorConfig(
+                escalation_revalidation_enabled=True,
+                escalation_revalidation_allowlist=frozenset({'task_failure'}),
+            ),
+        )
+        _file(h, 'esc-100-1', '100', category='design_concern')
+
+        await h._run_deterministic_recon_sweep()
+        assert _status_of(h, 'esc-100-1') == 'pending'
+
+        h.config = h.config.model_copy(update={
+            'escalation_revalidation_allowlist': frozenset({'task_failure', 'design_concern'}),
+        })
+        await h._run_deterministic_recon_sweep()
+
+        assert _status_of(h, 'esc-100-1') == 'dismissed'
 
     async def test_the_kill_switch_closes_nothing_and_reads_no_statuses(self, tmp_path):
         h = _real_queue_harness(
