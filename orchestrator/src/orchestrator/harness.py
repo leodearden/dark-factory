@@ -15406,7 +15406,7 @@ class Harness:
 
         return any(l1_id not in promoted for l1_id in l1_ids)
 
-    async def _watcher_supervisor_loop(self, clock: Callable[[], float] = time.monotonic) -> None:
+    async def _watcher_supervisor_loop(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         """Supervisor loop — restart watcher rotations until shutdown.
 
         *clock* is the monotonic time source for rotation durations and guard

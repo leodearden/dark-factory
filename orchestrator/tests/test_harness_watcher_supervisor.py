@@ -1050,6 +1050,11 @@ class TestWatcherSupervisorInjectedClock:
     ) -> None:
         """The loop reads only the clock it is given, so a background thread
         reading the process clock throughout cannot perturb it.
+
+        The reader thread is kept on purpose as a guard on this file's helpers:
+        it fails only if a scripted clock goes back to being installed by
+        patching the process-wide ``time.monotonic``, where a foreign read
+        would drain the script or raise.
         """
         h = _make_loop_harness(tmp_path)
         h.config = h.config.model_copy(update={
