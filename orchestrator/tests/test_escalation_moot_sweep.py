@@ -98,11 +98,16 @@ def _submit(queue: EscalationQueue, esc_id: str, task_id: str, **overrides: Any)
     return record
 
 
-async def _run(queue: EscalationQueue, ports: FakePorts, event_store: EventStore):
+async def _run(
+    queue: EscalationQueue, ports: FakePorts, event_store: EventStore,
+    *, excluding: frozenset[str] = frozenset(),
+):
+    """One pass over the pending queue, less *excluding* (the harness filters
+    out records on tasks it recovered this pass)."""
     sweep = MootSweep(
         queue=queue, ports=ports, allowlist=ALLOWLIST, event_store=event_store,
     )
-    return await sweep.run(queue.get_pending())
+    return await sweep.run([r for r in queue.get_pending() if r.id not in excluding])
 
 
 def _resolved_events(event_store: EventStore) -> list[dict]:
@@ -303,6 +308,29 @@ class TestInfoSuccessors:
         await _run(queue, ports, event_store)
 
         assert ports.calls['successor_escalation_ids'] == [frozenset({'esc-100-1'})]
+
+    @pytest.mark.parametrize(
+        'excluding', [frozenset(), frozenset({'esc-101-1'})],
+        ids=['member-in-the-pass', 'member-filtered-from-the-pass'],
+    )
+    async def test_an_allowlisted_cluster_with_a_successor_owned_info_member_closes(
+        self, queue, event_store, excluding,
+    ):
+        _submit(queue, 'esc-101-1', '101', severity='info', category='design_concern')
+        _submit(
+            queue, 'esc-100-2', '100', level=2, members=['esc-101-1'],
+            root_cause='one cause',
+        )
+        ports = FakePorts(
+            {'100': 'done', '101': 'done'}, successors=frozenset({'esc-101-1'}),
+        )
+
+        result = await _run(queue, ports, event_store, excluding=excluding)
+
+        assert result.closed == frozenset({'esc-100-2'})
+        closed = queue.get('esc-100-2')
+        assert closed is not None and closed.status == 'dismissed'
+        assert any('esc-101-1' in ids for ids in ports.calls['successor_escalation_ids'])
 
 
 async def test_a_co_parent_orphan_is_closed_naming_its_sibling(queue, event_store):

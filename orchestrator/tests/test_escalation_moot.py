@@ -17,16 +17,21 @@ from escalation.classify import (
 )
 from escalation.models import Escalation, cascade_resolved_by
 from escalation.queue import index_pending_l2_parents
+from shared.task_statuses import TaskStatus
 
 from orchestrator.escalation_moot import (
+    MOOTING_STATES,
     MootClass,
     MootEvidence,
     MootReason,
     SubjectState,
     Verdict,
+    is_eligible,
     judge,
     moot_class,
+    needs_landing_evidence,
     subject_state,
+    successor_lookup_ids,
 )
 
 ALLOWLIST = frozenset({'task_failure', 'stranded_blocked', 'milestone_gate'})
@@ -475,3 +480,104 @@ class TestJudgeACoParentOrphan:
         _, evidence = _cluster([], {'T1': SubjectState.LIVE}, l2=l2)
 
         assert _verdict(l2, evidence) == (Verdict.HOLD, MootReason.SUBJECT_LIVE)
+
+
+class TestEvidencePolicy:
+    """What evidence the sweep must fetch is the judge's policy, stated once."""
+
+    @pytest.mark.parametrize(
+        ('record', 'eligible'),
+        [
+            (_record(level=1), True),
+            (_record(level=2), True),
+            (_record(level=0), False),
+            (_record(level=2, status='dismissed'), False),
+        ],
+        ids=['pending-l1', 'pending-l2', 'pending-l0', 'dismissed-l2'],
+    )
+    def test_is_eligible(self, record, eligible):
+        assert is_eligible(record) is eligible
+
+    @pytest.mark.parametrize('status', [*TaskStatus, None, 'bogus'])
+    def test_the_landing_gate_agrees_with_the_derivation(self, status):
+        assert needs_landing_evidence(status) == (
+            subject_state(status, None, landed=True) is SubjectState.LANDED
+        )
+
+    @pytest.mark.parametrize(
+        ('status', 'needed'),
+        [
+            ('in-progress', True), ('blocked', True), ('pending', False),
+            ('deferred', False), ('done', False), ('cancelled', False),
+        ],
+    )
+    def test_landing_evidence_is_needed_only_for_running_subjects(self, status, needed):
+        assert needs_landing_evidence(status) is needed
+
+    @staticmethod
+    def _info(**overrides: Any) -> Escalation:
+        return _record(category='design_concern', severity='info', **overrides)
+
+    @staticmethod
+    def _lookup(
+        record: Escalation, subjects: Mapping[str, SubjectState],
+        members: Mapping[str, Escalation | None] | None = None,
+    ) -> tuple[str, ...]:
+        return successor_lookup_ids(
+            record, subjects=subjects, members=members or {}, allowlist=ALLOWLIST,
+        )
+
+    @pytest.mark.parametrize('state', list(SubjectState))
+    def test_an_info_l1_is_looked_up_on_the_states_that_moot_info(self, state):
+        record = self._info()
+        expected = (record.id,) if state in MOOTING_STATES[MootClass.INFO] else ()
+
+        assert self._lookup(record, {record.task_id: state}) == expected
+
+    def test_an_info_l1_on_a_done_subject_is_looked_up(self):
+        record = self._info()
+
+        assert self._lookup(record, {'3587': SubjectState.DONE}) == (record.id,)
+
+    def test_an_info_l1_on_a_live_subject_is_not_looked_up(self):
+        assert self._lookup(self._info(), {'3587': SubjectState.LIVE}) == ()
+
+    def test_a_non_info_allowlisted_l1_is_not_looked_up(self):
+        assert self._lookup(_record(), {'3587': SubjectState.DONE}) == ()
+
+    @staticmethod
+    def _allowlisted_l2_over_an_info_member(
+        member_state: SubjectState,
+    ) -> tuple[Escalation, dict[str, SubjectState], dict[str, Escalation | None]]:
+        member = _member('m1', 'T2', category='design_concern', severity='info')
+        l2 = _record(id='esc-T1-9', task_id='T1', level=2, members=['m1', 'gone'])
+        subjects = {'T1': SubjectState.DONE, 'T2': member_state}
+        return l2, subjects, {'m1': member, 'gone': None}
+
+    def test_an_info_member_on_a_done_task_puts_the_cluster_up_for_lookup(self):
+        l2, subjects, members = self._allowlisted_l2_over_an_info_member(SubjectState.DONE)
+
+        ids = self._lookup(l2, subjects, members)
+
+        assert ids == ('esc-T1-9', 'm1')
+        assert 'gone' not in ids, 'an unreadable member cannot be looked up'
+
+    def test_an_info_member_on_a_live_task_needs_no_lookup(self):
+        l2, subjects, members = self._allowlisted_l2_over_an_info_member(SubjectState.LIVE)
+
+        assert self._lookup(l2, subjects, members) == ()
+
+    def test_the_looked_up_ids_are_the_ones_the_judge_reads(self):
+        member = _member('m1', 'T2', category='design_concern', severity='info')
+        l2 = _record(id='esc-T1-9', task_id='T1', level=2, members=['m1'])
+        subjects = {'T1': SubjectState.DONE, 'T2': SubjectState.DONE}
+        members = {'m1': member}
+
+        evidence = MootEvidence(
+            subjects=subjects,
+            members=members,
+            pending_parents=index_pending_l2_parents([l2, member]),
+            successor_owned=frozenset(self._lookup(l2, subjects, members)),
+        )
+
+        assert _verdict(l2, evidence) == (Verdict.CLOSE, MootReason.TERMINAL_SUBJECT)
