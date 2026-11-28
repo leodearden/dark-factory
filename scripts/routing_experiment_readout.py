@@ -10,8 +10,8 @@ Exit codes of the metric readout (and of --aa):
   2  usage error (argparse)
   3  nothing was read: no root resolved, or no root's runs.db was readable
   4  unproven: an --expect-rule id is absent from the window, --subset has no
-     plan-shape producer row, or an --aa headline metric has too few eligible
-     tasks in an arm
+     plan-shape producer row, --key x_routing_exp2_arm_key finds no stamped
+     task, or an --aa headline metric has too few eligible tasks in an arm
 
 --throughput is a separate mode with its own options (``--throughput --help``):
 landed-per-dollar by arm over a first-dispatch cohort, computed by
@@ -225,6 +225,7 @@ class TaskRecord:
     large_plan_rule_fired: bool
     complexity: str | None
     curator_complexity_hint: str | None
+    exp2_arm_key: str | None
     final_outcome: str
     blocked_or_escalated: bool
     max_review_cycles: int
@@ -242,6 +243,7 @@ class ProducerEvidence:
     rule_id_counts: dict[str, int] = field(default_factory=dict)
     plan_shape_decisions: int = 0
     hinted_tasks: int = 0
+    arm_keyed_tasks: int = 0
     unmeasured_verify_rows: int = 0
 
     @classmethod
@@ -254,6 +256,7 @@ class ProducerEvidence:
             dict(sorted(rule_ids.items())),
             sum(part.plan_shape_decisions for part in parts),
             sum(part.hinted_tasks for part in parts),
+            sum(part.arm_keyed_tasks for part in parts),
             sum(part.unmeasured_verify_rows for part in parts),
         )
 
@@ -454,6 +457,7 @@ def _record(
         ),
         complexity=_text(metadata.get('complexity')),
         curator_complexity_hint=_text(metadata.get(COMPLEXITY_HINT_METADATA_KEY)),
+        exp2_arm_key=_text(metadata.get(ARM_KEY_METADATA_KEY)),
         final_outcome=ledger.results[-1].outcome,
         blocked_or_escalated=any(result.outcome in BLOCKED_OUTCOMES for result in ledger.results),
         max_review_cycles=max(result.review_cycles for result in ledger.results),
@@ -484,6 +488,7 @@ def _evidence(
         rule_id_counts=dict(sorted(rule_ids.items())),
         plan_shape_decisions=sum(1 for decision in decisions if _carries_plan_shape(decision)),
         hinted_tasks=sum(1 for record in records if record.curator_complexity_hint is not None),
+        arm_keyed_tasks=sum(1 for record in records if record.exp2_arm_key is not None),
         unmeasured_verify_rows=sum(
             1 for event in every_event
             if event.event_type == _WORKFLOW_VERIFY and _measured_nothing(event.data, 'duration_ms')
@@ -629,6 +634,11 @@ def select_subset(load: FleetLoad, subset: Subset) -> tuple[tuple[TaskRecord, ..
 def subset_unproven(subset: Subset, evidence: ProducerEvidence) -> bool:
     """A plan-shape subset with no plan-shape producer row cannot be formed at all."""
     return subset is not Subset.ALL and not evidence.plan_shape_decisions
+
+
+def key_unproven(key: KeyKind, evidence: ProducerEvidence) -> bool:
+    """Experiment 2's arm key with no task carrying its stamp has no population at all."""
+    return key is KeyKind.EXP2_ARM_KEY and not evidence.arm_keyed_tasks
 
 
 MIN_ELIGIBLE_PER_ARM = 20  # seat N's prototype floor: below it an arm gets no null
@@ -1177,6 +1187,7 @@ def _producers_line(evidence: ProducerEvidence) -> str:
         f'routing_decision rule ids: {rule_ids or NO_PRODUCER_ROW}',
         f'implementer decisions carrying plan shape: {_produced(evidence.plan_shape_decisions)}',
         f'tasks carrying {COMPLEXITY_HINT_METADATA_KEY}: {_produced(evidence.hinted_tasks)}',
+        f'tasks carrying {ARM_KEY_METADATA_KEY}: {_produced(evidence.arm_keyed_tasks)}',
         'workflow_verify rows with null duration_ms (added as 0 minutes): '
         f'{evidence.unmeasured_verify_rows}',
     ])
@@ -1288,10 +1299,27 @@ def _warn(message: str) -> None:
     print(f'routing_experiment_readout: {message}', file=sys.stderr)
 
 
+def table_unproven_reasons(settings: Settings, evidence: ProducerEvidence) -> list[str]:
+    """Why no table can be computed: each producer the subset or key needs that wrote nothing."""
+    reasons = []
+    if subset_unproven(settings.subset, evidence):
+        reasons.append(
+            f'--subset {settings.subset.value} needs plan_steps/plan_modules on implementer '
+            f'routing_decision events, and they have {NO_PRODUCER_ROW}; no table computed'
+        )
+    if key_unproven(settings.key, evidence):
+        reasons.append(
+            f'--key {settings.key.value} needs metadata.{ARM_KEY_METADATA_KEY}, which the '
+            f'curator stamps on declarable creates, and it has {NO_PRODUCER_ROW}; '
+            'no table computed'
+        )
+    return reasons
+
+
 def build_report(settings: Settings, source: RootSource, load: FleetLoad) -> Report:
-    """The report over *load*: no comparison when the subset cannot be formed."""
+    """The report over *load*: no comparison when the subset or the key cannot be formed."""
     tasks, exclusions = select_subset(load, settings.subset)
-    comparisons = () if subset_unproven(settings.subset, load.evidence) else compare_arms(
+    comparisons = () if table_unproven_reasons(settings, load.evidence) else compare_arms(
         tasks, METRICS, settings.buckets, settings.resamples, random.Random(settings.seed)
     )
     verdict = aa_verdict(comparisons) if settings.aa and comparisons else None
@@ -1302,16 +1330,13 @@ def build_report(settings: Settings, source: RootSource, load: FleetLoad) -> Rep
 
 def unproven_reasons(settings: Settings, evidence: ProducerEvidence) -> list[str]:
     """Each producer precondition of the report's claims that the window does not meet."""
-    reasons = [
-        f'no routing_decision in the window carries rule id {rule_id!r}'
-        for rule_id in settings.expect_rules if rule_id not in evidence.rule_id_counts
+    return [
+        *(
+            f'no routing_decision in the window carries rule id {rule_id!r}'
+            for rule_id in settings.expect_rules if rule_id not in evidence.rule_id_counts
+        ),
+        *table_unproven_reasons(settings, evidence),
     ]
-    if subset_unproven(settings.subset, evidence):
-        reasons.append(
-            f'--subset {settings.subset.value} needs plan_steps/plan_modules on implementer '
-            f'routing_decision events, and they have {NO_PRODUCER_ROW}; no table computed'
-        )
-    return reasons
 
 
 def _exit_status(verdict: AAVerdict | None, unproven: bool) -> int:

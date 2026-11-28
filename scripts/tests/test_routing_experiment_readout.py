@@ -684,6 +684,7 @@ _BASE_RECORD = readout.TaskRecord(
     large_plan_rule_fired=False,
     complexity=None,
     curator_complexity_hint=None,
+    exp2_arm_key=None,
     final_outcome='done',
     blocked_or_escalated=False,
     max_review_cycles=0,
