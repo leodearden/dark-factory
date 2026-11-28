@@ -11,6 +11,9 @@ fault prints nothing on stdout, a traceback on stderr, and exits 3. ``pair``
 and ``status`` manage this host's credential for T3's ``/mcp``
 (``t3_mcp_client``): ``pair`` prints ``paired`` or ``pair-failed``, and
 ``status`` prints ``paired``, ``expired``, ``unpaired`` or ``status-failed``.
+``sweep_t3_sessions`` is the one entry point that is not a verb: the
+orchestrator calls it at startup, and it returns its verdict instead of
+printing it.
 
 ``launch``, ``provider``, ``await-started`` and ``wait`` reach T3 only through
 ``t3_mcp_client``'s ``/mcp`` client; ``detect`` and ``self-record`` read the
@@ -1059,21 +1062,33 @@ def _needs_pause(slice_held: bool, record_dir: str) -> bool:
     return not slice_held and not result_is_final(record_dir)
 
 
-def _sweep_listed_threads(client: t3_mcp_client.T3McpClient, *, routine: bool) -> None:
+def sweep_t3_sessions(env: Mapping[str, str]) -> str:
+    """One sweep for ``orchestrator/src/orchestrator/harness.py::Harness._sweep_t3_sessions``; a daemon never mints a pairing code."""
+    client = _connect(env, None)
+    if isinstance(client, NoLauncher):
+        return client.verdict()
+    marked = _sweep_listed_threads(client, routine=False)
+    if marked is None:
+        return _verdict('sweep-skipped')
+    return _verdict('swept', environment_id=client.environment_id, marked=len(marked))
+
+
+def _sweep_listed_threads(client: t3_mcp_client.T3McpClient, *, routine: bool) -> list[str] | None:
     """Sweep this environment's indexed t3 records against its active threads, only from a complete listing.
 
     An unlisted thread's record is marked only once a read finds the thread
     gone or archived. A *routine* sweep, one pass of ``wait``, logs its index
-    line at DEBUG unless it marked a record.
+    line at DEBUG unless it marked a record. Returns the marked slugs, or
+    None when the sweep was skipped or failed.
     """
     listed_at = datetime.now(UTC)
     threads = _paged(client, 't3_thread_list', {'allProjects': True}, 'threads')
     thread_ids = None if isinstance(threads, Incomplete) else [thread.get('threadId') for thread in threads]
     if thread_ids is None or not all(isinstance(thread_id, str) for thread_id in thread_ids):
         logger.warning('t3 session sweep skipped: no complete thread listing of this environment')
-        return
+        return None
     try:
-        session_reaper.mark_t3_sessions_exited(
+        return session_reaper.mark_t3_sessions_exited(
             client.environment_id,
             frozenset(map(str, thread_ids)),
             listed_at=listed_at,
@@ -1082,6 +1097,7 @@ def _sweep_listed_threads(client: t3_mcp_client.T3McpClient, *, routine: bool) -
         )
     except Exception as exc:
         logger.warning(f't3 session sweep failed: {exc}')
+        return None
 
 
 class _ThreadEndConfirmer:
