@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from enum import StrEnum
 
 from escalation.models import Amendment, Escalation
 
@@ -167,7 +168,48 @@ def _framing_view(a: Amendment) -> tuple[str, str, str, list[str]]:
     )
 
 
-def _is_repeat_framing(esc: Escalation, candidate: Amendment) -> bool:
+class RepeatScope(StrEnum):
+    """Which earlier statements a candidate amendment is a repeat OF.
+
+    ``RECORD_POSITION`` (the default) is the record's current position: its
+    last amendment, or its own framing when it has none.  ``ROLE_LATEST`` adds
+    the latest amendment written by the candidate's own ``agent_role``, so a
+    periodic writer re-stating one unchanged fact each pass is not made to
+    read as new by another role amending in between (task 3587).
+    """
+
+    RECORD_POSITION = 'record_position'
+    ROLE_LATEST = 'role_latest'
+
+
+def _record_position(esc: Escalation) -> Amendment:
+    """The record's current position, as a comparable amendment.
+
+    The LAST amendment when there is one, and the record's OWN framing when
+    there is not, projected through :func:`_build_amendment` like any
+    candidate so elision applies identically to both sides.
+    """
+    if esc.amendments:
+        return esc.amendments[-1]
+    baseline, _ = _build_amendment(
+        root_cause=esc.root_cause, summary=esc.summary, evidence=esc.detail,
+        options=esc.options, agent_role='', timestamp='',
+    )
+    return baseline
+
+
+def _role_latest(esc: Escalation, agent_role: str) -> Amendment | None:
+    """The latest amendment *agent_role* wrote onto *esc*, or ``None``."""
+    return next(
+        (a for a in reversed(esc.amendments) if a.get('agent_role') == agent_role),
+        None,
+    )
+
+
+def _is_repeat_framing(
+    esc: Escalation, candidate: Amendment,
+    scope: RepeatScope = RepeatScope.RECORD_POSITION,
+) -> bool:
     """True when *candidate* repeats the framing the record ALREADY carries.
 
     A watcher rotation re-promoting the same cluster with UNCHANGED text has
@@ -190,21 +232,23 @@ def _is_repeat_framing(esc: Escalation, candidate: Amendment) -> bool:
     ``amendments[-1]``, so it is projected through :func:`_build_amendment` and
     compared the same way.
 
-    Compared against the LAST position only, not all of them: an A -> B -> A
-    reframing genuinely returns to a previous position and IS new relative to
-    what the record currently says.
+    Under the default *scope* it is compared against the LAST position only,
+    not all of them: an A -> B -> A reframing genuinely returns to a previous
+    position and IS new relative to what the record currently says.
+
+    ``RepeatScope.ROLE_LATEST`` also compares against the latest entry the
+    candidate's own role wrote.  A periodic writer that re-states one fact each
+    pass uses it, so an interleaved writer cannot make its unchanged statement
+    read as new (task 3587).  It is still the role's LATEST entry, never its
+    whole history: that writer's X -> Y -> X is new.
     """
-    if esc.amendments:
-        baseline = esc.amendments[-1]
-    else:
-        # Built through the SAME function as the candidate, so the record's own
-        # framing is elided identically — a re-promote of framing long enough to
-        # be elided still compares equal instead of reading as new every time.
-        baseline, _ = _build_amendment(
-            root_cause=esc.root_cause, summary=esc.summary, evidence=esc.detail,
-            options=esc.options, agent_role='', timestamp='',
-        )
-    return _framing_view(baseline) == _framing_view(candidate)
+    view = _framing_view(candidate)
+    if _framing_view(_record_position(esc)) == view:
+        return True
+    if scope is not RepeatScope.ROLE_LATEST:
+        return False
+    own = _role_latest(esc, candidate['agent_role'])
+    return own is not None and _framing_view(own) == view
 
 
 def has_framing(
@@ -222,18 +266,24 @@ def has_framing(
 def append_amendment_capped(
     esc: Escalation, *, root_cause: str, summary: str, evidence: str,
     options: list[str] | None, agent_role: str, caller: str,
+    repeat_scope: RepeatScope = RepeatScope.RECORD_POSITION,
 ) -> tuple[bool, int]:
     """Append one framing :class:`~escalation.models.Amendment` to *esc*, capped.
 
     THE single home of the ``amendments`` append-and-trim policy, whichever
     queue method carries the framing in: build the entry through
     :func:`_build_amendment` (per-field elision), suppress it when
-    :func:`_is_repeat_framing`, count elided characters in
+    :func:`_is_repeat_framing` under *repeat_scope*, count elided characters in
     ``amendments_chars_elided``, and shed the OLDEST entries past
     ``MAX_AMENDMENTS`` into ``amendments_truncated``.  Every loss is a durable
     structured fact on the record and a WARNING, never log-only.
 
     Framing that fails :func:`has_framing` records nothing.
+
+    *repeat_scope* defaults to the record's last position.  A periodic writer
+    that re-states one fact each pass passes ``RepeatScope.ROLE_LATEST``, so
+    its unchanged statement stays a repeat whatever other roles wrote in
+    between (task 3587).
 
     Mutates *esc* in memory only.  The caller holds
     ``escalation/src/escalation/queue.py::escalation_id_lock``, owns the single
@@ -259,7 +309,7 @@ def append_amendment_capped(
     # stored form is what a later amendment will be compared against, so
     # comparing anything else would let two entries the record cannot tell
     # apart both be recorded.
-    if _is_repeat_framing(esc, candidate):
+    if _is_repeat_framing(esc, candidate, repeat_scope):
         return False, 0
     esc.amendments.append(candidate)
     if chars_elided:
