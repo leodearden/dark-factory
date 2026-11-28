@@ -335,7 +335,7 @@ class TaskScreen:
         return tuple(check.id for check in self.checks if check.module == module and check.node_ids)
 
 
-_NO_SCREEN = TaskScreen(checks=(), notes=())
+NO_SCREEN = TaskScreen(checks=(), notes=())
 
 
 @dataclass(frozen=True)
@@ -1751,7 +1751,7 @@ def task_screen(
     if config is None or not _task_screen_applies(
         existing_files, with_artifact_consumer_modules(config, module_configs, existing_files, role), config, role,
     ):
-        return _NO_SCREEN
+        return NO_SCREEN
     assert config.merge_screen.manifest is not None  # narrowed by _task_screen_applies
     read = functools.cache(worktree_reader)
     manifest_path = config.merge_screen.manifest
@@ -2040,7 +2040,7 @@ def derive_verify_plan(
     """
     present = {mc.prefix for mc in module_configs}
     if not (module_configs and _task_screen_applies(existing_files, module_configs, config, role)):
-        screen = _NO_SCREEN
+        screen = NO_SCREEN
     elif screen is None:
         screen = task_screen(config, module_configs, existing_files, role, worktree_reader)
     unplanned = tuple(

@@ -1186,6 +1186,31 @@ class TestMergeScreenWidening:
         messages = [record.getMessage() for record in caplog.records if 'merge screen' in record.getMessage()]
         assert any('ghost: ' in message and 'tests/scripts/test_ghost.py is not in the tree' in message for message in messages)
 
+    async def test_remote_modules_eligibility_keys_on_the_tasks_own_modules_not_its_screen(
+        self, tmp_path: Path,
+    ) -> None:
+        orchestrator_check = (
+            '  - id: wire\n    module: orchestrator\n    node_ids:\n      - tests/test_wire.py::test_wire\n'
+        )
+        (manifest_path, manifest), *files = _SCREEN_SEED
+        scripts_py = 'scripts/tool.py'
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_modules', remote_modules=('orchestrator',)),
+            touch=scripts_py, modules=[ARTIFACT_SCRIPTS_MC], config=_screen_config(),
+            extra_seed=(
+                (manifest_path, manifest + orchestrator_check), *files,
+                ('orchestrator/tests/test_wire.py', 'def test_wire():\n    pass\n'),
+                (scripts_py, 'CHANGED = 1\n'),
+            ),
+        )
+
+        result = await h.call(task_files=[scripts_py])
+
+        assert result is h.local.result
+        sidecar = h.only_sidecar()
+        assert (sidecar['reason'], sidecar['decision']) == ('not_eligible', 'local')
+        assert h.transport.log == []
+
     async def test_a_diff_whose_source_no_module_owns_evaluates_no_screen(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:

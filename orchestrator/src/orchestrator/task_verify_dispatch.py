@@ -48,6 +48,7 @@ from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_plan import (
+    NO_SCREEN,
     derive_verify_plan,
     executed_module_prefixes,
     task_screen,
@@ -325,8 +326,10 @@ class _VerifyCall:
 @dataclass(frozen=True)
 class _TaskScope:
     """*module_configs* is the task's set widened by every module its plan
-    demands (``verify_plan.py::with_demanded_modules``): the one set
-    eligibility and the remote spec both use."""
+    demands (``verify_plan.py::with_demanded_modules``): the one set the
+    remote spec ships. *executed_prefixes* are the modules the task's own
+    diff executes, its merge screen ids aside, so a ``remote_modules`` policy
+    keys on the task's own work rather than on the screen every task runs."""
 
     tip_sha: str
     base_sha: str | None
@@ -366,7 +369,7 @@ class _DecisionDraft:
 def _planned_scope(
     call: _VerifyCall, tip_sha: str, base_sha: str | None, files: tuple[str, ...],
 ) -> _TaskScope:
-    """*call*'s module set and executed prefixes, planned from one merge screen evaluation.
+    """*call*'s module set, widened by one merge screen evaluation, and the prefixes its own diff executes.
 
     Synchronous worktree reads and parsing, so the dispatcher runs it off the
     event loop.
@@ -375,8 +378,8 @@ def _planned_scope(
     reader = _worktree_reader(call.worktree)
     screen = task_screen(call.config, call.module_configs, existing, 'task', reader)
     modules = tuple(with_demanded_modules(call.config, call.module_configs, existing, 'task', screen))
-    plan = derive_verify_plan(existing, list(modules), call.config, reader, role='task', screen=screen)
-    return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(plan))
+    unscreened = derive_verify_plan(existing, list(modules), call.config, reader, role='task', screen=NO_SCREEN)
+    return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(unscreened))
 
 
 def _worktree_reader(worktree: Path) -> Callable[[str], str | None]:
