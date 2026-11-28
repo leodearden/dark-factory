@@ -962,9 +962,30 @@ async def _park(
     *,
     after_seconds: float = 10.0,
     reason: DeferReason = DeferReason.ALL_ACCOUNTS_CAPPED,
+    error: str | None = None,
+    now: datetime | None = None,
 ) -> int | None:
-    now = await _submitted_at(store, ticket_id) + timedelta(seconds=after_seconds)
-    return await store.mark_awaiting_curation(ticket_id, reason=reason, policy=_POLICY, now=now)
+    if now is None:
+        now = await _submitted_at(store, ticket_id) + timedelta(seconds=after_seconds)
+    return await store.mark_awaiting_curation(
+        ticket_id, reason=reason, policy=_POLICY, error=error, now=now,
+    )
+
+
+_T1 = datetime(2026, 10, 18, 12, 0, 0, tzinfo=UTC)
+_T2 = datetime(2026, 10, 18, 12, 30, 0, tzinfo=UTC)
+_T3 = datetime(2026, 10, 18, 13, 0, 0, tzinfo=UTC)
+_HISTORY_COLUMNS = ('last_defer_error', 'reason_attempts', 'reason_first_deferred_at', 'last_deferred_at')
+
+
+def _history(row: dict) -> tuple:
+    return tuple(row[column] for column in _HISTORY_COLUMNS)
+
+
+async def _park_requeued(store: TicketStore, ticket_id: str, **park) -> None:
+    """Park *ticket_id* again, as the janitor's requeue and the worker's next deferral would."""
+    assert await store.requeue_awaiting_curation(ticket_id) is True
+    await _park(store, ticket_id, **park)
 
 
 class TestCurationParking:
@@ -1004,6 +1025,7 @@ class TestCurationParking:
             assert legacy['attempts'] == 0
             assert legacy['next_attempt_at'] is None
             assert legacy['defer_reason'] is None
+            assert _history(legacy) == (None, 0, None, None)
             assert await _park(store, 'tkt_legacy') == 1
         finally:
             await store.close()
@@ -1011,8 +1033,73 @@ class TestCurationParking:
         with sqlite3.connect(db_path) as conn:
             columns = {row[1] for row in conn.execute('PRAGMA table_info(tickets)')}
             indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        assert {'attempts', 'next_attempt_at', 'defer_reason'} <= columns
+        assert {'attempts', 'next_attempt_at', 'defer_reason', *_HISTORY_COLUMNS} <= columns
         assert 'ix_tickets_status_next_attempt' in indexes
+
+    @pytest.mark.asyncio
+    async def test_a_park_records_its_error_and_opens_a_reason_streak(self, store):
+        tid = await store.submit('p', '{}')
+
+        await _park(store, tid, error='RuntimeError: boom', now=_T1)
+
+        row = await store.get(tid)
+        assert _history(row) == ('RuntimeError: boom', 1, _T1.isoformat(), _T1.isoformat())
+
+    @pytest.mark.asyncio
+    async def test_a_second_park_for_the_same_reason_extends_the_streak(self, store):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, reason=DeferReason.LLM_FAILED, error='RuntimeError: a', now=_T1)
+
+        await _park_requeued(store, tid, reason=DeferReason.LLM_FAILED, error='RuntimeError: b', now=_T2)
+
+        row = await store.get(tid)
+        assert row['attempts'] == 2
+        assert _history(row) == ('RuntimeError: b', 2, _T1.isoformat(), _T2.isoformat())
+
+    @pytest.mark.asyncio
+    async def test_a_park_for_another_reason_restarts_the_streak(self, store):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, reason=DeferReason.LLM_FAILED, error='RuntimeError: a', now=_T1)
+        await _park_requeued(store, tid, reason=DeferReason.LLM_FAILED, error='RuntimeError: b', now=_T2)
+
+        await _park_requeued(
+            store, tid, reason=DeferReason.CORPUS_FAILED, error='AttributeError: c', now=_T3,
+        )
+
+        row = await store.get(tid)
+        assert (row['defer_reason'], row['attempts']) == ('corpus-failed', 3)
+        assert _history(row) == ('AttributeError: c', 1, _T3.isoformat(), _T3.isoformat())
+
+    @pytest.mark.asyncio
+    async def test_the_stored_error_is_the_latest_deferrals_even_when_it_has_none(self, store):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, error='RuntimeError: boom', now=_T1)
+
+        await _park_requeued(store, tid, error=None, now=_T2)
+
+        assert (await store.get(tid))['last_defer_error'] is None
+
+    @pytest.mark.asyncio
+    async def test_the_stored_error_is_scrubbed(self, store):
+        tid = await store.submit('p', '{}')
+
+        await _park(
+            store, tid, error='HTTPStatusError: url https://h.invalid/v1/embeddings?api-key=SECRET\nmore',
+            now=_T1,
+        )
+
+        stored = (await store.get(tid))['last_defer_error']
+        assert stored == 'HTTPStatusError: url https://h.invalid/v1/embeddings?<redacted>'
+
+    @pytest.mark.asyncio
+    async def test_a_requeue_keeps_the_history(self, store):
+        tid = await store.submit('p', '{}')
+        await _park(store, tid, error='RuntimeError: boom', now=_T1)
+        parked = _history(await store.get(tid))
+
+        assert await store.requeue_awaiting_curation(tid) is True
+
+        assert _history(await store.get(tid)) == parked
 
     @pytest.mark.asyncio
     async def test_park_moves_pending_to_awaiting_curation_without_resolving(self, store):
