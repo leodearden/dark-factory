@@ -185,6 +185,20 @@ def test_prose_naming_a_lower_case_key_is_free_text_on_that_key(rendered: Sittin
     assert 'S1-2' not in _keys(answers['accepted_by_silence'])
 
 
+@pytest.mark.parametrize(('text', 'named'), [
+    ('_S1-1_ needs thought', ['S1-1']),
+    ('S1-1_ is odd', ['S1-1']),
+    ('S1-1.S1-2 need thought', ['S1-1', 'S1-2']),
+], ids=['underscore-emphasis', 'trailing-underscore', 'dot-joined'])
+def test_a_key_flanked_by_punctuation_is_free_text_on_that_key(
+    rendered: SittingHome, text: str, named: list[str],
+) -> None:
+    answers = _answers(rendered, _reply(rendered, f'{text}\n'))
+
+    assert answers['free_text'] == [{'key': key, 'item': ITEMS[key], 'text': text} for key in named]
+    assert not set(named) & set(_keys(answers['accepted_by_silence']))
+
+
 def test_a_letter_that_opens_a_word_is_free_text_not_an_answer(rendered: SittingHome) -> None:
     text = 'S1-1: b.c. the beta consumers decide this'
     answers = _answers(rendered, _reply(rendered, f'{text}\n'))

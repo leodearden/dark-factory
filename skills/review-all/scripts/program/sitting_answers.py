@@ -6,8 +6,9 @@ ignored; ``accept all``, optionally ``except <key>: <letter>, …``, accepts eve
 key the reply does not otherwise name; ``<key>[:] <letter>`` answers one key,
 its ``#`` comment dropped, or with an addition after a ``,`` or ``.`` and a
 space; any other line is free text. A line is free text on every known key it
-names other than the one it answers, and a key so named is neither accepted by
-silence nor by ``accept all``. Keys are full document keys only, of
+names other than the one it answers, matched as the answer key spells it between
+any two non-alphanumerics, and a key so named is neither accepted by silence nor
+by ``accept all``. An answered key is a full document key of
 ``sitting_render.KEY_SHAPE``, and keys and letters are read in either case, so
 nothing the human wrote is dropped. Prints one JSON object. Every key entry carries its ``item``
 (``<stream>:<source id>``, null for a carried-over point), the form
@@ -52,7 +53,6 @@ FENCE = re.compile(r'^(```|~~~)')
 ACCEPT_ALL = re.compile(r'^accept all(?:[,.;:]?\s+except\s+(?P<tail>.+))?$', re.IGNORECASE)
 EXCEPTION = re.compile(rf'^{_KEY}{_LETTER}$')
 KEY_LETTER = re.compile(rf'^{_KEY}{_LETTER}(?P<rest>\s*(?:#.*|[,.](?:\s.*)?)?)$')
-KEY_MENTION = re.compile(rf'(?<![A-Za-z0-9._-]){_KEY}(?![A-Za-z0-9_-])')
 CLASSES = ('accepted_by_silence', 'accepted', 'changed', 'additions', 'free_text')
 """The output's lists, in order; ``problems`` follows them."""
 
@@ -126,6 +126,12 @@ class Problem:
     what: str
 
 
+def mention_pattern(keys: Mapping[str, KeyEntry]) -> re.Pattern[str]:
+    """Any of *keys* as written, in either case, not inside a longer alphanumeric run; longest first."""
+    spelled = sorted((re.escape(entry.key) for entry in keys.values()), key=len, reverse=True)
+    return re.compile(rf'(?<![A-Za-z0-9])(?:{"|".join(spelled) or "(?!)"})(?![A-Za-z0-9])', re.IGNORECASE)
+
+
 @dataclass
 class _Reading:
     """What the reply's lines say so far, collected in line order."""
@@ -134,6 +140,7 @@ class _Reading:
     answers: dict[str, Answer]
     free_text: list[FreeText]
     problems: list[Problem]
+    mentions: re.Pattern[str]
     accept_all: bool = False
 
     def entry(self, written: str) -> KeyEntry | None:
@@ -178,7 +185,7 @@ class _Reading:
     def named_in(self, text: str, besides: str | None = None) -> tuple[KeyEntry, ...]:
         """The known keys *text* names, in order of first mention, the key written *besides* left out."""
         left_out = None if besides is None else self.entry(besides)
-        named = (self.entry(mention['key']) for mention in KEY_MENTION.finditer(text))
+        named = (self.entry(mention[0]) for mention in self.mentions.finditer(text))
         found = {entry.key: entry for entry in named if entry is not None and entry is not left_out}
         return tuple(found.values())
 
@@ -211,7 +218,7 @@ def _classified(reading: _Reading) -> dict[str, Any]:
 
 def read_reply(keys: Mapping[str, KeyEntry], reply: str) -> dict[str, Any]:
     """The reply classified against *keys*; every list empty but ``problems`` when any line is refused."""
-    reading = _Reading(keys, {}, [], [])
+    reading = _Reading(keys, {}, [], [], mention_pattern(keys))
     for number, raw in enumerate(reply.splitlines(), start=1):
         reading.line(number, raw)
     problems = [{'line': p.line, 'text': p.text, 'what': p.what} for p in reading.problems]

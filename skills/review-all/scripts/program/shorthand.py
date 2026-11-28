@@ -12,7 +12,6 @@ import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -60,7 +59,7 @@ def _family(
     return Family(name, tuple(map(re.compile, patterns)), allowed_in_parentheses)
 
 
-_ABSENT: Any = object()
+_ABSENT = object()
 
 
 def _entry_ids(
