@@ -19,7 +19,7 @@ Shape
 -----
 Detection is DETERMINISTIC lexical matching (word-boundary alternation over
 closed vocabularies), never fuzzy or LLM classification — same discipline as
-every sibling detector in :mod:`fused_memory.reconciliation.task_filter`,
+every sibling detector in :mod:`fused_memory.reconciliation.recon_prose_grammar`,
 whose regex vocabulary this module IMPORTS rather than re-derives. Re-deriving
 the negation/aspirational strippers would leave a second, drifting copy of the
 one thing that keeps "has not yet landed" and "will land" from false-firing.
@@ -139,26 +139,26 @@ UNRESOLVABLE: _Unresolvable = _Unresolvable()
 # --------------------------------------------------------------------------- #
 #
 # APPLIED_WORK_RE is written in the same COPULA-GUARDED shape as
-# task_filter.PRESENT_TENSE_COMPLETION_RE, and for the same reason (task 2824
+# recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE, and for the same reason (task 2824
 # review): a transitive-capable verb placed in the bare arm false-fires on an
 # ordinary object-taking sentence. "task N applied the patch to the wrong
 # branch" and "task N patched over the symptom" are NOT completion claims about
 # task N's own work, so `applied`/`patched` match only after a copula
 # ("has been applied"). `landed`/`merged`/`shipped` are intransitive in this
-# register and are safe bare, exactly as task_filter has them.
+# register and are safe bare, exactly as recon_prose_grammar has them.
 #
 # Every BARE marker in the three families carries a (?<!-) guard: a hyphenated
 # compound ('merge-landed', 'auto-filed', 'never-filed') is an adjective, not a
 # completion (sightings esc-unverified-claim-6118-3, -5850-1, -6169-3, -5869-1).
 #
-# THREE verbs here (`applied`/`patched`/`deployed`) are NOT in task_filter's
+# THREE verbs here (`applied`/`patched`/`deployed`) are NOT in recon_prose_grammar's
 # completion vocabulary, so the imported NEGATED_TERMINAL_RE and
 # FUTURE_ASPIRATIONAL_RE strippers have no arm for them — and an unstripped
 # verb reopens exactly the negation hole those strippers exist to close ("the
 # fix has not been applied" would extract as a completion claim). The two
 # supplementary strippers below cover precisely that delta. INVARIANT: every
 # marker verb in the three families (APPLIED_WORK_RE, FILING_DISPATCH_RE,
-# DISPOSITION_RE) that task_filter's vocabulary lacks must also be reachable
+# DISPOSITION_RE) that recon_prose_grammar's vocabulary lacks must also be reachable
 # from _EXTENSION_ANY_FORM, the strippers' (deliberately broader) vocabulary.
 _APPLIED_PARTICIPLES: str = r'applied|patched|deployed'
 _APPLIED_ANY_FORM: str = (
@@ -175,7 +175,7 @@ _APPLIED_ANY_FORM: str = (
 # copula before the verb. The looser guard is affordable here because a filing
 # claim still needs a concrete ref in the same clause to become a claim at all,
 # and "task N filed <ticket>" is a filing claim about that ticket either way —
-# the transitive reading that motivates task_filter's copula guard for
+# the transitive reading that motivates recon_prose_grammar's copula guard for
 # applied/resolved does not produce a WRONG subject here.
 _FILING_ANY_FORM: str = (
     r're[-\s]?fil(?:e|ed|es|ing)|fil(?:e|ed|es|ing)|submit(?:ted|s|ting)?|'
@@ -195,7 +195,7 @@ DISPOSITION_RE: re.Pattern[str] = re.compile(
     r'\b(?<!-)(?:'
     r'cancell?ed|'
     # "closed as <state>" only — a bare "closed" describes non-task things far
-    # too often (task_filter drops it from TERMINAL_OUTCOME_RE for exactly this
+    # too often (recon_prose_grammar drops it from TERMINAL_OUTCOME_RE for exactly this
     # reason), and the "as" is what marks a dispatch outcome.
     r'closed\s+as'
     r')\b',
@@ -260,7 +260,7 @@ APPLIED_WORK_RE: re.Pattern[str] = re.compile(
 )
 
 # Supplementary strippers: the delta vocabulary above (BOTH families), in the
-# SAME shape as the task_filter originals (each swallows the verb it governs, so
+# SAME shape as the recon_prose_grammar originals (each swallows the verb it governs, so
 # removing the span removes the completion evidence).
 _EXTENSION_ANY_FORM: str = _APPLIED_ANY_FORM + r'|' + _FILING_ANY_FORM
 
@@ -273,7 +273,7 @@ _NEGATED_EXTENSION_RE: re.Pattern[str] = re.compile(
 
 # The gate's ONE modal vocabulary: every contracted form in either apostrophe,
 # optionally with "'ve", and the closed filler run that may separate a governor
-# from the verb it governs. task_filter.FUTURE_ASPIRATIONAL_RE keeps its own
+# from the verb it governs. recon_prose_grammar.FUTURE_ASPIRATIONAL_RE keeps its own
 # narrower copy for its soft-block detectors; the gate strips with both, so
 # this wider list is the one in force here.
 _MODAL: str = (
@@ -321,12 +321,12 @@ _GOVERNED_VERB_RE: re.Pattern[str] = re.compile(
 )
 
 
-# The clause boundary is task_filter.WIDE_CLAUSE_BOUNDARY_RE, the widened
+# The clause boundary is recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE, the widened
 # alphabet in which a dot followed by a word character ('orchestrator.yaml',
 # 'CLAUDE.md:95') does not end a clause. It is safe here because attribution is
 # per-marker: each completion marker binds to ONE nearest ref (_bind_marker), so
 # a longer clause adds candidate refs without adding claims. The canonical
-# rationale lives at task_filter.WIDE_CLAUSE_BOUNDARY_RE. Pinned by
+# rationale lives at docs/recon-prose-grammar.md §"WIDE_CLAUSE_BOUNDARY_RE". Pinned by
 # tests/test_completion_claim_gate.py::TestClauseBoundaryIsolation.
 # The accepted cost is recall on a coordinated subject: 'task 1985 and task
 # 1986 landed' claims only 1986, the ref nearest the marker (pinned by

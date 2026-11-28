@@ -8,7 +8,7 @@ Two-phase model
 **Phase 1 — Scan + report (default, --dry-run)**:
   Enumerate every known project's Graphiti entity nodes and valid edges.
   Detect edges whose ``fact`` text matches the count-snapshot pattern (reused
-  from task_filter.COUNT_SNAPSHOT_RE / is_count_snapshot).  Report the matches
+  from recon_prose_grammar.COUNT_SNAPSHOT_RE / is_count_snapshot).  Report the matches
   in structured JSON + a human-readable summary table.  No writes.
 
 **Phase 2 — Invalidate + audit (--apply)**:

@@ -109,7 +109,7 @@ class TestAppliedWorkExtraction:
 
 
 class TestClauseBoundaryIsolation:
-    """The gate shares ``task_filter.WIDE_CLAUSE_BOUNDARY_RE``'s widened boundary
+    """The gate shares ``recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE``'s widened boundary
     (task 3403: a dot followed by a word character, as in
     ``orchestrator.yaml`` or ``CLAUDE.md:95``, no longer ends a clause).
 
@@ -313,7 +313,7 @@ class TestProximityBinding:
     def test_coordinated_subject_claims_only_the_nearest_ref(self, text):
         """An ACCEPTED recall residual, not a defect: one marker binds one ref,
         so a false completion claim about 1985 goes untagged. Precision over
-        recall, the trade task_filter makes for 'PRs #1 and #2'."""
+        recall, the trade recon_prose_grammar makes for 'PRs #1 and #2'."""
         assert [(c.subject, c.ref) for c in _extract(text)] == [('task', '1986')]
 
 

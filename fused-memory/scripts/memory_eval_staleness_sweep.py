@@ -895,7 +895,7 @@ def combine_surfacing(observations: list[SurfacingObservation]) -> SurfacingObse
 # Family (3) — entries asserting LIVE task state for a terminal task
 #
 # Every predicate this family needs already has a single home in
-# fused_memory.reconciliation.task_filter. Nothing here re-derives one:
+# fused_memory.reconciliation.recon_prose_grammar. Nothing here re-derives one:
 # TASK_REF_RE decides what a task reference is, and
 # frames_live_task_status_as_current_fact decides what counts as asserting
 # live state. See referenced_task_ids/terminal_staleness for why that matters
@@ -955,7 +955,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
     the detail) or a bare set of ids, which reports ``'terminal'``.
 
     The live-state judgement is delegated ENTIRELY to
-    ``task_filter.frames_live_task_status_as_current_fact``. That is INV-5,
+    ``recon_prose_grammar.frames_live_task_status_as_current_fact``. That is INV-5,
     but it is also a performance requirement: ``POINT_IN_TIME_CHECK_RE``'s two
     ``(?=.*...)`` lookaheads under ``re.DOTALL`` are quadratic in content
     length (measured 2.2 ms at 424 characters against 794 ms at 4240), and the

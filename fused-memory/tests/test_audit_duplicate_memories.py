@@ -5371,7 +5371,7 @@ class TestLivenessSnapshotSubjectFacts:
     The task's own acceptance bar: the rescope is only worth shipping if the
     detector still fires on the corpus that motivated it. The clause technique
     returned the EMPTY SET on all four of these records before task 3403
-    narrowed the clause splitter's dot (now `task_filter.WIDE_CLAUSE_BOUNDARY_RE`)
+    narrowed the clause splitter's dot (now `recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`)
     and widened `TASK_REF_RE`'s separator, so "it works now" is a measurement,
     not an inference -- and this class is where that measurement lives. If a
     later edit to either shared regex re-breaks the association, this fails
@@ -5866,10 +5866,10 @@ class TestFindLivenessSnapshotRecurrences:
 
         The core fact is no longer built once per record and attributed to
         every subject it names. `find_liveness_snapshot_recurrences` splits the
-        content into clauses with `task_filter.WIDE_CLAUSE_BOUNDARY_RE`, reads the
+        content into clauses with `recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`, reads the
         task refs and the `<field>=<value>` assignments of each clause
         separately, and keys every subject on the union of the clauses that
-        NAME it -- the same idiom `task_filter.find_conflicting_task_status_ids`
+        NAME it -- the same idiom `recon_prose_grammar.find_conflicting_task_status_ids`
         uses. A multi-task re-verification reporting DIVERGENT values per task
         therefore joins each subject's own group instead of matching neither.
 
@@ -6859,7 +6859,7 @@ class TestLivenessDetectorRegexBudget:
         The prefilter is only semantics-preserving while every name in
         `_LIVE_FIELD_NAMES` is one `LIVE_TASK_STATUS_RE` also matches in
         assignment form. A later edit adding a field here without a matching
-        `task_filter` change would otherwise start silently DROPPING real
+        `recon_prose_grammar` change would otherwise start silently DROPPING real
         snapshots instead of merely counting them.
         """
         assert LIVE_TASK_STATUS_RE.search(f'{field}=x'), (

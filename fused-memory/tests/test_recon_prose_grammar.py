@@ -477,7 +477,7 @@ class TestClauseSplitRe:
     so EVERY dot was a clause boundary. Recon-authored prose is dense with
     dotted tokens — ``dark-factory-orchestrator.yaml``, ``CLAUDE.md:95``,
     ``.envrc``, ``v1.2.3``, ``1.5s``, dotted Python identifiers such as
-    ``task_filter.TASK_REF_RE`` — and every one of them shattered the sentence
+    ``recon_prose_grammar.TASK_REF_RE`` — and every one of them shattered the sentence
     containing it. When the shatter landed BETWEEN a task reference and the
     status marker in its own sentence, clause-scoped association returned the
     EMPTY SET on real recon-authored content (probe memory
@@ -582,8 +582,8 @@ class TestClauseSplitRe:
         characterized over-fire
         (test_widened_clause_tags_both_coordinated_ids, and its mirror in
         TestFindPresentTenseCompletionClaimTaskIds) costs an author a
-        rephrase-and-retry and nothing else. The argument is restated in the
-        comment block above the constant and in those two tests' docstrings —
+        rephrase-and-retry and nothing else. The argument is restated in
+        docs/recon-prose-grammar.md §"WIDE_CLAUSE_BOUNDARY_RE" and in those two tests' docstrings —
         but a restatement is not an enforcement.
 
         That contract was already violated once, before anything checked it:
@@ -1077,7 +1077,7 @@ class TestConflictingTaskStatusFraming:
         status, are now BOTH tagged — a deliberate, characterized over-fire.
 
         This is the module's inherited clause-granularity caveat
-        (task_filter.py:450-460 — a clause naming several ids tags ALL of them,
+        (recon_prose_grammar.py::PRESENT_TENSE_COMPLETION_RE — a clause naming several ids tags ALL of them,
         the detector does not bind a status marker to its nearest ref) firing
         more often now that 'orchestrator.yaml' no longer shatters the sentence
         into two clauses. MEASURED: set() before the widening, {1985, 1986}

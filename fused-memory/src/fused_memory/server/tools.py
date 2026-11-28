@@ -2074,7 +2074,7 @@ def create_mcp_server(
         registry, get_statuses raises, or a named task's status is unknown/absent.
         Blocking every completion write on a transient status-read failure would
         be worse than the occasional stale claim the manual remediation passes
-        already catch. (nonterminal_completion_claim_task_ids in task_filter.py is
+        already catch. (nonterminal_completion_claim_task_ids in recon_prose_grammar.py is
         the pure, unit-tested twin of the block computation below.)
         """
         named = find_present_tense_completion_claim_task_ids(content)
