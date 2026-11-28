@@ -780,6 +780,42 @@ def test_run_script_until_stops_the_whole_process_group(tmp_path, monkeypatch):
                 os.kill(leaked_pid, signal.SIGKILL)
 
 
+def test_run_sweep_while_progressing_stops_the_whole_process_group(tmp_path, monkeypatch):
+    """The leaker writes no ledger and calls no systemctl, so its progress never
+    changes and the stall bound is what stops it."""
+    pidfile = tmp_path / "leaked.pid"
+    leaker = tmp_path / "leaker.sh"
+    leaker.write_text(PIPE_CLOSING_LEAKER_SRC)
+    monkeypatch.setattr(sys.modules[__name__], "SCRIPT", leaker)
+
+    fleet_dir = tmp_path / "fleet"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+
+    leaked_pid = None
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            _run_sweep_while_progressing(
+                bin_dir, state_path, fleet_dir, trace_path, "--drain",
+                env={"LEAK_PIDFILE": str(pidfile), "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path)},
+                stall_timeout=_STALL_PIN_TIMEOUT_SECS,
+            )
+
+        leaked_pid = read_leaked_pid(pidfile)
+        assert wait_pid_gone(leaked_pid), (
+            f"pid {leaked_pid} -- a grandchild backgrounded by the spawned "
+            "script -- is STILL ALIVE after _run_sweep_while_progressing stopped "
+            "it as stalled. The stall stop reached only the direct child. Fix: "
+            "spawn via df_pytest_isolation.run_in_new_session_while_progressing."
+        )
+    finally:
+        if leaked_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(leaked_pid, signal.SIGKILL)
+
+
 def _decode(maybe_bytes):
     """subprocess.run's TimeoutExpired attaches partial output as bytes
     even when text=True was passed to the original call -- normalize."""
