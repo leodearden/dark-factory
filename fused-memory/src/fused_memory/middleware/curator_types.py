@@ -12,12 +12,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 
-from pydantic import ValidationError
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
 from shared.defects import (
     DEFECTS_METADATA_KEY,
     DefectDeclaration,
-    DuplicateDefectRef,
     require_unique_refs,
 )
 from shared.followup_items import (
@@ -651,7 +649,7 @@ def defects_of(metadata: Mapping[str, Any]) -> tuple[DefectDeclaration, ...]:
     try:
         declarations = tuple(DefectDeclaration.model_validate(entry) for entry in stored)
         require_unique_refs(declarations)
-    except (ValidationError, DuplicateDefectRef) as exc:
+    except ValueError as exc:
         _warn_discarded(DEFECTS_METADATA_KEY, exc)
         return ()
     return declarations
