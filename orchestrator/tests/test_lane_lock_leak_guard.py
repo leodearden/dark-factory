@@ -218,6 +218,16 @@ _CEILING_FRACTION = 0.6
 _LANE_LOCK_STRICT_READ_SECS = 2.0
 
 
+def _unreaped_holder_cause(stuck: TimeoutError) -> str:
+    """Why a SIGKILLed foreign holder outlived its reap, as the teardown failure states it."""
+    if isinstance(stuck, WallLimitExceeded):
+        return (
+            'the host is starved: the holder is still queued for a CPU, within '
+            'its own-time budget, so this is host load rather than a broken fixture'
+        )
+    return 'the holder is stuck: it spent its whole own-time budget without exiting'
+
+
 @contextlib.contextmanager
 def foreign_lane_lock_holder(
     lock_path: Path,
@@ -279,7 +289,9 @@ def foreign_lane_lock_holder(
     child frees the lane (pinned by
     ``test_reaping_the_yielded_foreign_holder_frees_the_lane``).  So teardown
     proves the release by reaping the child, bounded by the child's own time
-    (:data:`_FOREIGN_HOLDER_REAP_OWN_TIME_SECS`), and reads no ``/proc/locks``.
+    (:data:`_FOREIGN_HOLDER_REAP_OWN_TIME_SECS`) and, on a host starved for
+    CPUs, by :data:`_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS`; it reads no
+    ``/proc/locks``.
     ``start_new_session=True`` keeps the holder foreign in the strongest
     sense.  Without that sole-holder property, every test that RELEASES the
     foreign holder to hand the lane over would silently be testing a lane
@@ -342,9 +354,9 @@ def foreign_lane_lock_holder(
         if clean_exit and stuck is not None:
             pytest.fail(
                 f'the foreign holder {child.pid} of {lock_path} was SIGKILLed '
-                f'but has not exited ({stuck}) — a test that hands the lane '
-                f'over by releasing it would be asserting against a '
-                f'still-locked lane'
+                f'but has not exited; {_unreaped_holder_cause(stuck)} '
+                f'({stuck}) — a test that hands the lane over by releasing it '
+                f'would be asserting against a still-locked lane'
             )
 
 
@@ -1513,12 +1525,33 @@ def _holder_that_never_exits(
     )
 
 
+def _holder_queued_past_the_wall_limit(
+    _pid: int, _done: Callable[[], bool], *, budget: float, wall_limit: float,
+) -> None:
+    """Stands in for ``wait_on_own_time`` reaping a SIGKILLed holder a starved host never schedules."""
+    raise WallLimitExceeded(
+        wall_limit=wall_limit,
+        reading=Reading(
+            elapsed=wall_limit + 1.0, on_cpu=0.0, run_delay=wall_limit, state='R',
+            uncredited=1.0,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ('unreaped_holder', 'cause'),
+    [
+        (_holder_that_never_exits, 'the holder is stuck'),
+        (_holder_queued_past_the_wall_limit, 'the host is starved'),
+    ],
+)
 def test_foreign_holder_teardown_reports_a_holder_that_never_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    unreaped_holder: Callable[..., None], cause: str,
 ):
-    """A passing body whose holder outlives its SIGKILL must fail its teardown."""
+    """A passing body whose holder outlives its SIGKILL must fail its teardown, naming why."""
     monkeypatch.setattr(
-        sys.modules[__name__], 'wait_on_own_time', _holder_that_never_exits,
+        sys.modules[__name__], 'wait_on_own_time', unreaped_holder,
     )
     lock_path = lane_lock_path(tmp_path / 'lane')
     yielded: list[subprocess.Popen] = []
@@ -1532,6 +1565,11 @@ def test_foreign_holder_teardown_reports_a_holder_that_never_exits(
 
     assert str(child.pid) in str(failure.value), (
         f'the teardown failure must name the holder it could not reap; '
+        f'got {failure.value}'
+    )
+    assert cause in str(failure.value), (
+        f'the teardown failure must say {cause!r}, so a holder queued behind a '
+        f'starved host never reads as one stuck in the kernel, nor the reverse; '
         f'got {failure.value}'
     )
 
