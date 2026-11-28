@@ -10,7 +10,11 @@ import pytest
 import pytest_asyncio
 from _auto_consolidation_fakes import CATEGORY, NOW, PROJECT_ID, VALID_CLAIM
 
-from fused_memory.reconciliation.consolidation_auto_memo import MemoEntry, MemoIndex, load_memo_index
+from fused_memory.reconciliation.consolidation_auto_memo import (
+    MemoEntry,
+    MemoIndex,
+    load_memo_index,
+)
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     AdjudicationRecord,
