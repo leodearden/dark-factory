@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -34,7 +35,9 @@ from shared.cli_invoke import AllAccountsCappedException
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.dry_run_unblock import investigation_task_name
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane import TRANSIENT_INFRA_REASON_PREFIX, MergeOutcome
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import TerminalReport, WorkflowOutcome, WorkflowState
 
@@ -202,3 +205,89 @@ class TestNoTeardown:
         assert run.report.outcome == WorkflowOutcome.BLOCKED
         assert len(_last_blocked_at_stamps(run.scheduler)) == 1
         assert len(run.dry_run_calls) == 1
+        assert run.queue.get_by_task(run.workflow.task_id) != []
+
+
+@dataclass(frozen=True)
+class MergeBlockRun:
+    report: TerminalReport
+    workflow: TaskWorkflow
+    scheduler: FakeScheduler
+    queue: EscalationQueue
+
+
+async def _run_into_merge_phase_infra_block(
+    config: OrchestratorConfig,
+    git_ops: GitOps,
+    assignment: TaskAssignment,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart_lands_first: bool,
+) -> MergeBlockRun:
+    """Run the workflow to its merge, which comes back transient-infra blocked:
+    a merge_phase=True block that goes straight to a human (escalate_to_human).
+    With *restart_lands_first*, a restart stamps the task and re-pends its row
+    while the merge is in flight."""
+    stub = AgentStub()
+    workflow, scheduler, queue = _build_workflow_with_escalation(
+        config, git_ops, assignment, stub, tmp_path, spawn_merge_worker=False,
+    )
+    tid = workflow.task_id
+    merge_queue = workflow.merge_queue
+    assert merge_queue is not None
+
+    async def merge_worker() -> None:
+        request = await merge_queue.get()
+        if restart_lands_first:
+            scheduler.blocked_write_suppressed_ids.add(tid)
+            await scheduler.set_task_status(tid, 'pending')
+        request.result.set_result(MergeOutcome(
+            'blocked', reason=f'{TRANSIENT_INFRA_REASON_PREFIX}: ENOSPC',
+        ))
+
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+    monkeypatch.setattr(
+        'orchestrator.workflow.run_scoped_verification',
+        AsyncMock(return_value=VerifyResult(
+            passed=True, test_output='OK', lint_output='',
+            type_output='', summary='All checks passed',
+        )),
+    )
+    worker = asyncio.create_task(merge_worker())
+    try:
+        report = await workflow.run()
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    return MergeBlockRun(report, workflow, scheduler, queue)
+
+
+@pytest.mark.asyncio
+class TestMergePhaseBlock:
+    async def test_files_no_escalation_against_a_restarted_row(
+        self, config, git_ops, task_assignment, tmp_path, monkeypatch,
+    ):
+        run = await _run_into_merge_phase_infra_block(
+            config, git_ops, task_assignment, tmp_path, monkeypatch,
+            restart_lands_first=True,
+        )
+
+        assert run.report.outcome == WorkflowOutcome.SOFT_CANCELLED
+        assert run.report.phase == run.workflow.machine.state == WorkflowState.CANCELLED
+        assert run.scheduler.statuses[run.workflow.task_id][-1] == 'pending'
+        assert run.queue.get_by_task(run.workflow.task_id) == []
+
+    async def test_without_a_teardown_the_block_goes_to_a_human(
+        self, config, git_ops, task_assignment, tmp_path, monkeypatch,
+    ):
+        run = await _run_into_merge_phase_infra_block(
+            config, git_ops, task_assignment, tmp_path, monkeypatch,
+            restart_lands_first=False,
+        )
+
+        assert run.report.outcome == WorkflowOutcome.BLOCKED
+        assert run.scheduler.statuses[run.workflow.task_id][-1] == 'blocked'
+        assert [
+            (e.level, e.category) for e in run.queue.get_by_task(run.workflow.task_id)
+        ] == [(1, 'infra_issue')]

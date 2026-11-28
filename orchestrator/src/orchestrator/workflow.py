@@ -18173,9 +18173,10 @@ class TaskWorkflow:
                 return _record(await self._handle_terminal_exit_on_block(
                     exc, reason, detail or reason,
                 ))
-            teardown_exit = await self._action_teardown_exit()
-            if teardown_exit is not None:
-                return _record(teardown_exit)
+        teardown_exit = await self._action_teardown_exit()
+        if teardown_exit is not None:
+            return _record(teardown_exit)
+        if not merge_phase:
             # Best-effort staleness-reference stamp (task 2557): records
             # the confirmed block transition so BriefingAssembler can
             # tell a stale persisted dry_run_proposals entry (from a

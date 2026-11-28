@@ -39,6 +39,7 @@ from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow_types import WorkflowState
 
 _TASK_ID = '50'
 _TIP = 'aaaa111122223333444455556666777788889999'
@@ -352,6 +353,7 @@ class TestReadyToMergeHappyPath:
         await _report(f, _TIP)
 
         assert f.outcome == observed
+        assert f.wf.machine.state == WorkflowState.CANCELLED
         assert f.merge_queue.qsize() == 1
         f.mark_blocked.assert_not_awaited()
 
