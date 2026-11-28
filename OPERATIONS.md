@@ -2702,8 +2702,12 @@ uv run --project orchestrator orchestrator describe-config-key <dotted.path>
 ```
 
 `<dotted.path>` is the key's YAML path, e.g. `git.spare_warm_lanes`. Matching
-is case-insensitive. The command reads the `OrchestratorConfig` schema and no
-config file, so it gives the same answer from any project's session. It exits
+is exact, as YAML loading is: `case_sensitive=False` applies only to `ORCH_*`
+env overrides. So a spelling that differs only in case is not a key (a YAML
+file that sets it has it ignored, or rejected in an `extra='forbid'` section),
+and the output names the declared spelling. The command reads the
+`OrchestratorConfig` schema and no config file, so it gives the same answer
+from any project's session. It exits
 **0** for a key or section and prints the type, accepted values, a deprecation
 flag, the description, and the reload tier: `green`, `restart`, or `mixed` for
 a section whose keys differ (describe a child key for its own tier). The tier
@@ -2711,8 +2715,10 @@ comes from `orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS`, the
 allowlist `reload_config` applies. It exits **1** when the path is not a key,
 and says what a config file setting it would get: silently ignored, rejected
 by validation (sections declared `extra='forbid'`, such as `verify_cache`), or
-data inside a field's value (e.g. `verify_env.FOO`). Up to three hints follow:
+data inside a field's value (e.g. `verify_env.FOO`). Up to four hints follow:
 
+- **keys are case-sensitive; declared as** — the name differs from a declared
+  path only in case, e.g. `VERIFY_HOST_POLICY` → `verify_host_policy`.
 - **accepted as a VALUE of** — the name is one of a field's allowed values.
   Worked example (task 5973, refiling reify #7931): a session planned around
   a `prefer_local` key that does not exist. `prefer_local` is a value of
