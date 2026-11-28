@@ -463,14 +463,23 @@ class TestConfirmUnconfirmable:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('leg', list(Leg))
-    async def test_a_signal_ended_detection_carries_its_returncode(self, tmp_path: Path, leg: Leg) -> None:
+    @pytest.mark.parametrize(
+        ('ended_by', 'returncode', 'reason'),
+        [
+            (EndedBy.SIGNAL, -9, UnconfirmableReason.DETECT_SIGNAL_ENDED),
+            (EndedBy.TIMEOUT, -15, UnconfirmableReason.DETECT_TIMED_OUT),
+        ],
+    )
+    async def test_an_unfinished_detection_carries_its_returncode(
+        self, tmp_path: Path, leg: Leg, ended_by: EndedBy, returncode: int, reason: UnconfirmableReason,
+    ) -> None:
         target = _generic(tmp_path) if leg is Leg.GENERIC else ConfirmTarget(leg, tmp_path, None)
         runner = _FakeRunner(_rerun())
-        detect = _run(('tests/t.py::test_a', 'failed'), returncode=-9, ended_by=EndedBy.SIGNAL)
+        detect = _run(('tests/t.py::test_a', 'failed'), returncode=returncode, ended_by=ended_by)
 
         outcome = await confirm(target, detect, runner)
 
-        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_SIGNAL_ENDED, '-9')
+        assert outcome == Unconfirmable(reason, str(returncode))
         assert runner.calls == []
 
     @pytest.mark.asyncio
@@ -496,13 +505,22 @@ class TestConfirmUnconfirmable:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('leg', list(Leg))
-    async def test_a_signal_ended_confirm_carries_its_returncode(self, tmp_path: Path, leg: Leg) -> None:
+    @pytest.mark.parametrize(
+        ('ended_by', 'returncode', 'reason'),
+        [
+            (EndedBy.SIGNAL, 137, UnconfirmableReason.CONFIRM_SIGNAL_ENDED),
+            (EndedBy.TIMEOUT, -15, UnconfirmableReason.CONFIRM_TIMED_OUT),
+        ],
+    )
+    async def test_an_unfinished_confirm_carries_its_returncode(
+        self, tmp_path: Path, leg: Leg, ended_by: EndedBy, returncode: int, reason: UnconfirmableReason,
+    ) -> None:
         target = _generic(tmp_path) if leg is Leg.GENERIC else ConfirmTarget(leg, tmp_path, None)
-        runner = _FakeRunner(_rerun(('tests/t.py::test_a', 'failed'), returncode=137, ended_by=EndedBy.SIGNAL))
+        runner = _FakeRunner(_rerun(('tests/t.py::test_a', 'failed'), returncode=returncode, ended_by=ended_by))
 
         outcome = await confirm(target, _run(('tests/t.py::test_a', 'failed')), runner)
 
-        assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_SIGNAL_ENDED, '137')
+        assert outcome == Unconfirmable(reason, str(returncode))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('command', ['pytest -m integration', 'make check'])
@@ -545,9 +563,11 @@ class TestConfirmUnconfirmable:
         covered = {
             UnconfirmableReason.NO_DETECT_RECORD,
             UnconfirmableReason.DETECT_SIGNAL_ENDED,
+            UnconfirmableReason.DETECT_TIMED_OUT,
             UnconfirmableReason.DETECT_RED_NAMED_NO_TEST,
             UnconfirmableReason.ID_FAILED_ROUND_TRIP,
             UnconfirmableReason.CONFIRM_SIGNAL_ENDED,
+            UnconfirmableReason.CONFIRM_TIMED_OUT,
             UnconfirmableReason.CONFIRM_EXITED_NONZERO_NAMING_NO_TEST,
             UnconfirmableReason.NUMERIC_EXIT,
             UnconfirmableReason.USAGE_TEXT,

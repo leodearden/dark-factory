@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import os
@@ -190,6 +191,10 @@ class TestRunRecordJson:
         probe = ProbeResult('outage', None, 'qdrant', 'connection refused', 1.5)
         record = RunRecord(**{**_record().__dict__, 'probe': probe, 'outcomes': {'a': 'passed'}})
         assert RunRecord.from_json(json.loads(json.dumps(record.to_json()))) == record
+
+    def test_a_timed_out_run_round_trips(self) -> None:
+        record = dataclasses.replace(_record(returncode=-15), ended_by=EndedBy.TIMEOUT.value)
+        assert RunRecord.from_json(record.to_json()) == record
 
     def test_missing_key_is_a_value_error(self) -> None:
         payload = _record().to_json()
