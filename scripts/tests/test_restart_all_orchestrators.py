@@ -1390,7 +1390,7 @@ _REWRITE_WATCH_INTERVAL_SECS = 0.02
 @contextlib.contextmanager
 def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     """Apply `rewrites` to <fleet_dir>/<unit>.json in order, each once the
-    drain gate has polled the verdict it waits for, while `_run_script` blocks.
+    drain gate has polled the verdict it waits for, while the script runs.
 
     `drain_check.py` classifies a verdict purely from the on-disk heartbeat
     JSON (scripts/drain_check.py::classify), so a single static file can
@@ -1417,9 +1417,10 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     must never fire on correct code, and the callers' ledger assertions
     report everything else. An exception on the watcher thread is collected
     and surfaced on exit, so a failed rewrite can never masquerade as a
-    passing test: as an AssertionError, or, if the with-body raised too (a
-    `subprocess.TimeoutExpired` from `_run_script`, say), as a note on that
-    exception, which is the more diagnostic of the two and stays primary.
+    passing test: as an AssertionError, or, if the with-body raised too (the
+    stall `subprocess.TimeoutExpired` from `_run_sweep_while_progressing`,
+    say), as a note on that exception, which is the more diagnostic of the
+    two and stays primary.
 
     Rewriting real heartbeat JSON, rather than shimming a fake `python3` onto
     PATH to script drain_check.py's own output, is deliberate: this module's
@@ -1612,11 +1613,12 @@ def test_a_slow_start_still_defers_before_the_drain_lands(tmp_path):
 
     BASH_ENV is sourced by bash before the script's first line, so the late
     start is charged to the run's first no-progress stretch, the same stall
-    budget real slowness is, and
-    modelling it needs no change to FAKE_SYSTEMCTL_SRC, whose verbatim mirror
-    lives in tests/scripts/test_orchestrator_watchdog.py. The budget is the
-    test above's plus the deterministic stall, so the load-dependent part of
-    the run keeps exactly that test's headroom.
+    budget real slowness is, and modelling it needs no change to
+    FAKE_SYSTEMCTL_SRC, whose verbatim mirror lives in
+    tests/scripts/test_orchestrator_watchdog.py. The stall bound is the test
+    above's plus the deterministic stall, so the first no-progress stretch
+    keeps that test's headroom after paying the stall, and every later
+    stretch, which does not pay it, has the stall's worth more.
     """
     slow_start = tmp_path / "slow-start.sh"
     slow_start.write_text(f"sleep {_SLOW_START_SECS}\n")
