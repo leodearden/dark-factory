@@ -25,7 +25,7 @@ class _Archive(BaseModel):
     retention: _Retention = Field(default_factory=_Retention)
 
 
-class _Git(BaseModel):
+class _Lanes(BaseModel):
     main_branch: str = 'main'
     spare_warm_lanes: int = 2
     lane_mode: Literal['warm', 'cold'] = 'warm'
@@ -59,14 +59,14 @@ class _Schema(BaseModel):
     stage: _Stage = _Stage.OBSERVE
     env: dict[str, str] = Field(default_factory=dict)
     old_knob: int = Field(1, deprecated=True)
-    git: _Git = Field(default_factory=_Git)
+    lanes: _Lanes = Field(default_factory=_Lanes)
     archive: _Archive = Field(default_factory=_Archive)
     quiet: _Quiet = Field(default_factory=_Quiet)
     strict: _Strict = Field(default_factory=_Strict)
     loose: _Loose = Field(default_factory=_Loose)
 
 
-_RELOADABLE = frozenset({'host_policy', 'archive.enabled', 'archive.retention', 'git.lane_mode'})
+_RELOADABLE = frozenset({'host_policy', 'archive.enabled', 'archive.retention', 'lanes.lane_mode'})
 
 
 def _describe(path: str) -> ConfigKey | NoSuchConfigKey:
@@ -114,24 +114,24 @@ class TestKeyFacts:
         assert _key('old_knob').deprecated is True
 
     def test_section_type_name_is_its_model_class(self):
-        assert _key('git').type_name == '_Git'
+        assert _key('lanes').type_name == '_Lanes'
 
 
 class TestSections:
     def test_section_lists_its_child_keys_in_declaration_order(self):
-        assert _key('git').child_keys == ('main_branch', 'spare_warm_lanes', 'lane_mode')
+        assert _key('lanes').child_keys == ('main_branch', 'spare_warm_lanes', 'lane_mode')
 
     def test_leaf_has_no_child_keys(self):
-        assert _key('git.main_branch').child_keys == ()
+        assert _key('lanes.main_branch').child_keys == ()
 
 
 class TestReloadTier:
     @pytest.mark.parametrize(
         ('path', 'tier'),
         [
-            ('git', ReloadTier.MIXED),
-            ('git.main_branch', ReloadTier.RESTART),
-            ('git.lane_mode', ReloadTier.GREEN),
+            ('lanes', ReloadTier.MIXED),
+            ('lanes.main_branch', ReloadTier.RESTART),
+            ('lanes.lane_mode', ReloadTier.GREEN),
             ('archive', ReloadTier.GREEN),
             ('archive.retention', ReloadTier.GREEN),
             ('archive.retention.max_age_days', ReloadTier.GREEN),
@@ -146,7 +146,7 @@ class TestReloadTier:
 class TestNotAKey:
     @pytest.mark.parametrize(
         'path',
-        ['no_such', 'git.bogus', 'env.FOO', '', 'git.', '.git', 'git..main_branch'],
+        ['no_such', 'lanes.bogus', 'env.FOO', '', 'lanes.', '.lanes', 'lanes..main_branch'],
     )
     def test_returns_no_such_key_carrying_the_queried_path(self, path):
         result = _describe(path)
@@ -174,28 +174,28 @@ class TestNotAKeyHints:
             ('x', ('tags',)),
             ('observe', ('stage',)),
             ('PREFER_LOCAL', ('host_policy',)),
-            ('git.prefer_local', ('host_policy',)),
+            ('lanes.prefer_local', ('host_policy',)),
         ],
     )
     def test_value_matching_sees_through_wrappers_and_case(self, path, fields):
         assert _missing(path).value_of == fields
 
     def test_a_misplaced_key_names_its_real_home(self):
-        assert _missing('spare_warm_lanes').same_name_at == ('git.spare_warm_lanes',)
+        assert _missing('spare_warm_lanes').same_name_at == ('lanes.spare_warm_lanes',)
 
     def test_a_name_with_several_homes_lists_every_one(self):
         assert _missing('enabled').same_name_at == ('archive.enabled', 'quiet.enabled')
-        assert _missing('Git.Enabled').same_name_at == ('archive.enabled', 'quiet.enabled')
+        assert _missing('Lanes.Enabled').same_name_at == ('archive.enabled', 'quiet.enabled')
 
     @pytest.mark.parametrize(
         ('path', 'parent'),
         [
-            ('git.bogus', 'git'),
-            ('GIT.bogus', 'git'),
+            ('lanes.bogus', 'lanes'),
+            ('LANES.bogus', 'lanes'),
             ('env.FOO', 'env'),
             ('archive.retention.nope', 'archive.retention'),
             ('archive.retention.max_age_days.deeper', 'archive.retention.max_age_days'),
-            ('git..main_branch', 'git'),
+            ('lanes..main_branch', 'lanes'),
         ],
     )
     def test_nearest_parent_is_the_longest_prefix_that_resolves(self, path, parent):
@@ -211,12 +211,12 @@ class TestWhatSettingAnUndeclaredNameDoes:
         ('path', 'if_set'),
         [
             ('totally_absent', IfSet.IGNORED),
-            ('git.bogus', IfSet.IGNORED),
-            ('git.bogus.deeper', IfSet.IGNORED),
+            ('lanes.bogus', IfSet.IGNORED),
+            ('lanes.bogus.deeper', IfSet.IGNORED),
             ('strict.bogus', IfSet.REJECTED),
             ('loose.bogus', IfSet.KEPT_AS_EXTRA),
             ('env.FOO', IfSet.INSIDE_A_VALUE),
-            ('git.main_branch.x', IfSet.INSIDE_A_VALUE),
+            ('lanes.main_branch.x', IfSet.INSIDE_A_VALUE),
         ],
     )
     def test_follows_the_extra_policy_of_the_model_that_would_hold_it(self, path, if_set):
@@ -239,7 +239,7 @@ class TestRendering:
         assert 'How many tasks run at once.' in rendered
 
     def test_a_mixed_section_lists_its_children(self):
-        rendered = _rendered('git')
+        rendered = _rendered('lanes')
         for fact in ('mixed', 'main_branch', 'spare_warm_lanes', 'lane_mode'):
             assert fact in rendered
 
@@ -253,11 +253,11 @@ class TestRendering:
         assert 'host_policy' in rendered
 
     def test_a_misplaced_key_names_its_real_home(self):
-        assert 'git.spare_warm_lanes' in _rendered('spare_warm_lanes')
+        assert 'lanes.spare_warm_lanes' in _rendered('spare_warm_lanes')
 
     def test_a_typo_under_a_section_names_the_section(self):
-        hint_lines = _rendered('git.bogus').splitlines()[1:]
-        assert any('git' in line for line in hint_lines)
+        hint_lines = _rendered('lanes.bogus').splitlines()[1:]
+        assert any('lanes' in line for line in hint_lines)
 
     def test_a_wholly_absent_name_is_one_statement_with_no_hints(self):
         lines = _rendered('totally_absent').strip().splitlines()
