@@ -832,7 +832,7 @@ class TestStateMachineLegalityAndConsistency:
 
         report = await workflow.run()
 
-        assert report.outcome == WorkflowOutcome.BLOCKED
+        assert report.outcome == WorkflowOutcome.SOFT_CANCELLED
         assert scheduler.statuses[tid][-1] == 'pending'
         assert _exit_contract_records(caplog, 'violation') == []
         assert _exit_contract_events(event_store) == []
