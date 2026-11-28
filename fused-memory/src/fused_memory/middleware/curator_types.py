@@ -42,7 +42,7 @@ class CuratorFailureError(RuntimeError):
     which files an L1 escalation, and decides the candidate.
 
     Attaches ``timed_out``, ``duration_ms``, ``subtype``, ``schema_tool_denied``,
-    and ``cost_usd`` from the underlying ``AgentResult`` so
+    ``cost_usd`` and ``output`` from the underlying ``AgentResult`` so
     :class:`CuratorEscalator` can surface them in the L1 escalation detail
     without the ``AgentResult`` leaking outside
     :meth:`TaskCurator._invoke_curator`, whose failures
@@ -74,6 +74,7 @@ class CuratorFailureError(RuntimeError):
         cost_usd: float | None = None,
         transcript_turns: int | None = None,
         tools_used: tuple[str, ...] | None = None,
+        output: str = '',
     ) -> None:
         super().__init__(message)
         self.timed_out = timed_out
@@ -86,6 +87,7 @@ class CuratorFailureError(RuntimeError):
         self.cost_usd = cost_usd
         self.transcript_turns = transcript_turns
         self.tools_used = tools_used
+        self.output = output
 
 
 _EXCEPTION_SUMMARY_MAX_CHARS = 120

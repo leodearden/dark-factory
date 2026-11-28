@@ -73,6 +73,7 @@ from shared.config_dir import (
     sweep_stale_pid_dirs,
     sweep_stale_pid_dirs_once,
 )
+from shared.invocation_outcome import scrub_credentials
 from shared.locking import files_to_modules
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.prompt_artifact import PromptArtifactStore, PromptSpec, default_artifacts_root
@@ -691,6 +692,7 @@ def _failure_error(
         cost_usd=agent_result.cost_usd,
         transcript_turns=agent_result.transcript_turns,
         tools_used=evidence.other_tool_uses if evidence else None,
+        output=agent_result.output,
     )
 
 
@@ -3331,14 +3333,24 @@ def _deferred_each(
     ]
 
 
+_FAILURE_DETAIL_OUTPUT_CHARS = 200
+
+
 def _failure_detail(exc: Exception) -> str:
     """How a failed curator call is named in a log line and a deferral's error.
 
-    A ``CuratorFailureError``'s message leads with up to 200 characters of the
-    call's output, which would push its subtype past ``exception_summary``'s cut.
+    A ``CuratorFailureError``'s message leads with the call's output, which
+    would push its subtype past ``exception_summary``'s cut. So the subtype
+    comes first here, then the head of the output, which is where a failure
+    with no informative subtype (an API error, an over-long prompt) says what
+    went wrong. Credentials are masked before the head is cut.
     """
     if isinstance(exc, CuratorFailureError):
-        return f'{type(exc).__name__}: subtype={exc.subtype!r} timed_out={exc.timed_out}'
+        output_head = scrub_credentials(exc.output)[:_FAILURE_DETAIL_OUTPUT_CHARS]
+        return (
+            f'{type(exc).__name__}: subtype={exc.subtype!r} timed_out={exc.timed_out} '
+            f'output={output_head!r}'
+        )
     return exception_summary(exc)
 
 

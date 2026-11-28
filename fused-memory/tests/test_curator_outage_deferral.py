@@ -51,6 +51,13 @@ def _max_turns() -> AgentResult:
     )
 
 
+def _failed_call(*, output: str) -> AgentResult:
+    return AgentResult(
+        success=False, output=output, subtype='',
+        timed_out=False, turns=1, cost_usd=0.01, duration_ms=2_000,
+    )
+
+
 def _combine_into_42() -> AgentResult:
     return agent_result({
         'action': 'combine',
@@ -117,8 +124,33 @@ class TestCurateDefersOnCuratorOutage:
         assert first.defer_error is not None
         assert first.defer_error.startswith('CuratorFailureError')
         assert "subtype='error_max_turns'" in first.defer_error
+        assert "output='partial'" in first.defer_error
         assert escalator.report_failure.await_args_list[0].kwargs['zero_output_timeout'] is False
         assert invoke.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_failure_with_no_subtype_keeps_the_head_of_its_output(self):
+        overloaded = _failed_call(output='API Error: 529 {"type":"overloaded_error"}')
+        curator = _curator(AsyncMock(return_value=overloaded), escalator_double())
+
+        decision = await _curate(curator, prepared('T'))
+
+        assert decision.defer_reason is DeferReason.LLM_FAILED
+        assert decision.defer_error == (
+            'CuratorFailureError: subtype=None timed_out=False '
+            """output='API Error: 529 {"type":"overloaded_error"}'"""
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_key_straddling_the_output_head_is_masked_in_the_deferral_error(self):
+        leaky = _failed_call(output='x' * 190 + ' sk-ant-api03-SECRETSECRETSECRET')
+        curator = _curator(AsyncMock(return_value=leaky), escalator_double())
+
+        decision = await _curate(curator, prepared('T'))
+
+        assert decision.defer_error is not None
+        assert 'output=' in decision.defer_error
+        assert 'sk-ant' not in decision.defer_error
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
