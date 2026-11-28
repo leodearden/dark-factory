@@ -6,6 +6,8 @@ task-row dicts in, structured enums out.  No queue, no scheduler, no harness.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -13,7 +15,7 @@ from escalation.classify import (
     DONE_STEP_COMMIT_SUGGESTED_ACTION,
     SCOPE_DIVERGENCE_SUGGESTED_ACTION,
 )
-from escalation.models import Escalation
+from escalation.models import Escalation, cascade_resolved_by
 from escalation.queue import index_pending_l2_parents
 
 from orchestrator.escalation_moot import (
@@ -327,3 +329,149 @@ class TestJudgeEligibility:
         )
 
         assert verdict == (Verdict.HOLD, MootReason.DEFERRED_TO_PARENT)
+
+
+def _member(esc_id: str, task_id: str, **overrides: Any) -> Escalation:
+    return _record(id=esc_id, task_id=task_id, **overrides)
+
+
+def _cluster(
+    members: list[Escalation | tuple[str, None]],
+    subjects: Mapping[str, SubjectState],
+    *,
+    l2: Escalation | None = None,
+) -> tuple[Escalation, MootEvidence]:
+    ids = [m[0] if isinstance(m, tuple) else m.id for m in members]
+    parent = l2 if l2 is not None else _record(
+        id='esc-T1-9', task_id='T1', level=2, members=ids,
+    )
+    by_id = {
+        (m[0] if isinstance(m, tuple) else m.id): (None if isinstance(m, tuple) else m)
+        for m in members
+    }
+    pending = [parent, *(m for m in by_id.values() if m is not None)]
+    evidence = MootEvidence(
+        subjects=dict(subjects),
+        members=by_id,
+        pending_parents=index_pending_l2_parents(pending),
+        successor_owned=frozenset(),
+    )
+    return parent, evidence
+
+
+class TestJudgeAClusterMemberByMember:
+    def test_a_member_on_a_live_task_keeps_the_cluster_open(self):
+        l2, evidence = _cluster(
+            [_member('m1', 'T1'), _member('m2', 'T2')],
+            {'T1': SubjectState.DONE, 'T2': SubjectState.LIVE},
+        )
+
+        result = judge(l2, evidence, ALLOWLIST)
+
+        assert (result.verdict, result.reason) == (Verdict.FLAG, MootReason.MEMBER_NOT_MOOT)
+        assert result.blocking_members == ('m2',)
+
+    def test_a_cluster_whose_every_member_is_moot_closes(self):
+        l2, evidence = _cluster(
+            [_member('m1', 'T1'), _member('m2', 'T2', category='stranded_blocked')],
+            {'T1': SubjectState.DONE, 'T2': SubjectState.CANCELLED},
+        )
+
+        assert _verdict(l2, evidence) == (Verdict.CLOSE, MootReason.TERMINAL_SUBJECT)
+
+    def test_an_uncovered_member_keeps_the_cluster_open(self):
+        l2, evidence = _cluster(
+            [_member('m1', 'T1'), _member('m2', 'T1', category='infra_issue')],
+            {'T1': SubjectState.DONE},
+        )
+
+        result = judge(l2, evidence, ALLOWLIST)
+
+        assert (result.verdict, result.reason) == (Verdict.FLAG, MootReason.MEMBER_NOT_MOOT)
+        assert result.blocking_members == ('m2',)
+
+    def test_an_unreadable_member_keeps_the_cluster_open(self):
+        l2, evidence = _cluster(
+            [_member('m1', 'T1'), ('m2', None)], {'T1': SubjectState.DONE},
+        )
+
+        result = judge(l2, evidence, ALLOWLIST)
+
+        assert (result.verdict, result.reason) == (Verdict.FLAG, MootReason.MEMBER_UNREADABLE)
+        assert result.blocking_members == ('m2',)
+
+    @pytest.mark.parametrize('status', ['resolved', 'dismissed'])
+    def test_a_closed_member_holds_nothing(self, status):
+        closed = _member('m2', 'T2', status=status, resolved_by='interactive')
+        l2, evidence = _cluster(
+            [_member('m1', 'T1'), closed],
+            {'T1': SubjectState.DONE, 'T2': SubjectState.LIVE},
+        )
+
+        assert _verdict(l2, evidence) == (Verdict.CLOSE, MootReason.TERMINAL_SUBJECT)
+
+    def test_a_ruling_on_the_l2_covers_its_info_members(self):
+        info = {'category': 'design_concern', 'severity': 'info'}
+        l2 = _record(
+            id='esc-T1-9', task_id='T1', level=2, members=['m1', 'm2'],
+            amendments=[_amendment('interactive')], **info,
+        )
+        l2, evidence = _cluster(
+            [_member('m1', 'T1', **info), _member('m2', 'T2', **info)],
+            {'T1': SubjectState.DONE, 'T2': SubjectState.CANCELLED},
+            l2=l2,
+        )
+
+        assert _verdict(l2, evidence) == (Verdict.CLOSE, MootReason.TERMINAL_SUBJECT)
+
+
+class TestJudgeACoParentOrphan:
+    @staticmethod
+    def _orphan(*, category: str, resolved_by: str) -> tuple[Escalation, MootEvidence]:
+        member = _member(
+            'esc-3713-9', '3713', status='dismissed', resolved_by=resolved_by,
+        )
+        l2 = _record(
+            id='esc-3713-12', task_id='3713', level=2, category=category,
+            members=['esc-3713-9'],
+        )
+        return _cluster([member], {}, l2=l2)
+
+    @pytest.mark.parametrize('state', [SubjectState.LIVE, SubjectState.DONE, None])
+    @pytest.mark.parametrize('category', ['design_concern', 'task_failure'])
+    def test_an_l2_whose_members_a_sibling_closed_is_closed(self, state, category):
+        l2, evidence = self._orphan(
+            category=category, resolved_by=cascade_resolved_by('esc-3713-10'),
+        )
+        if state is not None:
+            evidence = replace(evidence, subjects={'3713': state})
+
+        assert _verdict(l2, evidence) == (Verdict.CLOSE, MootReason.COPARENT_ORPHAN)
+
+    @pytest.mark.parametrize(
+        'resolved_by', ['interactive', cascade_resolved_by('esc-3713-12')],
+        ids=['direct', 'own-cascade'],
+    )
+    def test_members_closed_otherwise_fall_through_to_the_subject_rules(
+        self, resolved_by,
+    ):
+        l2, evidence = self._orphan(category='design_concern', resolved_by=resolved_by)
+        live = replace(evidence, subjects={'3713': SubjectState.LIVE})
+
+        assert _verdict(l2, live) == (Verdict.HOLD, MootReason.SUBJECT_LIVE)
+
+    def test_one_pending_member_means_no_orphan(self):
+        closed = _member(
+            'm1', 'T1', status='dismissed', resolved_by=cascade_resolved_by('esc-x'),
+        )
+        l2, evidence = _cluster(
+            [closed, _member('m2', 'T2')], {'T1': SubjectState.LIVE, 'T2': SubjectState.LIVE},
+        )
+
+        assert _verdict(l2, evidence) == (Verdict.HOLD, MootReason.SUBJECT_LIVE)
+
+    def test_an_l2_with_no_members_is_never_an_orphan(self):
+        l2 = _record(id='esc-T1-9', task_id='T1', level=2, category='design_concern')
+        _, evidence = _cluster([], {'T1': SubjectState.LIVE}, l2=l2)
+
+        assert _verdict(l2, evidence) == (Verdict.HOLD, MootReason.SUBJECT_LIVE)
