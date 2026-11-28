@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import MappingProxyType
 
 import pytest
 from pydantic import ValidationError
 
+from shared.defects import (
+    DEFECTS_METADATA_KEY,
+    Declare,
+    DefectOrigin,
+    mint_followup_ref,
+    mint_human_ref,
+)
 from shared.followup_items import (
+    BUNDLE_MINTED_DEFECT_ORIGIN,
     FOLLOWUP_ITEMS_METADATA_KEY,
     FOLLOWUP_ITEMS_REFUSED_ERROR,
     MAX_FOLLOWUP_ITEMS,
@@ -469,6 +479,91 @@ class TestWithDerivedBundleKeys:
         assert isinstance(raw, list)
         assert all(isinstance(element, dict) and isinstance(element['files'], list) for element in raw)
         assert json.loads(json.dumps(output)) == output
+
+
+def _defect_entry(**overrides: object) -> dict[str, object]:
+    return {
+        'origin': DefectOrigin.AGENT_FOLLOWUP.value,
+        'summary': 'the retry loop swallows the timeout',
+        'declared_at': '2026-11-28T09:30:00Z',
+        'declared_by': 'claude-task-101-implementer',
+        'status': 'open',
+        **overrides,
+    }
+
+
+def _defect_bundle(*entries: object, **top: object) -> dict[str, object]:
+    return _bundle(
+        _raw('one', 'pkg/a.py'),
+        _raw('two', 'pkg/b.py'),
+        spawned_from='101',
+        **{DEFECTS_METADATA_KEY: list(entries) if entries else [_defect_entry()], **top},
+    )
+
+
+def _defects(output: dict[str, object]) -> list[object]:
+    entries = output[DEFECTS_METADATA_KEY]
+    assert isinstance(entries, list)
+    return entries
+
+
+class TestBundleDefectRef:
+    def test_the_minting_origin_is_agent_followup(self) -> None:
+        assert BUNDLE_MINTED_DEFECT_ORIGIN is DefectOrigin.AGENT_FOLLOWUP
+
+    def test_an_unreffed_followup_entry_gets_the_bundle_ref(self) -> None:
+        output = with_derived_bundle_keys(_defect_bundle())
+        suggestion_hash = output['suggestion_hash']
+        assert isinstance(suggestion_hash, str)
+
+        (entry,) = _defects(output)
+        assert isinstance(entry, dict)
+        assert entry['ref'] == mint_followup_ref(101, suggestion_hash)
+        Declare.model_validate({'declaration': entry})
+
+    def test_a_caller_sent_ref_is_overwritten(self) -> None:
+        forged = mint_followup_ref(9, 'forged')
+        honest = with_derived_bundle_keys(_defect_bundle())
+        output = with_derived_bundle_keys(_defect_bundle(_defect_entry(ref=forged)))
+        assert _defects(output) == _defects(honest)
+
+    def test_an_entry_of_another_origin_is_left_as_sent(self) -> None:
+        human = _defect_entry(
+            origin=DefectOrigin.HUMAN.value,
+            ref=mint_human_ref(datetime(2026, 11, 28, 9, 30, tzinfo=UTC), 'a human report'),
+        )
+        output = with_derived_bundle_keys(_defect_bundle(_defect_entry(), human))
+        assert _defects(output)[1] == human
+
+    def test_metadata_without_items_keeps_its_defects_as_sent(self) -> None:
+        entries = [_defect_entry(ref=mint_followup_ref(101, 'steward-hash'))]
+        metadata = {'source': 'steward', 'spawned_from': '101', 'suggestion_hash': 'steward-hash',
+                    DEFECTS_METADATA_KEY: entries}
+        assert with_derived_bundle_keys(metadata)[DEFECTS_METADATA_KEY] == entries
+
+    @pytest.mark.parametrize('spawned_from', [None, 'abc', '0'])
+    def test_a_bundle_without_a_task_parent_leaves_the_entries_as_sent(
+        self, spawned_from: object,
+    ) -> None:
+        metadata = _defect_bundle()
+        if spawned_from is None:
+            metadata.pop('spawned_from')
+        else:
+            metadata['spawned_from'] = spawned_from
+        assert with_derived_bundle_keys(metadata)[DEFECTS_METADATA_KEY] == [_defect_entry()]
+
+    def test_a_non_dict_element_is_left_as_sent(self) -> None:
+        output = with_derived_bundle_keys(_defect_bundle('not-an-entry', _defect_entry()))
+        entries = _defects(output)
+        assert entries[0] == 'not-an-entry'
+        assert isinstance(entries[1], dict)
+        assert 'ref' in entries[1]
+
+    def test_the_input_is_not_mutated(self) -> None:
+        metadata = _defect_bundle()
+        snapshot = copy.deepcopy(metadata)
+        with_derived_bundle_keys(metadata)
+        assert metadata == snapshot
 
 
 def _refusal(metadata: dict[str, object]) -> FollowupBundleInvalid:
