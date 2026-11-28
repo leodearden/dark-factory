@@ -33,8 +33,11 @@ before B's verdict is spent or adopted:
   blocked, and the rebased head still lands (task 8525);
 * under a docs-only move of main the rebased head clears on the docs checks,
   inline, and lands; its pre-rebase commit is then released, so the successor
-  stacked on it keeps its verify and lands through its own docs-class gate
-  (task 6661). A non-docs move still re-anchors the successor.
+  stacked on it keeps a passing verify, even one that finished during the docs
+  check, and lands through its own docs-class gate; consecutive docs gates
+  keep it too (task 6661). The successor's verdict is still not adopted when
+  the move is not docs-only, when a later gate clears another way, when the
+  head never lands, or when the verdict is red.
 
 Each scene runs a real lane over a real tmp repo and observes only request
 outcomes, the injected verifier and the injected event store.
@@ -42,8 +45,10 @@ outcomes, the injected verifier and the injected event store.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import dataclasses
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +65,7 @@ from _merge_lane_fakes import (
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _narrow_gate_fixtures import REGISTERED_MODULE, NarrowGateRecorder, scene_config_with_registry
 from _orch_helpers import wait_responsive
+from _verify_result_doubles import real_verify_result
 from test_merge_queue_concurrent_verify import (
     _gated_runner,
     _inject_two_host_allocator,
@@ -257,12 +263,12 @@ async def _land_foreign_commit(repo: Path, note: str = 'landed elsewhere') -> No
     await _git_until_it_takes(repo, 'commit', '-m', f'Foreign landing: {note}')
 
 
-async def _land_docs_commit(repo: Path) -> None:
-    """Move main by a docs-only commit, staging only that file, as :func:`_land_foreign_commit` does."""
+async def _land_docs_commit(repo: Path, note: str = 'note') -> None:
+    """Move main by a docs-only commit of docs/<note>.md, staging only that file, as :func:`_land_foreign_commit` does."""
     (repo / 'docs').mkdir(exist_ok=True)
-    (repo / 'docs' / 'note.md').write_text('a docs-only move of main\n')
-    await _git_until_it_takes(repo, 'add', 'docs/note.md')
-    await _git_until_it_takes(repo, 'commit', '-m', 'Docs-only landing')
+    (repo / 'docs' / f'{note}.md').write_text('a docs-only move of main\n')
+    await _git_until_it_takes(repo, 'add', f'docs/{note}.md')
+    await _git_until_it_takes(repo, 'commit', '-m', f'Docs-only landing: {note}')
 
 
 def _events(store: _LateArrivalFakeEventStore, kind: EventType, task_id: str) -> list[dict]:
@@ -861,6 +867,169 @@ class TestRebasedHeadWithNoWorktreeIsRequeued:
 _DOCS_GATE = NarrowMergeGateConfig(enabled=True, reverify_docs_delta=True, docs_paths=['docs/**', '*.md'])
 
 
+class _PerTaskScriptsVerifier(_BaseRecordingVerifier):
+    """Each verify of a task follows the next of that task's scripts while any remain, then the default."""
+
+    def __init__(self, default: VerifyScript, per_task: dict[str, list[VerifyScript]]) -> None:
+        super().__init__(default)
+        self._per_task = {task_id: collections.deque(scripts) for task_id, scripts in per_task.items()}
+
+    def next_script(self, task_id: str | None) -> VerifyScript:
+        scripts = self._per_task.get(task_id or '')
+        return scripts.popleft() if scripts else super().next_script(task_id)
+
+
+@dataclasses.dataclass
+class _Pause:
+    """A hook that holds the verify it runs in until released, saying when it is entered."""
+
+    entered: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    release: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+    async def __call__(self) -> None:
+        self.entered.set()
+        await self.release.wait()
+
+
+GateCheckHook = Callable[[], Awaitable[None]]
+
+
+def _red_first_or_gated_remote(release: asyncio.Event, entered: asyncio.Event, *, red_first: bool) -> Any:
+    """B's remote, held until *release*; its first verdict is red when *red_first*, every other one green."""
+    remote = _gated_runner(release, entered, passed=True, name='remote-dd')
+    gated = remote.run_merge_verify.side_effect
+    calls = 0
+
+    async def scripted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        first = calls == 1
+        result = await gated(*args, **kwargs)
+        return real_verify_result(False) if first and red_first else result
+
+    remote.run_merge_verify.side_effect = scripted
+    return remote
+
+
+@dataclasses.dataclass
+class _DocsScene:
+    """A verifying on local and B on the gated remote, stacked on A's pre-rebase commit ``a_pre``."""
+
+    lane: MergeLane
+    git_ops: GitOps
+    store: _LateArrivalFakeEventStore
+    recorder: NarrowGateRecorder
+    remote: Any
+    head_gate: asyncio.Event
+    b_release: asyncio.Event
+    req_a: MergeRequest
+    req_b: MergeRequest
+    a_pre: str
+
+    def gate_reasons(self, task_id: str) -> list[str]:
+        return [row['reason'] for row in _events(self.store, EventType.merge_reverify_gate, task_id)]
+
+    def landings(self) -> list[str]:
+        return [
+            e['task_id'] for e in self.store.events
+            if e['type'] is EventType.merge_attempt and e['data'].get('outcome') == 'done'
+        ]
+
+    def b_voids(self) -> list[dict]:
+        """B's verdicts thrown away at a void point: voided, or discarded to re-anchor."""
+        return [
+            *_events(self.store, EventType.verdict_voided, 'dd-b'),
+            *[
+                data for data in _events(self.store, EventType.speculative_discard, 'dd-b')
+                if data.get('reason') == 'gate_reanchor'
+            ],
+        ]
+
+    async def b_kept_its_verdict_on_a_pre(self) -> bool:
+        """Whether B's verdict on the tree first built on a_pre was adopted: B's CAS gate re-checked that tree."""
+        first = _events(self.store, EventType.merge_verify, 'dd-b')[0]['merge_sha']
+        assert await _first_parent(self.git_ops.project_root, first) == self.a_pre
+        return first in [row['verified_merge_sha'] for row in _events(self.store, EventType.merge_reverify_gate, 'dd-b')]
+
+    async def until_b_has_a_verdict(self) -> None:
+        await _until(
+            lambda: bool(_events(self.store, EventType.merge_verify, 'dd-b')),
+            what="B's verdict on a_pre",
+        )
+
+    async def invariants(self) -> list[str]:
+        return self.lane.two_layer_invariants(await self.git_ops.get_main_sha())
+
+
+@contextlib.asynccontextmanager
+async def _docs_scene(
+    git_ops: GitOps, config: OrchestratorConfig, *,
+    a_gate_checks: Sequence[GateCheckHook] = (), b_red_first: bool = False,
+) -> AsyncIterator[_DocsScene]:
+    """The lane with A verifying, gated, and B verifying on the gated remote, stacked on a_pre.
+
+    A's k-th verify after its first runs the k-th of *a_gate_checks* before its docs checks.
+    """
+    recorder = NarrowGateRecorder()
+    head_gate = asyncio.Event()
+    b_release = asyncio.Event()
+    b_entered = asyncio.Event()
+
+    def hooked(hook: GateCheckHook) -> VerifyScript:
+        async def check(*args: Any, **options: Any) -> Any:
+            await hook()
+            return await recorder(*args, **options)
+        return delegates_to(check)
+
+    verifier = _PerTaskScriptsVerifier(delegates_to(recorder), per_task={'dd-a': [
+        VerifyScript(result=passes().result, release=head_gate, delegate=recorder),
+        *(hooked(hook) for hook in a_gate_checks),
+    ]})
+    store = _LateArrivalFakeEventStore()
+    remote = _red_first_or_gated_remote(b_release, b_entered, red_first=b_red_first)
+    async with _running_lane(git_ops, verifier=verifier, event_store=store) as (lane, queue):
+        try:
+            _inject_two_host_allocator(lane, remote)
+            req_a = await _submitted(git_ops, config, 'dd-a')
+            req_b = await _submitted(git_ops, config, 'dd-b')
+            await queue.put(req_a)
+            await queue.put(req_b)
+            await asyncio.wait_for(verifier.await_entry(1), timeout=_SETTLE_TIMEOUT)
+            await wait_responsive(b_entered.wait(), label='B to enter its remote verify')
+            yield _DocsScene(
+                lane=lane, git_ops=git_ops, store=store, recorder=recorder, remote=remote,
+                head_gate=head_gate, b_release=b_release, req_a=req_a, req_b=req_b,
+                a_pre=await _stacked_base(store, 'dd-b'),
+            )
+        finally:
+            head_gate.set()
+            b_release.set()
+            for hook in a_gate_checks:
+                if isinstance(hook, _Pause):
+                    hook.release.set()
+
+
+async def _land_empty_commit(repo: Path) -> None:
+    """Move main by a commit that changes no tree, as a history-only landing does."""
+    await _git_until_it_takes(repo, 'commit', '--allow-empty', '-m', 'An empty landing')
+
+
+async def _land_rebased_a_then_b(scene: _DocsScene) -> tuple[MergeOutcome, list[str]]:
+    """Release A, see it land rebased, then release B: B's outcome and the invariants after it."""
+    scene.head_gate.set()
+    await _assert_landed_rebased(scene.store, scene.req_a, scene.a_pre)
+    scene.b_release.set()
+    outcome_b = await wait_responsive(scene.req_b.result, label='dd-b outcome')
+    return outcome_b, await scene.invariants()
+
+
+def _docs_checks(scene: _DocsScene) -> list[tuple[str, ...]]:
+    return [
+        d.changed_paths for d in scene.recorder.decisions
+        if d is not None and d.resolution is MergeGateResolution.DOCS
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
 class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
@@ -877,93 +1046,54 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(repo))
         return repo
 
-    @pytest.fixture
-    def config(self, git_repo: Path, git_config: GitConfig, tmp_path: Path) -> OrchestratorConfig:
+    @staticmethod
+    def _config(git_repo: Path, git_config: GitConfig, tmp_path: Path, **fields: Any) -> OrchestratorConfig:
         config = scene_config_with_registry(
             tmp_path / 'dark-factory-orchestrator.yaml', git_repo, git_config,
             merge_deep=MergeDeepConfig(chain_cap=0), merge_verify_breadth='full', narrow_merge_gate=_DOCS_GATE,
+            **fields,
         )
         # The autouse isolation pins DF's own yaml; this scene's values must be the ones it set.
         assert (config.merge_deep.chain_cap, config.merge_verify_breadth, config.narrow_merge_gate) == (
             0, 'full', _DOCS_GATE,
         )
+        assert all(getattr(config, key) == value for key, value in fields.items())
         return config
 
-    async def _stage(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, *, docs_only: bool,
-    ) -> dict[str, Any]:
-        """A verifying on local and B on the gated remote, stacked on a_pre; then main moves and A is released."""
-        recorder = NarrowGateRecorder()
-        head_gate = asyncio.Event()
-        b_release = asyncio.Event()
-        b_entered = asyncio.Event()
-        verifier = _BaseRecordingVerifier(delegates_to(recorder), scripts={
-            'dd-a': VerifyScript(result=passes().result, release=head_gate, delegate=recorder),
-        })
-        store = _LateArrivalFakeEventStore()
-        remote = _gated_runner(b_release, b_entered, passed=True, name='remote-dd')
-        async with _running_lane(git_ops, verifier=verifier, event_store=store) as (lane, queue):
-            try:
-                _inject_two_host_allocator(lane, remote)
-                req_a = await _submitted(git_ops, config, 'dd-a')
-                req_b = await _submitted(git_ops, config, 'dd-b')
-                await queue.put(req_a)
-                await queue.put(req_b)
-                await asyncio.wait_for(verifier.await_entry(1), timeout=_SETTLE_TIMEOUT)
-                await wait_responsive(b_entered.wait(), label='B to enter its remote verify')
-                a_pre = await _stacked_base(store, 'dd-b')
-
-                await (_land_docs_commit(git_repo) if docs_only else _land_foreign_commit(git_repo))
-                head_gate.set()
-                outcome_a = await _assert_landed_rebased(store, req_a, a_pre)
-            finally:
-                b_release.set()
-            outcome_b = await wait_responsive(req_b.result, label='dd-b outcome')
-            invariants = lane.two_layer_invariants(await git_ops.get_main_sha())
-        return {
-            'store': store, 'remote': remote, 'recorder': recorder, 'a_pre': a_pre,
-            'outcome_a': outcome_a, 'outcome_b': outcome_b, 'invariants': invariants,
-        }
+    @pytest.fixture
+    def config(self, git_repo: Path, git_config: GitConfig, tmp_path: Path) -> OrchestratorConfig:
+        return self._config(git_repo, git_config, tmp_path)
 
     async def test_a_docs_only_move_keeps_the_successors_verify_and_lands_both(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
-        staged = await self._stage(git_ops, config, git_repo, docs_only=True)
-        store = staged['store']
+        async with _docs_scene(git_ops, config) as scene:
+            await _land_docs_commit(git_repo)
+            outcome_b, invariants = await _land_rebased_a_then_b(scene)
+        store = scene.store
 
         [a_gate] = _events(store, EventType.merge_reverify_gate, 'dd-a')
         assert (a_gate['reason'], a_gate['full_gate']) == ('docs_delta', False), a_gate
         assert _events(store, EventType.merge_verify_cancelled, 'dd-b') == []
-        assert _events(store, EventType.verdict_voided, 'dd-b') == []
-        assert [
-            data for data in _events(store, EventType.speculative_discard, 'dd-b')
-            if data.get('reason') == 'gate_reanchor'
-        ] == []
+        assert scene.b_voids() == []
 
-        assert staged['outcome_b'].status == 'done', staged['outcome_b']
-        assert staged['remote'].run_merge_verify.await_count == 1
-        b_verified = _events(store, EventType.merge_verify, 'dd-b')[0]['merge_sha']
-        assert await _first_parent(git_repo, b_verified) == staged['a_pre']
+        assert outcome_b.status == 'done', outcome_b
+        assert scene.remote.run_merge_verify.await_count == 1
+        assert await scene.b_kept_its_verdict_on_a_pre()
         [b_gate] = _events(store, EventType.merge_reverify_gate, 'dd-b')
-        assert (b_gate['reason'], b_gate['verified_merge_sha']) == ('docs_delta', b_verified), b_gate
+        assert b_gate['reason'] == 'docs_delta', b_gate
         assert b_gate['docs_commands'], b_gate
-        docs_checks = [
-            d for d in staged['recorder'].decisions if d is not None and d.resolution is MergeGateResolution.DOCS
-        ]
-        assert [d.changed_paths for d in docs_checks] == [('docs/note.md',), ('docs/note.md',)]
-
-        landings = [
-            e['task_id'] for e in store.events
-            if e['type'] is EventType.merge_attempt and e['data'].get('outcome') == 'done'
-        ]
-        assert landings == ['dd-a', 'dd-b'], landings
-        assert staged['invariants'] == []
+        assert _docs_checks(scene) == [('docs/note.md',), ('docs/note.md',)]
+        assert scene.landings() == ['dd-a', 'dd-b']
+        assert invariants == []
 
     async def test_a_non_docs_move_still_reanchors_the_successor(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
-        staged = await self._stage(git_ops, config, git_repo, docs_only=False)
-        store = staged['store']
+        async with _docs_scene(git_ops, config) as scene:
+            await _land_foreign_commit(git_repo)
+            outcome_b, invariants = await _land_rebased_a_then_b(scene)
+        store = scene.store
 
         [a_gate] = _events(store, EventType.merge_reverify_gate, 'dd-a')
         assert (a_gate['reason'], a_gate['docs_miss']) == (
@@ -972,5 +1102,119 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
         assert [d['cause'] for d in _events(store, EventType.merge_verify_cancelled, 'dd-b')] == [
             'gate_reanchor',
         ]
-        assert staged['outcome_b'].status == 'done', staged['outcome_b']
-        assert staged['invariants'] == []
+        assert outcome_b.status == 'done', outcome_b
+        assert invariants == []
+
+    async def test_a_red_successor_on_a_released_base_is_still_voided_and_re_merged(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ) -> None:
+        """Nothing re-checks a red on a released base, and the docs move may have cured it."""
+        async with _docs_scene(git_ops, config, b_red_first=True) as scene:
+            await _land_docs_commit(git_repo)
+            outcome_b, invariants = await _land_rebased_a_then_b(scene)
+
+        assert scene.gate_reasons('dd-a') == ['docs_delta']
+        [void] = scene.b_voids()
+        assert (void['dead_link'], void['point'], void['killer']) == (
+            scene.a_pre, 'adoption', {'site': 'gate_rebased', 'task_id': 'dd-a'},
+        ), void
+        assert outcome_b.status == 'done', outcome_b
+        assert not await scene.b_kept_its_verdict_on_a_pre()
+        assert scene.landings() == ['dd-a', 'dd-b']
+        assert invariants == []
+
+    async def test_a_head_that_clears_the_docs_gate_but_never_lands_leaves_the_successor_voided(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ) -> None:
+        """The release waits for the landing: an unlanded head must not let B carry its commits to main.
+
+        B's verdict on a_pre is in hand when A, cancelled during its docs check, leaves the lane
+        after that check cleared it.
+        """
+        docs_check = _Pause()
+        async with _docs_scene(git_ops, config, a_gate_checks=[docs_check]) as scene:
+            await _land_docs_commit(git_repo)
+            scene.head_gate.set()
+            await wait_responsive(docs_check.entered.wait(), label="A's docs check")
+            scene.b_release.set()
+            await scene.until_b_has_a_verdict()
+            scene.req_a.result.cancel()
+            docs_check.release.set()
+            outcome_b = await wait_responsive(scene.req_b.result, label='dd-b outcome')
+            invariants = await scene.invariants()
+
+        assert scene.gate_reasons('dd-a') == ['docs_delta']
+        assert _docs_checks(scene)[0] == ('docs/note.md',)
+        assert outcome_b.status == 'done', outcome_b
+        assert not await scene.b_kept_its_verdict_on_a_pre()
+        assert scene.landings() == ['dd-b']
+        assert invariants == []
+
+    async def test_consecutive_docs_gates_keep_the_successor_on_the_first_superseded_commit(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ) -> None:
+        async def second_docs_move() -> None:
+            await _land_docs_commit(git_repo, 'note2')
+
+        async with _docs_scene(git_ops, config, a_gate_checks=[second_docs_move]) as scene:
+            await _land_docs_commit(git_repo)
+            outcome_b, invariants = await _land_rebased_a_then_b(scene)
+
+        assert scene.gate_reasons('dd-a') == ['docs_delta', 'docs_delta']
+        assert scene.b_voids() == []
+        assert _events(scene.store, EventType.merge_verify_cancelled, 'dd-b') == []
+        assert outcome_b.status == 'done', outcome_b
+        assert scene.remote.run_merge_verify.await_count == 1
+        assert await scene.b_kept_its_verdict_on_a_pre()
+        assert scene.gate_reasons('dd-b') == ['docs_delta']
+        assert scene.landings() == ['dd-a', 'dd-b']
+        assert invariants == []
+
+    async def test_a_non_docs_clearance_after_a_docs_gate_voids_the_successor(
+        self, git_ops: GitOps, git_config: GitConfig, git_repo: Path, tmp_path: Path,
+    ) -> None:
+        """The second gate clears same_tree, which resets what A superseded, so a_pre stays dead."""
+        config = self._config(git_repo, git_config, tmp_path, merge_gate_history_pure=True)
+
+        async def history_only_move() -> None:
+            await _land_empty_commit(git_repo)
+
+        async with _docs_scene(git_ops, config, a_gate_checks=[history_only_move]) as scene:
+            await _land_docs_commit(git_repo)
+            outcome_b, invariants = await _land_rebased_a_then_b(scene)
+
+        assert scene.gate_reasons('dd-a') == ['docs_delta', 'same_tree']
+        assert [void['dead_link'] for void in scene.b_voids()] == [scene.a_pre]
+        assert outcome_b.status == 'done', outcome_b
+        assert not await scene.b_kept_its_verdict_on_a_pre()
+        assert scene.landings() == ['dd-a', 'dd-b']
+        assert invariants == []
+
+    async def test_a_successor_verified_during_the_docs_gate_keeps_its_verdict(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ) -> None:
+        """While A's docs check runs, B's base is dead, and the INV-3 report says the release may yet come."""
+        docs_check = _Pause()
+        async with _docs_scene(git_ops, config, a_gate_checks=[docs_check]) as scene:
+            await _land_docs_commit(git_repo)
+            scene.head_gate.set()
+            await wait_responsive(docs_check.entered.wait(), label="A's docs check")
+            scene.b_release.set()
+            await scene.until_b_has_a_verdict()
+            mid_gate = await scene.invariants()
+            docs_check.release.set()
+            await _assert_landed_rebased(scene.store, scene.req_a, scene.a_pre)
+            outcome_b = await wait_responsive(scene.req_b.result, label='dd-b outcome')
+            invariants = await scene.invariants()
+
+        [inv3] = [violation for violation in mid_gate if violation.startswith('INV-3 chain broken at')]
+        assert repr(scene.a_pre) in inv3, inv3
+        assert inv3.endswith(
+            'unless task dd-a lands its rebase through a docs-class gate, '
+            'which releases the base for a passing verdict (task 6661)'
+        ), inv3
+        assert scene.b_voids() == []
+        assert outcome_b.status == 'done', outcome_b
+        assert await scene.b_kept_its_verdict_on_a_pre()
+        assert scene.landings() == ['dd-a', 'dd-b']
+        assert invariants == []
