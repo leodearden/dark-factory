@@ -10324,16 +10324,25 @@ async def _run_scoped_verification_body(
         )
         if narrowed is not None:
             return narrowed
+        screen: verify_plan.TaskScreen | None = None
         if task_files:
             # Tasks 5296 and 7920: the task-role module set is widened by the
             # registered modules the plan demands, the consumers of a touched
             # behavioural artifact and the modules holding runnable merge
             # screen ids (verify_plan.py::with_demanded_modules). Idempotent:
             # the remote task leg already receives the widened set from
-            # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of.
+            # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of. The
+            # screen is evaluated once per attempt, on a worker thread, and
+            # shared with derive_verify_plan below (verify_plan.py::task_screen;
+            # task 7920 review findings perf (2) and (3)). This coroutine is
+            # suspended while the worker fills _content_cache, so nothing else
+            # touches that dict meanwhile. At merge role it is the empty
+            # screen, returned at once.
+            screen = await asyncio.to_thread(
+                verify_plan.task_screen, config, role, _worktree_reader(worktree, cache=_content_cache),
+            )
             widened_modules = verify_plan.with_demanded_modules(
-                config, module_configs, existing_files, role,
-                verify_plan.task_screen(config, role, _worktree_reader(worktree, cache=_content_cache)),
+                config, module_configs, existing_files, role, screen,
             )
             added = [mc.prefix for mc in widened_modules[len(module_configs):]]
             if added:
@@ -10398,6 +10407,7 @@ async def _run_scoped_verification_body(
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_pkg_tests=_worktree_pkg_test_lister(worktree),
+                    screen=screen,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)
                 scoped_prefixes = {mc.prefix for mc in scoped}

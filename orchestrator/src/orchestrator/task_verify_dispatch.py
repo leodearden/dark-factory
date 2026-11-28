@@ -324,8 +324,9 @@ class _VerifyCall:
 
 @dataclass(frozen=True)
 class _TaskScope:
-    """*module_configs* is the task's set widened by its behavioural-artifact
-    consumers: the one set eligibility and the remote spec both use."""
+    """*module_configs* is the task's set widened by every module its plan
+    demands (``verify_plan.py::with_demanded_modules``): the one set
+    eligibility and the remote spec both use."""
 
     tip_sha: str
     base_sha: str | None
@@ -360,6 +361,22 @@ class _DecisionDraft:
             red_confirmed_locally=self.red_confirmed_locally,
             remote_wait_secs=self.remote_wait_secs,
         )
+
+
+def _planned_scope(
+    call: _VerifyCall, tip_sha: str, base_sha: str | None, files: tuple[str, ...],
+) -> _TaskScope:
+    """*call*'s module set and executed prefixes, planned from one merge screen evaluation.
+
+    Synchronous worktree reads and parsing, so the dispatcher runs it off the
+    event loop.
+    """
+    existing = [f for f in files if (call.worktree / f).is_file()]
+    reader = _worktree_reader(call.worktree)
+    screen = task_screen(call.config, 'task', reader)
+    modules = tuple(with_demanded_modules(call.config, call.module_configs, existing, 'task', screen))
+    plan = derive_verify_plan(existing, list(modules), call.config, reader, role='task', screen=screen)
+    return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(plan))
 
 
 def _worktree_reader(worktree: Path) -> Callable[[str], str | None]:
@@ -735,13 +752,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         tip_sha = tip.stdout.strip()
         base_sha = await self._git_ops.merge_base_with_main(tip_sha)
         files = await self._task_files(call, tip_sha, base_sha)
-        existing = [f for f in files if (call.worktree / f).is_file()]
-        reader = _worktree_reader(call.worktree)
-        modules = tuple(with_demanded_modules(
-            call.config, call.module_configs, existing, 'task', task_screen(call.config, 'task', reader),
-        ))
-        plan = derive_verify_plan(existing, list(modules), call.config, reader, role='task')
-        return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(plan))
+        return await asyncio.to_thread(_planned_scope, call, tip_sha, base_sha, files)
 
     async def _task_files(
         self, call: _VerifyCall, tip_sha: str, base_sha: str | None,
