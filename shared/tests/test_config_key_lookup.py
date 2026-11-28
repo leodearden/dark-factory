@@ -341,20 +341,27 @@ def _rendered(path: str) -> str:
     return render_config_key_lookup(_describe(path))
 
 
+def _reload_tier_line(rendered: str) -> str:
+    (line,) = (line for line in rendered.splitlines() if line.startswith('  reload tier: '))
+    return line
+
+
 class TestRendering:
     def test_a_green_key_shows_its_type_tier_and_values(self):
         rendered = _rendered('host_policy')
-        for fact in ('host_policy', 'Literal', 'green', 'prefer_local', 'prefer_remote'):
+        assert _reload_tier_line(rendered).startswith('  reload tier: green ')
+        for fact in ('host_policy', 'Literal', 'prefer_local', 'prefer_remote'):
             assert fact in rendered
 
     def test_a_restart_key_shows_its_description(self):
         rendered = _rendered('max_tasks')
-        assert 'restart' in rendered
+        assert _reload_tier_line(rendered).startswith('  reload tier: restart ')
         assert 'How many tasks run at once.' in rendered
 
     def test_a_mixed_section_lists_its_children(self):
         rendered = _rendered('lanes')
-        for fact in ('mixed', 'main_branch', 'spare_warm_lanes', 'lane_mode'):
+        assert _reload_tier_line(rendered).startswith('  reload tier: mixed ')
+        for fact in ('main_branch', 'spare_warm_lanes', 'lane_mode'):
             assert fact in rendered
 
     def test_a_deprecated_key_says_so(self):

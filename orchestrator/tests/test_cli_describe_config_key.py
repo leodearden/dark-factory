@@ -14,6 +14,11 @@ def _describe(path: str):
     return CliRunner().invoke(main, ['describe-config-key', path])
 
 
+def _reload_tier_line(output: str) -> str:
+    (line,) = (line for line in output.splitlines() if line.startswith('  reload tier: '))
+    return line
+
+
 def test_a_value_of_a_real_key_is_not_a_key_and_names_its_field():
     result = _describe('prefer_local')
     assert result.exit_code == 1, result.output
@@ -23,20 +28,20 @@ def test_a_value_of_a_real_key_is_not_a_key_and_names_its_field():
 def test_a_green_key_reports_its_tier_and_values():
     result = _describe('verify_host_policy')
     assert result.exit_code == 0, result.output
-    assert 'green' in result.output
+    assert _reload_tier_line(result.output).startswith('  reload tier: green ')
     assert 'prefer_remote' in result.output
 
 
 def test_a_restart_key_reports_its_tier():
     result = _describe('git.main_branch')
     assert result.exit_code == 0, result.output
-    assert 'restart' in result.output
+    assert _reload_tier_line(result.output).startswith('  reload tier: restart ')
 
 
 def test_a_mixed_section_lists_its_children():
     result = _describe('git')
     assert result.exit_code == 0, result.output
-    assert 'mixed' in result.output
+    assert _reload_tier_line(result.output).startswith('  reload tier: mixed ')
     assert 'spare_warm_lanes' in result.output
 
 
