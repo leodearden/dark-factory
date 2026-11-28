@@ -1,11 +1,13 @@
 """Tests for `orchestrator describe-config-key`, against the real OrchestratorConfig schema."""
 
 import pytest
+import yaml
 from click.testing import CliRunner
-from shared.config_key_lookup import ConfigKey, ReloadTier, describe_config_key
+from pydantic import BaseModel, ValidationError
+from shared.config_key_lookup import ConfigKey, IfSet, ReloadTier, describe_config_key
 
 from orchestrator.cli import main
-from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
+from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig, diff_config
 
 
 def _describe(path: str):
@@ -80,3 +82,67 @@ def test_every_reloadable_path_is_a_green_key(path):
     result = describe_config_key(path, OrchestratorConfig, RELOADABLE_FIELDS)
     assert isinstance(result, ConfigKey), result
     assert result.reload_tier is ReloadTier.GREEN
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_nothing_a_reload_leaves_for_a_restart_is_called_green():
+    live = OrchestratorConfig()
+    diff = diff_config(live, _every_leaf_changed(live))
+    assert RELOADABLE_FIELDS - diff.applied_candidates.keys() == set()
+    called_green = [
+        path
+        for path in diff.restart_required
+        if describe_config_key(path, OrchestratorConfig, RELOADABLE_FIELDS).reload_tier
+        is not ReloadTier.RESTART
+    ]
+    assert called_green == []
+
+
+def _every_leaf_changed(model: BaseModel) -> BaseModel:
+    changed = model.model_copy()
+    for name in type(model).model_fields:
+        value = model.__dict__[name]
+        changed.__dict__[name] = _every_leaf_changed(value) if isinstance(value, BaseModel) else object()
+    return changed
+
+
+_TOOK_EFFECT = 'took effect'
+
+
+@pytest.mark.parametrize(
+    ('path', 'value'),
+    [
+        ('idle_poll_secs', 7.5),
+        ('IDLE_POLL_SECS', 7.5),
+        ('verify_cache.task_mode', 'log'),
+        ('verify_cache.TASK_MODE', 'log'),
+        ('VERIFY_CACHE.task_mode', 'log'),
+        ('spare_warm_lanes', 3),
+    ],
+)
+def test_what_it_says_a_config_file_does_is_what_loading_one_does(path, value, monkeypatch, tmp_path):
+    described = describe_config_key(path, OrchestratorConfig, RELOADABLE_FIELDS)
+    said = _TOOK_EFFECT if isinstance(described, ConfigKey) else described.if_set
+    assert _what_loading_does(path, value, monkeypatch, tmp_path) == said
+
+
+def _what_loading_does(path, value, monkeypatch, tmp_path) -> IfSet | str:
+    *holder, name = path.split('.')
+    without_name = _load(_nested(holder, {}), tmp_path / 'without.yaml', monkeypatch)
+    try:
+        with_name = _load(_nested(holder, {name: value}), tmp_path / 'with.yaml', monkeypatch)
+    except ValidationError:
+        return IfSet.REJECTED
+    return IfSet.IGNORED if with_name == without_name else _TOOK_EFFECT
+
+
+def _nested(segments: list[str], leaf: object) -> object:
+    for segment in reversed(segments):
+        leaf = {segment: leaf}
+    return leaf
+
+
+def _load(data: object, config_file, monkeypatch) -> OrchestratorConfig:
+    config_file.write_text(yaml.safe_dump(data))
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_file))
+    return OrchestratorConfig()

@@ -5,7 +5,7 @@ from enum import StrEnum
 from typing import Literal
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from shared.config_key_lookup import (
     ConfigKey,
@@ -300,6 +300,41 @@ class TestWhatSettingAnUndeclaredNameDoes:
     )
     def test_follows_the_extra_policy_of_the_model_that_would_hold_it(self, path, if_set):
         assert _missing(path).if_set is if_set
+
+    @pytest.mark.parametrize(
+        ('path', 'value'),
+        [
+            ('totally_absent', 1),
+            ('lanes.bogus', 1),
+            ('lanes.bogus.deeper', 1),
+            ('lanes.Main_Branch', 'trunk'),
+            ('STRICT.bogus', 1),
+            ('strict.bogus', 1),
+            ('strict.LEVEL', 1),
+            ('loose.bogus', 1),
+            ('roles.bogus', {}),
+            ('roles.ARCHITECT', {}),
+            ('roles.architect.bogus', 1),
+        ],
+    )
+    def test_is_what_validating_the_schema_does(self, path, value):
+        assert _missing(path).if_set is _what_validating_does(path, value)
+
+
+def _nested(segments: list[str], leaf: object) -> object:
+    for segment in reversed(segments):
+        leaf = {segment: leaf}
+    return leaf
+
+
+def _what_validating_does(path: str, value: object) -> IfSet:
+    *holder, name = path.split('.')
+    try:
+        with_name = _Schema.model_validate(_nested(holder, {name: value}))
+    except ValidationError:
+        return IfSet.REJECTED
+    without_name = _Schema.model_validate(_nested(holder, {}))
+    return IfSet.IGNORED if with_name == without_name else IfSet.KEPT_AS_EXTRA
 
 
 def _rendered(path: str) -> str:
