@@ -8590,9 +8590,11 @@ class TaskWorkflow:
           found_on_main reconciler remains the durable backstop.
 
         Same contract as :meth:`_repend_for_requeue`: a non-None return is the
-        observed terminal (:meth:`_observed_terminal_outcome`), and it WINS
-        over the park — the caller returns it instead of BLOCKED/ESCALATED.
-        ``None`` means the write landed or its failure was ledgered.
+        observed terminal (:meth:`_observed_terminal_outcome`) or the exit of
+        an action teardown that owns the row (:meth:`_action_teardown_exit`),
+        and it WINS over the park — the caller returns it instead of
+        BLOCKED/ESCALATED.  ``None`` means the write landed or its failure was
+        ledgered.
         """
         try:
             await self.scheduler.set_task_status(self.task_id, status)
@@ -8614,6 +8616,7 @@ class TaskWorkflow:
             self._note_exit_status_write(status, exc)
         else:
             self._note_exit_status_write(status, None)
+            return await self._action_teardown_exit()
         return None
 
     def _schedule_architect_merge_done(
@@ -18647,7 +18650,7 @@ class TaskWorkflow:
         time, so entering BLOCKED here keeps SM-2's ``report.phase ==
         machine.state`` check satisfied.
 
-        Returns ``_persist_blocked_row``'s observed terminal, which the caller
+        Returns ``_persist_blocked_row``'s observed exit, which the caller
         reports instead of its BLOCKED/ESCALATED; BLOCKED is entered only when
         there is none.  ``None`` when *merge_phase* is False.
 
