@@ -119,10 +119,10 @@ def _make_worker(
 
 
 def _child_writing(output: bytes, *, returncode: int):
-    """A fake ``create_subprocess_exec`` whose child writes *output* into the file it is handed."""
+    """A fake ``create_subprocess_exec`` whose child writes *output* to the file descriptor it is handed."""
 
     async def fake_exec(*argv, **kwargs):
-        kwargs['stdout'].write(output)
+        os.write(kwargs['stdout'], output)
         proc = AsyncMock()
         proc.returncode = returncode
         return proc
@@ -790,7 +790,7 @@ async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Pa
         '(nice/ionice) lives inside the script (Part A), not re-implemented here'
     )
     _assert_lane_env(kwargs['env'])
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.DETECT)
+    assert lane_pass.output_path(Phase.DETECT).read_bytes() == b'suite output\n'
     assert kwargs['stderr'] == asyncio.subprocess.STDOUT
 
 
@@ -842,7 +842,7 @@ async def test_default_run_command_builds_idle_niced_sh_c_invocation(tmp_path: P
         'cwd must be <worktree>/<cmd.cwd>'
     )
     _assert_lane_env(kwargs['env'])
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.DETECT)
+    assert lane_pass.output_path(Phase.DETECT).read_bytes() == b'command output\n'
     assert kwargs['stderr'] == asyncio.subprocess.STDOUT
 
 
@@ -1018,7 +1018,7 @@ async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_
     assert list(confirm_call.args) == ['scripts/run-offline-deep.sh', '--test-threads=1', '--confirm-failed']
     assert confirm_call.kwargs['cwd'] == str(wt_path)
     _assert_lane_env(confirm_call.kwargs['env'])
-    assert Path(confirm_call.kwargs['stdout'].name) == lane_pass.output_path(Phase.CONFIRM)
+    assert lane_pass.output_path(Phase.CONFIRM).read_bytes() == b'tests::test_b\ntests::test_a\n'
     assert confirm_call.kwargs['stderr'] == asyncio.subprocess.STDOUT
     assert _pass_record(worker, LEGACY_NUMERIC_COMMAND).outcome == outcome_to_json(
         Confirmed(ConfirmMode.LEG_NATIVE, ('tests::test_b', 'tests::test_a'), (), ()),
@@ -1060,7 +1060,7 @@ async def test_a_red_generic_pass_confirms_the_detected_failures_narrowed_and_se
     assert '-p no:xdist' in argv[-1]
     assert kwargs['cwd'] == str(wt_path / 'fused-memory')
     _assert_lane_env(kwargs['env'])
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.CONFIRM)
+    assert lane_pass.output_path(Phase.CONFIRM).read_bytes() == stdout
     assert _pass_record(worker, cmd.name).outcome == outcome_to_json(
         Confirmed(ConfirmMode.NARROWED, tuple(failing), (), ()),
     )
@@ -1170,7 +1170,7 @@ async def test_default_infra_runner_builds_run_all_host_infra_command(tmp_path: 
         'DF_VERIFY_ROLE=offline must be set, same as the numeric sub-run'
     )
     _assert_lane_env(kwargs['env'])
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.DETECT)
+    assert lane_pass.output_path(Phase.DETECT).read_bytes() == b'infra output\n'
     assert kwargs['stderr'] == asyncio.subprocess.STDOUT
 
 

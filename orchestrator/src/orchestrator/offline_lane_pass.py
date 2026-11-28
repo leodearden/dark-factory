@@ -134,14 +134,21 @@ def _log_killed_by_the_stop(target: LaneLeg, lane_pass: LanePass, sub_run: str, 
     )
 
 
+def _green(returncode: int, record: RunRecord | None) -> bool:
+    """A detection exited 0 on its own; a run the bound cut off has no verdict, whatever its exit code.
+
+    *record* is the run's own record; an injected seam that wrote none is judged by its exit code.
+    """
+    return returncode == 0 and (record is None or record.ended_by == EndedBy.EXIT)
+
+
 def _log_sub_run(
     target: LaneLeg, head: str, returncode: int, record: RunRecord | None, duration: float,
 ) -> None:
-    """*record* is the run's own record; an injected seam that wrote none is classified by its exit code."""
     ended_by = classify_exit(returncode) if record is None else record.ended_by
     logger.info(
         'offline-lane: %s sub-run head=%s status=%s ended_by=%s duration=%.1fs',
-        target.label, head[:12], 'PASS' if returncode == 0 else 'FAIL', ended_by, duration,
+        target.label, head[:12], 'PASS' if _green(returncode, record) else 'FAIL', ended_by, duration,
     )
 
 
@@ -197,7 +204,7 @@ async def run_pass(
 ) -> bool:
     """Run one pass of *target* at *head*; true when its detection was green.
 
-    A red detection of a command that declares ``outage_probe`` runs the probe first;
+    A detection the run bound cut off is red whatever its exit code.  A red detection of a command that declares ``outage_probe`` runs the probe first;
     an outage answer skips the confirm and the hooks.  A red detection that left no run
     record (an injected seam) is handed to *confirm* with no record, which the lane's
     confirm answers ``Unconfirmable(NO_DETECT_RECORD)``.  A detect, outage probe or confirm
@@ -213,10 +220,11 @@ async def run_pass(
     if _killed_by_the_stop(detect_record, stopping):
         _log_killed_by_the_stop(target, lane_pass, 'detect sub-run', detect_record.returncode)
         return False
+    green = _green(returncode, detect_record)
     outcome: PassOutcome | None = None
     probe: ProbeResult | None = None
     notes: tuple[EvidenceNote, ...] = ()
-    if returncode != 0:
+    if not green:
         probe = await _probed(target, worktree, store, lane_pass, probe_runner)
         if _probe_killed_by_the_stop(probe, stopping):
             _log_killed_by_the_stop(target, lane_pass, 'outage probe', probe.returncode)
@@ -253,4 +261,4 @@ async def run_pass(
         outcome=None if outcome is None else outcome_to_json(outcome),
         effect=effect.to_json(),
     )
-    return returncode == 0
+    return green

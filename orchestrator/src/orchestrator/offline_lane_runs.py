@@ -10,6 +10,7 @@ The outage probe (PRD ``plans/offline-lane-red-path-prd.md`` D7) is not a sub-ru
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -18,10 +19,16 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, Protocol, TypeAlias
+from typing import TYPE_CHECKING, NamedTuple, Protocol, TypeAlias, TypeVar
 
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE, OUTAGE_EXIT_STATUS
-from shared.proc_group import reap_process_groups, terminate_process_group
+from shared.proc_group import (
+    reap_process_groups,
+    scan_process_groups_under_path,
+    snapshot_process_group,
+    spawn_group_leader,
+    terminate_process_group,
+)
 from shared.secret_env import without_account_pool
 from shared.verify_admission import nice_prefix
 
@@ -52,6 +59,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar('_T')
+
 ProbeSeam: TypeAlias = 'Callable[[LaneCommand, Path], Awaitable[ProbeResult]]'
 # The wall-clock bound, in seconds, of one lane run; read at each launch, so a reload reaches the next run.
 RunBound: TypeAlias = Callable[[], float]
@@ -71,6 +80,7 @@ _INFRA_OUTCOMES = {'PASS': 'passed', 'SKIP': 'skipped'}
 
 _TAIL_CHARS = 2000
 _KILL_GRACE_SECS = 2.0
+_REAPED = 'reaped'
 
 _PYTEST_OUTCOME = r'\d+ (?:failed|passed|skipped|deselected|xfailed|xpassed|warnings?|errors?|rerun)'
 _PYTEST_FINAL_SUMMARY_RE = re.compile(
@@ -229,32 +239,75 @@ def _read_text(path: Path) -> str:
     return path.read_bytes().decode(errors='replace')
 
 
-async def _reap_group(proc: asyncio.subprocess.Process, pgid: int) -> None:
-    """Kill every process *proc* left in its group, even after *proc* itself has exited.
+def _reap_strays(cwd: Path) -> dict[int, str]:
+    """Kill every process group still at work under *cwd*, once a cut-off child's own group is gone.
+
+    A child that started its own session escapes the group kill, and *cwd* is where it would still be at work.
+    """
+    strays = scan_process_groups_under_path(cwd, exclude_pgids=frozenset({os.getpgrp()}))
+    if not strays:
+        return {}
+    logger.warning(
+        'offline-lane: killing %d process group(s) still under %s after its child was cut off:\n%s',
+        len(strays), cwd, '\n'.join(snapshot_process_group(pgid) for pgid in sorted(strays)),
+    )
+    return reap_process_groups(strays, grace_secs=_KILL_GRACE_SECS)
+
+
+def _reap_cut_off(pgid: int, cwd: Path) -> dict[int, str]:
+    return {**reap_process_groups([pgid], grace_secs=_KILL_GRACE_SECS), **_reap_strays(cwd)}
+
+
+async def _reap_group(proc: asyncio.subprocess.Process, cwd: Path) -> bool:
+    """Kill *proc*'s group, even after *proc* itself has exited, then any group left under *cwd*; true if all died.
 
     A background child can hold the group's output open past its shell, so the shell's exit proves nothing
-    about the group; ``terminate_process_group`` returns at once in that case.
+    about the group; ``terminate_process_group`` returns at once in that case.  The wait for *proc* is
+    bounded too: a leader that outlives SIGKILL must not wedge the lane.
     """
-    await asyncio.to_thread(reap_process_groups, [pgid], grace_secs=_KILL_GRACE_SECS)
-    await proc.wait()
+    outcomes = await asyncio.to_thread(_reap_cut_off, proc.pid, cwd)
+    unkilled = {pgid: outcome for pgid, outcome in outcomes.items() if outcome != _REAPED}
+    if unkilled:
+        logger.error('offline-lane: process groups under %s outlived their kill: %s', cwd, unkilled)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=_KILL_GRACE_SECS)
+    return not unkilled
 
 
-async def _wait_bounded(proc: asyncio.subprocess.Process, timeout_secs: float) -> bool:
-    """True when *proc*, a new session's leader, outlived *timeout_secs* and its group was reaped.
+@dataclass(frozen=True)
+class _Overran:
+    """The child outlived its bound; ``killed`` says whether every process group it left then died."""
 
-    Any other way out, a cancellation included, takes the group down too: in its own session, the child
-    has no other owner.
+    killed: bool
+
+
+async def _terminate_group(proc: asyncio.subprocess.Process) -> None:
+    await terminate_process_group(proc, proc.pid)
+
+
+async def _within_bound(
+    proc: asyncio.subprocess.Process, waited: Awaitable[_T], timeout_secs: float, cwd: Path,
+) -> _T | _Overran:
+    """*waited*'s answer, or ``_Overran`` once *proc*, a new session's leader, outlives *timeout_secs*.
+
+    An overrun reaps *proc*'s group and every group left under *cwd*, where *proc* runs.  Any other way
+    out, a cancellation included, takes the group down too: in its own session, the child has no other owner.
     """
-    pgid = proc.pid
     try:
-        await asyncio.wait_for(proc.wait(), timeout=timeout_secs)
+        return await asyncio.wait_for(waited, timeout=timeout_secs)
     except TimeoutError:
-        await _reap_group(proc, pgid)
-        return True
+        return _Overran(killed=await _reap_group(proc, cwd))
     finally:
         if proc.returncode is None:
-            await terminate_process_group(proc, pgid)
-    return False
+            await _terminate_group(proc)
+
+
+def _log_overrun(lane_pass: LanePass, phase: Phase, timeout_secs: float, overran: _Overran) -> None:
+    logger.warning(
+        'offline-lane: %s %s run head=%s timed out after %ss; %s',
+        lane_pass.command, phase.value, lane_pass.head[:12], timeout_secs,
+        'its process group was killed' if overran.killed else 'not every process it left could be killed',
+    )
 
 
 async def launch(
@@ -274,25 +327,22 @@ async def launch(
     Nothing of the output is held in memory while the child runs; the read,
     the parse, the junit read and the record write happen in one hop off the event loop.
     The whole output comes back as ``text``; ``tail`` is its last ``_TAIL_CHARS`` characters.
-    A child still running after *timeout_secs* has its process group killed, and its run is recorded
-    ``ended_by`` timeout.
+    A child still running after *timeout_secs* has its process group killed, and any other group still
+    under *cwd* with it, and its run is recorded ``ended_by`` timeout.
     """
     output_path = lane_pass.output_path(phase)
     started_at = store.now()
     with output_path.open('wb') as output:
-        proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=str(cwd), env=env, stdout=output, stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
+        proc = await spawn_group_leader(
+            *argv, kill_group=_terminate_group, cwd=str(cwd), env=env,
+            stdout=output.fileno(), stderr=asyncio.subprocess.STDOUT,
         )
-        timed_out = await _wait_bounded(proc, timeout_secs)
+        ended = await _within_bound(proc, proc.wait(), timeout_secs, cwd)
     ended_at = store.now()
     returncode = proc.returncode or 0
-    ended_by = EndedBy.TIMEOUT if timed_out else classify_exit(returncode)
-    if timed_out:
-        logger.warning(
-            'offline-lane: %s %s run head=%s timed out after %ss; its process group was killed',
-            lane_pass.command, phase.value, lane_pass.head[:12], timeout_secs,
-        )
+    ended_by = EndedBy.TIMEOUT if isinstance(ended, _Overran) else classify_exit(returncode)
+    if isinstance(ended, _Overran):
+        _log_overrun(lane_pass, phase, timeout_secs, ended)
 
     def record_run() -> Launched:
         text = _read_text(output_path)
@@ -356,30 +406,26 @@ async def run_probe(command: LaneCommand, worktree: Path) -> ProbeResult:
     if command.outage_probe is None:
         raise ValueError(f'{command.name}: declares no outage_probe')
     started = time.monotonic()
+    cwd = command_cwd(worktree, command)
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await spawn_group_leader(
             'sh', '-c', command.outage_probe,
-            cwd=str(command_cwd(worktree, command)),
+            kill_group=_terminate_group,
+            cwd=str(cwd),
             env=_lane_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
         )
     except OSError:
         logger.exception('offline-lane: %s: outage probe could not start', command.name)
         return _no_exit(started)
-    pgid = proc.pid
-    try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=command.outage_probe_timeout_secs)
-    except TimeoutError:
-        await _reap_group(proc, pgid)
+    answer = await _within_bound(proc, proc.communicate(), command.outage_probe_timeout_secs, cwd)
+    if isinstance(answer, _Overran):
         logger.error(
             'offline-lane: %s: outage probe timed out after %ss', command.name, command.outage_probe_timeout_secs,
         )
         return _no_exit(started)
-    finally:
-        if proc.returncode is None:
-            await terminate_process_group(proc, pgid)
+    stdout, stderr = answer
     result = probe_result(proc.returncode, stdout.decode(errors='replace'), time.monotonic() - started)
     if result.result == ProbeKind.BROKEN:
         logger.warning(

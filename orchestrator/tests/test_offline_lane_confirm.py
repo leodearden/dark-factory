@@ -1118,6 +1118,7 @@ class TestRealPytestLegacyLegs:
 
         assert outcome == expected
 
+    @pytest.mark.timing(reason='the lane run bound expiring is the behaviour under test')
     @pytest.mark.asyncio
     async def test_a_numeric_confirm_past_the_bound_is_unconfirmable_timed_out(
         self, tmp_path: Path, store: RunRecordStore,
