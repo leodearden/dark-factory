@@ -17,6 +17,7 @@ from fused_memory.middleware.curation_deferral import (
     backlog_remediation,
     backlog_severity,
     dedupe_skipped_marker,
+    masked_prefix,
     pool_defer_reason,
     scrub_defer_error,
 )
@@ -228,6 +229,16 @@ _QUERY_URL_ERROR = (
     'https://api.example.invalid/v1/embeddings?api-key=SECRET123&x=1'
 )
 _KEY_ERROR = 'AuthenticationError: key sk-ant-api03-abcdefghijklmnop was rejected'
+
+
+class TestMaskedPrefix:
+    def test_a_key_the_cut_would_slice_is_masked_before_it(self):
+        straddling = 'x' * 10 + ' sk-ant-api03-SECRETSECRETSECRET'
+
+        assert masked_prefix(straddling, 20) == ('x' * 10 + ' [REDACTED]')[:20]
+
+    def test_text_without_credentials_is_only_cut(self):
+        assert masked_prefix('RuntimeError: boom', 7) == 'Runtime'
 
 
 class TestScrubDeferError:

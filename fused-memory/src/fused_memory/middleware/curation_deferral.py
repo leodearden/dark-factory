@@ -3,7 +3,8 @@
 The curator defers a submission when its account pool, its LLM call or its
 corpus is unavailable, when its zero-output breaker is open, or when it raised
 instead of deciding. Why it was deferred (:class:`DeferReason`), what a parked
-ticket may persist of the error that deferred it (:func:`scrub_defer_error`),
+ticket may persist of the error that deferred it (:func:`scrub_defer_error`,
+over :func:`masked_prefix`, the one cut that masks credentials first),
 whether other submissions of its project curated while it kept failing
 (:class:`BacklogKind`), how loudly a backlog of such deferrals escalates and
 what restores curation for it (:func:`backlog_severity`,
@@ -146,6 +147,15 @@ _DEFER_ERROR_MAX_CHARS: Final = 500
 _URL_QUERY: Final = re.compile(r'(https?://[^\s?#]*)\?\S*')
 
 
+def masked_prefix(text: str, limit: int) -> str:
+    """*text* cut to *limit* characters, its credentials masked before the cut.
+
+    Masking after the cut could miss a key the cut sliced below its pattern's
+    match floor, and leave the surviving prefix in the text.
+    """
+    return scrub_credentials(text)[:limit]
+
+
 def scrub_defer_error(text: str | None) -> str | None:
     if text is None:
         return None
@@ -154,7 +164,7 @@ def scrub_defer_error(text: str | None) -> str | None:
         return None
     collapsed = ' '.join(first_line.split())
     without_queries = _URL_QUERY.sub(r'\1?<redacted>', collapsed)
-    return scrub_credentials(without_queries)[:_DEFER_ERROR_MAX_CHARS]
+    return masked_prefix(without_queries, _DEFER_ERROR_MAX_CHARS)
 
 
 def deferral_justification(reason: DeferReason) -> str:

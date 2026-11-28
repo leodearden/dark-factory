@@ -73,7 +73,6 @@ from shared.config_dir import (
     sweep_stale_pid_dirs,
     sweep_stale_pid_dirs_once,
 )
-from shared.invocation_outcome import scrub_credentials
 from shared.locking import files_to_modules
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.prompt_artifact import PromptArtifactStore, PromptSpec, default_artifacts_root
@@ -96,6 +95,7 @@ from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curation_deferral import (
     POOL_UNAVAILABLE_ERRORS,
     DeferReason,
+    masked_prefix,
     pool_defer_reason,
 )
 from fused_memory.middleware.curator_registry import (
@@ -3343,10 +3343,10 @@ def _failure_detail(exc: Exception) -> str:
     would push its subtype past ``exception_summary``'s cut. So the subtype
     comes first here, then the head of the output, which is where a failure
     with no informative subtype (an API error, an over-long prompt) says what
-    went wrong. Credentials are masked before the head is cut.
+    went wrong, cut by :func:`masked_prefix`.
     """
     if isinstance(exc, CuratorFailureError):
-        output_head = scrub_credentials(exc.output)[:_FAILURE_DETAIL_OUTPUT_CHARS]
+        output_head = masked_prefix(exc.output, _FAILURE_DETAIL_OUTPUT_CHARS)
         return (
             f'{type(exc).__name__}: subtype={exc.subtype!r} timed_out={exc.timed_out} '
             f'output={output_head!r}'
