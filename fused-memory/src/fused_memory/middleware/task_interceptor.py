@@ -93,6 +93,7 @@ from fused_memory.middleware.curator_types import (
     CuratorDecision,
     PreparedCandidate,
     declared_scope_of,
+    defects_of,
     exception_summary,
     followup_items_of,
     is_combine_eligible,
@@ -2883,6 +2884,7 @@ class TaskInterceptor:
             spawn_context=str(meta.get('spawn_context') or 'manual'),
             execution_class=meta.get('execution_class'),
             items=followup_items_of(meta),
+            defects=defects_of(meta),
             declared_scope=declared_scope_of(meta),
         )
 

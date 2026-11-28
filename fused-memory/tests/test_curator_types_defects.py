@@ -17,7 +17,6 @@ from shared.defects import (
     DefectOrigin,
     DefectStatus,
     mint_explore_ref,
-    mint_human_ref,
 )
 
 from fused_memory.middleware.curator_types import CandidateTask, RewrittenTask, defects_of
@@ -101,7 +100,7 @@ class TestCandidateDefects:
         assert forward.payload_hash() == backward.payload_hash()
 
     def test_different_refs_hash_differently(self) -> None:
-        other = _declaration(mint_human_ref(_DECLARED_AT, 'a human report'))
+        other = _declaration(mint_explore_ref('run-2', 1))
         assert (
             CandidateTask(title='t', defects=(_FIRST,)).payload_hash()
             != CandidateTask(title='t', defects=(other,)).payload_hash()

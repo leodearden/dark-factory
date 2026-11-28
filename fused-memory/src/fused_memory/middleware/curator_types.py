@@ -12,7 +12,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 
+from pydantic import ValidationError
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
+from shared.defects import (
+    DEFECTS_METADATA_KEY,
+    DefectDeclaration,
+    DuplicateDefectRef,
+    require_unique_refs,
+)
 from shared.followup_items import (
     FOLLOWUP_ITEMS_METADATA_KEY,
     FollowupBundleInvalid,
@@ -163,6 +170,8 @@ class CandidateTask:
     execution_class: str | None = None
     # metadata.followup_items (plans/follow-up-filing-shape-prd.md §4.1); part of payload_hash.
     items: tuple[FollowupItem, ...] = ()
+    # metadata.defects (plans/defect-tests-prd.md θ1); part of payload_hash.
+    defects: tuple[DefectDeclaration, ...] = ()
     # The submit stamp (§4.2). Not hashed: it is derived from fields already hashed.
     declared_scope: DeclaredScope | None = None
 
@@ -180,7 +189,8 @@ class CandidateTask:
         Two candidates with the same hash get the same cached decision — this
         prevents combine-on-combine drift when a creation is retried. ``items``
         is hashed ahead of the curator reading it (plans/follow-up-filing-shape-prd.md
-        §4.1), so a cached decision never outlives a change to a bundle.
+        §4.1), so a cached decision never outlives a change to a bundle; the
+        ``defects`` refs likewise.
         """
         h = hashlib.sha256()
         h.update(self.title.encode())
@@ -207,6 +217,8 @@ class CandidateTask:
         h.update((self.execution_class or '').encode())
         h.update(b'\x00')
         h.update('\n'.join(sorted(item.key for item in self.items)).encode())
+        h.update(b'\x00')
+        h.update('\n'.join(sorted(defect.ref for defect in self.defects)).encode())
         # 16-char sha256-hex shape — canonical owner: orchestrator.agents.triage.sha256_16.
         # Any change to length or algorithm must be mirrored there and at the
         # other mirror site, candidate_key.py::compute_candidate_key.
@@ -626,6 +638,23 @@ def followup_items_of(metadata: Mapping[str, Any]) -> tuple[FollowupItem, ...]:
     except FollowupBundleInvalid as exc:
         _warn_discarded(FOLLOWUP_ITEMS_METADATA_KEY, exc)
         return ()
+
+
+def defects_of(metadata: Mapping[str, Any]) -> tuple[DefectDeclaration, ...]:
+    """``metadata.defects`` as declarations; () when absent, and with a census line when malformed."""
+    if DEFECTS_METADATA_KEY not in metadata:
+        return ()
+    stored = metadata[DEFECTS_METADATA_KEY]
+    if not isinstance(stored, list):
+        _warn_discarded(DEFECTS_METADATA_KEY, f'not a list (type={type(stored).__name__})')
+        return ()
+    try:
+        declarations = tuple(DefectDeclaration.model_validate(entry) for entry in stored)
+        require_unique_refs(declarations)
+    except (ValidationError, DuplicateDefectRef) as exc:
+        _warn_discarded(DEFECTS_METADATA_KEY, exc)
+        return ()
+    return declarations
 
 
 _SPAWNED_FROM_METADATA_KEY: Final = 'spawned_from'
