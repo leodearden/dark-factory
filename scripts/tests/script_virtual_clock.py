@@ -8,11 +8,11 @@ A plain module like ``fake_systemctl``: conftest appends this directory to
 from __future__ import annotations
 
 import json
-import os
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from shared.safe_io import atomic_write_text
 
 MONOTONIC_CLOCK_KNOB = "ORCH_RESTART_MONOTONIC_CLOCK"
 
@@ -21,14 +21,8 @@ import json
 import os
 import re
 import sys
-import tempfile
 
-
-def _write_atomically(path, text):
-    fd, tmp_name = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".virtual-clock.")
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.replace(tmp_name, path)
+from shared.safe_io import atomic_write_text
 
 
 def main(argv):
@@ -42,19 +36,12 @@ def main(argv):
     for entry in schedule:
         if entry["at"] <= now and os.path.exists(entry["staged"]):
             os.replace(entry["staged"], entry["dest"])
-    _write_atomically(CLOCK_PATH, f"{now}\\n")
+    atomic_write_text(CLOCK_PATH, f"{now}\\n")
     return 0
 
 
 sys.exit(main(sys.argv))
 '''
-
-
-def _write_atomically(path: Path, text: str) -> None:
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".virtual-clock.")
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.replace(tmp_name, path)
 
 
 @dataclass(frozen=True)
@@ -79,7 +66,7 @@ class VirtualClock:
             raise ValueError(f"replace_at has nothing to move: staged file {staged} does not exist")
         schedule = json.loads(self.schedule_path.read_text())
         schedule.append({"at": at_secs, "staged": str(staged), "dest": str(dest)})
-        _write_atomically(self.schedule_path, json.dumps(schedule))
+        atomic_write_text(self.schedule_path, json.dumps(schedule))
 
 
 def install_virtual_clock(bin_dir: Path, state_dir: Path) -> VirtualClock:
@@ -88,8 +75,8 @@ def install_virtual_clock(bin_dir: Path, state_dir: Path) -> VirtualClock:
     script's PATH; the script reads the clock only once given ``clock.env``."""
     state_dir.mkdir(parents=True, exist_ok=True)
     clock = VirtualClock(state_dir / "monotonic-clock", state_dir / "replacements.json")
-    _write_atomically(clock.clock_path, "0\n")
-    _write_atomically(clock.schedule_path, "[]")
+    atomic_write_text(clock.clock_path, "0\n")
+    atomic_write_text(clock.schedule_path, "[]")
     shim = bin_dir / "sleep"
     shim.write_text(
         f"#!{sys.executable}\n"
