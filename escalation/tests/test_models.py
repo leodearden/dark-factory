@@ -35,6 +35,7 @@ from escalation.models import (
     LateResolution,
     ParkStopTripFacts,
     ReviewDueState,
+    TaskMetaGcFailureFacts,
     TrainState,
     max_severity,
     normalised_severity,
@@ -741,6 +742,64 @@ class TestEscalationTripFactsFields:
 
         assert restored.ewa_rate_trip is None
         assert restored.park_stop_trip is None
+
+
+_TASK_META_GC_FAILURE: TaskMetaGcFailureFacts = {
+    'reclaimed': 3,
+    'consecutive_failed_passes': 2,
+    'threshold': 2,
+    'failed_total': 2,
+    'failed': [
+        {
+            'kind': 'remove',
+            'path': '/b/.task-meta/task-5/reviews',
+            'errno': 13,
+            'reason': 'Permission denied',
+        },
+        {'kind': 'status_read', 'path': '/b/.task-meta/task-6', 'errno': None, 'reason': 'fm down'},
+    ],
+}
+
+
+class TestEscalationTaskMetaGcFailureField:
+    """The task-meta GC sweep's failure escalation carries its facts as a field (INV-2)."""
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-__task_meta_gc__-0001',
+            'task_id': '__task_meta_gc__',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'infra_issue',
+            'summary': 'task-meta gc: 2 consecutive passes failed',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_defaults_to_none_and_serialises_as_none(self):
+        esc = self._make_base_esc()
+
+        assert esc.task_meta_gc_failure is None
+        assert esc.to_dict()['task_meta_gc_failure'] is None
+
+    def test_round_trips_with_errno_types(self):
+        esc = self._make_base_esc(task_meta_gc_failure=_TASK_META_GC_FAILURE)
+
+        restored = Escalation.from_json(esc.to_json())
+
+        assert restored.task_meta_gc_failure == _TASK_META_GC_FAILURE
+        assert restored.task_meta_gc_failure is not None
+        failed = restored.task_meta_gc_failure['failed']
+        assert type(failed[0]['errno']) is int
+        assert failed[1]['errno'] is None
+
+    def test_legacy_json_without_the_key_reads_none(self):
+        legacy = self._make_base_esc().to_dict()
+        del legacy['task_meta_gc_failure']
+
+        restored = Escalation.from_json(json.dumps(legacy))
+
+        assert restored.task_meta_gc_failure is None
 
 
 _CANCEL_PARENT = 5869
