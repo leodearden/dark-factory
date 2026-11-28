@@ -1749,7 +1749,11 @@ def _module_screen(
     checks: Sequence[ManifestCheck],
     worktree_reader: Callable[[str], str | None],
 ) -> _ModuleScreen:
-    """*checks*' ids that *mc*'s one pytest slot can run: scopable, collectable, and not all deselected."""
+    """*checks*' ids that *mc*'s one pytest slot can run: scopable, collectable, and not all deselected.
+
+    Deselection is judged check by check, so a check whose own files the
+    module's ``-m`` deselects is noted while a sibling check still runs.
+    """
     if not _scopes_to_node_ids(mc.test_command, [node for check in checks for node in check.node_ids]):
         return _ModuleScreen({}, tuple(
             ScreenNote(
@@ -1762,7 +1766,7 @@ def _module_screen(
     assert mc.test_command is not None  # narrowed by _scopes_to_node_ids
     cwd_rel = parse_config_command(mc.test_command).cwd_rel
     notes: list[ScreenNote] = []
-    surviving: dict[str, tuple[str, ...]] = {}
+    runnable: dict[str, tuple[str, ...]] = {}
     for check in checks:
         kept: list[str] = []
         for node in (_root_relative(cwd_rel, node) for node in check.node_ids):
@@ -1771,22 +1775,49 @@ def _module_screen(
                 kept.append(node)
             else:
                 notes.append(ScreenNote(check.id, cause))
-        if kept:
-            surviving[check.id] = tuple(kept)
-    # The probe needs EVERY file deselected and stops at the first that is
-    # not, so trying the smallest first changes only what it costs.
+        if not kept:
+            continue
+        deselecting = _deselecting_expression_for_ids(mc.test_command, kept, worktree_reader)
+        if deselecting is None:
+            runnable[check.id] = tuple(kept)
+        else:
+            notes.append(ScreenNote(check.id, f'{", ".join(kept)}: all deselected by -m {deselecting!r}'))
+    return _ModuleScreen(runnable, tuple(notes))
+
+
+def _deselecting_expression_for_ids(
+    test_command: str,
+    node_ids: Sequence[str],
+    worktree_reader: Callable[[str], str | None],
+) -> str | None:
+    """*test_command*'s ``-m`` expression when it deselects every file *node_ids* name, else None.
+
+    The probe of :func:`deselecting_expression_for_command`, cached by the
+    content it reads, so an unchanged check is probed once across
+    evaluations. The probe stops at the first file it cannot prove
+    deselected, so trying the smallest first changes only what it costs.
+    """
+    config_path = _governing_pyproject(parse_config_command(test_command), worktree_reader)
+    if config_path is None:
+        return None
     files = sorted(
-        dict.fromkeys(_node_id_path(node) for ids in surviving.values() for node in ids),
+        dict.fromkeys(_node_id_path(node) for node in node_ids),
         key=lambda path: len(worktree_reader(path) or ''),
     )
-    deselecting = deselecting_expression_for_command(mc.test_command, files, worktree_reader) if files else None
-    if deselecting is not None:
-        notes.extend(
-            ScreenNote(check_id, f'{", ".join(ids)}: all deselected by -m {deselecting!r}')
-            for check_id, ids in surviving.items()
-        )
-        return _ModuleScreen({}, tuple(notes))
-    return _ModuleScreen(surviving, tuple(notes))
+    return _deselecting_expression_of_snapshot(
+        test_command, worktree_reader(config_path), tuple((path, worktree_reader(path)) for path in files),
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _deselecting_expression_of_snapshot(
+    test_command: str,
+    pyproject_text: str | None,
+    files: tuple[tuple[str, str | None], ...],
+) -> str | None:
+    return deselecting_expression_for_targets(
+        [path for path, _ in files], pyproject_text, test_command, dict(files).get,
+    )
 
 
 def _scopes_to_node_ids(test_command: str | None, node_ids: list[str]) -> bool:

@@ -388,6 +388,21 @@ class TestScreenNotes:
         assert 'orchestrator' not in executed_module_prefixes(plan)
         _assert_base_checks_run(plan, except_modules=['orchestrator'])
 
+    def test_a_check_whose_own_files_are_all_deselected_is_noted_while_its_sibling_check_runs(self):
+        marked = 'orchestrator/tests/test_marked.py::test_m'
+        tree = {
+            **_tree(('marked', 'orchestrator', ['tests/test_marked.py::test_m'])),
+            'orchestrator/pyproject.toml': ORCH_SHAPED_PYPROJECT,
+            'orchestrator/tests/test_marked.py': (
+                'import pytest\npytestmark = pytest.mark.warm_lane_bash\n\ndef test_m():\n    pass\n'
+            ),
+        }
+        plan = _plan([PROSE], reader=tree.get)
+
+        _assert_noted_and_dropped(plan, 'marked', marked, "all deselected by -m 'not warm_lane_bash'")
+        assert [note.check for note in plan.screen_notes] == ['marked']
+        _assert_base_checks_run(plan)
+
     def test_a_check_whose_module_is_not_in_the_verify_module_set_is_noted(self):
         plan = _plan([ORCH_TEST], [ARTIFACT_ORCH_MC])
 
@@ -645,8 +660,10 @@ class TestParseCost:
         big = _unique_test_file(*(f'def test_big_{index}():\n    pass' for index in range(40)))
         small = 'def test_small():\n    pass\n'
         manifest = yaml.safe_dump({'checks': [
-            {'id': 'big', 'module': 'orchestrator', 'node_ids': ['tests/test_big.py::test_big_0']},
-            {'id': 'small', 'module': 'orchestrator', 'node_ids': ['tests/test_small.py::test_small']},
+            {
+                'id': 'pair', 'module': 'orchestrator',
+                'node_ids': ['tests/test_big.py::test_big_0', 'tests/test_small.py::test_small'],
+            },
         ]}, sort_keys=False)
         tree = {
             MANIFEST_PATH: manifest,
