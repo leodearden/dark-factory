@@ -9,10 +9,13 @@ to four places, so a report built from them is byte-stable across runs; only
 """
 from __future__ import annotations
 
+import functools
+import itertools
 import math
+import operator
 import random
 from collections import Counter, defaultdict
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 _WILSON_Z = 1.96
@@ -104,8 +107,9 @@ def stratified_bootstrap95(
     Each draw resamples every stratum's units with replacement, keeping each
     stratum's size, and recomputes the weighted ratio. The strata are drawn in
     name order from one ``random.Random(seed)``, so a seed always gives the
-    same draws. Draws whose weighted denominator is 0 are dropped; None when no
-    units are given or every draw is dropped.
+    same draws. A layout's draws are made once and reused across calls. Draws
+    whose weighted denominator is 0 are dropped; None when no units are given
+    or every draw is dropped.
     """
     units = _weighted_units(units, weights)
     if not units:
@@ -114,26 +118,45 @@ def stratified_bootstrap95(
     for unit in units:
         by_stratum[unit.stratum].append(unit)
     names = sorted(by_stratum)
-    numerators = [tuple(weights[name] * unit.numerator for unit in by_stratum[name]) for name in names]
-    denominators = [tuple(weights[name] * unit.denominator for unit in by_stratum[name]) for name in names]
-    draws = random.Random(seed)
+    ordered = [(weights[name], unit) for name in names for unit in by_stratum[name]]
+    numerators = tuple(weight * unit.numerator for weight, unit in ordered)
+    denominators = tuple(weight * unit.denominator for weight, unit in ordered)
     ratios: list[float] = []
-    for _ in range(resamples):
-        picks = [draws.choices(range(len(terms)), k=len(terms)) for terms in denominators]
-        denominator = _resampled_sum(denominators, picks)
+    for pick in _draws(tuple(len(by_stratum[name]) for name in names), resamples, seed):
+        denominator = sum(pick(denominators))
         if denominator:
-            ratios.append(_resampled_sum(numerators, picks) / denominator)
+            ratios.append(sum(pick(numerators)) / denominator)
     if not ratios:
         return None
     ratios.sort()
     return nearest_rank95(ratios)
 
 
-def _resampled_sum(terms_by_stratum: Sequence[Sequence[float]], picks: Sequence[Sequence[int]]) -> float:
-    """Each stratum's weighted terms at its picked indices, summed in stratum order."""
-    return sum([
-        terms[index] for terms, picked in zip(terms_by_stratum, picks, strict=True) for index in picked
-    ])
+@functools.lru_cache(maxsize=2)
+def _draws(
+    sizes: tuple[int, ...], resamples: int, seed: int,
+) -> tuple[Callable[[Sequence[float]], Sequence[float]], ...]:
+    """One gather per resample over terms laid out stratum by stratum, *sizes* in name order.
+
+    The draws depend only on the sizes, the resample count and the seed, and
+    one ``score_write_triage_reader.py::score_reader`` pass bootstraps many
+    figures over two layouts: every item, and the decided items its harm
+    figures cover.
+    """
+    flat_indices = tuple(range(sum(sizes)))
+    strata = list(zip(itertools.accumulate(sizes[:-1], initial=0), sizes, strict=True))
+    draws = random.Random(seed)
+    gathers: list[Callable[[Sequence[float]], Sequence[float]]] = []
+    for _ in range(resamples):
+        picks = [
+            flat_indices[start + index]
+            for start, size in strata for index in draws.choices(range(size), k=size)
+        ]
+        gathers.append(
+            operator.itemgetter(*picks) if len(picks) > 1
+            else operator.itemgetter(slice(picks[0], picks[0] + 1))
+        )
+    return tuple(gathers)
 
 
 def _weighted_units(
