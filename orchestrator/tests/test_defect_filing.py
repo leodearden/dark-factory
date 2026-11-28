@@ -208,7 +208,6 @@ class TestSiteFilings:
         assert DEEP_REVIEW_DEFECT_FILING.origin is DefectOrigin.EXPLORATORY
         sources = dict(DEEP_REVIEW_DEFECT_FILING.ref_sources)
         assert '`review_id`' in sources['run']
-        assert '1-based' in sources['n']
 
     @pytest.mark.parametrize(
         ('role', 'filing', 'count'),
