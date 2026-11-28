@@ -1137,7 +1137,11 @@ def b17_sitting_document(walk: Walk) -> str:
     expect(listed == ['S1:Q1', 'S1:Q2', 'S3:Q1'], f'the triaged sitting lists S1:Q1, S1:Q2, S3:Q1, not {listed}', sitting)
     expect(_for_lead(sitting) == 'S1:Q3 (lead), S3:Q2 (duplicate of S1:Q1)',
            'the for-the-lead line names S1:Q3 and S3:Q2', sitting)
-    return 'triage recorded; --sitting lists three for the human and names two for the lead'
+    run.record_copy()
+    brief = run.home / 'sittings' / 'wave-1' / 'round-1' / 'briefs' / 'S1.md'
+    written = expect_exit(_brief(run, 'S1', 'sitting'), 0, 'gen_brief.py S1 sitting')
+    expect(written.stdout == f'wrote {brief}\n' and brief.is_file(), f'the sitting brief is written at {brief}', written)
+    return 'triage recorded; --sitting lists three for the human and names two for the lead; S1 writer brief'
 
 
 def _entry_points() -> list[Path]:
