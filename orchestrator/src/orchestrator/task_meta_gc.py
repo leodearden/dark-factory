@@ -8,16 +8,25 @@ import asyncio
 import logging
 import os
 import shutil
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from escalation.models import TaskMetaGcFailureFacts
+
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import TASK_META_DIRNAME
+from orchestrator.critical_gate import critical_filing_gate
+from orchestrator.sentinel_l1 import SentinelL1
 from orchestrator.task_status import TERMINAL_STATUSES
 
 logger = logging.getLogger(__name__)
+
+TASK_META_GC_SENTINEL = '__task_meta_gc__'
+MAX_FAILED_PATHS_IN_FACTS = 20
+_RECOVERED_RESOLUTION = 'a task-meta gc pass completed with no failures'
 
 StatusReader = Callable[[list[str]], Awaitable[tuple[Mapping[str, str], Exception | None]]]
 
@@ -133,3 +142,92 @@ async def sweep_task_roots(
         for task_id in sorted(aged)
         if snapshot.get(task_id, '') in TERMINAL_STATUSES
     ])
+
+
+def _failure_facts(result: TaskMetaGcPass, streak: int, threshold: int) -> TaskMetaGcFailureFacts:
+    return {
+        'reclaimed': len(result.reclaimed),
+        'consecutive_failed_passes': streak,
+        'threshold': threshold,
+        'failed_total': len(result.failures),
+        'failed': [
+            {'kind': f.kind.value, 'path': str(f.path), 'errno': f.errno, 'reason': f.reason}
+            for f in result.failures[:MAX_FAILED_PATHS_IN_FACTS]
+        ],
+    }
+
+
+class TaskMetaGc:
+    """Sweeps one worktree base each pass, and escalates a streak of failed passes (INV-4)."""
+
+    def __init__(
+        self,
+        worktree_base: Path,
+        *,
+        read_statuses: StatusReader,
+        grace_secs: float,
+        failure_threshold: int,
+        escalate: Callable[[SentinelL1], None],
+        resolve: Callable[[str, str], None],
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._worktree_base = worktree_base
+        self._read_statuses = read_statuses
+        self._grace_secs = grace_secs
+        self._failure_threshold = failure_threshold
+        self._escalate = escalate
+        self._resolve = resolve
+        self._clock = clock
+        self._failed_passes = 0
+        # True at start: a previous process may have stopped with its escalation open.
+        self._escalation_may_be_open = True
+
+    async def run_pass(self) -> None:
+        result = await sweep_task_roots(
+            self._worktree_base,
+            read_statuses=self._read_statuses,
+            grace_secs=self._grace_secs,
+            now=self._clock(),
+        )
+        for failure in result.failures:
+            logger.warning(
+                'task-meta gc: %s failed for %s (errno %s): %s',
+                failure.kind, failure.path, failure.errno, failure.reason,
+            )
+        logger.info(
+            'task-meta gc: reclaimed %d task roots (%d failed)',
+            len(result.reclaimed), len(result.failures),
+        )
+        if result.failures:
+            self._on_failed_pass(result)
+        else:
+            self._on_clean_pass()
+
+    def _on_failed_pass(self, result: TaskMetaGcPass) -> None:
+        self._failed_passes += 1
+        if critical_filing_gate(streak=self._failed_passes, threshold=self._failure_threshold):
+            self._escalate(self._failure_escalation(result))
+            self._escalation_may_be_open = True
+
+    def _on_clean_pass(self) -> None:
+        self._failed_passes = 0
+        if self._escalation_may_be_open:
+            self._escalation_may_be_open = False
+            self._resolve(TASK_META_GC_SENTINEL, _RECOVERED_RESOLUTION)
+
+    def _failure_escalation(self, result: TaskMetaGcPass) -> SentinelL1:
+        streak = self._failed_passes
+        return SentinelL1(
+            sentinel=TASK_META_GC_SENTINEL,
+            category='infra_issue',
+            summary=(
+                f'task-meta gc: {streak} consecutive passes failed; '
+                f'{len(result.failures)} failures in the last pass'
+            ),
+            detail=(
+                'The last pass\'s reclaimed count and failed paths, each with its errno, '
+                'are in task_meta_gc_failure. The next pass with no failures resolves this.'
+            ),
+            suggested_action='inspect the failed paths and errno in task_meta_gc_failure',
+            task_meta_gc_failure=_failure_facts(result, streak, self._failure_threshold),
+        )
