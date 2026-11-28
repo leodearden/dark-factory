@@ -48,10 +48,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from fused_memory.reconciliation.recon_prose_grammar import (  # noqa: F401
-    COUNT_SNAPSHOT_RE,
-    is_count_snapshot,
-)
+from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 logger = logging.getLogger('cleanup_count_snapshots')
