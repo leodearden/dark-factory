@@ -479,6 +479,7 @@ class TicketJanitor:
         parked = await self._store.oldest_awaiting_curation(
             backlog.project_id,
             defer_reason=backlog.defer_reason,
+            kind=backlog.kind,
             limit=_CURATION_BACKLOG_DETAIL_TICKETS,
         )
         tickets = [

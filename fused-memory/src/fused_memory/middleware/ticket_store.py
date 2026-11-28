@@ -43,6 +43,7 @@ from shared.sqlite_column_migration import add_column_if_missing
 from shared.task_submit import TICKET_ID_PREFIX
 
 from fused_memory.middleware.curation_deferral import (
+    BacklogKind,
     DeferReason,
     deferral_justification,
     scrub_defer_error,
@@ -63,6 +64,7 @@ class TicketStatus(StrEnum):
 
 OPEN_TICKET_STATUSES: Final = frozenset({TicketStatus.PENDING, TicketStatus.AWAITING_CURATION})
 TERMINAL_TICKET_STATUSES: Final = frozenset(TicketStatus) - OPEN_TICKET_STATUSES
+CURATOR_VERDICT_STATUSES: Final = (TicketStatus.CREATED, TicketStatus.COMBINED)
 
 
 class ResolveReason(StrEnum):
@@ -87,13 +89,20 @@ class DedupHealth:
 
 @dataclass(frozen=True)
 class CurationBacklog:
-    """One project's parked tickets for one reason (see :meth:`TicketStore.summarise_awaiting_curation`)."""
+    """One project's parked tickets of one reason and kind (see :meth:`TicketStore.summarise_awaiting_curation`).
+
+    ``curated_meanwhile`` counts the distinct other tickets of the project that
+    reached a curator verdict while some member kept failing.
+    """
 
     project_id: str
     defer_reason: DeferReason
+    kind: BacklogKind
     count: int
     oldest_created_at: str
     max_attempts: int
+    max_reason_attempts: int
+    curated_meanwhile: int
 
 
 @dataclass(frozen=True)
@@ -178,11 +187,46 @@ CREATE INDEX IF NOT EXISTS ix_tickets_status_next_attempt
 # The window read behind :meth:`TicketStore.dedup_health`. It runs once a
 # janitor tick per project, so ``ix_tickets_project_status_resolved`` keeps
 # its cost bounded by the window rather than by the unpruned table.
-DEDUP_HEALTH_SQL = """
+DEDUP_HEALTH_SQL = f"""
 SELECT status, reason, created_at, resolved_at FROM tickets
-WHERE project_id = ? AND status IN (?, ?)
+WHERE project_id = ? AND status IN ({', '.join('?' * len(CURATOR_VERDICT_STATUSES))})
   AND resolved_at IS NOT NULL AND resolved_at >= ?
 """
+
+# A ticket ``other`` reached a curator verdict while parked ticket ``parked``
+# kept failing: strictly between the first and the latest deferral of its
+# current reason streak. A legacy row's NULL window matches nothing.
+_VERDICT_PARAMS: Final = {f'verdict_{i}': status for i, status in enumerate(CURATOR_VERDICT_STATUSES)}
+_CURATED_WHILE_FAILING_SQL = f"""
+    other.project_id = parked.project_id
+    AND other.status IN ({', '.join(f':{name}' for name in _VERDICT_PARAMS)})
+    AND other.resolved_at > parked.reason_first_deferred_at
+    AND other.resolved_at < parked.last_deferred_at
+"""
+
+# Every parked ticket with its ``curated_meanwhile`` count and the
+# :class:`BacklogKind` it implies. Its subquery walks
+# ``ix_tickets_project_status_resolved``.
+_CLASSIFIED_PARKED_SQL = f"""
+WITH counted AS (
+    SELECT parked.*,
+           (SELECT COUNT(*) FROM tickets AS other WHERE {_CURATED_WHILE_FAILING_SQL})
+               AS curated_meanwhile
+    FROM tickets AS parked WHERE parked.status = :parked
+),
+classified AS (
+    SELECT counted.*,
+           CASE WHEN curated_meanwhile > 0 THEN :others_curated ELSE :nothing_curated END AS kind
+    FROM counted
+)
+"""
+
+_CLASSIFIED_PARKED_PARAMS: Final = {
+    'parked': TicketStatus.AWAITING_CURATION,
+    'others_curated': BacklogKind.OTHERS_CURATED,
+    'nothing_curated': BacklogKind.NOTHING_CURATED,
+    **_VERDICT_PARAMS,
+}
 
 # Back-compat alias — third-party code (and old tests) imported SCHEMA_SQL
 # directly. Keep the symbol exporting the combined script.
@@ -470,39 +514,64 @@ class TicketStore:
         return [dict(r) for r in rows]
 
     async def summarise_awaiting_curation(self) -> list[CurationBacklog]:
-        """Return the parked-ticket backlog per ``(project_id, defer_reason)``, in that order."""
+        """Return the parked-ticket backlog per ``(project_id, defer_reason, kind)``, in that order.
+
+        A parked ticket is :attr:`BacklogKind.OTHERS_CURATED` when some other
+        ticket of its project reached a verdict strictly inside its current
+        reason streak, and :attr:`BacklogKind.NOTHING_CURATED` otherwise.
+        """
         rows = await self._require_access().read_all(
-            """
-            SELECT project_id, defer_reason, COUNT(*) AS count,
-                   MIN(created_at) AS oldest_created_at, MAX(attempts) AS max_attempts
-            FROM tickets WHERE status = ?
-            GROUP BY project_id, defer_reason ORDER BY project_id, defer_reason
+            f"""
+            {_CLASSIFIED_PARKED_SQL}
+            SELECT parked.project_id, parked.defer_reason, parked.kind,
+                   COUNT(DISTINCT parked.ticket_id) AS count,
+                   MIN(parked.created_at) AS oldest_created_at,
+                   MAX(parked.attempts) AS max_attempts,
+                   MAX(parked.reason_attempts) AS max_reason_attempts,
+                   COUNT(DISTINCT other.ticket_id) AS curated_meanwhile
+            FROM classified AS parked
+            LEFT JOIN tickets AS other ON {_CURATED_WHILE_FAILING_SQL}
+            GROUP BY parked.project_id, parked.defer_reason, parked.kind
+            ORDER BY parked.project_id, parked.defer_reason, parked.kind
             """,
-            (TicketStatus.AWAITING_CURATION,),
+            _CLASSIFIED_PARKED_PARAMS,
         )
         return [
             CurationBacklog(
                 project_id=row['project_id'],
                 defer_reason=DeferReason(row['defer_reason']),
+                kind=BacklogKind(row['kind']),
                 count=row['count'],
                 oldest_created_at=row['oldest_created_at'],
                 max_attempts=row['max_attempts'],
+                max_reason_attempts=row['max_reason_attempts'],
+                curated_meanwhile=row['curated_meanwhile'],
             )
             for row in rows
         ]
 
     async def oldest_awaiting_curation(
-        self, project_id: str, *, defer_reason: DeferReason, limit: int,
+        self, project_id: str, *, defer_reason: DeferReason, kind: BacklogKind, limit: int,
     ) -> list[dict]:
-        """Return the project's tickets parked for *defer_reason*, oldest ``created_at`` first."""
+        """Return the project's tickets parked for *defer_reason* of *kind*, oldest ``created_at`` first.
+
+        Each row carries its own ``curated_meanwhile`` count.
+        """
         rows = await self._require_access().read_all(
-            """
-            SELECT * FROM tickets
-            WHERE project_id = ? AND status = ? AND defer_reason = ?
+            f"""
+            {_CLASSIFIED_PARKED_SQL}
+            SELECT * FROM classified
+            WHERE project_id = :project_id AND defer_reason = :defer_reason AND kind = :kind
             ORDER BY created_at, ticket_id
-            LIMIT ?
+            LIMIT :limit
             """,
-            (project_id, TicketStatus.AWAITING_CURATION, defer_reason.value, limit),
+            {
+                **_CLASSIFIED_PARKED_PARAMS,
+                'project_id': project_id,
+                'defer_reason': defer_reason.value,
+                'kind': kind.value,
+                'limit': limit,
+            },
         )
         return [dict(r) for r in rows]
 
@@ -601,7 +670,7 @@ class TicketStore:
         """
         rows = await self._require_access().read_all(
             DEDUP_HEALTH_SQL,
-            (project_id, TicketStatus.CREATED, TicketStatus.COMBINED, since.isoformat()),
+            (project_id, *CURATOR_VERDICT_STATUSES, since.isoformat()),
         )
         latencies = [
             (
