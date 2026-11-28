@@ -50,6 +50,7 @@ class ConfigKey:
 @dataclass(frozen=True)
 class NoSuchConfigKey:
     path: str
+    declared_spelling: str | None
     value_of: tuple[str, ...]
     same_name_at: tuple[str, ...]
     nearest_parent: str | None
@@ -59,16 +60,19 @@ class NoSuchConfigKey:
 def describe_config_key(
     path: str, model_cls: type[BaseModel], reloadable: frozenset[str]
 ) -> ConfigKey | NoSuchConfigKey:
-    segments = _folded_segments(path)
-    index = _by_folded_segments(model_cls)
+    segments = tuple(path.split('.'))
+    index = _by_segments(model_cls)
     fields = declared_fields(model_cls)
     declared = index.get(segments)
     if declared is None:
         parent = _nearest_parent(segments, index)
+        declared_spelling = _declared_case_variant(segments, fields)
+        folded_name = segments[-1].lower()
         return NoSuchConfigKey(
             path=path,
-            value_of=_fields_accepting(segments[-1], fields),
-            same_name_at=_fields_named(segments[-1], fields),
+            declared_spelling=declared_spelling,
+            value_of=_fields_accepting(folded_name, fields),
+            same_name_at=_fields_named(folded_name, fields, excluding=declared_spelling),
             nearest_parent=None if parent is None else parent.path,
             if_set=_if_set(model_cls, parent),
         )
@@ -83,16 +87,21 @@ def describe_config_key(
     )
 
 
-def _folded_segments(path: str) -> Segments:
-    return tuple(segment.lower() for segment in path.split('.'))
-
-
 @functools.cache
-def _by_folded_segments(model_cls: type[BaseModel]) -> Mapping[Segments, DeclaredField]:
-    return MappingProxyType({
-        tuple(segment.lower() for segment in declared.segments): declared
-        for declared in declared_fields(model_cls)
-    })
+def _by_segments(model_cls: type[BaseModel]) -> Mapping[Segments, DeclaredField]:
+    return MappingProxyType({declared.segments: declared for declared in declared_fields(model_cls)})
+
+
+def _declared_case_variant(segments: Segments, fields: tuple[DeclaredField, ...]) -> str | None:
+    folded = tuple(segment.lower() for segment in segments)
+    return next(
+        (
+            declared.path
+            for declared in fields
+            if tuple(segment.lower() for segment in declared.segments) == folded
+        ),
+        None,
+    )
 
 
 def _type_name(annotation: object) -> str:
@@ -118,8 +127,14 @@ def _fields_accepting(folded_value: str, fields: tuple[DeclaredField, ...]) -> t
     )
 
 
-def _fields_named(folded_name: str, fields: tuple[DeclaredField, ...]) -> tuple[str, ...]:
-    return tuple(declared.path for declared in fields if declared.segments[-1].lower() == folded_name)
+def _fields_named(
+    folded_name: str, fields: tuple[DeclaredField, ...], *, excluding: str | None
+) -> tuple[str, ...]:
+    return tuple(
+        declared.path
+        for declared in fields
+        if declared.segments[-1].lower() == folded_name and declared.path != excluding
+    )
 
 
 def _nearest_parent(
@@ -196,6 +211,8 @@ def _key_lines(key: ConfigKey) -> Iterator[str]:
 
 def _not_a_key_lines(missing: NoSuchConfigKey) -> Iterator[str]:
     yield f'{missing.path}: NOT a config key \u2014 {_if_set_meaning(missing)}'
+    if missing.declared_spelling:
+        yield f'  keys are case-sensitive; declared as: {missing.declared_spelling}'
     if missing.value_of:
         yield f'  accepted as a VALUE of: {", ".join(missing.value_of)}'
     if missing.same_name_at:
