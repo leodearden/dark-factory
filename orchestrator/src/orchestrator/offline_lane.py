@@ -119,7 +119,8 @@ class OfflineLaneWorker:
         lock_path: Path to this worker's dedicated lockfile (keyword-only).
         suite_runner, infra_runner, command_runner: Optional detect seams of
             the numeric, infra and generic legs; default to
-            ``orchestrator/src/orchestrator/offline_lane_runs.py``'s.
+            ``orchestrator/src/orchestrator/offline_lane_runs.py``'s, each
+            run bounded by ``git.offline_lane_run_timeout_secs``.
         confirm: Optional confirm seam returning a pass outcome; defaults to
             ``orchestrator/src/orchestrator/offline_lane_confirm.py::confirm``.
         task_client, escalation_queue: The engine's filing and escalation
@@ -152,9 +153,15 @@ class OfflineLaneWorker:
         self.lock_path = Path(lock_path)
         self._now = now or _utc_now
         self.records = RunRecordStore(config.project_root, clock=self._now)
-        self.suite_runner: SuiteRunner = suite_runner or offline_lane_runs.suite_runner(self.records)
-        self.infra_runner: SuiteRunner = infra_runner or offline_lane_runs.infra_runner(self.records)
-        self.command_runner: CommandRunner = command_runner or offline_lane_runs.command_runner(self.records)
+        self.suite_runner: SuiteRunner = suite_runner or offline_lane_runs.suite_runner(
+            self.records, self._run_timeout_secs,
+        )
+        self.infra_runner: SuiteRunner = infra_runner or offline_lane_runs.infra_runner(
+            self.records, self._run_timeout_secs,
+        )
+        self.command_runner: CommandRunner = command_runner or offline_lane_runs.command_runner(
+            self.records, self._run_timeout_secs,
+        )
         self._confirm: ConfirmSeam = confirm or offline_lane_confirm.confirm
         self._engine = LaneEngine(
             config, git_ops, task_client=task_client, escalation_queue=escalation_queue, now=self._now,
@@ -308,6 +315,9 @@ class OfflineLaneWorker:
         wt = await self.git_ops.reset_persistent_offline_deep_worktree(head)
         await self._run_legs(wt, head, legs)
 
+    def _run_timeout_secs(self) -> float:
+        return self.config.git.offline_lane_run_timeout_secs
+
     def _enabled_legs(self) -> tuple[LaneLeg, ...]:
         git = self.config.git
         legacy = [
@@ -336,6 +346,7 @@ class OfflineLaneWorker:
                 store=self.records,
                 engine=self._engine,
                 hooks=self._hooks,
+                run_bound=self._run_timeout_secs,
                 stopping=self.stopping,
             )
 

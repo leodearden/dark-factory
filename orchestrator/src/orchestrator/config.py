@@ -2595,6 +2595,20 @@ class GitConfig(BaseModel):
             'only costs granularity.'
         ),
     )
+    offline_lane_run_timeout_secs: float = Field(
+        default=28800.0,
+        gt=0,
+        description=(
+            'Seconds one offline-lane detect or confirm run may take before '
+            'its process group is killed; the run is then recorded '
+            '``ended_by`` timeout and its pass is unconfirmable, never filed '
+            'as the tests it named. Read by '
+            '``orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker._run_timeout_secs`` '
+            'at the start of every run, never cached. Green tier: a '
+            '``git.offline_lane_*`` leaf, hot-reloaded by ``reload_config`` '
+            'and read at the next run.'
+        ),
+    )
     merge_park_lock_grace_seconds: float = Field(
         default=300.0,
         ge=0,
@@ -7447,6 +7461,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # `offline_lane_episodes.lane_policy` at every pass, never cached
         'git.offline_lane_test_threads',
         'git.offline_lane_poll_interval_secs',
+        'git.offline_lane_run_timeout_secs',
         'git.offline_lane_persist_passes',
         'git.offline_lane_recheck_secs',
         'git.offline_lane_red_unlanded_hours',
