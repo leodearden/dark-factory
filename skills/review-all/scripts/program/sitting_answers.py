@@ -4,11 +4,12 @@
 Read-only. Each reply line is classified once: a fence or a blank line is
 ignored; ``accept all``, optionally ``except <key>: <letter>, …``, accepts every
 key the reply does not otherwise name; ``<key>[:] <letter>`` answers one key,
-its ``#`` comment dropped, or with an addition after a ``,`` or ``.``; any other
-line is free text. A line is free text on every known key it names other than
-the one it answers, and a key so named is neither accepted by silence nor by
-``accept all``. Keys are full document keys only, so nothing the human wrote is
-dropped. Prints one JSON object. Every key entry carries its ``item``
+its ``#`` comment dropped, or with an addition after a ``,`` or ``.`` and a
+space; any other line is free text. A line is free text on every known key it
+names other than the one it answers, and a key so named is neither accepted by
+silence nor by ``accept all``. Keys are full document keys only, of
+``sitting_render.KEY_SHAPE``, and keys and letters are read in either case, so
+nothing the human wrote is dropped. Prints one JSON object. Every key entry carries its ``item``
 (``<stream>:<source id>``, null for a carried-over point), the form
 ``record.py rule --answers`` takes.
 """
@@ -28,6 +29,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import run_cli
+import sitting_render
 import state
 
 
@@ -44,13 +46,13 @@ _EXIT_MEANINGS: Mapping[Exit, str] = types.MappingProxyType({
     Exit.COULD_NOT_RUN: 'could not run (usage, run home, answer key, or reply file)',
 })
 
-_KEY = r'(?P<key>[A-Za-z][A-Za-z0-9]*-\d+)'
-_LETTER = r'(?::\s*|\s+)(?P<letter>[A-Z])'
+_KEY = rf'(?P<key>{sitting_render.KEY_SHAPE})'
+_LETTER = r'(?::\s*|\s+)(?P<letter>[A-Za-z])'
 FENCE = re.compile(r'^(```|~~~)')
 ACCEPT_ALL = re.compile(r'^accept all(?:[,.;:]?\s+except\s+(?P<tail>.+))?$', re.IGNORECASE)
 EXCEPTION = re.compile(rf'^{_KEY}{_LETTER}$')
-KEY_LETTER = re.compile(rf'^{_KEY}{_LETTER}(?P<rest>\s*(?:#.*|[,.].*)?)$')
-KEY_MENTION = re.compile(rf'(?<![A-Za-z0-9-]){_KEY}(?![A-Za-z0-9-])')
+KEY_LETTER = re.compile(rf'^{_KEY}{_LETTER}(?P<rest>\s*(?:#.*|[,.](?:\s.*)?)?)$')
+KEY_MENTION = re.compile(rf'(?<![A-Za-z0-9._-]){_KEY}(?![A-Za-z0-9_-])')
 CLASSES = ('accepted_by_silence', 'accepted', 'changed', 'additions', 'free_text')
 """The output's lists, in order; ``problems`` follows them."""
 
@@ -87,7 +89,7 @@ def _entry(key: str, raw: Any, path: Path) -> KeyEntry:
 
 
 def read_answer_key(path: Path) -> Mapping[str, KeyEntry]:
-    """The rendered round's answer key, in document order."""
+    """The rendered round's answer key, in document order, keyed by each key casefolded."""
     if not path.exists():
         raise state.StateError(f'{path} does not exist: render the round with sitting_render.py first')
     try:
@@ -96,7 +98,12 @@ def read_answer_key(path: Path) -> Mapping[str, KeyEntry]:
         raise state.StateError(f'{path} is not JSON: {bad}') from None
     if not isinstance(data, Mapping):
         raise state.StateError(f'{path} is not an object of document keys')
-    return types.MappingProxyType({key: _entry(key, raw, path) for key, raw in data.items()})
+    keys: dict[str, KeyEntry] = {}
+    for key, raw in data.items():
+        if (twin := keys.get(key.casefold())) is not None:
+            raise state.StateError(f'{path}: keys {twin.key} and {key} differ only in case')
+        keys[key.casefold()] = _entry(key, raw, path)
+    return types.MappingProxyType(keys)
 
 
 @dataclass(frozen=True)
@@ -129,17 +136,20 @@ class _Reading:
     problems: list[Problem]
     accept_all: bool = False
 
-    def answer(self, number: int, text: str, key: str, letter: str, addition: str | None) -> None:
-        entry = self.keys.get(key)
+    def entry(self, written: str) -> KeyEntry | None:
+        return self.keys.get(written.casefold())
+
+    def answer(self, number: int, text: str, written: str, letter: str, addition: str | None) -> None:
+        entry, letter = self.entry(written), letter.upper()
         if entry is None:
-            self.problems.append(Problem(number, text, f'{key} is no key of this sitting'))
+            self.problems.append(Problem(number, text, f'{written} is no key of this sitting'))
         elif letter not in entry.options:
-            self.problems.append(Problem(number, text, f'{letter} is no option of {key}: '
+            self.problems.append(Problem(number, text, f'{letter} is no option of {entry.key}: '
                                                        f'{", ".join(entry.options)}'))
-        elif key in self.answers:
-            self.problems.append(Problem(number, text, f'{key} is answered twice'))
+        elif entry.key in self.answers:
+            self.problems.append(Problem(number, text, f'{entry.key} is answered twice'))
         else:
-            self.answers[key] = Answer(entry, letter, addition)
+            self.answers[entry.key] = Answer(entry, letter, addition)
 
     def accept_all_except(self, number: int, text: str, tail: str | None) -> None:
         self.accept_all = True
@@ -166,9 +176,11 @@ class _Reading:
             self.free_text.append(FreeText(self.named_in(text), text))
 
     def named_in(self, text: str, besides: str | None = None) -> tuple[KeyEntry, ...]:
-        """The known keys *text* names, in order of first mention, *besides* left out."""
-        keys = dict.fromkeys(m['key'] for m in KEY_MENTION.finditer(text) if m['key'] != besides)
-        return tuple(self.keys[key] for key in keys if key in self.keys)
+        """The known keys *text* names, in order of first mention, the key written *besides* left out."""
+        left_out = None if besides is None else self.entry(besides)
+        named = (self.entry(mention['key']) for mention in KEY_MENTION.finditer(text))
+        found = {entry.key: entry for entry in named if entry is not None and entry is not left_out}
+        return tuple(found.values())
 
 
 def _accepted(entry: KeyEntry, letter: str) -> dict[str, Any]:
@@ -178,7 +190,7 @@ def _accepted(entry: KeyEntry, letter: str) -> dict[str, Any]:
 def _classified(reading: _Reading) -> dict[str, Any]:
     named = {*reading.answers, *(entry.key for text in reading.free_text for entry in text.entries)}
     answers = list(reading.answers.values())
-    unnamed = [entry for key, entry in reading.keys.items() if key not in named]
+    unnamed = [entry for entry in reading.keys.values() if entry.key not in named]
     return {
         'accepted_by_silence': [] if reading.accept_all else [_accepted(e, e.recommended) for e in unnamed],
         'accepted': [

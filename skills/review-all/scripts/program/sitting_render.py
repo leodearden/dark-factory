@@ -16,6 +16,7 @@ import collections
 import enum
 import json
 import os
+import re
 import sys
 import tempfile
 import types
@@ -49,6 +50,8 @@ _EXIT_MEANINGS: Mapping[Exit, str] = types.MappingProxyType({
 })
 
 CARRIED_PREFIX = 'P0'
+KEY_SHAPE = r'[A-Za-z0-9._-]+-\d+'
+"""Every key ``document_key`` mints: a stream id is one path segment, as its section's file name is."""
 CARRIED_PART, PLANS_PART = 0, 1
 HIGHER_STAKES = '[higher stakes]'
 RECOMMENDED = 'RECOMMENDED'
@@ -155,10 +158,18 @@ class Refused(Exception):
         super().__init__('; '.join(map(str, problems)))
 
 
+def document_key(prefix: str, n: int) -> str:
+    """The key of the *n*-th item under *prefix*, a stream id or ``CARRIED_PREFIX``."""
+    key = f'{prefix}-{n}'
+    if not re.fullmatch(KEY_SHAPE, key):
+        raise Refused([f'stream id {prefix!r} makes the key {key!r}, which is not of the shape {KEY_SHAPE}'])
+    return key
+
+
 def _plan_items(stream: str, section: sitting_sections.Section, scope: triage.SittingScope) -> tuple[Item, ...]:
     sources = {question.ref.question: question for question in scope.human[stream]}
     return tuple(
-        Item(key=f'{stream}-{n}', part=PLANS_PART, stream=stream, question=question,
+        Item(key=document_key(stream, n), part=PLANS_PART, stream=stream, question=question,
              labels=sources[question.id].options, higher_stakes=sources[question.id].needs_human)
         for n, question in enumerate(section.questions, start=1)
     )
@@ -167,7 +178,7 @@ def _plan_items(stream: str, section: sitting_sections.Section, scope: triage.Si
 def _carried_items(carried: sitting_sections.CarriedPoints | None) -> tuple[Item, ...]:
     points = () if carried is None else carried.points
     return tuple(
-        Item(key=f'{CARRIED_PREFIX}-{n}', part=CARRIED_PART, stream=None, question=point.question,
+        Item(key=document_key(CARRIED_PREFIX, n), part=CARRIED_PART, stream=None, question=point.question,
              labels=tuple(option.name for option in point.question.options),
              higher_stakes=point.higher_stakes, answered=point.answered)
         for n, point in enumerate(points, start=1)

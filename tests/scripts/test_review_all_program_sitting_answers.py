@@ -168,6 +168,50 @@ def test_a_heading_naming_a_stream_is_free_text_not_a_key(rendered: SittingHome)
     assert _keys(answers['accepted_by_silence']) == KEYS
 
 
+@pytest.mark.parametrize('line', ['s1-1: b', 'S1-1: b', 's1-1 B'], ids=['both-lower', 'letter-lower', 'key-lower'])
+def test_a_key_and_letter_are_read_in_either_case(rendered: SittingHome, line: str) -> None:
+    answers = _answers(rendered, _reply(rendered, f'{line}\n'))
+
+    assert [(entry['key'], entry['to']) for entry in answers['changed']] == [('S1-1', 'B')]
+    assert 'S1-1' not in _keys(answers['accepted_by_silence'])
+    assert answers['free_text'] == []
+
+
+def test_prose_naming_a_lower_case_key_is_free_text_on_that_key(rendered: SittingHome) -> None:
+    text = "On s1-2 I'd rather retire now"
+    answers = _answers(rendered, _reply(rendered, f'{text}\n'))
+
+    assert answers['free_text'] == [{'key': 'S1-2', 'item': 'S1:Q2', 'text': text}]
+    assert 'S1-2' not in _keys(answers['accepted_by_silence'])
+
+
+def test_a_letter_that_opens_a_word_is_free_text_not_an_answer(rendered: SittingHome) -> None:
+    text = 'S1-1: b.c. the beta consumers decide this'
+    answers = _answers(rendered, _reply(rendered, f'{text}\n'))
+
+    assert answers['changed'] == []
+    assert answers['free_text'] == [{'key': 'S1-1', 'item': 'S1:Q1', 'text': text}]
+
+
+SEGMENT_KEY = 'S_2-x-1'
+"""A key of a stream id that holds ``_`` and ``-``, both of which a stream id may carry."""
+
+
+def test_a_key_of_a_stream_id_with_an_underscore_or_hyphen_is_read(tmp_path: Path) -> None:
+    home = _triaged_home(tmp_path)
+    home.sitting.answer_key.parent.mkdir(parents=True, exist_ok=True)
+    home.sitting.answer_key.write_text(json.dumps({
+        SEGMENT_KEY: {'part': 1, 'stream': 'S_2-x', 'source_id': 'Q1', 'recommended': 'A',
+                      'options': {'A': 'keep it', 'B': 'drop it'}},
+    }))
+    prose = f'And {SEGMENT_KEY} needs a word'
+
+    answers = _answers(home, _reply(home, f'{SEGMENT_KEY}: B\n{prose}\n'))
+
+    assert [(entry['key'], entry['to']) for entry in answers['changed']] == [(SEGMENT_KEY, 'B')]
+    assert answers['free_text'] == [{'key': SEGMENT_KEY, 'item': 'S_2-x:Q1', 'text': prose}]
+
+
 @pytest.mark.parametrize('line', ['S9-1: A', 'S1-1: E'], ids=['unknown-key', 'not-an-option'])
 def test_an_unknown_key_or_letter_is_refused_naming_the_line(rendered: SittingHome, line: str) -> None:
     answers = _answers(rendered, _reply(rendered, f'S1-2: A\n{line}\n'), code=UNREADABLE)
