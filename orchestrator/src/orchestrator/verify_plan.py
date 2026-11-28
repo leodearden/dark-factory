@@ -10,10 +10,11 @@ Unifies the twice-fixed scope decision between ``scope_module_config`` and
 from __future__ import annotations
 
 import ast
+import functools
 import logging
 import posixpath
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
 from typing import Any, Literal
@@ -292,6 +293,49 @@ class ScreenNote:
 
     check: str
     message: str
+
+
+@dataclass(frozen=True)
+class ScreenCheck:
+    """One manifest check as a :func:`task_screen` evaluation found it.
+
+    *node_ids* are the root-relative ids of it that can run, empty when none can.
+    """
+
+    id: str
+    module: str
+    node_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TaskScreen:
+    """The task-role merge screen of one verify attempt, evaluated once by :func:`task_screen`.
+
+    *checks* holds every manifest check in manifest order, and *notes* the
+    real cause of each id that cannot run. It is evaluated against the module
+    registry, never a caller's module set, so an attempt's module set
+    (:func:`with_demanded_modules`) and its plan (:func:`derive_verify_plan`)
+    share one evaluation.
+    """
+
+    checks: tuple[ScreenCheck, ...]
+    notes: tuple[ScreenNote, ...]
+
+    @property
+    def node_ids_by_module(self) -> Mapping[str, tuple[str, ...]]:
+        """The runnable ids of every module holding any, in manifest order."""
+        by_module: dict[str, dict[str, None]] = {}
+        for check in self.checks:
+            if check.node_ids:
+                by_module.setdefault(check.module, {}).update(dict.fromkeys(check.node_ids))
+        return {module: tuple(ids) for module, ids in by_module.items()}
+
+    def check_ids_of(self, module: str) -> tuple[str, ...]:
+        """The ids of *module*'s checks that hold a runnable id."""
+        return tuple(check.id for check in self.checks if check.module == module and check.node_ids)
+
+
+_NO_SCREEN = TaskScreen(checks=(), notes=())
 
 
 @dataclass(frozen=True)
@@ -1172,29 +1216,31 @@ def with_demanded_modules(
     module_configs: list[ModuleConfig],
     existing_files: Sequence[str],
     role: Literal['merge', 'task'],
-    worktree_reader: Callable[[str], str | None],
+    screen: TaskScreen,
 ) -> list[ModuleConfig]:
     """*module_configs* widened by every registered module the verify plan demands: the one home of the task-role module set.
 
     Two sources demand a module: the consumers of a touched behavioural
     artifact (:func:`with_artifact_consumer_modules`), and the registered
-    modules holding runnable merge-screen ids
-    (``plans/merge-pre-verify-screen-prd.md`` decision 2, task 7920). The
-    screen side asks the same :func:`_task_screen_applies` that
-    :func:`derive_verify_plan` consults, so the executor and the planner agree
-    by construction. Merge role and the kill switch leave the artifact
-    widening unchanged. Idempotent, so a boundary may resolve it once and the
-    executor's own call is then a no-op.
+    modules holding runnable ids of *screen*, the attempt's one
+    :func:`task_screen` evaluation (``plans/merge-pre-verify-screen-prd.md``
+    decision 2, task 7920). The screen side asks the same
+    :func:`_task_screen_applies` that :func:`derive_verify_plan` consults, so
+    the executor and the planner agree by construction. Merge role and the
+    kill switch leave the artifact widening unchanged. Idempotent, so a
+    boundary may resolve it once and the executor's own call is then a no-op.
     """
     widened = with_artifact_consumer_modules(config, module_configs, existing_files, role)
     if not _task_screen_applies(existing_files, widened, config, role):
         return widened
-    registry = list(config.module_configs_or_empty.values())
-    screen = _task_screen(config, registry, worktree_reader)
+    runnable = screen.node_ids_by_module
     present = {mc.prefix for mc in widened}
     return [
         *widened,
-        *(mc for mc in registry if mc.prefix in screen.node_ids_by_module and mc.prefix not in present),
+        *(
+            mc for mc in config.module_configs_or_empty.values()
+            if mc.prefix in runnable and mc.prefix not in present
+        ),
     ]
 
 
@@ -1643,60 +1689,59 @@ def _task_screen_applies(
 
 
 @dataclass(frozen=True)
-class _TaskScreen:
-    node_ids_by_module: Mapping[str, tuple[str, ...]]
-    check_ids_by_module: Mapping[str, tuple[str, ...]]
+class _ModuleScreen:
+    node_ids_by_check: Mapping[str, tuple[str, ...]]
     notes: tuple[ScreenNote, ...]
 
 
-_NO_SCREEN = _TaskScreen(node_ids_by_module={}, check_ids_by_module={}, notes=())
-
-
-def _task_screen(
-    config: OrchestratorConfig,
-    candidates: Sequence[ModuleConfig],
+def task_screen(
+    config: OrchestratorConfig | None,
+    role: Literal['merge', 'task'],
     worktree_reader: Callable[[str], str | None],
-) -> _TaskScreen:
-    """The manifest's runnable root-relative node ids per candidate module, and a note per id that cannot run.
+) -> TaskScreen:
+    """The merge screen of one *role* verify attempt, evaluated against *config*'s module registry.
 
-    Every drop is detected here, at planning time: task-role verify records no
-    junit ids, so a runtime error could not be mapped back to its check.
-    Notes keep manifest order.
+    Empty, and reading nothing, unless *role* is 'task' and the kill switch
+    ``merge_screen.manifest`` is set. Every manifest check is evaluated
+    against its registered module, whatever module set the verify ends up
+    with, so each note carries the check's real cause. Every drop is detected
+    here, at planning time: task-role verify records no junit ids, so a
+    runtime error could not be mapped back to its check. Each path is read at
+    most once per call, and one WARNING names the noted checks, because
+    decision 8 of ``plans/merge-pre-verify-screen-prd.md`` fails open loudly.
     """
+    if role != 'task' or config is None or config.merge_screen.manifest is None:
+        return _NO_SCREEN
+    read = functools.cache(worktree_reader)
     manifest_path = config.merge_screen.manifest
-    assert manifest_path is not None  # narrowed by _task_screen_applies
-    registered = {mc.prefix for mc in config.module_configs_or_empty.values()}
-    manifest = parse_screen_manifest_text(worktree_reader(manifest_path), registered, source=manifest_path)
-    by_prefix = {mc.prefix: mc for mc in candidates}
-    notes = [ScreenNote(error.check, error.message) for error in manifest.errors]
+    registry = {mc.prefix: mc for mc in config.module_configs_or_empty.values()}
+    manifest = parse_screen_manifest_text(read(manifest_path), registry.keys(), source=manifest_path)
     checks_by_module: dict[str, list[ManifestCheck]] = {}
     for check in manifest.checks:
-        if check.module in by_prefix:
-            checks_by_module.setdefault(check.module, []).append(check)
-        else:
-            notes.append(ScreenNote(
-                check.id,
-                f"{', '.join(check.node_ids)}: module {check.module} is not in this verify's module set",
-            ))
-    selections = {
-        prefix: _module_screen(by_prefix[prefix], checks, worktree_reader)
-        for prefix, checks in checks_by_module.items()
-    }
-    notes.extend(note for selection in selections.values() for note in selection.notes)
-    manifest_order = {check.id: index for index, check in enumerate(manifest.checks)}
-    runnable = {prefix: selection for prefix, selection in selections.items() if selection.node_ids}
-    return _TaskScreen(
-        node_ids_by_module={prefix: selection.node_ids for prefix, selection in runnable.items()},
-        check_ids_by_module={prefix: selection.check_ids for prefix, selection in runnable.items()},
-        notes=tuple(sorted(notes, key=lambda note: manifest_order.get(note.check, -1))),
-    )
+        checks_by_module.setdefault(check.module, []).append(check)
+    selections = [_module_screen(registry[module], checks, read) for module, checks in checks_by_module.items()]
+    runnable = {check: ids for selection in selections for check, ids in selection.node_ids_by_check.items()}
+    checks = tuple(ScreenCheck(check.id, check.module, runnable.get(check.id, ())) for check in manifest.checks)
+    notes = _in_check_order(checks, [
+        *(ScreenNote(error.check, error.message) for error in manifest.errors),
+        *(note for selection in selections for note in selection.notes),
+    ])
+    _warn_screen_notes(notes)
+    return TaskScreen(checks=checks, notes=notes)
 
 
-@dataclass(frozen=True)
-class _ModuleScreen:
-    node_ids: tuple[str, ...]
-    check_ids: tuple[str, ...]
-    notes: tuple[ScreenNote, ...]
+def _in_check_order(checks: Sequence[ScreenCheck], notes: Sequence[ScreenNote]) -> tuple[ScreenNote, ...]:
+    """*notes* in manifest order; a note for no parsed check (an entry or document fault) leads."""
+    order = {check.id: index for index, check in enumerate(checks)}
+    return tuple(sorted(notes, key=lambda note: order.get(note.check, -1)))
+
+
+def _warn_screen_notes(notes: Sequence[ScreenNote]) -> None:
+    if notes:
+        logger.warning(
+            'merge screen: %d check note(s) at task role, those ids do not run (fail open): %s',
+            len(notes), ', '.join(dict.fromkeys(note.check for note in notes)),
+        )
 
 
 def _module_screen(
@@ -1706,7 +1751,7 @@ def _module_screen(
 ) -> _ModuleScreen:
     """*checks*' ids that *mc*'s one pytest slot can run: scopable, collectable, and not all deselected."""
     if not _scopes_to_node_ids(mc.test_command, [node for check in checks for node in check.node_ids]):
-        return _ModuleScreen((), (), tuple(
+        return _ModuleScreen({}, tuple(
             ScreenNote(
                 check.id,
                 f'{", ".join(check.node_ids)}: module {mc.prefix} test_command {mc.test_command!r} '
@@ -1728,16 +1773,20 @@ def _module_screen(
                 notes.append(ScreenNote(check.id, cause))
         if kept:
             surviving[check.id] = tuple(kept)
-    node_ids = tuple(dict.fromkeys(node for ids in surviving.values() for node in ids))
-    files = list(dict.fromkeys(_node_id_path(node) for node in node_ids))
+    # The probe needs EVERY file deselected and stops at the first that is
+    # not, so trying the smallest first changes only what it costs.
+    files = sorted(
+        dict.fromkeys(_node_id_path(node) for ids in surviving.values() for node in ids),
+        key=lambda path: len(worktree_reader(path) or ''),
+    )
     deselecting = deselecting_expression_for_command(mc.test_command, files, worktree_reader) if files else None
     if deselecting is not None:
         notes.extend(
             ScreenNote(check_id, f'{", ".join(ids)}: all deselected by -m {deselecting!r}')
             for check_id, ids in surviving.items()
         )
-        return _ModuleScreen((), (), tuple(notes))
-    return _ModuleScreen(node_ids, tuple(surviving), tuple(notes))
+        return _ModuleScreen({}, tuple(notes))
+    return _ModuleScreen(surviving, tuple(notes))
 
 
 def _scopes_to_node_ids(test_command: str | None, node_ids: list[str]) -> bool:
@@ -1764,22 +1813,36 @@ def _node_id_uncollectable_cause(node_id: str, worktree_reader: Callable[[str], 
         return f'{node_id}: {path} is not in the tree'
     if not names:
         return None
-    try:
-        scope: list[ast.stmt] = ast.parse(content).body
-    except (SyntaxError, ValueError):
+    defined = _defined_names(content)
+    if defined is None:
         return f'{node_id}: {path} does not parse'
-    for name in names:
-        definition = next(
-            (
-                stmt for stmt in scope
-                if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and stmt.name == name
-            ),
-            None,
-        )
-        if definition is None:
+    for depth, name in enumerate(names, start=1):
+        if tuple(names[:depth]) not in defined:
             return f'{node_id}: {name} is not defined in {path}'
-        scope = definition.body if isinstance(definition, ast.ClassDef) else []
     return None
+
+
+@functools.lru_cache(maxsize=16)
+def _defined_names(content: str) -> frozenset[tuple[str, ...]] | None:
+    """The name paths of *content*'s module-level and class-nested definitions, else None when it does not parse.
+
+    Cached by content, so a screen file is parsed once across evaluations
+    while it is unchanged.
+    """
+    try:
+        body = ast.parse(content).body
+    except (SyntaxError, ValueError):
+        return None
+    return frozenset(_definition_paths(body, ()))
+
+
+def _definition_paths(body: Sequence[ast.stmt], outer: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
+    for stmt in body:
+        if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            path = (*outer, stmt.name)
+            yield path
+            if isinstance(stmt, ast.ClassDef):
+                yield from _definition_paths(stmt.body, path)
 
 
 def _root_relative(cwd_rel: str | None, node_id: str) -> str:
@@ -1855,6 +1918,7 @@ def derive_verify_plan(
     *,
     list_pkg_tests: Callable[[str], list[str]] | None = None,
     fallback_test_floor: bool = True,
+    screen: TaskScreen | None = None,
 ) -> VerifyPlan:
     """Derive the declarative VerifyPlan for one verify attempt (PRD task γ).
 
@@ -1929,27 +1993,34 @@ def derive_verify_plan(
 
     Task-role merge screen (``plans/merge-pre-verify-screen-prd.md``
     decisions 2 and 8, task 7920): when :func:`_task_screen_applies`, the
-    manifest's node ids join each passed manifest module's ONE pytest slot,
-    never a second pytest run on the prefix, because
+    runnable ids of *screen* join each passed manifest module's ONE pytest
+    slot, never a second pytest run on the prefix, because
     ``verify.py::_executed_module_configs_from_plan`` keeps one command per
-    leg. A diff that would otherwise be TRIVIAL still runs them, and a check
-    that cannot run becomes a :class:`ScreenNote` on the plan, never a
-    failing run.
+    leg. *screen* is the caller's one :func:`task_screen` evaluation for this
+    attempt; None evaluates it here. A diff that would otherwise be TRIVIAL
+    still runs them. A check that cannot run is a :class:`ScreenNote` on the
+    plan, never a failing run, and so is a runnable check whose module
+    *module_configs* lacks. When the predicate is False the plan carries no
+    screen, whatever *screen* was passed.
     """
-    screen = _NO_SCREEN
-    if module_configs and _task_screen_applies(existing_files, module_configs, config, role):
-        assert config is not None  # narrowed by _task_screen_applies
-        screen = _task_screen(config, module_configs, worktree_reader)
-    if screen.notes:
-        logger.warning(
-            'merge screen: %d check note(s) at task role, those ids do not run (fail open): %s',
-            len(screen.notes), ', '.join(dict.fromkeys(note.check for note in screen.notes)),
-        )
-    if is_trivial_diff(existing_files, module_configs, role) and not screen.node_ids_by_module:
+    present = {mc.prefix for mc in module_configs}
+    if not (module_configs and _task_screen_applies(existing_files, module_configs, config, role)):
+        screen = _NO_SCREEN
+    elif screen is None:
+        screen = task_screen(config, role, worktree_reader)
+    unplanned = tuple(
+        ScreenNote(check.id, f"{', '.join(check.node_ids)}: module {check.module} is not in this verify's module set")
+        for check in screen.checks
+        if check.node_ids and check.module not in present
+    )
+    _warn_screen_notes(unplanned)
+    screen_notes = _in_check_order(screen.checks, [*screen.notes, *unplanned])
+    screen_ids = {prefix: ids for prefix, ids in screen.node_ids_by_module.items() if prefix in present}
+    if is_trivial_diff(existing_files, module_configs, role) and not screen_ids:
         return VerifyPlan(
             runs=(PlannedRun('', None, ScopeKind.TRIVIAL, _TRIVIAL_REASON),),
             needs_pipeline_guard_check=(role == 'merge'),
-            screen_notes=screen.notes,
+            screen_notes=screen_notes,
         )
     if module_configs:
         runs: list[PlannedRun] = []
@@ -1971,10 +2042,10 @@ def derive_verify_plan(
                         mc, demand.get(mc.prefix), worktree_reader,
                     ),
                     mc,
-                    screen.node_ids_by_module.get(mc.prefix, ()),
-                    screen.check_ids_by_module.get(mc.prefix, ()),
+                    screen_ids.get(mc.prefix, ()),
+                    screen.check_ids_of(mc.prefix),
                 ))
-        return VerifyPlan(runs=tuple(runs), screen_notes=screen.notes)
+        return VerifyPlan(runs=tuple(runs), screen_notes=screen_notes)
     return VerifyPlan(runs=tuple(_derive_fallback_runs(
         existing_files, config, worktree_reader, role=role,
         fallback_test_floor=fallback_test_floor,

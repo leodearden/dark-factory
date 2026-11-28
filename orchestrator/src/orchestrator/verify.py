@@ -10333,7 +10333,7 @@ async def _run_scoped_verification_body(
             # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of.
             widened_modules = verify_plan.with_demanded_modules(
                 config, module_configs, existing_files, role,
-                _worktree_reader(worktree, cache=_content_cache),
+                verify_plan.task_screen(config, role, _worktree_reader(worktree, cache=_content_cache)),
             )
             added = [mc.prefix for mc in widened_modules[len(module_configs):]]
             if added:

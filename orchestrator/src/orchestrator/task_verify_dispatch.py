@@ -50,6 +50,7 @@ from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_plan import (
     derive_verify_plan,
     executed_module_prefixes,
+    task_screen,
     with_demanded_modules,
 )
 from orchestrator.verify_runner import RunnerUnavailable
@@ -737,7 +738,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         existing = [f for f in files if (call.worktree / f).is_file()]
         reader = _worktree_reader(call.worktree)
         modules = tuple(with_demanded_modules(
-            call.config, call.module_configs, existing, 'task', reader,
+            call.config, call.module_configs, existing, 'task', task_screen(call.config, 'task', reader),
         ))
         plan = derive_verify_plan(existing, list(modules), call.config, reader, role='task')
         return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(plan))
