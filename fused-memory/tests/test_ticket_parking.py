@@ -750,6 +750,111 @@ class TestCuratorFailuresDecidedByThePipeline:
         assert taskmaster.add_task_calls == []
 
 
+async def _landed(interceptor: TaskInterceptor, store: TicketStore, ticket_id: str) -> tuple[str, int]:
+    """The status *ticket_id* resolved to, and the model_verdict its row stores."""
+    answer = await _resolve(interceptor, ticket_id)
+    row = await store.get(ticket_id)
+    assert row is not None
+    return answer['status'], row['model_verdict']
+
+
+class TestModelVerdictPersisted:
+    """A ticket's row says whether it landed where a model verdict put it."""
+
+    @pytest.mark.asyncio
+    async def test_a_real_curators_llm_create_lands_with_a_model_verdict(self, make_interceptor, store):
+        curator = _real_curator(invoke=invoke_by_role(
+            single=agent_result({'action': 'create', 'justification': 'new'}),
+            batch=tripwire('one ticket is a batch of one'),
+        ))
+        interceptor = make_interceptor(curator)
+
+        ticket_id = await _submit(interceptor, 'New work')
+
+        assert await _landed(interceptor, store, ticket_id) == ('created', 1)
+
+    @pytest.mark.asyncio
+    async def test_a_real_curators_llm_drop_onto_a_pooled_task_lands_with_a_model_verdict(
+        self, make_interceptor, store,
+    ):
+        curator = _real_curator(invoke=invoke_by_role(
+            single=agent_result({'action': 'drop', 'target_id': '7', 'justification': 'same as 7'}),
+            batch=tripwire('one ticket is a batch of one'),
+        ))
+
+        async def bundle_over_task_7(candidate: CandidateTask, *_args: Any) -> PreparedCandidate:
+            return prepared(candidate.title, candidate=candidate, pool=pool_with_ids(('7', 'pending')))
+
+        curator.prepare_candidate = AsyncMock(side_effect=bundle_over_task_7)
+        interceptor = make_interceptor(curator)
+
+        ticket_id = await _submit(interceptor, 'Dup work')
+
+        assert await _landed(interceptor, store, ticket_id) == ('combined', 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('decision', 'landed'),
+        [
+            (CuratorDecision(action='create', justification='new'), ('created', 0)),
+            (CuratorDecision(action='create', justification='new', model_judged=True), ('created', 1)),
+            (
+                CuratorDecision(action='drop', target_id='7', justification='same as 7', model_judged=True),
+                ('combined', 1),
+            ),
+            (CuratorDecision(action='drop', justification='no target', model_judged=True), ('created', 0)),
+        ],
+        ids=['unjudged-create', 'judged-create', 'judged-drop', 'judged-drop-falling-through-to-create'],
+    )
+    async def test_a_scripted_decision_lands_with_a_model_verdict_only_where_it_put_the_ticket(
+        self, make_interceptor, store, decision, landed,
+    ):
+        interceptor = make_interceptor(_ScriptedCurator({'Work': [decision]}))
+
+        ticket_id = await _submit(interceptor, 'Work')
+
+        assert await _landed(interceptor, store, ticket_id) == landed
+
+    @pytest.mark.asyncio
+    async def test_a_zero_output_hang_create_lands_without_a_model_verdict(self, make_interceptor, store):
+        no_orchestrator = CuratorFailureError('no orchestrator is running', zero_output_timeout=True)
+        curator = _real_curator(
+            invoke=invoke_by_role(
+                single=zot_agent_result(), batch=tripwire('one ticket is a batch of one'),
+            ),
+            escalator=_escalator_raising(no_orchestrator),
+        )
+        interceptor = make_interceptor(curator)
+
+        ticket_id = await _submit(interceptor, 'Work')
+
+        assert await _landed(interceptor, store, ticket_id) == ('created', 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('edge_judged', 'edge_verdict'), [(True, 1), (False, 0)], ids=['model-edge', 'guard-edge'],
+    )
+    async def test_a_batch_edge_drop_keeps_the_model_verdict_of_its_edge(
+        self, make_interceptor, store, edge_judged, edge_verdict,
+    ):
+        curator = _ScriptedCurator({
+            'A work': [CuratorDecision(action='create', justification='new', model_judged=True)],
+            'B work': [CuratorDecision(
+                action='drop', batch_target_index=0, justification='dup of A', model_judged=edge_judged,
+            )],
+        })
+        interceptor = make_interceptor(curator)
+
+        first, second = await submit_as_one_batch(interceptor, curator, [
+            {'title': 'A work', 'description': 'a'},
+            {'title': 'B work', 'description': 'b'},
+        ], project_root=PROJECT_ROOT)
+
+        assert await _landed(interceptor, store, first) == ('created', 1)
+        assert await _landed(interceptor, store, second) == ('combined', edge_verdict)
+        assert (await store.get(second))['task_id'] == (await store.get(first))['task_id']
+
+
 def _marker_of(metadata: Any) -> dict[str, str] | None:
     marker = metadata.get(DEDUPE_SKIPPED_KEY) if isinstance(metadata, dict) else None
     if marker is None:

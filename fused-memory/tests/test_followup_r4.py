@@ -79,6 +79,7 @@ async def test_an_exhausted_bundle_resolves_onto_the_owner_and_records_the_dropp
     outcome = await stack.ticket_outcome(ticket)
     assert outcome is not None
     assert outcome['idempotency_dropped_items'] == [{'key': _key(_I1), 'task_id': owner}]
+    assert (await stack.ticket_store.get(ticket))['model_verdict'] == 0
 
 
 @pytest.mark.asyncio
