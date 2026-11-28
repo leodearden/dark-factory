@@ -60,6 +60,13 @@ def test_the_narrow_merge_gate_is_on(root_config: OrchestratorConfig) -> None:
     assert root_config.narrow_merge_gate.enabled is True
 
 
+def test_the_docs_class_reverify_is_on(root_config: OrchestratorConfig) -> None:
+    """Leo's 2026-11-20 ruling, gate task 10572 question 8: Dark Factory switches the docs-class
+    re-verify on at landing (task 6661)."""
+    gate = root_config.narrow_merge_gate
+    assert (gate.enabled, gate.reverify_docs_delta) == (True, True)
+
+
 @pytest.mark.parametrize('path', PROSE)
 def test_a_prose_file_takes_the_docs_gate(root_config: OrchestratorConfig, path: str) -> None:
     assert _gate_for_added(path, root_config) is MergeGateResolution.DOCS
