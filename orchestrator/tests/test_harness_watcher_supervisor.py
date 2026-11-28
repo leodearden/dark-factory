@@ -15,13 +15,11 @@ Steps covered by this file:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -944,23 +942,6 @@ def _make_loop_harness(tmp_path: Path) -> Harness:
     return h
 
 
-@contextlib.contextmanager
-def _patch_monotonic_for_this_thread(fake: Callable[[], float]) -> Iterator[None]:
-    """Serve *fake* as ``time.monotonic`` to the entering thread only (task 5676).
-
-    ``orchestrator.harness.time`` is the stdlib module, so the patch is
-    process-global; every other thread keeps reading the real clock.
-    """
-    real_monotonic = time.monotonic
-    owner = threading.get_ident()
-
-    def monotonic() -> float:
-        return fake() if threading.get_ident() == owner else real_monotonic()
-
-    with patch('orchestrator.harness.time.monotonic', new=monotonic):
-        yield
-
-
 def _build_monotonic_timestamps(
     durations: list[float],
     *,
@@ -969,11 +950,11 @@ def _build_monotonic_timestamps(
     """Build paired (start, end) monotonic timestamps for a sequence of rotations.
 
     Each entry *d* in *durations* contributes ``[t0, t0 + d]`` to the list,
-    representing the two ``time.monotonic()`` calls made inside the supervisor
+    representing the two clock reads made inside the supervisor
     for each rotation (one before, one after).
 
     When *expect_cancelled* is ``True`` (the default), one trailing ``t0``
-    is appended to cover the start-of-rotation ``time.monotonic()`` call
+    is appended to cover the start-of-rotation clock read
     that happens before the cancelling (n+1)th ``fake_rotation`` raises
     ``CancelledError``.
 
@@ -1002,8 +983,7 @@ async def _run_supervisor_with_rotation_durations(
     """Drive _watcher_supervisor_loop with controlled per-rotation durations.
 
     Each entry in *rotation_durations_secs* becomes one paired (start, end)
-    timestamp served by a thread-scoped ``time.monotonic`` patch, so only the
-    calling thread consumes the script.
+    timestamp served through the loop's injected ``clock``.
 
     When *expect_cancelled* is ``True`` (the default), a final start timestamp
     is appended and ``fake_rotation`` raises ``CancelledError`` on the (n+1)th
@@ -1046,36 +1026,35 @@ async def _run_supervisor_with_rotation_durations(
     if expect_cancelled:
         with (
             patch('orchestrator.harness.asyncio.sleep', recording_sleep),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
     else:
         with (
             patch('orchestrator.harness.asyncio.sleep', recording_sleep),
-            _patch_monotonic_for_this_thread(fake_monotonic),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
     return sleep_durations
 
 
 # ---------------------------------------------------------------------------
-# task 5676: the scripted supervisor clock serves only the test's own thread
+# task 5720: the supervisor reads only its injected clock
 # ---------------------------------------------------------------------------
 
-class TestScriptedSupervisorClockIgnoresOtherThreads:
+class TestWatcherSupervisorInjectedClock:
 
     @pytest.mark.asyncio
-    async def test_background_monotonic_reader_does_not_consume_scripted_timestamps(
+    async def test_loop_reads_injected_clock_while_another_thread_reads_time_monotonic(
         self, tmp_path: Path,
     ) -> None:
-        """A foreign thread reading ``time.monotonic()`` mid-loop must not
-        consume the supervisor's exact-length timestamp script.
+        """The loop reads only the clock it is given, so a background thread
+        reading the process clock throughout cannot perturb it.
 
-        The digest hook blocks each iteration until the reader has read the
-        clock inside the patched window, so the steal is forced
-        deterministically rather than left to GIL scheduling.
+        The reader thread is kept on purpose as a guard on this file's helpers:
+        it fails only if a scripted clock goes back to being installed by
+        patching the process-wide ``time.monotonic``, where a foreign read
+        would drain the script or raise.
         """
         h = _make_loop_harness(tmp_path)
         h.config = h.config.model_copy(update={
@@ -1108,7 +1087,7 @@ class TestScriptedSupervisorClockIgnoresOtherThreads:
             if not read_in_window.wait(timeout=5.0):
                 pytest.fail(
                     'monotonic-reader thread never read the clock inside the '
-                    'patched window; the regression test cannot prove anything'
+                    'loop iteration; the test cannot prove anything'
                 )
             window_open.clear()
 
@@ -1119,18 +1098,21 @@ class TestScriptedSupervisorClockIgnoresOtherThreads:
         )
         reader.start()
         try:
-            sleep_durations = await _run_supervisor_with_rotation_durations(h, [1.0] * 4)
+            sleep_durations = await _run_supervisor_with_rotation_durations(
+                h, [1.0, 1.0, 121.0, 1.0],
+            )
         finally:
             stop.set()
             reader.join(timeout=5.0)
 
         assert not reader.is_alive(), 'monotonic-reader thread did not stop within 5s'
         assert reader_errors == [], (
-            f'monotonic-reader thread hit the scripted clock and raised: {reader_errors!r}'
+            f'monotonic-reader thread raised while reading the clock: {reader_errors!r}'
         )
-        assert sleep_durations == pytest.approx([1.0, 2.0, 4.0, 8.0]), (
-            f'Expected the scripted exponential floor [1.0, 2.0, 4.0, 8.0] with a '
-            f'concurrent foreign clock reader; got {sleep_durations}'
+        assert sleep_durations == pytest.approx([1.0, 2.0, 1.0, 1.0]), (
+            f'Expected the healthy third rotation to reset the degenerate floor '
+            f'([1.0, 2.0, 1.0, 1.0]); the real clock would give [1.0, 2.0, 4.0, 8.0]. '
+            f'Got {sleep_durations}'
         )
 
 
@@ -1447,12 +1429,11 @@ class TestWatcherCrashloopTrip:
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
         h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
 
-        # patch monotonic to return a stable time (all exits within the window)
+        # a stable clock (all exits within the window)
         stable_time = time.monotonic()
-        with patch('orchestrator.harness.asyncio.sleep', fake_sleep), \
-             _patch_monotonic_for_this_thread(lambda: stable_time):
+        with patch('orchestrator.harness.asyncio.sleep', fake_sleep):
             # Loop should exit after max_restarts unclean exits
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: stable_time)
 
         # pause_scheduler called exactly once with the crashloop reason
         assert pause_calls == [('watcher_crashloop', PauseClass.WATCHER_GUARD)], (
@@ -1551,11 +1532,10 @@ class TestWatcherCrashloopTrip:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
             # Loop should cancel (not trip) because old exits are evicted
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert pause_calls == [], (
             'Old exits outside window should be evicted; pause_scheduler must NOT trip'
@@ -1605,12 +1585,11 @@ class TestWatcherCrashloopTrip:
         stable_time = time.monotonic()
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(lambda: stable_time),
         ):
             # Supervisor must return even though pause_scheduler raises.
             # In RED state: CancelledError fires at max_restarts*2+1 rotations, and
             # rotation_calls != max_restarts assertion reveals the defect.
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: stable_time)
 
         # pause_scheduler was called exactly once with the crashloop reason
         assert pause_calls == [('watcher_crashloop', PauseClass.WATCHER_GUARD)], (
@@ -1670,10 +1649,9 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert len(h._watcher_degenerate_clean_exits) == 1, (
             f'Expected 1 degenerate-clean entry after fast rotation; '
@@ -1716,10 +1694,9 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert len(h._watcher_degenerate_clean_exits) == 0, (
             f'Expected 0 degenerate-clean entries for slow rotation; '
@@ -1777,10 +1754,9 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
         ):
             # Loop should exit after max_misconfig fast-clean exits (no CancelledError)
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert pause_calls == [('watcher_misconfigured', PauseClass.WATCHER_GUARD)], (
             f'Expected pause_scheduler("watcher_misconfigured") once; got {pause_calls}'
@@ -1865,11 +1841,10 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
             # Loop should cancel (not trip) because old entries are evicted
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert pause_calls == [], (
             'Old degenerate exits outside window should be evicted; '
@@ -1945,10 +1920,9 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
         ):
             # Supervisor must return even though pause_scheduler raises.
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert pause_calls == [('watcher_misconfigured', PauseClass.WATCHER_GUARD)], (
             f'Expected pause_scheduler("watcher_misconfigured") once; got {pause_calls}'
@@ -2166,7 +2140,7 @@ class TestWatcherMisconfiguredGuard:
         Mirrors test_degenerate_clean_floor_does_not_overflow_at_high_consecutive
         for the unclean-exit exponential backoff site (same overflow bug, different
         code path — uses consecutive_unclean instead of consecutive_degenerate_clean).
-        No time.monotonic patch needed: the unclean path is duration-independent.
+        No scripted clock needed: the unclean path is duration-independent.
 
         RED: without the exponent clamp the unclean-path OverflowError is caught by
         the broad ``except Exception`` handler (harness.py) and the loop degrades
@@ -2292,10 +2266,9 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', fake_sleep),
-            _patch_monotonic_for_this_thread(lambda: next(monotonic_iter)),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: next(monotonic_iter))
 
         base = h.config.watcher_subprocess_restart_backoff_secs
         assert len(sleep_durations) == 4, (
@@ -2642,15 +2615,14 @@ class TestMaybeWriteDigestSurfacesMissingState:
 
         h._run_watcher_rotation = fake_rotation  # type: ignore[method-assign]
 
-        # time.monotonic: return 0.0 for all calls (start=end=0.0, duration=0).
+        # clock: return 0.0 for all calls (start=end=0.0, duration=0).
         # asyncio.sleep: instant no-op so the degenerate-clean backoff floor
         # doesn't actually sleep.
         with (
-            _patch_monotonic_for_this_thread(lambda: 0.0),
             patch('orchestrator.harness.asyncio.sleep', new=AsyncMock()),
             pytest.raises(AttributeError, match='_escalation_event_count'),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: 0.0)
 
     @pytest.mark.asyncio
     async def test_supervisor_loop_wrapper_surfaces_non_counter_attribute_error(
@@ -2691,12 +2663,11 @@ class TestMaybeWriteDigestSurfacesMissingState:
         # propagates the error regardless of its origin.
         digest_mock = AsyncMock(side_effect=AttributeError('scheduler'))
         with (
-            _patch_monotonic_for_this_thread(lambda: 0.0),
             patch('orchestrator.harness.asyncio.sleep', new=AsyncMock()),
             patch.object(h, '_maybe_write_digest', digest_mock),
             pytest.raises(AttributeError, match='scheduler'),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -4037,10 +4008,9 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', recording_sleep),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert rotation_calls >= 1, (
             'Expected _run_watcher_rotation to be invoked when an actionable L1 is pending'
@@ -4272,10 +4242,9 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', recording_sleep),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert rotation_calls == 1, (
             f'Expected exactly one rotation on the actionable-L1 path; got {rotation_calls}'
