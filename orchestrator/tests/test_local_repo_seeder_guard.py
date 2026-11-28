@@ -34,21 +34,16 @@ _NOT_YET_MIGRATED = frozenset({
     '_merge_deep_scene.py',
     '_verify_merge_cli_fixtures.py',  # debt: task 11025
     'test_agent_capability_wiring.py',
-    'test_architect_all_committed_plan.py',
     'test_atomic_train_merge.py',
     'test_create_merge_worktree_retry.py',
     'test_deterministic_provenance_wire_e2e.py',  # debt: task 11025
     'test_dry_run_unblock.py',  # debt: task 11026
     'test_git_repo_isolation_guard.py',
-    'test_harness_infra_resume_truthful.py',
-    'test_harness_plan_step_rederive.py',
-    'test_harness_wip_step_detection.py',
     'test_merge_queue_bounce.py',
     'test_merge_queue_conflict_graph.py',
     'test_merge_queue_invariant_integration_gate.py',
     'test_merge_queue_multihost_wiring.py',
     'test_merge_queue_two_layer_integration.py',
-    'test_rebase_verify_cost.py',
     'test_reconcile_done_step_commits.py',
     'test_reopen_sticks_e2e.py',  # debt: task 11025
     'test_roles_ancestry_check.py',  # debt: task 11025
@@ -59,15 +54,12 @@ _NOT_YET_MIGRATED = frozenset({
     'test_suffix_conflict_tracker.py',
     'test_train_integration.py',
     'test_verify_events_units.py',  # debt: task 11025
-    'test_verify_phase_rebase.py',
     'test_verify_scope_inversion_boundary.py',
     'test_workflow.py',
     'test_workflow_agent_session_preserve.py',
     'test_workflow_escalated_steward_stall.py',
-    'test_workflow_signature_loop_guard.py',
     'test_workflow_status_on_resume.py',
     'test_workflow_truthful_commit_stamp.py',
-    'test_workflow_verify_retry.py',
 })
 
 
