@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,6 +39,7 @@ from shared.project_layout import escalation_queue_dir
 from shared.task_submit import SubmitOutcome, SubmittedTask
 
 from orchestrator import flake_debt_drain
+from orchestrator.artifacts import TaskArtifacts
 from orchestrator.background_service import BackgroundService, ManagedService
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -52,6 +55,7 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
+from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
 
 # Canonical start-order registration list — task 2241 plan.json "HARNESS
@@ -62,7 +66,8 @@ from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, g
 # and the eight BackgroundService sweeps follow, then the always-on services
 # that keep their cadence whatever the dispatch loop does (task 5344; the
 # verify-admission watch, task 5628; the flake-debt drain, task 6934; the
-# flake-debt resolution sweep, task 8409).
+# flake-debt resolution sweep, task 8409). task-meta-gc follows warm-lane-gc on
+# its own timer (task 3159).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
     'escalation-server',
@@ -77,6 +82,7 @@ _CANONICAL_ORDER = [
     'deterministic-recon-sweep',
     'scheduled-deploy-settle',
     'warm-lane-gc',
+    'task-meta-gc',
     'stale-service-restart',
     'merge-heartbeat',
     'verify-admission-watch',
@@ -132,6 +138,17 @@ class TestLifecycleRegistrationOrder:
         gated = {'deterministic-recon-sweep', 'scheduled-deploy-settle'}
         names = [s.name for s in harness._lifecycle.services]
         assert names == [n for n in _CANONICAL_ORDER if n not in gated]
+
+    def test_disabled_task_meta_gc_is_absent(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.task_meta_gc.enabled = False
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        names = [s.name for s in harness._lifecycle.services]
+        assert names == [n for n in _CANONICAL_ORDER if n != 'task-meta-gc']
 
     @pytest.mark.asyncio
     async def test_a_scheduled_deploy_settle_pass_without_a_queue_warns(
@@ -430,6 +447,75 @@ class TestFlakeDebtDrainPass:
         [record] = fresh.get_by_task(STALE_DUE_ESCALATION_SENTINEL, status='pending')
         assert record.level == 1
         assert record.category == 'infra_issue'
+
+
+class TestTaskMetaGcPass:
+    """The registered ``task-meta-gc`` pass reads the scheduler and the queue when it runs.
+
+    Both are bound after ``_build_lifecycle_registry``: the escalation queue is
+    created later by ``_start_escalation_server``.
+    """
+
+    @staticmethod
+    def _aged_task_root(h: Harness, task_id: str) -> Path:
+        root = TaskArtifacts.task_root_for(h.git_ops.worktree_base, task_id)
+        root.mkdir(parents=True)
+        (root / 'plan.json').write_text('{}')
+        old = time.time() - 20 * 86400
+        os.utime(root / 'plan.json', (old, old))
+        os.utime(root, (old, old))
+        return root
+
+    @staticmethod
+    def _gc_service(h: Harness) -> BackgroundService:
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'task-meta-gc'
+        ]
+        return service
+
+    @pytest.mark.asyncio
+    async def test_pass_reclaims_an_aged_terminal_root(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger='orchestrator.task_meta_gc')
+        config = OrchestratorConfig(project_root=tmp_path)
+        h = Harness(config)
+        h._build_lifecycle_registry()
+        h.scheduler.get_statuses = AsyncMock(return_value=({'77': 'done'}, None))
+        root = self._aged_task_root(h, '77')
+        service = self._gc_service(h)
+
+        assert service.interval_secs == config.task_meta_gc.interval_secs
+        await service.pass_fn()
+
+        assert not root.exists()
+        assert any('task-meta gc: reclaimed 1 task roots' in m for m in _messages(caplog))
+
+    @pytest.mark.asyncio
+    async def test_a_failed_pass_files_on_the_live_harness_queue(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.escalation.host = '127.0.0.1'
+        config.escalation.port = 0
+        config.task_meta_gc.failure_streak_threshold = 1
+        h = Harness(config)
+        h.review_checkpoint = None
+        h._build_lifecycle_registry()
+        await create_server_kwargs(h)
+        h.scheduler.get_statuses = AsyncMock(
+            side_effect=[({'77': 'done'}, None), ({}, RuntimeError('fm down'))],
+        )
+        root = self._aged_task_root(h, '77')
+
+        await self._gc_service(h).pass_fn()
+
+        fresh = EscalationQueue(escalation_queue_dir(tmp_path))
+        [record] = fresh.get_by_task(TASK_META_GC_SENTINEL, status='pending')
+        assert record.level == 1
+        assert record.task_meta_gc_failure is not None
+        assert record.task_meta_gc_failure['failed_total'] == 1
+        assert root.is_dir()
 
 
 # ---------------------------------------------------------------------------
