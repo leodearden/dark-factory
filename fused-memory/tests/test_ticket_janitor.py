@@ -24,7 +24,7 @@ from typing import IO, Literal, overload
 import pytest
 import pytest_asyncio
 from _escalation_queue_probe import probe_escalation_queue_io
-from _fm_helpers import LoopFreedomProbe
+from _fm_helpers import LoopFreedomProbe, seed_resolved_ticket
 from _swallowed_failure_log import swallowed_causes
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
@@ -1735,8 +1735,6 @@ class TestCurationBacklogEscalation:
         store, tmp_path, pid, *, title: str, reason: DeferReason, error: str,
     ) -> str:
         """A ticket parked for *reason* an hour ago and again ten minutes ago, around another's create."""
-        from _fm_helpers import seed_resolved_ticket
-
         now = datetime.now(UTC)
         ticket_id = await _park(
             store, pid, title=title, reason=reason, deferrals=2, error=error,
@@ -1744,7 +1742,7 @@ class TestCurationBacklogEscalation:
         )
         await seed_resolved_ticket(
             store, tmp_path / 'tickets.db', pid, status='created',
-            latency_s=1.0, resolved_at=now - timedelta(minutes=30),
+            latency_s=1.0, resolved_at=now - timedelta(minutes=30), model_verdict=True,
         )
         return ticket_id
 
@@ -1803,6 +1801,27 @@ class TestCurationBacklogEscalation:
         assert record.severity == 'blocking'
         assert 'no other submission curated' in record.summary
         assert json.loads(record.detail)['kind'] == 'nothing-curated'
+
+    @pytest.mark.asyncio
+    async def test_an_idempotency_hit_while_a_ticket_fails_keeps_the_blocking_record(
+        self, store, tmp_path, pid,
+    ):
+        llm_failed = DeferReason.LLM_FAILED
+        now = datetime.now(UTC)
+        await _park(
+            store, pid, title='stalled', reason=llm_failed, deferrals=2,
+            parked_at=now - timedelta(hours=1), last_parked_at=now - timedelta(minutes=10),
+        )
+        await seed_resolved_ticket(
+            store, tmp_path / 'tickets.db', pid, status='combined', reason='idempotency_hit',
+            latency_s=1.0, resolved_at=now - timedelta(minutes=30),
+        )
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        [record] = self._pending(tmp_path, llm_failed, BacklogKind.NOTHING_CURATED)
+        assert record.severity == 'blocking'
+        assert self._pending(tmp_path, llm_failed, BacklogKind.OTHERS_CURATED) == []
 
     @pytest.mark.asyncio
     async def test_an_outage_and_a_poisoned_ticket_of_one_reason_file_separately(

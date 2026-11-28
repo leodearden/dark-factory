@@ -1031,6 +1031,7 @@ class TestCurationParking:
             assert legacy['next_attempt_at'] is None
             assert legacy['defer_reason'] is None
             assert _history(legacy) == (None, 0, None, None)
+            assert legacy['model_verdict'] == 0
             assert await _park(store, 'tkt_legacy') == 1
         finally:
             await store.close()
@@ -1038,7 +1039,7 @@ class TestCurationParking:
         with sqlite3.connect(db_path) as conn:
             columns = {row[1] for row in conn.execute('PRAGMA table_info(tickets)')}
             indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        assert {'attempts', 'next_attempt_at', 'defer_reason', *_HISTORY_COLUMNS} <= columns
+        assert {'attempts', 'next_attempt_at', 'defer_reason', 'model_verdict', *_HISTORY_COLUMNS} <= columns
         assert 'ix_tickets_status_next_attempt' in indexes
 
     @pytest.mark.asyncio
@@ -1349,9 +1350,12 @@ async def _failing_between(
 
 async def _resolved(
     store: TicketStore, db_path, project: str, *, status: str = 'created', at: datetime = _T2,
+    model_verdict: bool = True, reason: str | None = None,
 ) -> str:
     tid = await store.submit(project, '{}')
-    assert await store.mark_resolved(tid, status=status, task_id='7') is True
+    assert await store.mark_resolved(
+        tid, status=status, task_id='7', reason=reason, model_verdict=model_verdict,
+    ) is True
     _rewrite_row(db_path, tid, resolved_at=at.isoformat())
     return tid
 
@@ -1361,6 +1365,32 @@ async def _kinds(store: TicketStore) -> list[tuple[str, BacklogKind, int, int]]:
         (group.project_id, group.kind, group.count, group.curated_meanwhile)
         for group in await store.summarise_awaiting_curation()
     ]
+
+
+class TestModelVerdictColumn:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['created', 'combined'])
+    async def test_a_landed_resolve_persists_its_model_verdict(self, store, status):
+        judged = await store.submit('p', '{}')
+        unjudged = await store.submit('p', '{}')
+
+        assert await store.mark_resolved(judged, status=status, task_id='7', model_verdict=True)
+        assert await store.mark_resolved(unjudged, status=status, task_id='7')
+
+        assert (await store.get(judged))['model_verdict'] == 1
+        assert (await store.get(unjudged))['model_verdict'] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['failed', 'refused', 'cancelled'])
+    async def test_a_resolve_that_landed_no_task_refuses_a_model_verdict(self, store, status):
+        tid = await store.submit('p', '{}')
+
+        with pytest.raises(ValueError) as raised:
+            await store.mark_resolved(tid, status=status, model_verdict=True)
+
+        assert 'model_verdict' in str(raised.value)
+        assert status in str(raised.value)
+        assert (await store.get(tid))['status'] == TicketStatus.PENDING
 
 
 class TestCuratedWhileFailing:
@@ -1387,27 +1417,30 @@ class TestCuratedWhileFailing:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ('project', 'status', 'at'),
+        ('project', 'status', 'at', 'model_verdict'),
         [
-            ('p', 'created', _T1 - timedelta(minutes=1)),
-            ('p', 'created', _T1),
-            ('p', 'created', _T3),
-            ('p', 'created', _T3 + timedelta(minutes=1)),
-            ('p', 'failed', _T2),
-            ('p', 'refused', _T2),
-            ('p', 'cancelled', _T2),
-            ('q', 'created', _T2),
+            ('p', 'created', _T1 - timedelta(minutes=1), True),
+            ('p', 'created', _T1, True),
+            ('p', 'created', _T3, True),
+            ('p', 'created', _T3 + timedelta(minutes=1), True),
+            ('p', 'failed', _T2, False),
+            ('p', 'refused', _T2, False),
+            ('p', 'cancelled', _T2, False),
+            ('q', 'created', _T2, True),
+            ('p', 'created', _T2, False),
+            ('p', 'combined', _T2, False),
         ],
         ids=[
             'before-the-window', 'at-its-start', 'at-its-end', 'after-the-window',
             'failed', 'refused', 'cancelled', 'another-project',
+            'created-without-a-model-verdict', 'combined-without-a-model-verdict',
         ],
     )
     async def test_only_a_verdict_of_the_same_project_strictly_inside_the_window_counts(
-        self, store, db_path, project, status, at,
+        self, store, db_path, project, status, at, model_verdict,
     ):
         await _failing_between(store, 'p', _T1, _T3)
-        await _resolved(store, db_path, project, status=status, at=at)
+        await _resolved(store, db_path, project, status=status, at=at, model_verdict=model_verdict)
 
         assert await _kinds(store) == [('p', BacklogKind.NOTHING_CURATED, 1, 0)]
 
@@ -1418,6 +1451,21 @@ class TestCuratedWhileFailing:
         await _resolved(store, db_path, 'p', at=_T2)
 
         assert await _kinds(store) == [('p', BacklogKind.NOTHING_CURATED, 1, 0)]
+
+    @pytest.mark.asyncio
+    async def test_an_idempotency_hit_inside_the_window_is_nothing_curated(self, store, db_path):
+        parked = await _failing_between(store, 'p', _T1, _T3, reason=DeferReason.LLM_FAILED)
+        hit = await store.submit('p', '{}')
+        assert await store.mark_resolved(hit, status='combined', task_id='7', reason='idempotency_hit')
+        _rewrite_row(db_path, hit, resolved_at=_T2.isoformat())
+
+        [group] = await store.summarise_awaiting_curation()
+        rows = await store.oldest_awaiting_curation(
+            'p', defer_reason=DeferReason.LLM_FAILED, kind=BacklogKind.NOTHING_CURATED, limit=10,
+        )
+
+        assert (group.kind, group.curated_meanwhile) == (BacklogKind.NOTHING_CURATED, 0)
+        assert [(row['ticket_id'], row['curated_meanwhile']) for row in rows] == [(parked, 0)]
 
     @pytest.mark.asyncio
     async def test_a_legacy_row_without_a_window_is_nothing_curated(self, store, db_path):

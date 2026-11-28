@@ -1480,6 +1480,7 @@ async def seed_resolved_ticket(
     latency_s: float,
     resolved_at: datetime,
     reason: str | None = None,
+    model_verdict: bool = False,
 ) -> str:
     """Submit and resolve one ticket, then pin its age and resolve latency.
 
@@ -1490,7 +1491,9 @@ async def seed_resolved_ticket(
     import aiosqlite
 
     ticket_id = await store.submit(project_id, '{}')
-    await store.mark_resolved(ticket_id, status=status, task_id='1', reason=reason)
+    await store.mark_resolved(
+        ticket_id, status=status, task_id='1', reason=reason, model_verdict=model_verdict,
+    )
     created_at = resolved_at - timedelta(seconds=latency_s)
     async with aiosqlite.connect(str(db_path), timeout=5) as db:
         await db.execute(
