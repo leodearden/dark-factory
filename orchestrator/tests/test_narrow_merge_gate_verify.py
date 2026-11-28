@@ -304,6 +304,15 @@ class TestRebaseDocsGateDecision:
 
         assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.EVIDENCE_ABSENT, _GUARD)
 
+    async def test_a_code_move_is_rejected_on_its_class_before_any_evidence_is_read(self, scene: _Scene) -> None:
+        rebased = scene.rebased({_SOURCE: '"""Module."""\nx = 2\n'})
+        (rebased.worktree / _GUARD).unlink()
+
+        decision = await _rebase_decide(scene, rebased)
+
+        assert _outcome(decision) == _full(MissReason.NOT_ALLOWLISTED, _SOURCE)
+        assert decision.changed_paths == (_SOURCE,)
+
     async def test_a_rebased_tree_that_is_not_the_verified_tree_plus_a_docs_move_is_the_full_gate(
         self, scene: _Scene,
     ) -> None:

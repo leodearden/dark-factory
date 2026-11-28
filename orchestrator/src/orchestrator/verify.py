@@ -4541,16 +4541,24 @@ async def _rebase_docs_gate_decision_body(
         return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
     intervening_paths = {change.path for change in intervening}
     delta = (*intervening, *(change for change in realized if change.path not in intervening_paths))
+    # Pure and cheap, so it runs before the evidence scan: most moves of main are code, and miss here.
+    classification = _classify_docs_deltas((intervening, realized), config.narrow_merge_gate.docs_paths)
+    if classification.miss is not None:
+        return NarrowGateDecision.full(classification.miss, tuple(change.path for change in delta))
 
-    async def classify() -> GateClassification:
-        docs_paths = config.narrow_merge_gate.docs_paths
-        for part in (intervening, realized):
-            classification = classify_docs_change(part, docs_paths)
-            if classification.miss is not None:
-                return classification
-        return GateClassification(MergeGateResolution.DOCS)
+    async def classified() -> GateClassification:
+        return classification
 
-    return await _narrow_gate_decision_over_delta(worktree, config, merge_sha, delta, classify)
+    return await _narrow_gate_decision_over_delta(worktree, config, merge_sha, delta, classified)
+
+
+def _classify_docs_deltas(deltas: Sequence[Sequence[ChangedPath]], docs_paths: Sequence[str]) -> GateClassification:
+    """DOCS when ``classify_docs_change`` admits every one of *deltas*; otherwise the first one's miss."""
+    for delta in deltas:
+        classification = classify_docs_change(delta, docs_paths)
+        if classification.miss is not None:
+            return classification
+    return GateClassification(MergeGateResolution.DOCS)
 
 
 async def _narrow_gate_decision_over_delta(
