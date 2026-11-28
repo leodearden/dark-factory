@@ -11,6 +11,7 @@ from shared.config_key_lookup import (
     NoSuchConfigKey,
     ReloadTier,
     describe_config_key,
+    render_config_key_lookup,
 )
 
 
@@ -190,3 +191,46 @@ class TestNotAKeyHints:
     def test_a_wholly_absent_name_has_no_hints(self):
         missing = _missing('totally_absent')
         assert (missing.value_of, missing.same_name_at, missing.nearest_parent) == ((), (), None)
+
+
+def _rendered(path: str) -> str:
+    return render_config_key_lookup(_describe(path))
+
+
+class TestRendering:
+    def test_a_green_key_shows_its_type_tier_and_values(self):
+        rendered = _rendered('host_policy')
+        for fact in ('host_policy', 'Literal', 'green', 'prefer_local', 'prefer_remote'):
+            assert fact in rendered
+
+    def test_a_restart_key_shows_its_description(self):
+        rendered = _rendered('max_tasks')
+        assert 'restart' in rendered
+        assert 'How many tasks run at once.' in rendered
+
+    def test_a_mixed_section_lists_its_children(self):
+        rendered = _rendered('git')
+        for fact in ('mixed', 'main_branch', 'spare_warm_lanes', 'lane_mode'):
+            assert fact in rendered
+
+    def test_a_deprecated_key_says_so(self):
+        assert 'deprecated' in _rendered('old_knob').lower()
+
+    def test_a_value_says_it_is_not_a_key_and_names_its_field(self):
+        rendered = _rendered('prefer_local')
+        assert 'prefer_local' in rendered
+        assert 'not' in rendered.lower()
+        assert 'host_policy' in rendered
+
+    def test_a_misplaced_key_names_its_real_home(self):
+        assert 'git.spare_warm_lanes' in _rendered('spare_warm_lanes')
+
+    def test_a_typo_under_a_section_names_the_section(self):
+        hint_lines = _rendered('git.bogus').splitlines()[1:]
+        assert any('git' in line for line in hint_lines)
+
+    def test_a_wholly_absent_name_is_one_statement_with_no_hints(self):
+        lines = _rendered('totally_absent').strip().splitlines()
+        assert len(lines) == 1
+        assert 'totally_absent' in lines[0]
+        assert 'not' in lines[0].lower()
