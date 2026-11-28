@@ -372,3 +372,23 @@ def test_an_unreachable_store_cannot_run_and_names_it(triaged: SittingHome) -> N
 
     assert proc.returncode == COULD_NOT_RUN, _output(proc)
     assert UNREACHABLE_STORE in proc.stderr, _output(proc)
+
+
+MALFORMED_SECTIONS = [
+    pytest.param('seams_extra', 'C9', 'seams_extra[1]', id='seam-entry-a-string'),
+    pytest.param('seams_extra', {'owner': 'S1', 'consumers': ['S3']}, 'seams_extra[1]', id='seam-entry-no-seam'),
+    pytest.param('invariants', {'n': 3, 'statement': 'x', 'owner': 'S1', 'inv_id': 11}, 'invariants[2]',
+                 id='invariant-id-a-number'),
+]
+
+
+@pytest.mark.parametrize(('section', 'entry', 'named'), MALFORMED_SECTIONS)
+def test_a_malformed_seam_or_invariant_entry_cannot_run_and_names_it(
+    seeded: SittingHome, section: str, entry: Any, named: str,
+) -> None:
+    _edit(seeded.home.program_json, lambda data: data[section].append(entry))
+
+    proc = _check(seeded)
+
+    assert proc.returncode == COULD_NOT_RUN, _output(proc)
+    assert named in proc.stderr and 'Traceback' not in proc.stderr, _output(proc)

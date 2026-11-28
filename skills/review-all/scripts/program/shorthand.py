@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import re
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -59,17 +60,35 @@ def _family(
     return Family(name, tuple(map(re.compile, patterns)), allowed_in_parentheses)
 
 
+_ABSENT: Any = object()
+
+
+def _entry_ids(
+    home: program_facts.HomeRead, section: state.ProgramSection, field: str, *, nullable: bool = False,
+) -> list[str]:
+    """Each *section* entry's *field*, program.json's entries then each amendment's; a StateError naming the
+    entry when it is no object whose *field* is text, or null when *nullable*."""
+    ids: list[str] = []
+    for index, entry in enumerate(program_facts.program_section(home, section)):
+        value = entry.get(field, _ABSENT) if isinstance(entry, Mapping) else _ABSENT
+        if isinstance(value, str):
+            ids.append(value)
+        elif value is not None or not nullable:
+            shape = 'text or null' if nullable else 'text'
+            raise state.StateError(f'{section}[{index}], counting program.json then amend_program lines, is no '
+                                   f'object whose {field!r} is {shape}: {entry!r}')
+    return ids
+
+
 def _seam_ids(home: program_facts.HomeRead) -> list[str]:
-    extra = program_facts.program_section(home, state.ProgramSection.SEAMS_EXTRA)
     return [
         *(seam for stream in home.run.program.streams for seam in stream.seams),
-        *(entry['seam'] for entry in extra),
+        *_entry_ids(home, state.ProgramSection.SEAMS_EXTRA, 'seam'),
     ]
 
 
 def _invariant_ids(home: program_facts.HomeRead) -> list[str]:
-    invariants = program_facts.program_section(home, state.ProgramSection.INVARIANTS)
-    return [entry['inv_id'] for entry in invariants if entry['inv_id'] is not None]
+    return _entry_ids(home, state.ProgramSection.INVARIANTS, 'inv_id', nullable=True)
 
 
 def _masked(text: str) -> str:
