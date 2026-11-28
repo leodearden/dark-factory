@@ -61,8 +61,9 @@ def strip_snapshot_lines(text: str) -> tuple[str, int]:
 #
 # Detection is deterministic lexical matching (word-boundary alternation over
 # a fixed marker list), mirroring is_count_snapshot above and
-# detect_task_dump_contamination below rather than semantic/LLM
-# classification: no fragile thresholds, fully unit-testable. This may
+# fused-memory/src/fused_memory/reconciliation/task_filter.py::detect_task_dump_contamination
+# rather than semantic/LLM classification: no fragile thresholds, fully
+# unit-testable. This may
 # occasionally false-positive on prose that combines both marker classes
 # without describing an actual state transition; the impact is bounded — a
 # rejected recon write is simply rephrased and retried, the same tolerance
