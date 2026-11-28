@@ -23,10 +23,14 @@ from typing import Protocol
 
 from escalation.amendments import RepeatScope
 from escalation.models import Escalation, cascade_parent_id
-from escalation.queue import EscalationQueue, index_pending_l2_parents
+from escalation.queue import EscalationQueue, ResolveOutcome, blank_resolve_outcome
 from shared.task_statuses import TaskStatus
 
-from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient, SchedulerTaskStore
+# Named for its first caller; here it is a general task-metadata client.
+from orchestrator.chronic_flake import (
+    SchedulerChronicFlakeTaskClient as SchedulerTaskMetadataClient,
+)
+from orchestrator.chronic_flake import SchedulerTaskStore
 from orchestrator.escalation_moot import (
     MootEvidence,
     MootReason,
@@ -85,9 +89,14 @@ class MootSweep:
         self._allowlist = allowlist
         self._event_store = event_store
 
-    async def run(self, pending: list[Escalation]) -> MootPassResult:
-        """Judge every pending L1/L2 in *pending* and apply the verdicts."""
-        candidates = [r for r in pending if is_eligible(r)]
+    async def run(self, records: list[Escalation]) -> MootPassResult:
+        """Judge every pending L1/L2 in *records* and apply the verdicts.
+
+        *records* may be any subset of the pending queue. The parents a record
+        defers to are read from the queue itself, so a parent left out of
+        *records* still holds its members.
+        """
+        candidates = [r for r in records if is_eligible(r)]
         if not candidates:
             return MootPassResult(frozenset(), frozenset())
         members = self._read_members(candidates)
@@ -95,7 +104,7 @@ class MootSweep:
         evidence = MootEvidence(
             subjects=subjects,
             members=members,
-            pending_parents=index_pending_l2_parents(pending),
+            pending_parents=self._queue.pending_l2_parents(r.id for r in candidates),
             successor_owned=await self._successor_owned(candidates, subjects, members),
         )
         closed: set[str] = set()
@@ -104,8 +113,8 @@ class MootSweep:
             try:
                 verdict = judge(record, evidence, self._allowlist)
                 if verdict.verdict is Verdict.CLOSE:
-                    self._close(record, verdict, members)
-                    closed.add(record.id)
+                    if self._close(record, verdict, members):
+                        closed.add(record.id)
                 elif verdict.verdict is Verdict.FLAG:
                     self._flag(record, verdict)
                     flagged.add(record.id)
@@ -164,11 +173,19 @@ class MootSweep:
     def _close(
         self, record: Escalation, verdict: MootVerdict,
         members: Mapping[str, Escalation | None],
-    ) -> None:
+    ) -> bool:
+        """Dismiss *record*; False when another closer got there first."""
+        outcome: ResolveOutcome = blank_resolve_outcome()
         self._queue.resolve(
             record.id, _close_text(record, verdict, members), dismiss=True,
-            resolved_by=SWEEP_ROLE, resolution_class=RESOLUTION_CLASS,
+            resolved_by=SWEEP_ROLE, resolution_class=RESOLUTION_CLASS, outcome=outcome,
         )
+        if not outcome['applied']:
+            logger.info(
+                'Escalation-revalidation-sweep: %s was already %s (by %s); not claiming it',
+                record.id, outcome['prior_status'], outcome['prior_resolved_by'],
+            )
+            return False
         if self._event_store is not None:
             self._event_store.emit(
                 EventType.escalation_resolved,
@@ -186,6 +203,7 @@ class MootSweep:
             'Escalation-revalidation-sweep: closed L%d %s (%s; subject task %s is %s)',
             record.level, record.id, verdict.reason, record.task_id, verdict.subject_state,
         )
+        return True
 
     def _flag(self, record: Escalation, verdict: MootVerdict) -> None:
         """Attach the judge's reason to *record* for a human.
@@ -271,7 +289,7 @@ class SchedulerMootEvidence:
         self._scheduler = scheduler
         self._git_ops = git_ops
         self._branch_prefix = branch_prefix
-        self._tasks = SchedulerChronicFlakeTaskClient(scheduler, project_root)
+        self._tasks = SchedulerTaskMetadataClient(scheduler, project_root)
         self._workflow_live = workflow_live
 
     async def get_statuses(self, ids: list[str]) -> tuple[dict[str, str], Exception | None]:

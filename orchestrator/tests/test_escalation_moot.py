@@ -335,6 +335,16 @@ class TestJudgeEligibility:
 
         assert verdict == (Verdict.HOLD, MootReason.DEFERRED_TO_PARENT)
 
+    def test_a_parked_member_defers_to_its_parent_at_level_2(self):
+        member = _record(id='esc-3587-1', level=2, resolution_action='park')
+        parent = _record(id='esc-3587-2', level=2, members=['esc-3587-1'])
+
+        verdict = _verdict(
+            member, _evidence(SubjectState.CANCELLED, pending=[member, parent]),
+        )
+
+        assert verdict == (Verdict.HOLD, MootReason.DEFERRED_TO_PARENT)
+
 
 def _member(esc_id: str, task_id: str, **overrides: Any) -> Escalation:
     return _record(id=esc_id, task_id=task_id, **overrides)
@@ -480,6 +490,63 @@ class TestJudgeACoParentOrphan:
         _, evidence = _cluster([], {'T1': SubjectState.LIVE}, l2=l2)
 
         assert _verdict(l2, evidence) == (Verdict.HOLD, MootReason.SUBJECT_LIVE)
+
+
+def _pin() -> dict[str, Any]:
+    return {
+        'pin_declared_by': ['task-3546-second-deviation-notice'],
+        'pin_declared_reason': 'a specimen relies on it',
+    }
+
+
+class TestJudgeDeclaredPins:
+    """A close a declared pin forbids is a flag (escalation/declared_pins.py)."""
+
+    def test_a_pinned_record_on_a_mooting_subject_is_flagged(self):
+        record = _record(**_pin())
+
+        result = judge(record, _evidence(SubjectState.DONE), ALLOWLIST)
+
+        assert (result.verdict, result.reason) == (Verdict.FLAG, MootReason.DECLARED_PIN)
+        assert result.blocking_members == (record.id,)
+
+    def test_a_pinned_record_on_a_live_subject_is_left_alone(self):
+        assert _verdict(_record(**_pin()), _evidence(SubjectState.LIVE)) == (
+            Verdict.HOLD, MootReason.SUBJECT_LIVE,
+        )
+
+    def test_a_pinned_member_keeps_its_cluster_open(self):
+        l2, evidence = _cluster(
+            [_member('m1', 'T1'), _member('m2', 'T2', **_pin())],
+            {'T1': SubjectState.DONE, 'T2': SubjectState.CANCELLED},
+        )
+
+        result = judge(l2, evidence, ALLOWLIST)
+
+        assert (result.verdict, result.reason) == (Verdict.FLAG, MootReason.DECLARED_PIN)
+        assert result.blocking_members == ('m2',)
+
+    def test_a_closed_members_pin_blocks_nothing(self):
+        closed = _member('m2', 'T2', status='dismissed', resolved_by='interactive', **_pin())
+        l2, evidence = _cluster(
+            [_member('m1', 'T1'), closed],
+            {'T1': SubjectState.DONE, 'T2': SubjectState.LIVE},
+        )
+
+        assert _verdict(l2, evidence) == (Verdict.CLOSE, MootReason.TERMINAL_SUBJECT)
+
+    def test_a_pinned_co_parent_orphan_is_flagged(self):
+        member = _member(
+            'esc-3713-9', '3713', status='dismissed',
+            resolved_by=cascade_resolved_by('esc-3713-10'),
+        )
+        l2 = _record(
+            id='esc-3713-12', task_id='3713', level=2, category='design_concern',
+            members=['esc-3713-9'], **_pin(),
+        )
+        l2, evidence = _cluster([member], {}, l2=l2)
+
+        assert _verdict(l2, evidence) == (Verdict.FLAG, MootReason.DECLARED_PIN)
 
 
 class TestEvidencePolicy:

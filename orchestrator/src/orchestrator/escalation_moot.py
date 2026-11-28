@@ -24,6 +24,7 @@ from escalation.classify import (
     classify_resolver_tier,
     is_harness_filed,
 )
+from escalation.declared_pins import blocking_pin_declarations
 from escalation.models import Escalation, cascade_parent_id
 from shared.task_statuses import TaskStatus
 
@@ -153,7 +154,8 @@ class MootEvidence:
     *members* maps each cluster member id to its record, or None when it does
     not resolve. *pending_parents* is
     ``escalation/src/escalation/queue.py::index_pending_l2_parents`` over the
-    pending queue. *successor_owned* holds the escalation ids a non-cancelled
+    WHOLE pending queue, never over the subset being judged, so a record whose
+    parent is not itself judged this pass still defers to it. *successor_owned* holds the escalation ids a non-cancelled
     task names as its ``metadata.escalation_id``.
     """
 
@@ -183,6 +185,7 @@ class MootReason(StrEnum):
     INFO_UNOWNED = 'info-unowned'
     MEMBER_NOT_MOOT = 'member-not-moot'
     MEMBER_UNREADABLE = 'member-unreadable'
+    DECLARED_PIN = 'declared-pin'
 
 
 @dataclass(frozen=True)
@@ -212,6 +215,16 @@ def _cluster(record: Escalation, members: Mapping[str, Escalation | None]) -> li
 
 
 def _human_ruled(record: Escalation) -> bool:
+    """Has a human seat amended *record*?
+
+    The seat is read from the amendment's ``agent_role``, which
+    ``escalation/src/escalation/server.py::amend_escalation`` takes from the
+    caller unless an identity header overrides it, and the amendment does not
+    record which. So this signal is caller-attested, not server-attested: it
+    may license only what it licenses today, closing an INFO record on a
+    terminal subject, and must not be widened to any other class until the
+    amendment carries server-attested identity.
+    """
     return any(
         classify_resolver_tier(amendment.get('agent_role')) is SeatTier.HUMAN
         for amendment in record.amendments
@@ -310,20 +323,47 @@ def _judge_members(
     return own
 
 
+def _declared_pins(
+    record: Escalation, members: Mapping[str, Escalation | None],
+) -> tuple[str, ...]:
+    """The open records of *record*'s cluster that a declared pin keeps open.
+
+    The same candidate set ``escalation/src/escalation/server.py::resolve_issue``
+    refuses on: only a pending record can be closed, so only its pin counts.
+    """
+    open_cluster = [r for r in _cluster(record, members) if r.status == 'pending']
+    return tuple(d.escalation_id for d in blocking_pin_declarations(open_cluster))
+
+
 def judge(
     record: Escalation, evidence: MootEvidence, allowlist: AbstractSet[str],
 ) -> MootVerdict:
     """Whether to CLOSE *record* as moot, FLAG it for a human, or HOLD it.
 
-    An L1 with a pending L2 parent is judged only through that parent, so the
-    sweep never closes a member out from under a pending human decision. An
-    L2 closes when it is a co-parent orphan, or when its own rule holds AND
-    every pending member is moot by its own rule on its own task.
+    A record some pending L2 lists, whatever its own level, is judged only
+    through that parent, so the sweep never closes a member out from under a
+    pending human decision. An L2 closes when it is a co-parent orphan, or
+    when its own rule holds AND every pending member is moot by its own rule
+    on its own task. A close that a declared pin on any open record of the
+    cluster forbids is a FLAG instead.
     """
+    verdict = _judge_moot(record, evidence, allowlist)
+    if verdict.verdict is not Verdict.CLOSE:
+        return verdict
+    pinned = _declared_pins(record, evidence.members)
+    if pinned:
+        return MootVerdict(Verdict.FLAG, MootReason.DECLARED_PIN, verdict.subject_state, pinned)
+    return verdict
+
+
+def _judge_moot(
+    record: Escalation, evidence: MootEvidence, allowlist: AbstractSet[str],
+) -> MootVerdict:
+    """:func:`judge`'s verdict before declared pins are consulted."""
     state = evidence.state_of(record.task_id)
     if not is_eligible(record):
         return MootVerdict(Verdict.HOLD, MootReason.NOT_ELIGIBLE, state)
-    if record.level == 1 and evidence.pending_parents.get(record.id):
+    if evidence.pending_parents.get(record.id):
         return MootVerdict(Verdict.HOLD, MootReason.DEFERRED_TO_PARENT, state)
     if record.level == 2 and _is_coparent_orphan(record, evidence.members):
         return MootVerdict(Verdict.CLOSE, MootReason.COPARENT_ORPHAN, state)

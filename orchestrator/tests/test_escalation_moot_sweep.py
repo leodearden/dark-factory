@@ -169,6 +169,41 @@ async def test_a_record_on_a_live_subject_is_untouched(queue, event_store):
     assert (result.closed, result.flagged) == (frozenset(), frozenset())
 
 
+async def test_a_member_whose_parent_is_filtered_from_the_pass_still_defers(
+    queue, event_store,
+):
+    _submit(queue, 'esc-T-1', 'T')
+    _submit(
+        queue, 'esc-R-1', 'R', level=2, members=['esc-T-1'], root_cause='one cause',
+    )
+
+    result = await _run(
+        queue, FakePorts({'T': 'done', 'R': 'in-progress'}), event_store,
+        excluding=frozenset({'esc-R-1'}),
+    )
+
+    assert (result.closed, result.flagged) == (frozenset(), frozenset())
+    assert {r.id for r in queue.get_pending()} == {'esc-T-1', 'esc-R-1'}
+
+
+async def test_a_record_another_closer_got_first_is_not_claimed(queue, event_store):
+    _submit(queue, 'esc-100-1', '100')
+    snapshot = queue.get_pending()
+    queue.resolve('esc-100-1', 'a human closed it', resolved_by='interactive')
+    sweep = MootSweep(
+        queue=queue, ports=FakePorts({'100': 'done'}), allowlist=ALLOWLIST,
+        event_store=event_store,
+    )
+
+    result = await sweep.run(snapshot)
+
+    assert result.closed == frozenset()
+    assert _resolved_events(event_store) == []
+    closed = queue.get('esc-100-1')
+    assert closed is not None
+    assert (closed.status, closed.resolved_by) == ('resolved', 'interactive')
+
+
 async def test_a_failed_status_read_closes_and_flags_nothing(queue, event_store):
     _submit(queue, 'esc-100-1', '100')
     _submit(queue, 'esc-101-1', '101', level=2, category='design_concern')
