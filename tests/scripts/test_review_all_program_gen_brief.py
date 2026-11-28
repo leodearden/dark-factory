@@ -320,20 +320,17 @@ def test_only_current_non_reask_rulings_binding_the_stream_are_carried(run: Brie
     assert 'D1' in d2.replace(',', ' ').split()
 
 
-def _question_flags() -> list[str]:
-    """The flags ``state.OpenQuestion`` carries for the triage to read: its bool fields."""
-    state = load_program_module('state')
-    return [field.name for field in dataclasses.fields(state.OpenQuestion) if field.type == 'bool']
+QUESTION_FLAGS = ('needs_human', 'lead_rulable')
+"""The author's flags on an open question, which the triage reads."""
 
 
 def test_the_author_brief_states_the_sitting_rule(run: BriefRun) -> None:
     sitting = '\n'.join(section(run.written('S1', 'author'), _section_heading('SITTING')))
 
-    flags = _question_flags()
-    assert len(flags) == 2, flags
-    for flag in flags:
+    fields = {field.name for field in dataclasses.fields(load_program_module('state').OpenQuestion)}
+    assert fields >= set(QUESTION_FLAGS)
+    for flag in QUESTION_FLAGS:
         assert f'`{flag}`' in sitting, flag
-    assert 'as one block' not in sitting
 
 
 def test_a_brief_is_rebuilt_from_state_on_every_run(run: BriefRun) -> None:

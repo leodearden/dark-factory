@@ -114,6 +114,43 @@ def test_accept_all_except_changes_only_the_keys_it_lists(rendered: SittingHome)
     assert answers['accepted_by_silence'] == []
 
 
+def test_accept_all_takes_punctuation_before_except(rendered: SittingHome) -> None:
+    answers = _answers(rendered, _reply(rendered, 'accept all, except S1-2: A\n'))
+
+    assert answers['changed'] == [
+        {'key': 'S1-2', 'item': 'S1:Q2', 'from': 'B', 'to': 'A', 'label': 'retire now'},
+    ]
+    assert 'S1-2' not in _keys(answers['accepted_by_silence']) + _keys(answers['accepted'])
+    assert answers['free_text'] == []
+
+
+def test_prose_naming_a_key_mid_line_is_free_text_on_that_key(rendered: SittingHome) -> None:
+    text = "On S1-2 I'd rather retire now, and S3-1 needs a word too"
+    answers = _answers(rendered, _reply(rendered, f'{text}\n'))
+
+    assert answers['free_text'] == [
+        {'key': 'S1-2', 'item': 'S1:Q2', 'text': text},
+        {'key': 'S3-1', 'item': 'S3:Q1', 'text': text},
+    ]
+    assert _keys(answers['accepted_by_silence']) == ['P0-1', 'S1-1']
+
+
+def test_accept_all_leaves_out_a_key_prose_names(rendered: SittingHome) -> None:
+    answers = _answers(rendered, _reply(rendered, "accept all\nOn S1-2 I'd rather retire now\n"))
+
+    assert answers['accepted'] == _accepted('P0-1', 'S1-1', 'S3-1')
+    assert answers['accepted_by_silence'] == []
+
+
+def test_an_addition_naming_another_key_is_free_text_on_that_key(rendered: SittingHome) -> None:
+    answers = _answers(rendered, _reply(rendered, 'S1-1: A, but S1-2 depends on this\n'))
+
+    assert answers['free_text'] == [
+        {'key': 'S1-2', 'item': 'S1:Q2', 'text': 'S1-1: A, but S1-2 depends on this'},
+    ]
+    assert 'S1-2' not in _keys(answers['accepted_by_silence'])
+
+
 def test_a_known_key_without_a_valid_letter_is_free_text_on_that_key(rendered: SittingHome) -> None:
     answers = _answers(rendered, _reply(rendered, 'S1-1: why not let both modules read one file?\n'))
 

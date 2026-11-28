@@ -4,10 +4,11 @@
 Read-only. Each reply line is classified once: a fence or a blank line is
 ignored; ``accept all``, optionally ``except <key>: <letter>, …``, accepts every
 key the reply does not otherwise name; ``<key>[:] <letter>`` answers one key,
-its ``#`` comment dropped, or with an addition after a ``,`` or ``.``; a line
-opening with a known key but no valid letter is free text on that key; anything
-else is free text. Keys are full document keys only, so nothing the human wrote
-is dropped. Prints one JSON object. Every key entry carries its ``item``
+its ``#`` comment dropped, or with an addition after a ``,`` or ``.``; any other
+line is free text. A line is free text on every known key it names other than
+the one it answers, and a key so named is neither accepted by silence nor by
+``accept all``. Keys are full document keys only, so nothing the human wrote is
+dropped. Prints one JSON object. Every key entry carries its ``item``
 (``<stream>:<source id>``, null for a carried-over point), the form
 ``record.py rule --answers`` takes.
 """
@@ -46,10 +47,10 @@ _EXIT_MEANINGS: Mapping[Exit, str] = types.MappingProxyType({
 _KEY = r'(?P<key>[A-Za-z][A-Za-z0-9]*-\d+)'
 _LETTER = r'(?::\s*|\s+)(?P<letter>[A-Z])'
 FENCE = re.compile(r'^(```|~~~)')
-ACCEPT_ALL = re.compile(r'^accept all(?:\s+except\s+(?P<tail>.+))?$', re.IGNORECASE)
+ACCEPT_ALL = re.compile(r'^accept all(?:[,.;:]?\s+except\s+(?P<tail>.+))?$', re.IGNORECASE)
 EXCEPTION = re.compile(rf'^{_KEY}{_LETTER}$')
 KEY_LETTER = re.compile(rf'^{_KEY}{_LETTER}(?P<rest>\s*(?:#.*|[,.].*)?)$')
-KEY_FIRST = re.compile(rf'^{_KEY}(?![A-Za-z0-9-])')
+KEY_MENTION = re.compile(rf'(?<![A-Za-z0-9-]){_KEY}(?![A-Za-z0-9-])')
 CLASSES = ('accepted_by_silence', 'accepted', 'changed', 'additions', 'free_text')
 """The output's lists, in order; ``problems`` follows them."""
 
@@ -107,7 +108,7 @@ class Answer:
 
 @dataclass(frozen=True)
 class FreeText:
-    entry: KeyEntry | None
+    entries: tuple[KeyEntry, ...]
     text: str
 
 
@@ -159,9 +160,15 @@ class _Reading:
             addition = answered['rest'].strip()
             said = addition[1:].strip() if addition[:1] in (',', '.') else ''
             self.answer(number, text, answered['key'], answered['letter'], said or None)
+            if others := self.named_in(text, besides=answered['key']):
+                self.free_text.append(FreeText(others, text))
         else:
-            first = KEY_FIRST.match(text)
-            self.free_text.append(FreeText(self.keys.get(first['key']) if first else None, text))
+            self.free_text.append(FreeText(self.named_in(text), text))
+
+    def named_in(self, text: str, besides: str | None = None) -> tuple[KeyEntry, ...]:
+        """The known keys *text* names, in order of first mention, *besides* left out."""
+        keys = dict.fromkeys(m['key'] for m in KEY_MENTION.finditer(text) if m['key'] != besides)
+        return tuple(self.keys[key] for key in keys if key in self.keys)
 
 
 def _accepted(entry: KeyEntry, letter: str) -> dict[str, Any]:
@@ -169,7 +176,7 @@ def _accepted(entry: KeyEntry, letter: str) -> dict[str, Any]:
 
 
 def _classified(reading: _Reading) -> dict[str, Any]:
-    named = {*reading.answers, *(text.entry.key for text in reading.free_text if text.entry)}
+    named = {*reading.answers, *(entry.key for text in reading.free_text for entry in text.entries)}
     answers = list(reading.answers.values())
     unnamed = [entry for key, entry in reading.keys.items() if key not in named]
     return {
@@ -184,8 +191,8 @@ def _classified(reading: _Reading) -> dict[str, Any]:
         ],
         'additions': [a.entry.entry(text=a.addition) for a in answers if a.addition is not None],
         'free_text': [
-            {'key': None, 'item': None, 'text': t.text} if t.entry is None else t.entry.entry(text=t.text)
-            for t in reading.free_text
+            row for t in reading.free_text
+            for row in ([e.entry(text=t.text) for e in t.entries] or [{'key': None, 'item': None, 'text': t.text}])
         ],
     }
 
