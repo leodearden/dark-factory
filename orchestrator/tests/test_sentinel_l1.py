@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 import pytest
-from escalation.models import Escalation
+from escalation.models import Escalation, TaskMetaGcFailureFacts
 from escalation.queue import EscalationQueue
 
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1, resolve_sentinel_l1
@@ -89,3 +89,36 @@ def test_a_failing_queue_is_logged_and_swallowed(tmp_path, caplog):
         if r.name == 'orchestrator.sentinel_l1' and r.levelno == logging.WARNING
     ]
     assert any('__s__' in r.getMessage() for r in warnings)
+
+
+_GC_FACTS: TaskMetaGcFailureFacts = {
+    'reclaimed': 1,
+    'consecutive_failed_passes': 3,
+    'threshold': 3,
+    'failed_total': 1,
+    'failed': [{'kind': 'remove', 'path': '/b/.task-meta/task-5', 'errno': 13, 'reason': 'denied'}],
+}
+
+
+def test_task_meta_gc_failure_facts_persist_on_the_filed_record(tmp_path):
+    esc_dir = tmp_path / 'esc'
+    l1 = SentinelL1(
+        sentinel='__gc__',
+        category='infra_issue',
+        summary='gc failing',
+        detail='The gc sweep is failing.',
+        suggested_action='none',
+        task_meta_gc_failure=_GC_FACTS,
+    )
+
+    file_sentinel_l1(EscalationQueue(esc_dir), l1)
+
+    [record] = EscalationQueue(esc_dir).get_by_task('__gc__', status='pending')
+    assert record.task_meta_gc_failure == _GC_FACTS
+
+
+def test_a_sentinel_without_gc_facts_files_none(queue):
+    file_sentinel_l1(queue, _l1('__s__'))
+
+    [record] = queue.get_by_task('__s__', status='pending')
+    assert record.task_meta_gc_failure is None
