@@ -10,8 +10,9 @@ so it waits for its ``next_attempt_at`` and the ticket janitor requeues it to
 ``reason_attempts`` counts the consecutive deferrals for that reason, the
 streak that began at ``reason_first_deferred_at`` and last deferred at
 ``last_deferred_at``; ``first_deferred_at`` is the ticket's first deferral for
-any reason, and ``last_defer_error`` is the latest deferral's scrubbed error. All of them survive the requeue. A parked ticket has no terminal bound:
-it waits for a verdict.
+any reason, and ``last_defer_error`` is the latest deferral's scrubbed error.
+All of them survive the requeue. A parked ticket has no terminal bound: it
+waits for a verdict.
 
 A ``pending`` row whose worker is gone (a restart, or a dead worker) is
 recovered by one rule: one already deferred (``attempts > 0``) is re-parked,
