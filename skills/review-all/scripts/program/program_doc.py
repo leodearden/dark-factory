@@ -13,10 +13,8 @@ from __future__ import annotations
 import argparse
 import enum
 import json
-import os
 import string
 import sys
-import tempfile
 import types
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -25,6 +23,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import atomic_write
 import program_facts
 import questions
 import run_cli
@@ -346,27 +345,14 @@ def _report_refusal(check: HeadingCheck, published: Path, *, exists: bool) -> No
     print('nothing written', file=sys.stderr)
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
-    """Write *path* through a temp file in its existing directory, so a reader never sees half of it."""
-    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
-    try:
-        with os.fdopen(handle, 'wb') as out:
-            out.write(data)
-        os.chmod(temp, 0o644)
-        os.replace(temp, path)
-    except BaseException:
-        Path(temp).unlink(missing_ok=True)
-        raise
-
-
 def _write_render(home: HomeRead, text: str) -> Path:
     """The snapshot first and the doc last, so a freshly written doc means its snapshot is complete."""
     run_home, program = home.run.home, home.run.program
     run_home.render_state_dir.mkdir(parents=True, exist_ok=True)
     for name, data in home.files.items():
-        _write_atomic(run_home.render_state_dir / name, data)
+        atomic_write.write(run_home.render_state_dir / name, data)
     doc = run_home.render_doc(program)
-    _write_atomic(doc, text.encode('utf-8'))
+    atomic_write.write(doc, text.encode('utf-8'))
     return doc
 
 
@@ -484,7 +470,7 @@ def _copy_all(copies: Sequence[Copy], root: Path) -> None:
     made: list[Copy] = []
     try:
         for copy in copies:
-            _write_atomic(copy.destination, copy.source.read_bytes())
+            atomic_write.write(copy.destination, copy.source.read_bytes())
             made.append(copy)
     except OSError as failed:
         copied = ', '.join(_checkout_path(copy, root) for copy in made) or 'nothing'
@@ -719,7 +705,7 @@ def _handoff(args: argparse.Namespace) -> Exit:
     extra = _record_extra(Path(program.project_root) / program.record_path)
     if isinstance(extra, str):
         print(f'warning: {extra}; HANDOFF.md says so under Inherited duties', file=sys.stderr)
-    _write_atomic(home.run.home.handoff, handoff_text(home, store, extra).encode('utf-8'))
+    atomic_write.write(home.run.home.handoff, handoff_text(home, store, extra).encode('utf-8'))
     print(f'wrote {home.run.home.handoff}')
     print(f'store read {store.measured_at}')
     return Exit.DONE

@@ -13,9 +13,7 @@ import argparse
 import collections
 import enum
 import json
-import os
 import sys
-import tempfile
 import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +22,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import atomic_write
 import home_writer
 import program_facts
 import questions
@@ -227,14 +226,7 @@ def merged(snapshot: home_writer.Snapshot, home: state.Home, draft: Sequence[Any
 
 def _write(home: state.Home, rows: Mapping[state.ItemRef, TriageRow]) -> None:
     data = {'rows': [_entry(row) for row in rows.values()]}
-    handle, temp = tempfile.mkstemp(dir=home.root, prefix=f'.{home.triage.name}.')
-    try:
-        with os.fdopen(handle, 'w', encoding='utf-8') as out:
-            out.write(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
-        os.replace(temp, home.triage)
-    except BaseException:
-        Path(temp).unlink(missing_ok=True)
-        raise
+    atomic_write.write(home.triage, (json.dumps(data, indent=2, ensure_ascii=False) + '\n').encode('utf-8'))
 
 
 def record(home: state.Home, draft: Sequence[Any]) -> Mapping[state.ItemRef, TriageRow]:

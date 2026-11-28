@@ -10,21 +10,19 @@ prints only paths: the lead never reads a brief (``SKILL.md`` §Lead context bud
 from __future__ import annotations
 
 import argparse
-import contextlib
 import enum
 import json
-import os
 import shlex
 import sys
-import tempfile
 import types
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import atomic_write
 import program_doc
 import program_facts
 import questions
@@ -562,23 +560,6 @@ def _spawned_session(seat: _Seat) -> sessions.SpawnedSession:
     )
 
 
-@contextlib.contextmanager
-def _replacing(path: Path, text: str) -> Iterator[None]:
-    """*text* staged beside *path*, which it replaces when the block completes; a block that raises
-    leaves *path* as it was."""
-    path.parent.mkdir(exist_ok=True)
-    handle, staged = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
-    try:
-        with os.fdopen(handle, 'w', encoding='utf-8') as out:
-            out.write(text)
-        os.chmod(staged, 0o644)
-        yield
-        os.replace(staged, path)
-    except BaseException:
-        Path(staged).unlink(missing_ok=True)
-        raise
-
-
 def _write_seat(args: argparse.Namespace) -> Exit:
     seat = _seat(args)
     built = _BUILDERS[seat.pass_](seat)
@@ -587,7 +568,8 @@ def _write_seat(args: argparse.Namespace) -> Exit:
     spawned = _spawned_session(seat) if seat.spawned else None
     home = seat.run.home
     path = home.brief_file(seat.stream, seat.pass_, seat.item)
-    with _replacing(path, text):
+    path.parent.mkdir(exist_ok=True)
+    with atomic_write.replacing(path, text.encode('utf-8')):
         if spawned is not None:
             sessions.add(home, spawned)
     print(f'wrote {path}')
@@ -717,8 +699,7 @@ def _write_sitting(args: argparse.Namespace) -> Exit:
     kind = f'{SITTING} wave {seat.scope.wave} round {seat.round_}'
     path = seat.files.brief(seat.stream)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _replacing(path, _text(_title(seat, kind), sections)):
-        pass
+    atomic_write.write(path, _text(_title(seat, kind), sections).encode('utf-8'))
     print(f'wrote {path}')
     return Exit.WRITTEN
 

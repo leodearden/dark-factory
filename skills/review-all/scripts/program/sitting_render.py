@@ -13,12 +13,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import enum
 import json
-import os
 import re
 import sys
-import tempfile
 import types
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -28,6 +27,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import atomic_write
 import program_doc
 import program_facts
 import run_cli
@@ -480,26 +480,12 @@ def answer_key(doc: Document) -> dict[str, Any]:
     }
 
 
-def _staged(path: Path, text: str) -> Path:
-    handle, staged = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
-    with os.fdopen(handle, 'w', encoding='utf-8') as out:
-        out.write(text)
-    os.chmod(staged, 0o644)
-    return Path(staged)
-
-
 def _write(files: Mapping[Path, str]) -> None:
     """Each file of *files* replaced atomically, only once every one is staged."""
-    staged: list[tuple[Path, Path]] = []
-    try:
+    with contextlib.ExitStack() as staged:
         for path, text in files.items():
             path.parent.mkdir(parents=True, exist_ok=True)
-            staged.append((_staged(path, text), path))
-        for temp, path in staged:
-            os.replace(temp, path)
-    finally:
-        for temp, _ in staged:
-            temp.unlink(missing_ok=True)
+            staged.enter_context(atomic_write.replacing(path, text.encode('utf-8')))
 
 
 def _add_arguments(parser: argparse.ArgumentParser) -> None:
