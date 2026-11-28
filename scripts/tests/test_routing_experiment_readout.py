@@ -240,10 +240,12 @@ def test_main_with_an_unreadable_unit_exits_nothing_read_naming_the_failure(caps
         ['--since', '2026-11-10T00:00:00'],
         ['--since', '2026-11-10T00:00:00+00:00', '--days', '3'],
         ['--since', '2026-11-20T00:00:00+00:00', '--until', '2026-11-20T00:00:00+00:00'],
+        ['--key', 'candidate_key'],
     ],
     ids=[
         'buckets-below-two', 'zero-days', 'until-without-offset', 'until-unparseable',
         'since-without-offset', 'since-with-days', 'since-not-before-until',
+        'live-candidate-key-column-refused',
     ],
 )
 def test_invalid_arguments_are_usage_errors(bad_arguments):
@@ -488,22 +490,39 @@ def _rule_line(text):
     return line
 
 
-def test_candidate_key_buckets_by_the_stored_key_and_counts_tasks_without_one(fleet_root):
-    root = fleet_root(
+@pytest.fixture
+def arm_keyed_root(fleet_root):
+    """One stamped task whose live candidate_key has drifted, and three tasks without a stamp."""
+    return fleet_root(
         'proj-a',
         [
-            TaskSpec(1, candidate_key='ck-1'),
-            TaskSpec(2, candidate_key=None),
-            TaskSpec(3, in_tasks_db=False),
+            TaskSpec(1, metadata={'x_routing_exp2_arm_key': 'ak-1'}, candidate_key='ck-drifted'),
+            TaskSpec(2, candidate_key='ck-2'),
+            TaskSpec(3, metadata={'x_routing_exp2_arm_key': 7}),
+            TaskSpec(4, in_tasks_db=False),
         ],
     )
 
-    load = _load([root], key=readout.KeyKind.CANDIDATE_KEY)
+
+def test_exp2_arm_key_buckets_by_the_create_time_stamp_not_the_live_candidate_key_column(
+    arm_keyed_root,
+):
+    assert split_bucket(SALT, 'ck-drifted', 2) != split_bucket(SALT, 'ak-1', 2)
+
+    load = _load([arm_keyed_root], key=readout.KeyKind.EXP2_ARM_KEY)
 
     (record,) = load.records
-    assert (record.task_id, record.key) == ('1', 'ck-1')
-    assert record.bucket == split_bucket(SALT, 'ck-1', 2)
-    assert load.exclusions == {'no candidate_key': 2}
+    assert (record.task_id, record.key) == ('1', 'ak-1')
+    assert record.bucket == split_bucket(SALT, 'ak-1', 2)
+    assert load.exclusions == {'no x_routing_exp2_arm_key': 3}
+
+
+def test_main_under_the_exp2_arm_key_names_the_key_and_its_exclusions(arm_keyed_root, capsys):
+    assert _run_main([arm_keyed_root], '--key', 'x_routing_exp2_arm_key') == readout.EXIT_OK
+
+    rule = _rule_line(capsys.readouterr().out)
+    assert 'key x_routing_exp2_arm_key' in rule
+    assert 'excluded 3 no x_routing_exp2_arm_key' in rule
 
 
 def test_records_carry_their_project_so_one_task_id_in_two_projects_is_two_records(
