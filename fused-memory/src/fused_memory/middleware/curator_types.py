@@ -9,7 +9,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
@@ -113,6 +113,8 @@ def exception_summary(exc: BaseException) -> str:
 # target task N", which requires a target). 'defer' — "the curator could not
 # judge this, judge it again later" — is built only by CuratorDecision.deferred.
 Action = Literal['drop', 'combine', 'create', 'route_deterministic', 'refuse', 'defer']
+
+_MODEL_VERDICT_ACTIONS: tuple[Action, ...] = ('create', 'drop', 'combine')
 
 
 DEFAULT_PRIORITY = 'medium'  # canonical fallback used by both record_task and backfill_corpus
@@ -275,6 +277,8 @@ class CuratorDecision:
     # The drop or combine the LLM chose when POOL STATE vetoed it into this
     # create, so the curator never judged the candidate as a create.
     vetoed_action: Literal['drop', 'combine'] | None = None
+    # True only for a usable create, drop or combine the LLM returned on this call.
+    model_judged: bool = False
 
     def __post_init__(self) -> None:
         if (self.action == 'defer') != (self.defer_reason is not None):
@@ -301,6 +305,19 @@ class CuratorDecision:
                 f'non-degraded create, got vetoed_action={self.vetoed_action!r} '
                 f'action={self.action!r} degraded={self.degraded!r}'
             )
+        if self.model_judged and not self._may_carry_model_verdict():
+            raise ValueError(
+                'CuratorDecision.model_judged may be set only on a non-degraded create, '
+                f'drop or combine, got model_judged={self.model_judged!r} '
+                f'action={self.action!r} degraded={self.degraded!r}'
+            )
+
+    def _may_carry_model_verdict(self) -> bool:
+        return self.action in _MODEL_VERDICT_ACTIONS and not self.degraded
+
+    def judged_by_model(self) -> CuratorDecision:
+        """This decision marked as the model's verdict when a model can give it, else itself."""
+        return replace(self, model_judged=True) if self._may_carry_model_verdict() else self
 
     def is_usable_create_verdict(self) -> bool:
         """True iff a usable verdict, not a fail-open path or a fall-through, decided the candidate be created.
@@ -343,6 +360,7 @@ class CuratorDecision:
             'complexity_hint': self.complexity_hint,
             'vetoed_action': self.vetoed_action,
             'defer_error': self.defer_error,
+            'model_judged': self.model_judged,
         }
 
 

@@ -1761,7 +1761,7 @@ class TaskCurator:
                 # decision that stands alone may answer a later identical call.
                 if decision.batch_target_index is None:
                     self._store_cache(hashes[i], decision)
-                decided[i] = decision
+                decided[i] = decision.judged_by_model()
 
         stamped = [_with_stream_census(decided[i], bundle) for i, bundle in enumerate(bundles)]
         for i in llm_bound:
