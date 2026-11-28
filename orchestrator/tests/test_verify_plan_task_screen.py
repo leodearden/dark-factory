@@ -20,6 +20,7 @@ from _verify_artifact_fixtures import (
     ARTIFACT_ORCH_MC,
     ARTIFACT_SCRIPTS_MC,
     ARTIFACT_TESTS_SCRIPTS_MC,
+    SPAWN_SH,
     registry_config,
 )
 
@@ -36,6 +37,8 @@ from orchestrator.verify_plan import (
     executed_module_prefixes,
     planned_run_leg,
     scope_prefix_to_keyword,
+    with_artifact_consumer_modules,
+    with_demanded_modules,
 )
 
 MANIFEST_PATH = 'scripts/merge_screen.yaml'
@@ -395,3 +398,74 @@ class TestScreenNotes:
         rendered = plan.to_dict()['screen_notes']
         assert rendered == [{'check': note.check, 'message': note.message} for note in plan.screen_notes]
         assert [entry['check'] for entry in rendered] == ['absent']
+
+
+def _demanded(
+    files: list[str],
+    modules: list[ModuleConfig],
+    config: OrchestratorConfig = SCREEN_CONFIG,
+    role: Literal['merge', 'task'] = 'task',
+    *,
+    tree: Mapping[str, str] = TREE,
+) -> list[ModuleConfig]:
+    return with_demanded_modules(config, modules, files, role, _reader(tree))
+
+
+class TestWithDemandedModules:
+    def test_an_orchestrator_only_diff_appends_the_screen_modules_in_registry_order(self):
+        assert _demanded([ORCH_SOURCE], [ARTIFACT_ORCH_MC]) == ARTIFACT_MODULES
+
+    @pytest.mark.parametrize(
+        ('files', 'modules'),
+        [
+            pytest.param([ORCH_SOURCE], [ARTIFACT_ORCH_MC], id='orchestrator-source'),
+            pytest.param([PROSE], [], id='prose'),
+            pytest.param([SPAWN_SH], [ARTIFACT_ORCH_MC], id='spawn-sh'),
+        ],
+    )
+    def test_it_is_idempotent(self, files, modules):
+        once = _demanded(files, modules)
+
+        assert _demanded(files, once) == once
+
+    @pytest.mark.parametrize(
+        ('config', 'role', 'tree'),
+        [
+            pytest.param(KILLED_CONFIG, 'task', TREE, id='kill-switch'),
+            pytest.param(SCREEN_CONFIG, 'merge', TREE, id='merge-role'),
+            pytest.param(
+                SCREEN_CONFIG, 'task', {path: text for path, text in TREE.items() if path != MANIFEST_PATH},
+                id='manifest-absent',
+            ),
+        ],
+    )
+    def test_without_a_runnable_screen_it_is_the_artifact_consumer_widening(self, config, role, tree):
+        for files in ([ORCH_SOURCE], [SPAWN_SH], [PROSE]):
+            expected = with_artifact_consumer_modules(config, [ARTIFACT_ORCH_MC], files, role)
+            assert _demanded(files, [ARTIFACT_ORCH_MC], config, role, tree=tree) == expected
+
+    def test_unowned_source_keeps_the_fallback_and_the_case_b_fan_out(self):
+        assert _demanded([UNOWNED_SOURCE], []) == []
+        assert _demanded([UNOWNED_SOURCE], [ARTIFACT_ORCH_MC]) == [ARTIFACT_ORCH_MC]
+
+    def test_a_prose_only_diff_with_no_modules_gets_every_screen_module(self):
+        assert _demanded([PROSE], []) == ARTIFACT_MODULES
+
+    def test_artifact_consumers_and_screen_modules_compose_without_a_duplicate_prefix(self):
+        widened = _demanded([SPAWN_SH], [ARTIFACT_ORCH_MC])
+
+        assert widened == ARTIFACT_MODULES
+        assert len({mc.prefix for mc in widened}) == len(widened)
+
+    def test_a_manifest_module_whose_every_id_is_uncollectable_is_not_added(self):
+        tree = {path: text for path, text in TREE.items() if path != 'scripts/tests/test_gate.py'}
+
+        assert _demanded([ORCH_SOURCE], [ARTIFACT_ORCH_MC], tree=tree) == [ARTIFACT_ORCH_MC, ARTIFACT_TESTS_SCRIPTS_MC]
+
+    def test_the_widened_set_executes_every_screen_module(self):
+        modules = _demanded([ORCH_SOURCE], [ARTIFACT_ORCH_MC])
+
+        plan = _plan([ORCH_SOURCE], modules)
+
+        assert executed_module_prefixes(plan) == {'orchestrator', 'scripts', 'tests/scripts'}
+        assert plan.screen_notes == ()
