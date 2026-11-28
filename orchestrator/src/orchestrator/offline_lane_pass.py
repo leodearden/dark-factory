@@ -43,7 +43,13 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
     classify_exit,
 )
-from orchestrator.offline_lane_runs import ConfirmRunner, ProbeSeam, confirm_runner, run_probe
+from orchestrator.offline_lane_runs import (
+    ConfirmRunner,
+    ProbeSeam,
+    RunBound,
+    confirm_runner,
+    run_probe,
+)
 from orchestrator.verify_cache.audit_hook import VerifyCacheAuditHook
 from orchestrator.verify_cache.registry import Registry, registry_db_path
 
@@ -128,10 +134,14 @@ def _log_killed_by_the_stop(target: LaneLeg, lane_pass: LanePass, sub_run: str, 
     )
 
 
-def _log_sub_run(target: LaneLeg, head: str, returncode: int, duration: float) -> None:
+def _log_sub_run(
+    target: LaneLeg, head: str, returncode: int, record: RunRecord | None, duration: float,
+) -> None:
+    """*record* is the run's own record; an injected seam that wrote none is classified by its exit code."""
+    ended_by = classify_exit(returncode) if record is None else record.ended_by
     logger.info(
         'offline-lane: %s sub-run head=%s status=%s ended_by=%s duration=%.1fs',
-        target.label, head[:12], 'PASS' if returncode == 0 else 'FAIL', classify_exit(returncode), duration,
+        target.label, head[:12], 'PASS' if returncode == 0 else 'FAIL', ended_by, duration,
     )
 
 
@@ -181,6 +191,7 @@ async def run_pass(
     store: RunRecordStore,
     engine: PassObserver,
     hooks: Sequence[PassOutcomeHook],
+    run_bound: RunBound,
     probe_runner: ProbeSeam = run_probe,
     stopping: Callable[[], bool] = never_stopping,
 ) -> bool:
@@ -192,12 +203,13 @@ async def run_pass(
     confirm answers ``Unconfirmable(NO_DETECT_RECORD)``.  A detect, outage probe or confirm
     ended by a signal while *stopping* holds is the lane's own stop killing it (PRD
     ``plans/offline-lane-red-path-prd.md`` D4, section 14 item 25), so the pass has no effect.
+    The confirm sub-run is bounded by *run_bound*, read when it launches.
     """
     lane_pass = await asyncio.to_thread(store.allocate_pass, target.command, target.leg, head)
     started = time.monotonic()
     returncode, _tail = await detect()
-    _log_sub_run(target, head, returncode, time.monotonic() - started)
     detect_record = store.last_record(target.command, Phase.DETECT)
+    _log_sub_run(target, head, returncode, detect_record, time.monotonic() - started)
     if _killed_by_the_stop(detect_record, stopping):
         _log_killed_by_the_stop(target, lane_pass, 'detect sub-run', detect_record.returncode)
         return False
@@ -214,7 +226,7 @@ async def run_pass(
             outcome = Outage(probe)
         else:
             confirm_target = ConfirmTarget(target.leg, worktree, target.lane_command)
-            confirmed = await confirm(confirm_target, detect_record, confirm_runner(store, lane_pass))
+            confirmed = await confirm(confirm_target, detect_record, confirm_runner(store, lane_pass, run_bound))
             confirm_record = store.last_record(target.command, Phase.CONFIRM)
             if _killed_by_the_stop(confirm_record, stopping):
                 _log_killed_by_the_stop(target, lane_pass, 'confirm sub-run', confirm_record.returncode)

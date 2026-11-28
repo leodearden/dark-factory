@@ -53,6 +53,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ProbeSeam: TypeAlias = 'Callable[[LaneCommand, Path], Awaitable[ProbeResult]]'
+# The wall-clock bound, in seconds, of one lane run; read at each launch, so a reload reaches the next run.
+RunBound: TypeAlias = Callable[[], float]
 
 RUN_OFFLINE_DEEP_SCRIPT = 'scripts/run-offline-deep.sh'
 
@@ -68,7 +70,7 @@ INFRA_RESULT_RE = re.compile(r'^\s*RESULT:\s*(?P<verdict>PASS|FAIL|SKIP)\s*\((?P
 _INFRA_OUTCOMES = {'PASS': 'passed', 'SKIP': 'skipped'}
 
 _TAIL_CHARS = 2000
-_PROBE_KILL_GRACE_SECS = 2.0
+_KILL_GRACE_SECS = 2.0
 
 _PYTEST_OUTCOME = r'\d+ (?:failed|passed|skipped|deselected|xfailed|xpassed|warnings?|errors?|rerun)'
 _PYTEST_FINAL_SUMMARY_RE = re.compile(
@@ -227,6 +229,34 @@ def _read_text(path: Path) -> str:
     return path.read_bytes().decode(errors='replace')
 
 
+async def _reap_group(proc: asyncio.subprocess.Process, pgid: int) -> None:
+    """Kill every process *proc* left in its group, even after *proc* itself has exited.
+
+    A background child can hold the group's output open past its shell, so the shell's exit proves nothing
+    about the group; ``terminate_process_group`` returns at once in that case.
+    """
+    await asyncio.to_thread(reap_process_groups, [pgid], grace_secs=_KILL_GRACE_SECS)
+    await proc.wait()
+
+
+async def _wait_bounded(proc: asyncio.subprocess.Process, timeout_secs: float) -> bool:
+    """True when *proc*, a new session's leader, outlived *timeout_secs* and its group was reaped.
+
+    Any other way out, a cancellation included, takes the group down too: in its own session, the child
+    has no other owner.
+    """
+    pgid = proc.pid
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout_secs)
+    except TimeoutError:
+        await _reap_group(proc, pgid)
+        return True
+    finally:
+        if proc.returncode is None:
+            await terminate_process_group(proc, pgid)
+    return False
+
+
 async def launch(
     argv: Sequence[str],
     *,
@@ -236,6 +266,7 @@ async def launch(
     lane_pass: LanePass,
     phase: Phase,
     output_format: OutputFormat,
+    timeout_secs: float,
     junit_path: Path | None = None,
 ) -> Launched:
     """Run *argv* with its output streamed to *lane_pass*'s *phase* log, then record it.
@@ -243,20 +274,28 @@ async def launch(
     Nothing of the output is held in memory while the child runs; the read,
     the parse, the junit read and the record write happen in one hop off the event loop.
     The whole output comes back as ``text``; ``tail`` is its last ``_TAIL_CHARS`` characters.
+    A child still running after *timeout_secs* has its process group killed, and its run is recorded
+    ``ended_by`` timeout.
     """
     output_path = lane_pass.output_path(phase)
     started_at = store.now()
     with output_path.open('wb') as output:
         proc = await asyncio.create_subprocess_exec(
             *argv, cwd=str(cwd), env=env, stdout=output, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
         )
-        await proc.wait()
+        timed_out = await _wait_bounded(proc, timeout_secs)
     ended_at = store.now()
     returncode = proc.returncode or 0
+    ended_by = EndedBy.TIMEOUT if timed_out else classify_exit(returncode)
+    if timed_out:
+        logger.warning(
+            'offline-lane: %s %s run head=%s timed out after %ss; its process group was killed',
+            lane_pass.command, phase.value, lane_pass.head[:12], timeout_secs,
+        )
 
     def record_run() -> Launched:
         text = _read_text(output_path)
-        ended_by = classify_exit(returncode)
         failures = _failures(text, output_format)
         record = RunRecord(
             command=lane_pass.command,
@@ -309,16 +348,6 @@ def _no_exit(started: float) -> ProbeResult:
     return ProbeResult(ProbeKind.BROKEN, None, None, '', time.monotonic() - started)
 
 
-async def _reap_probe_group(proc: asyncio.subprocess.Process, pgid: int) -> None:
-    """Kill every process the probe left in its group, even after its shell has exited.
-
-    A background child can hold the probe's stdout open past its shell, so the shell's exit proves nothing
-    about the group; ``terminate_process_group`` returns at once in that case.
-    """
-    await asyncio.to_thread(reap_process_groups, [pgid], grace_secs=_PROBE_KILL_GRACE_SECS)
-    await proc.wait()
-
-
 async def run_probe(command: LaneCommand, worktree: Path) -> ProbeResult:
     """Run *command*'s ``outage_probe`` once in its cwd, at normal priority, bounded by its timeout.
 
@@ -343,7 +372,7 @@ async def run_probe(command: LaneCommand, worktree: Path) -> ProbeResult:
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=command.outage_probe_timeout_secs)
     except TimeoutError:
-        await _reap_probe_group(proc, pgid)
+        await _reap_group(proc, pgid)
         logger.error(
             'offline-lane: %s: outage probe timed out after %ss', command.name, command.outage_probe_timeout_secs,
         )
@@ -381,6 +410,7 @@ class _PassConfirmRunner:
     store: RunRecordStore
     lane_pass: LanePass
     junit_path: Path
+    run_bound: RunBound
 
     async def __call__(
         self,
@@ -398,13 +428,14 @@ class _PassConfirmRunner:
             lane_pass=self.lane_pass,
             phase=Phase.CONFIRM,
             output_format=output_format,
+            timeout_secs=self.run_bound(),
             junit_path=junit_path,
         )
 
 
-def confirm_runner(store: RunRecordStore, lane_pass: LanePass) -> ConfirmRunner:
-    """*lane_pass*'s confirm seam: ``launch`` in the confirm phase with the lane's environment."""
-    return _PassConfirmRunner(store, lane_pass, lane_pass.junit_path(Phase.CONFIRM))
+def confirm_runner(store: RunRecordStore, lane_pass: LanePass, run_bound: RunBound) -> ConfirmRunner:
+    """*lane_pass*'s confirm seam: ``launch`` in the confirm phase with the lane's environment, bounded by *run_bound*."""
+    return _PassConfirmRunner(store, lane_pass, lane_pass.junit_path(Phase.CONFIRM), run_bound)
 
 
 def require_current_pass(store: RunRecordStore, command: str) -> LanePass:
@@ -422,7 +453,7 @@ def _with_junit(command: str, junit_path: Path) -> tuple[str, Path | None]:
     return render(rewritten), junit_path
 
 
-def suite_runner(store: RunRecordStore) -> SuiteRunner:
+def suite_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
     """The numeric leg's detect seam: reify's offline-deep script, which self-nices."""
 
     async def run_suite(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
@@ -434,13 +465,14 @@ def suite_runner(store: RunRecordStore) -> SuiteRunner:
             lane_pass=require_current_pass(store, LEGACY_NUMERIC_COMMAND),
             phase=Phase.DETECT,
             output_format=OutputFormat.OPAQUE,
+            timeout_secs=run_bound(),
         )
         return launched.record.returncode, launched.tail
 
     return run_suite
 
 
-def infra_runner(store: RunRecordStore) -> SuiteRunner:
+def infra_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
     """The infra leg's detect seam: H9's host-infra scope, serial under its own flock."""
 
     async def run_infra(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
@@ -452,13 +484,14 @@ def infra_runner(store: RunRecordStore) -> SuiteRunner:
             lane_pass=require_current_pass(store, LEGACY_INFRA_COMMAND),
             phase=Phase.DETECT,
             output_format=OutputFormat.INFRA,
+            timeout_secs=run_bound(),
         )
         return launched.record.returncode, launched.tail
 
     return run_infra
 
 
-def command_runner(store: RunRecordStore) -> CommandRunner:
+def command_runner(store: RunRecordStore, run_bound: RunBound) -> CommandRunner:
     """A generic command's detect seam: ``sh -c`` at idle nice/ionice in ``<wt>/<cmd.cwd>``.
 
     A structured pytest command also writes a junit report into the pass directory.
@@ -475,6 +508,7 @@ def command_runner(store: RunRecordStore) -> CommandRunner:
             lane_pass=lane_pass,
             phase=Phase.DETECT,
             output_format=OutputFormat.PYTEST,
+            timeout_secs=run_bound(),
             junit_path=junit_path,
         )
         return launched.record.returncode, launched.tail
