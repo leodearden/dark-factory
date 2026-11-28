@@ -325,6 +325,19 @@ def test_a_missing_section_is_refused_and_nothing_written(seeded: SittingHome) -
     assert not seeded.sitting.document.exists() and not seeded.sitting.answer_key.exists()
 
 
+def test_a_round_with_every_question_ruled_and_no_carried_point_is_refused(placed: SittingHome) -> None:
+    ruled = placed.run('record.py', 'rule', '--run', RUN_ID, '--by', 'lead', '--question', 'The wave 1 sitting',
+                       '--ruling', 'As recommended.', '--source', 'chat', '--answers', 'S1:Q1', 'S1:Q2', 'S3:Q1')
+    assert ruled.returncode == 0, _output(ruled)
+    placed.sitting.carried.write_text(json.dumps({'summary': 'Nothing is left over.', 'points': []}))
+
+    proc = _render(placed)
+
+    assert proc.returncode == REFUSED, _output(proc)
+    assert 'no question for the human and no carried-over point' in proc.stdout, _output(proc)
+    assert not placed.sitting.document.exists() and not placed.sitting.answer_key.exists()
+
+
 def _undated(doc: str) -> list[str]:
     return [line for line in doc.splitlines() if not line.startswith(DATE_LINE)]
 

@@ -215,8 +215,6 @@ def _read(home: program_facts.HomeRead, scope: triage.SittingScope, files: state
     problems = [problem for read in (*reads.values(), *([carried] if carried else [])) for problem in read.problems]
     if problems:
         raise Refused(problems)
-    if not reads and carried is None:
-        raise Refused([f'wave {scope.wave} has no question for the human and no carried-over point'])
     sections = {stream: read.value for stream, read in reads.items() if read.value is not None}
     return sections, None if carried is None else carried.value
 
@@ -231,7 +229,7 @@ def model(home: program_facts.HomeRead, wave: int, round_: int) -> Document:
         for stream, section in sections.items()
     )
     carried_items = _carried_items(carried)
-    return Document(
+    doc = Document(
         wave=wave, round_=round_, date=state.date_of(state.now_utc()), plans=plans,
         carried_summary=None if carried is None else carried.summary, carried=carried_items,
         counts=Counts(types.MappingProxyType({plan.stream: Tally.of(plan.items) for plan in plans}),
@@ -242,6 +240,9 @@ def model(home: program_facts.HomeRead, wave: int, round_: int) -> Document:
         shared_terms=_shared_terms(list(sections.values())),
         stream_names=types.MappingProxyType({stream.id: stream.name for stream in run.program.streams}),
     )
+    if not doc.items:
+        raise Refused([f'wave {wave} has no question for the human and no carried-over point'])
+    return doc
 
 
 def anchor(heading: str) -> str:
@@ -348,10 +349,6 @@ def _contents(doc: Document) -> list[str]:
     rows += [(_link(plan.heading, plan.heading), str(doc.counts.plans[plan.stream].items),
               str(doc.counts.plans[plan.stream].higher)) for plan in doc.plans]
     return ['## Contents', '', *_table(('Part', 'Questions or points', 'Higher stakes'), rows)]
-
-
-def _option_name(question: Question, letter: str) -> str:
-    return question.options[sitting_sections.letters(len(question.options)).index(letter)].name
 
 
 def _quick_rows(items: Sequence[Item]) -> list[str]:
