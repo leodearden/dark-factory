@@ -640,6 +640,7 @@ def _validate_verdict_role(role: str) -> None:
 
 
 _VALID_TASK_ID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_TASK_ROOT_PREFIX = 'task-'
 
 
 def _validate_task_id(task_id: str) -> None:
@@ -981,7 +982,30 @@ class TaskArtifacts:
             ValueError: *task_id* fails ``_validate_task_id``.
         """
         _validate_task_id(task_id)
-        return worktree_base / TASK_META_DIRNAME / f'task-{task_id}'
+        return worktree_base / TASK_META_DIRNAME / f'{_TASK_ROOT_PREFIX}{task_id}'
+
+    @staticmethod
+    def task_roots(worktree_base: Path) -> dict[str, Path]:
+        """Existing TASK roots by task id: the inverse of ``task_root_for``.
+
+        Raises:
+            OSError: ``.task-meta`` exists but cannot be listed. A missing one
+                is ``{}``.
+        """
+        try:
+            entries = list(os.scandir(worktree_base / TASK_META_DIRNAME))
+        except FileNotFoundError:
+            return {}
+        roots: dict[str, Path] = {}
+        for entry in entries:
+            task_id = entry.name.removeprefix(_TASK_ROOT_PREFIX)
+            if (
+                entry.name.startswith(_TASK_ROOT_PREFIX)
+                and _VALID_TASK_ID_RE.fullmatch(task_id)
+                and entry.is_dir(follow_symlinks=False)
+            ):
+                roots[task_id] = Path(entry.path)
+        return dict(sorted(roots.items()))
 
     @staticmethod
     def read_lane_task_id(meta_root: Path) -> str | None:
