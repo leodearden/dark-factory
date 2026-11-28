@@ -19,10 +19,15 @@ plan), tickets would otherwise sit or terminalise silently in
    ``ticket_failure`` escalation per batch, so the next steward loop can
    re-stamp metadata and retriage if it chooses.
 4. **Curation backlog.** One folded ``infra_issue`` per
-   ``(project_id, defer_reason)`` once a parked ticket there has survived a
-   retry, under :func:`curation_backlog_anchor`, with the reason's
+   ``(project_id, defer_reason, kind)`` once a parked ticket there has
+   deferred for that reason more than once in a row, under
+   :func:`curation_backlog_anchor`. The kind
+   (:class:`~fused_memory.middleware.curation_deferral.BacklogKind`) says
+   whether other submissions of the project curated while those tickets kept
+   failing; reason and kind choose the record's
    :func:`~fused_memory.middleware.curation_deferral.backlog_severity` and
-   :func:`~fused_memory.middleware.curation_deferral.backlog_remediation`.
+   :func:`~fused_memory.middleware.curation_deferral.backlog_remediation`, and
+   each named ticket carries the last error that deferred it.
 
 Routing parallels :mod:`curator_escalator`:
 
@@ -60,7 +65,7 @@ import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, assert_never
 
 from shared.project_layout import escalation_queue_dir
 
@@ -121,16 +126,41 @@ CURATION_BACKLOG_ANCHOR: Final = 'curation-backlog'
 _CURATION_BACKLOG_DETAIL_TICKETS: Final = 20
 
 
-def curation_backlog_anchor(reason: DeferReason) -> str:
-    return f'{CURATION_BACKLOG_ANCHOR}-{reason}'
+def curation_backlog_anchor(reason: DeferReason, kind: BacklogKind) -> str:
+    match kind:
+        case BacklogKind.NOTHING_CURATED:
+            return f'{CURATION_BACKLOG_ANCHOR}-{reason}'
+        case BacklogKind.OTHERS_CURATED:
+            return f'{CURATION_BACKLOG_ANCHOR}-{reason}-{kind}'
+        case _:
+            assert_never(kind)
 
 
-def _curation_backlog_action(reason: DeferReason) -> str:
+def _curation_backlog_action(reason: DeferReason, kind: BacklogKind) -> str:
     return (
         'These submissions are parked and retried automatically on backoff until the '
         'curator reaches a verdict; nothing is lost and nothing should be re-submitted. '
-        f'{backlog_remediation(reason, BacklogKind.NOTHING_CURATED)}'
+        f'{backlog_remediation(reason, kind)}'
     )
+
+
+def _curation_backlog_summary(backlog: CurationBacklog) -> str:
+    extent = f'(oldest {backlog.oldest_created_at}, up to {backlog.max_attempts} deferrals)'
+    match backlog.kind:
+        case BacklogKind.NOTHING_CURATED:
+            return (
+                f'{backlog.count} task submission(s) parked awaiting curation for project '
+                f'{backlog.project_id}: {backlog.defer_reason}; no other submission curated '
+                f'while they failed {extent}'
+            )
+        case BacklogKind.OTHERS_CURATED:
+            return (
+                f'{backlog.count} task submission(s) keep failing curation for project '
+                f'{backlog.project_id} ({backlog.defer_reason}) while '
+                f'{backlog.curated_meanwhile} other submission(s) curated {extent}'
+            )
+        case _:
+            assert_never(backlog.kind)
 
 
 def is_dedup_outage(health: DedupHealth, cfg: DedupOutageDetectorConfig) -> bool:
@@ -453,29 +483,30 @@ class TicketJanitor:
                 )
 
     async def _escalate_curation_backlog(self) -> None:
-        """File one folded escalation per ``(project, defer_reason)`` backlog that survived a retry."""
+        """File one folded escalation per ``(project, defer_reason, kind)`` backlog whose reason recurred."""
         try:
             backlogs = await self._store.summarise_awaiting_curation()
         except Exception:
             logger.exception('ticket_janitor: summarise_awaiting_curation failed')
             return
         for backlog in backlogs:
-            if backlog.max_attempts < self._curation_backlog_min_attempts:
+            if backlog.max_reason_attempts < self._curation_backlog_min_attempts:
                 continue
             try:
                 await self._escalate_one_curation_backlog(backlog)
             except Exception:
                 logger.exception(
-                    'ticket_janitor: curation-backlog escalation failed for %s/%s',
-                    backlog.project_id, backlog.defer_reason,
+                    'ticket_janitor: curation-backlog escalation failed for %s/%s/%s',
+                    backlog.project_id, backlog.defer_reason, backlog.kind,
                 )
 
     async def _escalate_one_curation_backlog(self, backlog: CurationBacklog) -> None:
         now = time.monotonic()
-        key = (backlog.project_id, _CURATION_BACKLOG, backlog.defer_reason.value)
+        anchor = curation_backlog_anchor(backlog.defer_reason, backlog.kind)
+        key = (backlog.project_id, _CURATION_BACKLOG, anchor)
         if self._cooldown_blocks(key, now):
             return
-        severity = backlog_severity(backlog.defer_reason, BacklogKind.NOTHING_CURATED)
+        severity = backlog_severity(backlog.defer_reason, backlog.kind)
         parked = await self._store.oldest_awaiting_curation(
             backlog.project_id,
             defer_reason=backlog.defer_reason,
@@ -489,34 +520,37 @@ class TicketJanitor:
                 'created_at': row['created_at'],
                 'attempts': row['attempts'],
                 'next_attempt_at': row['next_attempt_at'],
+                'last_error': row['last_defer_error'],
+                'reason_attempts': row['reason_attempts'],
+                'last_deferred_at': row['last_deferred_at'],
+                'curated_meanwhile': row['curated_meanwhile'],
             }
             for row in parked
         ]
         esc_id = await asyncio.to_thread(
             file_folded_escalation,
             self._known_projects.get(backlog.project_id),
-            anchor_task_id=curation_backlog_anchor(backlog.defer_reason),
+            anchor_task_id=anchor,
             agent_role='fused-memory/ticket-janitor',
             category='infra_issue',
             severity=severity,
-            summary=(
-                f'{backlog.count} task submission(s) parked awaiting curation for project '
-                f'{backlog.project_id}: {backlog.defer_reason} (oldest {backlog.oldest_created_at}, '
-                f'up to {backlog.max_attempts} deferrals)'
-            ),
+            summary=_curation_backlog_summary(backlog),
             detail=json.dumps({
                 'project_id': backlog.project_id,
                 'defer_reason': backlog.defer_reason.value,
                 'severity': severity,
+                'kind': backlog.kind.value,
                 'count': backlog.count,
                 'oldest_created_at': backlog.oldest_created_at,
                 'max_attempts': backlog.max_attempts,
+                'max_reason_attempts': backlog.max_reason_attempts,
+                'curated_meanwhile': backlog.curated_meanwhile,
                 'tickets': tickets,
             }),
-            suggested_action=_curation_backlog_action(backlog.defer_reason),
+            suggested_action=_curation_backlog_action(backlog.defer_reason, backlog.kind),
             logger=logger,
             log_label='ticket_janitor',
-            context=f'curation backlog {backlog.project_id}/{backlog.defer_reason}',
+            context=f'curation backlog {backlog.project_id}/{backlog.defer_reason}/{backlog.kind}',
         )
         if esc_id is not None:
             self._escalation_log[key].append(now)
