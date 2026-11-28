@@ -63,6 +63,7 @@ from shared.project_layout import (
     runs_db,
     tasks_db,
 )
+from shared.routing_exp2_metadata import ARM_KEY_METADATA_KEY, COMPLEXITY_HINT_METADATA_KEY
 from shared.routing_split import split_bucket
 from shared.sqlite_readonly import connect_readonly
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
@@ -115,7 +116,7 @@ class KeyKind(Enum):
     """The stable key a task's arm is computed from."""
 
     TASK_ID = 'task_id'
-    CANDIDATE_KEY = 'candidate_key'
+    EXP2_ARM_KEY = ARM_KEY_METADATA_KEY
 
 
 class Subset(Enum):
@@ -201,7 +202,6 @@ def read_fused_memory_unit_environment() -> UnitRead:
 LARGE_PLAN_RULE_IDS = frozenset({'large-plan-steps', 'large-plan-modules', 'large-plan-modules-4'})
 LANDED_OUTCOME = 'done'
 IMPLEMENTER_ROLE = 'implementer'
-CURATOR_HINT_KEY = 'x_curator_complexity_hint'
 _MS_PER_MINUTE = 60_000
 
 _ROUTING_DECISION = 'routing_decision'
@@ -209,8 +209,6 @@ _WORKFLOW_VERIFY = 'workflow_verify'
 _MERGE_VERIFY = 'merge_verify'
 _REVIEW_COMPLETED = 'review_completed'
 _READ_EVENT_TYPES = (_ROUTING_DECISION, _WORKFLOW_VERIFY, _MERGE_VERIFY, _REVIEW_COMPLETED)
-
-NO_CANDIDATE_KEY = 'no candidate_key'
 
 
 @dataclass(frozen=True)
@@ -317,15 +315,6 @@ class _Event:
 
 
 @dataclass(frozen=True)
-class _TaskRow:
-    metadata: dict
-    candidate_key: str | None
-
-
-_NO_TASK_ROW = _TaskRow({}, None)
-
-
-@dataclass(frozen=True)
 class _TaskLedger:
     """One population task's in-window rows from runs.db."""
 
@@ -386,13 +375,10 @@ def _events(conn: sqlite3.Connection, window: Window) -> dict[str, list[_Event]]
     return events
 
 
-def _task_rows(path: Path) -> dict[str, _TaskRow]:
+def _task_metadata(path: Path) -> dict[str, dict]:
     with closing(connect_ro(path)) as conn:
-        rows = conn.execute("SELECT id, metadata, candidate_key FROM tasks WHERE tag = 'master'")
-        return {
-            str(task_id): _TaskRow(decode_metadata(metadata), candidate_key)
-            for task_id, metadata, candidate_key in rows
-        }
+        rows = conn.execute("SELECT id, metadata FROM tasks WHERE tag = 'master'")
+        return {str(task_id): decode_metadata(metadata) for task_id, metadata in rows}
 
 
 def _store_problem(store: str, exc: Exception) -> str:
@@ -447,7 +433,8 @@ def _plan_shape(decisions: Sequence[_Event]) -> tuple[int | None, int | None]:
 
 
 def _record(
-    project: str, task_id: str, key: str, bucket: int, ledger: _TaskLedger, task_row: _TaskRow,
+    project: str, task_id: str, key: str, bucket: int, ledger: _TaskLedger,
+    metadata: Mapping[str, object],
 ) -> TaskRecord:
     decisions = ledger.decisions()
     plan_steps, plan_modules = _plan_shape(decisions)
@@ -465,8 +452,8 @@ def _record(
         large_plan_rule_fired=any(
             _text(decision.data.get('rule_id')) in LARGE_PLAN_RULE_IDS for decision in decisions
         ),
-        complexity=_text(task_row.metadata.get('complexity')),
-        curator_complexity_hint=_text(task_row.metadata.get(CURATOR_HINT_KEY)),
+        complexity=_text(metadata.get('complexity')),
+        curator_complexity_hint=_text(metadata.get(COMPLEXITY_HINT_METADATA_KEY)),
         final_outcome=ledger.results[-1].outcome,
         blocked_or_escalated=any(result.outcome in BLOCKED_OUTCOMES for result in ledger.results),
         max_review_cycles=max(result.review_cycles for result in ledger.results),
@@ -504,9 +491,9 @@ def _evidence(
     )
 
 
-def _read_task_rows(root: Path) -> tuple[dict[str, _TaskRow], str | None]:
+def _read_task_metadata(root: Path) -> tuple[dict[str, dict], str | None]:
     try:
-        return _task_rows(tasks_db(root)), None
+        return _task_metadata(tasks_db(root)), None
     except UNREADABLE_STORE_ERRORS as exc:
         return {}, _store_problem('tasks.db', exc)
 
@@ -528,16 +515,21 @@ def _read_runs_db(
     return ledgers, events
 
 
-def _split_key(task_id: str, task_row: _TaskRow, kind: KeyKind) -> str | None:
+def _split_key(task_id: str, metadata: Mapping[str, object], kind: KeyKind) -> str | None:
+    """The key *kind* names, never the live tasks.candidate_key column, which drifts.
+
+    fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.update_task
+    recomputes that column from the current title and metadata.files on every write.
+    """
     if kind is KeyKind.TASK_ID:
         return task_id
-    return task_row.candidate_key
+    return _text(metadata.get(ARM_KEY_METADATA_KEY))
 
 
 def _keyed_records(
     project: str,
     ledgers: Mapping[str, _TaskLedger],
-    task_rows: Mapping[str, _TaskRow],
+    task_metadata: Mapping[str, Mapping[str, object]],
     salt: str,
     buckets: int,
     kind: KeyKind,
@@ -545,13 +537,13 @@ def _keyed_records(
     records: list[TaskRecord] = []
     exclusions: Counter[str] = Counter()
     for task_id, ledger in ledgers.items():
-        task_row = task_rows.get(task_id, _NO_TASK_ROW)
-        key = _split_key(task_id, task_row, kind)
+        metadata = task_metadata.get(task_id, {})
+        key = _split_key(task_id, metadata, kind)
         if key is None:
-            exclusions[NO_CANDIDATE_KEY] += 1
+            exclusions[f'no {kind.value}'] += 1
             continue
         bucket = split_bucket(salt, key, buckets)
-        records.append(_record(project, task_id, key, bucket, ledger, task_row))
+        records.append(_record(project, task_id, key, bucket, ledger, metadata))
     return tuple(records), dict(exclusions)
 
 
@@ -570,8 +562,8 @@ def load_project(
         ledgers, events = _read_runs_db(runs_path, window)
     except UNREADABLE_STORE_ERRORS as exc:
         return _skipped(root, project, _store_problem('runs.db', exc))
-    task_rows, tasks_db_problem = _read_task_rows(root)
-    records, exclusions = _keyed_records(project, ledgers, task_rows, salt, buckets, key)
+    task_metadata, tasks_db_problem = _read_task_metadata(root)
+    records, exclusions = _keyed_records(project, ledgers, task_metadata, salt, buckets, key)
     return FleetLoad(
         records,
         (RootStatus(root, project, tasks_db_problem=tasks_db_problem),),
@@ -981,6 +973,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--key', type=KeyKind, choices=list(KeyKind), default=KeyKind.TASK_ID,
         metavar=_choices_metavar(KeyKind),
+        help=f'what the arm is computed from: {KeyKind.TASK_ID.value} = the task id '
+        f'(experiment 1); {KeyKind.EXP2_ARM_KEY.value} = the create-time candidate_key the '
+        'curator stamped on a declarable task (experiment 2; tasks without it are excluded)',
     )
     parser.add_argument(
         '--subset', type=Subset, choices=list(Subset), default=Subset.ALL,
@@ -1181,7 +1176,7 @@ def _producers_line(evidence: ProducerEvidence) -> str:
     return 'producers: ' + '; '.join([
         f'routing_decision rule ids: {rule_ids or NO_PRODUCER_ROW}',
         f'implementer decisions carrying plan shape: {_produced(evidence.plan_shape_decisions)}',
-        f'tasks carrying {CURATOR_HINT_KEY}: {_produced(evidence.hinted_tasks)}',
+        f'tasks carrying {COMPLEXITY_HINT_METADATA_KEY}: {_produced(evidence.hinted_tasks)}',
         'workflow_verify rows with null duration_ms (added as 0 minutes): '
         f'{evidence.unmeasured_verify_rows}',
     ])
@@ -1335,7 +1330,7 @@ def _warn_unread_stores(statuses: Iterable[RootStatus]) -> None:
         elif status.tasks_db_problem is not None:
             _warn(
                 f'{status.root}: {status.tasks_db_problem}; complexity, curator hint and '
-                'candidate_key read as absent'
+                f'{ARM_KEY_METADATA_KEY} read as absent'
             )
 
 
