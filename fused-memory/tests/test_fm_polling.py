@@ -1,6 +1,10 @@
 """Tests for the bounded wait barriers in _fm_polling.py."""
 
+import time
+
 import pytest
+
+_STALL_TIMEOUT_S = 0.05
 
 # ---------------------------------------------------------------------------
 # Tests for the shared poll_until() helper (task 2377)
@@ -50,6 +54,32 @@ class TestPollUntil:
             return calls >= n
 
         result = await poll_until(predicate, timeout=5.0, interval=0.001)
+
+        assert result is True
+        assert calls == n, f'expected exactly {n} calls, got {calls}'
+
+    @pytest.mark.timing(reason='a host stall longer than the deadline is the stimulus under test')
+    @pytest.mark.asyncio
+    async def test_a_host_stall_past_the_timeout_cannot_expire_the_loop_clock_deadline(self):
+        """poll_until measures its deadline on the event-loop clock (_fm_polling.py::poll_until).
+
+        That property is what lets a virtual clock keep this class's
+        call-count tests immune to a host stall like the one that expired the
+        5 s deadline on the offline lane (task 11998).
+        """
+        from _fm_polling import poll_until
+
+        calls = 0
+        n = 4
+
+        def predicate():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                time.sleep(2 * _STALL_TIMEOUT_S)
+            return calls >= n
+
+        result = await poll_until(predicate, timeout=_STALL_TIMEOUT_S, interval=0.001)
 
         assert result is True
         assert calls == n, f'expected exactly {n} calls, got {calls}'
@@ -417,6 +447,32 @@ class TestPollUntilStable:
 
         assert result == 2, f'expected the settled value 2, got {result!r}'
         assert calls >= 3, f'expected the coroutine body to run repeatedly; got {calls} calls'
+
+    @pytest.mark.timing(reason='a host stall longer than the deadline is the stimulus under test')
+    @pytest.mark.asyncio
+    async def test_a_host_stall_past_the_timeout_cannot_expire_the_loop_clock_deadline(self):
+        """poll_until_stable measures its deadline on the event-loop clock (_fm_polling.py::poll_until_stable).
+
+        That property is what lets a virtual clock keep this class's tests
+        immune to a host stall like the one that expired poll_until's 5 s
+        deadline on the offline lane (task 11998).
+        """
+        from _fm_polling import poll_until_stable
+
+        calls = 0
+
+        def sample():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                time.sleep(2 * _STALL_TIMEOUT_S)
+            return 1 if calls == 1 else 2
+
+        result = await poll_until_stable(
+            sample, settle=0.02, timeout=_STALL_TIMEOUT_S, interval=0.001,
+        )
+
+        assert result == 2, f'expected the settled value 2, got {result!r}'
 
 
 # ---------------------------------------------------------------------------
