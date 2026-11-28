@@ -75,6 +75,8 @@ def _unresolved(citation: Citation) -> str | None:
 def test_the_walk_sees_the_files_and_the_scripts_it_judges() -> None:
     assert all(path.is_file() for path in SKILL_TEXT_FILES)
     assert (PROGRAM_SCRIPTS / 'state.py').is_file()
+    citeless = [path.name for path in SKILL_TEXT_FILES if not _citations(path.read_text(encoding='utf-8'))]
+    assert not citeless, f'the walk found no citation in {citeless}'
 
 
 @pytest.mark.parametrize(('text', 'cited'), [
