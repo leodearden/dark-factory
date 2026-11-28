@@ -37,7 +37,13 @@ from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared.testing_virtual_clock import virtual_clock_test
 
-from orchestrator.config import RELOADABLE_FIELDS, GitConfig, LaneCommand, OrchestratorConfig, diff_config
+from orchestrator.config import (
+    RELOADABLE_FIELDS,
+    GitConfig,
+    LaneCommand,
+    OrchestratorConfig,
+    diff_config,
+)
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_confirm import (
     Confirmed,
