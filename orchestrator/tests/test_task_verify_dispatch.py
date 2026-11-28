@@ -43,6 +43,7 @@ from _verify_cache_units import record_entry, unit_key
 from orchestrator import task_verify_dispatch
 from orchestrator.config import (
     GitConfig,
+    MergeScreenConfig,
     ModuleConfig,
     OrchestratorConfig,
     VerifyCacheConfig,
@@ -480,8 +481,9 @@ def _harness(
     runner_kwargs: dict[str, Any] | None = None,
     config: OrchestratorConfig | None = None,
     verify_cache: CacheAccess | None = None,
+    extra_seed: tuple[tuple[str, str], ...] = (),
 ) -> _Harness:
-    repo = seed_repo(tmp_path / 'repo', _SEED)
+    repo = seed_repo(tmp_path / 'repo', RepoSeed(files=(*_SEED.files, *extra_seed), message=_SEED.message))
     base = _git(repo, 'rev-parse', 'HEAD')
     _git(repo, 'checkout', '-q', '-b', 'task')
     tip = _commit_on_task_branch(repo, touch, 'CHANGED = 2\n')
@@ -1102,6 +1104,44 @@ class TestArtifactConsumerWidening:
         assert (sidecar['reason'], sidecar['decision']) == ('not_eligible', 'local')
         assert h.transport.log == []
         assert h.local.calls == [h.expected_call(task_files=[UNBLOCK_SKILL])]
+
+
+# ---------------------------------------------------------------------------
+# The merge screen widens the dispatched module set (task 7920)
+# ---------------------------------------------------------------------------
+
+_SCREEN_SEED = (
+    (
+        'scripts/merge_screen.yaml',
+        'checks:\n  - id: ratchet\n    module: scripts\n    node_ids:\n'
+        '      - scripts/tests/test_gate.py::test_gate\n',
+    ),
+    ('scripts/tests/test_gate.py', 'def test_gate():\n    pass\n'),
+)
+
+
+@pytest.mark.asyncio
+class TestMergeScreenWidening:
+    async def test_the_remote_spec_ships_the_screen_modules_an_orchestrator_diff_demands(
+        self, tmp_path: Path,
+    ) -> None:
+        config = registry_config(
+            ARTIFACT_MODULES, git=GitConfig(main_branch='main'), verify_env_probes=[],
+            merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml'),
+        )
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_all'),
+            transport=_Transport(verify=_answers(_result(True))),
+            modules=[ARTIFACT_ORCH_MC], config=config, extra_seed=_SCREEN_SEED,
+        )
+
+        result = await h.call()
+
+        assert result.passed is True
+        assert h.only_sidecar()['reason'] == 'remote'
+        spec = _sent_spec(h.transport)
+        assert tuple(vc.prefix for vc in spec.verify_commands) == ('orchestrator', 'scripts')
+
 
 
 # ---------------------------------------------------------------------------
