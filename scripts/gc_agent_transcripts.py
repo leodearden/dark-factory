@@ -139,13 +139,14 @@ MEASURED_PEAK_PER_DAY = 187
 # cap because it prunes OLDEST-FIRST and therefore truncates the 90-day window
 # from the forensic end whenever it binds.
 #
-# At factor 3 the requirement is ceil(90 days x MEASURED_PEAK_PER_DAY x 3) =
-# 50,490, which the 100,000 cap clears with ~1.98x margin; the derived-bound
-# test trips above 370 dirs/day, about double the recorded peak. The peak has
-# grown 71 (2026-08-04) -> 90 (08-19) -> 187 (11-25): the cap has to
-# re-derive, not sit still. Low enough that ordinary burstiness cannot flap the
-# guard, high enough that it is a live tripwire rather than a formality. Must
-# be >= 1: below 1 the cap would be sized UNDER the plain 90-day projection and
+# With required(peak) = ceil(DEFAULT_MAX_AGE_DAYS x peak x this factor)
+# (:func:`required_max_task_dirs`), DEFAULT_MAX_TASK_DIRS is chosen inside
+# [required(MEASURED_PEAK_PER_DAY), required(2 x MEASURED_PEAK_PER_DAY)): it
+# holds a full age window at the recorded peak, and a doubling of throughput
+# trips the live guard, so the cap re-derives rather than sits still. The
+# factor is low enough that ordinary burstiness cannot flap the guard, high
+# enough that it is a live tripwire rather than a formality. Must be >= 1:
+# below 1 the cap would be sized UNDER the plain max_age_days projection and
 # quietly re-admit the truncation.
 RETENTION_SAFETY_FACTOR = 3
 

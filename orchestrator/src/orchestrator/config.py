@@ -1806,8 +1806,8 @@ class RetentionConfig(BaseModel):
             'reports the full window. Such a bind is now LOUD: the sweep '
             'emits a WARNING and a count_cap block in its JSON report. '
             'Raised 5,000 -> 50,000 by plans/transcript-preservation-seam-prd.md '
-            'D8 (task 3621); re-derived to 100,000 against a measured 187/day '
-            'peak (task 11829).'
+            'D8 (task 3621); re-derived by task 11829 against the recorded '
+            'peak in scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY.'
         ),
     )
 

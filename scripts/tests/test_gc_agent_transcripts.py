@@ -802,8 +802,9 @@ def test_required_max_task_dirs_is_falsifiable_against_a_known_peak(tmp_path):
 def test_shipped_cap_clears_the_recorded_peak_measurement():
     """The shipped cap holds a full age window at the last RECORDED live peak.
 
-    Host-independent: the live guard skips wherever there is no archive (a
-    fresh checkout, the merge gate), so this checks the shipped cap against
+    Host-independent: the live guard skips wherever there is no archive (any
+    checkout on a host without the live archive, e.g. a fresh clone
+    elsewhere), so this checks the shipped cap against
     the module's recorded measurement instead. With the falsifiability test
     above it holds the cap inside [required(peak), required(2 x peak)).
     """
@@ -920,9 +921,9 @@ def test_max_task_dirs_is_derived_from_live_archive_rate():
         f"{rate.span_days} days ({rate.complete_days} complete)\n"
         f"  observed peak .... {rate.peak_per_day}/day "
         f"(mean {rate.mean_per_day:.1f}/day)\n"
-        f"  safety factor .... {gct.RETENTION_SAFETY_FACTOR} (provenance and "
-        "the measurement it was derived from are in the "
-        "RETENTION_SAFETY_FACTOR comment in scripts/gc_agent_transcripts.py — "
+        f"  safety factor .... {gct.RETENTION_SAFETY_FACTOR} (provenance is the "
+        "RETENTION_SAFETY_FACTOR comment; the measurement it was derived from "
+        "is scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY — "
         "re-measure before trusting it)\n"
         f"  REQUIRED cap ..... {required} = ceil({rate.peak_per_day}/day"
         f" x {gct.DEFAULT_MAX_AGE_DAYS} days x {gct.RETENTION_SAFETY_FACTOR})\n"
