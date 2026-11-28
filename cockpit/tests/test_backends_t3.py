@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 
 _ENVIRONMENT_ID = '4e5dd3a5-0b1c-4f7e-9d2a-6c8b7e1f3a90'
 
@@ -177,20 +178,42 @@ class TestReadLocalEnvironmentId:
         assert read_local_environment_id({'T3CODE_HOME': str(tmp_path)}) is None
 
 
+class ExitRecorder:
+    """An on_exit listener: records each exit code and signals the first."""
+
+    def __init__(self):
+        self.codes: list[int] = []
+        self.exited = threading.Event()
+
+    def __call__(self, returncode):
+        self.codes.append(returncode)
+        self.exited.set()
+
+
 class TestRunDetached:
-    def test_an_opener_failing_fast_reports_its_code(self):
-        from cockpit.backends.t3 import run_detached
-
-        assert run_detached(['false']).returncode == 1
-
-    def test_an_opener_still_running_after_the_handoff_counts_as_handed_off(self, tmp_path):
+    def test_returns_while_the_opener_still_runs_and_reaps_it_later(self, tmp_path):
         from cockpit.backends.t3 import run_detached
 
         gate = tmp_path / 'gate'
-        result = run_detached([sys.executable, '-c', _WAIT_FOR_GATE, str(gate)], handoff_secs=0.2)
+        recorder = ExitRecorder()
+        result = run_detached([sys.executable, '-c', _WAIT_FOR_GATE, str(gate)], on_exit=recorder)
+        codes_before_the_gate = list(recorder.codes)
         gate.touch()
 
         assert result.returncode == 0
+        assert codes_before_the_gate == []
+        assert recorder.exited.wait(30)
+        assert recorder.codes == [0]
+
+    def test_an_opener_failing_after_the_handoff_reaches_the_listener(self):
+        from cockpit.backends.t3 import run_detached
+
+        recorder = ExitRecorder()
+        result = run_detached(['false'], on_exit=recorder)
+
+        assert result.returncode == 0
+        assert recorder.exited.wait(30)
+        assert recorder.codes == [1]
 
     def test_a_missing_binary_reports_127_without_raising(self):
         from cockpit.backends.t3 import run_detached

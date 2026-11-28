@@ -8,9 +8,12 @@ a view is never a dependency.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
+import shlex
 import subprocess
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from urllib.parse import quote
@@ -19,7 +22,7 @@ from cockpit.backends.base import CommandResult, CommandRunner, DisplayTarget, F
 
 logger = logging.getLogger(__name__)
 
-_HANDOFF_SECONDS = 2.0
+ExitListener = Callable[[int], None]
 
 
 def thread_link(environment_id: str, thread_id: str) -> str:
@@ -41,15 +44,18 @@ def read_local_environment_id(env: Mapping[str, str] | None = None) -> str | Non
     return environment_id or None
 
 
-def run_detached(argv: Sequence[str], *, handoff_secs: float = _HANDOFF_SECONDS) -> CommandResult:
-    """Start *argv* in its own session and wait briefly for an early failure.
+def run_detached(argv: Sequence[str], *, on_exit: ExitListener | None = None) -> CommandResult:
+    """Start *argv* in its own session without waiting for it; only a failure to start is reported, as 127.
 
-    An opener can become the long-lived app it opens, so a process still
-    running after *handoff_secs* counts as handed off and is never killed.
+    An opener can become the long-lived app it opens, and the caller is the
+    cockpit's UI thread, so nothing here waits and nothing kills it. A reaper
+    thread waits instead and hands the exit code to *on_exit*, by default a
+    WARNING for a non-zero code.
     """
+    command = list(argv)
     try:
         process = subprocess.Popen(
-            list(argv),
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -58,10 +64,20 @@ def run_detached(argv: Sequence[str], *, handoff_secs: float = _HANDOFF_SECONDS)
         )
     except OSError as exc:
         return CommandResult(returncode=127, stderr=str(exc))
-    try:
-        return CommandResult(returncode=process.wait(timeout=handoff_secs))
-    except subprocess.TimeoutExpired:
-        return CommandResult(returncode=0)
+    listener = on_exit if on_exit is not None else functools.partial(_warn_on_failed_exit, command)
+    threading.Thread(
+        target=_reap, args=(process, listener), name=f'cockpit-reap-{process.pid}', daemon=True
+    ).start()
+    return CommandResult(returncode=0)
+
+
+def _reap(process: subprocess.Popen[bytes], on_exit: ExitListener) -> None:
+    on_exit(process.wait())
+
+
+def _warn_on_failed_exit(argv: Sequence[str], returncode: int) -> None:
+    if returncode != 0:
+        logger.warning('%s exited %d after the hand-off', shlex.join(argv), returncode)
 
 
 class T3Backend:
