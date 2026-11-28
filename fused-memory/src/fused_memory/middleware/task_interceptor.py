@@ -627,6 +627,23 @@ def _dedupe_skipped_reason(
     return None
 
 
+def _model_verdict_landed(decision: CuratorDecision | None, status: str) -> bool:
+    """Whether a ticket resolved to *status* landed where *decision*'s model verdict put it.
+
+    A drop that fell through to create, or a create that collided into a
+    combine, did not.
+    """
+    if decision is None or not decision.model_judged:
+        return False
+    match decision.action:
+        case 'create':
+            return status == TicketStatus.CREATED
+        case 'drop' | 'combine':
+            return status == TicketStatus.COMBINED
+        case _:
+            return False
+
+
 def _with_declared_scope_stamp(metadata: Any, kwargs: dict[str, Any]) -> Any:
     """*metadata* plus its ``declared_scope`` stamp; an unreadable wire value is returned as is."""
     readable = coerce_task_metadata(metadata)
@@ -5397,7 +5414,7 @@ class TaskInterceptor:
             return await self._persist_worker_terminal(
                 ticket_id, status=status, task_id=task_id, reason=reason,
                 result_dict=result_dict, caller=caller, project_root=project_root,
-                attribution=attribution,
+                attribution=attribution, model_verdict=_model_verdict_landed(decision, status),
             )
         assert self._ticket_store is not None
         assert decision is not None and decision.defer_reason is not None, (
@@ -5422,6 +5439,7 @@ class TaskInterceptor:
         caller: str,
         project_root: str | None = None,
         attribution: CreationAttribution = UNATTRIBUTED,
+        model_verdict: bool = False,
     ) -> bool:
         """Persist a worker's terminal status via asyncio.shield and warn on orphan-race.
 
@@ -5457,6 +5475,7 @@ class TaskInterceptor:
                 task_id=task_id,
                 reason=reason,
                 result_json=json.dumps(result_dict) if result_dict is not None else None,
+                model_verdict=model_verdict,
             )
         )
         if not resolved and status == TicketStatus.CREATED and task_id is not None:
@@ -5506,6 +5525,7 @@ class TaskInterceptor:
             case 'drop', _SiblingOutcome.CREATED | _SiblingOutcome.RESOLVED if sibling_task:
                 drop = CuratorDecision(
                     action='drop', target_id=sibling_task, justification=onto_sibling,
+                    model_judged=edge.model_judged,
                 )
                 await self._audit_drop_onto_sibling(
                     drop, sibling_task, ticket=ticket, candidate=candidate,
