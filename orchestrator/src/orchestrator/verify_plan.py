@@ -1604,29 +1604,68 @@ def _with_consumer_tests(
     demand: ConsumerDemand | None,
     worktree_reader: Callable[[str], str | None],
 ) -> list[PlannedRun]:
-    """*mc*'s *runs* with *demand*'s consumer tests merged into its one pytest slot.
-
-    A FULL_SUITE pytest run already covers them. A module whose diff touched
-    no file under its prefix runs only the consumer tests, lint and pyright
-    SKIPPED with a reason.
-    """
+    """*mc*'s *runs* with *demand*'s consumer tests merged into its one pytest slot."""
     if demand is None or not mc.test_command:
         return runs
+    test_command = mc.test_command
+    return _merge_into_pytest_slot(
+        runs, mc, _CONSUMER_ONLY_SKIP_REASON,
+        lambda prior: _consumer_pytest_run(mc.prefix, test_command, demand, prior, worktree_reader),
+    )
+
+
+def _merge_into_pytest_slot(
+    runs: list[PlannedRun],
+    mc: ModuleConfig,
+    skip_reason: str,
+    slot_run: Callable[[PlannedRun | None], PlannedRun],
+) -> list[PlannedRun]:
+    """*mc*'s *runs* with extra tests merged into its one pytest slot by *slot_run*.
+
+    *slot_run* builds the slot's run from the prior FILE_SCOPED pytest run,
+    or from None when there is none to extend. A FULL_SUITE pytest run
+    already covers the extra tests and is kept. A module whose diff touched
+    no file under its prefix runs only ``slot_run(None)``, lint and pyright
+    SKIPPED with *skip_reason*.
+    """
     if len(runs) == 1 and planned_run_leg(runs[0]) is None:
         return [
-            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'lint: {_CONSUMER_ONLY_SKIP_REASON}'),
-            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'pyright: {_CONSUMER_ONLY_SKIP_REASON}'),
-            _consumer_pytest_run(mc.prefix, mc.test_command, demand, None, worktree_reader),
+            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'lint: {skip_reason}'),
+            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'pyright: {skip_reason}'),
+            slot_run(None),
         ]
     return [
-        _consumer_pytest_run(
-            mc.prefix, mc.test_command, demand,
-            run if run.scope_kind is ScopeKind.FILE_SCOPED else None, worktree_reader,
-        )
+        slot_run(run if run.scope_kind is ScopeKind.FILE_SCOPED else None)
         if planned_run_leg(run) is Leg.TEST and run.scope_kind is not ScopeKind.FULL_SUITE
         else run
         for run in runs
     ]
+
+
+def _slot_targets(prior: PlannedRun | None, extra: Sequence[str]) -> tuple[str, ...]:
+    """*prior*'s targets plus *extra*, leaving out an id whose file *prior* already targets whole."""
+    prior_targets = prior.scoped_targets if prior else ()
+    return tuple(dict.fromkeys((
+        *prior_targets,
+        *(target for target in extra if _node_id_path(target) not in prior_targets),
+    )))
+
+
+def _file_scoped_slot_run(
+    prefix: str,
+    test_command: str,
+    prior: PlannedRun | None,
+    targets: tuple[str, ...],
+    extra: str,
+) -> PlannedRun:
+    """The FILE_SCOPED pytest run of *targets*, its reason *prior*'s plus *extra*, which names the added tests."""
+    return PlannedRun(
+        prefix,
+        scope_prefix_to_keyword(test_command, 'pytest', list(targets)),
+        ScopeKind.FILE_SCOPED,
+        f'{prior.reason}; plus {extra}' if prior else f'pytest: {extra}',
+        scoped_targets=targets,
+    )
 
 
 def _consumer_pytest_run(
@@ -1647,7 +1686,7 @@ def _consumer_pytest_run(
             prefix, parse_config_command(test_command), ScopeKind.FULL_SUITE,
             f'pytest: behavioural artifact(s) {artifacts} touched — {prefix} full suite consumes them',
         )
-    targets = tuple(dict.fromkeys((*(prior.scoped_targets if prior else ()), *demand.test_files)))
+    targets = _slot_targets(prior, demand.test_files)
     deselecting = deselecting_expression_for_command(test_command, targets, worktree_reader)
     if deselecting is not None:
         return PlannedRun(
@@ -1657,13 +1696,8 @@ def _consumer_pytest_run(
             'of a zero-collecting file-scoped run (rc=5); those file(s) stay deselected in this '
             'run too and are NOT executed by it',
         )
-    consumers = f'consumer test(s) of behavioural artifact(s) {artifacts}'
-    return PlannedRun(
-        prefix,
-        scope_prefix_to_keyword(test_command, 'pytest', list(targets)),
-        ScopeKind.FILE_SCOPED,
-        f'{prior.reason}; plus {consumers}' if prior else f'pytest: {consumers}',
-        scoped_targets=targets,
+    return _file_scoped_slot_run(
+        prefix, test_command, prior, targets, f'consumer test(s) of behavioural artifact(s) {artifacts}',
     )
 
 
@@ -1889,51 +1923,14 @@ def _with_screen_tests(
     node_ids: tuple[str, ...],
     check_ids: tuple[str, ...],
 ) -> list[PlannedRun]:
-    """*mc*'s *runs* with the merge screen's *node_ids* merged into its one pytest slot.
-
-    A FULL_SUITE pytest run already covers them. A module whose diff touched
-    no file under its prefix runs only the screen ids, lint and pyright
-    SKIPPED with a reason.
-    """
+    """*mc*'s *runs* with the merge screen's *node_ids* merged into its one pytest slot."""
     if not node_ids or not mc.test_command:
         return runs
-    if len(runs) == 1 and planned_run_leg(runs[0]) is None:
-        return [
-            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'lint: {_SCREEN_ONLY_SKIP_REASON}'),
-            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'pyright: {_SCREEN_ONLY_SKIP_REASON}'),
-            _screen_pytest_run(mc.prefix, mc.test_command, node_ids, check_ids, None),
-        ]
-    return [
-        _screen_pytest_run(mc.prefix, mc.test_command, node_ids, check_ids, run)
-        if planned_run_leg(run) is Leg.TEST and run.scope_kind is ScopeKind.FILE_SCOPED
-        else run
-        for run in runs
-    ]
-
-
-def _screen_pytest_run(
-    prefix: str,
-    test_command: str,
-    node_ids: tuple[str, ...],
-    check_ids: tuple[str, ...],
-    prior: PlannedRun | None,
-) -> PlannedRun:
-    """The pytest run covering *node_ids*, extending the *prior* FILE_SCOPED run's targets.
-
-    A screen id whose file *prior* already targets whole is covered by it.
-    """
-    prior_targets = prior.scoped_targets if prior else ()
-    targets = tuple(dict.fromkeys((
-        *prior_targets,
-        *(node for node in node_ids if _node_id_path(node) not in prior_targets),
-    )))
+    test_command = mc.test_command
     checks = f'merge screen check(s) {", ".join(check_ids)}'
-    return PlannedRun(
-        prefix,
-        scope_prefix_to_keyword(test_command, 'pytest', list(targets)),
-        ScopeKind.FILE_SCOPED,
-        f'{prior.reason}; plus {checks}' if prior else f'pytest: {checks} only — no touched .py file under prefix',
-        scoped_targets=targets,
+    return _merge_into_pytest_slot(
+        runs, mc, _SCREEN_ONLY_SKIP_REASON,
+        lambda prior: _file_scoped_slot_run(mc.prefix, test_command, prior, _slot_targets(prior, node_ids), checks),
     )
 
 
