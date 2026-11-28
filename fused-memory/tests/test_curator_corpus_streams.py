@@ -774,6 +774,7 @@ async def test_the_ticket_of_an_all_streams_failed_candidate_parks_awaiting_cura
     }
     assert row is not None
     assert row['defer_reason'] == DeferReason.CORPUS_FAILED.value
+    assert 'RuntimeError: task tree read unavailable' in row['last_defer_error']
     assert stored == {}
 
 

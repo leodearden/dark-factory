@@ -17,7 +17,7 @@ from shared.project_layout import escalation_queue_dir
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TicketJanitorConfig
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import BacklogKind, DeferReason
 from fused_memory.middleware.curator_types import (
     CandidateTask,
     CuratorDecision,
@@ -158,7 +158,7 @@ async def test_built_janitor_escalates_the_backlog_at_the_configured_attempts(
     await janitor.tick()
 
     queue = EscalationQueue(escalation_queue_dir(str(tmp_path)))
-    anchor = curation_backlog_anchor(DeferReason.ALL_ACCOUNTS_CAPPED)
+    anchor = curation_backlog_anchor(DeferReason.ALL_ACCOUNTS_CAPPED, BacklogKind.NOTHING_CURATED)
     assert len(queue.get_by_task(anchor, status='pending')) == 1
 
 

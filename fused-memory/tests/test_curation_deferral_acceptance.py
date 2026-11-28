@@ -43,7 +43,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TicketJanitorConfig
 from fused_memory.middleware.candidate_key import normalize_title
-from fused_memory.middleware.curation_deferral import DEDUPE_SKIPPED_KEY, DeferReason
+from fused_memory.middleware.curation_deferral import DEDUPE_SKIPPED_KEY, BacklogKind, DeferReason
 from fused_memory.middleware.curator_types import (
     CandidateTask,
     CuratorDecision,
@@ -443,7 +443,9 @@ async def test_one_backlog_escalation_per_outage(server, tmp_path):
 
     def pending_per_group() -> dict[DeferReason, list]:
         return {
-            reason: queue.get_by_task(curation_backlog_anchor(reason), status='pending')
+            reason: queue.get_by_task(
+                curation_backlog_anchor(reason, BacklogKind.NOTHING_CURATED), status='pending',
+            )
             for reason in DeferReason
         }
 
@@ -576,7 +578,9 @@ async def test_llm_outage_queues_escalates_then_curates(server, tmp_path):
             assert await _resolve(interceptor, ticket_id) == _parked_answer(ticket_id, DeferReason.LLM_FAILED)
         await _bounded(janitor.tick())
 
-        [backlog] = queue.get_by_task(curation_backlog_anchor(DeferReason.LLM_FAILED), status='pending')
+        [backlog] = queue.get_by_task(
+            curation_backlog_anchor(DeferReason.LLM_FAILED, BacklogKind.NOTHING_CURATED), status='pending',
+        )
         assert backlog.severity == 'blocking'
         assert server.taskmaster.add_task_calls == []
 

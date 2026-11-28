@@ -1499,10 +1499,12 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'link_heal adjudicator': LINK_HEAL_ADJUDICATOR_ANCHOR,
         'link_heal calibration': LINK_HEAL_CALIBRATION_ANCHOR,
         'link_heal run-report': LINK_HEAL_RUN_REPORT_ANCHOR,
-        # -- the ticket janitor's curation backlog, one anchor per defer reason
+        # -- the ticket janitor's curation backlog, one anchor per defer
+        #    reason and backlog kind
         **{
-            f'ticket_janitor curation-backlog {reason}': curation_backlog_anchor(reason)
+            f'ticket_janitor curation-backlog {reason} {kind}': curation_backlog_anchor(reason, kind)
             for reason in DeferReason
+            for kind in BacklogKind
         },
         # -- the non-member neighbours. They dedupe on content fingerprints
         #    via `submit_or_dedupe`, not on a pending anchor, so they are NOT
