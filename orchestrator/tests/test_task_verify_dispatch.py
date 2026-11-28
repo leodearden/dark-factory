@@ -18,6 +18,7 @@ import json
 import logging
 import shlex
 import subprocess
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1139,6 +1140,31 @@ class TestMergeScreenWidening:
 
         assert result.passed is True
         assert h.only_sidecar()['reason'] == 'remote'
+        spec = _sent_spec(h.transport)
+        assert tuple(vc.prefix for vc in spec.verify_commands) == ('orchestrator', 'scripts')
+
+    async def test_the_screen_is_evaluated_off_the_event_loop_thread(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config = registry_config(
+            ARTIFACT_MODULES, git=GitConfig(main_branch='main'), verify_env_probes=[],
+            merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml'),
+        )
+        manifest, *files = _SCREEN_SEED
+        ghost = '  - id: ghost\n    module: tests/scripts\n    node_ids:\n      - tests/scripts/test_ghost.py\n'
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_all'),
+            transport=_Transport(verify=_answers(_result(True))),
+            modules=[ARTIFACT_ORCH_MC], config=config,
+            extra_seed=((manifest[0], manifest[1] + ghost), *files),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await h.call()
+
+        screen_warnings = [record for record in caplog.records if 'merge screen' in record.getMessage()]
+        assert screen_warnings
+        assert all(record.thread != threading.get_ident() for record in screen_warnings)
         spec = _sent_spec(h.transport)
         assert tuple(vc.prefix for vc in spec.verify_commands) == ('orchestrator', 'scripts')
 

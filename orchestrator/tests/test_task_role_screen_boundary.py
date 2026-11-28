@@ -10,8 +10,10 @@ task verify with that of the same scoped plan re-run on main.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -164,14 +166,17 @@ class TestTaskRoleCatch:
 
 
 class TestTaskRoleScreenError:
-    def test_a_check_naming_an_undefined_test_is_a_note_and_the_verify_passes(self, tmp_path):
+    def test_a_check_naming_an_undefined_test_is_a_note_and_the_verify_passes(self, tmp_path, caplog):
         tree = tmp_path / 'tree'
         tree.mkdir()
         _write_tree(tree, manifest=_manifest(('inline_suppressions', GATE_ID), ('ghost', GHOST_ID)))
         _append(tree, MOD, 'OTHER = 2')
 
-        result = _task_verify(tree)
+        with caplog.at_level(logging.WARNING):
+            result = _task_verify(tree)
 
+        (warning,) = [record for record in caplog.records if 'merge screen' in record.getMessage()]
+        assert warning.thread != threading.get_ident()
         assert result.passed is True, result.test_output
         assert result.plan is not None
         (note,) = [note for note in result.plan['screen_notes'] if note['check'] == 'ghost']
