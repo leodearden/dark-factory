@@ -10,6 +10,7 @@ the escalation queue are real.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from datetime import datetime, timedelta
 from typing import Final, Literal
@@ -1188,6 +1189,37 @@ class TestAdjudicatorMemo:
         assert _outcome(row).adjudication_reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
         for member in members:
             assert svc.metadata_of(member)['topic'] == TOPIC
+
+    @pytest.mark.asyncio
+    async def test_a_memo_adjudication_that_no_longer_parses_is_logged_and_asked_afresh(
+        self, svc, ledger, queue, caplog,
+    ):
+        members = svc.seed_many(3)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        wiring = _wiring(svc, verdict_reply(Decision.unresolved))
+        await run(svc, queue=queue, adjudicator=wiring)
+        original = await _row(ledger)
+        recorded = _outcome(original)
+        assert recorded.adjudication is not None
+        withdrawn = dataclasses.replace(recorded.adjudication, decision='withdrawn')
+        assert await record_outcome(
+            ledger, original, dataclasses.replace(recorded, adjudication=withdrawn),
+        )
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p2')
+
+        with caplog.at_level(logging.WARNING, logger=_EXECUTOR_LOGGER):
+            report = await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-2')
+
+        assert len(requests_of(wiring)) == 2
+        assert report.stats['auto_consolidation_memo_hits'] == 0
+        assert _outcome(await _row(ledger, run_id='run-p2')).adjudication_reused_from is None
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == _EXECUTOR_LOGGER and r.levelno == logging.WARNING
+        ]
+        assert any(
+            'run-p1' in message and withdrawn.context_key in message for message in warnings
+        ), warnings
 
 
 class TestBoundedRetry:

@@ -886,7 +886,7 @@ async def _adjudicate(cycle: _Cycle, judged: _Judged) -> None:
         await _retry(cycle, judged, FlowReasonCode.unreadable)
         return
     context_key = request_context_key(cycle.wiring.identity, judged.members_key, request)
-    reused = _memo_decision(cycle.memo.adjudication(context_key))
+    reused = _memo_decision(cycle, context_key)
     if reused is not None:
         cycle.stats['auto_consolidation_memo_hits'] += 1
         await _apply_verdict(cycle, judged, reused)
@@ -902,12 +902,21 @@ async def _adjudicate(cycle: _Cycle, judged: _Judged) -> None:
     await _apply_verdict(cycle, judged, decided)
 
 
-def _memo_decision(entry: MemoEntry | None) -> _Decided | None:
-    """An original decision's verdict, reused; None when there is none or it no longer parses."""
+def _memo_decision(cycle: _Cycle, context_key: str) -> _Decided | None:
+    """The memo's verdict for *context_key*, reused; None when it holds none that still parses."""
+    entry = cycle.memo.adjudication(context_key)
     if entry is None or entry.outcome.adjudication is None:
         return None
     verdict = verdict_from_record(entry.outcome.adjudication, entry.outcome.kept_ids)
     if verdict is None:
+        logger.warning(
+            'auto_consolidation: the memo adjudication on %s/%s for context key %s no longer '
+            'parses; adjudicating afresh',
+            entry.ref.topic,
+            entry.ref.run_id,
+            context_key,
+            extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
+        )
         return None
     return _Decided(
         verdict=verdict, adjudication=entry.outcome.adjudication, adjudication_reused_from=entry.ref,
