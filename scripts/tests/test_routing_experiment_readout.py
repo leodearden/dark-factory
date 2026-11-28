@@ -525,6 +525,35 @@ def test_main_under_the_exp2_arm_key_names_the_key_and_its_exclusions(arm_keyed_
     assert 'excluded 3 no x_routing_exp2_arm_key' in rule
 
 
+def test_the_arm_key_producer_is_counted_under_the_task_id_key(arm_keyed_root, capsys):
+    load = _load([arm_keyed_root])
+
+    assert _by_task(load)['1'].exp2_arm_key == 'ak-1'
+    assert load.evidence.arm_keyed_tasks == 1
+
+    assert _run_main([arm_keyed_root]) == readout.EXIT_OK
+    assert 'tasks carrying x_routing_exp2_arm_key: 1' in _producers_line(capsys.readouterr().out)
+
+
+def test_exp2_arm_key_with_no_stamped_task_in_the_window_is_unproven_and_prints_no_table(
+    fleet_root, capsys,
+):
+    root = fleet_root('proj-a', [TaskSpec(1), TaskSpec(2, candidate_key='ck-2')])
+
+    assert _run_main([root], '--key', 'x_routing_exp2_arm_key') == readout.EXIT_UNPROVEN
+
+    out, err = capsys.readouterr()
+    assert 'x_routing_exp2_arm_key' in err
+    assert 'no producer row' in err
+    assert 'tasks carrying x_routing_exp2_arm_key: no producer row in window' in (
+        _producers_line(out)
+    )
+    assert not any('mean0' in line for line in out.splitlines())
+
+    assert _run_main([root]) == readout.EXIT_OK
+    assert any('mean0' in line for line in capsys.readouterr().out.splitlines())
+
+
 def test_records_carry_their_project_so_one_task_id_in_two_projects_is_two_records(
     fleet_root,
 ):
