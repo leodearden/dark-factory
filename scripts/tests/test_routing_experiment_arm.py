@@ -4,11 +4,13 @@ code, stderr and flip record.
 Each test copies the script into a temp git repo whose `main` commits the
 fixture files, beside a recorded readout (conftest `fake_recorder`). Most runs
 have the readout exit 4, its "unproven" code, so the script stops after step 3.
-The tests that drive steps 4 and 5 have it exit 0 and also write a stub
-`_config_reload_gate` beside the script, which records each port it is asked to
-reload and opens no socket. Every run names fixture units on ports 1 and 2,
-which no fleet unit listens on, so even a stub mistake cannot reach the live
-fleet's escalation ports.
+The tests that drive steps 4 and 5 have it exit 0, and put a reload gate beside
+the script in one of two ways. Most write a stub `_config_reload_gate`, which
+records each port it is asked to reload and opens no socket; they name fixture
+units on ports 1 and 2, which no fleet unit listens on. The tests of the
+reload's config-file contract instead link the REAL gate and serve each unit
+from a FakeEscalationMcp on an ephemeral loopback port the fake holds. Neither
+way can reach the live fleet's escalation ports.
 """
 from __future__ import annotations
 
@@ -16,12 +18,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from committed_git_repo import committed_repo
+from config_reload_script_fakes import FakeEscalationMcp, path_python3_shimmed_to, reload_report
 from git_env import scrubbed_git_env
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
@@ -48,6 +53,7 @@ RULES_FILE_ENV = 'ROUTING_EXPERIMENT_RULES_FILE'
 PROJECT_RULES = 'projects/effort.yaml'
 EFFORT_RULE_ID = 'effort-impl-high-implementer'
 EFFORT_RULES = _split_rules(EFFORT_RULE_ID)
+UNIT_CONFIG = 'dark-factory-orchestrator.yaml'
 
 _STUB_RELOAD_GATE = """\
 import enum
@@ -103,11 +109,24 @@ def _install_reload_gate_stub(repo: Path) -> Path:
     return calls
 
 
+def _link_real_reload_gate(repo: Path) -> None:
+    """Symlink the real scripts/_config_reload_gate.py beside the copied script.
+
+    The gate resolves `shared` from its own resolved path, so the link binds
+    it to this checkout's transport.
+    """
+    (repo / 'scripts' / '_config_reload_gate.py').symlink_to(
+        (SCRIPT.parent / '_config_reload_gate.py').resolve(),
+    )
+
+
 def _run_arm(
     repo: Path, *args: str, units: str = '/srv/untreated-a:1', rules_file: str | None = None,
+    environ: Mapping[str, str] = os.environ,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the copied script; *rules_file* None removes any ambient rules-file override."""
-    env = scrubbed_git_env(os.environ)
+    """Run the copied script under *environ*; *rules_file* None removes any
+    ambient rules-file override."""
+    env = scrubbed_git_env(environ)
     env['ROUTING_EXPERIMENT_UNITS'] = units
     if rules_file is None:
         env.pop(RULES_FILE_ENV, None)
@@ -229,6 +248,53 @@ def test_reload_and_flip_record_cover_exactly_the_validated_units(arm_repo, sepa
         ('/srv/exp-a', '1', 'reloaded'),
         ('/srv/exp-b', '2', 'reloaded'),
     ]
+
+
+def _only_flip_units(repo: Path) -> list[dict]:
+    """The units of the single flip record the run wrote."""
+    (line,) = (repo / FLIP_LEDGER).read_text().splitlines()
+    return json.loads(line)['units']
+
+
+def test_each_unit_reload_is_confirmed_against_its_own_config_file(arm_repo, tmp_path):
+    repo, _readout = arm_repo({RULES_FILE: RULE_A_RULES}, readout_exit=0)
+    _link_real_reload_gate(repo)
+    root_a, root_b = tmp_path / 'unit-a', tmp_path / 'unit-b'
+
+    with (
+        FakeEscalationMcp(reload_report(config_path=str(root_a / UNIT_CONFIG))) as a,
+        FakeEscalationMcp(reload_report(config_path=str(root_b / UNIT_CONFIG))) as b,
+    ):
+        result = _run_arm(
+            repo, EXP_SALT, 'rule-a', units=f'{root_a}:{a.port} {root_b}:{b.port}',
+            environ=path_python3_shimmed_to(tmp_path, sys.executable),
+        )
+
+    assert result.returncode == 0, result.stderr
+    assert a.called_tools() == ['reload_config']
+    assert b.called_tools() == ['reload_config']
+    assert [(u['root'], u['port'], u['status']) for u in _only_flip_units(repo)] == [
+        (str(root_a), str(a.port), 'reloaded'),
+        (str(root_b), str(b.port), 'reloaded'),
+    ]
+
+
+def test_a_unit_whose_reload_re_read_another_units_config_fails_the_arming(arm_repo, tmp_path):
+    repo, _readout = arm_repo({RULES_FILE: RULE_A_RULES}, readout_exit=0)
+    _link_real_reload_gate(repo)
+    root_a, root_b = tmp_path / 'unit-a', tmp_path / 'unit-b'
+
+    with FakeEscalationMcp(reload_report(config_path=str(root_b / UNIT_CONFIG))) as a:
+        result = _run_arm(
+            repo, EXP_SALT, 'rule-a', units=f'{root_a}:{a.port}',
+            environ=path_python3_shimmed_to(tmp_path, sys.executable),
+        )
+
+    assert result.returncode == 1, result.stderr
+    (unit,) = _only_flip_units(repo)
+    assert (unit['root'], unit['status'], unit['reason']) == (
+        str(root_a), 'failed', 'different_config_file',
+    ), result.stderr
 
 
 def _commit_on_side_branch(repo: Path, path: str, text: str) -> None:
