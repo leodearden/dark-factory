@@ -457,11 +457,19 @@ class TestTaskMetaGcPass:
     """
 
     @staticmethod
+    def _config(tmp_path: Path) -> OrchestratorConfig:
+        """Operational config, with the sweep's own registration and grace pinned."""
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.task_meta_gc.enabled = True
+        config.task_meta_gc.grace_days = 14.0
+        return config
+
+    @staticmethod
     def _aged_task_root(h: Harness, task_id: str) -> Path:
         root = TaskArtifacts.task_root_for(h.git_ops.worktree_base, task_id)
         root.mkdir(parents=True)
         (root / 'plan.json').write_text('{}')
-        old = time.time() - 20 * 86400
+        old = time.time() - h.config.task_meta_gc.grace_secs - 86400
         os.utime(root / 'plan.json', (old, old))
         os.utime(root, (old, old))
         return root
@@ -480,7 +488,7 @@ class TestTaskMetaGcPass:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         caplog.set_level(logging.INFO, logger='orchestrator.task_meta_gc')
-        config = OrchestratorConfig(project_root=tmp_path)
+        config = self._config(tmp_path)
         h = Harness(config)
         h._build_lifecycle_registry()
         h.scheduler.get_statuses = AsyncMock(return_value=({'77': 'done'}, None))
@@ -495,7 +503,7 @@ class TestTaskMetaGcPass:
 
     @pytest.mark.asyncio
     async def test_a_failed_pass_files_on_the_live_harness_queue(self, tmp_path: Path) -> None:
-        config = OrchestratorConfig(project_root=tmp_path)
+        config = self._config(tmp_path)
         config.escalation.host = '127.0.0.1'
         config.escalation.port = 0
         config.task_meta_gc.failure_streak_threshold = 1
