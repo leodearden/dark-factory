@@ -1587,6 +1587,20 @@ def _assert_resumed_from_the_busy_loop(result, state, polls):
     )
 
 
+def _run_in_loop_resume(tmp_path, *, stall_timeout, **extra):
+    """`_run_busy_unit_through` for the in-loop resume: UNIT_R drains once the
+    gate has polled it busy, and the busy grace is derived from
+    `stall_timeout` (the ONE binding, see _IN_LOOP_RESUME_STALL_TIMEOUT_SECS)
+    so a regressed resume stalls out instead of force-firing. `extra` goes to
+    `_run_busy_unit_through` as is."""
+    return _run_busy_unit_through(
+        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
+        stall_timeout=stall_timeout,
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
+        **extra,
+    )
+
+
 def test_busy_unit_that_drains_mid_defer_resumes_and_restarts(tmp_path):
     """The ordinary successful outcome of a --drain redeploy: drain_gate's
     IN-LOOP idle verdict (scripts/restart-all-orchestrators.sh::drain_gate,
@@ -1596,12 +1610,8 @@ def test_busy_unit_that_drains_mid_defer_resumes_and_restarts(tmp_path):
     than waiting out the full busy grace. The drain lands only after the
     gate's first busy poll, so the defer-then-resume order does not depend on
     how fast the script starts."""
-    stall_timeout = _IN_LOOP_RESUME_STALL_TIMEOUT_SECS
-
-    result, state, polls = _run_busy_unit_through(
-        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
-        stall_timeout=stall_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
+    result, state, polls = _run_in_loop_resume(
+        tmp_path, stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS,
     )
 
     _assert_resumed_from_the_busy_loop(result, state, polls)
@@ -1622,12 +1632,9 @@ def test_a_slow_start_still_defers_before_the_drain_lands(tmp_path):
     """
     slow_start = tmp_path / "slow-start.sh"
     slow_start.write_text(f"sleep {_SLOW_START_SECS}\n")
-    stall_timeout = _IN_LOOP_RESUME_STALL_TIMEOUT_SECS + _SLOW_START_SECS
 
-    result, state, polls = _run_busy_unit_through(
-        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
-        stall_timeout=stall_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
+    result, state, polls = _run_in_loop_resume(
+        tmp_path, stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS + _SLOW_START_SECS,
         BASH_ENV=str(slow_start),
     )
 
@@ -1638,13 +1645,9 @@ def test_the_in_loop_resume_completes_when_every_interpreter_start_is_starved(tm
     """The offline-lane red of task 12058 (pass 20261128T081954-ad1ad6) made
     deterministic. The run is correct and keeps making progress, so it must
     complete however long its interpreter starts take."""
-    result, state, polls = _run_busy_unit_through(
-        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
-        stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS,
+    result, state, polls = _run_in_loop_resume(
+        tmp_path, stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS,
         spawn_latency_secs=_STARVED_IN_LOOP_SPAWN_LATENCY_SECS,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(
-            wait_proof_grace_secs(_IN_LOOP_RESUME_STALL_TIMEOUT_SECS)
-        ),
     )
 
     _assert_resumed_from_the_busy_loop(result, state, polls)
