@@ -46,6 +46,8 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import run_verification
 from orchestrator.verify_cmd import split_and_chain_segments
 
+_REAL_RUN_CMD = verify._run_cmd
+
 
 @pytest.fixture(autouse=True)
 def _clear_escape_latch():
@@ -953,6 +955,27 @@ class TestLatchDedupesUnderCONCURRENTLintLegs:
             f'concurrent lint legs each spawned a probe: {probe_spy}'
         )
         assert len(_escape_records(caplog)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_spawn_stub_is_refused_while_another_is_live(
+        self, geometry, tmp_path,
+    ):
+        """Per-leg spawn stubs nest when legs run concurrently, and any exit
+        order but LIFO leaves one installed for the rest of the worker (task 12093).
+        """
+        _parent, worktree, _target = geometry
+        _write_project(worktree, 'wtproj', declares_ruff=False)
+
+        with (
+            patch(
+                'orchestrator.verify._run_cmd',
+                side_effect=AssertionError('the live stub must not be reached'),
+            ),
+            pytest.raises(RuntimeError, match='already stubbed'),
+        ):
+            await _verify_with_stubbed_spawn(worktree, tmp_path, lint_rc=0)
+
+        assert verify._run_cmd is _REAL_RUN_CMD
 
     @pytest.mark.asyncio
     async def test_concurrent_unmeasurable_probes_still_plateau_at_the_cap(
