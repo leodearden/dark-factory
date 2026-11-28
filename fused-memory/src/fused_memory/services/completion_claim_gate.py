@@ -74,7 +74,7 @@ from fused_memory.middleware.recon_claim_verification_guard import (
     _GIT_PROBE_TIMEOUT_SECS,
     _resolve_git_toplevel,
 )
-from fused_memory.reconciliation.task_filter import (
+from fused_memory.reconciliation.recon_prose_grammar import (
     FUTURE_ASPIRATIONAL_RE,
     NEGATED_TERMINAL_RE,
     TASK_REF_RE,

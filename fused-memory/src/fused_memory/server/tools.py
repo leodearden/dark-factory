@@ -142,9 +142,7 @@ from fused_memory.reconciliation.flag_record_contract import (
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,
 )
-from fused_memory.reconciliation.task_filter import (
-    ACTIVE_TASK_STATUSES,
-    INACTIVE_TASK_STATUSES,
+from fused_memory.reconciliation.recon_prose_grammar import (
     find_conflicting_task_status_ids,
     find_present_tense_completion_claim_task_ids,
     frames_live_task_status_as_current_fact,
@@ -152,6 +150,10 @@ from fused_memory.reconciliation.task_filter import (
     is_count_snapshot,
     is_mixed_temporal_framing,
     is_proposed_resolution_framing,
+)
+from fused_memory.reconciliation.task_filter import (
+    ACTIVE_TASK_STATUSES,
+    INACTIVE_TASK_STATUSES,
 )
 from fused_memory.server.consolidation import (
     ProposalLimits,

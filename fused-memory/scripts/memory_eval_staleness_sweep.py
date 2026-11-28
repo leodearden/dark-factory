@@ -938,7 +938,7 @@ def referenced_task_ids(record: dict) -> set[str]:
     live records carrying ``task_id`` — and is normalised to ``str`` because
     it is written as both an int and a string.
     """
-    from fused_memory.reconciliation.task_filter import TASK_REF_RE
+    from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
 
     ids = set(TASK_REF_RE.findall(record.get('content') or ''))
     raw = (record.get('metadata') or {}).get('task_id')
@@ -988,7 +988,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
     only. ``deferred`` is NOT terminal, and an entry asserting live state for
     a deferred task is not making a false claim.
     """
-    from fused_memory.reconciliation import task_filter
+    from fused_memory.reconciliation import recon_prose_grammar
 
     statuses = terminal_task_ids if isinstance(terminal_task_ids, dict) else {}
     terminal = set(terminal_task_ids)
@@ -1003,7 +1003,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
         if not hits:
             continue
         exposed += 1
-        if not task_filter.frames_live_task_status_as_current_fact(record.get('content') or ''):
+        if not recon_prose_grammar.frames_live_task_status_as_current_fact(record.get('content') or ''):
             continue
         stale += 1
         record_id = str(record.get('id') or '')

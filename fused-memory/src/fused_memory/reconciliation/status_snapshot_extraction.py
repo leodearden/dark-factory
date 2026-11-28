@@ -19,7 +19,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from fused_memory.reconciliation.task_filter import STRICT_CLAUSE_BOUNDARY_RE, TASK_REF_RE
+from fused_memory.reconciliation.recon_prose_grammar import STRICT_CLAUSE_BOUNDARY_RE, TASK_REF_RE
 
 # --------------------------------------------------------------------------- #
 # Marker vocabulary, gates and the clause-scoped guards

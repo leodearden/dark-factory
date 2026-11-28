@@ -72,11 +72,11 @@ from shared.async_sqlite_base import apply_full_durability_pragmas, connect_daem
 
 from fused_memory.backends.graphiti_client import apply_incompleteness_policy
 from fused_memory.models.scope import resolve_main_checkout
+from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
 from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
     _SWEEP_AGENT_ID,
     flatten_dedup_edges,
 )
-from fused_memory.reconciliation.task_filter import TASK_REF_RE
 
 logger = logging.getLogger(__name__)
 

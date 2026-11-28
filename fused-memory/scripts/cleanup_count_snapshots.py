@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from fused_memory.reconciliation.task_filter import (  # noqa: F401
+from fused_memory.reconciliation.recon_prose_grammar import (  # noqa: F401
     COUNT_SNAPSHOT_RE,
     is_count_snapshot,
 )

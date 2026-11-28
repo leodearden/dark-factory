@@ -4357,7 +4357,7 @@ def _is_task_count_snapshot_finding(flag: dict[str, Any]) -> bool:
 
     Pure, sync, no I/O.
     """
-    from fused_memory.reconciliation.task_filter import is_count_snapshot
+    from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
 
     description = flag.get('description') or ''
     suggested_action = flag.get('suggested_action') or ''
