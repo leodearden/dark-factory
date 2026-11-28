@@ -458,12 +458,15 @@ lease_acquire
 
 monotonic_secs() {
     # MONOTONIC_CLOCK_FILE's first field, truncated to whole seconds. A last
-    # line with no newline still reads; an unreadable, empty or non-numeric
-    # reading is refused.
+    # line with no newline still reads; a reading that is not a decimal count
+    # bash arithmetic reads as such (unreadable, empty, non-numeric, or with a
+    # leading zero, which it reads as octal) is refused. A wait has no deadline
+    # without its clock, so every caller ends the sweep on a refusal:
+    # `now="$(monotonic_secs)" || exit 1`.
     local reading=""
     read -r reading _ < "$MONOTONIC_CLOCK_FILE" || true
     reading="${reading%%.*}"
-    if [[ ! "$reading" =~ ^[0-9]+$ ]]; then
+    if [[ ! "$reading" =~ ^(0|[1-9][0-9]*)$ ]]; then
         echo "ERROR: cannot read a seconds count from monotonic clock ${MONOTONIC_CLOCK_FILE}" >&2
         return 1
     fi
@@ -483,7 +486,7 @@ get_state() {
 restart_and_verify() {
     # $1 = unit name.  Returns 0 on verified-fresh restart, 1 otherwise.
     local unit="$1"
-    local baseline baseline_pid baseline_mono state pid active mono deadline
+    local baseline baseline_pid baseline_mono state pid active mono deadline now
     baseline="$(get_state "$unit")"
     baseline_pid="$(read_field "$baseline" MainPID)"
     baseline_mono="$(read_field "$baseline" ActiveEnterTimestampMonotonic)"
@@ -492,8 +495,9 @@ restart_and_verify() {
     systemctl --user restart "$unit"
 
     echo -n "Verifying fresh start for ${unit}..."
-    deadline=$(( $(monotonic_secs) + VERIFY_TIMEOUT ))
-    while [[ $(monotonic_secs) -lt $deadline ]]; do
+    now="$(monotonic_secs)" || exit 1
+    deadline=$(( now + VERIFY_TIMEOUT ))
+    while [[ $now -lt $deadline ]]; do
         state="$(get_state "$unit")"
         pid="$(read_field "$state" MainPID)"
         active="$(read_field "$state" ActiveState)"
@@ -507,6 +511,7 @@ restart_and_verify() {
             return 0
         fi
         sleep 1
+        now="$(monotonic_secs)" || exit 1
     done
 
     # Grace re-probe (task 2961): VERIFY_TIMEOUT expired without seeing a
@@ -517,8 +522,8 @@ restart_and_verify() {
     # that verifies fresh moments later. Re-probe on the same cadence for up
     # to VERIFY_GRACE more seconds before giving up for real.
     echo -n " not yet fresh after ${VERIFY_TIMEOUT}s, re-probing for up to ${VERIFY_GRACE}s more..."
-    deadline=$(( $(monotonic_secs) + VERIFY_GRACE ))
-    while [[ $(monotonic_secs) -lt $deadline ]]; do
+    deadline=$(( now + VERIFY_GRACE ))
+    while [[ $now -lt $deadline ]]; do
         state="$(get_state "$unit")"
         pid="$(read_field "$state" MainPID)"
         active="$(read_field "$state" ActiveState)"
@@ -528,6 +533,7 @@ restart_and_verify() {
             return 0
         fi
         sleep 1
+        now="$(monotonic_secs)" || exit 1
     done
     echo " FAILED"
     return 1
@@ -623,12 +629,12 @@ drain_await_fresh() {
         return 1
     fi
     local unit="$1"
-    local grace_start elapsed_grace
+    local grace_start now
     _DRAIN_VERDICT="$(drain_check_verdict "$unit")"
-    grace_start="$(monotonic_secs)"
+    grace_start="$(monotonic_secs)" || exit 1
     while [[ "$_DRAIN_VERDICT" == "stale" || "$_DRAIN_VERDICT" == "absent" ]]; do
-        elapsed_grace=$(( $(monotonic_secs) - grace_start ))
-        if [[ $elapsed_grace -ge $DRAIN_UNKNOWN_GRACE_SECS ]]; then
+        now="$(monotonic_secs)" || exit 1
+        if [[ $(( now - grace_start )) -ge $DRAIN_UNKNOWN_GRACE_SECS ]]; then
             break
         fi
         sleep "$DRAIN_POLL_INTERVAL_SECS"
@@ -664,14 +670,16 @@ _drain_validate_verdict() {
 }
 
 drain_sweep_ceiling_spent() {
-    [[ $(( $(monotonic_secs) - DRAIN_SWEEP_STARTED_AT )) -ge $DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS ]]
+    # $1 = a monotonic_secs reading.
+    [[ $(( $1 - DRAIN_SWEEP_STARTED_AT )) -ge $DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS ]]
 }
 
 drain_sweep_ceiling_announce() {
-    # $1 = the unit the sweep is on when it first finds the ceiling spent.
+    # $1 = the unit the sweep is on when it first finds the ceiling spent,
+    # $2 = the monotonic_secs reading it found it spent at.
     if [[ $DRAIN_SWEEP_CEILING_ANNOUNCED -eq 0 ]]; then
         DRAIN_SWEEP_CEILING_ANNOUNCED=1
-        echo "sweep-wide drain verify-wait ceiling of ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s spent after $(( $(monotonic_secs) - DRAIN_SWEEP_STARTED_AT ))s, at ${1}; this and later units are force-restarted at their first acknowledged poll"
+        echo "sweep-wide drain verify-wait ceiling of ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s spent after $(( $2 - DRAIN_SWEEP_STARTED_AT ))s, at ${1}; this and later units are force-restarted at their first acknowledged poll"
     fi
 }
 
@@ -713,9 +721,10 @@ drain_gate() {
     # drain_await_fresh handling as the top-level stale/absent case.  A line is
     # printed only when the waiting verdict changes.
     local unit="$1"
-    local verdict announced="" busy_start="" requested_at
-    if drain_sweep_ceiling_spent; then
-        drain_sweep_ceiling_announce "$unit"
+    local verdict announced="" busy_start="" requested_at now
+    now="$(monotonic_secs)" || exit 1
+    if drain_sweep_ceiling_spent "$now"; then
+        drain_sweep_ceiling_announce "$unit" "$now"
     fi
     # A request that cannot be written leaves the unit on the merge-idle gate
     # (no requested_ts recorded) -- loudly, never by aborting a fleet redeploy
@@ -725,11 +734,12 @@ drain_gate() {
     else
         echo "WARNING: could not write a drain request for ${unit} under ${FLEET_DIR}; using the merge-idle gate for it" >&2
     fi
-    requested_at="$(monotonic_secs)"
+    requested_at="$(monotonic_secs)" || exit 1
     drain_await_fresh "$unit"
     verdict="$_DRAIN_VERDICT"
     while true; do
         _drain_validate_verdict "$unit" "$verdict"
+        now="$(monotonic_secs)" || exit 1
         case "$verdict" in
             refused)
                 echo "drain request not honoured by ${unit}; falling back to the merge-idle gate"
@@ -754,20 +764,20 @@ drain_gate() {
                 ;;
             busy)
                 if [[ -z "$busy_start" ]]; then
-                    busy_start="$(monotonic_secs)"
+                    busy_start="$now"
                 fi
                 if [[ "$announced" != "busy" ]]; then
                     echo "deferring restart of ${unit}: mid-merge (grace $((FORCE_FIRE_AFTER_SECS / 60))m)"
                     announced="busy"
                 fi
-                if [[ $(( $(monotonic_secs) - busy_start )) -ge $FORCE_FIRE_AFTER_SECS ]]; then
+                if [[ $(( now - busy_start )) -ge $FORCE_FIRE_AFTER_SECS ]]; then
                     echo "force-restarting ${unit}: mid-merge grace of ${FORCE_FIRE_AFTER_SECS}s exceeded"
                     return 0
                 fi
                 ;;
             verifying)
-                if drain_sweep_ceiling_spent; then
-                    drain_sweep_ceiling_announce "$unit"
+                if drain_sweep_ceiling_spent "$now"; then
+                    drain_sweep_ceiling_announce "$unit" "$now"
                     echo "force-restarting ${unit}: sweep-wide drain verify-wait ceiling spent"
                     return 0
                 fi
@@ -775,7 +785,7 @@ drain_gate() {
                     echo "awaiting in-flight merge verify on ${unit}"
                     announced="verifying"
                 fi
-                if [[ $(( $(monotonic_secs) - requested_at )) -ge $DRAIN_VERIFY_MAX_WAIT_SECS ]]; then
+                if [[ $(( now - requested_at )) -ge $DRAIN_VERIFY_MAX_WAIT_SECS ]]; then
                     echo "force-restarting ${unit}: drain verify-wait cap of ${DRAIN_VERIFY_MAX_WAIT_SECS}s exceeded"
                     return 0
                 fi
@@ -870,10 +880,9 @@ fi
 
 echo "Restarting ${#ordered_units[@]} orchestrator unit(s): ${ordered_units[*]}"
 
-# The sweep's first clock read, as a plain assignment so that `set -e` ends
-# the sweep here, before any unit is gated or restarted, on a clock
-# monotonic_secs refuses.
-DRAIN_SWEEP_STARTED_AT="$(monotonic_secs)"
+# The sweep's first clock read, so a clock monotonic_secs refuses ends the
+# sweep before any unit is gated or restarted.
+DRAIN_SWEEP_STARTED_AT="$(monotonic_secs)" || exit 1
 failures=()
 for unit in "${ordered_units[@]}"; do
     # Before the gate, not after it: a unit deferred for its whole busy grace

@@ -31,7 +31,7 @@ from typing import NamedTuple
 
 import pytest
 from script_virtual_clock import install_virtual_clock
-from shared.testing_own_time import OwnTimeClock
+from shared.testing_own_time import OwnTimeClock, run_on_own_time
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # The repo-wide deploy-clock guard's OWN snapshot/compare (task 3797), reused
@@ -2920,22 +2920,65 @@ def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_
     ], context
 
 
-def test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart(tmp_path):
+_CLOCK_FAULT_BUDGET_SECS = 60.0  # own time; a sweep ended by its clock needs a few interpreter starts
+
+
+def _run_script_on_own_time(bin_dir, state_path, fleet_dir, *extra_args, env):
+    cmd, full_env = _script_invocation(bin_dir, state_path, fleet_dir, extra_args, env)
+    return run_on_own_time(cmd, budget=_CLOCK_FAULT_BUDGET_SECS, env=full_env)
+
+
+def _restart_calls(state_path):
+    return [
+        call for call in _load_state(state_path)["calls"]
+        if [arg for arg in call if arg != "--user"][:1] == ["restart"]
+    ]
+
+
+def _assert_the_script_named_the_clock(stderr, clock_path, context):
+    """A line of the script's own naming the clock, not bash's diagnostic for
+    a redirection from a missing file, which names it too."""
+    own_lines = [
+        line for line in stderr.splitlines()
+        if str(clock_path) in line and "No such file" not in line
+    ]
+    assert own_lines, f"the script must itself name the clock it refused. {context}"
+
+
+def _install_clock_that_breaks_at_the_first_sleep(bin_dir, clock_path):
+    """A clock reading 100, and a `sleep` that returns at once having made the
+    clock unreadable, so the sweep's first wait finds its clock gone."""
+    clock_path.write_text("100\n")
+    shim = bin_dir / "sleep"
+    shim.write_text(f"#!/bin/sh\nprintf 'garbage\\n' > {shlex.quote(str(clock_path))}\n")
+    shim.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [None, "", "abc\n", ".5 1\n", "08 1\n"],
+    ids=["missing", "empty", "non-numeric", "fractional-only", "leading-zero"],
+)
+def test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart(tmp_path, reading):
     """Every deadline is measured on the clock ORCH_RESTART_MONOTONIC_CLOCK
-    names, so one the script cannot read stops the sweep loudly before it
-    restarts anything, and the EXIT trap still releases the lease."""
+    names, so one whose first field is not a decimal count of whole seconds
+    stops the sweep loudly before it restarts anything, and the EXIT trap
+    still releases the lease. A leading zero counts as unreadable: bash
+    arithmetic would read it as octal."""
     fleet_dir = tmp_path / "fleet"
     lease_path = tmp_path / "lease.json"
-    missing_clock = tmp_path / "no-such-clock"
+    clock_path = tmp_path / "monotonic-clock"
+    if reading is not None:
+        clock_path.write_text(reading)
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
     )
     _write_heartbeat(fleet_dir, UNIT_R, **_HB_IDLE)
 
-    result = _run_script(
+    result = _run_script_on_own_time(
         bin_dir, state_path, fleet_dir,
         env={
-            "ORCH_RESTART_MONOTONIC_CLOCK": str(missing_clock),
+            "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
             "ORCH_FLEET_LEASE": str(lease_path),
             "RESTART_VERIFY_TIMEOUT": "5",
         },
@@ -2943,13 +2986,85 @@ def test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart(tmp_p
 
     context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode != 0, context
-    assert str(missing_clock) in result.stderr, context
-    restarts = [
-        call for call in _load_state(state_path)["calls"]
-        if [arg for arg in call if arg != "--user"][:1] == ["restart"]
-    ]
-    assert restarts == [], context
+    _assert_the_script_named_the_clock(result.stderr, clock_path, context)
+    assert _restart_calls(state_path) == [], context
     assert not lease_path.exists(), context
+
+
+def test_a_clock_that_goes_unreadable_while_a_restart_is_verified_ends_the_sweep(tmp_path):
+    """A unit that never comes up fresh is re-probed until its verify deadline,
+    so a clock that stops reading mid-verify must end that wait, not leave it
+    with no deadline at all."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    clock_path = tmp_path / "monotonic-clock"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "stale"}},
+    )
+    _install_clock_that_breaks_at_the_first_sleep(bin_dir, clock_path)
+
+    result = _run_script_on_own_time(
+        bin_dir, state_path, fleet_dir,
+        env={
+            "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
+            "ORCH_FLEET_LEASE": str(lease_path),
+            "RESTART_VERIFY_TIMEOUT": "5",
+        },
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode != 0, context
+    _assert_the_script_named_the_clock(result.stderr, clock_path, context)
+    assert [call[-1] for call in _restart_calls(state_path)] == [UNIT_R], context
+    assert not lease_path.exists(), context
+
+
+@pytest.mark.parametrize(
+    ("verdict", "heartbeat"),
+    [
+        ("busy", _HB_BUSY),
+        ("verifying", _hb_drain([_verifying_entry(deadline_in=3600)])),
+    ],
+    ids=["busy", "verifying"],
+)
+def test_a_clock_that_goes_unreadable_mid_drain_wait_ends_the_sweep_before_the_restart(
+    tmp_path, verdict, heartbeat,
+):
+    """The busy grace, the per-unit verify cap and the sweep-wide ceiling are
+    all measured on the clock, so a clock that stops reading while a unit is
+    awaited must end the sweep at the next poll, before that unit is
+    restarted, rather than leave the wait with no deadline."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+    clock_path = tmp_path / "monotonic-clock"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _install_fixed_epoch(bin_dir, _REQUESTED_TS)
+    _install_clock_that_breaks_at_the_first_sleep(bin_dir, clock_path)
+    _write_heartbeat(fleet_dir, UNIT_R, **heartbeat)
+
+    result = _run_script_on_own_time(
+        bin_dir, state_path, fleet_dir, "--drain",
+        env={
+            "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
+            "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+            "RESTART_VERIFY_TIMEOUT": "5",
+        },
+    )
+
+    polls = read_drain_poll_trace(trace_path)
+    context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode != 0, context
+    assert polls == [(verdict, UNIT_R)] * 2, (
+        f"the sweep must end at the first poll after the clock broke. {context}"
+    )
+    _assert_the_script_named_the_clock(result.stderr, clock_path, context)
+    assert _restart_calls(state_path) == [], context
+    assert not lease_path.exists(), context
+    assert not list(fleet_dir.glob("*.drain.json")), context
 
 
 def test_a_failed_restart_still_removes_that_units_request(tmp_path):
