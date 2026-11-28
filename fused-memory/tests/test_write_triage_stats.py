@@ -224,17 +224,37 @@ class TestStratifiedBootstrap95:
             return original(generator)
 
         monkeypatch.setattr(random.Random, 'random', counting)
-        weights = {'a': 1.0, 'b': 2.0}
-        first = [_unit('a', num) for num in (1, 0, 1, 1, 0, 0, 1)] + [_unit('b', num) for num in (0, 1, 1, 0)]
-        second = [_unit('a', num) for num in (0, 0, 1, 0, 1, 0, 0)] + [_unit('b', 1) for _ in range(4)]
+        random.Random(1).choices(range(3), k=3)
+        assert draws == 3
 
+        weights = {'a': 1.0, 'b': 2.0}
+        first = (
+            [_unit('a', num) for num in (1, 0, 1, 1, 0, 0, 1)]
+            + [_unit('b', num) for num in (0, 1, 1, 0)]
+        )
+        second = (
+            [_unit('a', num) for num in (0, 0, 1, 0, 1, 0, 0)]
+            + [_unit('b', 1) for _ in range(4)]
+        )
         stats.stratified_bootstrap95(first, weights, resamples=50, seed=20261128)
         draws = 0
         stats.stratified_bootstrap95(second, weights, resamples=50, seed=20261128)
         assert draws == 0
 
-        stats.stratified_bootstrap95(second, weights, resamples=50, seed=20261129)
-        assert draws == 50 * 11
+    def test_another_seed_over_a_drawn_layout_gives_that_seeds_interval(self) -> None:
+        stats = _mod()
+        units = self._units()
+        weights = {'a': 1.0, 'b': 2.0}
+        expected = {
+            seed: _oracle_interval95(units, weights, resamples=300, seed=seed)
+            for seed in (17, 18)
+        }
+        assert expected[17] != expected[18]
+
+        for seed in (17, 18):
+            assert stats.stratified_bootstrap95(
+                units, weights, resamples=300, seed=seed,
+            ) == expected[seed]
 
     def test_a_second_interval_over_a_drawn_layout_reads_its_own_terms(self) -> None:
         stats = _mod()
