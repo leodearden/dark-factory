@@ -288,7 +288,7 @@ def _claimed_members(
     """
     claimed: dict[str, list[str]] = {}
     for member_id, parents in queue.pending_l2_parents(member_ids).items():
-        others = sorted(parents - {fold_target})
+        others = sorted(parent for parent in parents if parent != fold_target)
         if others:
             claimed[member_id] = others
     return claimed
