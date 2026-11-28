@@ -8,10 +8,13 @@ failing run.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import dataclasses
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
 import pytest
+import yaml
+from _serial_recovery_helpers import ORCH_SHAPED_PYPROJECT
 from _verify_artifact_fixtures import (
     ARTIFACT_MODULES,
     ARTIFACT_ORCH_MC,
@@ -21,11 +24,13 @@ from _verify_artifact_fixtures import (
 )
 
 from orchestrator.config import MergeScreenConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.screen_manifest import MANIFEST_SENTINEL, parse_screen_manifest_text
 from orchestrator.verify_cmd import ToolKind, render
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_plan import (
     PlannedRun,
     ScopeKind,
+    ScreenNote,
     VerifyPlan,
     derive_verify_plan,
     executed_module_prefixes,
@@ -230,3 +235,163 @@ class TestScreenStandsAside:
         assert plan == _plan([UNOWNED_SOURCE], [ARTIFACT_ORCH_MC], config=KILLED_CONFIG)
         assert executed_module_prefixes(plan) == frozenset()
         assert plan.screen_notes == ()
+
+
+BASE_CHECKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ('ratchet', 'scripts', (GATE_ID,)),
+    ('wire', 'orchestrator', (WIRE_ID_CWD_RELATIVE,)),
+    ('collect', 'tests/scripts', (COLLECT_ID,)),
+)
+
+
+def _manifest_text(*extra: tuple[str, str, Sequence[str]]) -> str:
+    checks = [*BASE_CHECKS, *extra]
+    return yaml.safe_dump(
+        {'checks': [{'id': check, 'module': module, 'node_ids': list(nodes)} for check, module, nodes in checks]},
+        sort_keys=False,
+    )
+
+
+def _tree(*extra_checks: tuple[str, str, Sequence[str]], **files: str) -> dict[str, str]:
+    return {**TREE, MANIFEST_PATH: _manifest_text(*extra_checks), **files}
+
+
+def _screen_targets(plan: VerifyPlan) -> set[str]:
+    return {target for run in plan.runs for target in run.scoped_targets}
+
+
+def _note_for(plan: VerifyPlan, check: str) -> ScreenNote:
+    (note,) = [note for note in plan.screen_notes if note.check == check]
+    return note
+
+
+def _assert_noted_and_dropped(plan: VerifyPlan, check: str, node_id: str, cause: str) -> None:
+    assert node_id not in _screen_targets(plan)
+    note = _note_for(plan, check)
+    assert node_id in note.message
+    assert cause in note.message
+
+
+def _assert_base_checks_run(plan: VerifyPlan, *, except_modules: Sequence[str] = ()) -> None:
+    expected = {'scripts': GATE_ID, 'orchestrator': WIRE_ID, 'tests/scripts': COLLECT_ID}
+    for module, node_id in expected.items():
+        if module not in except_modules:
+            assert node_id in _test_run(plan, module).scoped_targets, module
+
+
+BOX_FILE = 'scripts/tests/test_box.py'
+BOX_CONTENT = """\
+import pytest
+
+
+class TestBox:
+    def test_z(self):
+        pass
+
+
+@pytest.mark.parametrize('p', ['a/b'])
+def test_p(p):
+    pass
+"""
+
+
+class TestScreenNotes:
+    def test_a_node_id_whose_file_is_absent_is_noted_and_dropped(self):
+        absent = 'scripts/tests/test_absent.py::test_a'
+        plan = _plan([PROSE], reader=_tree(('absent', 'scripts', [absent])).get)
+
+        _assert_noted_and_dropped(plan, 'absent', absent, 'not in the tree')
+        _assert_base_checks_run(plan)
+
+    def test_an_undefined_test_name_is_noted_and_defined_class_and_param_ids_are_kept(self):
+        missing = 'scripts/tests/test_gate.py::test_missing'
+        class_id = f'{BOX_FILE}::TestBox::test_z'
+        param_id = f'{BOX_FILE}::test_p[a/b]'
+        tree = _tree(('missing', 'scripts', [missing]), ('box', 'scripts', [class_id, param_id]), **{BOX_FILE: BOX_CONTENT})
+        plan = _plan([PROSE], reader=tree.get)
+
+        _assert_noted_and_dropped(plan, 'missing', missing, 'test_missing is not defined in scripts/tests/test_gate.py')
+        assert _test_run(plan, 'scripts').scoped_targets == (GATE_ID, class_id, param_id)
+        assert [note.check for note in plan.screen_notes] == ['missing']
+        _assert_base_checks_run(plan)
+
+    def test_a_node_id_whose_file_does_not_parse_is_noted_and_dropped(self):
+        broken = 'scripts/tests/test_broken.py::test_b'
+        tree = _tree(('broken', 'scripts', [broken]), **{'scripts/tests/test_broken.py': 'def (\n'})
+        plan = _plan([PROSE], reader=tree.get)
+
+        _assert_noted_and_dropped(plan, 'broken', broken, 'does not parse')
+        _assert_base_checks_run(plan)
+
+    def test_an_unregistered_module_check_carries_the_parsers_entry_error(self):
+        text = _manifest_text(('stray', 'nowhere', ['tests/test_s.py']))
+        plan = _plan([PROSE], reader={**TREE, MANIFEST_PATH: text}.get)
+
+        registered = {mc.prefix for mc in ARTIFACT_MODULES}
+        (error,) = parse_screen_manifest_text(text, registered, source=MANIFEST_PATH).errors
+        assert _note_for(plan, 'stray') == ScreenNote(error.check, error.message)
+        _assert_base_checks_run(plan)
+
+    @pytest.mark.parametrize(
+        'manifest',
+        [pytest.param(None, id='manifest-absent'), pytest.param('checks: [', id='malformed-yaml')],
+    )
+    def test_a_whole_document_fault_is_one_sentinel_note_and_no_screen_runs(self, manifest):
+        tree = {path: text for path, text in TREE.items() if path != MANIFEST_PATH}
+        if manifest is not None:
+            tree[MANIFEST_PATH] = manifest
+
+        plan = _plan([ORCH_TEST], reader=tree.get)
+        prose_plan = _plan([PROSE], reader=tree.get)
+
+        assert plan.runs == _plan([ORCH_TEST], config=KILLED_CONFIG, reader=tree.get).runs
+        (note,) = plan.screen_notes
+        assert note.check == MANIFEST_SENTINEL
+        assert MANIFEST_PATH in note.message
+        assert _is_trivial(prose_plan)
+        assert prose_plan.screen_notes == plan.screen_notes
+
+    @pytest.mark.parametrize(
+        'test_command',
+        [pytest.param('make test', id='opaque'), pytest.param(None, id='no-test-command')],
+    )
+    def test_a_module_whose_test_command_cannot_be_scoped_is_noted_and_gets_no_screen_run(self, test_command):
+        scripts = dataclasses.replace(ARTIFACT_SCRIPTS_MC, test_command=test_command)
+        modules = [ARTIFACT_ORCH_MC, scripts, ARTIFACT_TESTS_SCRIPTS_MC]
+        config = registry_config(modules, merge_screen=MergeScreenConfig(manifest=MANIFEST_PATH))
+
+        plan = _plan([PROSE], modules, config)
+
+        _assert_noted_and_dropped(plan, 'ratchet', GATE_ID, 'cannot be scoped to node ids')
+        assert 'scripts' not in executed_module_prefixes(plan)
+        _assert_base_checks_run(plan, except_modules=['scripts'])
+
+    def test_a_module_whose_own_marker_expression_deselects_every_screen_file_is_noted(self):
+        deselected = 'import pytest\npytestmark = pytest.mark.warm_lane_bash\n\ndef test_wire():\n    pass\n'
+        tree = {
+            **TREE,
+            'orchestrator/pyproject.toml': ORCH_SHAPED_PYPROJECT,
+            'orchestrator/tests/test_remote_gate.py': deselected,
+        }
+        plan = _plan([PROSE], reader=tree.get)
+
+        _assert_noted_and_dropped(plan, 'wire', WIRE_ID, "all deselected by -m 'not warm_lane_bash'")
+        assert 'orchestrator' not in executed_module_prefixes(plan)
+        _assert_base_checks_run(plan, except_modules=['orchestrator'])
+
+    def test_a_check_whose_module_is_not_in_the_verify_module_set_is_noted(self):
+        plan = _plan([ORCH_TEST], [ARTIFACT_ORCH_MC])
+
+        _assert_noted_and_dropped(plan, 'ratchet', GATE_ID, "module scripts is not in this verify's module set")
+        _assert_noted_and_dropped(
+            plan, 'collect', COLLECT_ID, "module tests/scripts is not in this verify's module set",
+        )
+        assert WIRE_ID in _test_run(plan, 'orchestrator').scoped_targets
+
+    def test_notes_render_as_check_and_message_dicts(self):
+        absent = 'scripts/tests/test_absent.py::test_a'
+        plan = _plan([PROSE], reader=_tree(('absent', 'scripts', [absent])).get)
+
+        rendered = plan.to_dict()['screen_notes']
+        assert rendered == [{'check': note.check, 'message': note.message} for note in plan.screen_notes]
+        assert [entry['check'] for entry in rendered] == ['absent']
