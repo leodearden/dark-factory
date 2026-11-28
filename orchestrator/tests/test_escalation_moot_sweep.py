@@ -200,13 +200,10 @@ class TestLandedEvidence:
         assert [r.id for r in queue.get_pending()] == ['esc-100-1']
 
     async def test_the_marker_is_read_only_for_running_subjects(self, queue, event_store):
-        for task_id, status in [
-            ('100', 'done'), ('101', 'pending'), ('102', 'cancelled'), ('103', 'blocked'),
-        ]:
+        statuses = {'100': 'done', '101': 'pending', '102': 'cancelled', '103': 'blocked'}
+        for task_id in statuses:
             _submit(queue, f'esc-{task_id}-1', task_id, category='design_concern')
-        ports = FakePorts({
-            '100': 'done', '101': 'pending', '102': 'cancelled', '103': 'blocked',
-        })
+        ports = FakePorts(statuses)
 
         await _run(queue, ports, event_store)
 
