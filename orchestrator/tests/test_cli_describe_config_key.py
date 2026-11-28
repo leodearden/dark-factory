@@ -1,5 +1,7 @@
 """Tests for `orchestrator describe-config-key`, against the real OrchestratorConfig schema."""
 
+from typing import TypeVar
+
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -8,6 +10,8 @@ from shared.config_key_lookup import ConfigKey, IfSet, ReloadTier, describe_conf
 
 from orchestrator.cli import main
 from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig, diff_config
+
+_Model = TypeVar('_Model', bound=BaseModel)
 
 
 def _describe(path: str):
@@ -97,18 +101,23 @@ def test_nothing_a_reload_leaves_for_a_restart_is_called_green():
     called_green = [
         path
         for path in diff.restart_required
-        if describe_config_key(path, OrchestratorConfig, RELOADABLE_FIELDS).reload_tier
-        is not ReloadTier.RESTART
+        if _reload_tier_of(path) is not ReloadTier.RESTART
     ]
     assert called_green == []
 
 
-def _every_leaf_changed(model: BaseModel) -> BaseModel:
-    changed = model.model_copy()
+def _reload_tier_of(path: str) -> ReloadTier:
+    described = describe_config_key(path, OrchestratorConfig, RELOADABLE_FIELDS)
+    assert isinstance(described, ConfigKey), described
+    return described.reload_tier
+
+
+def _every_leaf_changed(model: _Model) -> _Model:
+    changes = {}
     for name in type(model).model_fields:
         value = model.__dict__[name]
-        changed.__dict__[name] = _every_leaf_changed(value) if isinstance(value, BaseModel) else object()
-    return changed
+        changes[name] = _every_leaf_changed(value) if isinstance(value, BaseModel) else object()
+    return model.model_copy(update=changes)
 
 
 _TOOK_EFFECT = 'took effect'
