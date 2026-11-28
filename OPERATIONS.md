@@ -341,6 +341,18 @@ pass as well as on the poll tick.
   unextended before it expires, and how long after a fix task was filed a
   still-red test counts as unlanded.
 
+**A run that hangs.** Every detect and confirm run is bounded by
+`git.offline_lane_run_timeout_secs` (28800, 8 h; hot-reloadable like the knobs
+above, read when each run starts). A run past it has its whole process group
+killed, and the journal carries one WARNING:
+`offline-lane: <command> <phase> run head=<head> timed out after <N>s; its process group was killed`.
+Its run block in `record.json` says `ended_by: timeout`, and the pass outcome
+is unconfirmable with reason `detect_timed_out` or `confirm_timed_out`
+(`orchestrator/src/orchestrator/offline_lane_confirm.py::UnconfirmableReason`),
+so a held hang counts against the command's `::unconfirmable` pseudo-test, never
+against the tests its partial output named. The next command in the pass
+still runs.
+
 **Escalations.** The lane files them as role `orchestrator-offline-lane`,
 level 1, against a per-command sentinel task id `__offline_lane__<command-slug>`
 (look them up with `mcp__escalation__get_task_escalations`). Category
