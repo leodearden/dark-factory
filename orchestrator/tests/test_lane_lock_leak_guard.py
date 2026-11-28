@@ -57,6 +57,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from shared.testing_own_time import OwnTimeExceeded, Reading
 
 # Real-git fixtures + helpers reused from the sibling lease-guard module (the
 # suite's established cross-module-helper convention, cf.
@@ -1500,6 +1501,61 @@ def test_reaping_the_yielded_foreign_holder_frees_the_lane(tmp_path: Path):
             f'clock — the task-11645 flake'
         )
         release_merge_verify_flock(probe)
+
+
+def _holder_that_never_exits(
+    _pid: int, _done: Callable[[], bool], *, budget: float, wall_limit: float,
+) -> None:
+    """Stands in for ``wait_on_own_time`` reaping a SIGKILLed holder stuck in state D."""
+    raise OwnTimeExceeded(
+        budget=budget,
+        reading=Reading(
+            elapsed=budget + 1.0, on_cpu=0.0, run_delay=0.5, state='D',
+            uncredited=0.0,
+        ),
+    )
+
+
+def test_foreign_holder_teardown_reports_a_holder_that_never_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """A passing body whose holder outlives its SIGKILL must fail its teardown."""
+    monkeypatch.setattr(
+        sys.modules[__name__], 'wait_on_own_time', _holder_that_never_exits,
+    )
+    lock_path = lane_lock_path(tmp_path / 'lane')
+    yielded: list[subprocess.Popen] = []
+    with (
+        pytest.raises(pytest.fail.Exception, match='has not exited') as failure,
+        foreign_lane_lock_holder(lock_path) as (child, _holders),
+    ):
+        yielded.append(child)
+    (child,) = yielded
+    child.wait()  # the fake skipped the reap, but the SIGKILL landed
+
+    assert str(child.pid) in str(failure.value), (
+        f'the teardown failure must name the holder it could not reap; '
+        f'got {failure.value}'
+    )
+
+
+def test_foreign_holder_teardown_never_masks_its_body_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """A failing body's own error must propagate, not a teardown report about its holder."""
+    monkeypatch.setattr(
+        sys.modules[__name__], 'wait_on_own_time', _holder_that_never_exits,
+    )
+    lock_path = lane_lock_path(tmp_path / 'lane')
+    yielded: list[subprocess.Popen] = []
+    with (
+        pytest.raises(RuntimeError, match='body failed'),
+        foreign_lane_lock_holder(lock_path) as (child, _holders),
+    ):
+        yielded.append(child)
+        raise RuntimeError('body failed')
+    (child,) = yielded
+    child.wait()
 
 
 # ---------------------------------------------------------------------------
