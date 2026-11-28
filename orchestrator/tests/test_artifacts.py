@@ -2414,6 +2414,50 @@ class TestTaskRootFor:
         )
 
 
+class TestTaskRoots:
+    """`task_roots` enumerates exactly the directories `task_root_for` derives,
+    keyed by the task id parsed back off the `task-<id>` name.
+    """
+
+    def test_round_trips_task_root_for(self, tmp_path: Path):
+        ids = ['3155', 'a.b-c_9']
+        for task_id in ids:
+            TaskArtifacts.task_root_for(tmp_path, task_id).mkdir(parents=True)
+
+        assert TaskArtifacts.task_roots(tmp_path) == {
+            task_id: TaskArtifacts.task_root_for(tmp_path, task_id) for task_id in ids
+        }
+
+    def test_excludes_lane_roots_files_symlinks_and_invalid_ids(self, tmp_path: Path):
+        meta = tmp_path / '.task-meta'
+        for lane in ('_lane-0', '3159', '_iact-x'):
+            (meta / lane).mkdir(parents=True)
+        (meta / 'task-7').write_text('not a dir')
+        real_dir = tmp_path / 'elsewhere'
+        real_dir.mkdir()
+        (meta / 'task-8').symlink_to(real_dir, target_is_directory=True)
+        (meta / 'task-').mkdir()
+        (meta / 'task-a b').mkdir()
+        valid = TaskArtifacts.task_root_for(tmp_path, '42')
+        valid.mkdir()
+
+        assert TaskArtifacts.task_roots(tmp_path) == {'42': valid}
+
+    def test_missing_task_meta_dir_is_empty(self, tmp_path: Path):
+        assert TaskArtifacts.task_roots(tmp_path) == {}
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory modes')
+    def test_unlistable_task_meta_raises_oserror(self, tmp_path: Path):
+        meta = tmp_path / '.task-meta'
+        TaskArtifacts.task_root_for(tmp_path, '1').mkdir(parents=True)
+        meta.chmod(0o000)
+        try:
+            with pytest.raises(OSError):
+                TaskArtifacts.task_roots(tmp_path)
+        finally:
+            meta.chmod(0o755)
+
+
 class TestReadLaneTaskId:
     """`read_lane_task_id` resolves lane -> task off `metadata.json` ONLY, and
     a missing, undecodable, corrupt or malformed file is a miss, never a raise.
