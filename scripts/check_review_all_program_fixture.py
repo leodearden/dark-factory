@@ -1128,6 +1128,21 @@ def _triaged(run: ProgramRun) -> Invocation:
                        'triage.py records the fixture triage draft')
 
 
+SITTING_FILES = ('sections/S1.json', 'sections/S3.json', 'carried.json')
+
+
+def _sitting_round(run: ProgramRun) -> Path:
+    return run.home / 'sittings' / 'wave-1' / 'round-1'
+
+
+def _put_sitting_files(run: ProgramRun) -> None:
+    """The fixture sections and carried-over points, at their wave 1 round 1 paths."""
+    for name in SITTING_FILES:
+        target = _sitting_round(run) / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SITTING_FIXTURE / name, target)
+
+
 def b17_sitting_document(walk: Walk) -> str:
     run = _sitting_run(walk)
     triaged = _triaged(run)
@@ -1138,10 +1153,14 @@ def b17_sitting_document(walk: Walk) -> str:
     expect(_for_lead(sitting) == 'S1:Q3 (lead), S3:Q2 (duplicate of S1:Q1)',
            'the for-the-lead line names S1:Q3 and S3:Q2', sitting)
     run.record_copy()
-    brief = run.home / 'sittings' / 'wave-1' / 'round-1' / 'briefs' / 'S1.md'
+    brief = _sitting_round(run) / 'briefs' / 'S1.md'
     written = expect_exit(_brief(run, 'S1', 'sitting'), 0, 'gen_brief.py S1 sitting')
     expect(written.stdout == f'wrote {brief}\n' and brief.is_file(), f'the sitting brief is written at {brief}', written)
-    return 'triage recorded; --sitting lists three for the human and names two for the lead; S1 writer brief'
+    _put_sitting_files(run)
+    expect_exit(run.run('sitting_check.py', '--run', run.run_id, '--wave', '1'), 0,
+                'sitting_check.py passes the fixture sections and carried-over points')
+    return ('triage recorded; --sitting lists three for the human and names two for the lead; S1 writer brief; '
+            'fixture sitting checked')
 
 
 def _entry_points() -> list[Path]:
