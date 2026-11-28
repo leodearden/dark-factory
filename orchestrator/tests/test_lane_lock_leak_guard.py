@@ -48,7 +48,6 @@ import errno
 import itertools
 import os
 import re
-import signal
 import subprocess
 import sys
 import threading
@@ -271,27 +270,24 @@ def foreign_lane_lock_holder(
     the ceiling invariant below computed until it was eliminated by
     threading this value through instead.)
 
-    Teardown kills the child's whole PROCESS GROUP, not just the child.
-    Verified empirically: util-linux ``flock(1)`` FORKS the command rather than
-    exec'ing it, so ``sleep`` inherits the locked fd; ``child.terminate()``
-    alone reaps only the ``flock`` parent and the grandchild keeps the open file
-    description — and therefore the flock — alive, with ``/proc/locks`` still
-    naming the now-dead ``flock`` pid.  Hence ``start_new_session=True`` (the
-    child leads its own group, which also makes it foreign in the strongest
-    sense) plus :func:`os.killpg`, and a bounded poll proving the kernel has
-    actually dropped the attribution.  Without this, every test that RELEASES
-    the foreign holder to hand the lane over would silently be testing a lane
+    ``--no-fork`` makes the yielded child the lock's ONLY holder: ``flock(1)``
+    execs ``sleep`` in place rather than forking it, so no second process
+    shares the locked open file description, and killing and reaping the
+    child frees the lane (pinned by
+    ``test_reaping_the_yielded_foreign_holder_frees_the_lane``).
+    ``start_new_session=True`` keeps the holder foreign in the strongest
+    sense.  Without that sole-holder property, every test that RELEASES the
+    foreign holder to hand the lane over would silently be testing a lane
     that is still locked.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     child = subprocess.Popen(
-        ['flock', '-x', str(lock_path), 'sleep', str(_FOREIGN_HOLDER_HOLD_SECS)],
+        ['flock', '--no-fork', '-x', str(lock_path), 'sleep', str(_FOREIGN_HOLDER_HOLD_SECS)],
         start_new_session=True,
     )
 
-    def _kill_group() -> None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(child.pid, signal.SIGKILL)
+    def _kill_holder() -> None:
+        child.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             child.wait(timeout=_FOREIGN_HOLDER_KILL_WAIT_SECS)
 
@@ -304,7 +300,7 @@ def foreign_lane_lock_holder(
                 break  # the child owns it — contention is observable
             release_merge_verify_flock(probe)
             if time.monotonic() >= deadline:
-                _kill_group()
+                _kill_holder()
                 pytest.fail(
                     f'flock(1) child never took {lock_path} within '
                     f'{_FOREIGN_HOLDER_STARTUP_SECS}s — the foreign-holder '
@@ -316,7 +312,7 @@ def foreign_lane_lock_holder(
             lock_path, child.pid, timeout=_FOREIGN_HOLDER_ATTRIBUTION_SECS,
         )
         if child.pid not in holders:
-            _kill_group()
+            _kill_holder()
             pytest.fail(
                 f'{lock_path} is held, but /proc/locks does not attribute it '
                 f'to flock(1) child {child.pid} within '
@@ -328,7 +324,7 @@ def foreign_lane_lock_holder(
         yield child, holders
         clean_exit = True
     finally:
-        _kill_group()
+        _kill_holder()
         released = False
         teardown_deadline = time.monotonic() + _FOREIGN_HOLDER_TEARDOWN_SECS
         while True:
