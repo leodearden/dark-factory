@@ -1433,15 +1433,23 @@ async def _park(
     reason: DeferReason = DeferReason.ALL_ACCOUNTS_CAPPED,
     deferrals: int = 1,
     parked_at: datetime | None = None,
+    last_parked_at: datetime | None = None,
+    error: str | None = None,
 ) -> str:
-    """Submit a ticket and defer it *deferrals* times, leaving it parked."""
+    """Submit a ticket and defer it *deferrals* times, leaving it parked.
+
+    Every deferral but the last is at *parked_at*; the last is at
+    *last_parked_at*, which defaults to *parked_at*.
+    """
     parked_at = datetime.now(UTC) - timedelta(hours=1) if parked_at is None else parked_at
+    last_parked_at = parked_at if last_parked_at is None else last_parked_at
     ticket_id = await store.submit(project_id=project_id, candidate_json=_candidate_blob(title=title))
     for deferral in range(deferrals):
         if deferral:
             assert await store.requeue_awaiting_curation(ticket_id)
         attempts = await store.mark_awaiting_curation(
-            ticket_id, reason=reason, policy=_PARK_POLICY, now=parked_at,
+            ticket_id, reason=reason, policy=_PARK_POLICY, error=error,
+            now=last_parked_at if deferral == deferrals - 1 else parked_at,
         )
         assert attempts == deferral + 1
     return ticket_id
@@ -1571,11 +1579,13 @@ class TestCurationBacklogEscalation:
         return TicketJanitor(store, known_projects={pid: str(tmp_path)}, **kwargs)
 
     @staticmethod
-    def _pending(root: Path, reason: DeferReason) -> list:
+    def _pending(
+        root: Path, reason: DeferReason, kind: BacklogKind = BacklogKind.NOTHING_CURATED,
+    ) -> list:
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(escalation_queue_dir(str(root)))
-        return queue.get_by_task(curation_backlog_anchor(reason), status='pending')
+        return queue.get_by_task(curation_backlog_anchor(reason, kind), status='pending')
 
     @staticmethod
     def _all_records(root: Path) -> list[Path]:
@@ -1596,9 +1606,12 @@ class TestCurationBacklogEscalation:
             'project_id': pid,
             'defer_reason': 'all-accounts-capped',
             'severity': 'info',
+            'kind': 'nothing-curated',
             'count': 2,
             'oldest_created_at': (await store.get(oldest))['created_at'],
             'max_attempts': 2,
+            'max_reason_attempts': 2,
+            'curated_meanwhile': 0,
         }
         assert {t['ticket_id'] for t in detail['tickets']} == {
             r['ticket_id'] for r in await store.list_tickets(pid, status=TicketStatus.AWAITING_CURATION)
@@ -1678,9 +1691,9 @@ class TestCurationBacklogEscalation:
         [capped_record] = self._pending(tmp_path, DeferReason.ALL_ACCOUNTS_CAPPED)
         [auth_record] = self._pending(tmp_path, DeferReason.ACCOUNTS_AUTH_FAILED)
         assert (capped_record.severity, auth_record.severity) == ('info', 'blocking')
-        assert curation_backlog_anchor(DeferReason.ACCOUNTS_AUTH_FAILED) == (
-            f'{CURATION_BACKLOG_ANCHOR}-accounts-auth-failed'
-        )
+        assert curation_backlog_anchor(
+            DeferReason.ACCOUNTS_AUTH_FAILED, BacklogKind.NOTHING_CURATED,
+        ) == f'{CURATION_BACKLOG_ANCHOR}-accounts-auth-failed'
         auth_detail = json.loads(auth_record.detail)
         assert (auth_detail['defer_reason'], auth_detail['severity'], auth_detail['count']) == (
             'accounts-auth-failed', 'blocking', 1,
@@ -1716,6 +1729,133 @@ class TestCurationBacklogEscalation:
         [record] = self._pending(tmp_path, DeferReason.CORPUS_FAILED)
         assert record.severity == 'blocking'
         assert 'will not clear by itself' not in record.suggested_action
+
+    @staticmethod
+    async def _failing_while_one_other_curates(
+        store, tmp_path, pid, *, title: str, reason: DeferReason, error: str,
+    ) -> str:
+        """A ticket parked for *reason* an hour ago and again ten minutes ago, around another's create."""
+        from _fm_helpers import seed_resolved_ticket
+
+        now = datetime.now(UTC)
+        ticket_id = await _park(
+            store, pid, title=title, reason=reason, deferrals=2, error=error,
+            parked_at=now - timedelta(hours=1), last_parked_at=now - timedelta(minutes=10),
+        )
+        await seed_resolved_ticket(
+            store, tmp_path / 'tickets.db', pid, status='created',
+            latency_s=1.0, resolved_at=now - timedelta(minutes=30),
+        )
+        return ticket_id
+
+    @pytest.mark.asyncio
+    async def test_a_ticket_failing_while_others_curate_files_an_info_others_curated_record(
+        self, store, tmp_path, pid,
+    ):
+        llm_failed, others = DeferReason.LLM_FAILED, BacklogKind.OTHERS_CURATED
+        ticket_id = await self._failing_while_one_other_curates(
+            store, tmp_path, pid, title='poisoned', reason=llm_failed, error='RuntimeError: bad input',
+        )
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert curation_backlog_anchor(llm_failed, others) == 'curation-backlog-llm-failed-others-curated'
+        [record] = self._pending(tmp_path, llm_failed, others)
+        assert self._pending(tmp_path, llm_failed) == []
+        assert record.severity == 'info'
+        assert pid in record.summary
+        assert 'llm-failed' in record.summary
+        assert '1 other submission(s) curated' in record.summary
+        assert backlog_remediation(llm_failed, others) in record.suggested_action
+        assert 'cancel_ticket' in record.suggested_action
+        detail = json.loads(record.detail)
+        assert (detail['kind'], detail['curated_meanwhile'], detail['max_reason_attempts']) == (
+            'others-curated', 1, 2,
+        )
+        [ticket] = detail['tickets']
+        row = await store.get(ticket_id)
+        assert {k: ticket[k] for k in ('ticket_id', 'last_error', 'reason_attempts', 'last_deferred_at',
+                                       'curated_meanwhile')} == {
+            'ticket_id': ticket_id,
+            'last_error': 'RuntimeError: bad input',
+            'reason_attempts': 2,
+            'last_deferred_at': row['last_deferred_at'],
+            'curated_meanwhile': 1,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_ticket_failing_while_nothing_curates_keeps_todays_blocking_record(
+        self, store, tmp_path, pid,
+    ):
+        now = datetime.now(UTC)
+        await _park(
+            store, pid, title='stalled', reason=DeferReason.LLM_FAILED, deferrals=2,
+            parked_at=now - timedelta(hours=1), last_parked_at=now - timedelta(minutes=10),
+        )
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert curation_backlog_anchor(DeferReason.LLM_FAILED, BacklogKind.NOTHING_CURATED) == (
+            'curation-backlog-llm-failed'
+        )
+        [record] = self._pending(tmp_path, DeferReason.LLM_FAILED)
+        assert self._pending(tmp_path, DeferReason.LLM_FAILED, BacklogKind.OTHERS_CURATED) == []
+        assert record.severity == 'blocking'
+        assert 'no other submission curated' in record.summary
+        assert json.loads(record.detail)['kind'] == 'nothing-curated'
+
+    @pytest.mark.asyncio
+    async def test_an_outage_and_a_poisoned_ticket_of_one_reason_file_separately(
+        self, store, tmp_path, pid,
+    ):
+        corpus = DeferReason.CORPUS_FAILED
+        poisoned = await self._failing_while_one_other_curates(
+            store, tmp_path, pid, title='poisoned', reason=corpus, error='BadRequestError: 400',
+        )
+        now = datetime.now(UTC)
+        stalled = await _park(
+            store, pid, title='stalled', reason=corpus, deferrals=2, error='RateLimitError: 429',
+            parked_at=now - timedelta(minutes=20), last_parked_at=now - timedelta(minutes=10),
+        )
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        [outage] = self._pending(tmp_path, corpus)
+        [others] = self._pending(tmp_path, corpus, BacklogKind.OTHERS_CURATED)
+        assert (outage.severity, others.severity) == ('blocking', 'info')
+        assert [(t['ticket_id'], t['last_error']) for t in json.loads(outage.detail)['tickets']] == [
+            (stalled, 'RateLimitError: 429'),
+        ]
+        assert [(t['ticket_id'], t['last_error']) for t in json.loads(others.detail)['tickets']] == [
+            (poisoned, 'BadRequestError: 400'),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_min_attempts_gate_counts_only_the_current_reasons_streak(
+        self, store, tmp_path, pid,
+    ):
+        ticket_id = await _park(store, pid, reason=DeferReason.LLM_FAILED, deferrals=2)
+        assert await store.requeue_awaiting_curation(ticket_id)
+        assert await store.mark_awaiting_curation(
+            ticket_id, reason=DeferReason.CORPUS_FAILED, policy=_PARK_POLICY,
+            now=datetime.now(UTC) - timedelta(minutes=5),
+        ) == 3
+
+        await self._janitor(store, tmp_path, pid, curation_backlog_min_attempts=2).tick()
+
+        assert self._all_records(tmp_path) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('reason', list(DeferReason))
+    async def test_an_others_curated_record_is_info_for_every_reason(self, store, tmp_path, pid, reason):
+        await self._failing_while_one_other_curates(
+            store, tmp_path, pid, title='poisoned', reason=reason, error='RuntimeError: x',
+        )
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        [record] = self._pending(tmp_path, reason, BacklogKind.OTHERS_CURATED)
+        assert record.severity == 'info'
 
     @pytest.mark.asyncio
     async def test_the_detail_lists_at_most_twenty_tickets(self, store, tmp_path, pid):
