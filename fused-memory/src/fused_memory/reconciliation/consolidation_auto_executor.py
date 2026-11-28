@@ -157,6 +157,9 @@ _ESCALATION_KEY = 'auto-consolidation'
 _ESCALATION_ROLE = 'reconciliation-stage1'
 _REVERT_SOURCE = 'auto_consolidation_revert'
 
+#: Some of :class:`ProposalOutcome`'s fields by name: what one step knows about a row.
+_Fields = Mapping[str, Any]
+
 
 class ExecutorFinding(StrEnum):
     """What a non-routine record the executor files under :data:`REFUSED_CATEGORY` found."""
@@ -230,10 +233,17 @@ class _Cycle:
     memo: MemoIndex = field(default_factory=MemoIndex.empty)
     executions: int = 0
 
-    def outcome(self, state: ProposalState, **fields: Any) -> ProposalOutcome:
-        return ProposalOutcome(
-            state=state, acted_run_id=self.run_id, acted_at=self.now.isoformat(), **fields,
-        )
+    def outcome(self, state: ProposalState, *layers: _Fields) -> ProposalOutcome:
+        """An outcome acted on this cycle with *layers*' fields, merged: a later layer's value wins.
+
+        Steps hand their facts over as layers, never as keyword splats, so two
+        steps naming one field cannot raise; the caller's order is the precedence.
+        """
+        merged: dict[str, Any] = {}
+        for layer in layers:
+            merged.update(layer)
+        merged.update(state=state, acted_run_id=self.run_id, acted_at=self.now.isoformat())
+        return ProposalOutcome(**merged)
 
     @property
     def retention(self) -> timedelta:
@@ -640,7 +650,7 @@ class _Judged:
     members_key: str
     ruling: CodeRuling
 
-    def fields(self) -> dict[str, Any]:
+    def fields(self) -> _Fields:
         """What every outcome of a ruled proposal records."""
         return {'members_key': self.members_key, 'repaired': self.ruling.repaired}
 
@@ -653,7 +663,7 @@ class _Decided:
     adjudication: AdjudicationRecord
     adjudication_reused_from: ProposalRef | None = None
 
-    def fields(self) -> dict[str, Any]:
+    def fields(self) -> _Fields:
         return {
             'adjudication': self.adjudication,
             'adjudication_reused_from': self.adjudication_reused_from,
@@ -675,7 +685,7 @@ class _Proceed:
     def claim(self) -> str | None:
         return self.decided.verdict.claim
 
-    def fields(self) -> dict[str, Any]:
+    def fields(self) -> _Fields:
         return {**self.decided.fields(), 'kept_ids': self.kept_ids}
 
 
@@ -690,7 +700,7 @@ class _Approved:
     claim: str | None
     category: str
 
-    def fields(self) -> dict[str, Any]:
+    def fields(self) -> _Fields:
         return {
             **self.proceed.fields(),
             **_verdict_fields(self.verdict),
@@ -719,12 +729,12 @@ async def _evaluate(
             record,
             ruling.codes,
             detail=_ruling_detail(ruling),
+            judged=judged,
             store_inconsistent=ruling.store_inconsistent,
-            **judged.fields(),
         )
     elif (reverted := cycle.memo.revert(judged.members_key)) is not None:
         await _record_memo_refusal(
-            cycle, record, (FlowReasonCode.closure_failed_previously,), reverted, **judged.fields(),
+            cycle, record, (FlowReasonCode.closure_failed_previously,), reverted, judged.fields(),
         )
     else:
         await _adjudicate(cycle, judged)
@@ -796,7 +806,7 @@ async def read_cluster_facts(
     return ClusterFacts(members=members, canonical_count=canonical_count)
 
 
-def _verdict_fields(verdict: AutoVerdict) -> dict[str, Any]:
+def _verdict_fields(verdict: AutoVerdict) -> _Fields:
     return {
         'verdict': verdict.outcome,
         'reason_codes': tuple(reason.code.value for reason in verdict.reasons),
@@ -806,7 +816,7 @@ def _verdict_fields(verdict: AutoVerdict) -> dict[str, Any]:
 
 
 async def _record_noop(
-    cycle: _Cycle, judged: _Judged, verdict: AutoVerdict, **fields: Any,
+    cycle: _Cycle, judged: _Judged, verdict: AutoVerdict, *layers: _Fields,
 ) -> None:
     gate_ids = [
         reason.ids[0]
@@ -818,10 +828,10 @@ async def _record_noop(
         judged.record,
         cycle.outcome(
             state,
-            gate_task_id=gate_ids[0] if gate_ids else None,
-            **_verdict_fields(verdict),
-            **judged.fields(),
-            **fields,
+            {'gate_task_id': gate_ids[0] if gate_ids else None},
+            _verdict_fields(verdict),
+            judged.fields(),
+            *layers,
         ),
     )
     if moved:
@@ -831,10 +841,10 @@ async def _record_noop(
 
 
 async def _record_unwritten(
-    cycle: _Cycle, judged: _Judged, state: ProposalState, stat: str, **fields: Any,
+    cycle: _Cycle, judged: _Judged, state: ProposalState, stat: str, *layers: _Fields,
 ) -> None:
     """Record an outcome that wrote nothing, and count it under *stat* once the row moved."""
-    if await cycle.record(judged.record, cycle.outcome(state, **judged.fields(), **fields)):
+    if await cycle.record(judged.record, cycle.outcome(state, judged.fields(), *layers)):
         cycle.stats[stat] += 1
 
 
@@ -843,14 +853,14 @@ async def _record_memo_refusal(
     record: ReconLedgerRecord,
     codes: Sequence[str],
     original: MemoEntry,
-    **fields: Any,
+    *layers: _Fields,
 ) -> None:
     """A refusal the memo already holds for these members: recorded and counted, filed nowhere."""
     names = tuple(str(c) for c in codes)
     moved = await cycle.record(
         record,
         cycle.outcome(
-            ProposalState.REFUSED, **{**fields, 'reason_codes': names, 'reused_from': original.ref},
+            ProposalState.REFUSED, *layers, {'reason_codes': names, 'reused_from': original.ref},
         ),
     )
     if moved:
@@ -985,7 +995,7 @@ async def _retry(cycle: _Cycle, judged: _Judged, code: FlowReasonCode) -> None:
 async def _record_exhausted(cycle: _Cycle, judged: _Judged, code: FlowReasonCode) -> None:
     await _record_unwritten(
         cycle, judged, ProposalState.UNRESOLVED, 'auto_consolidation_unresolved',
-        reason_codes=(code.value,),
+        {'reason_codes': (code.value,)},
     )
 
 
@@ -999,22 +1009,21 @@ async def _apply_verdict(cycle: _Cycle, judged: _Judged, decided: _Decided) -> N
     if verdict.decision is Decision.drop:
         await _record_unwritten(
             cycle, judged, ProposalState.DROPPED, 'auto_consolidation_dropped',
-            reused_from=decided.adjudication_reused_from, **decided.fields(),
+            decided.fields(), {'reused_from': decided.adjudication_reused_from},
         )
         return
     if verdict.decision is Decision.unresolved:
         await _record_unwritten(
             cycle, judged, ProposalState.UNRESOLVED, 'auto_consolidation_unresolved',
-            reused_from=decided.adjudication_reused_from, **decided.fields(),
+            decided.fields(), {'reused_from': decided.adjudication_reused_from},
         )
         return
     kept = verdict.keep_member_ids
     if not keep_rule_holds(len(kept), judged.ruling.proposed, member_min=cycle.wiring.settings.member_min):
         await _record_unwritten(
             cycle, judged, ProposalState.DROPPED, 'auto_consolidation_dropped',
-            reason_codes=(FlowReasonCode.too_few_kept.value,),
-            kept_ids=kept,
-            **decided.fields(),
+            decided.fields(),
+            {'reason_codes': (FlowReasonCode.too_few_kept.value,), 'kept_ids': kept},
         )
         return
     await _recheck(cycle, judged, _Proceed(decided, derive_waivers(judged.ruling.hazards, verdict)))
@@ -1054,13 +1063,13 @@ async def _recheck(cycle: _Cycle, judged: _Judged, proceed: _Proceed) -> None:
             cycle,
             judged.record,
             tuple(dict.fromkeys(r.code.value for r in verdict.reasons)),
+            proceed.fields(),
             detail='the kept members, re-read after the adjudication',
-            **judged.fields(),
-            **proceed.fields(),
+            judged=judged,
         )
         return
     if verdict.outcome is AutoOutcome.NOOP:
-        await _record_noop(cycle, judged, verdict, **proceed.fields())
+        await _record_noop(cycle, judged, verdict, proceed.fields())
         return
     minted = verdict.outcome is AutoOutcome.PASS
     approved = _Approved(
@@ -1072,7 +1081,7 @@ async def _recheck(cycle: _Cycle, judged: _Judged, proceed: _Proceed) -> None:
     )
     if cycle.mode is AutoMode.dry_run:
         await _record_unwritten(
-            cycle, judged, ProposalState.DRY_RUN, 'auto_consolidations_dry_run', **approved.fields(),
+            cycle, judged, ProposalState.DRY_RUN, 'auto_consolidations_dry_run', approved.fields(),
         )
         return
     await _execute(cycle, judged, approved)
@@ -1106,8 +1115,8 @@ async def _execute(cycle: _Cycle, judged: _Judged, approved: _Approved) -> None:
             extra={'project_id': cycle.project_id, 'run_id': cycle.run_id},
         )
         await _refuse(
-            cycle, judged.record, (RefusalCode.EXECUTION_REFUSED,), detail=type(exc).__name__,
-            **judged.fields(), **approved.proceed.fields(),
+            cycle, judged.record, (RefusalCode.EXECUTION_REFUSED,), approved.proceed.fields(),
+            detail=type(exc).__name__, judged=judged,
         )
         return
     if isinstance(arm, RetainArmRefused):
@@ -1115,9 +1124,9 @@ async def _execute(cycle: _Cycle, judged: _Judged, approved: _Approved) -> None:
             cycle,
             judged.record,
             (RefusalCode.EXECUTION_REFUSED,),
+            approved.proceed.fields(),
             detail=str(arm.response.get('error_type')),
-            **judged.fields(),
-            **approved.proceed.fields(),
+            judged=judged,
         )
         return
     await _record_execution(cycle, judged, approved, arm)
@@ -1138,13 +1147,15 @@ async def _record_execution(
     minted = approved.verdict.outcome is AutoOutcome.PASS
     outcome = cycle.outcome(
         ProposalState.ADDRESSED,
-        **approved.fields(),
-        **judged.fields(),
-        canonical_id=arm.canonical_id,
-        canonical_minted=minted,
-        tagged_ids=tuple(arm.retained),
-        tag_failure_ids=tuple(str(f.get('id')) for f in arm.retain_failures),
-        closure_codes=tuple(str(r.get('code')) for r in closure.reasons),
+        approved.fields(),
+        judged.fields(),
+        {
+            'canonical_id': arm.canonical_id,
+            'canonical_minted': minted,
+            'tagged_ids': tuple(arm.retained),
+            'tag_failure_ids': tuple(str(f.get('id')) for f in arm.retain_failures),
+            'closure_codes': tuple(str(r.get('code')) for r in closure.reasons),
+        },
     )
     landed = await _record_landed(cycle, judged.record, outcome, topic=proposal.topic)
     if not closure.closed:
@@ -1282,19 +1293,18 @@ async def _refuse(
     cycle: _Cycle,
     record: ReconLedgerRecord,
     codes: Sequence[str],
-    *,
+    *layers: _Fields,
     detail: str,
-    members_key: str | None = None,
+    judged: _Judged | None = None,
     store_inconsistent: bool = False,
-    **fields: Any,
 ) -> None:
     """Record a refusal on the row, count each code, and escalate it.
 
-    *fields* are the outcome's other facts (the repairs, the adjudication). A
-    refusal of the members *members_key* names for codes the memo already holds
-    is a copy of that original: recorded with ``reused_from``, filed nowhere
-    (K4 "Memo"); any other refusal is an original, even one made after a
-    reused verdict. A row with no members key (a shape, undecodable or
+    *layers* are the outcome's facts beyond the ruling (the adjudication). A
+    refusal of the *judged* members for codes the memo already holds is a copy
+    of that original: recorded with ``reused_from``, filed nowhere (K4
+    "Memo"); any other refusal is an original, even one made after a reused
+    verdict. A row refused before it was ruled on (a shape, undecodable or
     flood-excluded row) is always an original.
 
     The topic's refusal streak is read from its own rows BEFORE this refusal is
@@ -1304,11 +1314,11 @@ async def _refuse(
     files one ``blocking`` record of that finding instead.
     """
     names = tuple(str(c) for c in codes)
-    original = None if members_key is None else cycle.memo.refusal(members_key, names)
+    if judged is not None:
+        layers = (judged.fields(), *layers)
+    original = None if judged is None else cycle.memo.refusal(judged.members_key, names)
     if original is not None:
-        await _record_memo_refusal(
-            cycle, record, names, original, members_key=members_key, **fields,
-        )
+        await _record_memo_refusal(cycle, record, names, original, *layers)
         return
     prior_streak = refusal_streak(
         await cycle.ledger.list_by_flag_type(
@@ -1317,7 +1327,7 @@ async def _refuse(
     )
     moved = await cycle.record(
         record,
-        cycle.outcome(ProposalState.REFUSED, reason_codes=names, members_key=members_key, **fields),
+        cycle.outcome(ProposalState.REFUSED, *layers, {'reason_codes': names}),
     )
     if not moved:
         return
