@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import shutil
 import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -120,6 +121,30 @@ class TestSweepTaskRoots:
         assert root.is_dir()
         assert reader.calls[0] == ['6']
 
+    async def test_directory_mtimes_do_not_date_a_root(self, tmp_path):
+        root = _root(tmp_path, '5', age_days=20, files=('plan.json', 'reviews/r.json'))
+        now = time.time()
+        _set_mtime(root / 'reviews', now)
+        _set_mtime(root, now)
+
+        result = await _sweep(tmp_path, _Statuses({'5': 'done'}))
+
+        assert not root.exists()
+        assert result.reclaimed == ('5',)
+
+    async def test_a_root_holding_no_files_is_dated_by_its_own_mtime(self, tmp_path):
+        recent = _root(tmp_path, '5', age_days=1, files=())
+        (recent / 'reviews').mkdir()
+        _set_mtime(recent / 'reviews', time.time() - 20 * DAY)
+        _set_mtime(recent, time.time() - 1 * DAY)
+        aged = _root(tmp_path, '6', age_days=20, files=())
+
+        result = await _sweep(tmp_path, _Statuses({'5': 'done', '6': 'done'}))
+
+        assert recent.is_dir()
+        assert not aged.exists()
+        assert result.reclaimed == ('6',)
+
     @pytest.mark.parametrize('status', ['pending', 'in-progress', 'blocked'])
     async def test_a_non_terminal_snapshot_status_is_kept_without_a_re_read(
         self, tmp_path, status: str,
@@ -196,6 +221,25 @@ class TestSweepTaskRoots:
         assert failure.kind is GcFailureKind.REMOVE
         assert failure.errno == errno.EACCES
         assert failure.path == stuck or stuck in failure.path.parents
+
+    async def test_a_root_gone_before_its_removal_is_neither_reclaimed_nor_failed(
+        self, tmp_path,
+    ):
+        root = _root(tmp_path, '5', age_days=20)
+        reader = _Statuses({'5': 'done'})
+
+        async def read_then_vanish(ids: list[str]) -> tuple[Mapping[str, str], Exception | None]:
+            statuses = await reader(ids)
+            if len(reader.calls) == 2:
+                shutil.rmtree(root)
+            return statuses
+
+        result = await sweep_task_roots(
+            tmp_path, read_statuses=read_then_vanish, grace_secs=GRACE_SECS, now=time.time(),
+        )
+
+        assert not root.exists()
+        assert result == TaskMetaGcPass()
 
     async def test_lane_roots_are_never_candidates(self, tmp_path):
         meta = tmp_path / '.task-meta'
@@ -317,6 +361,27 @@ class TestTaskMetaGcRunPass:
 
         await _run(gc, reader, failing=True)
         assert len(_pending(queue)) == 1
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory modes')
+    async def test_a_root_whose_removal_keeps_failing_part_way_escalates(self, base, queue):
+        reader = _PassReader()
+        gc = _gc(base, queue, reader)
+        root = _root(base, '5', age_days=20, files=('plan.json', 'a.json', 'reviews/r.json'))
+        reviews = root / 'reviews'
+        reviews.chmod(0o500)
+        try:
+            await _run(gc, reader, failing=False)
+            assert _pending(queue) == []
+            await _run(gc, reader, failing=False)
+        finally:
+            reviews.chmod(0o755)
+
+        [record] = _pending(queue)
+        facts = record.task_meta_gc_failure
+        assert facts is not None
+        assert facts['consecutive_failed_passes'] == 2
+        assert [failed['kind'] for failed in facts['failed']] == ['remove']
+        assert facts['failed'][0]['errno'] == errno.EACCES
 
     async def test_a_clean_pass_resolves_it_and_resets_the_streak(self, base, queue):
         reader = _PassReader()

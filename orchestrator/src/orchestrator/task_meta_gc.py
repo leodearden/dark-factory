@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import shutil
+import stat
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -52,17 +53,25 @@ class TaskMetaGcPass:
 
 
 def _last_write(root: Path) -> float | None:
+    """The newest mtime among the root's non-directory entries, else the root's own.
+
+    Directories are skipped because removing an entry re-dates its parent, so a
+    removal that failed part-way would otherwise reset the root's grace.
+    """
     try:
-        newest = root.lstat().st_mtime
+        root_mtime = root.lstat().st_mtime
     except OSError:
         return None
+    file_mtimes: list[float] = []
     for dirpath, dirnames, filenames in os.walk(root):
         for name in (*dirnames, *filenames):
             try:
-                newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
+                entry = os.lstat(os.path.join(dirpath, name))
             except OSError:
                 continue
-    return newest
+            if not stat.S_ISDIR(entry.st_mode):
+                file_mtimes.append(entry.st_mtime)
+    return max(file_mtimes, default=root_mtime)
 
 
 def _aged_roots(worktree_base: Path, grace_secs: float, now: float) -> dict[str, Path]:
