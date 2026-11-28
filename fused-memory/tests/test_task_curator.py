@@ -2342,6 +2342,141 @@ class TestCuratorDecisionZotMarker:
         assert decision.zot_escalation_id is None
 
 
+class TestModelJudged:
+    """A decision says whether the curator's MODEL judged it on this very call."""
+
+    @staticmethod
+    def _curator(invoke: AsyncMock) -> TaskCurator:
+        return TaskCurator(config=_make_config(), taskmaster=None, invoke=invoke)
+
+    @staticmethod
+    def _answering_single(verdict: dict[str, Any]) -> AsyncMock:
+        return invoke_by_role(
+            single=_agent_result(verdict),
+            batch=tripwire('a single candidate must not take the batch spec'),
+        )
+
+    def test_model_judged_defaults_to_false(self):
+        assert CuratorDecision(action='create').model_judged is False
+
+    @pytest.mark.parametrize('action', ['create', 'drop', 'combine'])
+    def test_a_model_verdict_action_may_carry_the_mark(self, action):
+        target_id = None if action == 'create' else '7'
+        decision = CuratorDecision(action=action, target_id=target_id, model_judged=True)
+        assert decision.model_judged is True
+
+    @pytest.mark.parametrize('action', ['refuse', 'route_deterministic'])
+    def test_a_deterministic_action_cannot_carry_the_mark(self, action):
+        with pytest.raises(ValueError, match=rf"model_judged.*{action!r}"):
+            CuratorDecision(action=action, model_judged=True)
+
+    def test_a_degraded_create_cannot_carry_the_mark(self):
+        with pytest.raises(ValueError, match=r'model_judged.*degraded=True'):
+            CuratorDecision(action='create', degraded=True, model_judged=True)
+
+    def test_a_deferral_cannot_carry_the_mark(self):
+        deferral = CuratorDecision.deferred(DeferReason.LLM_FAILED)
+        with pytest.raises(ValueError, match=r"model_judged.*'defer'"):
+            dataclasses.replace(deferral, model_judged=True)
+
+    @pytest.mark.parametrize('decision', [
+        CuratorDecision(action='create', justification='new'),
+        CuratorDecision(action='drop', target_id='7', justification='dup'),
+        CuratorDecision(action='combine', target_id='7', justification='same cause'),
+    ], ids=['create', 'drop', 'combine'])
+    def test_judged_by_model_marks_a_usable_verdict_and_keeps_its_fields(self, decision):
+        marked = decision.judged_by_model()
+        assert marked.model_judged is True
+        assert dataclasses.replace(marked, model_judged=False) == decision
+
+    @pytest.mark.parametrize('decision', [
+        CuratorDecision.deferred(DeferReason.LLM_FAILED),
+        CuratorDecision(action='create', degraded=True, justification='curator-failed'),
+        CuratorDecision(action='refuse', justification='blocklisted'),
+        CuratorDecision(action='route_deterministic', justification='operational'),
+    ], ids=['defer', 'degraded-create', 'refuse', 'route_deterministic'])
+    def test_judged_by_model_leaves_any_other_decision_unchanged(self, decision):
+        unmarked = decision.judged_by_model()
+        assert unmarked.model_judged is False
+        assert unmarked == decision
+
+    @pytest.mark.asyncio
+    async def test_an_llm_create_is_model_judged(self):
+        curator = self._curator(self._answering_single({'action': 'create', 'justification': 'new'}))
+
+        decision = await curator.curate(CandidateTask(title='New work'), 'p', '/x')
+
+        assert (decision.action, decision.model_judged) == ('create', True)
+
+    @pytest.mark.asyncio
+    async def test_an_llm_drop_onto_a_pooled_task_is_model_judged(self):
+        curator = self._curator(self._answering_single(
+            {'action': 'drop', 'target_id': '7', 'justification': 'already filed as 7'},
+        ))
+
+        [decision] = await curator.curate_prepared(
+            [_bundle('Duplicate work', _pool_with_ids(('7', 'pending')))], 'p', '/x',
+        )
+
+        assert (decision.action, decision.target_id, decision.model_judged) == ('drop', '7', True)
+
+    @pytest.mark.asyncio
+    async def test_a_cache_replay_is_not_model_judged(self):
+        invoke = self._answering_single({'action': 'create', 'justification': 'new'})
+        curator = self._curator(invoke)
+        candidate = CandidateTask(title='Asked twice', description='same payload')
+
+        first = await curator.curate(candidate, 'p', '/x')
+        replayed = await curator.curate(candidate, 'p', '/x')
+
+        assert invoke.await_count == 1
+        assert first.model_judged is True
+        assert (replayed.action, replayed.model_judged) == (first.action, False)
+
+    @pytest.mark.asyncio
+    async def test_a_pre_llm_exact_match_is_not_model_judged(self):
+        curator = self._curator(must_not_invoke())
+        candidate = CandidateTask(title='Landed moments ago')
+        curator.note_created('p', candidate, '101')
+
+        decision = await curator.curate(CandidateTask(title='Landed moments ago'), 'p', '/x')
+
+        assert (decision.action, decision.target_id, decision.model_judged) == ('drop', '101', False)
+
+    @pytest.mark.asyncio
+    async def test_a_batch_answer_marks_both_its_create_and_its_sibling_drop(self):
+        batch_answer = _agent_result({'decisions': [
+            {'candidate_index': 0, 'action': 'create', 'justification': 'new'},
+            {'candidate_index': 1, 'action': 'drop', 'batch_target_index': 0,
+             'justification': 'dup of 0'},
+        ]})
+        curator = self._curator(invoke_by_role(
+            single=tripwire('two candidates must take the batch spec'), batch=batch_answer,
+        ))
+
+        first, second = await curator.curate_prepared(
+            [_bundle('Batch A'), _bundle('Batch B')], 'p', '/x',
+        )
+
+        assert (first.action, first.model_judged) == ('create', True)
+        assert (second.action, second.batch_target_index, second.model_judged) == (
+            'drop', 0, True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_pre_batch_dedup_drop_is_not_model_judged(self):
+        curator = self._curator(self._answering_single({'action': 'create', 'justification': 'new'}))
+
+        first, duplicate = await curator.curate_prepared(
+            [_bundle('Filed twice'), _bundle('Filed twice')], 'p', '/x',
+        )
+
+        assert (first.action, first.model_judged) == ('create', True)
+        assert (duplicate.action, duplicate.batch_target_index, duplicate.model_judged) == (
+            'drop', 0, False,
+        )
+
+
 class TestZeroOutputBreakerCurate:
     """Step-7 RED: consecutive-ZOT circuit breaker in curate()."""
 
