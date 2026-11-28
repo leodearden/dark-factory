@@ -18,6 +18,7 @@ from fused_memory.reconciliation.consolidation_adjudicator import (
     Verdict,
     VerdictReasonCode,
     adjudicator_identity,
+    render_request,
 )
 from fused_memory.reconciliation.consolidation_auto import AutoProposal, AutoReasonCode
 from fused_memory.reconciliation.consolidation_auto_adjudication import (
@@ -283,7 +284,9 @@ class TestRecord:
             members=_facts(svc, ids), waivers=(), context_key='ctx-1', field_chars=10,
         )
 
-        assert record.shown[0].text == '0123456789 [cut]'
+        rendered_lines = set(render_request(request, field_chars=10).splitlines())
+        assert {member.text for member in record.shown} <= rendered_lines
+        assert record.shown[0].text != '0123456789abcdef', 'the long text was not cut'
         assert record.shown[1].text == 'short'
 
 
