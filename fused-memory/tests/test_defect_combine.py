@@ -29,6 +29,7 @@ from shared.defects import (
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
 from shared.project_layout import tasks_db
 
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.middleware.curator_types import CuratorDecision, RewrittenTask
 
 _FILES = ['src/app/a.py', 'src/app/b.py']
@@ -190,3 +191,23 @@ async def test_a_follow_up_bundle_declares_an_agent_followup_defect(
     [declared] = created[DEFECTS_METADATA_KEY]
     assert declared['origin'] == DefectOrigin.AGENT_FOLLOWUP.value
     assert declared['ref'] == mint_followup_ref(202, created['suggestion_hash'])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_declaration_write_creates_the_candidate_carrying_them(
+    stack: Stack, curator_script: CuratorScript, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _unwritable(self: SqliteTaskBackend, *args: Any, **kwargs: Any) -> Any:
+        raise OSError('disk full')
+
+    monkeypatch.setattr(SqliteTaskBackend, 'apply_defect_events', _unwritable)
+    target_title = 'The request path'
+    target = await stack.seed(target_title, {'files': list(_FILES)})
+    _combine_into(curator_script, target, target_title)
+
+    _ticket, resolved = await stack.submit(**_candidate(_R, _S))
+
+    assert resolved.get('status') == 'created', resolved
+    assert resolved['task_id'] != target
+    assert DEFECTS_METADATA_KEY not in await stack.metadata(target)
+    assert (await stack.metadata(resolved['task_id']))[DEFECTS_METADATA_KEY] == [_R, _S]

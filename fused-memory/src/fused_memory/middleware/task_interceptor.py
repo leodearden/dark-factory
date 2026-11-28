@@ -79,6 +79,7 @@ from fused_memory.middleware.amendment_advisory import (
     text_fields_written,
 )
 from fused_memory.middleware.candidate_key import normalize_title
+from fused_memory.middleware.combine_defects import combine_defect_events
 from fused_memory.middleware.curation_deferral import (
     POOL_UNAVAILABLE_ERRORS,
     CurationRetryPolicy,
@@ -3732,6 +3733,11 @@ class TaskInterceptor:
         ``None``. Under the old ``'replace'`` that same row was silently
         overwritten — combine is not a corrupt-row repair, so refusing is the
         wanted behaviour (loud over silent).
+
+        The candidate's ``defects`` reach the target as Declare/Sighting events
+        (``combine_defects.py::combine_defect_events``), dry-run as a guard before
+        the rewrite and written through the backend core after it; a refusal
+        or a failed write degrades to ``create``, which carries them.
         """
         if decision.rewritten_task is None or decision.target_id is None:
             return None
@@ -3936,6 +3942,20 @@ class TaskInterceptor:
             )
             return None
 
+        # Unaudited, like the items guard: a dry run, so the post-rewrite write below can fail only on I/O.
+        try:
+            defect_events = combine_defect_events(target_meta or {}, candidate.defects)
+        except DefectWriteRefused as exc:
+            logger.warning(
+                'combine-guard: target %s cannot take the candidate\'s defect declarations '
+                '(%s: %s; refs=%s) — aborting combine. Degrading to create.',
+                decision.target_id,
+                exc.refusal.value,
+                exc.message,
+                [defect.ref for defect in candidate.defects],
+            )
+            return None
+
         # The curator already produced the coherent rewrite — push it to the
         # backend as structured fields. No prompt, no LLM rewrite at the
         # write boundary; sqlite writes the columns directly. The
@@ -4031,6 +4051,20 @@ class TaskInterceptor:
                 exc,
             )
             return None
+        if defect_events:
+            # The backend core, not self.apply_defect_events: our caller holds the
+            # non-reentrant _write_lock that method would take again.
+            try:
+                await tm.apply_defect_events(decision.target_id, project_root, defect_events)
+            except Exception as exc:
+                logger.error(
+                    'task_curator: combine rewrote target=%s but could not write its defect '
+                    'declarations (refs=%s): %s — creating the candidate, which carries them',
+                    decision.target_id,
+                    [event.ref for event in defect_events],
+                    exc,
+                )
+                return None
         if not hold_scope(candidate_metadata, candidate.priority):
             target_id = decision.target_id
             await self._promote_after_write(
