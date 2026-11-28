@@ -10333,13 +10333,10 @@ async def _run_scoped_verification_body(
             # the remote task leg already receives the widened set from
             # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of. The
             # screen is evaluated once per attempt, on a worker thread, and
-            # shared with derive_verify_plan below (verify_plan.py::task_screen;
-            # task 7920 review findings perf (2) and (3)). This coroutine is
-            # suspended while the worker fills _content_cache, so nothing else
-            # touches that dict meanwhile. At merge role it is the empty
-            # screen, returned at once.
+            # shared with derive_verify_plan below (verify_plan.py::task_screen).
             screen = await asyncio.to_thread(
-                verify_plan.task_screen, config, role, _worktree_reader(worktree, cache=_content_cache),
+                verify_plan.task_screen, config, module_configs, existing_files, role,
+                _worktree_reader(worktree, cache=_content_cache),
             )
             widened_modules = verify_plan.with_demanded_modules(
                 config, module_configs, existing_files, role, screen,

@@ -429,7 +429,7 @@ def _demanded(
     *,
     tree: Mapping[str, str] = TREE,
 ) -> list[ModuleConfig]:
-    screen = task_screen(config, role, _reader(tree))
+    screen = task_screen(config, modules, files, role, _reader(tree))
     return list(with_demanded_modules(config, modules, files, role, screen))
 
 
@@ -512,7 +512,7 @@ def _composed(
     reader: Callable[[str], str | None],
 ) -> tuple[TaskScreen, list[ModuleConfig], VerifyPlan]:
     """The executors' composition: one screen, shared by the module set and the plan."""
-    screen = task_screen(config, 'task', reader)
+    screen = task_screen(config, modules, files, 'task', reader)
     widened = list(with_demanded_modules(config, modules, files, 'task', screen))
     return screen, widened, derive_verify_plan(files, widened, config, reader, role='task', screen=screen)
 
@@ -580,7 +580,7 @@ class TestOneEvaluationPerAttempt:
     def test_one_screen_evaluation_reads_each_path_at_most_once(self):
         reader = _CountingReader(SHARED_FILE_TREE)
 
-        task_screen(SCREEN_CONFIG, 'task', reader)
+        task_screen(SCREEN_CONFIG, [ARTIFACT_ORCH_MC], [ORCH_TEST], 'task', reader)
 
         assert SHARED_FILE in reader.requests
         assert 'orchestrator/pyproject.toml' in reader.requests
@@ -588,7 +588,7 @@ class TestOneEvaluationPerAttempt:
 
     def test_the_module_set_and_the_plan_reuse_the_evaluated_screen(self):
         reader = _CountingReader(SHARED_FILE_TREE)
-        screen = task_screen(SCREEN_CONFIG, 'task', reader)
+        screen = task_screen(SCREEN_CONFIG, [ARTIFACT_ORCH_MC], [ORCH_TEST], 'task', reader)
         reader.requests.clear()
 
         modules = list(with_demanded_modules(SCREEN_CONFIG, [ARTIFACT_ORCH_MC], [ORCH_TEST], 'task', screen))
@@ -613,7 +613,7 @@ class TestOneWarningPerEvaluation:
         tree = _tree(('absent', 'scripts', ['scripts/tests/test_absent.py::test_a']))
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.verify_plan'):
-            screen = task_screen(SCREEN_CONFIG, 'task', tree.get)
+            screen = task_screen(SCREEN_CONFIG, ARTIFACT_MODULES, [PROSE], 'task', tree.get)
             evaluation_warnings = _screen_warnings(caplog)
             caplog.clear()
             plan = derive_verify_plan([PROSE], ARTIFACT_MODULES, SCREEN_CONFIG, tree.get, role='task', screen=screen)
@@ -650,7 +650,9 @@ class TestParseCost:
         tree = _tree(('unique', 'scripts', ids), **{path: content})
         calls = _parse_calls_of(monkeypatch, content)
 
-        screens = [task_screen(SCREEN_CONFIG, 'task', _CountingReader(tree)) for _ in range(2)]
+        screens = [
+            task_screen(SCREEN_CONFIG, ARTIFACT_MODULES, [PROSE], 'task', _CountingReader(tree)) for _ in range(2)
+        ]
 
         assert len(calls) == 1
         for screen in screens:
@@ -673,7 +675,7 @@ class TestParseCost:
         }
         calls = _parse_calls_of(monkeypatch, big)
 
-        screen = task_screen(SCREEN_CONFIG, 'task', _CountingReader(tree))
+        screen = task_screen(SCREEN_CONFIG, ARTIFACT_MODULES, [PROSE], 'task', _CountingReader(tree))
 
         assert len(calls) == 1
         assert screen.node_ids_by_module['orchestrator'] == (
@@ -682,20 +684,35 @@ class TestParseCost:
         assert screen.notes == ()
 
 
-class TestTheRoleGate:
+class TestTheGate:
     @pytest.mark.parametrize(
-        ('config', 'role'),
+        ('config', 'role', 'files', 'modules'),
         [
-            pytest.param(SCREEN_CONFIG, 'merge', id='merge-role'),
-            pytest.param(None, 'task', id='no-config'),
-            pytest.param(KILLED_CONFIG, 'task', id='kill-switch'),
+            pytest.param(SCREEN_CONFIG, 'merge', [PROSE], ARTIFACT_MODULES, id='merge-role'),
+            pytest.param(None, 'task', [PROSE], ARTIFACT_MODULES, id='no-config'),
+            pytest.param(KILLED_CONFIG, 'task', [PROSE], ARTIFACT_MODULES, id='kill-switch'),
+            pytest.param(SCREEN_CONFIG, 'task', [UNOWNED_SOURCE], [ARTIFACT_ORCH_MC], id='source-owned-by-no-module'),
+            pytest.param(SCREEN_CONFIG, 'task', [UNOWNED_SOURCE], [], id='fallback'),
         ],
     )
-    def test_outside_a_screened_task_role_the_screen_is_empty_and_reads_nothing(self, config, role):
-        reader = _CountingReader(TREE)
+    def test_where_the_screen_does_not_apply_it_is_empty_reads_nothing_and_warns_nothing(
+        self, config, role, files, modules, caplog,
+    ):
+        reader = _CountingReader(_tree(('absent', 'scripts', ['scripts/tests/test_absent.py::test_a'])))
 
-        screen = task_screen(config, role, reader)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify_plan'):
+            screen = task_screen(config, modules, files, role, reader)
 
         assert screen.node_ids_by_module == {}
         assert screen.notes == ()
         assert reader.requests == []
+        assert _screen_warnings(caplog) == []
+
+    def test_it_judges_the_module_set_as_the_artifact_consumers_widen_it(self):
+        unowned_alone = task_screen(SCREEN_CONFIG, [ARTIFACT_ORCH_MC], ['scripts/tool.py'], 'task', _reader())
+        owned_once_widened = task_screen(
+            SCREEN_CONFIG, [ARTIFACT_ORCH_MC], [SPAWN_SH, 'scripts/tool.py'], 'task', _reader(),
+        )
+
+        assert unowned_alone.node_ids_by_module == {}
+        assert set(owned_once_widened.node_ids_by_module) == {mc.prefix for mc in ARTIFACT_MODULES}

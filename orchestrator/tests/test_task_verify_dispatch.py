@@ -1119,6 +1119,20 @@ _SCREEN_SEED = (
     ),
     ('scripts/tests/test_gate.py', 'def test_gate():\n    pass\n'),
 )
+_GHOST_CHECK = '  - id: ghost\n    module: tests/scripts\n    node_ids:\n      - tests/scripts/test_ghost.py\n'
+_UNOWNED_PY = 'skills/x.py'
+
+
+def _screen_config() -> OrchestratorConfig:
+    return registry_config(
+        ARTIFACT_MODULES, git=GitConfig(main_branch='main'), verify_env_probes=[],
+        merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml'),
+    )
+
+
+def _with_ghost(seed: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+    (manifest_path, manifest), *files = seed
+    return ((manifest_path, manifest + _GHOST_CHECK), *files)
 
 
 @pytest.mark.asyncio
@@ -1126,14 +1140,10 @@ class TestMergeScreenWidening:
     async def test_the_remote_spec_ships_the_screen_modules_an_orchestrator_diff_demands(
         self, tmp_path: Path,
     ) -> None:
-        config = registry_config(
-            ARTIFACT_MODULES, git=GitConfig(main_branch='main'), verify_env_probes=[],
-            merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml'),
-        )
         h = _harness(
             tmp_path, TaskVerifyPolicy(host_policy='remote_all'),
             transport=_Transport(verify=_answers(_result(True))),
-            modules=[ARTIFACT_ORCH_MC], config=config, extra_seed=_SCREEN_SEED,
+            modules=[ARTIFACT_ORCH_MC], config=_screen_config(), extra_seed=_SCREEN_SEED,
         )
 
         result = await h.call()
@@ -1146,17 +1156,10 @@ class TestMergeScreenWidening:
     async def test_the_screen_is_evaluated_off_the_event_loop_thread(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
-        config = registry_config(
-            ARTIFACT_MODULES, git=GitConfig(main_branch='main'), verify_env_probes=[],
-            merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml'),
-        )
-        manifest, *files = _SCREEN_SEED
-        ghost = '  - id: ghost\n    module: tests/scripts\n    node_ids:\n      - tests/scripts/test_ghost.py\n'
         h = _harness(
             tmp_path, TaskVerifyPolicy(host_policy='remote_all'),
             transport=_Transport(verify=_answers(_result(True))),
-            modules=[ARTIFACT_ORCH_MC], config=config,
-            extra_seed=((manifest[0], manifest[1] + ghost), *files),
+            modules=[ARTIFACT_ORCH_MC], config=_screen_config(), extra_seed=_with_ghost(_SCREEN_SEED),
         )
 
         with caplog.at_level(logging.WARNING):
@@ -1167,6 +1170,23 @@ class TestMergeScreenWidening:
         assert all(record.thread != threading.get_ident() for record in screen_warnings)
         spec = _sent_spec(h.transport)
         assert tuple(vc.prefix for vc in spec.verify_commands) == ('orchestrator', 'scripts')
+
+    async def test_a_diff_whose_source_no_module_owns_evaluates_no_screen(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_all'), touch=_UNOWNED_PY,
+            transport=_Transport(verify=_answers(_result(True))),
+            modules=[ARTIFACT_ORCH_MC], config=_screen_config(),
+            extra_seed=(*_with_ghost(_SCREEN_SEED), (_UNOWNED_PY, 'CHANGED = 1\n')),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await h.call(task_files=[_UNOWNED_PY])
+
+        assert [record for record in caplog.records if 'merge screen' in record.getMessage()] == []
+        spec = _sent_spec(h.transport)
+        assert tuple(vc.prefix for vc in spec.verify_commands) == ('orchestrator',)
 
 
 

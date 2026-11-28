@@ -373,7 +373,7 @@ def _planned_scope(
     """
     existing = [f for f in files if (call.worktree / f).is_file()]
     reader = _worktree_reader(call.worktree)
-    screen = task_screen(call.config, 'task', reader)
+    screen = task_screen(call.config, call.module_configs, existing, 'task', reader)
     modules = tuple(with_demanded_modules(call.config, call.module_configs, existing, 'task', screen))
     plan = derive_verify_plan(existing, list(modules), call.config, reader, role='task', screen=screen)
     return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(plan))

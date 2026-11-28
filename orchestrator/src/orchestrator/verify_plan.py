@@ -1730,22 +1730,29 @@ class _ModuleScreen:
 
 def task_screen(
     config: OrchestratorConfig | None,
+    module_configs: list[ModuleConfig],
+    existing_files: Sequence[str],
     role: Literal['merge', 'task'],
     worktree_reader: Callable[[str], str | None],
 ) -> TaskScreen:
-    """The merge screen of one *role* verify attempt, evaluated against *config*'s module registry.
+    """The merge screen of a *role* verify of *existing_files* over *module_configs*, evaluated against *config*'s module registry.
 
-    Empty, and reading nothing, unless *role* is 'task' and the kill switch
-    ``merge_screen.manifest`` is set. Every manifest check is evaluated
-    against its registered module, whatever module set the verify ends up
-    with, so each note carries the check's real cause. Every drop is detected
-    here, at planning time: task-role verify records no junit ids, so a
-    runtime error could not be mapped back to its check. Each path is read at
-    most once per call, and one WARNING names the noted checks, because
-    decision 8 of ``plans/merge-pre-verify-screen-prd.md`` fails open loudly.
+    Empty, and reading nothing, unless :func:`_task_screen_applies` to the
+    module set :func:`with_demanded_modules` grows *module_configs* into, so
+    an executor pays nothing, and warns nothing, for a verify the screen does
+    not apply to. Every manifest check is evaluated against its registered
+    module, whatever module set the verify ends up with, so each note carries
+    the check's real cause. Every drop is detected here, at planning time:
+    task-role verify records no junit ids, so a runtime error could not be
+    mapped back to its check. Each path is read at most once per call, and
+    one WARNING names the noted checks and their causes, because decision 8
+    of ``plans/merge-pre-verify-screen-prd.md`` fails open loudly.
     """
-    if role != 'task' or config is None or config.merge_screen.manifest is None:
+    if config is None or not _task_screen_applies(
+        existing_files, with_artifact_consumer_modules(config, module_configs, existing_files, role), config, role,
+    ):
         return _NO_SCREEN
+    assert config.merge_screen.manifest is not None  # narrowed by _task_screen_applies
     read = functools.cache(worktree_reader)
     manifest_path = config.merge_screen.manifest
     registry = {mc.prefix: mc for mc in config.module_configs_or_empty.values()}
@@ -2035,7 +2042,7 @@ def derive_verify_plan(
     if not (module_configs and _task_screen_applies(existing_files, module_configs, config, role)):
         screen = _NO_SCREEN
     elif screen is None:
-        screen = task_screen(config, role, worktree_reader)
+        screen = task_screen(config, module_configs, existing_files, role, worktree_reader)
     unplanned = tuple(
         ScreenNote(check.id, f"{', '.join(check.node_ids)}: module {check.module} is not in this verify's module set")
         for check in screen.checks
