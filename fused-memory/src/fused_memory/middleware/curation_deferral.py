@@ -63,17 +63,44 @@ def backlog_severity(reason: DeferReason, kind: BacklogKind) -> Literal['info', 
             assert_never(reason)
 
 
-_OTHERS_CURATED_REMEDIATION: Final = (
-    "Other submissions of this project curated while these kept failing, so the failure "
-    'is likely particular to these submissions rather than an outage; each named '
-    "ticket's last_error is the failure it last hit. A submission the curator can never "
-    'judge may be withdrawn with cancel_ticket; until then it stays parked and retried.'
-)
+def _others_curated_remediation(reason: DeferReason) -> str:
+    match reason:
+        case DeferReason.ALL_ACCOUNTS_CAPPED:
+            return (
+                'Other submissions of this project reached a model verdict between these '
+                'failures, so an uncapped account served them and the cap is intermittent; '
+                'curation resumes by itself once an account cap resets. Each named '
+                "ticket's last_error is the failure it last hit."
+            )
+        case DeferReason.ACCOUNTS_AUTH_FAILED:
+            return (
+                'Other submissions of this project reached a model verdict between these '
+                'failures, so some account authenticated and the authentication failure is '
+                "intermittent; check the accounts' credentials. Each named ticket's "
+                'last_error is the failure it last hit.'
+            )
+        case DeferReason.ZERO_OUTPUT_BREAKER_OPEN:
+            return (
+                'Other submissions of this project reached a model verdict between these '
+                "failures, so the curator's zero-output breaker is opening intermittently; "
+                'it closes by itself after zero_output_breaker_cooldown_seconds, and the '
+                'hangs that open it fold into the curator_zero_output_hang record.'
+            )
+        case DeferReason.LLM_FAILED | DeferReason.CORPUS_FAILED | DeferReason.CURATOR_RAISED:
+            return (
+                'Other submissions of this project reached a model verdict while these kept '
+                'failing, so the failure is likely particular to these submissions rather '
+                "than an outage; each named ticket's last_error is the failure it last hit. "
+                'A submission the curator can never judge may be withdrawn with '
+                'cancel_ticket; until then it stays parked and retried.'
+            )
+        case _:
+            assert_never(reason)
 
 
 def backlog_remediation(reason: DeferReason, kind: BacklogKind) -> str:
     if kind is BacklogKind.OTHERS_CURATED:
-        return _OTHERS_CURATED_REMEDIATION
+        return _others_curated_remediation(reason)
     match reason:
         case DeferReason.ALL_ACCOUNTS_CAPPED:
             return (

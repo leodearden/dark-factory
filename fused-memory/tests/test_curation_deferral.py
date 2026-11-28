@@ -169,6 +169,17 @@ class TestBacklogKind:
         assert [kind.value for kind in BacklogKind] == ['nothing-curated', 'others-curated']
 
 
+_OTHERS_CURATED_OFFERS_CANCEL = {
+    DeferReason.ALL_ACCOUNTS_CAPPED: False,
+    DeferReason.ACCOUNTS_AUTH_FAILED: False,
+    DeferReason.LLM_FAILED: True,
+    DeferReason.CORPUS_FAILED: True,
+    DeferReason.ZERO_OUTPUT_BREAKER_OPEN: False,
+    DeferReason.CURATOR_RAISED: True,
+}
+_DEFERRALS_CARRYING_AN_ERROR = set(DeferReason) - {DeferReason.ZERO_OUTPUT_BREAKER_OPEN}
+
+
 class TestBacklogRemediation:
     @pytest.mark.parametrize('kind', list(BacklogKind))
     @pytest.mark.parametrize('reason', list(DeferReason))
@@ -178,14 +189,35 @@ class TestBacklogRemediation:
         assert isinstance(remediation, str)
         assert remediation
 
-    @pytest.mark.parametrize('reason', list(DeferReason))
-    def test_others_curated_points_at_last_error_and_cancel_ticket(self, reason):
+    @pytest.mark.parametrize(
+        'reason', [reason for reason in DeferReason if reason in _DEFERRALS_CARRYING_AN_ERROR],
+    )
+    def test_others_curated_points_at_last_error_where_the_deferral_carries_one(self, reason):
+        assert 'last_error' in backlog_remediation(reason, BacklogKind.OTHERS_CURATED)
+
+    @pytest.mark.parametrize(
+        ('reason', 'offers_cancel'),
+        list(_OTHERS_CURATED_OFFERS_CANCEL.items()),
+        ids=[
+            'capped-is-pool-wide',
+            'auth-failed-is-pool-wide',
+            'llm-failure-can-be-the-submissions',
+            'corpus-failure-can-be-the-submissions',
+            'breaker-is-curator-wide',
+            'curator-raised-can-be-the-submissions',
+        ],
+    )
+    def test_others_curated_offers_cancel_ticket_only_where_the_failure_can_be_the_submissions(
+        self, reason, offers_cancel,
+    ):
         remediation = backlog_remediation(reason, BacklogKind.OTHERS_CURATED)
 
-        assert 'cancel_ticket' in remediation
-        assert 'last_error' in remediation
+        assert ('cancel_ticket' in remediation) is offers_cancel
 
-    def test_corpus_failed_names_causes_as_possibilities_and_points_at_last_error(self):
+    def test_the_cancel_table_covers_every_reason(self):
+        assert set(_OTHERS_CURATED_OFFERS_CANCEL) == set(DeferReason)
+
+    def test_corpus_failed_points_at_last_error(self):
         remediation = backlog_remediation(DeferReason.CORPUS_FAILED, BacklogKind.NOTHING_CURATED)
 
         assert 'last_error' in remediation
