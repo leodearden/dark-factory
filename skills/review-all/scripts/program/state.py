@@ -780,6 +780,38 @@ class BatchFiles(NamedTuple):
 
 
 @dataclass(frozen=True)
+class SittingFiles:
+    """One sitting round's files: its writer seats' briefs and sections, the carried-over points,
+    the rendered document and its answer key."""
+
+    root: Path
+
+    @property
+    def carried(self) -> Path:
+        return self.root / 'carried.json'
+
+    @property
+    def document(self) -> Path:
+        return self.root / 'sitting.md'
+
+    @property
+    def answer_key(self) -> Path:
+        return self.root / 'answer-key.json'
+
+    def section(self, stream: str) -> Path:
+        return self.root / 'sections' / f'{_segment(stream, "stream")}.json'
+
+    def brief(self, stream: str) -> Path:
+        return self.root / 'briefs' / f'{_segment(stream, "stream")}.md'
+
+
+def _positive(number: int, what: str) -> int:
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise StateError(f'{what} {number!r} is not a positive integer')
+    return number
+
+
+@dataclass(frozen=True)
 class Home:
     """The run's working state home and every file and directory of its layout."""
 
@@ -830,6 +862,15 @@ class Home:
     ) -> Path:
         suffix = '' if checkpoint is None else f'.checkpoint-{checkpoint}'
         return self.root / 'handbacks' / f'{_pass_stem(stream, pass_, item)}{suffix}.md'
+
+    @property
+    def triage(self) -> Path:
+        return self.root / 'triage.json'
+
+    def sitting(self, wave: int, round_: int = 1) -> SittingFiles:
+        return SittingFiles(
+            self.root / 'sittings' / f'wave-{_positive(wave, "wave")}' / f'round-{_positive(round_, "round")}'
+        )
 
     def batch_files(self, number: int) -> BatchFiles:
         actions = self.root / 'actions'
