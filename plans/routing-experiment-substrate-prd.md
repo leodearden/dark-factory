@@ -72,7 +72,8 @@ imbalance table on an unchanged window and exits non-zero when the split is skew
   turn cap is 160, so arm 1 would change the affected subset's turns from 120 to 160, and its yaml
   will carry the effort experiment's own splits, task 10581); its yaml keeps the pre-experiment
   table. Reify restates the rule list and its scheduler is halted (2026-11-02 ruling). The
-  treated population is the five client/greenfield projects, about 2,000 implementer-reaching
+  treated population is four client/greenfield projects (solar-challenge-platform, scoping-intake,
+  solar-challenge, stream-touch) (Leo, 2026-11-28, esc-11934-1: know-live dropped, idle 30 days), about 2,000 implementer-reaching
   tasks per month between them, so roughly 500 per arm per fortnight; the affected subset (plans
   with exactly 3 modules and fewer than 12 steps) is unknown until α records `plan_modules`,
   which is why the sample target is set on the affected subset and the gate is dated at 28 days
@@ -226,7 +227,8 @@ that already name the fast path (`skills/prd/references/decompose-mode.md`, `ski
    arm's only home.
 7. **Pre-registration lives in the task texts (γ, η), not only in the PRD**, so the gate's
    escalation text carries the stop rule the ruling is made against.
-8. **Treated population for experiment 1 is the five client/greenfield projects**; dark-factory
+8. **Treated population for experiment 1 is four client/greenfield projects**: solar-challenge-platform,
+   scoping-intake, solar-challenge and stream-touch (Leo, 2026-11-28, esc-11934-1: know-live dropped, idle 30 days). Dark-factory
    and reify are both left out (amendment 2026-11-17, task 8375).
 9. **Out of scope and deliberately so:** any architect model or effort change, the model
    registry, fable on the ladder, a tier change for any role other than the implementer and
