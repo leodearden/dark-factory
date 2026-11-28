@@ -1218,16 +1218,16 @@ def _runs_messages(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
 async def _first_line(fifo: Path) -> bytes:
     """The first line a child writes to *fifo*; the write end held here keeps EOF away until it does."""
     reader = asyncio.StreamReader()
-    pipe = open(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0)  # noqa: SIM115
-    held = os.open(fifo, os.O_WRONLY)
-    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
-        lambda: asyncio.StreamReaderProtocol(reader), pipe,
-    )
-    try:
-        return await reader.readline()
-    finally:
-        transport.close()
-        os.close(held)
+    with open(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as pipe:
+        held = os.open(fifo, os.O_WRONLY)
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), pipe,
+        )
+        try:
+            return await reader.readline()
+        finally:
+            transport.close()
+            os.close(held)
 
 
 class TestLaneRunBound:
