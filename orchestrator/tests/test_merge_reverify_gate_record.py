@@ -91,6 +91,7 @@ def _decision(
     history_leg_command: str | None = None,
     docs_gate: NarrowGateDecision | None = None,
     docs_miss: GateMiss | None = None,
+    docs_replaced: ReverifyGateReason | None = None,
     task_id: str = 't-5064',
 ) -> ReverifyGateDecision:
     return ReverifyGateDecision(
@@ -100,17 +101,25 @@ def _decision(
         rebased_from=_SHAS['rebased_from'],
         rebased_onto=_SHAS['rebased_onto'],
         overlap=overlap, blockers=blockers, history_leg_command=history_leg_command,
-        docs_gate=docs_gate, docs_miss=docs_miss,
+        docs_gate=docs_gate, docs_miss=docs_miss, docs_replaced=docs_replaced,
     )
+
+
+_BLOCKERS = ('whole-tree merge gate (merge_verify_breadth=full)',)
+
+
+def _replacing_disjoint_untrusted(reason: ReverifyGateReason) -> dict[str, Any]:
+    """The replaced-arm facts a docs_delta *reason* needs to be consistent, else none."""
+    if reason is not ReverifyGateReason.docs_delta:
+        return {}
+    return {'docs_replaced': ReverifyGateReason.disjoint_untrusted, 'blockers': _BLOCKERS}
 
 
 _CONSISTENT_DECISIONS = {
     ReverifyGateReason.same_tree: _decision(ReverifyGateReason.same_tree),
     ReverifyGateReason.disjoint: _decision(ReverifyGateReason.disjoint),
     ReverifyGateReason.disjoint_untrusted: _decision(
-        ReverifyGateReason.disjoint_untrusted,
-        blockers=('whole-tree merge gate (merge_verify_breadth=full)',),
-        docs_miss=_DOCS_MISS,
+        ReverifyGateReason.disjoint_untrusted, blockers=_BLOCKERS, docs_miss=_DOCS_MISS,
     ),
     ReverifyGateReason.overlap: _decision(
         ReverifyGateReason.overlap, overlap=('x.txt',), docs_miss=_DOCS_MISS,
@@ -119,7 +128,10 @@ _CONSISTENT_DECISIONS = {
     ReverifyGateReason.same_tree_history_leg: _decision(
         ReverifyGateReason.same_tree_history_leg, history_leg_command=_LEG,
     ),
-    ReverifyGateReason.docs_delta: _decision(ReverifyGateReason.docs_delta, docs_gate=_docs_gate()),
+    ReverifyGateReason.docs_delta: _decision(
+        ReverifyGateReason.docs_delta, docs_gate=_docs_gate(),
+        docs_replaced=ReverifyGateReason.overlap, overlap=('docs/n.md',),
+    ),
 }
 
 _SKIPS = {ReverifyGateReason.same_tree, ReverifyGateReason.disjoint}
@@ -160,11 +172,15 @@ class TestReverifyGateDecisionRecord:
                 {'reason': str(MissReason.NOT_ALLOWLISTED), 'path': 'x.py'}
                 if reason in _DOCS_FALLBACKS else None
             ),
+            'docs_replaced': 'overlap' if docs_delta else None,
         }
 
     def test_recorded_docs_paths_are_bounded_and_say_so(self) -> None:
         paths = tuple(f'docs/f{n:02d}.md' for n in range(MAX_RECORDED_OVERLAP_PATHS + 2))
-        decision = _decision(ReverifyGateReason.docs_delta, docs_gate=_docs_gate(paths))
+        decision = _decision(
+            ReverifyGateReason.docs_delta, docs_gate=_docs_gate(paths),
+            **_replacing_disjoint_untrusted(ReverifyGateReason.docs_delta),
+        )
 
         data = decision.event_data()
 
@@ -251,13 +267,63 @@ class TestReverifyGateDecisionRecord:
         self, reason: ReverifyGateReason, docs_gate: NarrowGateDecision | None, docs_miss: GateMiss | None,
     ) -> None:
         with pytest.raises(ValueError) as refused:
-            _decision(reason, docs_gate=docs_gate, docs_miss=docs_miss, task_id='t-refused')
+            _decision(
+                reason, docs_gate=docs_gate, docs_miss=docs_miss, task_id='t-refused',
+                **_replacing_disjoint_untrusted(reason),
+            )
 
         message = str(refused.value)
         for fact in (
             't-refused', str(reason), f'docs_gate={_docs_gate_label(docs_gate)!r}', f'docs_miss={docs_miss!r}',
         ):
             assert fact in message, message
+
+    @pytest.mark.parametrize(
+        ('docs_replaced', 'overlap', 'blockers'),
+        [
+            pytest.param(None, (), (), id='nothing-replaced'),
+            pytest.param(ReverifyGateReason.overlap_unknown, (), (), id='an-unknown-overlap-replaced'),
+            pytest.param(ReverifyGateReason.same_tree, (), (), id='a-skip-replaced'),
+            pytest.param(ReverifyGateReason.overlap, (), (), id='an-overlap-without-its-paths'),
+            pytest.param(ReverifyGateReason.disjoint_untrusted, (), (), id='untrusted-without-its-blockers'),
+            pytest.param(
+                ReverifyGateReason.disjoint_untrusted, ('docs/n.md',), _BLOCKERS,
+                id='untrusted-with-overlap-paths',
+            ),
+        ],
+    )
+    def test_a_docs_delta_names_the_full_gate_arm_it_replaced_with_that_arms_facts(
+        self, docs_replaced: ReverifyGateReason | None, overlap: tuple[str, ...], blockers: tuple[str, ...],
+    ) -> None:
+        with pytest.raises(ValueError) as refused:
+            _decision(
+                ReverifyGateReason.docs_delta, docs_gate=_docs_gate(), docs_replaced=docs_replaced,
+                overlap=overlap, blockers=blockers, task_id='t-refused',
+            )
+
+        message = str(refused.value)
+        replaced = None if docs_replaced is None else str(docs_replaced)
+        for fact in ('t-refused', f'docs_replaced={replaced!r}', repr(overlap), repr(blockers)):
+            assert fact in message, message
+
+    @pytest.mark.parametrize('reason', sorted(set(ReverifyGateReason) - {ReverifyGateReason.docs_delta}), ids=str)
+    def test_only_a_docs_delta_names_a_replaced_arm(self, reason: ReverifyGateReason) -> None:
+        consistent = _CONSISTENT_DECISIONS[reason]
+
+        with pytest.raises(ValueError, match="docs_replaced='overlap'"):
+            dataclasses.replace(consistent, docs_replaced=ReverifyGateReason.overlap)
+
+    def test_a_docs_delta_that_replaced_untrusted_disjointness_records_its_blockers(self) -> None:
+        decision = _decision(
+            ReverifyGateReason.docs_delta, docs_gate=_docs_gate(),
+            **_replacing_disjoint_untrusted(ReverifyGateReason.docs_delta),
+        )
+
+        data = decision.event_data()
+
+        assert (data['docs_replaced'], data['blockers'], data['overlap']) == (
+            'disjoint_untrusted', list(_BLOCKERS), [],
+        )
 
     @pytest.mark.parametrize('reason', sorted(set(ReverifyGateReason) - _SKIPS), ids=str)
     def test_a_passing_verify_clears_as_its_reason_names(self, reason: ReverifyGateReason) -> None:
@@ -609,6 +675,7 @@ class TestReverifyGateRecordsItsDecision:
             'docs_paths_total': 0,
             'docs_commands': None,
             'docs_miss': {'reason': str(MissReason.DISABLED), 'path': None},
+            'docs_replaced': None,
         }]
         [verify] = scene.verify_rows(rebased.rebased_sha)
         assert verify['passed'] is True

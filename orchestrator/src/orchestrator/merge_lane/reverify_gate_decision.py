@@ -99,7 +99,8 @@ _INLINE_VERIFY_CLEARANCE: Mapping[ReverifyGateReason, GateClearance] = {
     ReverifyGateReason.same_tree_history_leg: GateClearance.history_leg,
     ReverifyGateReason.docs_delta: GateClearance.docs_delta,
 }
-_DOCS_MISS_REASONS = frozenset({ReverifyGateReason.overlap, ReverifyGateReason.disjoint_untrusted})
+_DOCS_ARM_REPLACES = frozenset({ReverifyGateReason.overlap, ReverifyGateReason.disjoint_untrusted})
+"""The full-gate reasons the docs arm may replace, and so the only ones that may record its miss."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -115,30 +116,36 @@ class ReverifyGateDecision:
     history_leg_command: str | None = None
     docs_gate: NarrowGateDecision | None = None
     docs_miss: GateMiss | None = None
+    docs_replaced: ReverifyGateReason | None = None
+    """The full-gate reason a ``docs_delta`` decision replaced; its overlap paths or blockers stay recorded."""
 
     def __post_init__(self) -> None:
-        overlap_fits = bool(self.overlap) == (self.reason is ReverifyGateReason.overlap)
-        blockers_fit = bool(self.blockers) == (
-            self.reason is ReverifyGateReason.disjoint_untrusted
-        )
+        docs_delta = self.reason is ReverifyGateReason.docs_delta
+        arm = self.docs_replaced if docs_delta else self.reason
+        overlap_fits = bool(self.overlap) == (arm is ReverifyGateReason.overlap)
+        blockers_fit = bool(self.blockers) == (arm is ReverifyGateReason.disjoint_untrusted)
         leg = self.history_leg_command
         leg_fits = (leg is not None) == (
             self.reason is ReverifyGateReason.same_tree_history_leg
         ) and (leg is None or bool(leg.strip()))
-        docs_gate = None if self.docs_gate is None else self.docs_gate.resolution.value
-        docs_gate_fits = (docs_gate is not None) == (
-            self.reason is ReverifyGateReason.docs_delta
-        ) and docs_gate in (None, MergeGateResolution.DOCS.value)
-        docs_miss_fits = self.docs_miss is None or self.reason in _DOCS_MISS_REASONS
-        if not (overlap_fits and blockers_fit and leg_fits and docs_gate_fits and docs_miss_fits):
+        docs_gate = None if self.docs_gate is None else self.docs_gate.resolution
+        docs_gate_fits = (docs_gate is MergeGateResolution.DOCS) if docs_delta else docs_gate is None
+        replaced_fits = (self.docs_replaced in _DOCS_ARM_REPLACES) if docs_delta else self.docs_replaced is None
+        docs_miss_fits = self.docs_miss is None or self.reason in _DOCS_ARM_REPLACES
+        if not (
+            overlap_fits and blockers_fit and leg_fits and docs_gate_fits and replaced_fits and docs_miss_fits
+        ):
             raise ValueError(
                 f'ReverifyGateDecision for task {self.task_id}: reason {self.reason} '
                 f'requires overlap paths exactly for overlap, blockers exactly for '
-                f'disjoint_untrusted, a non-blank history leg command exactly for '
-                f'same_tree_history_leg, a docs_gate docs decision exactly for docs_delta '
-                f'and a docs_miss only for overlap or disjoint_untrusted; got '
+                f'disjoint_untrusted (or a docs_delta that replaced it), a non-blank history leg '
+                f'command exactly for same_tree_history_leg, a docs_gate docs decision and a '
+                f'docs_replaced overlap or disjoint_untrusted exactly for docs_delta, and a '
+                f'docs_miss only for overlap or disjoint_untrusted; got '
                 f'overlap={self.overlap!r}, blockers={self.blockers!r}, '
-                f'history_leg_command={leg!r}, docs_gate={docs_gate!r}, '
+                f'history_leg_command={leg!r}, '
+                f'docs_gate={None if docs_gate is None else docs_gate.value!r}, '
+                f'docs_replaced={None if self.docs_replaced is None else str(self.docs_replaced)!r}, '
                 f'docs_miss={self.docs_miss!r}'
             )
 
@@ -171,6 +178,7 @@ class ReverifyGateDecision:
             'docs_miss': None if self.docs_miss is None else {
                 'reason': str(self.docs_miss.reason), 'path': self.docs_miss.path,
             },
+            'docs_replaced': None if self.docs_replaced is None else str(self.docs_replaced),
         }
 
 

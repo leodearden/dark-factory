@@ -217,11 +217,13 @@ class TestTheDocsClassArmRunsTheDocsChecksInline:
         assert decision.changed_paths == ('docs/n.md',) and decision.plan is not None
         row = scene.gate_row()
         assert {key: row[key] for key in (
-            'reason', 'reverify', 'full_gate', 'docs_paths', 'docs_commands', 'docs_miss',
+            'reason', 'reverify', 'full_gate', 'docs_paths', 'docs_commands', 'docs_miss', 'docs_replaced',
         )} == {
             'reason': 'docs_delta', 'reverify': True, 'full_gate': False, 'docs_paths': ['docs/n.md'],
             'docs_commands': list(planned_commands(decision.plan)), 'docs_miss': None,
+            'docs_replaced': 'disjoint_untrusted',
         }
+        assert row['blockers'], row
         [resolution] = scene.rows(EventType.merge_gate_resolution)
         assert (resolution['decided'], resolution['merge_sha']) == ('docs_gate', rebased.rebased_sha)
         assert isinstance(resolution['duration_ms'], int) and resolution['duration_ms'] >= 0
@@ -253,7 +255,8 @@ class TestTheDocsClassArmRunsTheDocsChecksInline:
             cleared = await scene.gate(rebased)
 
         assert cleared is GateClearance.docs_delta, cleared
-        assert scene.gate_row()['overlap'] == []
+        row = scene.gate_row()
+        assert (row['reason'], row['docs_replaced'], row['overlap']) == ('docs_delta', 'overlap', ['docs/a.md'])
         assert _the_docs_check(scene).changed_paths == ('docs/a.md',)
 
 

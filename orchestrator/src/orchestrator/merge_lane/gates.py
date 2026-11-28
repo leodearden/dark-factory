@@ -3629,7 +3629,8 @@ async def _docs_class_or_full_gate(
     """*full_gate*, unless the rebased tree at *merge_wt* differs from the verified tree only by a docs-class main delta.
 
     Then only the docs checks run (``ReverifyGateReason.docs_delta``, task 6661,
-    docs/narrow-merge-gate.md); otherwise *full_gate* stands, recording why the docs arm missed.
+    docs/narrow-merge-gate.md), and the decision still names the arm it replaced, with that
+    arm's overlap paths or blockers; otherwise *full_gate* stands, recording why the docs arm missed.
     """
     docs_gate = await rebase_docs_gate_decision(
         merge_wt, config,
@@ -3641,7 +3642,7 @@ async def _docs_class_or_full_gate(
     if docs_gate.resolution is not MergeGateResolution.DOCS:
         return dataclasses.replace(full_gate, docs_miss=docs_gate.miss)
     return dataclasses.replace(
-        full_gate, reason=ReverifyGateReason.docs_delta, overlap=(), blockers=(), docs_gate=docs_gate,
+        full_gate, reason=ReverifyGateReason.docs_delta, docs_gate=docs_gate, docs_replaced=full_gate.reason,
     )
 
 
