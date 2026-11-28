@@ -64,7 +64,7 @@ class TicketStatus(StrEnum):
 
 OPEN_TICKET_STATUSES: Final = frozenset({TicketStatus.PENDING, TicketStatus.AWAITING_CURATION})
 TERMINAL_TICKET_STATUSES: Final = frozenset(TicketStatus) - OPEN_TICKET_STATUSES
-CURATOR_VERDICT_STATUSES: Final = (TicketStatus.CREATED, TicketStatus.COMBINED)
+TASK_LANDED_STATUSES: Final = (TicketStatus.CREATED, TicketStatus.COMBINED)
 
 
 class ResolveReason(StrEnum):
@@ -92,7 +92,7 @@ class CurationBacklog:
     """One project's parked tickets of one reason and kind (see :meth:`TicketStore.summarise_awaiting_curation`).
 
     ``curated_meanwhile`` counts the distinct other tickets of the project that
-    reached a curator verdict while some member kept failing.
+    resolved where a model verdict put them while some member kept failing.
     """
 
     project_id: str
@@ -163,7 +163,8 @@ CREATE TABLE IF NOT EXISTS tickets (
     last_defer_error TEXT,
     reason_attempts INTEGER NOT NULL DEFAULT 0,
     reason_first_deferred_at TEXT,
-    last_deferred_at TEXT
+    last_deferred_at TEXT,
+    model_verdict INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -189,17 +190,18 @@ CREATE INDEX IF NOT EXISTS ix_tickets_status_next_attempt
 # its cost bounded by the window rather than by the unpruned table.
 DEDUP_HEALTH_SQL = f"""
 SELECT status, reason, created_at, resolved_at FROM tickets
-WHERE project_id = ? AND status IN ({', '.join('?' * len(CURATOR_VERDICT_STATUSES))})
+WHERE project_id = ? AND status IN ({', '.join('?' * len(TASK_LANDED_STATUSES))})
   AND resolved_at IS NOT NULL AND resolved_at >= ?
 """
 
-# A ticket ``other`` reached a curator verdict while parked ticket ``parked``
-# kept failing: strictly between the first and the latest deferral of its
-# current reason streak. A legacy row's NULL window matches nothing.
-_VERDICT_PARAMS: Final = {f'verdict_{i}': status for i, status in enumerate(CURATOR_VERDICT_STATUSES)}
+# A ticket ``other`` resolved where a model verdict put it while parked ticket
+# ``parked`` kept failing: strictly between the first and the latest deferral
+# of its current reason streak. A legacy row's NULL window matches nothing.
+_LANDED_PARAMS: Final = {f'landed_{i}': status for i, status in enumerate(TASK_LANDED_STATUSES)}
 _CURATED_WHILE_FAILING_SQL = f"""
     other.project_id = parked.project_id
-    AND other.status IN ({', '.join(f':{name}' for name in _VERDICT_PARAMS)})
+    AND other.status IN ({', '.join(f':{name}' for name in _LANDED_PARAMS)})
+    AND other.model_verdict = 1
     AND other.resolved_at > parked.reason_first_deferred_at
     AND other.resolved_at < parked.last_deferred_at
 """
@@ -225,7 +227,7 @@ _CLASSIFIED_PARKED_PARAMS: Final = {
     'parked': TicketStatus.AWAITING_CURATION,
     'others_curated': BacklogKind.OTHERS_CURATED,
     'nothing_curated': BacklogKind.NOTHING_CURATED,
-    **_VERDICT_PARAMS,
+    **_LANDED_PARAMS,
 }
 
 # Back-compat alias — third-party code (and old tests) imported SCHEMA_SQL
@@ -233,7 +235,7 @@ _CLASSIFIED_PARKED_PARAMS: Final = {
 SCHEMA_SQL = TABLE_SQL + INDEX_SQL
 
 
-_CURATION_RETRY_COLUMNS: Final = {
+_CURATION_COLUMNS: Final = {
     'attempts': 'INTEGER NOT NULL DEFAULT 0',
     'next_attempt_at': 'TEXT',
     'defer_reason': 'TEXT',
@@ -241,6 +243,7 @@ _CURATION_RETRY_COLUMNS: Final = {
     'reason_attempts': 'INTEGER NOT NULL DEFAULT 0',
     'reason_first_deferred_at': 'TEXT',
     'last_deferred_at': 'TEXT',
+    'model_verdict': 'INTEGER NOT NULL DEFAULT 0',
 }
 
 
@@ -329,7 +332,7 @@ class TicketStore:
         async with self._access.write() as db:
             await db.executescript(TABLE_SQL)
         await self._migrate_add_escalated_at()
-        await self._migrate_add_curation_retry_columns()
+        await self._migrate_add_curation_columns()
         async with self._access.write() as db:
             await db.executescript(INDEX_SQL)
         logger.info('TicketStore initialized at %s', self._db_path)
@@ -345,11 +348,11 @@ class TicketStore:
         if added:
             logger.info('TicketStore: migrated tickets table — added escalated_at column')
 
-    async def _migrate_add_curation_retry_columns(self) -> None:
+    async def _migrate_add_curation_columns(self) -> None:
         async with self._require_access().write() as db:
             added = [
                 column
-                for column, column_ddl in _CURATION_RETRY_COLUMNS.items()
+                for column, column_ddl in _CURATION_COLUMNS.items()
                 if await add_column_if_missing(db, 'tickets', column, column_ddl)
             ]
         if added:
@@ -399,25 +402,37 @@ class TicketStore:
         reason: str | None = None,
         result_json: str | None = None,
         from_statuses: tuple[str, ...] = (TicketStatus.PENDING,),
+        model_verdict: bool = False,
     ) -> bool:
         """Update the ticket to a terminal status.
 
         Only updates a row whose status is one of *from_statuses*; a
         double-resolve attempt returns ``False`` without clobbering the
-        existing terminal data.
+        existing terminal data. *model_verdict* records that the ticket landed
+        where a model verdict put it, so only a ``TASK_LANDED_STATUSES``
+        resolve may set it.
         """
         if not from_statuses:
             raise ValueError('mark_resolved needs at least one status to resolve from')
+        if model_verdict and status not in TASK_LANDED_STATUSES:
+            raise ValueError(
+                f'mark_resolved: model_verdict may be set only on a '
+                f'{"/".join(TASK_LANDED_STATUSES)} resolve, got ticket {ticket_id} '
+                f'model_verdict={model_verdict!r} status={str(status)!r}'
+            )
         now = datetime.now(UTC).isoformat()
         async with self._require_access().write() as db:
             cursor = await db.execute(
                 f"""
                 UPDATE tickets
                 SET status = ?, task_id = ?, reason = ?, result_json = ?, resolved_at = ?,
-                    next_attempt_at = NULL
+                    next_attempt_at = NULL, model_verdict = ?
                 WHERE ticket_id = ? AND status IN ({_placeholders(from_statuses)})
                 """,
-                (status, task_id, reason, result_json, now, ticket_id, *from_statuses),
+                (
+                    status, task_id, reason, result_json, now, int(model_verdict),
+                    ticket_id, *from_statuses,
+                ),
             )
             if cursor.rowcount == 0:
                 logger.warning(
@@ -517,8 +532,9 @@ class TicketStore:
         """Return the parked-ticket backlog per ``(project_id, defer_reason, kind)``, in that order.
 
         A parked ticket is :attr:`BacklogKind.OTHERS_CURATED` when some other
-        ticket of its project reached a verdict strictly inside its current
-        reason streak, and :attr:`BacklogKind.NOTHING_CURATED` otherwise.
+        ticket of its project resolved where a model verdict put it strictly
+        inside its current reason streak, and :attr:`BacklogKind.NOTHING_CURATED`
+        otherwise.
         """
         rows = await self._require_access().read_all(
             f"""
@@ -670,7 +686,7 @@ class TicketStore:
         """
         rows = await self._require_access().read_all(
             DEDUP_HEALTH_SQL,
-            (project_id, *CURATOR_VERDICT_STATUSES, since.isoformat()),
+            (project_id, *TASK_LANDED_STATUSES, since.isoformat()),
         )
         latencies = [
             (
