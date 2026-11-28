@@ -32,6 +32,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import ticket_janitor
 from fused_memory.middleware.curation_deferral import (
+    BacklogKind,
     CurationRetryPolicy,
     DeferReason,
     backlog_remediation,
@@ -1696,9 +1697,13 @@ class TestCurationBacklogEscalation:
         [corpus_record] = self._pending(tmp_path, DeferReason.CORPUS_FAILED)
         [capped_record] = self._pending(tmp_path, DeferReason.ALL_ACCOUNTS_CAPPED)
         assert corpus_record.severity == 'blocking'
-        assert backlog_remediation(DeferReason.CORPUS_FAILED) in corpus_record.suggested_action
-        assert backlog_remediation(DeferReason.ALL_ACCOUNTS_CAPPED) not in corpus_record.suggested_action
-        assert backlog_remediation(DeferReason.ALL_ACCOUNTS_CAPPED) in capped_record.suggested_action
+        nothing = BacklogKind.NOTHING_CURATED
+        assert backlog_remediation(DeferReason.CORPUS_FAILED, nothing) in corpus_record.suggested_action
+        assert (
+            backlog_remediation(DeferReason.ALL_ACCOUNTS_CAPPED, nothing)
+            not in corpus_record.suggested_action
+        )
+        assert backlog_remediation(DeferReason.ALL_ACCOUNTS_CAPPED, nothing) in capped_record.suggested_action
 
     @pytest.mark.asyncio
     async def test_a_possibly_transient_blocking_record_does_not_claim_it_never_clears(

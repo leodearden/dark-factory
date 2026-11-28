@@ -66,6 +66,7 @@ from shared.project_layout import escalation_queue_dir
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.middleware.curation_deferral import (
+    BacklogKind,
     DeferReason,
     backlog_remediation,
     backlog_severity,
@@ -128,7 +129,7 @@ def _curation_backlog_action(reason: DeferReason) -> str:
     return (
         'These submissions are parked and retried automatically on backoff until the '
         'curator reaches a verdict; nothing is lost and nothing should be re-submitted. '
-        f'{backlog_remediation(reason)}'
+        f'{backlog_remediation(reason, BacklogKind.NOTHING_CURATED)}'
     )
 
 
@@ -474,7 +475,7 @@ class TicketJanitor:
         key = (backlog.project_id, _CURATION_BACKLOG, backlog.defer_reason.value)
         if self._cooldown_blocks(key, now):
             return
-        severity = backlog_severity(backlog.defer_reason)
+        severity = backlog_severity(backlog.defer_reason, BacklogKind.NOTHING_CURATED)
         parked = await self._store.oldest_awaiting_curation(
             backlog.project_id,
             defer_reason=backlog.defer_reason,
