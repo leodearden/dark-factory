@@ -178,6 +178,7 @@ class Lane:
         await run_pass(
             LaneLeg.generic(command), worktree=self.deep, head=HEAD1, detect=detect, confirm=self.confirm,
             store=self.store, engine=self.engine, hooks=(self.hook,), probe_runner=probe_runner or self.probes,
+            run_bound=lambda: 3600.0,
         )
         lane_pass = self.store.current_pass(COMMAND)
         assert lane_pass is not None

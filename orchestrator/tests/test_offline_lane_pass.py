@@ -203,6 +203,7 @@ class Pass:
             hooks=hooks,
             probe_runner=probe_runner,
             stopping=stopping,
+            run_bound=lambda: 3600.0,
         )
 
     def observed(self) -> PassObservation:

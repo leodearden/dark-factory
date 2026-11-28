@@ -856,6 +856,10 @@ def store(tmp_path: Path) -> RunRecordStore:
     return RunRecordStore(tmp_path / 'records', clock=_clock_every(SPACING))
 
 
+def _unreached_bound() -> float:
+    return 3600.0
+
+
 @pytest.fixture
 def pytest_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('PATH', env_resolving_running_interpreter(os.environ)['PATH'])
@@ -863,7 +867,7 @@ def pytest_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def _detect(store: RunRecordStore, cmd: LaneCommand, project: Path) -> RunRecord:
     store.allocate_pass(cmd.name, Leg.GENERIC, HEAD)
-    await command_runner(store)(cmd, project, HEAD)
+    await command_runner(store, _unreached_bound)(cmd, project, HEAD)
     detect = store.last_record(cmd.name, Phase.DETECT)
     assert detect is not None
     return detect
@@ -872,7 +876,7 @@ async def _detect(store: RunRecordStore, cmd: LaneCommand, project: Path) -> Run
 async def _confirm(
     store: RunRecordStore, cmd: LaneCommand, project: Path, detect: RunRecord,
 ) -> Confirmed | Unconfirmable:
-    runner = confirm_runner(store, require_current_pass(store, cmd.name))
+    runner = confirm_runner(store, require_current_pass(store, cmd.name), _unreached_bound)
     return await confirm(ConfirmTarget.generic(cmd, project), detect, runner)
 
 
@@ -1104,15 +1108,35 @@ class TestRealPytestLegacyLegs:
     ) -> None:
         _numeric_stub(tmp_path, confirm_exit=confirm_exit, printed=printed)
         lane_pass = store.allocate_pass(LEGACY_NUMERIC_COMMAND, Leg.NUMERIC, HEAD)
-        await suite_runner(store)(tmp_path, HEAD, 4)
+        await suite_runner(store, _unreached_bound)(tmp_path, HEAD, 4)
 
         outcome = await confirm(
             ConfirmTarget.numeric(tmp_path),
             store.last_record(LEGACY_NUMERIC_COMMAND, Phase.DETECT),
-            confirm_runner(store, lane_pass),
+            confirm_runner(store, lane_pass, _unreached_bound),
         )
 
         assert outcome == expected
+
+    @pytest.mark.asyncio
+    async def test_a_numeric_confirm_past_the_bound_is_unconfirmable_timed_out(
+        self, tmp_path: Path, store: RunRecordStore,
+    ) -> None:
+        write_script(
+            tmp_path, RUN_OFFLINE_DEEP_SCRIPT, 'case "$*" in\n  *--confirm-failed*) sleep 600 ;;\nesac\nexit 1\n',
+        )
+        lane_pass = store.allocate_pass(LEGACY_NUMERIC_COMMAND, Leg.NUMERIC, HEAD)
+        await suite_runner(store, _unreached_bound)(tmp_path, HEAD, 4)
+
+        outcome = await confirm(
+            ConfirmTarget.numeric(tmp_path),
+            store.last_record(LEGACY_NUMERIC_COMMAND, Phase.DETECT),
+            confirm_runner(store, lane_pass, lambda: 0.5),
+        )
+
+        record = _confirm_record(store, LEGACY_NUMERIC_COMMAND)
+        assert record.ended_by == EndedBy.TIMEOUT
+        assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_TIMED_OUT, str(record.returncode))
 
     @pytest.mark.asyncio
     async def test_22_an_infra_confirm_crashing_with_no_failing_line_is_unconfirmable(
@@ -1120,13 +1144,13 @@ class TestRealPytestLegacyLegs:
     ) -> None:
         write_script(tmp_path, RUN_ALL_INFRA_SCRIPT, "echo '  RESULT: FAIL (test_x.sh)'\nexit 1\n")
         lane_pass = store.allocate_pass(LEGACY_INFRA_COMMAND, Leg.INFRA, HEAD)
-        await infra_runner(store)(tmp_path, HEAD, 1)
+        await infra_runner(store, _unreached_bound)(tmp_path, HEAD, 1)
         write_script(tmp_path, RUN_ALL_INFRA_SCRIPT, "echo 'run_all.sh: lost the host lock'\nexit 2\n")
 
         outcome = await confirm(
             ConfirmTarget.infra(tmp_path),
             store.last_record(LEGACY_INFRA_COMMAND, Phase.DETECT),
-            confirm_runner(store, lane_pass),
+            confirm_runner(store, lane_pass, _unreached_bound),
         )
 
         assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_EXITED_NONZERO_NAMING_NO_TEST, '2')

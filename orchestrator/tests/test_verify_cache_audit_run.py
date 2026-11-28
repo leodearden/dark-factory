@@ -153,6 +153,7 @@ async def _lane_record(tmp_path: Path, report: str) -> RunRecord:
     launched = await launch(
         ['sh', '-c', f'cat {report_path}; exit 1'], cwd=tmp_path, env={'PATH': '/usr/bin:/bin'},
         store=store, lane_pass=lane_pass, phase=Phase.DETECT, output_format=OutputFormat.PYTEST,
+        timeout_secs=60.0,
     )
     return launched.record
 

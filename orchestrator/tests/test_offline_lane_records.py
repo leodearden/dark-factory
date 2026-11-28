@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from shared.proc_group import scan_process_groups_under_path
 from test_offline_lane import _child_writing, _make_config, _make_git_ops, _make_worker
 
 from orchestrator.config import LaneCommand
@@ -45,6 +46,8 @@ from orchestrator.offline_lane_records import (
 from orchestrator.offline_lane_runs import (
     RUN_ALL_INFRA_SCRIPT,
     RUN_OFFLINE_DEEP_SCRIPT,
+    OutputFormat,
+    launch,
     require_current_pass,
 )
 
@@ -1198,3 +1201,117 @@ class TestLaneRetention:
         assert any(
             r.levelno == logging.WARNING and str(sibling) in r.getMessage() for r in caplog.records
         )
+
+
+_RUNS_LOGGER = 'orchestrator.offline_lane_runs'
+
+
+def _lane_processes(tmp_path: Path) -> set[int]:
+    """Process groups with a process still under the lane worktree, other than this test's own."""
+    return scan_process_groups_under_path(tmp_path / 'wt', exclude_pgids=frozenset({os.getpgrp()}))
+
+
+def _runs_messages(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == _RUNS_LOGGER]
+
+
+async def _first_line(fifo: Path) -> bytes:
+    """The first line a child writes to *fifo*; the write end held here keeps EOF away until it does."""
+    reader = asyncio.StreamReader()
+    pipe = open(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0)  # noqa: SIM115
+    held = os.open(fifo, os.O_WRONLY)
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), pipe,
+    )
+    try:
+        return await reader.readline()
+    finally:
+        transport.close()
+        os.close(held)
+
+
+class TestLaneRunBound:
+    """Every lane run is cut off at ``git.offline_lane_run_timeout_secs``, recorded, and the pass moves on."""
+
+    @pytest.mark.asyncio
+    async def test_a_run_past_the_bound_is_killed_recorded_and_the_next_leg_runs(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        worker = _lane_worker(
+            tmp_path,
+            offline_lane_commands=[
+                LaneCommand(name='hung', command='sleep 600 & wait', cwd='.'),
+                LaneCommand(name='next', command="printf '=== 1 passed in 0.01s ===\\n'", cwd='.'),
+            ],
+        )
+        worker.config.git.offline_lane_run_timeout_secs = 0.5
+
+        with caplog.at_level(logging.INFO, logger=_LANE_LOGGERS):
+            await _drive_one_pass(worker, 'next', Phase.DETECT)
+
+        record = _current_pass_record(worker, 'hung')
+        detect = record.detect
+        assert detect is not None
+        assert detect.ended_by == EndedBy.TIMEOUT
+        assert detect.returncode < 0
+        assert detect.session_complete is False
+        assert record.confirm is None
+        assert record.outcome == {
+            'arm': 'unconfirmable', 'reason': 'detect_timed_out', 'detail': str(detect.returncode),
+        }
+        assert _lane_processes(tmp_path) == set()
+        assert worker.records.last_record('next', Phase.DETECT) is not None
+        (warning,) = [
+            r.getMessage() for r in _runs_messages(caplog)
+            if r.levelno == logging.WARNING and r.getMessage().startswith('offline-lane: hung detect run')
+        ]
+        assert HEAD[:12] in warning
+        assert 'timed out after 0.5s' in warning
+        assert ['ended_by=timeout' in line for line in _sub_run_logs(caplog, 'hung')] == [True]
+
+    @pytest.mark.asyncio
+    async def test_a_run_under_the_bound_is_unchanged(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        worker = _generic_worker(tmp_path, "printf 'FAILED tests/test_q.py::test_a - boom\\n'; exit 1")
+        worker.config.git.offline_lane_run_timeout_secs = 300.0
+
+        with caplog.at_level(logging.INFO, logger=_LANE_LOGGERS):
+            await _drive_one_pass(worker, _LANE_COMMAND, Phase.CONFIRM)
+
+        record = _current_pass_record(worker)
+        assert record.detect is not None
+        assert record.detect.ended_by == EndedBy.EXIT
+        assert record.detect.returncode == 1
+        assert [failure.node for failure in record.detect.failures] == ['tests/test_q.py::test_a']
+        assert record.confirm is not None
+        assert record.confirm.ended_by == EndedBy.EXIT
+        assert not any('timed out' in r.getMessage() for r in _runs_messages(caplog))
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_run_takes_its_process_group_down(self, tmp_path: Path) -> None:
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        fifo = tmp_path / 'up.fifo'
+        os.mkfifo(fifo)
+        store = RunRecordStore(tmp_path / 'records')
+        lane_pass = store.allocate_pass(_LANE_COMMAND, Leg.GENERIC, HEAD)
+        ready = asyncio.ensure_future(_first_line(fifo))
+        run = asyncio.ensure_future(launch(
+            ['sh', '-c', f'sleep 600 & echo up > {shlex.quote(str(fifo))}; wait'],
+            cwd=worktree,
+            env={'PATH': '/usr/bin:/bin'},
+            store=store,
+            lane_pass=lane_pass,
+            phase=Phase.DETECT,
+            output_format=OutputFormat.OPAQUE,
+            timeout_secs=600.0,
+        ))
+
+        await asyncio.wait({ready, run}, return_when=asyncio.FIRST_COMPLETED)
+        assert ready.done(), f'the launch ended before its child was up: {run}'
+        run.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        assert _lane_processes(tmp_path) == set()
