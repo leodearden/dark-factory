@@ -4,8 +4,8 @@
 The one home of the triage record (``state.Home.triage``), of the rule each of
 its rows obeys, and of the sitting scope every sitting script reads: a wave's
 pending questions classed human, or not triaged at all, go to the human; the
-rest are the lead's to rule. The record is checked when a draft is recorded and
-again on every read.
+rest are the lead's to rule. The record with a draft merged in is checked before
+it is written, and the record is checked on every read.
 """
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ class Exit(enum.IntEnum):
 _EXIT_MEANINGS: Mapping[Exit, str] = types.MappingProxyType({
     Exit.RECORDED: 'recorded (with --check: would record)',
     Exit.REFUSED: 'refused, nothing written',
-    Exit.COULD_NOT_RUN: 'could not run (usage, run home, or a triage record in a refused shape)',
+    Exit.COULD_NOT_RUN: 'could not run (usage, run home, or a triage record that is not a rows object)',
 })
 
 
@@ -72,10 +72,15 @@ _RULED_BY_LEAD = frozenset({TriageClass.LEAD, TriageClass.DUPLICATE})
 Recorded = Mapping[state.ItemRef, questions.RecordedQuestion]
 
 
-def _where(raw: Any, index: int) -> str:
+def _ref_of(raw: Any) -> state.ItemRef | None:
     if isinstance(raw, Mapping) and isinstance(raw.get('stream'), str) and isinstance(raw.get('id'), str):
-        return f'{raw["stream"]}:{raw["id"]}'
-    return f'rows[{index}]'
+        return state.ItemRef(raw['stream'], raw['id'])
+    return None
+
+
+def _where(raw: Any, index: int) -> str:
+    ref = _ref_of(raw)
+    return f'rows[{index}]' if ref is None else str(ref)
 
 
 def _shape_violations(raw: Any, where: str) -> list[str]:
@@ -176,22 +181,28 @@ def _rows_of(data: Any) -> Sequence[Any] | None:
     return None
 
 
-def read(home: state.Home, recorded: Recorded, rulings: Sequence[Mapping[str, Any]]) -> Mapping[state.ItemRef, TriageRow]:
-    """The home's triage record by ref; empty when absent. A record in a refused shape is a StateError."""
+def _record_rows(home: state.Home) -> Sequence[Any]:
+    """The raw rows of the home's triage record, unchecked; none when absent."""
     path = home.triage
     try:
         text = path.read_text(encoding='utf-8')
     except FileNotFoundError:
-        return types.MappingProxyType({})
+        return ()
     try:
         rows = _rows_of(json.loads(text))
     except ValueError as bad:
         raise state.StateError(f'{path} is not JSON: {bad}') from None
     if rows is None:
         raise state.StateError(f'{path} is not an object whose one key is a "rows" list')
+    return rows
+
+
+def read(home: state.Home, recorded: Recorded, rulings: Sequence[Mapping[str, Any]]) -> Mapping[state.ItemRef, TriageRow]:
+    """The home's triage record by ref; empty when absent. A record in a refused shape is a StateError."""
+    rows = _record_rows(home)
     violations = check_rows(rows, recorded, rulings)
     if violations:
-        raise state.StateError(f'{path}: ' + '; '.join(violations))
+        raise state.StateError(f'{home.triage}: ' + '; '.join(violations))
     return types.MappingProxyType({row.ref: row for row in map(_row, rows)})
 
 
@@ -204,11 +215,13 @@ class DraftRefused(state.StateError):
 def merged(snapshot: home_writer.Snapshot, home: state.Home, draft: Sequence[Any]) -> Mapping[state.ItemRef, TriageRow]:
     """The home's record with *draft*'s rows replacing theirs by ref, in recorded-question order."""
     recorded = questions.recorded_questions(snapshot.ledger)
-    existing = read(home, recorded, snapshot.rulings)
-    violations = check_rows(draft, recorded, snapshot.rulings)
+    draft_refs = {_ref_of(raw) for raw in draft} - {None}
+    kept = [raw for raw in _record_rows(home) if _ref_of(raw) not in draft_refs]
+    candidates = [*kept, *draft]
+    violations = check_rows(candidates, recorded, snapshot.rulings)
     if violations:
         raise DraftRefused(violations)
-    rows = {**existing, **{row.ref: row for row in map(_row, draft)}}
+    rows = {row.ref: row for row in map(_row, candidates)}
     return types.MappingProxyType({ref: rows[ref] for ref in recorded if ref in rows})
 
 
