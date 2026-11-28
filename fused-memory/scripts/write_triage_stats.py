@@ -139,18 +139,20 @@ def _draws(
     """One gather per resample over terms laid out stratum by stratum, *sizes* in name order.
 
     The draws depend only on the sizes, the resample count and the seed, and
-    one ``score_write_triage_reader.py::score_reader`` pass bootstraps many
-    figures over two layouts: every item, and the decided items its harm
-    figures cover.
+    one ``fused-memory/scripts/score_write_triage_reader.py::score_reader``
+    pass bootstraps many figures over two layouts: every item, and the
+    decided items its harm figures cover. Every pick is taken from one shared
+    tuple of indices, so the cached gathers share its int objects rather than
+    holding a fresh int per pick.
     """
-    flat_indices = tuple(range(sum(sizes)))
+    shared_indices = tuple(range(sum(sizes)))
     strata = list(zip(itertools.accumulate(sizes[:-1], initial=0), sizes, strict=True))
-    draws = random.Random(seed)
+    rng = random.Random(seed)
     gathers: list[Callable[[Sequence[float]], Sequence[float]]] = []
     for _ in range(resamples):
         picks = [
-            flat_indices[start + index]
-            for start, size in strata for index in draws.choices(range(size), k=size)
+            shared_indices[start + index]
+            for start, size in strata for index in rng.choices(range(size), k=size)
         ]
         gathers.append(
             operator.itemgetter(*picks) if len(picks) > 1
