@@ -48,8 +48,17 @@ from orchestrator.merge_lane.reverify_gate_decision import (
     emit_reverify_gate_decision,
 )
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
+from orchestrator.narrow_gate_class import (
+    GateClassification,
+    GateMiss,
+    MergeGateResolution,
+    MissReason,
+)
+from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
+from orchestrator.verify_cmd import parse_config_command
+from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 
 _SHAS = {
     'merge_sha': 'a' * 40,
@@ -60,6 +69,17 @@ _SHAS = {
 
 
 _LEG = 'pytest tests/ -m reads_git_history'
+_DOCS_MISS = GateMiss(MissReason.NOT_ALLOWLISTED, 'x.py')
+_DOCS_PLAN = VerifyPlan(runs=(
+    PlannedRun(
+        'pkg', parse_config_command('pytest pkg/tests/test_guard.py'), ScopeKind.FILE_SCOPED,
+        'pytest: whole-tree guard family', ('pkg/tests/test_guard.py',),
+    ),
+))
+
+
+def _docs_gate(changed_paths: tuple[str, ...] = ('docs/n.md',)) -> NarrowGateDecision:
+    return NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), _DOCS_PLAN, changed_paths)
 
 
 def _decision(
@@ -68,6 +88,8 @@ def _decision(
     overlap: tuple[str, ...] = (),
     blockers: tuple[str, ...] = (),
     history_leg_command: str | None = None,
+    docs_gate: NarrowGateDecision | None = None,
+    docs_miss: GateMiss | None = None,
     task_id: str = 't-5064',
 ) -> ReverifyGateDecision:
     return ReverifyGateDecision(
@@ -77,6 +99,7 @@ def _decision(
         rebased_from=_SHAS['rebased_from'],
         rebased_onto=_SHAS['rebased_onto'],
         overlap=overlap, blockers=blockers, history_leg_command=history_leg_command,
+        docs_gate=docs_gate, docs_miss=docs_miss,
     )
 
 
@@ -86,12 +109,16 @@ _CONSISTENT_DECISIONS = {
     ReverifyGateReason.disjoint_untrusted: _decision(
         ReverifyGateReason.disjoint_untrusted,
         blockers=('whole-tree merge gate (merge_verify_breadth=full)',),
+        docs_miss=_DOCS_MISS,
     ),
-    ReverifyGateReason.overlap: _decision(ReverifyGateReason.overlap, overlap=('x.txt',)),
+    ReverifyGateReason.overlap: _decision(
+        ReverifyGateReason.overlap, overlap=('x.txt',), docs_miss=_DOCS_MISS,
+    ),
     ReverifyGateReason.overlap_unknown: _decision(ReverifyGateReason.overlap_unknown),
     ReverifyGateReason.same_tree_history_leg: _decision(
         ReverifyGateReason.same_tree_history_leg, history_leg_command=_LEG,
     ),
+    ReverifyGateReason.docs_delta: _decision(ReverifyGateReason.docs_delta, docs_gate=_docs_gate()),
 }
 
 _SKIPS = {ReverifyGateReason.same_tree, ReverifyGateReason.disjoint}
@@ -100,6 +127,11 @@ _DISPATCHES = {
     ReverifyGateReason.overlap_unknown,
     ReverifyGateReason.disjoint_untrusted,
 }
+_DOCS_FALLBACKS = {ReverifyGateReason.overlap, ReverifyGateReason.disjoint_untrusted}
+
+
+def _docs_gate_label(docs_gate: NarrowGateDecision | None) -> str | None:
+    return None if docs_gate is None else docs_gate.resolution.value
 
 
 class TestReverifyGateDecisionRecord:
@@ -110,14 +142,33 @@ class TestReverifyGateDecisionRecord:
     def test_event_data_carries_the_decision(self, reason: ReverifyGateReason) -> None:
         decision = _CONSISTENT_DECISIONS[reason]
 
+        docs_delta = reason is ReverifyGateReason.docs_delta
+
         assert decision.event_data() == {
             'reason': str(reason),
             'reverify': reason not in _SKIPS,
+            'full_gate': reason in _DISPATCHES,
             **_SHAS,
             'overlap': list(decision.overlap),
             'overlap_total': len(decision.overlap),
             'blockers': list(decision.blockers),
+            'docs_paths': ['docs/n.md'] if docs_delta else [],
+            'docs_paths_total': 1 if docs_delta else 0,
+            'docs_commands': list(planned_commands(_DOCS_PLAN)) if docs_delta else None,
+            'docs_miss': (
+                {'reason': str(MissReason.NOT_ALLOWLISTED), 'path': 'x.py'}
+                if reason in _DOCS_FALLBACKS else None
+            ),
         }
+
+    def test_recorded_docs_paths_are_bounded_and_say_so(self) -> None:
+        paths = tuple(f'docs/f{n:02d}.md' for n in range(MAX_RECORDED_OVERLAP_PATHS + 2))
+        decision = _decision(ReverifyGateReason.docs_delta, docs_gate=_docs_gate(paths))
+
+        data = decision.event_data()
+
+        assert data['docs_paths'] == list(paths[:MAX_RECORDED_OVERLAP_PATHS])
+        assert data['docs_paths_total'] == len(paths)
 
     def test_recorded_overlap_is_bounded_and_says_so(self) -> None:
         paths = tuple(f'f{n:02d}.py' for n in range(MAX_RECORDED_OVERLAP_PATHS + 2))
@@ -175,6 +226,52 @@ class TestReverifyGateDecisionRecord:
         for fact in ('t-refused', str(reason), repr(history_leg_command)):
             assert fact in message, message
 
+    @pytest.mark.parametrize(
+        ('reason', 'docs_gate', 'docs_miss'),
+        [
+            pytest.param(
+                ReverifyGateReason.overlap_unknown, _docs_gate(), None, id='docs-gate-on-a-full-gate-reason',
+            ),
+            pytest.param(ReverifyGateReason.docs_delta, None, None, id='docs-delta-without-a-docs-gate'),
+            pytest.param(
+                ReverifyGateReason.docs_delta, NarrowGateDecision.full(_DOCS_MISS), None,
+                id='docs-delta-with-a-full-gate',
+            ),
+            pytest.param(ReverifyGateReason.same_tree, None, _DOCS_MISS, id='docs-miss-on-a-skip'),
+            pytest.param(
+                ReverifyGateReason.overlap_unknown, None, _DOCS_MISS, id='docs-miss-on-an-unknown-overlap',
+            ),
+            pytest.param(
+                ReverifyGateReason.docs_delta, _docs_gate(), _DOCS_MISS, id='docs-miss-on-a-docs-delta',
+            ),
+        ],
+    )
+    def test_only_a_docs_delta_carries_a_docs_gate_and_only_a_full_fallback_a_docs_miss(
+        self, reason: ReverifyGateReason, docs_gate: NarrowGateDecision | None, docs_miss: GateMiss | None,
+    ) -> None:
+        with pytest.raises(ValueError) as refused:
+            _decision(reason, docs_gate=docs_gate, docs_miss=docs_miss, task_id='t-refused')
+
+        message = str(refused.value)
+        for fact in (
+            't-refused', str(reason), f'docs_gate={_docs_gate_label(docs_gate)!r}', f'docs_miss={docs_miss!r}',
+        ):
+            assert fact in message, message
+
+    @pytest.mark.parametrize('reason', sorted(set(ReverifyGateReason) - _SKIPS), ids=str)
+    def test_a_passing_verify_clears_as_its_reason_names(self, reason: ReverifyGateReason) -> None:
+        expected = {
+            ReverifyGateReason.docs_delta: GateClearance.docs_delta,
+            ReverifyGateReason.same_tree_history_leg: GateClearance.history_leg,
+        }.get(reason, GateClearance.reverified)
+
+        assert reason.verified_clearance is expected
+
+    @pytest.mark.parametrize('reason', sorted(_SKIPS), ids=str)
+    def test_a_skip_runs_no_verify_so_has_no_verified_clearance(self, reason: ReverifyGateReason) -> None:
+        with pytest.raises(ValueError, match=str(reason)):
+            _ = reason.verified_clearance
+
     @pytest.mark.parametrize('reason', list(ReverifyGateReason), ids=str)
     def test_only_a_skip_yields_a_clearance(self, reason: ReverifyGateReason) -> None:
         expected = {
@@ -187,15 +284,13 @@ class TestReverifyGateDecisionRecord:
         assert _CONSISTENT_DECISIONS[reason].reverifies is reason.reverifies
 
     @pytest.mark.parametrize('reason', list(ReverifyGateReason), ids=str)
-    def test_a_decision_dispatches_exactly_when_it_reverifies_with_no_history_leg(
+    def test_a_decision_dispatches_exactly_when_its_reason_runs_the_full_gate(
         self, reason: ReverifyGateReason,
     ) -> None:
         decision = _CONSISTENT_DECISIONS[reason]
 
         assert decision.dispatches is (reason in _DISPATCHES)
-        assert decision.dispatches is (
-            decision.reverifies and decision.history_leg_command is None
-        )
+        assert decision.dispatches is reason.runs_full_gate
 
     @pytest.mark.parametrize('reason', sorted(set(ReverifyGateReason) - _DISPATCHES), ids=str)
     def test_a_dispatch_refuses_a_decision_that_does_not_dispatch_by_name(
