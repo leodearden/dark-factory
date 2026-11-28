@@ -36,6 +36,13 @@ class TestDefaults:
         assert config.narrow_merge_gate.enabled is False
         assert config.narrow_merge_gate.docs_paths == []
 
+    def test_the_docs_class_reverify_is_off(self) -> None:
+        assert NarrowMergeGateConfig().reverify_docs_delta is False
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_a_bare_orchestrator_config_carries_the_docs_class_reverify_off(self, tmp_path: Path) -> None:
+        assert OrchestratorConfig(project_root=tmp_path).narrow_merge_gate.reverify_docs_delta is False
+
 
 class TestInProjectYaml:
 
@@ -45,6 +52,13 @@ class TestInProjectYaml:
         gate = load_config(path).narrow_merge_gate
 
         assert (gate.enabled, gate.docs_paths) == (True, ['*.md', 'docs/**'])
+
+    def test_the_docs_class_reverify_loads_through(self, tmp_path: Path) -> None:
+        path = _project_yaml(tmp_path, {'enabled': True, 'reverify_docs_delta': True, 'docs_paths': ['docs/**']})
+
+        gate = load_config(path).narrow_merge_gate
+
+        assert (gate.enabled, gate.reverify_docs_delta, gate.docs_paths) == (True, True, ['docs/**'])
 
     def test_an_unknown_key_is_rejected(self) -> None:
         with pytest.raises(ValidationError, match='docs_path'):
@@ -74,3 +88,17 @@ class TestHotReload:
         assert 'narrow_merge_gate.enabled' not in report['restart_required']
         assert live.narrow_merge_gate is held
         assert held.enabled is True
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_a_reload_turns_the_held_docs_class_reverify_on_in_place(self) -> None:
+        live = OrchestratorConfig()
+        fresh = OrchestratorConfig(narrow_merge_gate=NarrowMergeGateConfig(reverify_docs_delta=True))
+        held = live.narrow_merge_gate
+
+        report = apply_reload(live, fresh)
+
+        assert 'narrow_merge_gate.reverify_docs_delta' in RELOADABLE_FIELDS
+        assert 'narrow_merge_gate.reverify_docs_delta' in report['applied']
+        assert 'narrow_merge_gate.reverify_docs_delta' not in report['restart_required']
+        assert live.narrow_merge_gate is held
+        assert held.reverify_docs_delta is True
