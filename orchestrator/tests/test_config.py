@@ -2925,7 +2925,7 @@ class TestTaskMetaGcConfig:
     )
     def test_zero_is_rejected(self, field: str):
         with pytest.raises(ValidationError):
-            TaskMetaGcConfig(**{field: 0})
+            TaskMetaGcConfig.model_validate({field: 0})
 
     def test_yaml_stanza_overrides_the_defaults(self, monkeypatch, tmp_path: Path):
         config_path = tmp_path / 'orchestrator.yaml'
