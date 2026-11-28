@@ -105,7 +105,7 @@ class DeadBaseLedger:
     def killer_of(self, sha: str) -> DeadBaseKiller | None:
         """The first killer of *sha*, dead or released; None when the ledger has never held it or evicted it."""
         key = sha.strip()
-        return self._killers.get(key) or self._released.get(key)
+        return self._killers.get(key, self._released.get(key))
 
     def __contains__(self, sha: object) -> bool:
         return isinstance(sha, str) and sha.strip() in self._killers
