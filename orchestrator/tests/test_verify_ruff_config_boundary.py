@@ -322,6 +322,10 @@ def _escape_records(caplog):
     ]
 
 
+class _SpawnStubAlreadyLive(RuntimeError):
+    """``_stubbed_spawn`` was entered while ``verify._run_cmd`` was already stubbed."""
+
+
 @contextlib.contextmanager
 def _stubbed_spawn(
     *, lint_rc: int, lint_timed_out: bool = False, lint_marker: str = 'ruff',
@@ -332,7 +336,7 @@ def _stubbed_spawn(
     *lint_marker* answers *lint_rc* / *lint_timed_out*.
     """
     if verify._run_cmd is not _REAL_RUN_CMD:
-        raise RuntimeError(
+        raise _SpawnStubAlreadyLive(
             f'verify._run_cmd is already stubbed ({verify._run_cmd!r}): a spawn'
             ' stub entered per concurrent leg nests, and any exit order but LIFO'
             ' leaves one installed for the rest of the worker; stub once around'
@@ -397,6 +401,28 @@ async def _verify_with_stubbed_spawn(
         return await _verify(
             worktree, tmp_path, max_retries=max_retries, **module_overrides,
         )
+
+
+class TestSpawnStubHelper:
+    """The module's spawn stub refuses to nest over a live one (task 12093)."""
+
+    @pytest.mark.asyncio
+    async def test_a_spawn_stub_is_refused_while_another_is_live(self, tmp_path):
+        """Per-leg spawn stubs nest when legs run concurrently, and any exit
+        order but LIFO leaves one installed for the rest of the worker.
+
+        The refusal comes at stub entry, so the worktree is never read.
+        """
+        with (
+            patch(
+                'orchestrator.verify._run_cmd',
+                side_effect=AssertionError('the live stub must not be reached'),
+            ),
+            pytest.raises(_SpawnStubAlreadyLive),
+        ):
+            await _verify_with_stubbed_spawn(tmp_path, tmp_path, lint_rc=0)
+
+        assert verify._run_cmd is _REAL_RUN_CMD
 
 
 class TestEscapeIsReportedLoudly:
@@ -988,27 +1014,6 @@ class TestLatchDedupesUnderCONCURRENTLintLegs:
             f'concurrent lint legs each spawned a probe: {probe_spy}'
         )
         assert len(_escape_records(caplog)) == 1
-        assert verify._run_cmd is _REAL_RUN_CMD
-
-    @pytest.mark.asyncio
-    async def test_a_spawn_stub_is_refused_while_another_is_live(
-        self, geometry, tmp_path,
-    ):
-        """Per-leg spawn stubs nest when legs run concurrently, and any exit
-        order but LIFO leaves one installed for the rest of the worker (task 12093).
-        """
-        _parent, worktree, _target = geometry
-        _write_project(worktree, 'wtproj', declares_ruff=False)
-
-        with (
-            patch(
-                'orchestrator.verify._run_cmd',
-                side_effect=AssertionError('the live stub must not be reached'),
-            ),
-            pytest.raises(RuntimeError, match='already stubbed'),
-        ):
-            await _verify_with_stubbed_spawn(worktree, tmp_path, lint_rc=0)
-
         assert verify._run_cmd is _REAL_RUN_CMD
 
     @pytest.mark.asyncio
