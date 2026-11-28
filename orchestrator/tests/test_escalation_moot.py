@@ -14,10 +14,15 @@ from escalation.classify import (
     SCOPE_DIVERGENCE_SUGGESTED_ACTION,
 )
 from escalation.models import Escalation
+from escalation.queue import index_pending_l2_parents
 
 from orchestrator.escalation_moot import (
     MootClass,
+    MootEvidence,
+    MootReason,
     SubjectState,
+    Verdict,
+    judge,
     moot_class,
     subject_state,
 )
@@ -162,3 +167,163 @@ class TestMootClass:
         record = _record(category=category, suggested_action='investigate_and_retry')
 
         assert moot_class(record, ALLOWLIST) is MootClass.UNCOVERED
+
+
+SWEEP_ROLE = 'harness-escalation-revalidation-sweep'
+TERMINAL = (SubjectState.DONE, SubjectState.DONE_MERGED, SubjectState.CANCELLED)
+
+
+def _evidence(
+    state: SubjectState | None,
+    *,
+    task_id: str = '3587',
+    successor_owned: frozenset[str] = frozenset(),
+    pending: list[Escalation] | None = None,
+) -> MootEvidence:
+    return MootEvidence(
+        subjects={} if state is None else {task_id: state},
+        members={},
+        pending_parents=index_pending_l2_parents(pending or []),
+        successor_owned=successor_owned,
+    )
+
+
+def _amendment(agent_role: str) -> dict[str, Any]:
+    return {
+        'timestamp': '2026-11-28T00:00:00+00:00', 'agent_role': agent_role,
+        'root_cause': '', 'summary': 'a ruling', 'detail': '', 'options': [],
+    }
+
+
+def _verdict(record: Escalation, evidence: MootEvidence) -> tuple[Verdict, MootReason]:
+    result = judge(record, evidence, ALLOWLIST)
+    return result.verdict, result.reason
+
+
+class TestJudgeASingleRecord:
+    @pytest.mark.parametrize('level', [1, 2])
+    @pytest.mark.parametrize('state', [*TERMINAL, SubjectState.LANDED])
+    def test_an_allowlisted_record_closes_on_a_settled_subject(self, level, state):
+        result = judge(_record(level=level), _evidence(state), ALLOWLIST)
+
+        assert (result.verdict, result.reason) == (Verdict.CLOSE, MootReason.TERMINAL_SUBJECT)
+        assert result.subject_state is state
+
+    @pytest.mark.parametrize('level', [1, 2])
+    @pytest.mark.parametrize('state', [SubjectState.LIVE, SubjectState.UNKNOWN, None])
+    def test_an_allowlisted_record_holds_on_a_live_subject(self, level, state):
+        verdict = _verdict(_record(level=level), _evidence(state))
+
+        assert verdict == (Verdict.HOLD, MootReason.SUBJECT_LIVE)
+
+    def test_a_milestone_gate_closes_on_a_cancelled_carrier(self):
+        gate = _record(
+            level=2, agent_role='orchestrator-deterministic', category='milestone_gate',
+        )
+
+        verdict = _verdict(gate, _evidence(SubjectState.CANCELLED))
+
+        assert verdict == (Verdict.CLOSE, MootReason.TERMINAL_SUBJECT)
+
+    @pytest.mark.parametrize(
+        'record',
+        [
+            _record(category='infra_issue', suggested_action='investigate_and_retry'),
+            _record(category='design_concern', level=2),
+        ],
+        ids=['infra-issue-l1', 'design-concern-l2'],
+    )
+    @pytest.mark.parametrize('state', [*TERMINAL, SubjectState.LANDED])
+    def test_an_uncovered_record_is_flagged_never_closed(self, record, state):
+        verdict = _verdict(record, _evidence(state))
+
+        assert verdict == (Verdict.FLAG, MootReason.CLASS_NOT_COVERED)
+
+    @pytest.mark.parametrize(
+        'state', [SubjectState.DONE_MERGED, SubjectState.CANCELLED, SubjectState.LANDED],
+    )
+    def test_a_landing_keyed_record_closes_once_its_content_landed(self, state):
+        record = _record(
+            category='infra_issue', agent_role='harness-orphan-reaper',
+            suggested_action=SCOPE_DIVERGENCE_SUGGESTED_ACTION,
+        )
+
+        assert _verdict(record, _evidence(state)) == (
+            Verdict.CLOSE, MootReason.TERMINAL_SUBJECT,
+        )
+
+    def test_a_landing_keyed_record_is_flagged_on_unmerged_done(self):
+        record = _record(
+            category='infra_issue', suggested_action=DONE_STEP_COMMIT_SUGGESTED_ACTION,
+        )
+
+        assert _verdict(record, _evidence(SubjectState.DONE)) == (
+            Verdict.FLAG, MootReason.STATE_NOT_MOOTING,
+        )
+
+
+class TestJudgeAnInfoRecord:
+    @staticmethod
+    def _info(**overrides: Any) -> Escalation:
+        return _record(category='design_concern', severity='info', **overrides)
+
+    def test_an_unowned_info_record_is_flagged(self):
+        assert _verdict(self._info(), _evidence(SubjectState.DONE)) == (
+            Verdict.FLAG, MootReason.INFO_UNOWNED,
+        )
+
+    @pytest.mark.parametrize('state', TERMINAL)
+    def test_a_successor_owned_info_record_closes(self, state):
+        record = self._info()
+
+        verdict = _verdict(
+            record, _evidence(state, successor_owned=frozenset({record.id})),
+        )
+
+        assert verdict == (Verdict.CLOSE, MootReason.TERMINAL_SUBJECT)
+
+    def test_a_human_ruled_info_record_closes(self):
+        record = self._info(amendments=[_amendment('interactive')])
+
+        assert _verdict(record, _evidence(SubjectState.DONE)) == (
+            Verdict.CLOSE, MootReason.TERMINAL_SUBJECT,
+        )
+
+    @pytest.mark.parametrize('role', [SWEEP_ROLE, 'escalation-watcher-auto'])
+    def test_an_automated_amendment_is_not_a_ruling(self, role):
+        record = self._info(amendments=[_amendment(role)])
+
+        assert _verdict(record, _evidence(SubjectState.DONE)) == (
+            Verdict.FLAG, MootReason.INFO_UNOWNED,
+        )
+
+    def test_an_info_record_ignores_landing_evidence(self):
+        record = self._info(amendments=[_amendment('interactive')])
+
+        assert _verdict(record, _evidence(SubjectState.LANDED)) == (
+            Verdict.HOLD, MootReason.SUBJECT_LIVE,
+        )
+
+
+class TestJudgeEligibility:
+    @pytest.mark.parametrize('state', [*TERMINAL, SubjectState.LANDED])
+    def test_an_l0_is_never_eligible(self, state):
+        assert _verdict(_record(level=0), _evidence(state)) == (
+            Verdict.HOLD, MootReason.NOT_ELIGIBLE,
+        )
+
+    @pytest.mark.parametrize('status', ['resolved', 'dismissed'])
+    def test_a_closed_record_is_never_eligible(self, status):
+        assert _verdict(_record(status=status), _evidence(SubjectState.DONE)) == (
+            Verdict.HOLD, MootReason.NOT_ELIGIBLE,
+        )
+
+    def test_an_l1_with_a_pending_parent_defers_to_it(self):
+        member = _record(id='esc-3587-1')
+        parent = _record(id='esc-3587-2', level=2, members=['esc-3587-1'])
+
+        verdict = _verdict(
+            member, _evidence(SubjectState.CANCELLED, pending=[member, parent]),
+        )
+
+        assert verdict == (Verdict.HOLD, MootReason.DEFERRED_TO_PARENT)
