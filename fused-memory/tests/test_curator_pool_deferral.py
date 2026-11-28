@@ -171,6 +171,7 @@ class TestCurateDefersOnUnavailablePool:
 
         assert decision.action == 'defer'
         assert decision.defer_reason is DeferReason.ALL_ACCOUNTS_CAPPED
+        assert (decision.defer_error or '').startswith(type(error()).__name__)
         escalator.report_failure.assert_not_awaited()
         escalator.report_consecutive_degraded.assert_not_awaited()
 
@@ -281,4 +282,5 @@ class TestBatchDefersOnUnavailablePool:
         decisions = await _curate_batch(curator, [prepared('A'), prepared('B')])
 
         assert [d.action for d in decisions] == ['defer', 'defer']
+        assert all((d.defer_error or '').startswith(type(error()).__name__) for d in decisions)
         escalator.report_failure.assert_not_awaited()

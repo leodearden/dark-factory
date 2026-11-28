@@ -96,6 +96,9 @@ class TestCurateDefersOnCuratorOutage:
 
         assert first.action == 'defer'
         assert first.defer_reason is DeferReason.CORPUS_FAILED
+        assert first.defer_error is not None
+        assert 'RuntimeError' in first.defer_error
+        assert 'qdrant down' in first.defer_error
         escalator.report_failure.assert_not_awaited()
         assert (second.action, second.target_id) == ('combine', '42')
         invoke.assert_awaited_once()
@@ -111,6 +114,9 @@ class TestCurateDefersOnCuratorOutage:
 
         assert first.action == 'defer'
         assert first.defer_reason is DeferReason.LLM_FAILED
+        assert first.defer_error is not None
+        assert first.defer_error.startswith('CuratorFailureError')
+        assert "subtype='error_max_turns'" in first.defer_error
         assert escalator.report_failure.await_args_list[0].kwargs['zero_output_timeout'] is False
         assert invoke.await_count == 2
 
@@ -128,6 +134,7 @@ class TestCurateDefersOnCuratorOutage:
 
         assert decision.action == 'defer'
         assert decision.defer_reason is DeferReason.LLM_FAILED
+        assert type(error).__name__ in (decision.defer_error or '')
         escalator.report_failure.assert_awaited_once()
         assert 'unexpected-exception' in escalator.report_failure.await_args.kwargs['subtype']
 
@@ -141,6 +148,7 @@ class TestCurateDefersOnCuratorOutage:
 
         assert decision.action == 'defer'
         assert decision.defer_reason is DeferReason.ZERO_OUTPUT_BREAKER_OPEN
+        assert decision.defer_error is None
         assert decision.degraded_by_zot is False
         invoke.assert_awaited_once()
 
@@ -193,6 +201,17 @@ class TestCurateDefersOnCuratorOutage:
 
         escalator.report_consecutive_degraded.assert_awaited_once()
         assert escalator.report_consecutive_degraded.await_args.kwargs['streak'] == 5
+
+    @pytest.mark.asyncio
+    async def test_a_raising_dispatch_defers_curator_raised_with_its_error(self):
+        escalator = escalator_double()
+        escalator.report_failure = AsyncMock(side_effect=RuntimeError('escalation queue corrupt'))
+        curator = _curator(AsyncMock(return_value=_max_turns()), escalator)
+
+        decision = await _curate(curator, prepared('T'))
+
+        assert decision.defer_reason is DeferReason.CURATOR_RAISED
+        assert decision.defer_error == 'RuntimeError: escalation queue corrupt'
 
 
 async def _curate_batch(
