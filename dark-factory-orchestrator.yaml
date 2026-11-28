@@ -1639,14 +1639,7 @@ verify_cache:
 # ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config);
 # enabled: false, or dropping this block, needs a restart (verify_runners and
 # verify_drift_check_every_n_lands are restart-only).
-verify_runners:
-  - name: laptop
-    ssh_host: leo-laptop
-    git_remote: leo-laptop
-    config_path: /home/leo/.config/orchestrator/dark-factory-laptop.yaml
-    df_checkout_path: /home/leo/src/dark-factory
-    gate_checkouts_path: /home/leo/src/dark-factory-gate
-    enabled: true
+# Remote verify hosts come from the private roster file (dark-factory SETUP.md §12), not from this file.
 verify_host_policy: prefer_remote
 verify_drift_check_every_n_lands: 20
 verify_cross_check_remote_green: false
