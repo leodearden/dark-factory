@@ -671,7 +671,7 @@ def test_b16_with_no_triage_every_pending_item_is_the_humans_and_marked(folded: 
     lines = _sitting(folded, 1)
 
     assert lines[0] == 'sitting wave 1: 3 for the human, 3 untriaged, 0 for the lead'
-    assert _items(lines) == ['S1:Q1', 'S1:Q2', 'S1:Q3']
+    assert _items(lines) == ['S1:Q1', 'S1:Q3', 'S1:Q2'], 'recorded order: the amend added Q2 last'
     for ref in _items(lines):
         assert re.match(rf'^{ref} \[\w+\] \[untriaged\] ', _item(lines, ref)[0]), lines
 

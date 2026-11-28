@@ -29,6 +29,7 @@ import program_facts
 import questions
 import run_cli
 import state
+import triage
 from program_facts import HomeRead, ProgramState, StoreFacts
 
 
@@ -557,9 +558,8 @@ def _roster(args: argparse.Namespace) -> Exit:
     return Exit.DONE
 
 
-SCREEN_SIZE = 4
-CLOSING_BLOCK = 'lead_rulable — one uncontested yes/no block'
 NOTHING_PENDING = 'nothing pending'
+UNTRIAGED = '[untriaged]'
 
 
 def _draft(run: run_cli.Run, stream: str) -> str:
@@ -569,42 +569,35 @@ def _draft(run: run_cli.Run, stream: str) -> str:
     return str(draft_copy(run, stream, PurePosixPath(prd_path).name).source)
 
 
-def _sitting_item(run: run_cli.Run, question: questions.RecordedQuestion) -> list[str]:
+def _sitting_item(run: run_cli.Run, question: questions.RecordedQuestion, *, untriaged: bool) -> list[str]:
     """One item in the shape the sitting puts it: the question, its options, recommendation and draft."""
+    marks = f'[{question.source}]' + (f' {UNTRIAGED}' if untriaged else '')
     return [
-        f'{question.ref} [{question.source}] {_line(question.question)}',
+        f'{question.ref} {marks} {_line(question.question)}',
         f'  options: {" · ".join(map(_line, question.options)) or NONE}',
         f'  recommendation: {_line(question.recommendation)}',
         f'  draft: {_draft(run, question.ref.stream)}',
     ]
 
 
-def _wave_streams(run: run_cli.Run, wave: int) -> frozenset[str]:
-    waves = state.waves(run.views)
-    streams = frozenset(stream for stream, number in waves.items() if number == wave)
-    if not streams:
-        known = ', '.join(map(str, sorted(set(waves.values()))))
-        raise state.StateError(f'wave {wave} is no wave of {run.program.run_id}; its waves are {known}')
-    return streams
+def _for_lead_entry(row: triage.TriageRow) -> str:
+    if row.class_ is triage.TriageClass.DUPLICATE:
+        return f'{row.ref} (duplicate of {row.twin})'
+    return f'{row.ref} ({row.class_})'
 
 
 def _sitting_lines(home: HomeRead, wave: int) -> list[str]:
     run = home.run
-    streams = _wave_streams(run, wave)
-    pending = [q for q in program_facts.pending_questions(home) if q.ref.stream in streams]
-    if not pending:
+    scope = triage.read_scope(home, wave)
+    human = scope.human_questions
+    if not human and not scope.for_lead:
         return [NOTHING_PENDING]
-    screened = [q for q in pending if not q.lead_rulable]
-    lead_rulable = [q for q in pending if q.lead_rulable]
-    screens = [screened[i:i + SCREEN_SIZE] for i in range(0, len(screened), SCREEN_SIZE)]
-    lines = [f'sitting wave {wave}: {len(screened)} pending on {len(screens)} screen(s), '
-             f'{len(lead_rulable)} lead_rulable']
-    for number, screen in enumerate(screens, 1):
-        lines.append(f'screen {number} of {len(screens)}')
-        lines += [line for question in screen for line in _sitting_item(run, question)]
-    if lead_rulable:
-        lines.append(CLOSING_BLOCK)
-        lines += [line for question in lead_rulable for line in _sitting_item(run, question)]
+    lines = [f'sitting wave {wave}: {len(human)} for the human, {len(scope.untriaged)} untriaged, '
+             f'{len(scope.for_lead)} for the lead']
+    for question in human:
+        lines += _sitting_item(run, question, untriaged=question.ref in scope.untriaged)
+    if scope.for_lead:
+        lines.append('for the lead: ' + ', '.join(map(_for_lead_entry, scope.for_lead)))
     return lines
 
 
@@ -780,8 +773,9 @@ def _parser() -> argparse.ArgumentParser:
     modes.add_argument('--roster', action='store_true',
                        help='print one line per stream, each unreleased held leaf and the gate')
     modes.add_argument('--sitting', type=int, metavar='WAVE',
-                       help="print WAVE's pending design questions as screens of "
-                            f'{SCREEN_SIZE}; reads the run home only, never the store')
+                       help="print WAVE's pending design questions for the human from the triage "
+                            'record, and name the points for the lead; reads the run home only, '
+                            'never the store')
     modes.add_argument('--handoff', action='store_true',
                        help="write the home's HANDOFF.md for a successor lead")
     return parser

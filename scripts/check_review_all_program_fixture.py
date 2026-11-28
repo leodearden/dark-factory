@@ -1079,12 +1079,13 @@ def _for_lead(sitting: Invocation) -> str | None:
 def _expect_first_sitting(run: ProgramRun) -> None:
     sitting = _sitting(run)
     items = _sitting_items(sitting.stdout)
-    questions = fixture_return('S1.author.amend.json')['open_questions']
-    refs = [f'S1:{q["id"]}' for q in questions]
+    questions = {f'S1:{q["id"]}': q for q in fixture_return('S1.author.amend.json')['open_questions']}
+    refs = list(dict.fromkeys(f'{line["stream"]}:{line["id"]}' for line in run.ledger() if line['op'] == 'question'))
     draft = f'draft: {run.home}/prds/S1/{Path(fixture_return("S1.author.json")["prd_path"]).name}'
-    expect(list(items) == refs, f'with no triage the sitting lists {refs} for the human, not {list(items)}', sitting)
-    for question, ref in zip(questions, refs, strict=True):
-        text = items[ref]
+    expect(list(items) == refs, f'with no triage the sitting lists {refs} for the human in recorded order, '
+                                f'not {list(items)}', sitting)
+    for ref, question in questions.items():
+        text = items.get(ref, '')
         expect(bool(SITTING_UNTRIAGED.match(text)), f'{ref} is marked untriaged', sitting)
         expect(f'recommendation: {question["recommendation"]}' in text and draft in text,
                f'{ref} shows its recommendation and {draft}', sitting)
