@@ -17,9 +17,11 @@ from typing import Annotated, Final
 
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, ValidationError
 
+from shared.defects import DEFECTS_METADATA_KEY, DefectOrigin, mint_followup_ref
 from shared.task_metadata import register_metadata_submodel
 
 __all__ = [
+    'BUNDLE_MINTED_DEFECT_ORIGIN',
     'FOLLOWUP_ITEMS_METADATA_KEY',
     'FOLLOWUP_ITEMS_REFUSED_ERROR',
     'MAX_FOLLOWUP_ITEMS',
@@ -41,6 +43,8 @@ __all__ = [
 ]
 
 FOLLOWUP_ITEMS_METADATA_KEY: Final = 'followup_items'
+# The one origin whose ref the submit boundary mints from a bundle's derived keys.
+BUNDLE_MINTED_DEFECT_ORIGIN: Final = DefectOrigin.AGENT_FOLLOWUP
 # The wire ``error`` of a submit_task refused for its bundle: fused-memory reports it, filer prompts name it.
 FOLLOWUP_ITEMS_REFUSED_ERROR: Final = 'followup_items_refused'
 MAX_FOLLOWUP_ITEMS: Final = 5
@@ -298,7 +302,9 @@ def with_derived_bundle_keys(metadata: Mapping[str, object]) -> dict[str, object
     Without ``followup_items`` the copy is unchanged, so steward, review-cycle and pre-bundle
     filers keep the keys they sent. With it, each item's ``key``, ``origin_task`` and
     ``origin_escalation_id``, and the top-level ``escalation_id`` and ``suggestion_hash``, are
-    derived from ``spawned_from`` and the items, and any caller value is overwritten.
+    derived from ``spawned_from`` and the items, and any caller value is overwritten. The bundle's
+    ``agent_followup`` entry in ``metadata.defects`` gets its ``ref`` from the same derived keys,
+    overwriting any caller value.
 
     Raises:
         FollowupBundleInvalid: when the bundle breaks a create invariant; ``reason`` names which.
@@ -314,12 +320,36 @@ def with_derived_bundle_keys(metadata: Mapping[str, object]) -> dict[str, object
     )
     _require_declared_files(items, metadata.get('files'))
     derived[FOLLOWUP_ITEMS_METADATA_KEY] = [item.model_dump(mode='json') for item in items]
-    derived['suggestion_hash'] = _bundle_suggestion_hash(items)
+    suggestion_hash = _bundle_suggestion_hash(items)
+    derived['suggestion_hash'] = suggestion_hash
     if escalation_id is None:
         derived.pop('escalation_id', None)
     else:
         derived['escalation_id'] = escalation_id
+    if DEFECTS_METADATA_KEY in metadata:
+        derived[DEFECTS_METADATA_KEY] = _with_bundle_defect_refs(
+            metadata[DEFECTS_METADATA_KEY], parent, suggestion_hash
+        )
     return derived
+
+
+def _positive_task_id(parent: str | None) -> int | None:
+    if parent is None or not (parent.isascii() and parent.isdecimal()) or int(parent) < 1:
+        return None
+    return int(parent)
+
+
+def _with_bundle_defect_refs(raw: object, parent: str | None, suggestion_hash: str) -> object:
+    task_id = _positive_task_id(parent)
+    if not isinstance(raw, list) or task_id is None:
+        return raw
+    ref = mint_followup_ref(task_id, suggestion_hash)
+    return [
+        {**element, 'ref': ref}
+        if isinstance(element, dict) and element.get('origin') == BUNDLE_MINTED_DEFECT_ORIGIN.value
+        else element
+        for element in raw
+    ]
 
 
 def _observed_bundle(raw: object, origin: Mapping[str, object]) -> tuple[FollowupItem, ...]:
