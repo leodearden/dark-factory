@@ -10,8 +10,8 @@ Exit codes of the metric readout (and of --aa):
   2  usage error (argparse)
   3  nothing was read: no root resolved, or no root's runs.db was readable
   4  unproven: an --expect-rule id is absent from the window, --subset has no
-     plan-shape producer row, or an --aa headline metric has too few eligible
-     tasks in an arm
+     plan-shape producer row, --key x_routing_exp2_arm_key finds no stamped
+     task, or an --aa headline metric has too few eligible tasks in an arm
 
 --throughput is a separate mode with its own options (``--throughput --help``):
 landed-per-dollar by arm over a first-dispatch cohort, computed by
@@ -63,6 +63,7 @@ from shared.project_layout import (
     runs_db,
     tasks_db,
 )
+from shared.routing_exp2_metadata import ARM_KEY_METADATA_KEY, COMPLEXITY_HINT_METADATA_KEY
 from shared.routing_split import split_bucket
 from shared.sqlite_readonly import connect_readonly
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
@@ -115,7 +116,7 @@ class KeyKind(Enum):
     """The stable key a task's arm is computed from."""
 
     TASK_ID = 'task_id'
-    CANDIDATE_KEY = 'candidate_key'
+    EXP2_ARM_KEY = ARM_KEY_METADATA_KEY
 
 
 class Subset(Enum):
@@ -201,7 +202,6 @@ def read_fused_memory_unit_environment() -> UnitRead:
 LARGE_PLAN_RULE_IDS = frozenset({'large-plan-steps', 'large-plan-modules', 'large-plan-modules-4'})
 LANDED_OUTCOME = 'done'
 IMPLEMENTER_ROLE = 'implementer'
-CURATOR_HINT_KEY = 'x_curator_complexity_hint'
 _MS_PER_MINUTE = 60_000
 
 _ROUTING_DECISION = 'routing_decision'
@@ -209,8 +209,6 @@ _WORKFLOW_VERIFY = 'workflow_verify'
 _MERGE_VERIFY = 'merge_verify'
 _REVIEW_COMPLETED = 'review_completed'
 _READ_EVENT_TYPES = (_ROUTING_DECISION, _WORKFLOW_VERIFY, _MERGE_VERIFY, _REVIEW_COMPLETED)
-
-NO_CANDIDATE_KEY = 'no candidate_key'
 
 
 @dataclass(frozen=True)
@@ -227,6 +225,7 @@ class TaskRecord:
     large_plan_rule_fired: bool
     complexity: str | None
     curator_complexity_hint: str | None
+    exp2_arm_key: str | None
     final_outcome: str
     blocked_or_escalated: bool
     max_review_cycles: int
@@ -244,6 +243,7 @@ class ProducerEvidence:
     rule_id_counts: dict[str, int] = field(default_factory=dict)
     plan_shape_decisions: int = 0
     hinted_tasks: int = 0
+    arm_keyed_tasks: int = 0
     unmeasured_verify_rows: int = 0
 
     @classmethod
@@ -256,6 +256,7 @@ class ProducerEvidence:
             dict(sorted(rule_ids.items())),
             sum(part.plan_shape_decisions for part in parts),
             sum(part.hinted_tasks for part in parts),
+            sum(part.arm_keyed_tasks for part in parts),
             sum(part.unmeasured_verify_rows for part in parts),
         )
 
@@ -314,15 +315,6 @@ class _Event:
     event_type: str
     role: str | None
     data: dict
-
-
-@dataclass(frozen=True)
-class _TaskRow:
-    metadata: dict
-    candidate_key: str | None
-
-
-_NO_TASK_ROW = _TaskRow({}, None)
 
 
 @dataclass(frozen=True)
@@ -386,13 +378,10 @@ def _events(conn: sqlite3.Connection, window: Window) -> dict[str, list[_Event]]
     return events
 
 
-def _task_rows(path: Path) -> dict[str, _TaskRow]:
+def _task_metadata(path: Path) -> dict[str, dict]:
     with closing(connect_ro(path)) as conn:
-        rows = conn.execute("SELECT id, metadata, candidate_key FROM tasks WHERE tag = 'master'")
-        return {
-            str(task_id): _TaskRow(decode_metadata(metadata), candidate_key)
-            for task_id, metadata, candidate_key in rows
-        }
+        rows = conn.execute("SELECT id, metadata FROM tasks WHERE tag = 'master'")
+        return {str(task_id): decode_metadata(metadata) for task_id, metadata in rows}
 
 
 def _store_problem(store: str, exc: Exception) -> str:
@@ -446,8 +435,14 @@ def _plan_shape(decisions: Sequence[_Event]) -> tuple[int | None, int | None]:
     return None, None
 
 
+def _exp2_arm_key(metadata: Mapping[str, object]) -> str | None:
+    """The create-time candidate_key the curator stamped: experiment 2's arm was drawn from it."""
+    return _text(metadata.get(ARM_KEY_METADATA_KEY))
+
+
 def _record(
-    project: str, task_id: str, key: str, bucket: int, ledger: _TaskLedger, task_row: _TaskRow,
+    project: str, task_id: str, key: str, bucket: int, ledger: _TaskLedger,
+    metadata: Mapping[str, object],
 ) -> TaskRecord:
     decisions = ledger.decisions()
     plan_steps, plan_modules = _plan_shape(decisions)
@@ -465,8 +460,9 @@ def _record(
         large_plan_rule_fired=any(
             _text(decision.data.get('rule_id')) in LARGE_PLAN_RULE_IDS for decision in decisions
         ),
-        complexity=_text(task_row.metadata.get('complexity')),
-        curator_complexity_hint=_text(task_row.metadata.get(CURATOR_HINT_KEY)),
+        complexity=_text(metadata.get('complexity')),
+        curator_complexity_hint=_text(metadata.get(COMPLEXITY_HINT_METADATA_KEY)),
+        exp2_arm_key=_exp2_arm_key(metadata),
         final_outcome=ledger.results[-1].outcome,
         blocked_or_escalated=any(result.outcome in BLOCKED_OUTCOMES for result in ledger.results),
         max_review_cycles=max(result.review_cycles for result in ledger.results),
@@ -497,6 +493,7 @@ def _evidence(
         rule_id_counts=dict(sorted(rule_ids.items())),
         plan_shape_decisions=sum(1 for decision in decisions if _carries_plan_shape(decision)),
         hinted_tasks=sum(1 for record in records if record.curator_complexity_hint is not None),
+        arm_keyed_tasks=sum(1 for record in records if record.exp2_arm_key is not None),
         unmeasured_verify_rows=sum(
             1 for event in every_event
             if event.event_type == _WORKFLOW_VERIFY and _measured_nothing(event.data, 'duration_ms')
@@ -504,9 +501,9 @@ def _evidence(
     )
 
 
-def _read_task_rows(root: Path) -> tuple[dict[str, _TaskRow], str | None]:
+def _read_task_metadata(root: Path) -> tuple[dict[str, dict], str | None]:
     try:
-        return _task_rows(tasks_db(root)), None
+        return _task_metadata(tasks_db(root)), None
     except UNREADABLE_STORE_ERRORS as exc:
         return {}, _store_problem('tasks.db', exc)
 
@@ -528,16 +525,21 @@ def _read_runs_db(
     return ledgers, events
 
 
-def _split_key(task_id: str, task_row: _TaskRow, kind: KeyKind) -> str | None:
+def _split_key(task_id: str, metadata: Mapping[str, object], kind: KeyKind) -> str | None:
+    """The key *kind* names, never the live tasks.candidate_key column, which drifts.
+
+    fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.update_task
+    recomputes that column from the current title and metadata.files on every write.
+    """
     if kind is KeyKind.TASK_ID:
         return task_id
-    return task_row.candidate_key
+    return _exp2_arm_key(metadata)
 
 
 def _keyed_records(
     project: str,
     ledgers: Mapping[str, _TaskLedger],
-    task_rows: Mapping[str, _TaskRow],
+    task_metadata: Mapping[str, Mapping[str, object]],
     salt: str,
     buckets: int,
     kind: KeyKind,
@@ -545,13 +547,13 @@ def _keyed_records(
     records: list[TaskRecord] = []
     exclusions: Counter[str] = Counter()
     for task_id, ledger in ledgers.items():
-        task_row = task_rows.get(task_id, _NO_TASK_ROW)
-        key = _split_key(task_id, task_row, kind)
+        metadata = task_metadata.get(task_id, {})
+        key = _split_key(task_id, metadata, kind)
         if key is None:
-            exclusions[NO_CANDIDATE_KEY] += 1
+            exclusions[f'no {kind.value}'] += 1
             continue
         bucket = split_bucket(salt, key, buckets)
-        records.append(_record(project, task_id, key, bucket, ledger, task_row))
+        records.append(_record(project, task_id, key, bucket, ledger, metadata))
     return tuple(records), dict(exclusions)
 
 
@@ -570,8 +572,8 @@ def load_project(
         ledgers, events = _read_runs_db(runs_path, window)
     except UNREADABLE_STORE_ERRORS as exc:
         return _skipped(root, project, _store_problem('runs.db', exc))
-    task_rows, tasks_db_problem = _read_task_rows(root)
-    records, exclusions = _keyed_records(project, ledgers, task_rows, salt, buckets, key)
+    task_metadata, tasks_db_problem = _read_task_metadata(root)
+    records, exclusions = _keyed_records(project, ledgers, task_metadata, salt, buckets, key)
     return FleetLoad(
         records,
         (RootStatus(root, project, tasks_db_problem=tasks_db_problem),),
@@ -637,6 +639,11 @@ def select_subset(load: FleetLoad, subset: Subset) -> tuple[tuple[TaskRecord, ..
 def subset_unproven(subset: Subset, evidence: ProducerEvidence) -> bool:
     """A plan-shape subset with no plan-shape producer row cannot be formed at all."""
     return subset is not Subset.ALL and not evidence.plan_shape_decisions
+
+
+def key_unproven(key: KeyKind, evidence: ProducerEvidence) -> bool:
+    """Experiment 2's arm key with no task carrying its stamp has no population at all."""
+    return key is KeyKind.EXP2_ARM_KEY and not evidence.arm_keyed_tasks
 
 
 MIN_ELIGIBLE_PER_ARM = 20  # seat N's prototype floor: below it an arm gets no null
@@ -981,6 +988,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--key', type=KeyKind, choices=list(KeyKind), default=KeyKind.TASK_ID,
         metavar=_choices_metavar(KeyKind),
+        help=f'what the arm is computed from: {KeyKind.TASK_ID.value} = the task id '
+        f'(experiment 1); {KeyKind.EXP2_ARM_KEY.value} = the create-time candidate_key the '
+        'curator stamped on a declarable task (experiment 2; tasks without it are excluded)',
     )
     parser.add_argument(
         '--subset', type=Subset, choices=list(Subset), default=Subset.ALL,
@@ -1181,7 +1191,8 @@ def _producers_line(evidence: ProducerEvidence) -> str:
     return 'producers: ' + '; '.join([
         f'routing_decision rule ids: {rule_ids or NO_PRODUCER_ROW}',
         f'implementer decisions carrying plan shape: {_produced(evidence.plan_shape_decisions)}',
-        f'tasks carrying {CURATOR_HINT_KEY}: {_produced(evidence.hinted_tasks)}',
+        f'tasks carrying {COMPLEXITY_HINT_METADATA_KEY}: {_produced(evidence.hinted_tasks)}',
+        f'tasks carrying {ARM_KEY_METADATA_KEY}: {_produced(evidence.arm_keyed_tasks)}',
         'workflow_verify rows with null duration_ms (added as 0 minutes): '
         f'{evidence.unmeasured_verify_rows}',
     ])
@@ -1293,10 +1304,32 @@ def _warn(message: str) -> None:
     print(f'routing_experiment_readout: {message}', file=sys.stderr)
 
 
+def table_unproven(settings: Settings, evidence: ProducerEvidence) -> bool:
+    """No table can be computed: the subset or the key needs a producer that wrote nothing."""
+    return subset_unproven(settings.subset, evidence) or key_unproven(settings.key, evidence)
+
+
+def table_unproven_reasons(settings: Settings, evidence: ProducerEvidence) -> list[str]:
+    """Why no table can be computed: each producer the subset or key needs that wrote nothing."""
+    reasons = []
+    if subset_unproven(settings.subset, evidence):
+        reasons.append(
+            f'--subset {settings.subset.value} needs plan_steps/plan_modules on implementer '
+            f'routing_decision events, and they have {NO_PRODUCER_ROW}; no table computed'
+        )
+    if key_unproven(settings.key, evidence):
+        reasons.append(
+            f'--key {settings.key.value} needs metadata.{ARM_KEY_METADATA_KEY}, which the '
+            f'curator stamps on declarable creates, and it has {NO_PRODUCER_ROW}; '
+            'no table computed'
+        )
+    return reasons
+
+
 def build_report(settings: Settings, source: RootSource, load: FleetLoad) -> Report:
-    """The report over *load*: no comparison when the subset cannot be formed."""
+    """The report over *load*: no comparison when the subset or the key cannot be formed."""
     tasks, exclusions = select_subset(load, settings.subset)
-    comparisons = () if subset_unproven(settings.subset, load.evidence) else compare_arms(
+    comparisons = () if table_unproven(settings, load.evidence) else compare_arms(
         tasks, METRICS, settings.buckets, settings.resamples, random.Random(settings.seed)
     )
     verdict = aa_verdict(comparisons) if settings.aa and comparisons else None
@@ -1307,16 +1340,13 @@ def build_report(settings: Settings, source: RootSource, load: FleetLoad) -> Rep
 
 def unproven_reasons(settings: Settings, evidence: ProducerEvidence) -> list[str]:
     """Each producer precondition of the report's claims that the window does not meet."""
-    reasons = [
-        f'no routing_decision in the window carries rule id {rule_id!r}'
-        for rule_id in settings.expect_rules if rule_id not in evidence.rule_id_counts
+    return [
+        *(
+            f'no routing_decision in the window carries rule id {rule_id!r}'
+            for rule_id in settings.expect_rules if rule_id not in evidence.rule_id_counts
+        ),
+        *table_unproven_reasons(settings, evidence),
     ]
-    if subset_unproven(settings.subset, evidence):
-        reasons.append(
-            f'--subset {settings.subset.value} needs plan_steps/plan_modules on implementer '
-            f'routing_decision events, and they have {NO_PRODUCER_ROW}; no table computed'
-        )
-    return reasons
 
 
 def _exit_status(verdict: AAVerdict | None, unproven: bool) -> int:
@@ -1335,7 +1365,7 @@ def _warn_unread_stores(statuses: Iterable[RootStatus]) -> None:
         elif status.tasks_db_problem is not None:
             _warn(
                 f'{status.root}: {status.tasks_db_problem}; complexity, curator hint and '
-                'candidate_key read as absent'
+                f'{ARM_KEY_METADATA_KEY} read as absent'
             )
 
 

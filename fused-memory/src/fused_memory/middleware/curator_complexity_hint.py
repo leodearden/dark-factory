@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Final, TypeGuard
 
+from shared.routing_exp2_metadata import ARM_KEY_METADATA_KEY, COMPLEXITY_HINT_METADATA_KEY
 from shared.routing_split import split_bucket
 from shared.task_complexity import SIMPLE_COMPLEXITY, is_simple_complexity
 from shared.task_metadata_wire import coerce_task_metadata
@@ -23,8 +24,6 @@ from fused_memory.middleware.lock_charter_guard import extract_files
 from fused_memory.middleware.simple_task_files_guard import simple_task_files_error
 
 __all__ = [
-    'ARM_KEY_METADATA_KEY',
-    'COMPLEXITY_HINT_METADATA_KEY',
     'EXPERIMENT_BUCKETS',
     'EXPERIMENT_SALT',
     'TREATED_BUCKET',
@@ -32,8 +31,6 @@ __all__ = [
     'with_complexity_hint',
 ]
 
-COMPLEXITY_HINT_METADATA_KEY: Final = 'x_curator_complexity_hint'
-ARM_KEY_METADATA_KEY: Final = 'x_routing_exp2_arm_key'
 EXPERIMENT_SALT: Final = 'routing-exp-2'
 EXPERIMENT_BUCKETS: Final = 2
 TREATED_BUCKET: Final = 1
