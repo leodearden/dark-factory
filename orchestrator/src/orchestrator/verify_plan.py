@@ -25,6 +25,7 @@ from orchestrator.pytest_markers import (
     deselecting_expression_for_targets,
     locate_pytest_config,
 )
+from orchestrator.screen_manifest import parse_screen_manifest_text
 from orchestrator.verify_artifact_consumers import (
     BEHAVIOURAL_ARTIFACTS,
     ConsumerDemand,
@@ -208,8 +209,9 @@ class PlannedRun:
     rather than a silently dropped command (the task-1852 "not silent"
     requirement).
 
-    ``scoped_targets`` is the worktree-root-relative file list this (module,
-    tool) slot was NARROWED to. **Invariant: non-empty iff ``scope_kind is
+    ``scoped_targets`` is the worktree-root-relative list of files, or pytest
+    node ids, this (module, tool) slot was NARROWED to; the task-role merge
+    screen's targets are node ids. **Invariant: non-empty iff ``scope_kind is
     ScopeKind.FILE_SCOPED``** — FULL_SUITE is deliberately unscoped and
     SKIPPED/TRIVIAL never ran, so empty is the correct and MEANINGFUL value
     there, not an absence of information. (Pinned by tests, deliberately not
@@ -280,17 +282,31 @@ class PlannedRun:
 
 
 @dataclass(frozen=True)
+class ScreenNote:
+    """A task-role merge screen check that could not run: a note, never a failure.
+
+    ``plans/merge-pre-verify-screen-prd.md`` decision 8 fails a screen error
+    open, so the check's ids are dropped from the plan and *message* says why.
+    """
+
+    check: str
+    message: str
+
+
+@dataclass(frozen=True)
 class VerifyPlan:
     """The full set of planned runs for one verify attempt, plus plan-level flags."""
 
     runs: tuple[PlannedRun, ...]
     needs_pipeline_guard_check: bool = False
+    screen_notes: tuple[ScreenNote, ...] = ()
 
     def to_dict(self) -> dict:
         """Render as a plain JSON-native dict (D3) — attached to ``VerifyResult.plan``."""
         return {
             'runs': [run.to_dict() for run in self.runs],
             'needs_pipeline_guard_check': self.needs_pipeline_guard_check,
+            'screen_notes': [{'check': note.check, 'message': note.message} for note in self.screen_notes],
         }
 
 
@@ -1573,6 +1589,126 @@ def _consumer_pytest_run(
     )
 
 
+def _task_screen_applies(
+    existing_files: Sequence[str],
+    module_configs: Sequence[ModuleConfig],
+    config: OrchestratorConfig | None,
+    role: Literal['merge', 'task'],
+) -> bool:
+    """True when a *role* verify of *existing_files* over *module_configs* runs the merge screen.
+
+    Never at merge role or under the kill switch (``merge_screen.manifest``
+    None), and never when the diff's source is owned by no passed module:
+    screen-only runs would then pre-empt verify.py's case-(b) full fan-out
+    (:func:`_source_owned_by_no_module`).
+    """
+    return (
+        role == 'task'
+        and config is not None
+        and config.merge_screen.manifest is not None
+        and not _source_owned_by_no_module(existing_files, module_configs)
+    )
+
+
+@dataclass(frozen=True)
+class _TaskScreen:
+    node_ids_by_module: Mapping[str, tuple[str, ...]]
+    check_ids_by_module: Mapping[str, tuple[str, ...]]
+    notes: tuple[ScreenNote, ...]
+
+
+_NO_SCREEN = _TaskScreen(node_ids_by_module={}, check_ids_by_module={}, notes=())
+
+
+def _task_screen(
+    config: OrchestratorConfig,
+    candidates: Sequence[ModuleConfig],
+    worktree_reader: Callable[[str], str | None],
+) -> _TaskScreen:
+    """The manifest's root-relative node ids per candidate module, and the checks that cannot run."""
+    manifest_path = config.merge_screen.manifest
+    assert manifest_path is not None  # narrowed by _task_screen_applies
+    registered = {mc.prefix for mc in config.module_configs_or_empty.values()}
+    manifest = parse_screen_manifest_text(worktree_reader(manifest_path), registered, source=manifest_path)
+    by_prefix = {mc.prefix: mc for mc in candidates}
+    node_ids: dict[str, dict[str, None]] = {}
+    check_ids: dict[str, dict[str, None]] = {}
+    for check in manifest.checks:
+        mc = by_prefix.get(check.module)
+        if mc is None or not mc.test_command:
+            continue
+        cwd_rel = parse_config_command(mc.test_command).cwd_rel
+        for node in check.node_ids:
+            node_ids.setdefault(mc.prefix, {})[_root_relative(cwd_rel, node)] = None
+        check_ids.setdefault(mc.prefix, {})[check.id] = None
+    return _TaskScreen(
+        node_ids_by_module={prefix: tuple(ids) for prefix, ids in node_ids.items()},
+        check_ids_by_module={prefix: tuple(ids) for prefix, ids in check_ids.items()},
+        notes=tuple(ScreenNote(error.check, error.message) for error in manifest.errors),
+    )
+
+
+def _root_relative(cwd_rel: str | None, node_id: str) -> str:
+    return node_id if not cwd_rel or cwd_rel == '.' else f'{cwd_rel}/{node_id}'
+
+
+_SCREEN_ONLY_SKIP_REASON = 'merge screen only — no touched .py file under prefix'
+
+
+def _with_screen_tests(
+    runs: list[PlannedRun],
+    mc: ModuleConfig,
+    node_ids: tuple[str, ...],
+    check_ids: tuple[str, ...],
+) -> list[PlannedRun]:
+    """*mc*'s *runs* with the merge screen's *node_ids* merged into its one pytest slot.
+
+    A FULL_SUITE pytest run already covers them. A module whose diff touched
+    no file under its prefix runs only the screen ids, lint and pyright
+    SKIPPED with a reason.
+    """
+    if not node_ids or not mc.test_command:
+        return runs
+    if len(runs) == 1 and planned_run_leg(runs[0]) is None:
+        return [
+            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'lint: {_SCREEN_ONLY_SKIP_REASON}'),
+            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'pyright: {_SCREEN_ONLY_SKIP_REASON}'),
+            _screen_pytest_run(mc.prefix, mc.test_command, node_ids, check_ids, None),
+        ]
+    return [
+        _screen_pytest_run(mc.prefix, mc.test_command, node_ids, check_ids, run)
+        if planned_run_leg(run) is Leg.TEST and run.scope_kind is ScopeKind.FILE_SCOPED
+        else run
+        for run in runs
+    ]
+
+
+def _screen_pytest_run(
+    prefix: str,
+    test_command: str,
+    node_ids: tuple[str, ...],
+    check_ids: tuple[str, ...],
+    prior: PlannedRun | None,
+) -> PlannedRun:
+    """The pytest run covering *node_ids*, extending the *prior* FILE_SCOPED run's targets.
+
+    A screen id whose file *prior* already targets whole is covered by it.
+    """
+    prior_targets = prior.scoped_targets if prior else ()
+    targets = tuple(dict.fromkeys((
+        *prior_targets,
+        *(node for node in node_ids if node.partition('::')[0] not in prior_targets),
+    )))
+    checks = f'merge screen check(s) {", ".join(check_ids)}'
+    return PlannedRun(
+        prefix,
+        scope_prefix_to_keyword(test_command, 'pytest', list(targets)),
+        ScopeKind.FILE_SCOPED,
+        f'{prior.reason}; plus {checks}' if prior else f'pytest: {checks} only — no touched .py file under prefix',
+        scoped_targets=targets,
+    )
+
+
 _TRIVIAL_REASON = 'No source files changed — verify trivially passes'
 
 
@@ -1656,11 +1792,25 @@ def derive_verify_plan(
     ``'__fallback__'`` decision alone. A caller consuming THIS function's
     fallback-branch return value directly, bypassing that reconciliation,
     still gets only the decision, not the execution trace.
+
+    Task-role merge screen (``plans/merge-pre-verify-screen-prd.md``
+    decisions 2 and 8, task 7920): when :func:`_task_screen_applies`, the
+    manifest's node ids join each passed manifest module's ONE pytest slot,
+    never a second pytest run on the prefix, because
+    ``verify.py::_executed_module_configs_from_plan`` keeps one command per
+    leg. A diff that would otherwise be TRIVIAL still runs them, and a check
+    that cannot run becomes a :class:`ScreenNote` on the plan, never a
+    failing run.
     """
-    if is_trivial_diff(existing_files, module_configs, role):
+    screen = _NO_SCREEN
+    if module_configs and _task_screen_applies(existing_files, module_configs, config, role):
+        assert config is not None  # narrowed by _task_screen_applies
+        screen = _task_screen(config, module_configs, worktree_reader)
+    if is_trivial_diff(existing_files, module_configs, role) and not screen.node_ids_by_module:
         return VerifyPlan(
             runs=(PlannedRun('', None, ScopeKind.TRIVIAL, _TRIVIAL_REASON),),
             needs_pipeline_guard_check=(role == 'merge'),
+            screen_notes=screen.notes,
         )
     if module_configs:
         runs: list[PlannedRun] = []
@@ -1673,14 +1823,19 @@ def derive_verify_plan(
             if merge_full:
                 runs.extend(_derive_full_suite_runs(mc, role))
             else:
-                runs.extend(_with_consumer_tests(
-                    _derive_module_runs(
-                        mc, existing_files, worktree_reader, role=role,
-                        list_pkg_tests=list_pkg_tests,
+                runs.extend(_with_screen_tests(
+                    _with_consumer_tests(
+                        _derive_module_runs(
+                            mc, existing_files, worktree_reader, role=role,
+                            list_pkg_tests=list_pkg_tests,
+                        ),
+                        mc, demand.get(mc.prefix), worktree_reader,
                     ),
-                    mc, demand.get(mc.prefix), worktree_reader,
+                    mc,
+                    screen.node_ids_by_module.get(mc.prefix, ()),
+                    screen.check_ids_by_module.get(mc.prefix, ()),
                 ))
-        return VerifyPlan(runs=tuple(runs))
+        return VerifyPlan(runs=tuple(runs), screen_notes=screen.notes)
     return VerifyPlan(runs=tuple(_derive_fallback_runs(
         existing_files, config, worktree_reader, role=role,
         fallback_test_floor=fallback_test_floor,
