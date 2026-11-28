@@ -65,6 +65,7 @@ from orchestrator.verify_runner import (
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -196,7 +197,7 @@ async def run_post_merge_verify(
     history_leg_command: str | None = None,
     dispatch_facts: MergeVerifyDispatchFacts | None = None,
     narrow_gate_base: str | None = None,
-    decided_gate: NarrowGateDecision | None = None,
+    decided_gate: DecidedGate | None = None,
 ) -> MergeOutcome | None:
     """Run post-merge verification for a single task.
 
@@ -321,7 +322,8 @@ async def run_post_merge_verify(
             gate's docs-class main delta (task 6661,
             ``gates.py::_reverify_rebased_tree``).  It runs as handed, on the
             local host like any narrow gate, and is recorded as a
-            ``merge_gate_resolution`` event.  Exclusive with
+            ``merge_gate_resolution`` event naming its base and
+            ``decided_by: reverify_gate``.  Exclusive with
             *narrow_gate_base* and *history_leg_command*.
     """
     # THE merge-request boundary resolution (flake-ledger PRD §8.2, task 3787
@@ -388,7 +390,7 @@ class _PostMergeVerify:
     history_leg_command: str | None
     dispatch_facts: MergeVerifyDispatchFacts | None
     narrow_gate_base: str | None
-    decided_gate: NarrowGateDecision | None
+    decided_gate: DecidedGate | None
     gate_decision: NarrowGateDecision | None = None
 
     def __post_init__(self) -> None:
@@ -434,7 +436,7 @@ class _PostMergeVerify:
         declared leg, so it is never narrowed.
         """
         if self.decided_gate is not None:
-            return self.decided_gate
+            return self.decided_gate.decision
         if (
             self.narrow_gate_base is None
             or self.history_leg_command is not None
@@ -781,6 +783,9 @@ class _PostMergeVerify:
         """Record the gate this verify decided, the gate its final verdict ran, a narrow verdict's commands,
         and the *duration_ms* wall time of its dispatch attempts.
 
+        ``base_sha`` is where the classified delta starts: ``narrow_gate_base`` for a gate this verify
+        decided, the handed base for a ``decided_gate``; ``decided_by`` says which.
+
         The two differ when the narrow plan never reached execution (a workspace-forced merge verify,
         or a plan the registry runs nothing of): the full gate ran, so no narrow command is recorded.
         """
@@ -797,7 +802,8 @@ class _PostMergeVerify:
             'changed_paths': list(decision.changed_paths),
             'commands': None if ran_plan is None else list(planned_commands(ran_plan)),
             'passed': verify.passed,
-            'base_sha': self.narrow_gate_base,
+            'base_sha': self.narrow_gate_base if self.decided_gate is None else self.decided_gate.base_sha,
+            'decided_by': 'merge_verify' if self.decided_gate is None else 'reverify_gate',
             'merge_sha': self.merge_sha,
             'duration_ms': duration_ms,
         })

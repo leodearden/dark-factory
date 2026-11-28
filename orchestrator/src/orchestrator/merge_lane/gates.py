@@ -3800,7 +3800,7 @@ async def _reverify_rebased_tree(
         merge_sha=merge_sha,
         keep_worktrees=keep_worktrees,
         history_leg_command=decision.history_leg_command,
-        decided_gate=decision.docs_gate,
+        decided_gate=decision.decided_gate,
     )
     if failure is not None:
         return failure

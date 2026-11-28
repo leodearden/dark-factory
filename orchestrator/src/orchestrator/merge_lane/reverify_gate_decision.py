@@ -99,6 +99,18 @@ _INLINE_VERIFY_CLEARANCE: Mapping[ReverifyGateReason, GateClearance] = {
     ReverifyGateReason.same_tree_history_leg: GateClearance.history_leg,
     ReverifyGateReason.docs_delta: GateClearance.docs_delta,
 }
+@dataclasses.dataclass(frozen=True)
+class DecidedGate:
+    """A narrow gate decided before its verify runs, over the delta from *base_sha* to the merge it verifies.
+
+    The re-verify gate hands its docs checks to its inline verify this way (task 6661): *base_sha*
+    is the verified tree, whose delta to the rebased tree the docs checks were chosen for.
+    """
+
+    decision: NarrowGateDecision
+    base_sha: str
+
+
 _DOCS_ARM_REPLACES = frozenset({ReverifyGateReason.overlap, ReverifyGateReason.disjoint_untrusted})
 """The full-gate reasons the docs arm may replace, and so the only ones that may record its miss."""
 
@@ -152,6 +164,11 @@ class ReverifyGateDecision:
     @property
     def reverifies(self) -> bool:
         return self.reason.reverifies
+
+    @property
+    def decided_gate(self) -> DecidedGate | None:
+        """The docs checks a ``docs_delta`` decision hands its inline verify; None for every other reason."""
+        return None if self.docs_gate is None else DecidedGate(self.docs_gate, base_sha=self.verified_merge_sha)
 
     @property
     def dispatches(self) -> bool:

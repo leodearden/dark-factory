@@ -225,7 +225,10 @@ class TestTheDocsClassArmRunsTheDocsChecksInline:
         }
         assert row['blockers'], row
         [resolution] = scene.rows(EventType.merge_gate_resolution)
-        assert (resolution['decided'], resolution['merge_sha']) == ('docs_gate', rebased.rebased_sha)
+        assert {key: resolution[key] for key in ('decided', 'merge_sha', 'base_sha', 'decided_by')} == {
+            'decided': 'docs_gate', 'merge_sha': rebased.rebased_sha, 'base_sha': rebased.verified,
+            'decided_by': 'reverify_gate',
+        }
         assert isinstance(resolution['duration_ms'], int) and resolution['duration_ms'] >= 0
 
     async def test_a_train_shaped_gate_clears_on_the_docs_checks_too(self, scene: _Scene) -> None:

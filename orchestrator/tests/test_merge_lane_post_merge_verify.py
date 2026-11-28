@@ -37,6 +37,7 @@ from orchestrator.merge_lane.post_merge_verify import (
     TRIVIAL_PASS_MAIN_RED_REASON_PREFIX,
     run_post_merge_verify,
 )
+from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
@@ -375,10 +376,11 @@ class TestNarrowMergeGate:
         [decision] = lane.recorder.decisions
         assert _rendered(decision)
         assert {key: event[key] for key in (
-            'resolution', 'decided', 'changed_paths', 'commands', 'passed', 'base_sha', 'merge_sha',
+            'resolution', 'decided', 'changed_paths', 'commands', 'passed', 'base_sha', 'decided_by', 'merge_sha',
         )} == {
             'resolution': 'docs_gate', 'decided': 'docs_gate', 'changed_paths': ['docs/x.md'],
-            'commands': _rendered(decision), 'passed': True, 'base_sha': base, 'merge_sha': scene.merge_sha,
+            'commands': _rendered(decision), 'passed': True, 'base_sha': base, 'decided_by': 'merge_verify',
+            'merge_sha': scene.merge_sha,
         }
         assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
 
@@ -459,14 +461,16 @@ class TestDecidedGate:
         decision = await _docs_decision(scene, base)
         remote = _ScriptedRemote(passes().result)
 
-        assert await lane.verify(scene, decided_gate=decision, runner=remote) is None
+        assert await lane.verify(scene, decided_gate=DecidedGate(decision, base_sha=base), runner=remote) is None
 
         assert remote.calls == []
         assert lane.recorder.decisions == [decision]
         [event] = lane.resolutions()
-        assert {key: event[key] for key in ('decided', 'changed_paths', 'commands', 'passed')} == {
+        assert {key: event[key] for key in (
+            'decided', 'changed_paths', 'commands', 'passed', 'base_sha', 'decided_by',
+        )} == {
             'decided': 'docs_gate', 'changed_paths': list(decision.changed_paths),
-            'commands': _rendered(decision), 'passed': True,
+            'commands': _rendered(decision), 'passed': True, 'base_sha': base, 'decided_by': 'reverify_gate',
         }
         assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
 
@@ -479,7 +483,7 @@ class TestDecidedGate:
         given = {'history_leg_command': 'pytest tests/ -m reads_git_history', 'narrow_gate_base': base}
 
         with pytest.raises(ValueError) as refused:
-            await lane.verify(scene, decided_gate=decision, **{other: given[other]})
+            await lane.verify(scene, decided_gate=DecidedGate(decision, base_sha=base), **{other: given[other]})
 
         assert 'decided_gate' in str(refused.value) and other in str(refused.value)
         assert lane.recorder.decisions == []
