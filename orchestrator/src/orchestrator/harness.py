@@ -129,7 +129,13 @@ from orchestrator.deterministic_runner import (
     read_human_gate_facts,
 )
 from orchestrator.eligibility_clock import EligibilityClockStore
-from orchestrator.escalation_moot import MootClass, SubjectState, moot_class, subject_state
+from orchestrator.escalation_moot import (
+    MOOTING_STATES,
+    MootClass,
+    SubjectState,
+    moot_class,
+    subject_state,
+)
 from orchestrator.escalation_moot_sweep import MootSweep, SchedulerMootEvidence
 from orchestrator.escalation_router import InfoL0Sweep, RouterPorts, read_hold, router_owns
 from orchestrator.event_store import EventStore, EventType
@@ -862,9 +868,10 @@ def _deterministic_gate_stranded(metadata: dict | None) -> bool:
     )
 
 
-# The subject states that moot a landing-keyed L0 for the orphan reaper, each
-# with the reason its dismissal note gives.  Plain DONE is absent on purpose:
-# a found_on_main subject may not have landed (task 2725).
+# How the orphan reaper's dismissal note words each subject state that moots a
+# landing-keyed L0.  The gate is
+# ``orchestrator/src/orchestrator/escalation_moot.py::MOOTING_STATES``; this
+# dict only words the note, so widening that table needs no edit here.
 _REAPER_LANDED_SUBJECT_REASONS: dict[SubjectState, str] = {
     SubjectState.DONE_MERGED: (
         'its content landed on main under a new SHA via the merge (rebase-superseded)'
@@ -14748,8 +14755,10 @@ class Harness:
             ):
                 row = await _task_row()
                 state = subject_state((row or {}).get('status'), row, landed=False)
-                why = _REAPER_LANDED_SUBJECT_REASONS.get(state)
-                if why is not None:
+                if state in MOOTING_STATES[MootClass.LANDING_KEYED]:
+                    why = _REAPER_LANDED_SUBJECT_REASONS.get(
+                        state, 'that state moots a landing-keyed record',
+                    )
                     self._escalation_queue.resolve(
                         esc.id,
                         (

@@ -58,6 +58,16 @@ _LANDABLE_STATUSES: frozenset[TaskStatus] = frozenset({
 })
 
 
+def needs_landing_evidence(status: str | None) -> bool:
+    """Can branch landing evidence change the state of a subject in *status*?
+
+    The sweep reads a merge marker only when this holds, and
+    :func:`subject_state` derives LANDED only when it holds, so the read and
+    the derivation cannot drift apart.
+    """
+    return status in _LANDABLE_STATUSES
+
+
 def _merged_provenance(task: Mapping[str, Any] | None) -> bool:
     metadata = task.get('metadata') if task is not None else None
     provenance = metadata.get('done_provenance') if isinstance(metadata, dict) else None
@@ -79,7 +89,7 @@ def subject_state(
         return SubjectState.DONE_MERGED if _merged_provenance(task) else SubjectState.DONE
     if status == TaskStatus.CANCELLED:
         return SubjectState.CANCELLED
-    if landed and status in _LANDABLE_STATUSES:
+    if landed and needs_landing_evidence(status):
         return SubjectState.LANDED
     return SubjectState.LIVE
 
@@ -187,9 +197,18 @@ _SETTLED_STATES: frozenset[SubjectState] = _TERMINAL_STATES | {SubjectState.LAND
 _JUDGED_LEVELS: frozenset[int] = frozenset({1, 2})
 
 
-def _eligible(record: Escalation) -> bool:
-    """L0s belong to their workflow, then to the reaper and the info-L0 router."""
+def is_eligible(record: Escalation) -> bool:
+    """Is *record* one the judge decides at all?
+
+    L0s belong to their workflow, then to the reaper and the info-L0 router.
+    """
     return record.status == 'pending' and record.level in _JUDGED_LEVELS
+
+
+def _cluster(record: Escalation, members: Mapping[str, Escalation | None]) -> list[Escalation]:
+    """*record* plus its members that resolve to a record."""
+    readable = (members.get(member_id) for member_id in record.members)
+    return [record, *(member for member in readable if member is not None)]
 
 
 def _human_ruled(record: Escalation) -> bool:
@@ -204,6 +223,30 @@ def _cluster_owned(cluster: Iterable[Escalation], successor_owned: frozenset[str
     return any(
         record.id in successor_owned or _human_ruled(record) for record in cluster
     )
+
+
+def successor_lookup_ids(
+    record: Escalation,
+    *,
+    subjects: Mapping[str, SubjectState],
+    members: Mapping[str, Escalation | None],
+    allowlist: AbstractSet[str],
+) -> tuple[str, ...]:
+    """The ids whose successor ownership :func:`judge` could read for *record*.
+
+    Ownership decides only an INFO record on a state that moots INFO, and it is
+    read over the whole cluster, so the cluster's ids are needed exactly when
+    one of its records is such a record.
+    """
+    cluster = _cluster(record, members)
+    info_states = MOOTING_STATES[MootClass.INFO]
+    if any(
+        moot_class(r, allowlist) is MootClass.INFO
+        and subjects.get(r.task_id, SubjectState.UNKNOWN) in info_states
+        for r in cluster
+    ):
+        return tuple(r.id for r in cluster)
+    return ()
 
 
 def _judge_own(
@@ -278,15 +321,15 @@ def judge(
     every pending member is moot by its own rule on its own task.
     """
     state = evidence.state_of(record.task_id)
-    if not _eligible(record):
+    if not is_eligible(record):
         return MootVerdict(Verdict.HOLD, MootReason.NOT_ELIGIBLE, state)
     if record.level == 1 and evidence.pending_parents.get(record.id):
         return MootVerdict(Verdict.HOLD, MootReason.DEFERRED_TO_PARENT, state)
     if record.level == 2 and _is_coparent_orphan(record, evidence.members):
         return MootVerdict(Verdict.CLOSE, MootReason.COPARENT_ORPHAN, state)
-    readable = (evidence.members.get(mid) for mid in record.members)
-    cluster = [record, *(member for member in readable if member is not None)]
-    cluster_owned = _cluster_owned(cluster, evidence.successor_owned)
+    cluster_owned = _cluster_owned(
+        _cluster(record, evidence.members), evidence.successor_owned,
+    )
     own = _judge_own(record, state, moot_class(record, allowlist), cluster_owned)
     if own.verdict is not Verdict.CLOSE or not record.members:
         return own

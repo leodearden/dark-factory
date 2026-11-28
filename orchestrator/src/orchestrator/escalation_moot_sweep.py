@@ -28,15 +28,16 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient, SchedulerTaskStore
 from orchestrator.escalation_moot import (
-    MootClass,
     MootEvidence,
     MootReason,
     MootVerdict,
     SubjectState,
     Verdict,
+    is_eligible,
     judge,
-    moot_class,
+    needs_landing_evidence,
     subject_state,
+    successor_lookup_ids,
 )
 from orchestrator.event_store import EventStore, EventType
 
@@ -47,11 +48,6 @@ SWEEP_ROLE = 'harness-escalation-revalidation-sweep'
 # dashboard dimension (task 2724).
 RESOLUTION_CLASS = 'moot-terminal-subject'
 
-_JUDGED_LEVELS = frozenset({1, 2})
-_RUNNING_STATUSES = frozenset({TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED})
-_TERMINAL_STATES = frozenset({
-    SubjectState.DONE, SubjectState.DONE_MERGED, SubjectState.CANCELLED,
-})
 _SUCCESSOR_STATUSES: tuple[str, ...] = tuple(
     status for status in TaskStatus if status is not TaskStatus.CANCELLED
 )
@@ -91,9 +87,7 @@ class MootSweep:
 
     async def run(self, pending: list[Escalation]) -> MootPassResult:
         """Judge every pending L1/L2 in *pending* and apply the verdicts."""
-        candidates = [
-            r for r in pending if r.status == 'pending' and r.level in _JUDGED_LEVELS
-        ]
+        candidates = [r for r in pending if is_eligible(r)]
         if not candidates:
             return MootPassResult(frozenset(), frozenset())
         members = self._read_members(candidates)
@@ -102,7 +96,7 @@ class MootSweep:
             subjects=subjects,
             members=members,
             pending_parents=index_pending_l2_parents(pending),
-            successor_owned=await self._successor_owned(candidates, subjects),
+            successor_owned=await self._successor_owned(candidates, subjects, members),
         )
         closed: set[str] = set()
         flagged: set[str] = set()
@@ -146,7 +140,7 @@ class MootSweep:
     async def _subject_state(self, task_id: str, status: str | None) -> SubjectState:
         task = await self._ports.get_task(task_id) if status == TaskStatus.DONE else None
         landed = (
-            status in _RUNNING_STATUSES
+            needs_landing_evidence(status)
             and not self._ports.workflow_live(task_id)
             and await self._ports.merge_marker(task_id) is not None
         )
@@ -154,17 +148,18 @@ class MootSweep:
 
     async def _successor_owned(
         self, candidates: list[Escalation], subjects: Mapping[str, SubjectState],
+        members: Mapping[str, Escalation | None],
     ) -> frozenset[str]:
-        ids = [
+        ids = dict.fromkeys(
             esc_id
             for record in candidates
-            if moot_class(record, self._allowlist) is MootClass.INFO
-            and subjects.get(record.task_id) in _TERMINAL_STATES
-            for esc_id in (record.id, *record.members)
-        ]
+            for esc_id in successor_lookup_ids(
+                record, subjects=subjects, members=members, allowlist=self._allowlist,
+            )
+        )
         if not ids:
             return frozenset()
-        return await self._ports.successor_escalation_ids(dict.fromkeys(ids))
+        return await self._ports.successor_escalation_ids(ids)
 
     def _close(
         self, record: Escalation, verdict: MootVerdict,
