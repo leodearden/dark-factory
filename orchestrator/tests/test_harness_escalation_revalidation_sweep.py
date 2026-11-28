@@ -172,6 +172,7 @@ def _real_queue_harness(
     )
     h.scheduler.get_task = AsyncMock(side_effect=lambda tid: task_rows.get(tid))
     h.scheduler.is_actively_held = MagicMock(return_value=False)
+    h._workflow_cancel_events = {}
     h.git_ops = MagicMock()
     h.git_ops.find_merge_marker = AsyncMock(return_value=marker)
     h._escalation_queue = EscalationQueue(tmp_path / 'esc')
@@ -192,6 +193,11 @@ def _file(h: Harness, esc_id: str, task_id: str, **overrides: Any) -> Escalation
     assert h._escalation_queue is not None
     h._escalation_queue.submit(record)
     return record
+
+
+def _async_mock(attr: object) -> AsyncMock:
+    assert isinstance(attr, AsyncMock)
+    return attr
 
 
 def _status_of(h: Harness, esc_id: str) -> str:
@@ -257,7 +263,7 @@ class TestReconSweepClosesMootEscalations:
         await h._run_deterministic_recon_sweep()
 
         assert _status_of(h, 'esc-300-1') == 'dismissed'
-        h.git_ops.find_merge_marker.assert_awaited_once_with(
+        _async_mock(h.git_ops.find_merge_marker).assert_awaited_once_with(
             f'{h.config.git.branch_prefix}300',
         )
 
@@ -300,7 +306,7 @@ class TestReconSweepSourceCWiring:
 
         await h._run_deterministic_recon_sweep()
 
-        spy = h._revalidate_open_deterministic_escalation
+        spy = _async_mock(h._revalidate_open_deterministic_escalation)
         assert [call.args[0].id for call in spy.await_args_list] == ['esc-tid-live-1']
 
     async def test_the_kill_switch_closes_nothing_and_reads_no_statuses(self, tmp_path):
@@ -314,8 +320,8 @@ class TestReconSweepSourceCWiring:
         await h._run_deterministic_recon_sweep()
 
         assert _status_of(h, 'esc-100-1') == 'pending'
-        h.scheduler.get_statuses.assert_not_awaited()
-        h._revalidate_open_deterministic_escalation.assert_awaited_once()
+        _async_mock(h.scheduler.get_statuses).assert_not_awaited()
+        _async_mock(h._revalidate_open_deterministic_escalation).assert_awaited_once()
 
     async def test_a_raising_sweep_does_not_abort_the_pass(self, tmp_path):
         h = _real_queue_harness(
@@ -327,7 +333,7 @@ class TestReconSweepSourceCWiring:
         await h._run_deterministic_recon_sweep()
 
         assert _status_of(h, 'esc-100-1') == 'pending'
-        h._revalidate_open_deterministic_escalation.assert_awaited_once()
+        _async_mock(h._revalidate_open_deterministic_escalation).assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
