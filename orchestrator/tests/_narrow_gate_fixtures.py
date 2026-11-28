@@ -1,10 +1,13 @@
 """A registered module whose whole-tree guard family gives the narrow merge gate a command to run (task 5411)."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import BaseModel
 
+from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.verify import VerifyResult
 
@@ -48,3 +51,20 @@ class NarrowGateRecorder:
             passed=self.passed, test_output='', lint_output='', type_output='', summary=self.summary,
             failing_test_ids=[], skipped_test_ids=[], trivial=self.trivial, narrow_gate=ran,
         )
+
+
+def scene_config_with_registry(path: Path, repo: Path, git: GitConfig, **fields: Any) -> OrchestratorConfig:
+    """A lane scene's config over *repo*, loaded from a yaml written at *path* so *repo*'s module registry is discovered.
+
+    ``_merge_lane_fakes.py::lane_scene_config`` builds the config directly, which discovers no
+    module, and with none the docs gate has nothing to run. Like it, this keeps the main-health
+    probe off. *fields* are further config fields; a model among them is written as its set values.
+    """
+    def plain(value: Any) -> Any:
+        return value.model_dump(mode='json', exclude_unset=True) if isinstance(value, BaseModel) else value
+
+    path.write_text(yaml.safe_dump({
+        'project_root': str(repo), 'git': plain(git), 'escalate_preexisting_main_break': False,
+        **{key: plain(value) for key, value in fields.items()},
+    }))
+    return load_config(path)
