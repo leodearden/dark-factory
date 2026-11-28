@@ -1867,8 +1867,14 @@ merge_screen:
 # docs/narrow-merge-gate.md. Green tier: to roll back, set enabled: false and
 # apply it with mcp__escalation__reload_config. Docs and comments merges still
 # keep FIFO order; the docs lane is task 10996.
+# reverify_docs_delta (task 6661; Leo's ruling, gate task 10572 Q8): when main
+# moves under a verified request by a docs-only change, the re-verify gate runs
+# the docs checks on the rebased tree instead of the full gate, and the verifies
+# stacked on that request are kept. To roll back only this, set it false and
+# apply it with mcp__escalation__reload_config.
 narrow_merge_gate:
   enabled: true
+  reverify_docs_delta: true
   docs_paths:
     - "*.md"
     - "docs/**/*.md"
