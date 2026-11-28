@@ -583,6 +583,21 @@ def newest_per_topic(
     return keep, superseded
 
 
+def row_expired(record: ReconLedgerRecord, now: datetime) -> bool:
+    """Has *record*'s ``expires_at`` passed by *now*?
+
+    A row without one never expires. One that is not a timezone-aware
+    ISO-8601 timestamp cannot be compared, and counts as expired.
+    """
+    if record.expires_at is None:
+        return False
+    try:
+        expires = datetime.fromisoformat(record.expires_at)
+    except ValueError:
+        return True
+    return expires.utcoffset() is None or expires <= now
+
+
 #: :func:`content_sha256` of a record the store does not have. Never a hex digest.
 MISSING_CONTENT_SHA256 = 'missing'
 #: :func:`content_sha256` of a read that did not answer or answered garbage. Never a hex digest.

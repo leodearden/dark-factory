@@ -16,7 +16,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from fused_memory.reconciliation.consolidation_auto import FlowReasonCode
-from fused_memory.reconciliation.consolidation_proposal import adjudication_attempt_key
+from fused_memory.reconciliation.consolidation_proposal import (
+    adjudication_attempt_key,
+    row_expired,
+)
 from fused_memory.reconciliation.recon_ledger import (
     ReconLedgerRecord,
     ReconLedgerStore,
@@ -98,18 +101,14 @@ async def count_attempt(
 
 
 def _live(stored: ReconLedgerRecord | None, now: datetime) -> Attempts | None:
-    if stored is None or _expired(stored, now):
+    """The attempts *stored* holds while it is live.
+
+    Every attempt row is written with an expiry, so, unlike a proposal row,
+    one without an expiry is not live.
+    """
+    if stored is None or stored.expires_at is None or row_expired(stored, now):
         return None
     return _decode(stored)
-
-
-def _expired(row: ReconLedgerRecord, now: datetime) -> bool:
-    if row.expires_at is None:
-        return True
-    try:
-        return datetime.fromisoformat(row.expires_at) <= now
-    except ValueError:
-        return True
 
 
 def _decode(row: ReconLedgerRecord) -> Attempts | None:

@@ -116,6 +116,7 @@ from fused_memory.reconciliation.consolidation_proposal import (
     outcome_from_record,
     record_outcome,
     refusal_streak,
+    row_expired,
 )
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
@@ -597,7 +598,7 @@ async def _live_proposals(
         cycle.project_id, RECORD_KIND_CONSOLIDATION_PROPOSAL, ProposalState.PROPOSED.value,
     )
     cycle.stats['auto_consolidation_proposals_listed'] = len(rows)
-    live = [row for row in rows if not _expired(row, cycle.now)]
+    live = [row for row in rows if not row_expired(row, cycle.now)]
     cycle.stats['auto_consolidation_proposals_expired'] = len(rows) - len(live)
     keep, superseded = newest_per_topic(live)
     for row in superseded:
@@ -629,15 +630,6 @@ def _shape_codes(
             limits=ProposalLimits.from_config(config),
         )
     )
-
-
-def _expired(row: ReconLedgerRecord, now: datetime) -> bool:
-    if row.expires_at is None:
-        return False
-    try:
-        return datetime.fromisoformat(row.expires_at) <= now
-    except ValueError:
-        return True
 
 
 @dataclass(frozen=True)

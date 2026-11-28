@@ -24,6 +24,7 @@ from fused_memory.reconciliation.consolidation_proposal import (
     ProposalRef,
     ProposalState,
     outcome_from_record,
+    row_expired,
 )
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 
@@ -122,7 +123,7 @@ def _keyed_decisions(
 ) -> Iterator[tuple[datetime, str, MemoEntry]]:
     """``(acted_at, members_key, entry)`` per unexpired, decodable row with a members key."""
     for row in rows:
-        if _expired(row, now):
+        if row_expired(row, now):
             continue
         decoded = _decode(row)
         if decoded is None:
@@ -130,15 +131,6 @@ def _keyed_decisions(
         acted, outcome = decoded
         if outcome.members_key is not None:
             yield acted, outcome.members_key, MemoEntry(ref=ProposalRef.from_record(row), outcome=outcome)
-
-
-def _expired(row: ReconLedgerRecord, now: datetime) -> bool:
-    if row.expires_at is None:
-        return False
-    try:
-        return datetime.fromisoformat(row.expires_at) <= now
-    except ValueError:
-        return True
 
 
 def _decode(row: ReconLedgerRecord) -> tuple[datetime, ProposalOutcome] | None:
