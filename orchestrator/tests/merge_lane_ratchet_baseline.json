@@ -2087,6 +2087,7 @@
     "orchestrator/tests/test_warm_lane_steal_retry.py": {"patch_targets": [], "private_reads": 15},
     "orchestrator/tests/test_warm_lane_structural_exhaustion.py": {"patch_targets": [], "private_reads": 44},
     "orchestrator/tests/test_workflow.py": {"patch_targets": ["gates._check_plan_files_touched_in_branch"], "private_reads": 142},
+    "orchestrator/tests/test_workflow_action_teardown_exit.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_workflow_agent_session_preserve.py": {"patch_targets": [], "private_reads": 9},
     "orchestrator/tests/test_workflow_branch_base_sha.py": {"patch_targets": [], "private_reads": 5},
     "orchestrator/tests/test_workflow_cancellation.py": {"patch_targets": [], "private_reads": 44},
