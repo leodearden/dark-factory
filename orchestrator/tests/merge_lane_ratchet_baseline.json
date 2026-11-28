@@ -2037,6 +2037,7 @@
     "orchestrator/tests/test_suffix_conflict_tracker.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_supervision_composition_integration_gate.py": {"patch_targets": [], "private_reads": 2},
     "orchestrator/tests/test_task_ground_truth.py": {"patch_targets": [], "private_reads": 2},
+    "orchestrator/tests/test_task_role_screen_boundary.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_task_runtime.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_task_runtime_snapshot.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/test_task_verify_dispatch.py": {"patch_targets": [], "private_reads": 0},
