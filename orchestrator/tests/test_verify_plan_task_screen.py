@@ -8,7 +8,11 @@ failing run.
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import logging
+import uuid
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
@@ -32,11 +36,13 @@ from orchestrator.verify_plan import (
     PlannedRun,
     ScopeKind,
     ScreenNote,
+    TaskScreen,
     VerifyPlan,
     derive_verify_plan,
     executed_module_prefixes,
     planned_run_leg,
     scope_prefix_to_keyword,
+    task_screen,
     with_artifact_consumer_modules,
     with_demanded_modules,
 )
@@ -408,7 +414,8 @@ def _demanded(
     *,
     tree: Mapping[str, str] = TREE,
 ) -> list[ModuleConfig]:
-    return with_demanded_modules(config, modules, files, role, _reader(tree))
+    screen = task_screen(config, role, _reader(tree))
+    return list(with_demanded_modules(config, modules, files, role, screen))
 
 
 class TestWithDemandedModules:
@@ -469,3 +476,209 @@ class TestWithDemandedModules:
 
         assert executed_module_prefixes(plan) == {'orchestrator', 'scripts', 'tests/scripts'}
         assert plan.screen_notes == ()
+
+
+class _CountingReader:
+    """A non-caching tree reader that records every path it is asked for."""
+
+    def __init__(self, tree: Mapping[str, str]) -> None:
+        self._tree = dict(tree)
+        self.requests: list[str] = []
+
+    def __call__(self, path: str) -> str | None:
+        self.requests.append(path)
+        return self._tree.get(path)
+
+
+def _composed(
+    files: list[str],
+    modules: list[ModuleConfig],
+    config: OrchestratorConfig,
+    reader: Callable[[str], str | None],
+) -> tuple[TaskScreen, list[ModuleConfig], VerifyPlan]:
+    """The executors' composition: one screen, shared by the module set and the plan."""
+    screen = task_screen(config, 'task', reader)
+    widened = list(with_demanded_modules(config, modules, files, 'task', screen))
+    return screen, widened, derive_verify_plan(files, widened, config, reader, role='task', screen=screen)
+
+
+MARKED_GATE = 'import pytest\npytestmark = pytest.mark.warm_lane_bash\n\ndef test_gate():\n    pass\n'
+WITHOUT_GATE_FILE = {path: text for path, text in TREE.items() if path != 'scripts/tests/test_gate.py'}
+OPAQUE_SCRIPTS_CONFIG = registry_config(
+    [ARTIFACT_ORCH_MC, dataclasses.replace(ARTIFACT_SCRIPTS_MC, test_command='make test'), ARTIFACT_TESTS_SCRIPTS_MC],
+    merge_screen=MergeScreenConfig(manifest=MANIFEST_PATH),
+)
+MODULE_SET_CAUSE = "is not in this verify's module set"
+
+
+class TestTheRealCauseSurvivesTheExecutorComposition:
+    @pytest.mark.parametrize(
+        ('config', 'tree', 'cause'),
+        [
+            pytest.param(SCREEN_CONFIG, WITHOUT_GATE_FILE, 'is not in the tree', id='absent-file'),
+            pytest.param(
+                SCREEN_CONFIG, {**TREE, 'scripts/tests/test_gate.py': 'def test_other():\n    pass\n'},
+                'is not defined', id='undefined-name',
+            ),
+            pytest.param(
+                SCREEN_CONFIG, {**TREE, 'scripts/tests/test_gate.py': 'def (\n'}, 'does not parse',
+                id='unparseable-file',
+            ),
+            pytest.param(OPAQUE_SCRIPTS_CONFIG, TREE, 'cannot be scoped', id='opaque-test-command'),
+            pytest.param(
+                SCREEN_CONFIG,
+                {**TREE, 'pyproject.toml': ORCH_SHAPED_PYPROJECT, 'scripts/tests/test_gate.py': MARKED_GATE},
+                'all deselected', id='all-deselected',
+            ),
+        ],
+    )
+    def test_an_untouched_modules_unrunnable_check_keeps_its_own_cause(self, config, tree, cause):
+        reader = _reader(tree)
+
+        _, widened, plan = _composed([ORCH_SOURCE], [ARTIFACT_ORCH_MC], config, reader)
+
+        assert 'scripts' not in executed_module_prefixes(plan)
+        assert 'scripts' not in {mc.prefix for mc in widened}
+        assert cause in _note_for(plan, 'ratchet').message
+        assert not [note for note in plan.screen_notes if MODULE_SET_CAUSE in note.message]
+        unshared = derive_verify_plan([ORCH_SOURCE], widened, config, reader, role='task')
+        assert unshared.screen_notes == plan.screen_notes
+
+    def test_the_absent_module_note_is_only_for_a_runnable_check(self):
+        plan = _plan([ORCH_TEST], [ARTIFACT_ORCH_MC], reader=_reader(WITHOUT_GATE_FILE))
+
+        assert 'is not in the tree' in _note_for(plan, 'ratchet').message
+        assert MODULE_SET_CAUSE in _note_for(plan, 'collect').message
+        assert [note.check for note in plan.screen_notes] == ['ratchet', 'collect']
+
+
+SHARED_FILE = 'orchestrator/tests/test_remote_gate.py'
+SHARED_FILE_TREE = {
+    **TREE,
+    MANIFEST_PATH: _manifest_text(('wire_twin', 'orchestrator', ['tests/test_remote_gate.py::test_twin'])),
+    SHARED_FILE: 'def test_wire():\n    pass\n\ndef test_twin():\n    pass\n',
+    'orchestrator/pyproject.toml': ORCH_SHAPED_PYPROJECT,
+}
+
+
+class TestOneEvaluationPerAttempt:
+    def test_one_screen_evaluation_reads_each_path_at_most_once(self):
+        reader = _CountingReader(SHARED_FILE_TREE)
+
+        task_screen(SCREEN_CONFIG, 'task', reader)
+
+        assert SHARED_FILE in reader.requests
+        assert 'orchestrator/pyproject.toml' in reader.requests
+        assert [path for path, count in Counter(reader.requests).items() if count > 1] == []
+
+    def test_the_module_set_and_the_plan_reuse_the_evaluated_screen(self):
+        reader = _CountingReader(SHARED_FILE_TREE)
+        screen = task_screen(SCREEN_CONFIG, 'task', reader)
+        reader.requests.clear()
+
+        modules = list(with_demanded_modules(SCREEN_CONFIG, [ARTIFACT_ORCH_MC], [ORCH_TEST], 'task', screen))
+        plan = derive_verify_plan([ORCH_TEST], modules, SCREEN_CONFIG, reader, role='task', screen=screen)
+
+        assert MANIFEST_PATH not in reader.requests
+        unshared = derive_verify_plan([ORCH_TEST], modules, SCREEN_CONFIG, _reader(SHARED_FILE_TREE), role='task')
+        assert plan.runs == unshared.runs
+        assert plan.screen_notes == unshared.screen_notes
+        assert 'orchestrator/tests/test_remote_gate.py::test_twin' in _test_run(plan, 'orchestrator').scoped_targets
+
+
+def _screen_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record for record in caplog.records
+        if record.levelno == logging.WARNING and 'merge screen' in record.getMessage()
+    ]
+
+
+class TestOneWarningPerEvaluation:
+    def test_the_evaluation_warns_once_and_a_plan_given_its_screen_adds_none(self, caplog):
+        tree = _tree(('absent', 'scripts', ['scripts/tests/test_absent.py::test_a']))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify_plan'):
+            screen = task_screen(SCREEN_CONFIG, 'task', tree.get)
+            evaluation_warnings = _screen_warnings(caplog)
+            caplog.clear()
+            plan = derive_verify_plan([PROSE], ARTIFACT_MODULES, SCREEN_CONFIG, tree.get, role='task', screen=screen)
+
+        assert len(evaluation_warnings) == 1
+        assert _screen_warnings(caplog) == []
+        assert [note.check for note in plan.screen_notes] == ['absent']
+
+
+def _parse_calls_of(monkeypatch: pytest.MonkeyPatch, content: str) -> list[str]:
+    real_parse = ast.parse
+    calls: list[str] = []
+
+    def counting_parse(source, *args, **kwargs):
+        if source == content:
+            calls.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, 'parse', counting_parse)
+    return calls
+
+
+def _unique_test_file(*body: str) -> str:
+    return '\n\n'.join((f'# {uuid.uuid4()}', *body)) + '\n'
+
+
+class TestParseCost:
+    def test_a_screen_file_is_parsed_once_across_evaluations(self, monkeypatch):
+        path = 'scripts/tests/test_unique.py'
+        content = _unique_test_file(
+            'def test_a():\n    pass', 'def test_b():\n    pass', 'class TestBox:\n    def test_z(self):\n        pass',
+        )
+        ids = [f'{path}::test_a', f'{path}::test_b', f'{path}::TestBox::test_z']
+        tree = _tree(('unique', 'scripts', ids), **{path: content})
+        calls = _parse_calls_of(monkeypatch, content)
+
+        screens = [task_screen(SCREEN_CONFIG, 'task', _CountingReader(tree)) for _ in range(2)]
+
+        assert len(calls) == 1
+        for screen in screens:
+            assert set(ids) <= set(screen.node_ids_by_module['scripts'])
+
+    def test_the_deselection_probe_refutes_on_the_smallest_file_first(self, monkeypatch):
+        big = _unique_test_file(*(f'def test_big_{index}():\n    pass' for index in range(40)))
+        small = 'def test_small():\n    pass\n'
+        manifest = yaml.safe_dump({'checks': [
+            {'id': 'big', 'module': 'orchestrator', 'node_ids': ['tests/test_big.py::test_big_0']},
+            {'id': 'small', 'module': 'orchestrator', 'node_ids': ['tests/test_small.py::test_small']},
+        ]}, sort_keys=False)
+        tree = {
+            MANIFEST_PATH: manifest,
+            'orchestrator/pyproject.toml': ORCH_SHAPED_PYPROJECT,
+            'orchestrator/tests/test_big.py': big,
+            'orchestrator/tests/test_small.py': small,
+        }
+        calls = _parse_calls_of(monkeypatch, big)
+
+        screen = task_screen(SCREEN_CONFIG, 'task', _CountingReader(tree))
+
+        assert len(calls) == 1
+        assert screen.node_ids_by_module['orchestrator'] == (
+            'orchestrator/tests/test_big.py::test_big_0', 'orchestrator/tests/test_small.py::test_small',
+        )
+        assert screen.notes == ()
+
+
+class TestTheRoleGate:
+    @pytest.mark.parametrize(
+        ('config', 'role'),
+        [
+            pytest.param(SCREEN_CONFIG, 'merge', id='merge-role'),
+            pytest.param(None, 'task', id='no-config'),
+            pytest.param(KILLED_CONFIG, 'task', id='kill-switch'),
+        ],
+    )
+    def test_outside_a_screened_task_role_the_screen_is_empty_and_reads_nothing(self, config, role):
+        reader = _CountingReader(TREE)
+
+        screen = task_screen(config, role, reader)
+
+        assert screen.node_ids_by_module == {}
+        assert screen.notes == ()
+        assert reader.requests == []
