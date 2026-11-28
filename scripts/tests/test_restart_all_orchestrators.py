@@ -31,7 +31,7 @@ from typing import NamedTuple
 
 import pytest
 from script_virtual_clock import install_virtual_clock
-from shared.testing_own_time import OwnTimeClock, run_on_own_time
+from shared.testing_own_time import OwnTimeClock
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # The repo-wide deploy-clock guard's OWN snapshot/compare (task 3797), reused
@@ -2956,14 +2956,6 @@ def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_
     ], context
 
 
-_CLOCK_FAULT_BUDGET_SECS = 60.0  # own time; a sweep ended by its clock needs a few interpreter starts
-
-
-def _run_script_on_own_time(bin_dir, state_path, fleet_dir, *extra_args, env):
-    cmd, full_env = _script_invocation(bin_dir, state_path, fleet_dir, extra_args, env)
-    return run_on_own_time(cmd, budget=_CLOCK_FAULT_BUDGET_SECS, env=full_env)
-
-
 def _restart_calls(state_path):
     return [
         call for call in _load_state(state_path)["calls"]
@@ -3003,6 +2995,7 @@ def test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart(tmp_p
     arithmetic would read it as octal."""
     fleet_dir = tmp_path / "fleet"
     lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
     clock_path = tmp_path / "monotonic-clock"
     if reading is not None:
         clock_path.write_text(reading)
@@ -3011,11 +3004,12 @@ def test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart(tmp_p
     )
     _write_heartbeat(fleet_dir, UNIT_R, **_HB_IDLE)
 
-    result = _run_script_on_own_time(
-        bin_dir, state_path, fleet_dir,
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path,
         env={
             "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
             "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
             "RESTART_VERIFY_TIMEOUT": "5",
         },
     )
@@ -3033,17 +3027,19 @@ def test_a_clock_that_goes_unreadable_while_a_restart_is_verified_ends_the_sweep
     with no deadline at all."""
     fleet_dir = tmp_path / "fleet"
     lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
     clock_path = tmp_path / "monotonic-clock"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "stale"}},
     )
     _install_clock_that_breaks_at_the_first_sleep(bin_dir, clock_path)
 
-    result = _run_script_on_own_time(
-        bin_dir, state_path, fleet_dir,
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path,
         env={
             "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
             "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
             "RESTART_VERIFY_TIMEOUT": "5",
         },
     )
@@ -3081,8 +3077,8 @@ def test_a_clock_that_goes_unreadable_mid_drain_wait_ends_the_sweep_before_the_r
     _install_clock_that_breaks_at_the_first_sleep(bin_dir, clock_path)
     _write_heartbeat(fleet_dir, UNIT_R, **heartbeat)
 
-    result = _run_script_on_own_time(
-        bin_dir, state_path, fleet_dir, "--drain",
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain",
         env={
             "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
             "ORCH_FLEET_LEASE": str(lease_path),
