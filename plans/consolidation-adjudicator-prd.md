@@ -243,8 +243,9 @@ the proposal names as read this cycle (a missing member hashes as missing). It i
 topic and the claim, which the proposer words freshly each time.
 
 **Memo.** Once per cycle the executor loads the project's unexpired proposal rows and
-indexes the **original** decisions (rows without `reused_from`) made in the last `memo_days`
-(30). A row copied from a memo never extends one.
+indexes the **original** decisions made in the last `memo_days` (30): an adjudication that
+was not reused (`adjudication_reused_from` unset), and a refusal or revert whose decision
+was not copied (`reused_from` unset). A row copied from a memo never extends one.
 
 - *Adjudicator decisions.* Before a call, the executor computes
   `context_key = sha256(identity, members_key, excluded member ids, incumbent content

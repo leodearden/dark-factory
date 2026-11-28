@@ -2,10 +2,13 @@
 
 ``reconciliation/consolidation_auto_executor.py::run_auto_consolidation`` runs
 once per full Stage-1 cycle: it reads the proposal rows, ranks them under the
-shared flood policy, reads each selected cluster deterministically, rules with
-the pure predicate and executes, gates or records the verdict. The stores are
-the stateful fakes in ``tests/_auto_consolidation_fakes.py``; the ledger and
-the escalation queue are real.
+shared flood policy, reads each selected cluster deterministically and runs
+``plans/consolidation-adjudicator-prd.md`` K4's three tiers: code rules first
+and refuses or retries what it can decide, the adjudicator decides the rest
+(or the memo reuses an original decision), and a proceed is re-checked,
+executed, and reverted when its topic is left unclosed. The stores are the
+stateful fakes in ``tests/_auto_consolidation_fakes.py``; the ledger and the
+escalation queue are real.
 """
 
 from __future__ import annotations

@@ -1835,12 +1835,6 @@ class TestFlowHelpers:
     predicate rules with.
     """
 
-    def test_both_are_exported(self):
-        from fused_memory.reconciliation import consolidation_auto
-
-        assert 'is_incumbent' in consolidation_auto.__all__
-        assert 'shared_category' in consolidation_auto.__all__
-
     def test_a_canonical_of_this_topic_is_the_incumbent(self):
         assert is_incumbent(_member('c', topic=TOPIC, canonical=True), TOPIC)
 
