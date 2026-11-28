@@ -17816,6 +17816,35 @@ class TaskWorkflow:
             return WorkflowOutcome.CANCELLED
         return WorkflowOutcome.DONE
 
+    async def _action_teardown_exit(self) -> WorkflowOutcome | None:
+        """While a Table-B action teardown owns the row
+        (``orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status``),
+        the exit its own soft cancel would have reported; ``None`` otherwise.
+
+        A non-terminal row is the park/teardown target of
+        ``docs/task-escalation-state-spec.md`` §5's soft-cancelled row.
+        """
+        if self.scheduler.blocked_writes_suppressed(self.task_id) is not True:
+            return None
+        try:
+            status = await self.scheduler.get_status(self.task_id)
+        except Exception:
+            logger.exception(
+                'Task %s: get_status failed while yielding to an action teardown',
+                self.task_id,
+            )
+            status = None
+        logger.info(
+            'Task %s: a Table-B action teardown owns the row (status=%r); '
+            'this exit yields to it',
+            self.task_id, status,
+        )
+        if status in TERMINAL_STATUSES:
+            return self._observed_terminal_outcome(status)
+        if not self.machine.is_terminal():
+            self._enter_phase(WorkflowState.CANCELLED)
+        return WorkflowOutcome.SOFT_CANCELLED
+
     async def _handle_terminal_exit_on_block(
         self,
         exc: TerminalExitRejection,
@@ -18141,6 +18170,9 @@ class TaskWorkflow:
                 return _record(await self._handle_terminal_exit_on_block(
                     exc, reason, detail or reason,
                 ))
+            teardown_exit = await self._action_teardown_exit()
+            if teardown_exit is not None:
+                return _record(teardown_exit)
             # Best-effort staleness-reference stamp (task 2557): records
             # the confirmed block transition so BriefingAssembler can
             # tell a stale persisted dry_run_proposals entry (from a
