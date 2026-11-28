@@ -1325,11 +1325,12 @@ _SLOW_START_SECS = 4
 # Small, so each counted run (see _polls_outlasting) is a handful of polls. At
 # least 2 because of the ONE wall-clock race the counted tests keep: the
 # watcher's first rewrite reacts to the gate's first busy poll and must land
-# before the busy loop's last pre-force poll, and bash's whole-second $SECONDS
-# can shrink an F-second deadline to about F-1 seconds, one poll interval at
-# F=2. Losing that race force-fires with no stale/absent detour, so the test
-# fails rather than passes. If it ever flakes, raise this constant, which only
-# adds polls via _polls_outlasting. Never put a wall-clock offset back.
+# before the busy loop's last pre-force poll, and the script's whole-second
+# monotonic clock can shrink an F-second deadline to about F-1 seconds, one
+# poll interval at F=2. Losing that race force-fires with no stale/absent
+# detour, so the test fails rather than passes. If it ever flakes, raise this
+# constant, which only adds polls via _polls_outlasting. Never put a
+# wall-clock offset back.
 _SHORT_FORCE_FIRE_SECS = 2
 
 
