@@ -15101,7 +15101,7 @@ class SpeculativeMergeWorker:
                     # worktrees while this gate runs, and a disk-pressure prune
                     # must spare them.
                     keep_worktrees=self._owned_merge_worktrees,
-                    run_post_merge_verify=self._verify_dispatch.gate_history_leg,
+                    run_post_merge_verify=self._verify_dispatch.gate_inline_verify,
                     event_store=self._event_store,
                     dispatch_reverify=True,
                 ),

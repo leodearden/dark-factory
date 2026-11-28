@@ -197,7 +197,6 @@ def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
 def _the_docs_check(scene: _Scene) -> NarrowGateDecision:
     [decision] = scene.recorder.decisions
     assert decision is not None and decision.resolution is MergeGateResolution.DOCS, decision
-    assert decision.plan is not None
     return decision
 
 
@@ -215,7 +214,7 @@ class TestTheDocsClassArmRunsTheDocsChecksInline:
 
         assert cleared is GateClearance.docs_delta, cleared
         decision = _the_docs_check(scene)
-        assert decision.changed_paths == ('docs/n.md',)
+        assert decision.changed_paths == ('docs/n.md',) and decision.plan is not None
         row = scene.gate_row()
         assert {key: row[key] for key in (
             'reason', 'reverify', 'full_gate', 'docs_paths', 'docs_commands', 'docs_miss',

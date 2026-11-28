@@ -54,6 +54,7 @@ from orchestrator.narrow_gate_class import (
     MergeGateResolution,
     MissReason,
 )
+from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
@@ -585,9 +586,9 @@ class TestReverifyGateRecordsItsDecision:
     ) -> None:
         scene = _scene(tmp_path)
         verifier = FakeVerifier()
-        async with _rebased_merge(
-            scene, scene.config(merge_verify_breadth='scoped'), _drift_on_the_branchs_file,
-        ) as rebased:
+        # The narrow gate pinned off, whatever DF's yaml says, so the row's docs_miss is fixed.
+        config = scene.config(merge_verify_breadth='scoped', narrow_merge_gate=NarrowMergeGateConfig())
+        async with _rebased_merge(scene, config, _drift_on_the_branchs_file) as rebased:
             clearance = await _gate(scene, rebased, verifier)
 
         assert clearance is GateClearance.reverified, clearance
@@ -607,7 +608,7 @@ class TestReverifyGateRecordsItsDecision:
             'docs_paths': [],
             'docs_paths_total': 0,
             'docs_commands': None,
-            'docs_miss': None,
+            'docs_miss': {'reason': str(MissReason.DISABLED), 'path': None},
         }]
         [verify] = scene.verify_rows(rebased.rebased_sha)
         assert verify['passed'] is True
