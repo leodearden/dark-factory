@@ -16,6 +16,7 @@ import pytest
 class TestPublicApiSurface:
     def test_public_api_names_resolve(self):
         from cockpit.backends import (
+            ROUTED_KINDS,
             BackendRouter,
             CommandResult,
             CommandRunner,
@@ -46,6 +47,7 @@ class TestPublicApiSurface:
         assert BackendRouter is not None
         assert UnsupportedKindBackend is not None
         assert callable(is_routed_kind)
+        assert isinstance(ROUTED_KINDS, frozenset)
 
     def test_dunder_all_lists_the_public_surface(self):
         import cockpit.backends as backends_pkg
@@ -65,6 +67,7 @@ class TestPublicApiSurface:
             'BackendRouter',
             'UnsupportedKindBackend',
             'is_routed_kind',
+            'ROUTED_KINDS',
         }
 
 

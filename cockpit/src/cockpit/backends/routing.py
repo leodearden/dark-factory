@@ -1,8 +1,8 @@
 """cockpit.backends.routing — which focus/arrange backend serves a display kind.
 
-_BACKEND_FACTORIES is the one routing table. The app's BackendRouter and the
-session table's focus cue (is_routed_kind) both read it, so the cue and what
-Enter does cannot disagree. A kind with no backend is routed to
+_BACKEND_FACTORIES is the one routing table, and ROUTED_KINDS its keys. The
+app's BackendRouter and the session table's focus cue (is_routed_kind) both
+read it, so the cue and what Enter does cannot disagree. A kind with no backend is routed to
 UnsupportedKindBackend, whose focus reports an explicit failure rather than
 falling through to some other backend.
 """
@@ -24,9 +24,11 @@ _BACKEND_FACTORIES: MappingProxyType[str, Callable[[], FocusArrangeBackend]] = M
     {'wm': WmBackend, 'tmux': TmuxBackend, 't3': T3Backend}
 )
 
+ROUTED_KINDS: frozenset[str] = frozenset(_BACKEND_FACTORIES)
+
 
 def is_routed_kind(kind: str) -> bool:
-    return kind in _BACKEND_FACTORIES
+    return kind in ROUTED_KINDS
 
 
 class UnsupportedKindBackend:

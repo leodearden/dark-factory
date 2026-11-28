@@ -1721,6 +1721,31 @@ class TestEnterFocus:
             assert len(backend.focus_calls) == 1
             assert notifications == []
 
+    @pytest.mark.timeout(10)
+    async def test_enter_on_an_unrouted_kind_reports_no_backend_through_the_real_router(
+        self, tmp_path, monkeypatch
+    ):
+        """No injected backend: the app's own routing answers an unknown kind, never a wm fallback."""
+        session = make_record(
+            session_slug='awaiting-weird',
+            status=session_records.Status.AWAITING_INPUT,
+            display=session_records.Display(kind='weird', wm_title='awaiting-weird title'),
+            question=session_records.Question(text='Ready?', asked_at='2026-07-07T00:00:00+00:00'),
+        )
+        session_records.write_record(session, root=tmp_path)
+        app = CockpitApp(fleet_root=tmp_path, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            [(message, severity)] = notifications
+            assert severity == 'warning'
+            assert 'no focus backend' in message
+            assert 'weird' in message
+
 
 class TestBoostReordersAndPersists:
     @pytest.mark.timeout(10)
