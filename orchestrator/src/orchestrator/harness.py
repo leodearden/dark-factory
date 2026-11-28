@@ -2423,18 +2423,17 @@ class Harness:
         orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
         stranded-reconcile, main-tip-sweep, no-landings-breaker,
         deterministic-recon-sweep, warm-lane-gc, task-meta-gc,
-        stale-service-restart, merge-heartbeat, verify-admission-watch, flake-debt-drain,
-        flake-debt-resolution.
+        stale-service-restart, merge-heartbeat, verify-admission-watch,
+        flake-debt-drain, flake-debt-resolution.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
         after ``start_all()`` returns) needs the escalation server live and the
         merge worker CONSTRUCTED, not running; ``_launch_merge_worker_loop``
-        runs its loop after ``scheduler.finish_startup()``. The
-        seven sweeps are conditionally registered on their own
-        ``config.X_enabled`` gate — ``BackgroundService`` itself has no
-        ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
-        absent from the registry. The last five always run: they must keep
+        runs its loop after ``scheduler.finish_startup()``. Each sweep
+        that has a config enable gate is registered only when that gate is
+        on — ``BackgroundService`` itself has no ``enabled`` field (PRD §5.3
+        shape); a disabled sweep is simply absent from the registry. The last five always run: they must keep
         their cadence whatever the dispatch loop is doing (task 5344; the
         verify-admission watch, task 5628; the flake-debt drain, task 6934;
         the flake-debt resolution sweep, task 8409).
@@ -2600,7 +2599,7 @@ class Harness:
         gc = TaskMetaGc(
             self.git_ops.worktree_base,
             read_statuses=lambda ids: self.scheduler.get_statuses(ids),
-            grace_secs=settings.grace_days * 86400,
+            grace_secs=settings.grace_secs,
             failure_threshold=settings.failure_streak_threshold,
             escalate=lambda l1: file_sentinel_l1(self._escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(

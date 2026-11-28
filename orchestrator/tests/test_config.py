@@ -2927,6 +2927,9 @@ class TestTaskMetaGcConfig:
         with pytest.raises(ValidationError):
             TaskMetaGcConfig.model_validate({field: 0})
 
+    def test_grace_secs_is_grace_days_in_seconds(self):
+        assert TaskMetaGcConfig.model_validate({'grace_days': 1.5}).grace_secs == 129600.0
+
     def test_yaml_stanza_overrides_the_defaults(self, monkeypatch, tmp_path: Path):
         config_path = tmp_path / 'orchestrator.yaml'
         config_path.write_text(yaml.dump({'task_meta_gc': {'grace_days': 21, 'enabled': False}}))

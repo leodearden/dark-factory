@@ -3375,6 +3375,10 @@ class TaskMetaGcConfig(BaseModel):
         description='Consecutive failed passes before the born-at-L1 escalation is filed.',
     )
 
+    @property
+    def grace_secs(self) -> float:
+        return self.grace_days * 86400
+
 
 class RecoveryEmissionConfig(BaseModel):
     """Structured recovery-decision emission (task 3535, PRD D5).
