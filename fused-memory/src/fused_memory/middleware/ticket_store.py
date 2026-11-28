@@ -9,8 +9,8 @@ so it waits for its ``next_attempt_at`` and the ticket janitor requeues it to
 :class:`DeferReason` of the latest one, which says why it could not.
 ``reason_attempts`` counts the consecutive deferrals for that reason, the
 streak that began at ``reason_first_deferred_at`` and last deferred at
-``last_deferred_at``; ``last_defer_error`` is the latest deferral's scrubbed
-error. All of them survive the requeue. A parked ticket has no terminal bound:
+``last_deferred_at``; ``first_deferred_at`` is the ticket's first deferral for
+any reason, and ``last_defer_error`` is the latest deferral's scrubbed error. All of them survive the requeue. A parked ticket has no terminal bound:
 it waits for a verdict.
 
 A ``pending`` row whose worker is gone (a restart, or a dead worker) is
@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS tickets (
     reason_attempts INTEGER NOT NULL DEFAULT 0,
     reason_first_deferred_at TEXT,
     last_deferred_at TEXT,
+    first_deferred_at TEXT,
     model_verdict INTEGER NOT NULL DEFAULT 0
 );
 """
@@ -196,13 +197,17 @@ WHERE project_id = ? AND status IN ({', '.join('?' * len(TASK_LANDED_STATUSES))}
 
 # A ticket ``other`` resolved where a model verdict put it while parked ticket
 # ``parked`` kept failing: strictly between the first and the latest deferral
-# of its current reason streak. A legacy row's NULL window matches nothing.
+# of its current reason streak, or of its whole parked history when that streak
+# is a single deferral and so spans no time. A legacy row's NULL window matches
+# nothing.
 _LANDED_PARAMS: Final = {f'landed_{i}': status for i, status in enumerate(TASK_LANDED_STATUSES)}
 _CURATED_WHILE_FAILING_SQL = f"""
     other.project_id = parked.project_id
     AND other.status IN ({', '.join(f':{name}' for name in _LANDED_PARAMS)})
     AND other.model_verdict = 1
-    AND other.resolved_at > parked.reason_first_deferred_at
+    AND other.resolved_at > CASE WHEN parked.reason_attempts > 1
+                                 THEN parked.reason_first_deferred_at
+                                 ELSE parked.first_deferred_at END
     AND other.resolved_at < parked.last_deferred_at
 """
 
@@ -243,6 +248,7 @@ _CURATION_COLUMNS: Final = {
     'reason_attempts': 'INTEGER NOT NULL DEFAULT 0',
     'reason_first_deferred_at': 'TEXT',
     'last_deferred_at': 'TEXT',
+    'first_deferred_at': 'TEXT',
     'model_verdict': 'INTEGER NOT NULL DEFAULT 0',
 }
 
@@ -483,14 +489,14 @@ class TicketStore:
                 UPDATE tickets
                 SET status = ?, attempts = ?, next_attempt_at = ?, defer_reason = ?, reason = ?,
                     last_defer_error = ?, reason_attempts = ?, reason_first_deferred_at = ?,
-                    last_deferred_at = ?
+                    last_deferred_at = ?, first_deferred_at = COALESCE(first_deferred_at, ?)
                 WHERE ticket_id = ? AND status = ?
                 """,
                 (
                     TicketStatus.AWAITING_CURATION, attempts, _utc_iso(next_attempt_at),
                     reason.value, deferral_justification(reason),
                     scrub_defer_error(error), reason_attempts, reason_first_deferred_at,
-                    deferred_at,
+                    deferred_at, deferred_at,
                     ticket_id, TicketStatus.PENDING,
                 ),
             )
@@ -533,7 +539,8 @@ class TicketStore:
 
         A parked ticket is :attr:`BacklogKind.OTHERS_CURATED` when some other
         ticket of its project resolved where a model verdict put it strictly
-        inside its current reason streak, and :attr:`BacklogKind.NOTHING_CURATED`
+        inside its current reason streak (its whole parked history when that
+        streak is one deferral), and :attr:`BacklogKind.NOTHING_CURATED`
         otherwise.
         """
         rows = await self._require_access().read_all(

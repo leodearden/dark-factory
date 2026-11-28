@@ -91,6 +91,7 @@ async def test_initialize_creates_schema_and_reinit_after_close_is_safe(tmp_path
             'reason_attempts',
             'reason_first_deferred_at',
             'last_deferred_at',
+            'first_deferred_at',
             'model_verdict',
         }
         assert expected_columns == col_names, (
@@ -264,7 +265,7 @@ async def test_get_returns_row_or_none(store):
         'task_id', 'reason', 'result_json', 'created_at', 'resolved_at',
         'expires_at', 'escalated_at', 'attempts', 'next_attempt_at', 'defer_reason',
         'last_defer_error', 'reason_attempts', 'reason_first_deferred_at', 'last_deferred_at',
-        'model_verdict',
+        'first_deferred_at', 'model_verdict',
     }
     assert expected_keys == set(row.keys())
     assert row['ticket_id'] == ticket_id
@@ -1077,6 +1078,7 @@ class TestCurationParking:
         row = await store.get(tid)
         assert (row['defer_reason'], row['attempts']) == ('corpus-failed', 3)
         assert _history(row) == ('AttributeError: c', 1, _T3.isoformat(), _T3.isoformat())
+        assert row['first_deferred_at'] == _T1.isoformat()
 
     @pytest.mark.asyncio
     async def test_the_stored_error_is_the_latest_deferrals_even_when_it_has_none(self, store):

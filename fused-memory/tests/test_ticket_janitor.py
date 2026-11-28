@@ -1901,6 +1901,36 @@ class TestCurationBacklogEscalation:
             ]
 
     @pytest.mark.asyncio
+    async def test_a_poisoned_ticket_after_one_blip_files_no_blocking_nothing_curated_record(
+        self, store, tmp_path, pid,
+    ):
+        llm_failed = DeferReason.LLM_FAILED
+        start = datetime.now(UTC) - timedelta(hours=2)
+        reasons = [llm_failed] * 10 + [DeferReason.ALL_ACCOUNTS_CAPPED, llm_failed]
+        ticket_id = await store.submit(project_id=pid, candidate_json=_candidate_blob(title='poisoned'))
+        for n, reason in enumerate(reasons):
+            if n:
+                assert await store.requeue_awaiting_curation(ticket_id)
+            await store.mark_awaiting_curation(
+                ticket_id, reason=reason, policy=_PARK_POLICY, error='RuntimeError: bad input',
+                now=start + timedelta(minutes=n),
+            )
+        await seed_resolved_ticket(
+            store, tmp_path / 'tickets.db', pid, status='created',
+            latency_s=1.0, resolved_at=start + timedelta(minutes=5, seconds=30), model_verdict=True,
+        )
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert self._pending(tmp_path, llm_failed) == []
+        [record] = self._pending(tmp_path, llm_failed, BacklogKind.OTHERS_CURATED)
+        assert record.severity == 'info'
+        detail = json.loads(record.detail)
+        assert (detail['max_attempts'], detail['max_reason_attempts'], detail['curated_meanwhile']) == (
+            12, 1, 1,
+        )
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('reason', list(DeferReason))
     async def test_an_others_curated_record_is_info_for_every_reason(self, store, tmp_path, pid, reason):
         await self._failing_while_one_other_curates(
