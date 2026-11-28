@@ -9,12 +9,9 @@ the gate row says why the docs arm missed.
 """
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import dataclasses
 import functools
-import subprocess
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -27,13 +24,12 @@ from _narrow_gate_fixtures import (
     NarrowGateRecorder,
     scene_config_with_registry,
 )
-from _orch_helpers import git_env_with_ceiling
-from df_pytest_isolation import git_redirect_env
+from _reverify_gate_fixtures import GIT_CONFIG, RebasedMerge, git, rebased_merge
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeOutcome
 from orchestrator.merge_lane.gates import _reverify_rebased_tree, note_queue_verified_main_tip
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
@@ -51,51 +47,25 @@ _SEED = RepoSeed(
     ),
     message='Initial commit',
 )
-_GIT = GitConfig(
-    main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
-    push_after_advance=False,
-)
 _DOCS_PATHS = ['docs/**', '*.md']
 _DOCS_MOVE = {'docs/n.md': 'n\n'}
 
 Gated = MergeOutcome | GateClearance | ReverifyDispatch
 
 
-def _git(cwd: Path, *args: str) -> str:
-    env = git_env_with_ceiling(cwd)
-    for key in git_redirect_env(env):
-        del env[key]
-    completed = subprocess.run(
-        ['git', *args], cwd=cwd, env=env, check=True, capture_output=True, text=True,
-    )
-    return completed.stdout.strip()
-
-
 def _commit(root: Path, files: dict[str, str], message: str) -> str:
     for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
-    _git(root, 'add', '--', *files)
-    _git(root, 'commit', '-m', message)
-    return _git(root, 'rev-parse', 'HEAD')
+    git(root, 'add', '--', *files)
+    git(root, 'commit', '-m', message)
+    return git(root, 'rev-parse', 'HEAD')
 
 
 def _with_docs_line(line_no: int, text: str) -> dict[str, str]:
     lines = [f'a line {n}\n' for n in range(1, _DOCS_LINES + 1)]
     lines[line_no - 1] = f'{text}\n'
     return {'docs/a.md': ''.join(lines)}
-
-
-@dataclasses.dataclass(frozen=True)
-class _Rebased:
-    """A verified merge commit, rebased onto a main that moved under its verify."""
-
-    request: MergeRequest
-    merge_wt: Path
-    verified: str
-    rebased_from: str
-    rebased_onto: str
-    rebased_sha: str
 
 
 @dataclasses.dataclass
@@ -109,7 +79,7 @@ class _Scene:
     def config(self, *, reverify_docs_delta: bool = True, merge_verify_breadth: str = 'full') -> OrchestratorConfig:
         gate = NarrowMergeGateConfig(enabled=True, reverify_docs_delta=reverify_docs_delta, docs_paths=_DOCS_PATHS)
         config = scene_config_with_registry(
-            self.tmp_path / 'dark-factory-orchestrator.yaml', self.repo, _GIT,
+            self.tmp_path / 'dark-factory-orchestrator.yaml', self.repo, GIT_CONFIG,
             merge_verify_breadth=merge_verify_breadth, narrow_merge_gate=gate,
         )
         # The autouse isolation pins DF's own yaml; this scene's gate must be the one it set.
@@ -117,36 +87,26 @@ class _Scene:
         assert list(config.module_configs_or_empty) == ['pkg']
         return config
 
-    @contextlib.asynccontextmanager
-    async def rebased(
+    def rebased(
         self, config: OrchestratorConfig, drift: dict[str, str], *,
         branch: dict[str, str] | None = None, queue_landed: bool = False,
-    ) -> AsyncIterator[_Rebased]:
+    ) -> contextlib.AbstractAsyncContextManager[RebasedMerge]:
         """*branch* merged and verified, then main moves by *drift* and the merge worktree rebases onto it."""
-        branch_wt = (await self.git_ops.create_worktree(TASK_ID)).path
-        _commit(branch_wt, branch or {'b.txt': 'b\n'}, 'branch change')
-        merged = await self.git_ops.merge_to_main(branch_wt, TASK_ID)
-        assert merged.success and merged.merge_worktree is not None, merged
-        merge_wt = merged.merge_worktree
-        try:
-            rebased_from = _git(self.repo, 'rev-parse', 'main')
-            verified = _git(merge_wt, 'rev-parse', 'HEAD')
-            rebased_onto = _commit(self.repo, drift, 'main moves')
+
+        def moves_main(repo: Path) -> str:
+            rebased_onto = _commit(repo, drift, 'main moves')
             if queue_landed:
-                note_queue_verified_main_tip(self.repo, rebased_onto)
-            _git(merge_wt, 'rebase', rebased_onto)
-            yield _Rebased(
-                request=_request(config, branch_wt),
-                merge_wt=merge_wt, verified=verified,
-                rebased_from=rebased_from, rebased_onto=rebased_onto,
-                rebased_sha=_git(merge_wt, 'rev-parse', 'HEAD'),
-            )
-        finally:
-            if merge_wt.exists():
-                await self.git_ops.cleanup_merge_worktree(merge_wt)
+                note_queue_verified_main_tip(repo, rebased_onto)
+            return rebased_onto
+
+        return rebased_merge(
+            self.git_ops, config, TASK_ID,
+            branch_change=lambda branch_wt: _commit(branch_wt, branch or {'b.txt': 'b\n'}, 'branch change'),
+            drift=moves_main,
+        )
 
     async def gate(
-        self, rebased: _Rebased, *, dispatch_reverify: bool = True, merge_sha: str | None = None,
+        self, rebased: RebasedMerge, *, dispatch_reverify: bool = True, merge_sha: str | None = None,
     ) -> Gated:
         verify = functools.partial(
             run_post_merge_verify, verifier=FakeVerifier(delegates_to(self.recorder)), event_store=self.store,
@@ -169,19 +129,6 @@ class _Scene:
         return row
 
 
-def _request(config: OrchestratorConfig, worktree: Path) -> MergeRequest:
-    return MergeRequest(
-        task_id=TASK_ID,
-        branch=QueuedBranch.parse(TASK_ID, _GIT.branch_prefix),
-        worktree=worktree,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-    )
-
-
 @pytest.fixture
 def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     repo = seed_repo(tmp_path / 'repo', _SEED)
@@ -189,7 +136,7 @@ def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     # project_root; module discovery must walk the repo.
     monkeypatch.setenv('ORCH_PROJECT_ROOT', str(repo))
     return _Scene(
-        tmp_path=tmp_path, repo=repo, git_ops=GitOps(_GIT, repo),
+        tmp_path=tmp_path, repo=repo, git_ops=GitOps(GIT_CONFIG, repo),
         store=EventStore(tmp_path / 'runs.db', 'run-6661'),
     )
 

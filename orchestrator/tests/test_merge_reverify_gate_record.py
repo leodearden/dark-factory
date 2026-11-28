@@ -12,8 +12,7 @@ import contextlib
 import dataclasses
 import functools
 import logging
-import subprocess
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -28,13 +27,12 @@ from _merge_lane_fakes import (
     merge_through_lane,
     passes,
 )
-from _orch_helpers import git_env_with_ceiling
-from df_pytest_isolation import git_redirect_env
+from _reverify_gate_fixtures import GIT_CONFIG, RebasedMerge, git, merge_request, rebased_merge
 
-from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import _reverify_rebased_tree, note_queue_verified_main_tip
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
@@ -412,23 +410,9 @@ _SEED = RepoSeed(
     ),
     message='Initial commit',
 )
-_GIT = GitConfig(
-    main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
-    push_after_advance=False,
-)
 _GATE_LOGGER = 'orchestrator.merge_lane'
 
 Drift = Callable[[Path], str]
-
-
-def _git(cwd: Path, *args: str) -> str:
-    env = git_env_with_ceiling(cwd)
-    for key in git_redirect_env(env):
-        del env[key]
-    completed = subprocess.run(
-        ['git', *args], cwd=cwd, env=env, check=True, capture_output=True, text=True,
-    )
-    return completed.stdout.strip()
 
 
 def _edit_shared_line(root: Path, line_no: int, text: str) -> str:
@@ -436,9 +420,9 @@ def _edit_shared_line(root: Path, line_no: int, text: str) -> str:
     lines = path.read_text().splitlines(keepends=True)
     lines[line_no - 1] = f'{text}\n'
     path.write_text(''.join(lines))
-    _git(root, 'add', '--', 'shared.txt')
-    _git(root, 'commit', '-m', f'edit shared line {line_no}')
-    return _git(root, 'rev-parse', 'HEAD')
+    git(root, 'add', '--', 'shared.txt')
+    git(root, 'commit', '-m', f'edit shared line {line_no}')
+    return git(root, 'rev-parse', 'HEAD')
 
 
 def _drift_on_the_branchs_file(repo: Path) -> str:
@@ -447,9 +431,9 @@ def _drift_on_the_branchs_file(repo: Path) -> str:
 
 def _drift_elsewhere(repo: Path) -> str:
     (repo / 'unrelated.txt').write_text('drift\n')
-    _git(repo, 'add', '--', 'unrelated.txt')
-    _git(repo, 'commit', '-m', 'drift: unrelated direct commit')
-    return _git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'add', '--', 'unrelated.txt')
+    git(repo, 'commit', '-m', 'drift: unrelated direct commit')
+    return git(repo, 'rev-parse', 'HEAD')
 
 
 _MAIN_SOURCE_FILE = 'app.py'
@@ -457,9 +441,9 @@ _MAIN_SOURCE_FILE = 'app.py'
 
 def _drift_adding_a_source_file(repo: Path) -> str:
     (repo / _MAIN_SOURCE_FILE).write_text('VALUE = 1\n')
-    _git(repo, 'add', '--', _MAIN_SOURCE_FILE)
-    _git(repo, 'commit', '-m', 'drift: a source file lands on main')
-    return _git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'add', '--', _MAIN_SOURCE_FILE)
+    git(repo, 'commit', '-m', 'drift: a source file lands on main')
+    return git(repo, 'rev-parse', 'HEAD')
 
 
 def _queue_landed(drift: Drift) -> Drift:
@@ -477,7 +461,7 @@ class _Scene:
     store: EventStore
 
     def config(self, **overrides: Any) -> OrchestratorConfig:
-        return lane_scene_config(self.repo, _GIT, **overrides)
+        return lane_scene_config(self.repo, GIT_CONFIG, **overrides)
 
     def gate_rows(self) -> list[dict[str, Any]]:
         return [
@@ -495,62 +479,19 @@ class _Scene:
 def _scene(tmp_path: Path) -> _Scene:
     repo = seed_repo(tmp_path / 'repo', _SEED)
     return _Scene(
-        repo=repo, git_ops=GitOps(_GIT, repo),
+        repo=repo, git_ops=GitOps(GIT_CONFIG, repo),
         store=EventStore(tmp_path / 'runs.db', 'run-5064'),
     )
 
 
-def _request(config: OrchestratorConfig, task_id: str, worktree: Path) -> MergeRequest:
-    return MergeRequest(
-        task_id=task_id,
-        branch=QueuedBranch.parse(task_id, _GIT.branch_prefix),
-        worktree=worktree,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-    )
-
-
-@dataclasses.dataclass(frozen=True)
-class _Rebased:
-    """A verified merge commit, rebased onto a main that moved under its verify."""
-
-    request: MergeRequest
-    merge_wt: Path
-    verified: str
-    rebased_from: str
-    rebased_onto: str
-    rebased_sha: str
-
-
-@contextlib.asynccontextmanager
-async def _rebased_merge(
+def _rebased_merge(
     scene: _Scene, config: OrchestratorConfig, drift: Drift,
-) -> AsyncIterator[_Rebased]:
-    task_id = 'gate-5064'
-    branch_wt = (await scene.git_ops.create_worktree(task_id)).path
-    _edit_shared_line(branch_wt, 2, 'shared line 2, edited by the branch')
-    merged = await scene.git_ops.merge_to_main(branch_wt, task_id)
-    assert merged.success and merged.merge_worktree is not None, merged
-    merge_wt = merged.merge_worktree
-    try:
-        rebased_from = _git(scene.repo, 'rev-parse', 'main')
-        verified = _git(merge_wt, 'rev-parse', 'HEAD')
-        rebased_onto = drift(scene.repo)
-        _git(merge_wt, 'rebase', rebased_onto)
-        yield _Rebased(
-            request=_request(config, task_id, branch_wt),
-            merge_wt=merge_wt,
-            verified=verified,
-            rebased_from=rebased_from,
-            rebased_onto=rebased_onto,
-            rebased_sha=_git(merge_wt, 'rev-parse', 'HEAD'),
-        )
-    finally:
-        if merge_wt.exists():
-            await scene.git_ops.cleanup_merge_worktree(merge_wt)
+) -> contextlib.AbstractAsyncContextManager[RebasedMerge]:
+    return rebased_merge(
+        scene.git_ops, config, 'gate-5064',
+        branch_change=lambda branch_wt: _edit_shared_line(branch_wt, 2, 'shared line 2, edited by the branch'),
+        drift=drift,
+    )
 
 
 @dataclasses.dataclass
@@ -570,7 +511,7 @@ class _CountedVerify:
 
 async def _gate_result(
     scene: _Scene,
-    rebased: _Rebased,
+    rebased: RebasedMerge,
     run_post_merge_verify: Callable[..., Awaitable[MergeOutcome | None]],
     *,
     merge_sha: str | None = None,
@@ -601,7 +542,7 @@ async def _gate_result(
 
 async def _gate(
     scene: _Scene,
-    rebased: _Rebased,
+    rebased: RebasedMerge,
     verifier: FakeVerifier,
     *,
     merge_sha: str | None = None,
@@ -618,13 +559,13 @@ async def _gate(
     return result
 
 
-def _check_out_the_verified_tree(scene: _Scene, rebased: _Rebased) -> str:
+def _check_out_the_verified_tree(scene: _Scene, rebased: RebasedMerge) -> str:
     """Put *rebased*'s merge worktree on a new commit over the drift carrying the verified tree."""
-    same_tree_sha = _git(
+    same_tree_sha = git(
         scene.repo, 'commit-tree', f'{rebased.verified}^{{tree}}',
         '-p', rebased.rebased_onto, '-m', 'same tree',
     )
-    _git(rebased.merge_wt, 'reset', '--hard', same_tree_sha)
+    git(rebased.merge_wt, 'reset', '--hard', same_tree_sha)
     return same_tree_sha
 
 
@@ -637,7 +578,7 @@ def _history_leg_config(
     )
 
 
-def _scoped_to(rebased: _Rebased, module: ModuleConfig, task_files: list[str]) -> _Rebased:
+def _scoped_to(rebased: RebasedMerge, module: ModuleConfig, task_files: list[str]) -> RebasedMerge:
     """*rebased* with its request scoped to *module* and *task_files*."""
     request = dataclasses.replace(
         rebased.request, module_configs=[module], task_files=task_files,
@@ -796,7 +737,7 @@ class TestReverifyGateRecordsItsDecision:
             ),
             _drift_elsewhere,
         ) as rebased:
-            same_tree_sha = _git(
+            same_tree_sha = git(
                 scene.repo, 'commit-tree', f'{rebased.verified}^{{tree}}',
                 '-p', rebased.rebased_onto, '-m', 'same tree',
             )
@@ -819,7 +760,7 @@ class TestReverifyGateRecordsItsDecision:
             scene.config(merge_verify_breadth='full', merge_gate_history_pure=False),
             _drift_elsewhere,
         ) as rebased:
-            same_tree_sha = _git(
+            same_tree_sha = git(
                 scene.repo, 'commit-tree', f'{rebased.verified}^{{tree}}',
                 '-p', rebased.rebased_onto, '-m', 'same tree',
             )
@@ -1076,7 +1017,7 @@ class TestTheReverifyArmCanBeHandedBackAsADispatch:
             merge_gate_history_test_command=None,
         )
         async with _rebased_merge(scene, config, _drift_elsewhere) as rebased:
-            same_tree_sha = _git(
+            same_tree_sha = git(
                 scene.repo, 'commit-tree', f'{rebased.verified}^{{tree}}',
                 '-p', rebased.rebased_onto, '-m', 'same tree',
             )
@@ -1190,11 +1131,11 @@ class TestSingleBranchGateIsRecorded:
         branch_wt = (await scene.git_ops.create_worktree('lane-5064')).path
         _edit_shared_line(branch_wt, 2, 'shared line 2, edited by the branch')
         outcome = await _through_the_lane(
-            scene, _request(config, 'lane-5064', branch_wt), _drift_on_the_branchs_file,
+            scene, merge_request(config, 'lane-5064', branch_wt), _drift_on_the_branchs_file,
         )
 
         assert outcome.status == 'done', outcome
-        landed = _git(scene.repo, 'rev-parse', 'main')
+        landed = git(scene.repo, 'rev-parse', 'main')
         [row] = scene.gate_rows()
         assert (row['task_id'], row['reason'], row['reverify'], row['overlap']) == (
             'lane-5064', 'overlap', True, ['shared.txt'],
@@ -1212,18 +1153,18 @@ class TestSingleBranchGateIsRecorded:
         head_wt = (await scene.git_ops.create_worktree('head')).path
         head_commit = _edit_shared_line(head_wt, 2, 'shared line 2, edited by the head')
         follower_wt = (await scene.git_ops.create_worktree('follower')).path
-        _git(follower_wt, 'merge', '--ff-only', head_commit)
+        git(follower_wt, 'merge', '--ff-only', head_commit)
         _edit_shared_line(follower_wt, 10, 'shared line 10, edited by the follower')
 
         def lands_the_heads_patch(repo: Path) -> str:
-            _git(repo, 'cherry-pick', '-x', head_commit)
-            return _git(repo, 'rev-parse', 'HEAD')
+            git(repo, 'cherry-pick', '-x', head_commit)
+            return git(repo, 'rev-parse', 'HEAD')
 
         outcome = await _through_the_lane(
-            scene, _request(config, 'follower', follower_wt), lands_the_heads_patch,
+            scene, merge_request(config, 'follower', follower_wt), lands_the_heads_patch,
         )
 
         assert outcome.status == 'done', outcome
         [row] = scene.gate_rows()
         assert (row['task_id'], row['reason'], row['reverify']) == ('follower', 'same_tree', False)
-        assert row['merge_sha'] == _git(scene.repo, 'rev-parse', 'main')
+        assert row['merge_sha'] == git(scene.repo, 'rev-parse', 'main')
