@@ -314,7 +314,6 @@ def foreign_lane_lock_holder(
                 break  # the child owns it — contention is observable
             release_merge_verify_flock(probe)
             if time.monotonic() >= deadline:
-                _kill_and_reap()
                 pytest.fail(
                     f'flock(1) child never took {lock_path} within '
                     f'{_FOREIGN_HOLDER_STARTUP_SECS}s — the foreign-holder '
@@ -326,7 +325,6 @@ def foreign_lane_lock_holder(
             lock_path, child.pid, timeout=_FOREIGN_HOLDER_ATTRIBUTION_SECS,
         )
         if child.pid not in holders:
-            _kill_and_reap()
             pytest.fail(
                 f'{lock_path} is held, but /proc/locks does not attribute it '
                 f'to flock(1) child {child.pid} within '
@@ -1442,7 +1440,7 @@ def test_foreign_holder_fixture_fails_loudly_when_attribution_never_settles(
 
     Only the transient-single-bad-read path is pinned above. A regression
     that inverted the gate's ``if child.pid not in holders:`` condition, or
-    that raised without killing the holder first, would let every
+    that failed without killing the holder, would let every
     downstream "the foreign holder" assertion go back to racing
     ``/proc/locks`` while this whole suite stayed green — precisely the
     failure mode task 3598 exists to prevent.
@@ -1470,16 +1468,16 @@ def test_foreign_holder_fixture_fails_loudly_when_attribution_never_settles(
             'attribution never settles'
         )
 
-    # The gate's side effect: it must kill the foreign holder before
-    # failing, not merely raise and leave it running. A
+    # The failure must leave the ``with`` only after the fixture has killed
+    # the foreign holder, not leave it running. A
     # genuinely killed child releases the flock, so a fresh probe-acquire
-    # now succeeds; a gate that raised without cleaning up would leave the
+    # now succeeds; a fixture that failed without cleaning up would leave the
     # lock held, and this probe would return None instead.
     probe = acquire_merge_verify_flock(lock_path, 0.0)
     assert probe is not None, (
-        'the gate must kill the foreign holder before '
-        'failing — a broken gate that raised without cleaning up would '
-        'leak the held lane lock past this very test'
+        'the fixture must kill the foreign holder before its '
+        'failure leaves the with block — a fixture that failed without '
+        'cleaning up would leak the held lane lock past this very test'
     )
     release_merge_verify_flock(probe)
 
