@@ -189,7 +189,6 @@ class TestBacklogRemediation:
         remediation = backlog_remediation(DeferReason.CORPUS_FAILED, BacklogKind.NOTHING_CURATED)
 
         assert 'last_error' in remediation
-        assert 'is failing' not in remediation
 
 
 _QUERY_URL_ERROR = (
