@@ -10,6 +10,7 @@ the escalation queue are real.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 from typing import Final, Literal
 
@@ -1159,6 +1160,7 @@ class TestAdjudicatorMemo:
         row = await _row(ledger, topic=OTHER_TOPIC, run_id='run-p2')
         assert row.state == 'unresolved'
         assert _outcome(row).reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
+        assert _outcome(row).adjudication_reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
         assert report.stats['auto_consolidation_memo_hits'] == 1
         assert report.stats['auto_consolidation_adjudications'] == 0
         assert report.stats['auto_consolidation_adjudication_cost_usd'] == 0.0
@@ -1181,7 +1183,8 @@ class TestAdjudicatorMemo:
         assert len(requests_of(wiring)) == 1
         row = await _row(ledger, run_id='run-p2')
         assert row.state == 'addressed'
-        assert _outcome(row).reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
+        assert _outcome(row).reused_from is None
+        assert _outcome(row).adjudication_reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
         for member in members:
             assert svc.metadata_of(member)['topic'] == TOPIC
 
@@ -1482,6 +1485,41 @@ class TestClosureFailure:
         assert report.stats['auto_consolidation_reverted'] == 0
 
     @pytest.mark.asyncio
+    async def test_a_reused_dry_run_proceed_that_reverts_is_refused_next_cycle(
+        self, ledger, queue,
+    ):
+        """E10."""
+        svc = FakeMemoryService(ledger, consolidation_auto=enabled_config(enabled=False))
+        members = _untaggable_cluster(svc)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        wiring = _wiring(svc)
+        await run(svc, queue=queue, adjudicator=wiring)
+        assert (await _row(ledger)).state == 'dry_run'
+        svc.config.consolidation_auto.enabled = True
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p2')
+        await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-2')
+        reverted = await _row(ledger, run_id='run-p2')
+        assert reverted.state == 'reverted'
+        assert _outcome(reverted).reused_from is None
+        assert _outcome(reverted).adjudication_reused_from == ProposalRef(topic=TOPIC, run_id='run-p1')
+        writes_before = svc.write_awaits()
+        pending_before = [e.id for e in queue.get_pending()]
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p3')
+
+        report = await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-3')
+
+        row = await _row(ledger, run_id='run-p3')
+        assert row.state == 'refused'
+        outcome = _outcome(row)
+        assert outcome.reason_codes == ('closure_failed_previously',)
+        assert outcome.reused_from == ProposalRef(topic=TOPIC, run_id='run-p2')
+        assert len(requests_of(wiring)) == 1
+        assert svc.write_awaits() == writes_before
+        assert [e.id for e in queue.get_pending()] == pending_before
+        assert svc.canonical_ids() == []
+        assert report.stats['auto_consolidation_reverted'] == 0
+
+    @pytest.mark.asyncio
     async def test_a_revert_that_cannot_delete_the_canonical_files_one_blocking_record(
         self, svc, ledger, queue,
     ):
@@ -1600,6 +1638,65 @@ class TestExecutionRefusal:
         assert report.stats['auto_consolidation_refusals'] == {'execution_refused': 1}
         (esc,) = _pending(queue)
         assert 'TimeoutError' in esc.detail
+
+    @pytest.mark.asyncio
+    async def test_a_repeated_execution_refusal_is_a_memo_copy(self, ledger, queue, caplog):
+        svc = FakeMemoryService(ledger, mem0_update=_CURATOR_ONLY)
+        members = svc.seed_many(4)
+        wiring = _wiring(svc)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        await run(svc, queue=queue, adjudicator=wiring)
+        pending_before = [e.id for e in queue.get_pending()]
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p2')
+        caplog.clear()
+
+        with caplog.at_level(logging.ERROR, logger=_EXECUTOR_LOGGER):
+            await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-2')
+
+        row = await _row(ledger, run_id='run-p2')
+        assert row.state == 'refused'
+        outcome = _outcome(row)
+        assert outcome.reason_codes == ('execution_refused',)
+        assert outcome.reused_from == ProposalRef(TOPIC, 'run-p1')
+        assert outcome.adjudication_reused_from == ProposalRef(TOPIC, 'run-p1')
+        assert len(requests_of(wiring)) == 1
+        assert [e.id for e in queue.get_pending()] == pending_before
+        assert svc.write_awaits() == (0, 0, 0, 0)
+        assert [
+            r for r in caplog.records if r.name == _EXECUTOR_LOGGER and r.levelno >= logging.ERROR
+        ] == []
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_after_a_reused_proceed_is_an_original(self, ledger, queue):
+        svc = FakeMemoryService(
+            ledger, consolidation_auto=enabled_config(enabled=False), mem0_update=_CURATOR_ONLY,
+        )
+        members = svc.seed_many(4)
+        wiring = _wiring(svc)
+        await propose(ledger, topic=TOPIC, member_ids=members)
+        await run(svc, queue=queue, adjudicator=wiring)
+        assert (await _row(ledger)).state == 'dry_run'
+        svc.config.consolidation_auto.enabled = True
+        await propose(ledger, topic=TOPIC, member_ids=members, run_id='run-p2')
+        pending_before = {e.id for e in queue.get_pending()}
+
+        await run(svc, queue=queue, adjudicator=wiring, run_id='run-exec-2')
+
+        row = await _row(ledger, run_id='run-p2')
+        assert row.state == 'refused'
+        outcome = _outcome(row)
+        assert outcome.reason_codes == ('execution_refused',)
+        assert outcome.reused_from is None
+        assert outcome.adjudication_reused_from == ProposalRef(TOPIC, 'run-p1')
+        filed = [e for e in queue.get_pending() if e.id not in pending_before]
+        assert [(e.category, e.severity) for e in filed] == [(REFUSED_CATEGORY, 'info')]
+        rows = await ledger.list_by_flag_type(PROJECT_ID, RECORD_KIND_CONSOLIDATION_PROPOSAL, TOPIC)
+        assert refusal_streak(rows) == 1
+
+
+#: An executor the mem0 metadata patch refuses: only ``curator-`` agents may patch.
+_CURATOR_ONLY = Mem0UpdateConfig(metadata_patch_allowed_agent_prefixes=['curator-'])
+_EXECUTOR_LOGGER = 'fused_memory.reconciliation.consolidation_auto_executor'
 
 
 def _pending(queue, category=REFUSED_CATEGORY):
