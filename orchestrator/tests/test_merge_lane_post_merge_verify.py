@@ -28,7 +28,7 @@ from _merge_lane_fakes import (
     passes,
     raises,
 )
-from _narrow_gate_fixtures import REGISTERED_MODULE, SOURCE
+from _narrow_gate_fixtures import REGISTERED_MODULE, SOURCE, NarrowGateRecorder
 
 from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventType
@@ -280,26 +280,6 @@ class _RecordingEventStore:
         return [data for kind, data in self.events if kind == event_type]
 
 
-class _ScopedRecorder:
-    """A scoped verify that records the narrow decision it was handed and answers as the executor would.
-
-    A workspace-forced verify runs the full gate before any narrow plan is reached.
-    """
-
-    def __init__(self) -> None:
-        self.decisions: list[NarrowGateDecision | None] = []
-        self.trivial = False
-
-    async def __call__(self, *_args: Any, **options: Any) -> VerifyResult:
-        decision = options.get('narrow_gate')
-        self.decisions.append(decision)
-        ran = None if decision is None or options.get('force_workspace') else decision.resolution
-        return VerifyResult(
-            passed=True, test_output='', lint_output='', type_output='', summary='ok',
-            failing_test_ids=[], skipped_test_ids=[], trivial=self.trivial, narrow_gate=ran,
-        )
-
-
 class _NarrowLane:
     """A repo whose main registers one module, with the narrow merge gate configured for its docs."""
 
@@ -310,7 +290,7 @@ class _NarrowLane:
             message='Initial commit',
         ))
         self.events = _RecordingEventStore()
-        self.recorder = _ScopedRecorder()
+        self.recorder = NarrowGateRecorder()
         self.results: list[VerifyResult] = []
 
     def config(self, *, enabled: bool, workspace: bool = False) -> OrchestratorConfig:
