@@ -1,0 +1,92 @@
+{
+  "stream": "S1",
+  "plain_title": "One contract for the alpha module",
+  "summary": {
+    "what_it_works_on": "The alpha module, which three other modules call into directly today.",
+    "problem_today": "Three callers reach into the internals of alpha. Nothing marks where its public surface ends, so a change inside alpha can break a caller silently.",
+    "what_it_will_change": "Every caller reaches alpha through one contract, and the old module name moves to a new file.",
+    "what_the_human_already_ruled": "You ruled that alpha gets one contract before the beta consumers move onto it.",
+    "size_and_risk": "Five tasks, two of them high priority. The risk is a caller that still imports a private name when the shim goes."
+  },
+  "terms": [
+    {
+      "term": "contract",
+      "meaning": "The one interface other modules use to reach a module."
+    },
+    {
+      "term": "shim",
+      "meaning": "A thin module kept only so that old imports keep working."
+    }
+  ],
+  "questions": [
+    {
+      "id": "Q1",
+      "title": "Should alpha or beta own the contract both modules use?",
+      "the_issue": "The choice: which module owns the contract `C1` that alpha and beta both build on. Today neither owns it, and each plan assumes it does.",
+      "why_it_matters": "Two owners would each change the contract, and the other module would break without warning.",
+      "status_check": "Nothing this question depends on has changed. The alpha module was checked at main.",
+      "premise_changed": false,
+      "options": [
+        {
+          "source_option": "alpha owns C1",
+          "name": "Alpha owns the contract",
+          "what_it_means": "Alpha defines the contract and beta only reads it.",
+          "effect_on_the_issue": "Fully. One module changes the contract.",
+          "other_consequences": [
+            "The beta consumers (S2) wait for alpha to publish it."
+          ],
+          "cost_and_risk": "Small. One file moves into alpha."
+        },
+        {
+          "source_option": "beta owns C1",
+          "name": "Beta owns the contract",
+          "what_it_means": "Beta defines the contract and alpha implements it.",
+          "effect_on_the_issue": "Fully, but the owner is the module that changes least.",
+          "other_consequences": [
+            "Alpha has to follow every change beta makes."
+          ],
+          "cost_and_risk": "Medium. Alpha keeps a copy until beta lands."
+        }
+      ],
+      "recommended_letter": "A",
+      "why_recommended": "Alpha already holds the code behind the contract, so owning it there moves the least.",
+      "if_you_disagree": "Beta is the better owner if beta is expected to grow new callers soon."
+    },
+    {
+      "id": "Q2",
+      "title": "Should the alpha shim stay until the beta consumers move?",
+      "the_issue": "The choice: when the alpha shim is deleted. The beta consumers still import through it, and their plan has not delivered its part yet.",
+      "why_it_matters": "Deleting the shim first breaks every beta consumer at once.",
+      "status_check": "The task that deletes the shim is still deferred (task 103).",
+      "premise_changed": false,
+      "options": [
+        {
+          "source_option": "retire now",
+          "name": "Delete the shim now",
+          "what_it_means": "The shim is deleted in the first task of this plan.",
+          "effect_on_the_issue": "Fully for alpha, but it breaks the beta consumers.",
+          "other_consequences": [
+            "The beta plan has to land in the same merge."
+          ],
+          "cost_and_risk": "High. A broken import fails at start-up."
+        },
+        {
+          "source_option": "hold until S2 releases C1",
+          "name": "Keep the shim until beta moves",
+          "what_it_means": "The shim stays until the beta consumers use the contract.",
+          "effect_on_the_issue": "Fully, a little later.",
+          "other_consequences": [
+            "One deferred task waits on the beta plan."
+          ],
+          "cost_and_risk": "Low. The shim is twenty lines."
+        }
+      ],
+      "recommended_letter": "B",
+      "why_recommended": "Keeping the shim costs twenty lines for a few weeks, and deleting it early breaks running code.",
+      "if_you_disagree": "Delete it now if the beta plan is cancelled.",
+      "lead_lines": [
+        "The lead ruled that the shim logs a warning on each import until it is deleted."
+      ]
+    }
+  ]
+}
