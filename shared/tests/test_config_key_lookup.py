@@ -31,7 +31,7 @@ class _Git(BaseModel):
 
 class _Quiet(BaseModel):
     knob: int = 0
-    other: str = ''
+    enabled: bool = False
 
 
 class _Stage(StrEnum):
@@ -138,3 +138,55 @@ class TestNotAKey:
         result = _describe(path)
         assert isinstance(result, NoSuchConfigKey)
         assert result.path == path
+
+
+def _missing(path: str) -> NoSuchConfigKey:
+    result = _describe(path)
+    assert isinstance(result, NoSuchConfigKey), result
+    return result
+
+
+class TestNotAKeyHints:
+    def test_a_value_of_a_field_names_that_field(self):
+        missing = _missing('prefer_local')
+        assert missing.value_of == ('host_policy',)
+        assert missing.same_name_at == ()
+        assert missing.nearest_parent is None
+
+    @pytest.mark.parametrize(
+        ('path', 'fields'),
+        [
+            ('a', ('maybe_mode',)),
+            ('x', ('tags',)),
+            ('observe', ('stage',)),
+            ('PREFER_LOCAL', ('host_policy',)),
+            ('git.prefer_local', ('host_policy',)),
+        ],
+    )
+    def test_value_matching_sees_through_wrappers_and_case(self, path, fields):
+        assert _missing(path).value_of == fields
+
+    def test_a_misplaced_key_names_its_real_home(self):
+        assert _missing('spare_warm_lanes').same_name_at == ('git.spare_warm_lanes',)
+
+    def test_a_name_with_several_homes_lists_every_one(self):
+        assert _missing('enabled').same_name_at == ('archive.enabled', 'quiet.enabled')
+        assert _missing('Git.Enabled').same_name_at == ('archive.enabled', 'quiet.enabled')
+
+    @pytest.mark.parametrize(
+        ('path', 'parent'),
+        [
+            ('git.bogus', 'git'),
+            ('GIT.bogus', 'git'),
+            ('env.FOO', 'env'),
+            ('archive.retention.nope', 'archive.retention'),
+            ('archive.retention.max_age_days.deeper', 'archive.retention.max_age_days'),
+            ('git..main_branch', 'git'),
+        ],
+    )
+    def test_nearest_parent_is_the_longest_prefix_that_resolves(self, path, parent):
+        assert _missing(path).nearest_parent == parent
+
+    def test_a_wholly_absent_name_has_no_hints(self):
+        missing = _missing('totally_absent')
+        assert (missing.value_of, missing.same_name_at, missing.nearest_parent) == ((), (), None)
