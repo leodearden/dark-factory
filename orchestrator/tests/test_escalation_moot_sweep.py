@@ -176,6 +176,77 @@ async def test_a_failed_status_read_closes_and_flags_nothing(queue, event_store)
     assert all(not r.amendments for r in queue.get_pending())
 
 
+WATCHER_ROLE = 'escalation-watcher-auto'
+
+
+def _sweep_details(record: Escalation | None) -> list[str]:
+    assert record is not None
+    return [a['detail'] for a in record.amendments if a['agent_role'] == SWEEP_ROLE]
+
+
+class TestFlagIdempotency:
+    """The sweep re-states its flag every pass; only a changed flag is recorded."""
+
+    async def test_an_interleaved_writer_does_not_make_the_flag_repeat(
+        self, queue, event_store,
+    ):
+        _submit(queue, 'esc-100-1', '100', level=2, category='design_concern')
+        ports = FakePorts({'100': 'done'})
+
+        def watcher_amends() -> None:
+            queue.amend(
+                'esc-100-1', summary='watcher framing', detail='unchanged',
+                agent_role=WATCHER_ROLE,
+            )
+
+        results = [await _run(queue, ports, event_store)]
+        watcher_amends()
+        after_watcher = queue.get('esc-100-1')
+        results.append(await _run(queue, ports, event_store))
+        watcher_amends()
+        results.append(await _run(queue, ports, event_store))
+
+        final = queue.get('esc-100-1')
+        assert final is not None and after_watcher is not None
+        assert [a['agent_role'] for a in final.amendments] == [SWEEP_ROLE, WATCHER_ROLE]
+        assert final.updated_at == after_watcher.updated_at
+        assert all(r.flagged == frozenset({'esc-100-1'}) for r in results), (
+            'a suppressed write is still a FLAG verdict'
+        )
+
+    async def test_a_changed_flag_is_recorded_against_the_sweeps_own_latest(
+        self, queue, event_store,
+    ):
+        for task_id in ('T1', 'T2', 'T3'):
+            _submit(queue, f'esc-{task_id}-1', task_id)
+        _submit(
+            queue, 'esc-T1-2', 'T1', level=2,
+            members=['esc-T1-1', 'esc-T2-1', 'esc-T3-1'], root_cause='one cause',
+        )
+        both_running = {'T1': 'done', 'T2': 'in-progress', 'T3': 'in-progress'}
+
+        def watcher_amends() -> None:
+            queue.amend(
+                'esc-T1-2', summary='watcher framing', detail='unchanged',
+                agent_role=WATCHER_ROLE,
+            )
+
+        await _run(queue, FakePorts(both_running), event_store)
+        watcher_amends()
+        await _run(
+            queue, FakePorts({**both_running, 'T2': 'done'}), event_store,
+        )
+        watcher_amends()
+        await _run(queue, FakePorts(both_running), event_store)
+
+        first, second, third = _sweep_details(queue.get('esc-T1-2'))
+        assert 'esc-T2-1' in first and 'esc-T3-1' in first
+        assert 'esc-T3-1' in second and 'esc-T2-1' not in second
+        assert third == first, (
+            "X -> Y -> X is new against the sweep's own latest statement, Y"
+        )
+
+
 class TestLandedEvidence:
     async def test_a_landed_branch_with_no_live_workflow_closes(self, queue, event_store):
         _submit(queue, 'esc-100-1', '100')
