@@ -1,5 +1,6 @@
-"""The INV-3 dead-base ledger: merge commits that will never reach main, what killed
-each, and where a verdict built on one was voided.
+"""The INV-3 dead-base ledger: merge commits that break a chain built on them, because
+their content will never reach main as built, what killed each, and where a verdict
+built on one was voided.
 
 Rationale: ``plans/merge-verdict-integrity-prd.md`` §1 INV-3 for the ledger,
 ``plans/merge-lane-policy-prd.md`` D10 for the killer provenance.
@@ -79,6 +80,16 @@ class DeadBaseLedger:
         self._killers[key] = killer
         while len(self._killers) > self._cap:
             del self._killers[next(iter(self._killers))]
+
+    def forget_landed_modulo_docs(self, *shas: str) -> None:
+        """Release each of *shas*: its content landed on main through a rebase that differs only by a docs-class main delta.
+
+        A chain built on such a commit is intact (task 6661): the CAS-rebase
+        path and its re-verify gate re-check that chain at the successor's own
+        landing. Blank and unknown SHAs are no-ops, and every SHA is stripped.
+        """
+        for sha in shas:
+            self._killers.pop(sha.strip(), None)
 
     def killer_of(self, sha: str) -> DeadBaseKiller | None:
         return self._killers.get(sha.strip())
