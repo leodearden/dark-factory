@@ -756,6 +756,8 @@ def _render_candidate_section(
         lines.append('  files_to_modify: ' + ', '.join(candidate.files_to_modify))
     lines.append(f'  declared_scope: {render_declared_scope(candidate.declared_scope)}')
     lines.append(f'  followup_items: {len(candidate.items)}')
+    if candidate.defects:
+        lines.append('  defects: ' + ', '.join(defect.ref for defect in candidate.defects))
     lines.append('')
 
     lines.append(f'# {headings.pool} ({len(pool)} tasks)')
