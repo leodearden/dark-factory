@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from script_virtual_clock import install_virtual_clock
 from shared.testing_own_time import OwnTimeClock
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
@@ -2806,8 +2807,13 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     most of it; the ceiling trips while UNIT_S is verifying -- long before
     UNIT_S's own cap, and after fewer polls than a clock restarted at UNIT_S
     would allow; UNIT_SELF still gets its request and is restarted at its first
-    acknowledged poll instead of awaited."""
-    ceiling_secs = load_scaled_grace(8, cap_secs=WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS)
+    acknowledged poll instead of awaited.
+
+    Runs on the script's virtual clock (script_virtual_clock): time advances
+    only through the gate's own poll sleeps, and UNIT_R's drained heartbeat
+    lands inside the sleep that reaches its second, so every poll is exactly
+    one second of the ceiling however loaded the host."""
+    ceiling_secs = 8
     unit_r_polls = ceiling_secs * 5 // 8
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
@@ -2817,44 +2823,40 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
             UNIT_SELF: _hb_drain([_verifying_entry(deadline_in=3600)]),
         },
     )
+    clock = install_virtual_clock(bin_dir, tmp_path / "virtual-clock")
+    staged_dir = tmp_path / "staged"
+    _write_heartbeat(staged_dir, UNIT_R, **_hb_drain([]))
+    clock.replace_at(unit_r_polls, staged_dir / f"{UNIT_R}.json", fleet_dir / f"{UNIT_R}.json")
+    env.update(clock.env)
     env["ORCH_DRAIN_VERIFY_MAX_WAIT_SECS"] = "600"
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
 
-    with _rewrites_on_gate_polls(
-        fleet_dir, UNIT_R, trace_path,
-        [_Rewrite(after="verifying", to=_hb_drain([]), polls=unit_r_polls)],
-    ):
-        result = _run_script(
-            bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=3 * ceiling_secs + 30,
-        )
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+    )
 
     polls = read_drain_poll_trace(trace_path)
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode == 0, context
     out = result.stdout
-    [trip] = _ceiling_trips(out) or [None]
-    assert trip is not None and len(_ceiling_trips(out)) == 1, (
-        f"the ceiling must be announced exactly once. {context}"
-    )
-    assert trip["unit"] == UNIT_S and int(trip["ceiling"]) == ceiling_secs, context
-    assert ceiling_secs <= int(trip["elapsed"]) <= (
-        ceiling_secs + _DRAIN_POLL_INTERVAL_SECS + load_scaled_grace(2, cap_secs=10)
-    ), f"the trip must be caught within about one poll of the ceiling. {context}"
-    assert polls.count(("verifying", UNIT_R)) >= unit_r_polls, context
-    assert polls.count(("verifying", UNIT_S)) <= (
-        (ceiling_secs - unit_r_polls * _DRAIN_POLL_INTERVAL_SECS) // _DRAIN_POLL_INTERVAL_SECS + 1
+    assert polls == (
+        [("verifying", UNIT_R)] * unit_r_polls
+        + [("idle", UNIT_R)]
+        + [("verifying", UNIT_S)] * (ceiling_secs - unit_r_polls + 1)
+        + [("verifying", UNIT_SELF)]
     ), (
-        f"{UNIT_R} spent >= {unit_r_polls}s of the {ceiling_secs}s ceiling, so "
+        f"{UNIT_R} spent {unit_r_polls}s of the {ceiling_secs}s ceiling, so "
         f"{UNIT_S} may be polled only for what is left of it: more polls mean "
         f"the ceiling's clock restarted at {UNIT_S}. {context}"
     )
+    assert _ceiling_trips(out) == [
+        {"ceiling": str(ceiling_secs), "elapsed": str(ceiling_secs), "unit": UNIT_S},
+    ], f"the ceiling must be announced exactly once, at {UNIT_S}, the poll it is spent. {context}"
     assert f"force-restarting {UNIT_S}: sweep-wide drain verify-wait ceiling spent" in out, context
     assert f"force-restarting {UNIT_SELF}: sweep-wide drain verify-wait ceiling spent" in out, context
+    assert f"resuming restart of {UNIT_R}: drained" in out, context
     assert "drain verify-wait cap of" not in out, (
         f"no unit may reach its own per-unit cap. {context}"
-    )
-    assert [p for p in polls if p[1] == UNIT_SELF] == [("verifying", UNIT_SELF)], (
-        f"after the ceiling {UNIT_SELF} must be restarted at its first acknowledged poll. {context}"
     )
     assert f"awaiting in-flight merge verify on {UNIT_SELF}" not in out, context
     held_at_each_restart = [
@@ -2911,6 +2913,38 @@ def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_
     assert held_at_each_restart == [
         (unit, [f"{unit}.drain.json"]) for unit in (UNIT_R, UNIT_S, UNIT_SELF)
     ], context
+
+
+def test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart(tmp_path):
+    """Every deadline is measured on the clock ORCH_RESTART_MONOTONIC_CLOCK
+    names, so one the script cannot read stops the sweep loudly before it
+    restarts anything, and the EXIT trap still releases the lease."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    missing_clock = tmp_path / "no-such-clock"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _write_heartbeat(fleet_dir, UNIT_R, **_HB_IDLE)
+
+    result = _run_script(
+        bin_dir, state_path, fleet_dir,
+        env={
+            "ORCH_RESTART_MONOTONIC_CLOCK": str(missing_clock),
+            "ORCH_FLEET_LEASE": str(lease_path),
+            "RESTART_VERIFY_TIMEOUT": "5",
+        },
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode != 0, context
+    assert str(missing_clock) in result.stderr, context
+    restarts = [
+        call for call in _load_state(state_path)["calls"]
+        if [arg for arg in call if arg != "--user"][:1] == ["restart"]
+    ]
+    assert restarts == [], context
+    assert not lease_path.exists(), context
 
 
 def test_a_failed_restart_still_removes_that_units_request(tmp_path):
