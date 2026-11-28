@@ -277,6 +277,33 @@ def _info_only_refusal(members: dict[str, Escalation | None]) -> dict[str, Any]:
     }
 
 
+def _claimed_members(
+    queue: EscalationQueue, member_ids: list[str], *, fold_target: str | None,
+) -> dict[str, list[str]]:
+    """Map each of *member_ids* already in a pending L2 other than *fold_target* to those L2s.
+
+    An L1 joins at most one pending L2 (task 3587). Resolution cascades only
+    downward, so a second parent is left pending over dismissed members once
+    the first closes. The fold target is not a co-parent of itself.
+    """
+    claimed: dict[str, list[str]] = {}
+    for member_id, parents in queue.pending_l2_parents(member_ids).items():
+        others = sorted(parents - {fold_target})
+        if others:
+            claimed[member_id] = others
+    return claimed
+
+
+def _already_clustered_refusal(claimed: dict[str, list[str]]) -> dict[str, Any]:
+    """The ``members_already_clustered`` refusal: every member already has a pending L2."""
+    return {
+        'status': 'refused',
+        'code': 'members_already_clustered',
+        'claimed': claimed,
+        'next_action': 'amend or fold into the named parent instead',
+    }
+
+
 def _park_on_info_refusal(rec: Escalation) -> dict[str, Any] | None:
     """The ``park_on_info`` refusal for parking a never-pinning *rec*, else None.
 
@@ -3696,6 +3723,16 @@ def create_server(
         refusal (see *severity*) is judged BEFORE this fold, so an all-info
         cluster is never folded into an already-pending L2 either.
 
+        **An L1 joins at most one pending L2** (task 3587).  A member id that
+        another pending L2 already lists is filtered out of both the create and
+        the fold, and every judgement below — eval lane, severity, info-only,
+        sentinel identity — runs over the JOINING members only.  The fold
+        target itself is not a co-parent, so a re-promote under its own root
+        cause still folds.  Why: resolution cascades only downward, so when one
+        of two parents closes, the other is left pending over dismissed members
+        (esc-3713-9 in esc-3713-10 and esc-3713-12).  The parent index is
+        ``escalation/src/escalation/queue.py::index_pending_l2_parents``.
+
         **Members stay at L1**: the member L1 escalations are referenced but
         NOT promoted; they remain pending at L1 until the L2 is resolved.
 
@@ -3857,6 +3894,17 @@ def create_server(
         omitted the argument is how the inherited value becomes visible — and
         on the update path is the post-floor value, not the argument.
 
+        Both shapes gain ``'already_clustered': {<member>: [<sorted pending
+        L2 ids>]}`` when, and only when, a member was filtered out because
+        another pending L2 already lists it; otherwise they are unchanged.
+
+        Already-clustered refusal (every member already belongs to another
+        pending L2; nothing is minted and nothing is folded)::
+
+            {'status': 'refused', 'code': 'members_already_clustered',
+             'claimed': {<member>: [<sorted pending L2 ids>]},
+             'next_action': 'amend or fold into the named parent instead'}
+
         Info-only refusal (an omitted *severity* whose members derive
         ``'info'``; nothing is minted and nothing is folded)::
 
@@ -3967,20 +4015,43 @@ def create_server(
             # per-member queue.get() can itself trigger a targeted archive rglob
             # via _locate_path, so it is a scan worth hopping rather than a cheap
             # read to leave behind.
+            #
+            # Every judgement below — eval lane, severity, info-only, sentinel
+            # identity — is over the JOINING members only: an id another
+            # pending L2 already holds never joins this one.
             def _read_for_promote():
-                members = _read_members(queue, member_ids)
-                derived = None if severity is not None else _derive_l2_severity(members)
+                existing_id = queue.find_pending_l2_by_root_cause(root_cause)
+                claimed = _claimed_members(queue, member_ids, fold_target=existing_id)
+                members = _read_members(
+                    queue, [mid for mid in member_ids if mid not in claimed],
+                )
+                derived = (
+                    None if severity is not None or not members
+                    else _derive_l2_severity(members)
+                )
                 return (
                     members,
                     derived,
-                    queue.find_pending_l2_by_root_cause(root_cause),
+                    existing_id,
+                    claimed,
                     _sentinel_bound_task_ids(members),
                     _eval_lane_members(members),
                 )
 
             (
-                members, derived, existing_id, required_task_ids, eval_lane_members,
+                members, derived, existing_id, claimed, required_task_ids,
+                eval_lane_members,
             ) = await asyncio.to_thread(_read_for_promote)
+
+            if not members:
+                logger.info(
+                    'promote_to_l2: refused task_id=%r root_cause=%r; every member '
+                    'already belongs to a pending L2: %s',
+                    task_id, root_cause, claimed,
+                )
+                return _already_clustered_refusal(claimed)
+            joining_ids = list(members)
+            filtered = {'already_clustered': claimed} if claimed else {}
 
             if eval_lane_members:
                 logger.warning(
@@ -4042,7 +4113,7 @@ def create_server(
                 }
                 updated = queue.add_members_to_l2(
                     existing_id,
-                    list(dict.fromkeys(member_ids)),
+                    joining_ids,
                     severity_floor=severity_floor,
                     # The framing this promote carried in is APPENDED to the L2's
                     # `amendments` rather than discarded (task 3997, C2).  The
@@ -4082,6 +4153,7 @@ def create_server(
                         # landed instead of having to re-read the record to find out.
                         'amendment_recorded': outcome['recorded'],
                         'amendments': len(updated.amendments),
+                        **filtered,
                     }
                 # Race: the pending L2 was resolved/archived between find and update.
                 # Fall through to the create path so the caller gets a valid result
@@ -4101,11 +4173,11 @@ def create_server(
                 logger.info(
                     'promote_to_l2: refused task_id=%r for sentinel-bound members %s; '
                     'required one of %s',
-                    task_id, member_ids, required,
+                    task_id, joining_ids, required,
                 )
                 return {
                     'error': (
-                        f'every resolvable member of {member_ids} is a sentinel-class '
+                        f'every resolvable member of {joining_ids} is a sentinel-class '
                         f'record, so the L2 must be minted under one of their own task '
                         f'ids {required}, not {task_id!r}: an L2 minted under the real '
                         'task id is read by every veto predicate on that task, so the '
@@ -4116,9 +4188,9 @@ def create_server(
                     'required_task_ids': required,
                 }
 
-            # Create path: build a fresh L2 and submit it.
-            # Deduplicate member_ids via dict.fromkeys so duplicate ids in the input
-            # do not create duplicate entries in the on-disk record.
+            # Create path: build a fresh L2 and submit it.  joining_ids is
+            # already de-duplicated (_read_members keys on dict.fromkeys), so a
+            # duplicate input id never becomes a duplicate on-disk member.
             # Task 3550: unstamped by design — level=2 (pins Link 3 -> QUEUE_HANDOFF
             # regardless of filing identity) and filed by a human/watcher promotion,
             # not by a task-workflow incarnation.
@@ -4132,7 +4204,7 @@ def create_server(
                 summary=summary,
                 detail=evidence,
                 level=2,
-                members=list(dict.fromkeys(member_ids)),
+                members=joining_ids,
                 root_cause=root_cause.strip(),
                 options=list(options),
             )
@@ -4142,6 +4214,7 @@ def create_server(
                 'status': 'created',
                 'members': esc.members,
                 'severity': esc.severity,
+                **filtered,
             }
 
     # --- Merge queue tools ---

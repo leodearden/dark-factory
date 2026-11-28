@@ -115,11 +115,14 @@ def test_index_over_an_explicit_record_list_needs_no_queue():
 
 
 ROLE = 'escalation-watcher-auto'
+# Minted L2 ids come from make_id(CLUSTER_TASK_ID); a namespace apart from the
+# seeded esc-3713-N members keeps a later seed from overwriting a minted L2.
+CLUSTER_TASK_ID = '3700'
 
 
 def _promote_args(member_ids: list[str], root_cause: str) -> dict[str, object]:
     return {
-        'task_id': '3713',
+        'task_id': CLUSTER_TASK_ID,
         'agent_role': ROLE,
         'member_ids': member_ids,
         'root_cause': root_cause,
