@@ -131,6 +131,39 @@ class TestAdjudications:
             ledger, topic='topic-a', state=ProposalState.UNRESOLVED,
             members_key=MEMBERS_KEY, adjudication=_adjudication(),
             reused_from=ProposalRef(topic='topic-old', run_id='run-old'),
+            adjudication_reused_from=ProposalRef(topic='topic-old', run_id='run-old'),
+        )
+
+        assert (await _index(ledger)).adjudication(CONTEXT_KEY) is None
+
+    @pytest.mark.asyncio
+    async def test_a_fresh_adjudication_on_a_refusal_copy_is_indexed(self, ledger):
+        ref = await _decided(
+            ledger, topic='topic-a', state=ProposalState.REFUSED,
+            members_key=MEMBERS_KEY, adjudication=_adjudication(),
+            reason_codes=('execution_refused',),
+            reused_from=ProposalRef(topic='topic-old', run_id='run-old'),
+        )
+        index = await _index(ledger)
+
+        entry = index.adjudication(CONTEXT_KEY)
+
+        assert entry is not None
+        assert entry.ref == ref
+        assert index.refusal(MEMBERS_KEY, ('execution_refused',)) is None
+
+    @pytest.mark.asyncio
+    async def test_a_copy_never_extends_the_memo(self, ledger):
+        original = await _decided(
+            ledger, topic='topic-old', state=ProposalState.DRY_RUN, run_id='run-p1',
+            acted_at=NOW - timedelta(days=MEMO_DAYS + 1),
+            members_key=MEMBERS_KEY, adjudication=_adjudication(decision='proceed'),
+        )
+        await _decided(
+            ledger, topic='topic-new', state=ProposalState.DRY_RUN, run_id='run-p2',
+            acted_at=NOW - timedelta(hours=1),
+            members_key=MEMBERS_KEY, adjudication=_adjudication(decision='proceed'),
+            adjudication_reused_from=original,
         )
 
         assert (await _index(ledger)).adjudication(CONTEXT_KEY) is None
@@ -213,6 +246,36 @@ class TestRefusalsAndReverts:
         assert entry.ref == ref
         assert index.revert('mk-other') is None
         assert index.refusal(MEMBERS_KEY, ()) is None
+
+    @pytest.mark.asyncio
+    async def test_a_revert_after_a_reused_verdict_is_an_original(self, ledger):
+        ref = await _decided(
+            ledger, topic='topic-a', state=ProposalState.REVERTED,
+            members_key=MEMBERS_KEY, closure_codes=('member_unstamped',),
+            adjudication=_adjudication(decision='proceed'),
+            adjudication_reused_from=ProposalRef(topic='topic-old', run_id='run-old'),
+        )
+        index = await _index(ledger)
+
+        entry = index.revert(MEMBERS_KEY)
+
+        assert entry is not None
+        assert entry.ref == ref
+        assert index.adjudication(CONTEXT_KEY) is None
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_after_a_reused_verdict_is_an_original(self, ledger):
+        ref = await _decided(
+            ledger, topic='topic-a', state=ProposalState.REFUSED,
+            members_key=MEMBERS_KEY, reason_codes=('execution_refused',),
+            adjudication=_adjudication(decision='proceed'),
+            adjudication_reused_from=ProposalRef(topic='topic-old', run_id='run-old'),
+        )
+
+        entry = (await _index(ledger)).refusal(MEMBERS_KEY, ('execution_refused',))
+
+        assert entry is not None
+        assert entry.ref == ref
 
     @pytest.mark.asyncio
     async def test_a_proposed_row_is_no_decision(self, ledger):

@@ -229,6 +229,7 @@ def _adjudicated_outcome():
         effective_claim='c',
         effective_category='procedural_knowledge',
         reused_from=ProposalRef(topic=TOPIC, run_id='run-0'),
+        adjudication_reused_from=ProposalRef(topic=TOPIC, run_id='run-00'),
         adjudication=_adjudication(),
     )
 
@@ -316,6 +317,7 @@ class TestAdjudicatorFlowFields:
         assert outcome.effective_claim is None
         assert outcome.effective_category is None
         assert outcome.reused_from is None
+        assert outcome.adjudication_reused_from is None
         assert outcome.adjudication is None
 
     @pytest.mark.parametrize(
@@ -324,15 +326,29 @@ class TestAdjudicatorFlowFields:
             (_corrupt(('kept_ids',), 'abc'), 'kept_ids'),
             (_corrupt(('repaired',), {'member_not_found': 'm9'}), 'repaired'),
             (_corrupt(('reused_from',), {'topic': TOPIC}), 'reused_from'),
+            (_corrupt(('adjudication_reused_from',), {'topic': TOPIC}), 'adjudication_reused_from'),
             (_corrupt(('adjudication', 'shown'), [{'id': 'x'}]), 'shown'),
             (_corrupt(('adjudication', 'input_tokens'), True), 'input_tokens'),
             (_corrupt(('adjudication', 'cost_usd'), _ABSENT), 'cost_usd'),
         ],
-        ids=['kept_ids', 'repaired', 'reused_from', 'shown', 'input_tokens', 'missing_cost_usd'],
+        ids=[
+            'kept_ids', 'repaired', 'reused_from', 'adjudication_reused_from', 'shown',
+            'input_tokens', 'missing_cost_usd',
+        ],
     )
     def test_a_malformed_new_field_is_refused_loudly(self, corrupted, key):
         with pytest.raises(ValueError, match=key):
             ProposalOutcome.from_payload(corrupted())
+
+    def test_a_reused_adjudication_must_be_on_the_row(self):
+        with pytest.raises(ValueError, match='adjudication_reused_from') as raised:
+            _outcome(
+                ProposalState.DRY_RUN,
+                adjudication_reused_from=ProposalRef(topic=TOPIC, run_id='run-0'),
+                adjudication=None,
+            )
+
+        assert 'adjudication' in str(raised.value).replace('adjudication_reused_from', '')
 
     def test_repaired_cannot_be_changed_through_the_callers_dict(self):
         repaired = {'member_not_found': ('m9',)}
@@ -492,13 +508,20 @@ def _row(state, run_id='r', created_at='2026-07-01T00:00:00+00:00', topic=TOPIC)
     )
 
 
-def _acted_row(state, *, reused=False):
-    """A row acted on in *state*; *reused* makes it a memo copy of an earlier row (PRD K4)."""
+def _acted_row(state, *, reused=False, adjudication_reused=False):
+    """A row acted on in *state*; *reused* makes it a memo copy of an earlier row (PRD K4).
+
+    *adjudication_reused* gives it an adjudication reused from an earlier row.
+    """
     outcome = ProposalOutcome(
         state=state,
         acted_run_id='r',
         acted_at='2026-07-01T00:00:00+00:00',
         reused_from=ProposalRef(topic=TOPIC, run_id='orig') if reused else None,
+        adjudication_reused_from=(
+            ProposalRef(topic=TOPIC, run_id='orig-verdict') if adjudication_reused else None
+        ),
+        adjudication=_adjudication() if adjudication_reused else None,
     )
     return dataclasses.replace(
         _row(state.value), payload_json=json.dumps({'outcome': outcome.to_payload()}),
@@ -541,6 +564,13 @@ class TestRefusalStreak:
             _acted_row(ProposalState.DROPPED, reused=True),
             _acted_row(ProposalState.UNRESOLVED, reused=True),
             _acted_row(ProposalState.REFUSED),
+        ]
+        assert refusal_streak(rows) == 2
+
+    def test_a_refusal_after_a_reused_verdict_counts(self):
+        rows = [
+            _acted_row(ProposalState.REFUSED),
+            _acted_row(ProposalState.REFUSED, adjudication_reused=True),
         ]
         assert refusal_streak(rows) == 2
 
