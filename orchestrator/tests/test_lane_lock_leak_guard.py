@@ -1488,6 +1488,24 @@ def test_foreign_holder_fixture_fails_loudly_when_attribution_never_settles(
     release_merge_verify_flock(probe)
 
 
+def test_reaping_the_yielded_foreign_holder_frees_the_lane(tmp_path: Path):
+    """The pid the fixture yields must be the lane lock's ONLY holder."""
+    lock_path = lane_lock_path(tmp_path / 'lane')
+    with foreign_lane_lock_holder(lock_path) as (child, _holders):
+        child.kill()
+        child.wait()
+        probe = acquire_merge_verify_flock(lock_path, 0.0)
+        assert probe is not None, (
+            f'reaping the foreign holder the fixture yields (pid {child.pid}, '
+            f'the pid /proc/locks names) must release {lock_path}: the '
+            f'fixture\'s teardown can prove a release only by reaping its own '
+            f'child, so a second process sharing the locked open file '
+            f'description leaves it guessing at that process\'s exit by wall '
+            f'clock — the task-11645 flake'
+        )
+        release_merge_verify_flock(probe)
+
+
 # ---------------------------------------------------------------------------
 # `_effective_per_test_timeout` — resolves the per-test timeout pytest-timeout
 # will actually enforce for THIS run, mirroring the installed plugin's own
