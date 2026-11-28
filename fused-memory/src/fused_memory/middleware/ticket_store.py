@@ -6,9 +6,12 @@ Two statuses are non-terminal. ``pending`` is queued for, or in, curation.
 ``awaiting_curation`` is parked: the curator could not judge the submission,
 so it waits for its ``next_attempt_at`` and the ticket janitor requeues it to
 ``pending``. ``attempts`` counts its deferrals and ``defer_reason`` holds the
-:class:`DeferReason` of the latest one, which says why it could not; both
-survive the requeue. A parked ticket has no terminal bound: it waits for a
-verdict.
+:class:`DeferReason` of the latest one, which says why it could not.
+``reason_attempts`` counts the consecutive deferrals for that reason, the
+streak that began at ``reason_first_deferred_at`` and last deferred at
+``last_deferred_at``; ``last_defer_error`` is the latest deferral's scrubbed
+error. All of them survive the requeue. A parked ticket has no terminal bound:
+it waits for a verdict.
 
 A ``pending`` row whose worker is gone (a restart, or a dead worker) is
 recovered by one rule: one already deferred (``attempts > 0``) is re-parked,
@@ -39,7 +42,11 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 from shared.task_submit import TICKET_ID_PREFIX
 
-from fused_memory.middleware.curation_deferral import DeferReason, deferral_justification
+from fused_memory.middleware.curation_deferral import (
+    DeferReason,
+    deferral_justification,
+    scrub_defer_error,
+)
 
 if TYPE_CHECKING:
     from fused_memory.middleware.curation_deferral import CurationRetryPolicy
@@ -143,7 +150,11 @@ CREATE TABLE IF NOT EXISTS tickets (
     escalated_at TEXT,
     attempts    INTEGER NOT NULL DEFAULT 0,
     next_attempt_at TEXT,
-    defer_reason TEXT
+    defer_reason TEXT,
+    last_defer_error TEXT,
+    reason_attempts INTEGER NOT NULL DEFAULT 0,
+    reason_first_deferred_at TEXT,
+    last_deferred_at TEXT
 );
 """
 
@@ -182,6 +193,10 @@ _CURATION_RETRY_COLUMNS: Final = {
     'attempts': 'INTEGER NOT NULL DEFAULT 0',
     'next_attempt_at': 'TEXT',
     'defer_reason': 'TEXT',
+    'last_defer_error': 'TEXT',
+    'reason_attempts': 'INTEGER NOT NULL DEFAULT 0',
+    'reason_first_deferred_at': 'TEXT',
+    'last_deferred_at': 'TEXT',
 }
 
 
@@ -374,32 +389,50 @@ class TicketStore:
         *,
         reason: DeferReason,
         policy: CurationRetryPolicy,
+        error: str | None = None,
         now: datetime | None = None,
     ) -> int | None:
-        """Park a ``pending`` ticket the curator could not judge, for *reason*.
+        """Park a ``pending`` ticket the curator could not judge, for *reason*, having hit *error*.
+
+        Extends the ticket's reason streak when its latest deferral was for
+        *reason* too, and otherwise starts a new one at *now*.
 
         Returns the ticket's new ``attempts``, or ``None`` when the row is not
         ``pending`` (unknown, cancelled, resolved, or already parked).
         """
         now = datetime.now(UTC) if now is None else now
+        deferred_at = _utc_iso(now)
         async with self._require_access().write() as db:
             row = next(iter(await db.execute_fetchall(
-                'SELECT attempts FROM tickets WHERE ticket_id = ? AND status = ?',
+                """
+                SELECT attempts, defer_reason, reason_attempts, reason_first_deferred_at
+                FROM tickets WHERE ticket_id = ? AND status = ?
+                """,
                 (ticket_id, TicketStatus.PENDING),
             )), None)
             if row is None:
                 return None
             attempts = row['attempts'] + 1
+            if row['defer_reason'] == reason.value and row['reason_attempts'] > 0:
+                reason_attempts = row['reason_attempts'] + 1
+                reason_first_deferred_at = row['reason_first_deferred_at']
+            else:
+                reason_attempts, reason_first_deferred_at = 1, deferred_at
             next_attempt_at = policy.next_attempt_at(attempts=attempts, now=now)
             await db.execute(
                 """
                 UPDATE tickets
-                SET status = ?, attempts = ?, next_attempt_at = ?, defer_reason = ?, reason = ?
+                SET status = ?, attempts = ?, next_attempt_at = ?, defer_reason = ?, reason = ?,
+                    last_defer_error = ?, reason_attempts = ?, reason_first_deferred_at = ?,
+                    last_deferred_at = ?
                 WHERE ticket_id = ? AND status = ?
                 """,
                 (
                     TicketStatus.AWAITING_CURATION, attempts, _utc_iso(next_attempt_at),
-                    reason.value, deferral_justification(reason), ticket_id, TicketStatus.PENDING,
+                    reason.value, deferral_justification(reason),
+                    scrub_defer_error(error), reason_attempts, reason_first_deferred_at,
+                    deferred_at,
+                    ticket_id, TicketStatus.PENDING,
                 ),
             )
         return attempts
