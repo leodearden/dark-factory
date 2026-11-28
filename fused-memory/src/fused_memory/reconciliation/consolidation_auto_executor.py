@@ -651,10 +651,13 @@ class _Decided:
 
     verdict: Verdict
     adjudication: AdjudicationRecord
-    reused_from: ProposalRef | None = None
+    adjudication_reused_from: ProposalRef | None = None
 
     def fields(self) -> dict[str, Any]:
-        return {'adjudication': self.adjudication, 'reused_from': self.reused_from}
+        return {
+            'adjudication': self.adjudication,
+            'adjudication_reused_from': self.adjudication_reused_from,
+        }
 
 
 @dataclass(frozen=True)
@@ -846,7 +849,9 @@ async def _record_memo_refusal(
     names = tuple(str(c) for c in codes)
     moved = await cycle.record(
         record,
-        cycle.outcome(ProposalState.REFUSED, reason_codes=names, reused_from=original.ref, **fields),
+        cycle.outcome(
+            ProposalState.REFUSED, **{**fields, 'reason_codes': names, 'reused_from': original.ref},
+        ),
     )
     if moved:
         cycle.stats['auto_consolidation_memo_hits'] += 1
@@ -902,7 +907,9 @@ def _memo_decision(entry: MemoEntry | None) -> _Decided | None:
     verdict = verdict_from_record(entry.outcome.adjudication, entry.outcome.kept_ids)
     if verdict is None:
         return None
-    return _Decided(verdict=verdict, adjudication=entry.outcome.adjudication, reused_from=entry.ref)
+    return _Decided(
+        verdict=verdict, adjudication=entry.outcome.adjudication, adjudication_reused_from=entry.ref,
+    )
 
 
 async def _call(
@@ -983,17 +990,22 @@ async def _record_exhausted(cycle: _Cycle, judged: _Judged, code: FlowReasonCode
 
 
 async def _apply_verdict(cycle: _Cycle, judged: _Judged, decided: _Decided) -> None:
-    """K4 steps 4 and 5: a drop or unresolved ends the proposal; a proceed must hold the keep rule."""
+    """K4 steps 4 and 5: a drop or unresolved ends the proposal; a proceed must hold the keep rule.
+
+    Only a drop or unresolved IS the verdict, so only those copy a reused
+    verdict's decision; everything code decides after a proceed is this row's own.
+    """
     verdict = decided.verdict
     if verdict.decision is Decision.drop:
         await _record_unwritten(
-            cycle, judged, ProposalState.DROPPED, 'auto_consolidation_dropped', **decided.fields(),
+            cycle, judged, ProposalState.DROPPED, 'auto_consolidation_dropped',
+            reused_from=decided.adjudication_reused_from, **decided.fields(),
         )
         return
     if verdict.decision is Decision.unresolved:
         await _record_unwritten(
             cycle, judged, ProposalState.UNRESOLVED, 'auto_consolidation_unresolved',
-            **decided.fields(),
+            reused_from=decided.adjudication_reused_from, **decided.fields(),
         )
         return
     kept = verdict.keep_member_ids
@@ -1281,7 +1293,8 @@ async def _refuse(
     *fields* are the outcome's other facts (the repairs, the adjudication). A
     refusal of the members *members_key* names for codes the memo already holds
     is a copy of that original: recorded with ``reused_from``, filed nowhere
-    (K4 "Memo"). A row with no members key (a shape, undecodable or
+    (K4 "Memo"); any other refusal is an original, even one made after a
+    reused verdict. A row with no members key (a shape, undecodable or
     flood-excluded row) is always an original.
 
     The topic's refusal streak is read from its own rows BEFORE this refusal is
