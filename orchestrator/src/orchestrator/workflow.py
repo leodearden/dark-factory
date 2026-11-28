@@ -1802,21 +1802,26 @@ class TaskWorkflow:
         # The continuation the pending resume sends; None means cli_invoke's
         # crash-recovery default, so the ctor's sidecar path never sets it.
         self._pending_resume_prompt: str | None = None
-        # Cumulative adopted-resume count carried across restarts in the v2
-        # sidecar (task 2771).  β populates 'resume_count' in the recovered
-        # sidecar dict; α reads it defensively (absent → 0) and applies the +1
-        # increment at the adopted-resume point in _invoke.
+        # Cumulative adopted-resume count of the session the pending resume
+        # re-enters (v2 sidecar, task 2771).  Both arm sites go through
+        # _arm_pending_resume: crash recovery passes the recovered sidecar's
+        # count, the γ progress-resume the count _invoke last wrote.  _invoke
+        # applies the +1 at the adopted-resume point.
         self._pending_resume_count: int = 0
-        if resume_session_id:
-            self._pending_resume_session_id = resume_session_id.get('session_id')
-            self._pending_resume_role = resume_session_id.get('role')
-            self._pending_resume_count = int(
-                resume_session_id.get('resume_count', 0) or 0
-            )
         # Session id stash for zero-output evidence enrichment.  Set in _invoke
         # right after session_id_val is determined; read by _capture_zero_output_evidence
         # so it can locate the transcript even when result.session_id is '' (hard SIGKILL).
         self._last_invoke_session_id: str | None = None
+        # The resume_count _invoke wrote to that session's sidecar, carried by
+        # the γ progress-resume arm so the count never regresses mid-run.
+        self._last_invoke_resume_count: int = 0
+        if resume_session_id:
+            self._arm_pending_resume(
+                resume_session_id.get('session_id'),
+                resume_session_id.get('role'),
+                resume_count=int(resume_session_id.get('resume_count', 0) or 0),
+                prompt=None,
+            )
 
         # Architect's Claude session_id (the --session-id UUID), stashed in
         # _invoke when role.name == 'architect'.  Used by _build_spawn_env to
@@ -5302,6 +5307,19 @@ class TaskWorkflow:
         if self._pending_resume_role != role.name:
             return None
         return self._pending_resume_session_id or None
+
+    def _arm_pending_resume(
+        self,
+        session_id: str | None,
+        role: str | None,
+        *,
+        resume_count: int,
+        prompt: str | None,
+    ) -> None:
+        self._pending_resume_session_id = session_id
+        self._pending_resume_role = role
+        self._pending_resume_count = resume_count
+        self._pending_resume_prompt = prompt
 
     def _clear_pending_resume(self) -> None:
         self._pending_resume_session_id = None
@@ -10039,9 +10057,12 @@ class TaskWorkflow:
                 # γ: a productive implementer iteration was killed at the wall
                 # (transcript_turns > 0 — real work done).  Resume the SAME Claude
                 # session next iteration so the ~20 min of context continues instead
-                # of being discarded.  The existing _invoke resume lifecycle
-                # (workflow.py:6240-6253) picks these up because
-                # _pending_resume_role == role.name == 'implementer'.
+                # of being discarded.  The existing resume lifecycle in
+                # TaskWorkflow._invoke picks these up because
+                # _pending_resume_role == role.name == 'implementer'.  The
+                # carried count makes the next adopted resume write N+1, so a
+                # progress-resume never resets the cross-restart count that
+                # max_resumes_per_task throttles.
                 #
                 # Progress is proof-of-life: reset the consecutive zero-output counter
                 # so this iteration does not count toward the wedge circuit breaker.
@@ -10083,9 +10104,12 @@ class TaskWorkflow:
                         self.task_id, self.metrics.progress_resume_total,
                     )
                     return WorkflowOutcome.BLOCKED
-                self._pending_resume_session_id = self._last_invoke_session_id
-                self._pending_resume_role = IMPLEMENTER.name
-                self._pending_resume_prompt = PROGRESS_TIMEOUT_RESUME_PROMPT
+                self._arm_pending_resume(
+                    self._last_invoke_session_id,
+                    IMPLEMENTER.name,
+                    resume_count=self._last_invoke_resume_count,
+                    prompt=PROGRESS_TIMEOUT_RESUME_PROMPT,
+                )
                 logger.info(
                     'Task %s: implementer timed out with progress '
                     '(transcript_turns=%s) — resuming session %s next iteration',
@@ -15458,6 +15482,7 @@ class TaskWorkflow:
         # Stash for _capture_zero_output_evidence — result.session_id is '' on
         # hard SIGKILL, so we capture the effective id here before the invocation.
         self._last_invoke_session_id = session_id_val
+        self._last_invoke_resume_count = resume_count_to_write
 
         # Stash the architect's own --session-id UUID so _build_spawn_env can
         # reconstruct its SessionStart-hook registry slug as the
