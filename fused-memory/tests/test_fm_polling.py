@@ -3,6 +3,7 @@
 import time
 
 import pytest
+from shared.testing_virtual_clock import virtual_clock_test
 
 _STALL_TIMEOUT_S = 0.05
 
@@ -12,14 +13,15 @@ _STALL_TIMEOUT_S = 0.05
 # Converts fixed "sleep(N) then assert background work is done" sites (fragile
 # under host CPU oversubscription) into a bounded poll on the same
 # post-condition. These tests pin the contract using ONLY predicate-call-count
-# assertions and raise assertions — never wall-clock-elapsed assertions — so
-# this suite stays load-independent and does not reintroduce the very
-# fragility class poll_until exists to remove.
+# assertions and raise assertions — never wall-clock-elapsed assertions.
+# They run on shared/src/shared/testing_virtual_clock.py::virtual_clock_test:
+# loop time moves only by the sleeps the barrier itself requests, so a host
+# stall cannot expire a deadline.
 
 class TestPollUntil:
     """Unit tests for the shared poll_until(predicate, *, timeout, interval, message) helper."""
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_already_true_sync_predicate_returns_after_one_call(self):
         """An already-true sync predicate returns immediately after exactly 1 call (check-before-sleep)."""
         from _fm_polling import poll_until
@@ -36,7 +38,7 @@ class TestPollUntil:
         assert result is True
         assert calls == 1, f'expected exactly 1 call, got {calls}'
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_sync_predicate_flips_true_on_nth_call(self):
         """A sync predicate that flips true on the Nth call returns after exactly N calls.
 
@@ -59,7 +61,7 @@ class TestPollUntil:
         assert calls == n, f'expected exactly {n} calls, got {calls}'
 
     @pytest.mark.timing(reason='a host stall longer than the deadline is the stimulus under test')
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_host_stall_past_the_timeout_cannot_expire_the_loop_clock_deadline(self):
         """poll_until measures its deadline on the event-loop clock (_fm_polling.py::poll_until).
 
@@ -84,7 +86,7 @@ class TestPollUntil:
         assert result is True
         assert calls == n, f'expected exactly {n} calls, got {calls}'
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_async_predicate_is_awaited_and_flips_true_on_nth_call(self):
         """An async/coroutine predicate is awaited and behaves identically to the sync case.
 
@@ -108,7 +110,7 @@ class TestPollUntil:
         assert result is True
         assert calls == n, f'expected exactly {n} calls, got {calls}'
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_return_value_is_truthy_predicate_result_verbatim(self):
         """poll_until returns the predicate's truthy result verbatim, not coerced to True.
 
@@ -126,7 +128,7 @@ class TestPollUntil:
 
         assert result is payload, f'expected the exact object {payload!r}, got {result!r}'
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_never_true_predicate_raises_assertion_error_at_deadline(self):
         """A never-true predicate raises AssertionError once the deadline passes.
 
@@ -138,7 +140,7 @@ class TestPollUntil:
         with pytest.raises(AssertionError):
             await poll_until(lambda: False, timeout=0.05, interval=0.01)
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_caller_message_appears_in_raised_assertion_error(self):
         """A caller-supplied `message` appears verbatim in the raised AssertionError."""
         from _fm_polling import poll_until
@@ -148,7 +150,7 @@ class TestPollUntil:
                 lambda: False, timeout=0.05, interval=0.01, message='custom diagnostic xyz',
             )
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_default_message_names_the_timeout(self):
         """When message=None, the default AssertionError message names the timeout value."""
         from _fm_polling import poll_until
@@ -246,7 +248,7 @@ class _ScriptedStatsQueue:
 class TestPollUntilDead:
     """Unit tests for poll_until_dead(q, *, group_id, expected_dead, timeout)."""
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_returns_once_dead_count_reaches_expected(self):
         from _fm_polling import poll_until_dead
 
@@ -256,7 +258,7 @@ class TestPollUntilDead:
 
         assert q.group_ids == ['g1', 'g1', 'g1']
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_timeout_names_expected_count_group_and_last_counts(self):
         from _fm_polling import poll_until_dead
 
@@ -270,7 +272,7 @@ class TestPollUntilDead:
         assert "group_id='g1'" in message
         assert "'retry': 3" in message
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_timeout_reports_latest_snapshot_not_a_merge_of_past_polls(self):
         """get_stats GROUPs BY status, so a drained status vanishes from counts."""
         from _fm_polling import poll_until_dead
@@ -293,14 +295,15 @@ class TestPollUntilDead:
 # value to STOP CHANGING before returning.
 #
 # Every value change below is driven off the SAMPLER'S CALL COUNT, never off
-# wall clock, so this suite is load-independent and cannot itself become the
-# next flake. (A settle window is safe in the same asymmetric way the helper
-# documents: too short can only cause a false PASS, never a false FAIL.)
+# wall clock, and the tests run on virtual_clock_test, as TestPollUntil does,
+# so a host stall cannot expire a deadline. (A settle window is safe in the same
+# asymmetric way the helper documents: too short can only cause a false PASS,
+# never a false FAIL.)
 
 class TestPollUntilStable:
     """Unit tests for poll_until_stable(sample, *, settle, timeout, interval, message)."""
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_poll_until_returns_first_value_while_stable_waits_for_the_settled_one(self):
         """THE FLAW, PINNED: a liveness poll observes only the first occurrence.
 
@@ -340,7 +343,7 @@ class TestPollUntilStable:
             f'poll_until_stable should return the SETTLED value; got {settled_result!r}'
         )
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_settle_window_restarts_when_the_value_changes(self):
         """A 1 -> 2 -> 2 -> 2... sampler returns 2, and polling continued past the first truthy sample.
 
@@ -367,7 +370,7 @@ class TestPollUntilStable:
             f'expected the helper to keep polling past the first truthy sample; got {calls} calls'
         )
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_already_stable_value_is_returned_verbatim(self):
         """An already-stable value settles promptly and is returned verbatim, not coerced to True.
 
@@ -384,7 +387,7 @@ class TestPollUntilStable:
 
         assert result is payload, f'expected the exact object {payload!r}, got {result!r}'
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_never_ready_sampler_raises_with_the_caller_message(self):
         """A sampler that is always falsy raises AssertionError carrying the caller's message."""
         from _fm_polling import poll_until_stable
@@ -398,7 +401,7 @@ class TestPollUntilStable:
                 message='worker never journalled anything',
             )
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_never_stable_sampler_raises_a_distinguishable_message_naming_the_values(self):
         """A forever-changing value times out with a message distinct from the never-ready one.
 
@@ -425,7 +428,7 @@ class TestPollUntilStable:
             f'expected the observed-value trail to name {observed[-1]!r}, got: {text!r}'
         )
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_async_sampler_is_awaited(self):
         """A coroutine-function sampler is awaited, mirroring poll_until's isawaitable contract.
 
@@ -449,7 +452,7 @@ class TestPollUntilStable:
         assert calls >= 3, f'expected the coroutine body to run repeatedly; got {calls} calls'
 
     @pytest.mark.timing(reason='a host stall longer than the deadline is the stimulus under test')
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_host_stall_past_the_timeout_cannot_expire_the_loop_clock_deadline(self):
         """poll_until_stable measures its deadline on the event-loop clock (_fm_polling.py::poll_until_stable).
 
