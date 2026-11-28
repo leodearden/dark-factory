@@ -344,13 +344,23 @@ pass as well as on the poll tick.
 **A run that hangs.** Every detect and confirm run is bounded by
 `git.offline_lane_run_timeout_secs` (28800, 8 h; hot-reloadable like the knobs
 above, read when each run starts). A run past it has its whole process group
-killed, and the journal carries one WARNING:
+killed, and so does every other process group still at work under the run's
+working directory: a child that started its own session (as
+`verify-cache-audit`'s per-module pytest runs do) escapes the group kill, so
+the lane finds it by path. A group killed that way gets one WARNING naming
+its processes. The journal then carries one WARNING:
 `offline-lane: <command> <phase> run head=<head> timed out after <N>s; its process group was killed`.
+If a group outlives its SIGKILL, an ERROR names each pgid and its
+`reap_process_groups` outcome, and the WARNING ends `not every process it
+left could be killed` instead. A child that started its own session and works
+outside the run's directory is not found.
 Its run block in `record.json` says `ended_by: timeout`, and the pass outcome
 is unconfirmable with reason `detect_timed_out` or `confirm_timed_out`
 (`orchestrator/src/orchestrator/offline_lane_confirm.py::UnconfirmableReason`),
 so a held hang counts against the command's `::unconfirmable` pseudo-test, never
-against the tests its partial output named. The next command in the pass
+against the tests its partial output named. That holds even when the cut-off
+shell exits 0, as one that traps SIGTERM can: the pass reads a cut-off
+detection as red, whatever its exit code. The next command in the pass
 still runs.
 
 **Escalations.** The lane files them as role `orchestrator-offline-lane`,

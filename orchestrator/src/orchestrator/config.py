@@ -2599,13 +2599,14 @@ class GitConfig(BaseModel):
         default=28800.0,
         gt=0,
         description=(
-            'Seconds (default 28800.0, 8 h) one offline-lane detect or '
-            'confirm run may take before its process group is killed; the '
-            'run is then recorded ``ended_by`` timeout and its pass is '
-            'unconfirmable, never filed as the tests it named. Read by '
-            '``offline_lane_runs.py::launch`` at the start of every run, '
-            'never cached. Green tier: a ``git.offline_lane_*`` leaf, '
-            'hot-reloaded by ``reload_config`` and read at the next run.'
+            'Seconds one offline-lane detect or confirm run may take before '
+            'its process group is killed; the run is then recorded '
+            '``ended_by`` timeout and its pass is unconfirmable, never filed '
+            'as the tests it named. Read by '
+            '``orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker._run_timeout_secs`` '
+            'at the start of every run, never cached. Green tier: a '
+            '``git.offline_lane_*`` leaf, hot-reloaded by ``reload_config`` '
+            'and read at the next run.'
         ),
     )
     merge_park_lock_grace_seconds: float = Field(
