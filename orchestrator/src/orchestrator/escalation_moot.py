@@ -11,14 +11,17 @@ verdicts applied by ``orchestrator/src/orchestrator/escalation_moot_sweep.py``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 from escalation.classify import (
     DONE_STEP_COMMIT_SUGGESTED_ACTION,
     SCOPE_DIVERGENCE_SUGGESTED_ACTION,
+    SeatTier,
+    classify_resolver_tier,
     is_harness_filed,
 )
 from escalation.models import Escalation
@@ -130,3 +133,106 @@ MOOTING_STATES: Mapping[MootClass, frozenset[SubjectState]] = {
     MootClass.INFO: _TERMINAL_STATES,
     MootClass.UNCOVERED: frozenset(),
 }
+
+
+@dataclass(frozen=True)
+class MootEvidence:
+    """Everything the judge reads, gathered by the sweep in one pass.
+
+    *subjects* maps a task id to its state; a task absent from it is UNKNOWN.
+    *members* maps each cluster member id to its record, or None when it does
+    not resolve. *pending_parents* is
+    ``escalation/src/escalation/queue.py::index_pending_l2_parents`` over the
+    pending queue. *successor_owned* holds the escalation ids a non-cancelled
+    task names as its ``metadata.escalation_id``.
+    """
+
+    subjects: Mapping[str, SubjectState]
+    members: Mapping[str, Escalation | None]
+    pending_parents: Mapping[str, frozenset[str]]
+    successor_owned: frozenset[str]
+
+    def state_of(self, task_id: str) -> SubjectState:
+        return self.subjects.get(task_id, SubjectState.UNKNOWN)
+
+
+class Verdict(StrEnum):
+    CLOSE = 'close'
+    FLAG = 'flag'
+    HOLD = 'hold'
+
+
+class MootReason(StrEnum):
+    TERMINAL_SUBJECT = 'terminal-subject'
+    COPARENT_ORPHAN = 'coparent-orphan'
+    NOT_ELIGIBLE = 'not-eligible'
+    SUBJECT_LIVE = 'subject-live'
+    DEFERRED_TO_PARENT = 'deferred-to-parent'
+    CLASS_NOT_COVERED = 'class-not-covered'
+    STATE_NOT_MOOTING = 'state-not-mooting'
+    INFO_UNOWNED = 'info-unowned'
+    MEMBER_NOT_MOOT = 'member-not-moot'
+    MEMBER_UNREADABLE = 'member-unreadable'
+
+
+@dataclass(frozen=True)
+class MootVerdict:
+    verdict: Verdict
+    reason: MootReason
+    subject_state: SubjectState
+    blocking_members: tuple[str, ...] = ()
+
+
+_SETTLED_STATES: frozenset[SubjectState] = _TERMINAL_STATES | {SubjectState.LANDED}
+_JUDGED_LEVELS: frozenset[int] = frozenset({1, 2})
+
+
+def _eligible(record: Escalation) -> bool:
+    """L0s belong to their workflow, then to the reaper and the info-L0 router."""
+    return record.status == 'pending' and record.level in _JUDGED_LEVELS
+
+
+def _human_ruled(record: Escalation) -> bool:
+    return any(
+        classify_resolver_tier(amendment.get('agent_role')) is SeatTier.HUMAN
+        for amendment in record.amendments
+    )
+
+
+def _cluster_owned(cluster: Iterable[Escalation], successor_owned: frozenset[str]) -> bool:
+    """Does a successor task own, or a human seat rule on, any record of *cluster*?"""
+    return any(
+        record.id in successor_owned or _human_ruled(record) for record in cluster
+    )
+
+
+def _judge_own(
+    record: Escalation, state: SubjectState, cls: MootClass, cluster_owned: bool,
+) -> MootVerdict:
+    """*record*'s verdict by its own class rule on its own subject *state*."""
+    if state not in _SETTLED_STATES or (cls is MootClass.INFO and state is SubjectState.LANDED):
+        return MootVerdict(Verdict.HOLD, MootReason.SUBJECT_LIVE, state)
+    if cls is MootClass.UNCOVERED:
+        return MootVerdict(Verdict.FLAG, MootReason.CLASS_NOT_COVERED, state)
+    if state not in MOOTING_STATES[cls]:
+        return MootVerdict(Verdict.FLAG, MootReason.STATE_NOT_MOOTING, state)
+    if cls is MootClass.INFO and not cluster_owned:
+        return MootVerdict(Verdict.FLAG, MootReason.INFO_UNOWNED, state)
+    return MootVerdict(Verdict.CLOSE, MootReason.TERMINAL_SUBJECT, state)
+
+
+def judge(
+    record: Escalation, evidence: MootEvidence, allowlist: AbstractSet[str],
+) -> MootVerdict:
+    """Whether to CLOSE *record* as moot, FLAG it for a human, or HOLD it.
+
+    An L1 with a pending L2 parent is judged only through that parent, so the
+    sweep never closes a member out from under a pending human decision.
+    """
+    state = evidence.state_of(record.task_id)
+    if not _eligible(record):
+        return MootVerdict(Verdict.HOLD, MootReason.NOT_ELIGIBLE, state)
+    if record.level == 1 and evidence.pending_parents.get(record.id):
+        return MootVerdict(Verdict.HOLD, MootReason.DEFERRED_TO_PARENT, state)
+    cluster_owned = _cluster_owned([record], evidence.successor_owned)
+    return _judge_own(record, state, moot_class(record, allowlist), cluster_owned)
