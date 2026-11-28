@@ -36,15 +36,25 @@ class ConfigKey:
 @dataclass(frozen=True)
 class NoSuchConfigKey:
     path: str
+    value_of: tuple[str, ...]
+    same_name_at: tuple[str, ...]
+    nearest_parent: str | None
 
 
 def describe_config_key(
     path: str, model_cls: type[BaseModel], reloadable: frozenset[str]
 ) -> ConfigKey | NoSuchConfigKey:
-    declared = _by_folded_segments(model_cls).get(_folded_segments(path))
-    if declared is None:
-        return NoSuchConfigKey(path)
+    segments = _folded_segments(path)
+    index = _by_folded_segments(model_cls)
     fields = declared_fields(model_cls)
+    declared = index.get(segments)
+    if declared is None:
+        return NoSuchConfigKey(
+            path=path,
+            value_of=_fields_accepting(segments[-1], fields),
+            same_name_at=_fields_named(segments[-1], fields),
+            nearest_parent=_nearest_parent(segments, index),
+        )
     return ConfigKey(
         path=declared.path,
         type_name=_type_name(declared.info.annotation),
@@ -81,6 +91,26 @@ def _accepted_values(annotation: object) -> tuple[str, ...]:
         return tuple(str(member.value) for member in annotation)
     nested = (value for arg in get_args(annotation) for value in _accepted_values(arg))
     return tuple(dict.fromkeys(nested))
+
+
+def _fields_accepting(folded_value: str, fields: tuple[DeclaredField, ...]) -> tuple[str, ...]:
+    return tuple(
+        declared.path
+        for declared in fields
+        if folded_value in (value.lower() for value in _accepted_values(declared.info.annotation))
+    )
+
+
+def _fields_named(folded_name: str, fields: tuple[DeclaredField, ...]) -> tuple[str, ...]:
+    return tuple(declared.path for declared in fields if declared.segments[-1].lower() == folded_name)
+
+
+def _nearest_parent(segments: Segments, index: Mapping[Segments, DeclaredField]) -> str | None:
+    for depth in range(len(segments) - 1, 0, -1):
+        declared = index.get(segments[:depth])
+        if declared is not None:
+            return declared.path
+    return None
 
 
 def _child_keys(segments: Segments, fields: tuple[DeclaredField, ...]) -> tuple[str, ...]:
