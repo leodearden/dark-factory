@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -768,6 +768,22 @@ def _warn_cross_tier_duplicates(root_paths: list[Path], archive_paths: list[Path
             )
 
 
+def index_pending_l2_parents(records: Iterable[Escalation]) -> dict[str, frozenset[str]]:
+    """Map each member id to the ids of the pending level-2 records listing it.
+
+    The one definition of an L1's parents (task 3587).  A member with two
+    entries is a co-parent shape: resolution cascades only downward, so when
+    one parent closes the other is left pending over dismissed members.
+    """
+    parents: dict[str, set[str]] = {}
+    for record in records:
+        if record.level != 2 or record.status != 'pending':
+            continue
+        for member_id in record.members:
+            parents.setdefault(member_id, set()).add(record.id)
+    return {member_id: frozenset(ids) for member_id, ids in parents.items()}
+
+
 class EscalationQueue:
     """Filesystem queue for escalations.
 
@@ -1433,6 +1449,18 @@ class EscalationQueue:
             seen.add((esc.task_id, esc.id))
             grouped.setdefault(esc.task_id, []).append(esc)
         return grouped
+
+    def pending_l2_parents(self, member_ids: Iterable[str]) -> dict[str, frozenset[str]]:
+        """``index_pending_l2_parents`` over one pending scan, for *member_ids* only.
+
+        A requested id with no pending parent is absent from the result.
+        """
+        index = index_pending_l2_parents(self.get_pending())
+        return {
+            member_id: index[member_id]
+            for member_id in dict.fromkeys(member_ids)
+            if member_id in index
+        }
 
     def resolve(
         self, escalation_id: str, resolution: str, dismiss: bool = False,
