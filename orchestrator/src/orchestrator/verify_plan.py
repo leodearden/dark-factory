@@ -9,6 +9,7 @@ Unifies the twice-fixed scope decision between ``scope_module_config`` and
 
 from __future__ import annotations
 
+import ast
 import logging
 import posixpath
 import re
@@ -25,7 +26,7 @@ from orchestrator.pytest_markers import (
     deselecting_expression_for_targets,
     locate_pytest_config,
 )
-from orchestrator.screen_manifest import parse_screen_manifest_text
+from orchestrator.screen_manifest import ManifestCheck, parse_screen_manifest_text
 from orchestrator.verify_artifact_consumers import (
     BEHAVIOURAL_ARTIFACTS,
     ConsumerDemand,
@@ -1625,27 +1626,129 @@ def _task_screen(
     candidates: Sequence[ModuleConfig],
     worktree_reader: Callable[[str], str | None],
 ) -> _TaskScreen:
-    """The manifest's root-relative node ids per candidate module, and the checks that cannot run."""
+    """The manifest's runnable root-relative node ids per candidate module, and a note per id that cannot run.
+
+    Every drop is detected here, at planning time: task-role verify records no
+    junit ids, so a runtime error could not be mapped back to its check.
+    Notes keep manifest order.
+    """
     manifest_path = config.merge_screen.manifest
     assert manifest_path is not None  # narrowed by _task_screen_applies
     registered = {mc.prefix for mc in config.module_configs_or_empty.values()}
     manifest = parse_screen_manifest_text(worktree_reader(manifest_path), registered, source=manifest_path)
     by_prefix = {mc.prefix: mc for mc in candidates}
-    node_ids: dict[str, dict[str, None]] = {}
-    check_ids: dict[str, dict[str, None]] = {}
+    notes = [ScreenNote(error.check, error.message) for error in manifest.errors]
+    checks_by_module: dict[str, list[ManifestCheck]] = {}
     for check in manifest.checks:
-        mc = by_prefix.get(check.module)
-        if mc is None or not mc.test_command:
-            continue
-        cwd_rel = parse_config_command(mc.test_command).cwd_rel
-        for node in check.node_ids:
-            node_ids.setdefault(mc.prefix, {})[_root_relative(cwd_rel, node)] = None
-        check_ids.setdefault(mc.prefix, {})[check.id] = None
+        if check.module in by_prefix:
+            checks_by_module.setdefault(check.module, []).append(check)
+        else:
+            notes.append(ScreenNote(
+                check.id,
+                f"{', '.join(check.node_ids)}: module {check.module} is not in this verify's module set",
+            ))
+    selections = {
+        prefix: _module_screen(by_prefix[prefix], checks, worktree_reader)
+        for prefix, checks in checks_by_module.items()
+    }
+    notes.extend(note for selection in selections.values() for note in selection.notes)
+    manifest_order = {check.id: index for index, check in enumerate(manifest.checks)}
+    runnable = {prefix: selection for prefix, selection in selections.items() if selection.node_ids}
     return _TaskScreen(
-        node_ids_by_module={prefix: tuple(ids) for prefix, ids in node_ids.items()},
-        check_ids_by_module={prefix: tuple(ids) for prefix, ids in check_ids.items()},
-        notes=tuple(ScreenNote(error.check, error.message) for error in manifest.errors),
+        node_ids_by_module={prefix: selection.node_ids for prefix, selection in runnable.items()},
+        check_ids_by_module={prefix: selection.check_ids for prefix, selection in runnable.items()},
+        notes=tuple(sorted(notes, key=lambda note: manifest_order.get(note.check, -1))),
     )
+
+
+@dataclass(frozen=True)
+class _ModuleScreen:
+    node_ids: tuple[str, ...]
+    check_ids: tuple[str, ...]
+    notes: tuple[ScreenNote, ...]
+
+
+def _module_screen(
+    mc: ModuleConfig,
+    checks: Sequence[ManifestCheck],
+    worktree_reader: Callable[[str], str | None],
+) -> _ModuleScreen:
+    """*checks*' ids that *mc*'s one pytest slot can run: scopable, collectable, and not all deselected."""
+    if not _scopes_to_node_ids(mc.test_command, [node for check in checks for node in check.node_ids]):
+        return _ModuleScreen((), (), tuple(
+            ScreenNote(
+                check.id,
+                f'{", ".join(check.node_ids)}: module {mc.prefix} test_command {mc.test_command!r} '
+                'cannot be scoped to node ids',
+            )
+            for check in checks
+        ))
+    assert mc.test_command is not None  # narrowed by _scopes_to_node_ids
+    cwd_rel = parse_config_command(mc.test_command).cwd_rel
+    notes: list[ScreenNote] = []
+    surviving: dict[str, tuple[str, ...]] = {}
+    for check in checks:
+        kept: list[str] = []
+        for node in (_root_relative(cwd_rel, node) for node in check.node_ids):
+            cause = _node_id_uncollectable_cause(node, worktree_reader)
+            if cause is None:
+                kept.append(node)
+            else:
+                notes.append(ScreenNote(check.id, cause))
+        if kept:
+            surviving[check.id] = tuple(kept)
+    node_ids = tuple(dict.fromkeys(node for ids in surviving.values() for node in ids))
+    files = list(dict.fromkeys(_node_id_path(node) for node in node_ids))
+    deselecting = deselecting_expression_for_command(mc.test_command, files, worktree_reader) if files else None
+    if deselecting is not None:
+        notes.extend(
+            ScreenNote(check_id, f'{", ".join(ids)}: all deselected by -m {deselecting!r}')
+            for check_id, ids in surviving.items()
+        )
+        return _ModuleScreen((), (), tuple(notes))
+    return _ModuleScreen(node_ids, tuple(surviving), tuple(notes))
+
+
+def _scopes_to_node_ids(test_command: str | None, node_ids: list[str]) -> bool:
+    if not test_command:
+        return False
+    scoped = scope_prefix_to_keyword(test_command, 'pytest', node_ids)
+    return scoped.raw is None and scoped.tool is ToolKind.PYTEST
+
+
+def _node_id_path(node_id: str) -> str:
+    return node_id.partition('::')[0]
+
+
+def _node_id_uncollectable_cause(node_id: str, worktree_reader: Callable[[str], str | None]) -> str | None:
+    """Why pytest could not collect *node_id* from the tree, else None.
+
+    The names after the path are looked up as module-level, then
+    class-nested, function or class definitions, with any ``[...]``
+    parameter suffix stripped. A file id needs only to exist.
+    """
+    path, *names = node_id.partition('[')[0].split('::')
+    content = worktree_reader(path)
+    if content is None:
+        return f'{node_id}: {path} is not in the tree'
+    if not names:
+        return None
+    try:
+        scope: list[ast.stmt] = ast.parse(content).body
+    except (SyntaxError, ValueError):
+        return f'{node_id}: {path} does not parse'
+    for name in names:
+        definition = next(
+            (
+                stmt for stmt in scope
+                if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and stmt.name == name
+            ),
+            None,
+        )
+        if definition is None:
+            return f'{node_id}: {name} is not defined in {path}'
+        scope = definition.body if isinstance(definition, ast.ClassDef) else []
+    return None
 
 
 def _root_relative(cwd_rel: str | None, node_id: str) -> str:
@@ -1697,7 +1800,7 @@ def _screen_pytest_run(
     prior_targets = prior.scoped_targets if prior else ()
     targets = tuple(dict.fromkeys((
         *prior_targets,
-        *(node for node in node_ids if node.partition('::')[0] not in prior_targets),
+        *(node for node in node_ids if _node_id_path(node) not in prior_targets),
     )))
     checks = f'merge screen check(s) {", ".join(check_ids)}'
     return PlannedRun(
@@ -1806,6 +1909,11 @@ def derive_verify_plan(
     if module_configs and _task_screen_applies(existing_files, module_configs, config, role):
         assert config is not None  # narrowed by _task_screen_applies
         screen = _task_screen(config, module_configs, worktree_reader)
+    if screen.notes:
+        logger.warning(
+            'merge screen: %d check note(s) at task role, those ids do not run (fail open): %s',
+            len(screen.notes), ', '.join(dict.fromkeys(note.check for note in screen.notes)),
+        )
     if is_trivial_diff(existing_files, module_configs, role) and not screen.node_ids_by_module:
         return VerifyPlan(
             runs=(PlannedRun('', None, ScopeKind.TRIVIAL, _TRIVIAL_REASON),),
