@@ -587,6 +587,12 @@ _BG_LOOP_FAILURE_BACKOFF_SECS: float = DEFAULT_BACKOFF_SECS
 _LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS: float = 10.0
 _LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS: float = 15.0
 
+_T3_STARTUP_SWEEP_BUDGET_SECS: float = 10.0
+"""How long startup waits on the T3 session sweep. Unbounded, a T3 that hangs
+its MCP endpoint would hold startup for the client's handshake and call
+timeouts, 90 s and more. A sweep still running at the budget finishes in its
+worker thread, unawaited."""
+
 # Bounded-failure-log cap shared by every migrated BackgroundService sweep
 # (task 1907's bounded-logging discipline is now a BackgroundService
 # property — see background_service.py).  Three of the seven sweeps
@@ -9484,11 +9490,20 @@ class Harness:
                 exc,
             )
 
-    async def _sweep_t3_sessions(self) -> None:
+    async def _sweep_t3_sessions(self, budget_secs: float = _T3_STARTUP_SWEEP_BUDGET_SECS) -> None:
         """The orchestrator-start trigger of the T3 thread sweep, beside the
         lane's own launch and wait triggers
-        (plans/spawn-t3-lane-mcp-and-host-registry-prd.md §9)."""
-        verdict = await asyncio.to_thread(spawn_t3_lane.sweep_t3_sessions, dict(os.environ))
+        (plans/spawn-t3-lane-mcp-and-host-registry-prd.md §9). Nothing after
+        this step reads the verdict, so startup waits at most *budget_secs*."""
+        sweep = asyncio.to_thread(spawn_t3_lane.sweep_t3_sessions, dict(os.environ))
+        try:
+            verdict = await asyncio.wait_for(sweep, budget_secs)
+        except TimeoutError:
+            logger.warning(
+                'T3 session sweep at startup: still running after %ss; startup continues without it',
+                budget_secs,
+            )
+            return
         logger.info('T3 session sweep at startup: %s', verdict)
 
     async def _ensure_project_slice_weight(self, requested: bool) -> None:

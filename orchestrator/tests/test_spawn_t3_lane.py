@@ -42,6 +42,7 @@ from _fake_t3_server import (
 )
 from _process_identity_variants import own_identity
 from _process_tree_fakes import claude_process_tree
+from _t3_host_isolation import path_without_t3, write_server_runtime
 from shared.process_identity import ProcessIdentity
 
 from orchestrator import session_hooks, session_reaper, session_records, t3_mcp_client
@@ -150,19 +151,6 @@ CAPABILITIES_JSON: dict[str, Any] = {
 """``orchestrator_capabilities``' ``OrchestratorMcpCapabilitiesResult`` (features abridged);
 :func:`capabilities_with` varies its one provider's models."""
 
-SERVER_RUNTIME_JSON: dict[str, Any] = {
-    'version': 1,
-    'pid': 881190,
-    'port': 1,
-    'origin': DEAD_ORIGIN,
-    'startedAt': '2026-10-23T09:09:43.139Z',
-    'serviceManaged': True,
-    'serverVersion': '0.1.6',
-}
-"""``$T3CODE_HOME/userdata/server-runtime.json`` as the live server writes it, but
-naming an origin nothing answers: a test that forgets :func:`point_runtime_at`
-fails as descriptor-unreachable instead of reaching the workstation's real T3 on :3773."""
-
 def waited(*, timed_out: bool, status: str = 'running') -> ToolSuccess:
     return ToolSuccess({**THREAD_WAIT_JSON, 'status': status, 'timedOut': timed_out})
 
@@ -195,20 +183,12 @@ class Env:
     projects_dir: Path
 
 
-def path_without_t3() -> str:
-    """PATH minus every directory holding a ``t3``, so a self-pair never reaches the workstation's real one."""
-    dirs = os.environ.get('PATH', '').split(os.pathsep)
-    return os.pathsep.join(d for d in dirs if d and not (Path(d) / 't3').exists())
-
-
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Env:
     project_dir = tmp_path / 'proj'
     (project_dir / 'sub').mkdir(parents=True)
     t3_home = tmp_path / 't3home'
-    userdata = t3_home / 'userdata'
-    userdata.mkdir(parents=True)
-    (userdata / 'server-runtime.json').write_text(json.dumps(SERVER_RUNTIME_JSON))
+    write_server_runtime(t3_home)
     fleet = tmp_path / 'fleet'
     projects_dir = tmp_path / 'claude-projects'
     monkeypatch.setenv('T3CODE_HOME', str(t3_home))
@@ -230,8 +210,7 @@ def point_runtime_at(env: Env, server: FakeT3Server) -> None:
 
 
 def write_runtime_origin(env: Env, origin: object) -> None:
-    runtime = {**SERVER_RUNTIME_JSON, 'origin': origin}
-    (env.t3_home / 'userdata' / 'server-runtime.json').write_text(json.dumps(runtime))
+    write_server_runtime(env.t3_home, origin=origin)
 
 
 def remove_runtime(env: Env) -> None:
@@ -461,12 +440,8 @@ def _start_epoch(pid: int) -> float:
 
 
 def _write_runtime(t3_home: Path, pid: int, started: float) -> None:
-    userdata = t3_home / 'userdata'
-    userdata.mkdir(parents=True, exist_ok=True)
     started_at = datetime.fromtimestamp(started, tz=UTC).isoformat().replace('+00:00', 'Z')
-    (userdata / 'server-runtime.json').write_text(
-        json.dumps({**SERVER_RUNTIME_JSON, 'pid': pid, 'startedAt': started_at})
-    )
+    write_server_runtime(t3_home, pid=pid, startedAt=started_at)
 
 
 def _detect_in_new_session(t3_home: Path) -> str:
