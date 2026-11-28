@@ -13,6 +13,7 @@ from _curator_fake import FakeCurator
 from escalation.classify import (
     DONE_STEP_COMMIT_ORPHAN_CLASS,
     HARNESS_ROLE,
+    SCOPE_DIVERGENCE_SUGGESTED_ACTION,
     is_done_step_commit_orphan,
 )
 from escalation.models import Escalation
@@ -567,6 +568,29 @@ class TestDoneStepCommitArmUnderTheKillSwitch:
         assert len(l1s) == 0
 
     @pytest.mark.asyncio
+    async def test_done_step_commit_orphan_dismissed_when_subject_cancelled(
+        self, harness: Harness,
+    ):
+        """A cancelled subject will never land the step, so its done-step-commit
+        orphan is moot: dismissed, never promoted (amendment 2026-09-08 (b)(i))."""
+        queue = _bound_queue(harness)
+        orphan = _submit_aged_done_step_commit_orphan(
+            queue, 'task-cancelled', seconds_ago=300.0,
+        )
+        harness.scheduler.get_task = AsyncMock(
+            return_value={'status': 'cancelled', 'metadata': {}},
+        )
+
+        assert await harness._reap_orphan_l0_escalations() == 0
+
+        refreshed = queue.get(orphan.id)
+        assert refreshed is not None
+        assert (refreshed.status, refreshed.resolved_by) == (
+            'dismissed', 'harness-orphan-reaper',
+        )
+        assert _reaper_l1s(queue) == []
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'status',
         [
@@ -715,18 +739,14 @@ def _submit_aged_divergence(
     *,
     filing_claimant_run_id: str | None,
 ) -> Escalation:
-    """An aged L0 in the shape `TaskWorkflow._escalate_scope_invariant_violation` files.
-
-    `suggested_action='investigate_and_retry'` keeps it off the
-    done-step-commit arm.
-    """
+    """An aged L0 in the shape `TaskWorkflow._escalate_scope_invariant_violation` files."""
     return _submit_aged_blocking(
         harness, task_id, seconds_ago,
         filing_claimant_run_id=filing_claimant_run_id,
         agent_role=HARNESS_ROLE,
         category='infra_issue',
         summary=f'plan.files/metadata.files divergence detected for task {task_id}',
-        suggested_action='investigate_and_retry',
+        suggested_action=SCOPE_DIVERGENCE_SUGGESTED_ACTION,
     )
 
 
@@ -934,9 +954,10 @@ class TestDivergenceL0FollowsTheFilingIncarnationAlone:
             pytest.param(_merge_phase_stamp, id='fresh-merge-phase'),
         ],
     )
-    async def test_a_signal_less_divergence_l0_is_promoted_without_reading_its_stamps(
+    async def test_a_signal_less_divergence_l0_is_promoted_whatever_its_stamps(
         self, harness: Harness, stamp,
     ) -> None:
+        """The row is read once, by the landing check, and its stamps change nothing."""
         esc = _submit_aged_divergence(
             harness, 'T1', 120.0, filing_claimant_run_id=_FILER_ID,
         )
@@ -950,7 +971,7 @@ class TestDivergenceL0FollowsTheFilingIncarnationAlone:
         assert refreshed.status == 'dismissed'
         assert refreshed.resolved_by == 'harness-orphan-reaper'
         assert len(_pending_l1s(harness, 'T1')) == 1
-        getter.assert_not_awaited()
+        getter.assert_awaited_once_with('T1')
 
     async def test_a_live_in_slot_reviewers_divergence_l0_is_deferred_however_old_its_dispatch(
         self, harness: Harness,
@@ -971,6 +992,60 @@ class TestDivergenceL0FollowsTheFilingIncarnationAlone:
         assert refreshed is not None
         assert refreshed.status == 'pending'
         assert _pending_l1s(harness, 'T1') == []
+
+
+@pytest.mark.asyncio
+class TestScopeDivergenceL0OnALandedSubject:
+    """A divergence L0 asks for the task's lock scope to be reconciled before it
+    lands, so a merged or cancelled subject moots it; any other subject still
+    needs a human."""
+
+    @pytest.mark.parametrize(
+        'row',
+        [
+            pytest.param(
+                {'status': 'done', 'metadata': {'done_provenance': {'kind': 'merged'}}},
+                id='done-merged',
+            ),
+            pytest.param({'status': 'cancelled', 'metadata': {}}, id='cancelled'),
+        ],
+    )
+    async def test_it_is_dismissed_not_promoted(self, harness: Harness, row: dict) -> None:
+        esc = _submit_aged_divergence(harness, 'T1', 120.0, filing_claimant_run_id=None)
+        harness.scheduler.get_task = AsyncMock(return_value=row)
+
+        assert await harness._reap_orphan_l0_escalations() == 0
+
+        queue = _bound_queue(harness)
+        refreshed = queue.get(esc.id)
+        assert refreshed is not None
+        assert (refreshed.status, refreshed.resolved_by) == (
+            'dismissed', 'harness-orphan-reaper',
+        )
+        assert _reaper_l1s(queue) == []
+
+    @pytest.mark.parametrize(
+        'row',
+        [
+            pytest.param(
+                {'status': 'done', 'metadata': {'done_provenance': {'kind': 'found_on_main'}}},
+                id='done-found-on-main',
+            ),
+            pytest.param({'status': 'in-progress', 'metadata': {}}, id='in-progress'),
+            pytest.param(None, id='no-row'),
+        ],
+    )
+    async def test_it_is_still_promoted(self, harness: Harness, row: dict | None) -> None:
+        esc = _submit_aged_divergence(harness, 'T1', 120.0, filing_claimant_run_id=None)
+        harness.scheduler.get_task = AsyncMock(return_value=row)
+
+        assert await harness._reap_orphan_l0_escalations() == 1
+
+        queue = _bound_queue(harness)
+        refreshed = queue.get(esc.id)
+        assert refreshed is not None
+        assert refreshed.status == 'dismissed'
+        assert [e.task_id for e in _reaper_l1s(queue)] == ['T1']
 
 
 @pytest.mark.asyncio

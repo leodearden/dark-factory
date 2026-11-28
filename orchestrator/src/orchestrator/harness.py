@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
 from escalation.categories import EscalationCategory
-from escalation.classify import is_done_step_commit_orphan
 from escalation.disposition import ExitKind
 from escalation.file_or_refresh import RefreshableAlarm, file_or_refresh
 from escalation.grant_delivery import (
@@ -130,6 +129,14 @@ from orchestrator.deterministic_runner import (
     read_human_gate_facts,
 )
 from orchestrator.eligibility_clock import EligibilityClockStore
+from orchestrator.escalation_moot import (
+    MOOTING_STATES,
+    MootClass,
+    SubjectState,
+    moot_class,
+    subject_state,
+)
+from orchestrator.escalation_moot_sweep import MootSweep, SchedulerMootEvidence
 from orchestrator.escalation_router import InfoL0Sweep, RouterPorts, read_hold, router_owns
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_debt_drain import (
@@ -592,28 +599,14 @@ _BG_LOOP_MAX_FAILURE_LOGS: int = 5
 # plus this sweep's own role so a previously-unconfirmed L1 it filed self-heals
 # once the unit recovers.  Any other role (or category != 'infra_issue') is left
 # untouched — in particular milestone_gate escalations are NEVER auto-resolved
-# by Source B while the subject task remains live.  (Source C — task 2114,
-# see _revalidate_open_l2 below — is a separate, later mechanism that DOES
-# close a milestone_gate/design_concern/etc. L2 once its SUBJECT task goes
-# terminal; that is a deliberate, category-agnostic broadening, not a
-# contradiction of this guarantee.)
+# by Source B while the subject task remains live.  (Source C, the moot
+# sweep, is a separate mechanism that can close a milestone_gate record once
+# its subject task is terminal; which records it closes is decided by
+# orchestrator/src/orchestrator/escalation_moot.py::judge, not by role.)
 _DETERMINISTIC_ESCALATION_SENTINEL_ROLES: frozenset[str] = frozenset({
     'orchestrator-deterministic',
     'harness-deterministic-recon-sweep',
 })
-
-# resolved_by sentinel for the generalized escalation-revalidation sweep
-# (task 2114): terminal-subject L2 closures (Source C, hosted inside
-# _run_deterministic_recon_sweep) are attributed to this role in the audit
-# trail, distinguishing them from a human/steward resolve.
-_ESCALATION_REVALIDATION_SWEEP_ROLE: str = 'harness-escalation-revalidation-sweep'
-
-# resolution_class stamped on a terminal-subject sweep close (task 2724). A
-# DISTINCT, non-benign value (it must be a member of
-# escalation.models.RESOLUTION_CLASSES) so swept records stay auditable rather
-# than being mis-labelled 'benign' by the reaper-sweep resolver default. Passed
-# explicitly to queue.resolve(), overriding that per-resolver default.
-_ESCALATION_REVALIDATION_RESOLUTION_CLASS: str = 'moot-terminal-subject'
 
 # resolved_by sentinel for the main-tip-sweep self-heal (task 2114): closes a
 # pending orchestrator-main-sweep escalation once a later full-verify PASS
@@ -875,27 +868,16 @@ def _deterministic_gate_stranded(metadata: dict | None) -> bool:
     )
 
 
-# The "merged family" of done_provenance.kind values that positively confirm
-# a done task's content actually landed on main (task 2725). Deliberately
-# EXCLUDES:
-#   'found_on_main'                 — the class this reaper's skip must NOT
-#                                      mask (a done task whose content did
-#                                      not land); it already has its own
-#                                      dedicated landing guards (PRD
-#                                      5dd39a4c42, batch 2674-2683), so this
-#                                      reaper is not that safety net.
-#   'dispatch-gate-already-on-main' — not in the Leo-ratified list; left out
-#                                      to avoid scope creep.
-#   commitless kinds (e.g. 'operational-verified', 'deterministic-deploy',
-#   'deterministic-deploy-scheduled', 'deterministic-milestone') — these
-#   never had a step commit to orphan in the first place.
-# Used only by _is_terminal_merged to gate the orphan-L0 reaper's
-# done-step-commit dismiss branch.
-_MERGED_DONE_PROVENANCE_KINDS: frozenset[str] = frozenset({
-    'merged',
-    'dispatch-gate-marker-found',
-    'dispatch-gate-content-equivalent',
-})
+# How the orphan reaper's dismissal note words each subject state that moots a
+# landing-keyed L0.  The gate is
+# ``orchestrator/src/orchestrator/escalation_moot.py::MOOTING_STATES``; this
+# dict only words the note, so widening that table needs no edit here.
+_REAPER_LANDED_SUBJECT_REASONS: dict[SubjectState, str] = {
+    SubjectState.DONE_MERGED: (
+        'its content landed on main under a new SHA via the merge (rebase-superseded)'
+    ),
+    SubjectState.CANCELLED: 'its content will never land',
+}
 
 
 # Session-resume reasons that are BY DESIGN and therefore excluded from the
@@ -996,36 +978,6 @@ _MAX_RECORDED_RESUME_FAILURES: int = 20
 # the producer owning the interface is the direction that composes; only the
 # CLASSIFICATION (what is by design, above) belongs here.
 
-
-
-def _is_terminal_merged(task: dict | None) -> bool:
-    """Return True iff *task* is a done task whose content is confirmed merged.
-
-    Task 2725: used by the orphan-L0 reaper to recognise a
-    rebase-superseded done-step-commit orphan as benign — the step's
-    recorded commit SHA is a pre-rebase intermediate no longer reachable
-    from main, but its content landed on main under a new SHA via the
-    merge. True iff ``task['status'] == 'done'`` AND
-    ``task['metadata']['done_provenance']`` is a dict whose ``kind`` is in
-    :data:`_MERGED_DONE_PROVENANCE_KINDS`.
-
-    Fail-safe: a ``None`` *task* (``get_task`` failure or absence), a
-    missing/non-dict ``metadata``, and a missing/non-dict
-    ``done_provenance`` are all treated as non-matching rather than
-    raising — the caller promotes (surfaces) instead of silently
-    dismissing whenever terminal+merged cannot be positively confirmed.
-    """
-    if task is None:
-        return False
-    if task.get('status') != 'done':
-        return False
-    metadata = task.get('metadata')
-    if not isinstance(metadata, dict):
-        return False
-    provenance = metadata.get('done_provenance')
-    if not isinstance(provenance, dict):
-        return False
-    return provenance.get('kind') in _MERGED_DONE_PROVENANCE_KINDS
 
 
 def _acquire_project_lock(project_root: Path) -> IO:
@@ -2684,9 +2636,9 @@ class Harness:
         """Async ``pass_fn`` wrapper for the orphan-L0 pass.
 
         ``_reap_orphan_l0_escalations`` is itself async (task 2725 — it
-        needs to ``await scheduler.get_task`` to check for a
-        terminal+merged subject task on the done-step-commit orphan
-        class); ``BackgroundService`` requires an ``Awaitable[None]``
+        needs to ``await scheduler.get_task`` to check for a merged or
+        cancelled subject task on a landing-keyed record);
+        ``BackgroundService`` requires an ``Awaitable[None]``
         pass_fn (task 2241, W10-η).
         """
         await self._reap_orphan_l0_escalations()
@@ -14650,10 +14602,9 @@ class Harness:
         live workflow, so a re-dispatched task's prior-incarnation L0 was
         IMMORTAL — perpetually deferred, never promoted, never consumed.
 
-        Async (task 2725): the done-step-commit orphan class needs to
+        Async (task 2725): a landing-keyed record needs to
         ``await self.scheduler.get_task(...)`` to check whether its
-        subject task is terminal+merged (rebase-superseded false
-        positive) before promoting.  Task 3541's liveness arm reuses that same
+        subject task is merged or cancelled before promoting.  Task 3541's liveness arm reuses that same
         read rather than adding a second RPC.
         """
         if self._escalation_queue is None:
@@ -14708,7 +14659,7 @@ class Harness:
                 continue
 
             # The task row, fetched AT MOST ONCE per record and shared by the
-            # liveness arm below with the router call and the done-step-commit
+            # liveness arm below with the router call and the landing-keyed
             # branch further down.  `_UNFETCHED` distinguishes "not read yet"
             # from a genuine `get_task` -> None (no such row).
             task: dict | None | object = self._UNFETCHED
@@ -14793,32 +14744,35 @@ class Harness:
             if self._escalation_queue.dismiss_if_covered(esc, resolver='harness-orphan-reaper'):
                 continue
 
-            # Rebase-superseded false positive (task 2725): a done-step-commit
-            # orphan (is_done_step_commit_orphan) whose subject task is done
-            # is a false positive — the step's recorded commit is a
-            # pre-rebase intermediate no longer reachable from main, but its
-            # content landed on main under a new SHA via the merge. Dismiss
-            # rather than promote a duplicate manual-triage L1.
-            if is_done_step_commit_orphan(esc):
-                task = await _task_row()
-                if _is_terminal_merged(task):
+            # A landing-keyed record (task 2725, task 3587) asks for something
+            # that only matters until the subject's content lands, so a merged
+            # or cancelled subject moots it. The reaper holds no git evidence,
+            # hence landed=False: a merged subject not yet flipped to done is
+            # caught later, at L1, by the moot sweep.
+            if (
+                moot_class(esc, self.config.escalation_revalidation_allowlist)
+                is MootClass.LANDING_KEYED
+            ):
+                row = await _task_row()
+                state = subject_state((row or {}).get('status'), row, landed=False)
+                if state in MOOTING_STATES[MootClass.LANDING_KEYED]:
+                    why = _REAPER_LANDED_SUBJECT_REASONS.get(
+                        state, 'that state moots a landing-keyed record',
+                    )
                     self._escalation_queue.resolve(
                         esc.id,
                         (
-                            'Dismissed by orphan reaper — done-step-commit '
-                            f'orphan for task_id={esc.task_id} is '
-                            'rebase-superseded: subject task is done, so '
-                            'the step content landed on main under a new '
-                            'SHA via the merge'
+                            f'Dismissed by orphan reaper — landing-keyed '
+                            f'{esc.suggested_action} orphan for task_id={esc.task_id}: '
+                            f'subject task is {state}, so {why}'
                         ),
                         dismiss=True,
                         resolved_by='harness-orphan-reaper',
                     )
                     logger.info(
-                        'Orphan L0 reaper: dismissed rebase-superseded '
-                        'done-step-commit orphan for task_id=%s (subject '
-                        'task is done)',
-                        esc.task_id,
+                        'Orphan L0 reaper: dismissed landing-keyed %s orphan for '
+                        'task_id=%s (subject task is %s)',
+                        esc.suggested_action, esc.task_id, state,
                     )
                     continue
 
@@ -16432,98 +16386,38 @@ class Harness:
             esc.id, esc.task_id, target_unit,
         )
 
-    async def _revalidate_open_l2(self, esc, statuses: dict[str, str]) -> bool:
-        """Close an open L2 escalation whose SUBJECT task has gone terminal (task 2114).
+    async def _close_moot_escalations(self, pending: list[Escalation]) -> frozenset[str]:
+        """Close the pending L1/L2 records the moot judge finds moot (Source C).
 
-        Generalizes task 2074's revalidation machinery beyond the
-        blocked-deterministic subset: ANY pending level-2 escalation whose
-        subject task status (read from a batch ``scheduler.get_statuses``
-        call by the caller) is ``done`` or ``cancelled`` is moot — the human
-        decision it was waiting on no longer matters — and is auto-closed via
-        ``close_only`` (dismiss=True), never resumed/re-pended.
-
-        Deliberately conservative: only ``{'done', 'cancelled'}`` count as
-        terminal here.  ``deferred`` is excluded (a deferred task can be
-        un-deferred) and any live status (``blocked``, ``in-progress``,
-        ``pending``, …) or an unknown/absent subject leaves the escalation
-        untouched — preserving ambiguous cases (e.g. a design_concern on a
-        still-live task) for a human to triage, per this task's conservatism
-        requirement.
-
-        Category-ALLOWLISTED (task 2724, superseding task 2114's category-
-        agnostic close): a terminal subject only moots the escalation when the
-        escalation was reliably ABOUT that task.  Task 2114 closed a terminal-
-        subject L2 regardless of ``category``, but that status-only heuristic
-        silently dropped still-required escalations whose real work lives
-        OUTSIDE the task record.  This method now closes only escalations whose
-        ``category`` is in ``config.escalation_revalidation_allowlist`` — by
-        default ``{'task_failure', 'stranded_blocked'}``, the categories where
-        a done/cancelled subject genuinely leaves nothing for a human to act
-        on.  ``infra_issue`` is deliberately EXCLUDED (its remediation can
-        outlive the task record; accepted tradeoff — a couple of historically-
-        correct closes return to the human queue).  Any non-allowlisted
-        category on a terminal subject is LEFT OPEN for a human to triage,
-        exactly like the live-subject case.  The allowlist is a green-tier
-        hot-reloadable knob, so operators can widen/narrow it live without a
-        restart.
-
-        Auditability (task 2724): the close stamps a DISTINCT
-        ``resolution_class='moot-terminal-subject'`` (see
-        ``_ESCALATION_REVALIDATION_RESOLUTION_CLASS``) — NOT ``'benign'`` — so
-        swept records remain findable as their own dashboard dimension rather
-        than being folded into the benign bucket the way task 2114's unstamped
-        reaper-sweep default did.
-
-        Returns True when the escalation was closed this call (the caller
-        uses this to skip further per-item handling for the same escalation
-        in the same pass), False otherwise.
+        Which records are moot is decided by
+        ``orchestrator/src/orchestrator/escalation_moot.py::judge``; the
+        evidence reads and the close and flag writes are
+        ``orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep``.
+        Returns the ids closed this pass. Never raises: a failed sweep closes
+        nothing.
         """
-        if not self.config.escalation_revalidation_enabled:
-            return False
-        if self._escalation_queue is None:
-            return False
-        if getattr(esc, 'level', None) != 2:
-            return False
-        if esc.status != 'pending':
-            return False
-
-        subject_status = statuses.get(esc.task_id)
-        if subject_status not in ('done', 'cancelled'):
-            return False
-
-        # Category allowlist gate (task 2724): only auto-close categories where a
-        # terminal subject truly moots the escalation. A non-allowlisted category
-        # stays pending for a human even though its subject went terminal. The
-        # allowlist is a green-tier hot-reloadable knob (read live off config).
-        if esc.category not in self.config.escalation_revalidation_allowlist:
-            return False
-
-        resolution = (
-            f'escalation-revalidation-sweep: subject task {esc.task_id} is '
-            f'{subject_status} (terminal) — escalation moot, auto-closed (close_only).'
-        )
-        self._escalation_queue.resolve(
-            esc.id, resolution, dismiss=True, resolved_by=_ESCALATION_REVALIDATION_SWEEP_ROLE,
-            resolution_class=_ESCALATION_REVALIDATION_RESOLUTION_CLASS,
-        )
-        if self.event_store:
-            self.event_store.emit(
-                EventType.escalation_resolved,
-                task_id=esc.task_id,
-                data={
-                    'escalation_id': esc.id,
-                    'subject_status': subject_status,
-                    'reason': 'terminal-subject',
-                    'category': esc.category,
-                    'resolution_class': _ESCALATION_REVALIDATION_RESOLUTION_CLASS,
-                },
+        if not self.config.escalation_revalidation_enabled or self._escalation_queue is None:
+            return frozenset()
+        try:
+            sweep = MootSweep(
+                queue=self._escalation_queue,
+                ports=SchedulerMootEvidence(
+                    self.scheduler, self.git_ops, self.config.git.branch_prefix,
+                    self.config.project_root,
+                    workflow_live=lambda tid: (
+                        self.is_workflow_active(tid) or self.scheduler.is_actively_held(tid)
+                    ),
+                ),
+                allowlist=self.config.escalation_revalidation_allowlist,
+                event_store=self.event_store,
             )
-        logger.info(
-            'Escalation-revalidation-sweep: closed L2 %s — subject task %s is '
-            '%s (terminal), close_only',
-            esc.id, esc.task_id, subject_status,
-        )
-        return True
+            return (await sweep.run(pending)).closed
+        except Exception:
+            logger.error(
+                'Deterministic-recon-sweep: Source-C moot sweep failed; closing '
+                'nothing this pass', exc_info=True,
+            )
+            return frozenset()
 
     async def _run_scheduled_deploy_settle_pass(self) -> None:
         """Advance every scheduled self-deploy whose restart can now be judged.
@@ -16571,18 +16465,11 @@ class Harness:
         falling back to ``scheduler.get_task`` for an escalation whose task
         wasn't in the blocked set.
 
-        Source C (task 2114): before Source B handles a pending escalation,
-        first offer it to ``_revalidate_open_l2`` — the generalized
-        terminal-subject closure (any L2 whose subject task has gone
-        done/cancelled).  Evidence is a single batch ``scheduler.get_statuses``
-        read over every pending L2's task-id, taken once per pass; the read
-        is defensively wrapped so a scheduler that can't answer (unconfigured
-        mock, transient error) degrades to an empty statuses dict rather than
-        aborting the pass — Source C then closes nothing and Source B runs
-        exactly as before.  When Source C closes an escalation, Source B is
-        skipped for it (``continue``); this composes with the existing
-        per-item fail-soft try/except so one bad escalation never blocks
-        the rest.
+        Source C: before Source B runs, ``_close_moot_escalations`` judges
+        every pending L1/L2 (except those for a task Source A recovered this
+        pass) and closes the moot ones, once per pass. Source B skips every id
+        it closed. A Source-C failure closes nothing and Source B runs as
+        before.
 
         A and B are mutually exclusive per task ACROSS passes by construction
         (A requires an empty pending queue; B requires an open escalation) —
@@ -16750,43 +16637,14 @@ class Harness:
         )
 
         pending = self._escalation_queue.get_pending()
-
-        statuses: dict[str, str] = {}
-        l2_ids = sorted({
-            e.task_id for e in pending if getattr(e, 'level', None) == 2
-        })
-        if self.config.escalation_revalidation_enabled and l2_ids:
-            try:
-                statuses, statuses_err = await self.scheduler.get_statuses(l2_ids)
-                if statuses_err is not None:
-                    # get_statuses never raises on failure — it returns
-                    # ({}, exception) — so this is the ONLY signal that
-                    # distinguishes "no L2 subjects are terminal" (a genuine
-                    # no-op pass) from "the status read itself failed"
-                    # (statuses is already {} either way; log so an
-                    # operator can tell the two apart instead of Source C
-                    # silently closing nothing every pass).
-                    logger.info(
-                        'Deterministic-recon-sweep: Source-C get_statuses '
-                        'returned a resolver error for %d L2 escalation(s) '
-                        '(degrading to no terminal statuses this pass): '
-                        '%s: %s',
-                        len(l2_ids), type(statuses_err).__name__, statuses_err,
-                    )
-            except Exception as exc:
-                logger.error(
-                    'Deterministic-recon-sweep: Source-C get_statuses failed '
-                    'for %d L2 escalation(s): %s: %s',
-                    len(l2_ids), type(exc).__name__, exc,
-                )
-                statuses = {}
+        closed = await self._close_moot_escalations(
+            [esc for esc in pending if esc.task_id not in recovered_this_pass],
+        )
 
         for esc in pending:
-            if esc.task_id in recovered_this_pass:
+            if esc.task_id in recovered_this_pass or esc.id in closed:
                 continue
             try:
-                if await self._revalidate_open_l2(esc, statuses):
-                    continue
                 task = task_by_id.get(esc.task_id)
                 if task is None:
                     task = await self.scheduler.get_task(esc.task_id)

@@ -27,7 +27,11 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeVar, c
 # escalation.classify is likewise pure over escalation.models, and
 # escalation.categories imports nothing from the package.
 from escalation.categories import EscalationCategory
-from escalation.classify import closed_by_non_sweep_resolver
+from escalation.classify import (
+    DONE_STEP_COMMIT_SUGGESTED_ACTION,
+    SCOPE_DIVERGENCE_SUGGESTED_ACTION,
+    closed_by_non_sweep_resolver,
+)
 from escalation.dedupe import submit_or_dedupe
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
@@ -10776,7 +10780,7 @@ class TaskWorkflow:
                 "against the WIP commit(s) and re-point the step's commit "
                 'if appropriate.'
             ),
-            suggested_action='verify_wip_reconciliation',
+            suggested_action=DONE_STEP_COMMIT_SUGGESTED_ACTION,
             worktree=str(self.worktree) if self.worktree else None,
             workflow_state=self.state.value,
             filing_claimant_run_id=self._filing_claimant_run_id,
@@ -17682,7 +17686,7 @@ class TaskWorkflow:
             category='infra_issue',
             summary=summary,
             detail=detail,
-            suggested_action='investigate_and_retry',
+            suggested_action=SCOPE_DIVERGENCE_SUGGESTED_ACTION,
             worktree=str(self.worktree) if self.worktree else None,
             workflow_state=self.state.value,
             filing_claimant_run_id=self._filing_claimant_run_id,

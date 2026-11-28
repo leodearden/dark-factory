@@ -1957,7 +1957,7 @@ def _streak_recon_harness(tmp_path: Path) -> tuple[Harness, _FakeClock]:
     # Sources B and C are orthogonal to the release half; keep them inert so a
     # test failure here can only mean the release misbehaved.
     h.scheduler.get_task = AsyncMock(return_value=None)
-    h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    h.config.escalation_revalidation_enabled = False
     h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
     return h, clock
 
@@ -2571,7 +2571,7 @@ class TestRecoveredThisPassBookkeepingIsPreserved:
         h._escalation_queue.get_pending = MagicMock(return_value=list(rows))  # type: ignore[union-attr]
         spy = AsyncMock(return_value=None)
         h._revalidate_open_deterministic_escalation = spy  # type: ignore[method-assign]
-        h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        h.config.escalation_revalidation_enabled = False
         return spy
 
     async def test_a_dedup_skipped_task_is_still_revalidated_by_source_b(

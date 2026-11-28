@@ -5296,17 +5296,21 @@ class OrchestratorConfig(BaseSettings):
     # escalations whose real work lives OUTSIDE the task record.  This allowlist
     # restricts the auto-close to categories where a done/cancelled subject truly
     # MOOTS the ask: task_failure and stranded_blocked are reliably about THIS
-    # task.  infra_issue is deliberately EXCLUDED (its remediation can outlive the
-    # task record; accepted tradeoff — a couple of historically-correct closes
-    # return to the human queue).  A non-allowlisted category on a terminal
-    # subject stays pending for a human.  Green-tier hot-reloadable (see its leaf
+    # task, and a cancelled or completed gate carrier moots its milestone_gate
+    # (task 3587).  infra_issue is deliberately EXCLUDED (its remediation can
+    # outlive the task record; accepted tradeoff — a couple of historically-
+    # correct closes return to the human queue).  A non-allowlisted category on
+    # a terminal subject stays pending for a human.  Membership is necessary,
+    # not sufficient: a cluster L2 also closes only when every pending member
+    # is moot on its own task (orchestrator/src/orchestrator/escalation_moot.py
+    # ::judge).  Green-tier hot-reloadable (see its leaf
     # name in RELOADABLE_FIELDS) so the allowlist can be widened/narrowed live via
     # mcp__escalation__reload_config without a restart.  frozenset gives
     # order-independent equality (no spurious reload diffs) and a safe immutable
     # default.  Distinct from escalation_revalidation_enabled (the kill switch —
     # left unchanged).
     escalation_revalidation_allowlist: frozenset[str] = Field(
-        default=frozenset({'task_failure', 'stranded_blocked'})
+        default=frozenset({'task_failure', 'stranded_blocked', 'milestone_gate'})
     )
 
     # Warm-lane auto-GC cadence loop (task 1926).
