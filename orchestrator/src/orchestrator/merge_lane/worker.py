@@ -6935,7 +6935,9 @@ class SpeculativeMergeWorker:
         STILL-LIVE pipeline items.  We enforce that by the base link only: the
         chain is DEAD iff ``item.base_sha`` is a known-dead commit (recorded in
         :attr:`_dead_base_commits`) AND is not current main.  Returns that dead
-        ``base_sha`` when broken, else None.
+        ``base_sha`` when broken, else None.  A commit superseded by a rebase
+        that landed through a docs-class gate is released from the ledger, so
+        a chain on it is intact (task 6661).
 
         DEPTH-AGNOSTIC by construction: a LIVE deep base — a still-in-flight
         predecessor's merge_commit — is NOT in the dead set, so a deep
@@ -14929,7 +14931,9 @@ class SpeculativeMergeWorker:
                 base_sha=await self._git_ops.get_main_sha(),
                 remerge_base=None,
             )
-            candidate = candidate.reanchored(item, candidate.sha)
+            candidate = candidate.reanchored(
+                item, candidate.sha, docs_superseded=candidate.docs_superseded,
+            )
             logger.info(
                 f'Task {req.task_id}: CAS failed (attempt {total}/'
                 f'{self.MAX_CAS_RETRIES}), retrying'
@@ -14939,8 +14943,10 @@ class SpeculativeMergeWorker:
     async def _land_advanced_candidate(
         self, entry: InflightEntry, candidate: LandingCandidate, advanced_sha: str | None,
     ) -> None:
-        """Finish a *candidate* the CAS has just put on main: resolve its request,
-        run the post-landing hooks, then land the rest of its chain in order."""
+        """Finish a *candidate* the CAS has just put on main: release the commits it
+        superseded through docs-class gates, resolve its request, run the
+        post-landing hooks, then land the rest of its chain in order."""
+        self._dead_base_commits.forget_landed_modulo_docs(*candidate.docs_superseded)
         item = candidate.item
         req = item.request
         merge_wt = candidate.merge_wt
@@ -15056,6 +15062,12 @@ class SpeculativeMergeWorker:
         Otherwise the rebased tree's gate re-verify is launched and parked on
         ``entry.gate``, and this returns False with no await after the park,
         so the caller sees the gate the moment this returns.
+
+        The pre-rebase commit is recorded dead before the gate runs. If the
+        gate clears it as ``GateClearance.docs_delta``, the commit is released
+        again once the rebased head has actually landed
+        (:meth:`_land_advanced_candidate`, task 6661), never before: a head
+        that never lands must not let a successor carry its commits to main.
         """
         item = candidate.item
         req = item.request
@@ -15173,7 +15185,13 @@ class SpeculativeMergeWorker:
             req.request_id, ItemLifecycleState.GATE_REVERIFY,
             ItemLifecycleState.FINALIZING, live_obj=entry,
         )
-        return candidate.reanchored(item, gate.rebased_sha)
+        # Task 6661: only a docs-class supersession keeps a chain on the old commit
+        # intact; any other clearance breaks it, so its successors keep INV-3's void.
+        docs_superseded = (
+            (*candidate.docs_superseded, candidate.sha)
+            if cleared is GateClearance.docs_delta else ()
+        )
+        return candidate.reanchored(item, gate.rebased_sha, docs_superseded=docs_superseded)
 
     def _note_rebased_head_cleared(self, item: RealMergeItem) -> None:
         """A gate-rebased head's verify passed: record the clearance it advances on.
