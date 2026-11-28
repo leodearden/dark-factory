@@ -7,7 +7,11 @@ or shared.followup_items, never a regex over prose, following
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from unittest.mock import MagicMock
+
 import pytest
+from _orch_helpers import pydantic_spec
 from shared.defects import (
     DEFECTS_METADATA_KEY,
     DefectDeclaration,
@@ -20,6 +24,16 @@ from shared.defects import (
 from shared.followup_items import BUNDLE_MINTED_DEFECT_ORIGIN
 
 from orchestrator.agents.defect_filing import DefectFiling, render_defect_filing
+from orchestrator.agents.roles import (
+    DEEP_REVIEW_DEFECT_FILING,
+    FOLLOWUP_DEFECT_FILING,
+    ROLES,
+    STEWARD_DEFECT_FILING,
+    submit_only_instructions,
+)
+from orchestrator.config import OrchestratorConfig
+from orchestrator.review_checkpoint import ReviewCheckpoint
+from orchestrator.verify import VerifyResult
 
 _EXPLORE_SOURCES = {'run': 'the review_id you send', 'n': "the finding's 1-based number"}
 _FRESH_ENTRY_FIELDS = ('origin', 'summary', 'declared_at', 'declared_by', 'status')
@@ -124,3 +138,110 @@ class TestRendering:
         text = render_defect_filing(filing)
         assert f'metadata.{DEFECTS_METADATA_KEY}' in text
         assert '`detail`' in text
+
+
+# --- The filing sites --------------------------------------------------------------
+
+
+def _stripped_lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _occurrences(prompt: str, filing: DefectFiling) -> int:
+    haystack, needle = _stripped_lines(prompt), _stripped_lines(render_defect_filing(filing))
+    return sum(
+        haystack[start:start + len(needle)] == needle
+        for start in range(len(haystack) - len(needle) + 1)
+    )
+
+
+_CALLER_INDENT = '  '
+_STEP_INDENT = '   '
+
+
+class TestSubmitOnlyInstructions:
+    def _block(self, defects: DefectFiling | None) -> str:
+        return submit_only_instructions(
+            '{"source": "X"}',
+            outcome_target='t',
+            extra_submit_guidance='EXTRA-GUIDANCE-SENTINEL',
+            caller_indent=_CALLER_INDENT,
+            defects=defects,
+        )
+
+    def test_the_rendering_lands_indented_after_the_guidance_and_before_resolve_ticket(self) -> None:
+        filing = _explore_filing()
+        lines = self._block(filing).splitlines()
+        rendered = [
+            f'{_CALLER_INDENT}{_STEP_INDENT}{line}'
+            for line in render_defect_filing(filing).splitlines()
+            if line.strip()
+        ]
+        positions = [lines.index(line) for line in rendered]
+        guidance = next(i for i, line in enumerate(lines) if 'EXTRA-GUIDANCE-SENTINEL' in line)
+        resolve = next(i for i, line in enumerate(lines) if 'Do NOT call `resolve_ticket`' in line)
+        assert positions == sorted(positions)
+        assert guidance < positions[0]
+        assert positions[-1] < resolve
+
+    def test_no_filing_renders_no_defect_text(self) -> None:
+        assert DEFECTS_METADATA_KEY not in self._block(None)
+
+    def test_the_filing_is_a_required_keyword(self) -> None:
+        unchecked: Callable[..., str] = submit_only_instructions
+        with pytest.raises(TypeError):
+            unchecked('{}', outcome_target='t')
+
+
+class TestSiteFilings:
+    def test_the_follow_up_fragment_is_boundary_minted(self) -> None:
+        assert FOLLOWUP_DEFECT_FILING.origin is BUNDLE_MINTED_DEFECT_ORIGIN
+        assert FOLLOWUP_DEFECT_FILING.boundary_mints_ref
+
+    def test_the_steward_mints_from_its_template_keys(self) -> None:
+        assert STEWARD_DEFECT_FILING.origin is DefectOrigin.AGENT_FOLLOWUP
+        sources = dict(STEWARD_DEFECT_FILING.ref_sources)
+        assert '`spawned_from`' in sources['spawned_from']
+        assert '`suggestion_hash`' in sources['suggestion_hash']
+
+    def test_the_deep_reviewer_mints_an_exploratory_ref_from_its_review(self) -> None:
+        assert DEEP_REVIEW_DEFECT_FILING.origin is DefectOrigin.EXPLORATORY
+        sources = dict(DEEP_REVIEW_DEFECT_FILING.ref_sources)
+        assert '`review_id`' in sources['run']
+        assert '1-based' in sources['n']
+
+    @pytest.mark.parametrize(
+        ('role', 'filing', 'count'),
+        [
+            pytest.param('architect', FOLLOWUP_DEFECT_FILING, 1, id='architect-followup'),
+            pytest.param('implementer', FOLLOWUP_DEFECT_FILING, 1, id='implementer-followup'),
+            pytest.param('steward', STEWARD_DEFECT_FILING, 3, id='steward'),
+            pytest.param('deep_reviewer', DEEP_REVIEW_DEFECT_FILING, 1, id='deep-reviewer'),
+        ],
+    )
+    def test_each_role_prompt_carries_its_filing(
+        self, role: str, filing: DefectFiling, count: int,
+    ) -> None:
+        assert _occurrences(ROLES[role].system_prompt, filing) == count
+
+    def test_the_implementer_follow_up_declares_agent_followup(self) -> None:
+        prompt = ROLES['implementer'].system_prompt
+        assert f'"origin": "{DefectOrigin.AGENT_FOLLOWUP.value}"' in prompt
+
+    def test_the_review_checkpoint_prompt_carries_the_deep_review_filing(self, tmp_path) -> None:
+        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+        config.project_root = tmp_path
+        config.fused_memory.project_id = 'defect-filing-proj'
+        checkpoint = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
+
+        prompt = checkpoint._build_prompt(
+            mode='focused',
+            phase1=VerifyResult(
+                passed=True, summary='OK', test_output='', lint_output='', type_output=''
+            ),
+            modules=['orchestrator'],
+            briefing_content='',
+            review_id='20261128T093000',
+        )
+
+        assert _occurrences(prompt, DEEP_REVIEW_DEFECT_FILING) == 1
