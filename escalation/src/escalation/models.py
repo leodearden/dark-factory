@@ -29,6 +29,11 @@ Pause-detector trip facts (default None; task 4686):
               EwaRateTripFacts / ParkStopTripFacts carried by the escalation
               a non-halting pause detector files instead of halting
 
+Task-meta GC failure facts (default None; task 3159):
+  task_meta_gc_failure:
+              TaskMetaGcFailureFacts carried by the task-meta GC sweep's
+              failed-pass-streak escalation
+
 Human-gate payload (default None; task 6390):
   review_due: ReviewDueState of a `review_due` record, the trigger chain's
               human gate (PRD completion-driven-triggers C4)
@@ -271,6 +276,34 @@ class ParkStopTripFacts(TypedDict):
     blocked_in_window: int     # tasks that transitioned to blocked in the window
     window_secs: float         # the sliding window those transitions were counted in
     threshold: int             # the configured trip threshold
+
+
+class TaskMetaGcFailedPath(TypedDict):
+    """One path the task-meta GC sweep could not list, read status for, or remove.
+
+    INV-2's first-class carrier for a single failure of
+    orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc.
+    """
+
+    kind: str                  # 'list', 'status_read' or 'remove'
+    path: str                  # the path the failure is about
+    errno: int | None          # the OSError errno; None for a status-read error
+    reason: str                # the error's own message
+
+
+class TaskMetaGcFailureFacts(TypedDict):
+    """The task-meta GC sweep's facts when its failed-pass streak escalates.
+
+    INV-2's first-class carrier for
+    orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc. ``failed`` is
+    capped; ``failed_total`` is the full count of the pass's failures.
+    """
+
+    reclaimed: int                  # task roots the failing pass still removed
+    consecutive_failed_passes: int  # the streak that reached the threshold
+    threshold: int                  # the configured failure_streak_threshold
+    failed_total: int               # every failure in the pass
+    failed: list[TaskMetaGcFailedPath]
 
 
 class EvidenceEntry(TypedDict):
@@ -867,6 +900,9 @@ class Escalation:
     # __dataclass_fields__ filter.
     ewa_rate_trip: EwaRateTripFacts | None = None
     park_stop_trip: ParkStopTripFacts | None = None
+    # Task-meta GC failure facts (task 3159). None for every other escalation;
+    # zero migration via the from_dict filter.
+    task_meta_gc_failure: TaskMetaGcFailureFacts | None = None
     # Cancel-with-children facts as plain JSON (contract:
     # shared/src/shared/cancel_dispositions.py). Writers: the residue record (γ)
     # and the abandon persistence (δ). cancel_children holds rows_to_json
