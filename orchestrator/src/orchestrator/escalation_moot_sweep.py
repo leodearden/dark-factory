@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from escalation.amendments import RepeatScope
 from escalation.models import Escalation, cascade_parent_id
 from escalation.queue import EscalationQueue, index_pending_l2_parents
 from shared.task_statuses import TaskStatus
@@ -192,21 +193,33 @@ class MootSweep:
         )
 
     def _flag(self, record: Escalation, verdict: MootVerdict) -> None:
-        """Attach the judge's reason, deterministically, so a repeat pass writes nothing."""
-        blocking = ', '.join(verdict.blocking_members) or 'none'
+        """Attach the judge's reason to *record* for a human.
+
+        An unchanged flag is suppressed against the sweep's own latest
+        amendment, whatever other roles wrote in between, so a repeat pass
+        writes nothing and moves no ``updated_at``.  ``queue.amend`` runs that
+        check under the per-id lock against the freshly loaded record.
+        """
+        summary, detail = _flag_framing(record, verdict)
         self._queue.amend(
-            record.id,
-            summary=(
-                f'escalation-revalidation-sweep: subject task {record.task_id} is '
-                f'{verdict.subject_state}, but this record was not auto-closed '
-                f'({verdict.reason})'
-            ),
-            detail=(
-                f'reason={verdict.reason}; subject_state={verdict.subject_state}; '
-                f'blocking_members={blocking}. A human must decide whether it is moot.'
-            ),
-            agent_role=SWEEP_ROLE,
+            record.id, summary=summary, detail=detail, agent_role=SWEEP_ROLE,
+            repeat_scope=RepeatScope.ROLE_LATEST,
         )
+
+
+def _flag_framing(record: Escalation, verdict: MootVerdict) -> tuple[str, str]:
+    """The flag's ``(summary, detail)``: a pure function of the verdict."""
+    blocking = ', '.join(verdict.blocking_members) or 'none'
+    summary = (
+        f'escalation-revalidation-sweep: subject task {record.task_id} is '
+        f'{verdict.subject_state}, but this record was not auto-closed '
+        f'({verdict.reason})'
+    )
+    detail = (
+        f'reason={verdict.reason}; subject_state={verdict.subject_state}; '
+        f'blocking_members={blocking}. A human must decide whether it is moot.'
+    )
+    return summary, detail
 
 
 def _sibling_parents(l2: Escalation, members: Mapping[str, Escalation | None]) -> list[str]:
