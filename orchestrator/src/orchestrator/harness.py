@@ -246,6 +246,7 @@ from orchestrator.scheduler import (
     SetTaskStatusRejected,
     StaleEvidenceRejection,
 )
+from orchestrator.sentinel_l1 import file_sentinel_l1, resolve_sentinel_l1
 from orchestrator.service_restart import (
     FLEET_DEPLOY_CLOCK_RELPATH,
     FLEET_LEASE_RELPATH,
@@ -304,6 +305,7 @@ from orchestrator.task_ground_truth import (
     report_pins_recovery,
     report_would_duplicate_a_handoff,
 )
+from orchestrator.task_meta_gc import TaskMetaGc
 from orchestrator.task_priority import TaskPriority
 from orchestrator.task_runtime import TaskRuntimeState, build_task_runtime_snapshot
 from orchestrator.task_status import (
@@ -2420,8 +2422,8 @@ class Harness:
         loop-stall-monitor, escalation-server, merge-worker, offline-lane,
         orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
         stranded-reconcile, main-tip-sweep, no-landings-breaker,
-        deterministic-recon-sweep, warm-lane-gc, stale-service-restart,
-        merge-heartbeat, verify-admission-watch, flake-debt-drain,
+        deterministic-recon-sweep, warm-lane-gc, task-meta-gc,
+        stale-service-restart, merge-heartbeat, verify-admission-watch, flake-debt-drain,
         flake-debt-resolution.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
@@ -2544,6 +2546,8 @@ class Harness:
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             ))
+        if self.config.task_meta_gc.enabled:
+            registry.register(self._task_meta_gc_service(sweep_backoff))
         registry.register(BackgroundService(
             name='stale-service-restart',
             pass_fn=self._run_stale_service_restart_pass,
@@ -2588,6 +2592,29 @@ class Harness:
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         ))
         self._lifecycle = registry
+
+    def _task_meta_gc_service(self, backoff: BackoffPolicy) -> BackgroundService:
+        """The 'task-meta-gc' sweep, whose closures read the scheduler and the escalation
+        queue when a pass runs, because the queue is created after the registry is built."""
+        settings = self.config.task_meta_gc
+        gc = TaskMetaGc(
+            self.git_ops.worktree_base,
+            read_statuses=lambda ids: self.scheduler.get_statuses(ids),
+            grace_secs=settings.grace_days * 86400,
+            failure_threshold=settings.failure_streak_threshold,
+            escalate=lambda l1: file_sentinel_l1(self._escalation_queue, l1),
+            resolve=lambda sentinel, resolution: resolve_sentinel_l1(
+                self._escalation_queue, sentinel, resolution,
+            ),
+        )
+        return BackgroundService(
+            name='task-meta-gc',
+            pass_fn=gc.run_pass,
+            interval_secs=settings.interval_secs,
+            backoff=backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        )
 
     async def _run_flake_debt_drain_pass(
         self, task_client: SchedulerChronicFlakeTaskClient,
