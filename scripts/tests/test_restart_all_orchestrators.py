@@ -1358,6 +1358,8 @@ _IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS = 15
 # at loadavg ~90 on 32 cores, task 5838) and than the 3s wall-clock offset the
 # old timer-driven rewrites fired at.
 _SLOW_START_SECS = 4
+# Delays every interpreter start (fake systemctl and drain_check.py) so the run's sleep floor alone outlasts the in-loop bound.
+_STARVED_IN_LOOP_SPAWN_LATENCY_SECS = 2.5
 # Small, so each counted run (see _polls_outlasting) is a handful of polls. At
 # least 2 because of the ONE wall-clock race the counted tests keep: the
 # watcher's first rewrite reacts to the gate's first busy poll and must land
@@ -1469,7 +1471,8 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
 
 
 def _run_busy_unit_through(
-    tmp_path, rewrites, *, spawn_timeout, initial=None, fixed_epoch=None, **knobs,
+    tmp_path, rewrites, *, spawn_timeout, initial=None, fixed_epoch=None,
+    spawn_latency_secs=None, **knobs,
 ):
     """Run restart-all-orchestrators.sh --drain on a busy UNIT_R, applying
     `rewrites` as the gate polls, and return (result, state, polls).
@@ -1477,6 +1480,7 @@ def _run_busy_unit_through(
     `initial` replaces the busy starting heartbeat (`_write_heartbeat`
     overrides), and `fixed_epoch` pins the script's `date +%s` -- so the
     requested_ts a new-producer heartbeat must echo is known in advance.
+    `spawn_latency_secs` delays every interpreter start via `_install_spawn_latency`.
 
     `knobs` are merged into `_run_script`'s env over
     {"RESTART_VERIFY_TIMEOUT": "5", "ORCH_DRAIN_POLL_INTERVAL_SECS":
@@ -1497,6 +1501,8 @@ def _run_busy_unit_through(
     _write_heartbeat(fleet_dir, UNIT_R, **(_HB_BUSY if initial is None else initial))
     if fixed_epoch is not None:
         _install_fixed_epoch(bin_dir, fixed_epoch)
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
 
     env = {
         "RESTART_VERIFY_TIMEOUT": "5",
@@ -1621,6 +1627,30 @@ def test_a_slow_start_still_defers_before_the_drain_lands(tmp_path):
     )
 
     _assert_resumed_from_the_busy_loop(result, state, polls)
+
+
+def test_the_in_loop_resume_completes_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12058 (pass 20261128T081954-ad1ad6) made
+    deterministic. The run is correct and keeps making progress, so it must
+    complete however long its interpreter starts take."""
+    result, state, polls = _run_busy_unit_through(
+        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
+        spawn_timeout=_IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS,
+        spawn_latency_secs=_STARVED_IN_LOOP_SPAWN_LATENCY_SECS,
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(
+            wait_proof_grace_secs(_IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS)
+        ),
+    )
+
+    _assert_resumed_from_the_busy_loop(result, state, polls)
+    starved_starts = len(state["calls"]) + len(polls)
+    assert starved_starts * _STARVED_IN_LOOP_SPAWN_LATENCY_SECS > _IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS, (
+        f"{starved_starts} starved interpreter starts sleep only "
+        f"{starved_starts * _STARVED_IN_LOOP_SPAWN_LATENCY_SECS}s in all, inside the "
+        f"{_IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS}s bound, so a whole-run bound of that size "
+        "would not have killed this run either and this guard proves nothing; raise "
+        "_STARVED_IN_LOOP_SPAWN_LATENCY_SECS"
+    )
 
 
 @pytest.mark.parametrize(
