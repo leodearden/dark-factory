@@ -10,6 +10,7 @@ import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -33,6 +34,7 @@ from _curator_helpers import prepared as _bundle
 from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import AgentResult, no_mcp_servers_config
 from shared.declared_scope import derive_declared_scope
+from shared.defects import DefectDeclaration, DefectOrigin, DefectStatus, mint_explore_ref
 from shared.followup_items import observed_item
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.prompt_artifact import (
@@ -1619,6 +1621,17 @@ _GOLDEN_CANDIDATE = CandidateTask(
         _GOLDEN_FILES, 'The parser drops trailing commas.', 'See parser.py::parse_list.', basis='submit',
     ),
 )
+def _golden_declaration(ref: str) -> DefectDeclaration:
+    return DefectDeclaration(
+        ref=ref,
+        origin=DefectOrigin.EXPLORATORY,
+        summary='The parser drops trailing commas',
+        declared_at=datetime(2026, 11, 28, 9, 30, tzinfo=UTC),
+        declared_by='claude-task-4242-implementer',
+        status=DefectStatus.OPEN,
+    )
+
+
 _GOLDEN_CENSUS = PoolWithheld(
     by_source={'module': 5},
     caps={'module': 15, 'embedding': 10, 'dependency': 3, 'total_cap': 30},
@@ -1859,6 +1872,29 @@ class TestInjectedInvoker:
 
         assert invoke.await_args is not None
         assert invoke.await_args.kwargs['prompt'] == _GOLDEN_SINGLE_PROMPT
+
+    @pytest.mark.asyncio
+    async def test_a_candidate_s_declared_refs_render_on_a_defects_line(self, tmp_path):
+        refs = (mint_explore_ref('run-1', 2), mint_explore_ref('run-1', 1))
+        candidate = dataclasses.replace(
+            _GOLDEN_CANDIDATE, defects=tuple(_golden_declaration(ref) for ref in refs),
+        )
+        invoke = AsyncMock(return_value=_agent_result({'action': 'create', 'justification': 'x'}))
+        curator = self._curator(tmp_path, invoke)
+        bundle = _bundle(
+            candidate.title, _pool_with_ids(('10', 'pending'), ('11', 'done')),
+            candidate=candidate, withheld=_GOLDEN_CENSUS,
+        )
+
+        await curator.curate_prepared([bundle], 'p', '/p')
+
+        items_line = '  followup_items: 2\n'
+        assert _GOLDEN_SINGLE_PROMPT.count(items_line) == 1
+        expected = _GOLDEN_SINGLE_PROMPT.replace(
+            items_line, f'{items_line}  defects: {refs[0]}, {refs[1]}\n',
+        )
+        assert invoke.await_args is not None
+        assert invoke.await_args.kwargs['prompt'] == expected
 
     @pytest.mark.asyncio
     async def test_the_batch_prompt_is_byte_identical(self, tmp_path):
