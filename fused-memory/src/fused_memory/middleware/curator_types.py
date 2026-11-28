@@ -22,7 +22,11 @@ from shared.followup_items import (
 from shared.task_complexity import SIMPLE_COMPLEXITY
 from shared.task_statuses import TaskStatus
 
-from fused_memory.middleware.curation_deferral import DeferReason, deferral_justification
+from fused_memory.middleware.curation_deferral import (
+    DeferReason,
+    deferral_justification,
+    scrub_defer_error,
+)
 from fused_memory.middleware.followup_hold import is_holder
 from fused_memory.utils.clip_disclosure import elide_text
 
@@ -259,6 +263,8 @@ class CuratorDecision:
     degraded_by_zot: bool = False
     zot_escalation_id: str | None = None
     defer_reason: DeferReason | None = None
+    # The error that deferred this candidate, as scrub_defer_error leaves it.
+    defer_error: str | None = None
     # The corpus streams whose read failed for this candidate: see
     # PoolWithheld.unavailable_streams.
     unavailable_streams: tuple[str, ...] = ()
@@ -275,6 +281,11 @@ class CuratorDecision:
             raise ValueError(
                 "CuratorDecision.defer_reason must be set iff action == 'defer', got "
                 f'action={self.action!r} defer_reason={self.defer_reason!r}'
+            )
+        if self.defer_error is not None and self.action != 'defer':
+            raise ValueError(
+                "CuratorDecision.defer_error must be None unless action == 'defer', got "
+                f'action={self.action!r} defer_error={self.defer_error!r}'
             )
         _require_pool_streams(self.unavailable_streams, 'CuratorDecision')
         if self.complexity_hint not in (None, SIMPLE_COMPLEXITY):
@@ -305,12 +316,14 @@ class CuratorDecision:
         cls,
         reason: DeferReason,
         *,
+        error: str | None = None,
         pool_sizes: dict[str, int] | None = None,
         latency_ms: int = 0,
     ) -> CuratorDecision:
         return cls(
             action='defer',
             defer_reason=reason,
+            defer_error=scrub_defer_error(error),
             justification=deferral_justification(reason),
             pool_sizes=dict(pool_sizes or {}),
             latency_ms=latency_ms,
@@ -329,6 +342,7 @@ class CuratorDecision:
             'unavailable_streams': list(self.unavailable_streams),
             'complexity_hint': self.complexity_hint,
             'vetoed_action': self.vetoed_action,
+            'defer_error': self.defer_error,
         }
 
 
