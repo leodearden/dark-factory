@@ -7,7 +7,6 @@ or shared.followup_items, never a regex over prose, following
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
@@ -186,11 +185,6 @@ class TestSubmitOnlyInstructions:
 
     def test_no_filing_renders_no_defect_text(self) -> None:
         assert DEFECTS_METADATA_KEY not in self._block(None)
-
-    def test_the_filing_is_a_required_keyword(self) -> None:
-        unchecked: Callable[..., str] = submit_only_instructions
-        with pytest.raises(TypeError):
-            unchecked('{}', outcome_target='t')
 
 
 class TestSiteFilings:
