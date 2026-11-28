@@ -2693,6 +2693,40 @@ process — no restart, no dropped in-flight agents or verify suites. It
 takes no arguments: it always re-reads that process's own
 `ORCH_CONFIG_PATH`, never another project's.
 
+### Is it a key, and which tier?
+
+Before you plan around a config name, ask the schema whether it is a key:
+
+```bash
+uv run --project orchestrator orchestrator describe-config-key <dotted.path>
+```
+
+`<dotted.path>` is the key's YAML path, e.g. `git.spare_warm_lanes`. Matching
+is case-insensitive. The command reads the `OrchestratorConfig` schema and no
+config file, so it gives the same answer from any project's session. It exits
+**0** for a key or section and prints the type, accepted values, a deprecation
+flag, the description, and the reload tier: `green`, `restart`, or `mixed` for
+a section whose keys differ (describe a child key for its own tier). The tier
+comes from `orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS`, the
+allowlist `reload_config` applies. It exits **1** when the path is not a key,
+and says what a config file setting it would get: silently ignored, rejected
+by validation (sections declared `extra='forbid'`, such as `verify_cache`), or
+data inside a field's value (e.g. `verify_env.FOO`). Up to three hints follow:
+
+- **accepted as a VALUE of** — the name is one of a field's allowed values.
+  Worked example (task 5973, refiling reify #7931): a session planned around
+  a `prefer_local` key that does not exist. `prefer_local` is a value of
+  `verify_host_policy`, and the lookup says so.
+- **a key of that name exists at** — the same leaf name under another parent,
+  as with the 2026-07-22 top-level `spare_warm_lanes`, whose home is
+  `git.spare_warm_lanes`.
+- **nearest existing key** — the longest prefix that resolves, for a typo under
+  a real section (`git.bogus` → `git`).
+
+`check-config` ([§6a](#6a-unknown-config-key-census)) lints a whole file
+after it is written. `describe-config-key` answers for one name before you
+write it.
+
 **Green tier (hot-reloadable):**
 
 - Per-role `models` / `budgets` / `max_turns` / `effort` / `timeouts` /
