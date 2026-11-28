@@ -40,7 +40,12 @@ from orchestrator.merge_lane.post_merge_verify import (
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
-from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids, seed_main_baseline
+from orchestrator.verify import (
+    VerifyResult,
+    cached_main_baseline_failing_ids,
+    narrow_merge_gate_decision,
+    seed_main_baseline,
+)
 from orchestrator.verify_cmd import render
 from orchestrator.verify_runner import (
     FLOCK_CONTENTION_CATEGORY,
@@ -375,6 +380,7 @@ class TestNarrowMergeGate:
             'resolution': 'docs_gate', 'decided': 'docs_gate', 'changed_paths': ['docs/x.md'],
             'commands': _rendered(decision), 'passed': True, 'base_sha': base, 'merge_sha': scene.merge_sha,
         }
+        assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
 
     async def test_a_workspace_forced_verify_records_the_full_gate_it_ran(self, lane: _NarrowLane) -> None:
         scene, base = await lane.merge(_DOCS, workspace=True)
@@ -434,6 +440,49 @@ class TestNarrowMergeGate:
         assert await lane.verify(scene, narrow_gate_base=base) is None
         assert lane.recorder.decisions == [None]
         assert lane.resolutions() == []
+
+
+async def _docs_decision(scene: _Scene, base: str) -> NarrowGateDecision:
+    decision = await narrow_merge_gate_decision(
+        scene.merge_wt, scene.req.config, base_sha=base, merge_sha=scene.merge_sha,
+    )
+    assert decision.resolution is MergeGateResolution.DOCS, decision
+    return decision
+
+
+@pytest.mark.asyncio
+class TestDecidedGate:
+    """Task 6661: a gate the caller already decided runs as handed, on the local host."""
+
+    async def test_a_decided_docs_gate_runs_locally_as_handed_and_is_recorded(self, lane: _NarrowLane) -> None:
+        scene, base = await lane.merge(_DOCS)
+        decision = await _docs_decision(scene, base)
+        remote = _ScriptedRemote(passes().result)
+
+        assert await lane.verify(scene, decided_gate=decision, runner=remote) is None
+
+        assert remote.calls == []
+        assert lane.recorder.decisions == [decision]
+        [event] = lane.resolutions()
+        assert {key: event[key] for key in ('decided', 'changed_paths', 'commands', 'passed')} == {
+            'decided': 'docs_gate', 'changed_paths': list(decision.changed_paths),
+            'commands': _rendered(decision), 'passed': True,
+        }
+        assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
+
+    @pytest.mark.parametrize('other', ['history_leg_command', 'narrow_gate_base'])
+    async def test_a_decided_gate_is_exclusive_with_the_other_gate_inputs(
+        self, lane: _NarrowLane, other: str,
+    ) -> None:
+        scene, base = await lane.merge(_DOCS)
+        decision = await _docs_decision(scene, base)
+        given = {'history_leg_command': 'pytest tests/ -m reads_git_history', 'narrow_gate_base': base}
+
+        with pytest.raises(ValueError) as refused:
+            await lane.verify(scene, decided_gate=decision, **{other: given[other]})
+
+        assert 'decided_gate' in str(refused.value) and other in str(refused.value)
+        assert lane.recorder.decisions == []
 
 
 _HOMES = {
