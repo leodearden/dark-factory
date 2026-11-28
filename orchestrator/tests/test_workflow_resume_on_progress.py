@@ -84,7 +84,9 @@ def _make_workflow(
     config.sandbox.enabled = False
 
     scheduler = MagicMock()
+    scheduler.update_task = AsyncMock(return_value=True)
     git_ops = MagicMock()
+    git_ops.has_uncommitted_work = AsyncMock(return_value=False)
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -752,7 +754,7 @@ Snapshot = tuple[AgentSession | None, str | None]
 
 async def _drive_real_invokes(
     wf: TaskWorkflow, results: list[AgentResult | BaseException],
-) -> list[Snapshot]:
+) -> tuple[WorkflowOutcome, list[Snapshot]]:
     """Run _execute_iterations over the REAL _invoke, one result per invocation.
 
     Each invocation's sidecar is read mid-flight, beside the resume_session_id
@@ -780,8 +782,8 @@ async def _drive_real_invokes(
         patch('orchestrator.workflow.resolve_route', return_value=_ROUTE),
         patch.object(wf, '_build_agent_env', return_value=None),
     ):
-        await wf._execute_iterations()
-    return snapshots
+        outcome = await wf._execute_iterations()
+    return outcome, snapshots
 
 
 def _resume_ineligibility(harness: Harness, session: AgentSession) -> frozenset[str]:
@@ -826,10 +828,11 @@ class TestProgressResumeCarriesResumeCount:
             resume_session_id=resume_session_id,
         )
 
-        snapshots = await _drive_real_invokes(
+        outcome, snapshots = await _drive_real_invokes(
             wf, [_progress_timeout_agent_result() for _ in range(3)],
         )
 
+        assert outcome == WorkflowOutcome.BLOCKED
         sessions = [session for session, _ in snapshots if session is not None]
         assert len(sessions) == len(snapshots)
         assert [session.resume_count for session in sessions] == expected_counts
@@ -838,7 +841,10 @@ class TestProgressResumeCarriesResumeCount:
         (session_id,) = session_ids
         if resume_session_id is not None:
             assert session_id == 'prior-sess'
-        assert [resumed for _, resumed in snapshots[1:]] == [session_id, session_id]
+        first_resume = 'prior-sess' if resume_session_id is not None else None
+        assert [resumed for _, resumed in snapshots] == [
+            first_resume, session_id, session_id,
+        ]
 
     async def test_cap_trips_on_count_accumulated_across_crash_and_progress_resume(
         self, tmp_path: Path, mock_orch_config,
