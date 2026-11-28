@@ -44,8 +44,16 @@ def test_a_misplaced_key_names_its_real_home():
     assert 'git.spare_warm_lanes' in result.output
 
 
-def test_needs_no_project_config(monkeypatch):
-    monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
+@pytest.mark.usefixtures('code_default_config')
+def test_needs_no_project_config():
+    result = _describe('verify_host_policy')
+    assert result.exit_code == 0, result.output
+
+
+def test_never_reads_the_project_config(monkeypatch, tmp_path):
+    broken = tmp_path / 'dark-factory-orchestrator.yaml'
+    broken.write_text('max_concurrent_tasks: [not, an, int]\n')
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(broken))
     result = _describe('verify_host_policy')
     assert result.exit_code == 0, result.output
 
