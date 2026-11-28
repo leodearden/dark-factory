@@ -3051,16 +3051,17 @@ def test_a_clock_that_goes_unreadable_while_a_restart_is_verified_ends_the_sweep
     assert not lease_path.exists(), context
 
 
-@pytest.mark.parametrize(
-    ("verdict", "heartbeat"),
-    [
-        ("busy", _HB_BUSY),
-        ("verifying", _hb_drain([_verifying_entry(deadline_in=3600)])),
-    ],
-    ids=["busy", "verifying"],
-)
+def _heartbeat_awaited_as(verdict):
+    """Built when the test runs: a verify entry's deadline is absolute, so one
+    built at collection reads overdue in a session longer than its window."""
+    if verdict == "busy":
+        return _HB_BUSY
+    return _hb_drain([_verifying_entry(deadline_in=3600)])
+
+
+@pytest.mark.parametrize("verdict", ["busy", "verifying"], ids=["busy", "verifying"])
 def test_a_clock_that_goes_unreadable_mid_drain_wait_ends_the_sweep_before_the_restart(
-    tmp_path, verdict, heartbeat,
+    tmp_path, verdict,
 ):
     """The busy grace, the per-unit verify cap and the sweep-wide ceiling are
     all measured on the clock, so a clock that stops reading while a unit is
@@ -3075,7 +3076,7 @@ def test_a_clock_that_goes_unreadable_mid_drain_wait_ends_the_sweep_before_the_r
     )
     _install_fixed_epoch(bin_dir, _REQUESTED_TS)
     _install_clock_that_breaks_at_the_first_sleep(bin_dir, clock_path)
-    _write_heartbeat(fleet_dir, UNIT_R, **heartbeat)
+    _write_heartbeat(fleet_dir, UNIT_R, **_heartbeat_awaited_as(verdict))
 
     result = _run_sweep_while_progressing(
         bin_dir, state_path, fleet_dir, trace_path, "--drain",
