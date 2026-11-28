@@ -91,12 +91,6 @@ class TestKeyFacts:
             deprecated=False,
         )
 
-    def test_resolves_case_insensitively_to_the_canonical_path(self):
-        key = _key('HOST_Policy')
-        assert key.path == 'host_policy'
-        assert key.accepted_values == ('prefer_local', 'prefer_remote')
-        assert key.reload_tier is ReloadTier.GREEN
-
     def test_literal_type_name_drops_the_typing_prefix(self):
         assert _key('host_policy').type_name == "Literal['prefer_local', 'prefer_remote']"
 
@@ -186,12 +180,12 @@ class TestNotAKeyHints:
     def test_a_name_with_several_homes_lists_every_one(self):
         assert _missing('enabled').same_name_at == ('archive.enabled', 'quiet.enabled')
         assert _missing('Lanes.Enabled').same_name_at == ('archive.enabled', 'quiet.enabled')
+        assert _missing('Lanes.Enabled').declared_spelling is None
 
     @pytest.mark.parametrize(
         ('path', 'parent'),
         [
             ('lanes.bogus', 'lanes'),
-            ('LANES.bogus', 'lanes'),
             ('env.FOO', 'env'),
             ('archive.retention.nope', 'archive.retention'),
             ('archive.retention.max_age_days.deeper', 'archive.retention.max_age_days'),
@@ -203,7 +197,36 @@ class TestNotAKeyHints:
 
     def test_a_wholly_absent_name_has_no_hints(self):
         missing = _missing('totally_absent')
-        assert (missing.value_of, missing.same_name_at, missing.nearest_parent) == ((), (), None)
+        hints = (missing.value_of, missing.same_name_at, missing.nearest_parent, missing.declared_spelling)
+        assert hints == ((), (), None, None)
+
+
+class TestCaseVariants:
+    def test_a_case_variant_of_a_top_level_key_names_its_declared_spelling(self):
+        missing = _missing('HOST_Policy')
+        assert missing.declared_spelling == 'host_policy'
+        assert missing.same_name_at == ()
+        assert missing.nearest_parent is None
+        assert missing.if_set is IfSet.IGNORED
+
+    def test_a_case_variant_under_a_section_keeps_the_section_as_parent(self):
+        missing = _missing('lanes.Main_Branch')
+        assert missing.declared_spelling == 'lanes.main_branch'
+        assert missing.nearest_parent == 'lanes'
+        assert missing.if_set is IfSet.IGNORED
+
+    def test_a_forbid_section_rejects_a_case_variant(self):
+        missing = _missing('strict.LEVEL')
+        assert missing.declared_spelling == 'strict.level'
+        assert missing.if_set is IfSet.REJECTED
+
+    def test_a_case_variant_prefix_is_not_a_parent(self):
+        missing = _missing('LANES.main_branch')
+        assert missing.declared_spelling == 'lanes.main_branch'
+        assert missing.nearest_parent is None
+
+    def test_a_case_variant_section_follows_the_top_level_extra_policy(self):
+        assert _missing('STRICT.bogus').if_set is IfSet.IGNORED
 
 
 class TestWhatSettingAnUndeclaredNameDoes:
@@ -258,6 +281,11 @@ class TestRendering:
     def test_a_typo_under_a_section_names_the_section(self):
         hint_lines = _rendered('lanes.bogus').splitlines()[1:]
         assert any('lanes' in line for line in hint_lines)
+
+    def test_a_case_variant_names_the_declared_spelling(self):
+        rendered = _rendered('HOST_Policy')
+        assert 'not' in rendered.splitlines()[0].lower()
+        assert 'host_policy' in rendered
 
     def test_a_wholly_absent_name_is_one_statement_with_no_hints(self):
         lines = _rendered('totally_absent').strip().splitlines()

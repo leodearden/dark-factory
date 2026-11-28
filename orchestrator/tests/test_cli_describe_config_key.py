@@ -44,6 +44,23 @@ def test_a_misplaced_key_names_its_real_home():
     assert 'git.spare_warm_lanes' in result.output
 
 
+@pytest.mark.parametrize(
+    ('path', 'declared'),
+    [('VERIFY_HOST_POLICY', 'verify_host_policy'), ('Git.main_branch', 'git.main_branch')],
+)
+def test_a_case_variant_is_not_a_key_and_names_the_declared_spelling(path, declared):
+    result = _describe(path)
+    assert result.exit_code == 1, result.output
+    assert declared in result.output
+
+
+def test_a_case_variant_in_a_forbid_section_says_it_fails_validation():
+    result = _describe('verify_cache.TASK_MODE')
+    assert result.exit_code == 1, result.output
+    assert 'verify_cache.task_mode' in result.output
+    assert 'validation' in result.output
+
+
 @pytest.mark.usefixtures('code_default_config')
 def test_needs_no_project_config():
     result = _describe('verify_host_policy')
