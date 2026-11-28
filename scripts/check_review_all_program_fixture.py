@@ -1159,8 +1159,13 @@ def b17_sitting_document(walk: Walk) -> str:
     _put_sitting_files(run)
     expect_exit(run.run('sitting_check.py', '--run', run.run_id, '--wave', '1'), 0,
                 'sitting_check.py passes the fixture sections and carried-over points')
+    rendered = expect_exit(run.run('sitting_render.py', '--run', run.run_id, '--wave', '1'), 0,
+                           'sitting_render.py renders the fixture sitting')
+    outputs = [_sitting_round(run) / name for name in ('sitting.md', 'answer-key.json')]
+    expect(all(path.is_file() and str(path) in rendered.stdout for path in outputs),
+           f'sitting_render.py writes and names {", ".join(map(str, outputs))}', rendered)
     return ('triage recorded; --sitting lists three for the human and names two for the lead; S1 writer brief; '
-            'fixture sitting checked')
+            'fixture sitting checked and rendered')
 
 
 def _entry_points() -> list[Path]:
