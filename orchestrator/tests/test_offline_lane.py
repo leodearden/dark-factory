@@ -37,7 +37,7 @@ from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared.testing_virtual_clock import virtual_clock_test
 
-from orchestrator.config import GitConfig, LaneCommand, OrchestratorConfig
+from orchestrator.config import RELOADABLE_FIELDS, GitConfig, LaneCommand, OrchestratorConfig, diff_config
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_confirm import (
     Confirmed,
@@ -158,6 +158,7 @@ def test_git_config_offline_lane_knobs():
     assert cfg_default.offline_lane_persist_passes == 2
     assert cfg_default.offline_lane_recheck_secs == 1800.0
     assert cfg_default.offline_lane_red_unlanded_hours == 24.0
+    assert cfg_default.offline_lane_run_timeout_secs == 28800.0
 
     cfg_set = GitConfig(
         offline_lane_enabled=True,
@@ -166,6 +167,7 @@ def test_git_config_offline_lane_knobs():
         offline_lane_persist_passes=3,
         offline_lane_recheck_secs=600.0,
         offline_lane_red_unlanded_hours=48.5,
+        offline_lane_run_timeout_secs=60.0,
     )
     assert cfg_set.offline_lane_enabled is True
     assert cfg_set.offline_lane_test_threads == 4
@@ -173,12 +175,13 @@ def test_git_config_offline_lane_knobs():
     assert cfg_set.offline_lane_persist_passes == 3
     assert cfg_set.offline_lane_recheck_secs == 600.0
     assert cfg_set.offline_lane_red_unlanded_hours == 48.5
+    assert cfg_set.offline_lane_run_timeout_secs == 60.0
 
 
 def test_git_config_offline_lane_knobs_validation():
     """offline_lane_test_threads is ge=1; offline_lane_poll_interval_secs is gt=0;
-    offline_lane_persist_passes is ge=1; offline_lane_recheck_secs and
-    offline_lane_red_unlanded_hours are gt=0."""
+    offline_lane_persist_passes is ge=1; offline_lane_recheck_secs,
+    offline_lane_red_unlanded_hours and offline_lane_run_timeout_secs are gt=0."""
     with pytest.raises(ValidationError):
         GitConfig(offline_lane_test_threads=0)
     with pytest.raises(ValidationError):
@@ -190,6 +193,22 @@ def test_git_config_offline_lane_knobs_validation():
         GitConfig(offline_lane_recheck_secs=0.0)
     with pytest.raises(ValidationError):
         GitConfig(offline_lane_red_unlanded_hours=0.0)
+    with pytest.raises(ValidationError):
+        GitConfig(offline_lane_run_timeout_secs=0.0)
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_the_run_timeout_is_a_green_tier_reload(tmp_path: Path):
+    path = 'git.offline_lane_run_timeout_secs'
+    assert path in RELOADABLE_FIELDS
+
+    diff = diff_config(
+        OrchestratorConfig(project_root=tmp_path),
+        OrchestratorConfig(project_root=tmp_path, git=GitConfig(offline_lane_run_timeout_secs=60.0)),
+    )
+
+    assert path in diff.applied_candidates
+    assert path not in diff.restart_required
 
 
 def test_git_config_offline_lane_infra_enabled_default_and_settable():
