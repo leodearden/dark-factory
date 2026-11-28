@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
+import time
 from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -195,6 +196,7 @@ async def run_post_merge_verify(
     history_leg_command: str | None = None,
     dispatch_facts: MergeVerifyDispatchFacts | None = None,
     narrow_gate_base: str | None = None,
+    decided_gate: NarrowGateDecision | None = None,
 ) -> MergeOutcome | None:
     """Run post-merge verification for a single task.
 
@@ -315,6 +317,12 @@ async def run_post_merge_verify(
             narrow one runs on the local host whatever *runner* is, and the
             decision is recorded as a ``merge_gate_resolution`` event.
             ``None`` (default) keeps the full gate and records nothing.
+        decided_gate: A gate the caller already decided: the re-verify
+            gate's docs-class main delta (task 6661,
+            ``gates.py::_reverify_rebased_tree``).  It runs as handed, on the
+            local host like any narrow gate, and is recorded as a
+            ``merge_gate_resolution`` event.  Exclusive with
+            *narrow_gate_base* and *history_leg_command*.
     """
     # THE merge-request boundary resolution (flake-ledger PRD §8.2, task 3787
     # γ), resolved ONCE here so the local runner, the wire spec (and hence the
@@ -341,6 +349,7 @@ async def run_post_merge_verify(
         chain_build_ms=chain_build_ms, merge_base_sha=merge_base_sha,
         main_sha=main_sha, history_leg_command=history_leg_command,
         dispatch_facts=dispatch_facts, narrow_gate_base=narrow_gate_base,
+        decided_gate=decided_gate,
     ).run()
 
 
@@ -379,7 +388,22 @@ class _PostMergeVerify:
     history_leg_command: str | None
     dispatch_facts: MergeVerifyDispatchFacts | None
     narrow_gate_base: str | None
+    decided_gate: NarrowGateDecision | None
     gate_decision: NarrowGateDecision | None = None
+
+    def __post_init__(self) -> None:
+        if self.decided_gate is None:
+            return
+        conflicting = {
+            'narrow_gate_base': self.narrow_gate_base,
+            'history_leg_command': self.history_leg_command,
+        }
+        given = sorted(name for name, value in conflicting.items() if value is not None)
+        if given:
+            raise ValueError(
+                f'run_post_merge_verify for task {self.task_id}: decided_gate is exclusive with '
+                f'narrow_gate_base and history_leg_command; got decided_gate together with {", ".join(given)}'
+            )
 
     @property
     def task_id(self) -> str:
@@ -406,8 +430,11 @@ class _PostMergeVerify:
     async def _merge_gate_decision(self) -> NarrowGateDecision | None:
         """This merge's gate, decided once; None when the lane asked for none or the gate is off.
 
-        A history-leg re-verify runs only its declared leg, so it is never narrowed.
+        A gate the caller decided is taken as handed. A history-leg re-verify runs only its
+        declared leg, so it is never narrowed.
         """
+        if self.decided_gate is not None:
+            return self.decided_gate
         if (
             self.narrow_gate_base is None
             or self.history_leg_command is not None
@@ -438,7 +465,9 @@ class _PostMergeVerify:
         # (test_merge_boundary_effective_module_configs.py::
         # TestMergeBoundaryLeavesTheZeroModuleTaskAlone).
         spec = build_merge_verify_spec(self.req.config, self.effective_module_configs, task_files)
+        started = time.monotonic()
         attempts = await self._dispatch_attempts(self._pool(task_files), spec)
+        duration_ms = int((time.monotonic() - started) * 1000)
         verify = attempts[-1]
         await self._record_observations(attempts)
         # Called with the FINAL VerifyResult (after any retry) so the warm
@@ -451,7 +480,7 @@ class _PostMergeVerify:
             verify = await cross_check_remote_green(
                 verify, self._cross_check(spec, task_files, remote),
             )
-        self._record_gate_resolution(verify)
+        self._record_gate_resolution(verify, duration_ms=duration_ms)
         if not verify.passed:
             await self.git_ops.cleanup_merge_worktree(self.merge_wt)
             return await red_verify_outcome(verify, self._red_verify_context())
@@ -748,8 +777,9 @@ class _PostMergeVerify:
             record_observation=self._record_observation,
         )
 
-    def _record_gate_resolution(self, verify: VerifyResult) -> None:
-        """Record the gate this verify decided, the gate its final verdict ran, and a narrow verdict's commands.
+    def _record_gate_resolution(self, verify: VerifyResult, *, duration_ms: int) -> None:
+        """Record the gate this verify decided, the gate its final verdict ran, a narrow verdict's commands,
+        and the *duration_ms* wall time of its dispatch attempts.
 
         The two differ when the narrow plan never reached execution (a workspace-forced merge verify,
         or a plan the registry runs nothing of): the full gate ran, so no narrow command is recorded.
@@ -769,6 +799,7 @@ class _PostMergeVerify:
             'passed': verify.passed,
             'base_sha': self.narrow_gate_base,
             'merge_sha': self.merge_sha,
+            'duration_ms': duration_ms,
         })
 
     def _red_verify_context(self) -> RedVerifyContext:
