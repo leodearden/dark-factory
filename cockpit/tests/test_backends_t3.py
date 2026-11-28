@@ -11,9 +11,18 @@ from __future__ import annotations
 
 import logging
 import sys
-import time
 
 _ENVIRONMENT_ID = '4e5dd3a5-0b1c-4f7e-9d2a-6c8b7e1f3a90'
+
+#: An opener that exits 0 only once its gate file (argv[1]) exists, and 3 if that never happens.
+_WAIT_FOR_GATE = (
+    'import os, sys, time\n'
+    'deadline = time.monotonic() + 30\n'
+    'while not os.path.exists(sys.argv[1]):\n'
+    '    if time.monotonic() > deadline:\n'
+    '        sys.exit(3)\n'
+    '    time.sleep(0.05)\n'
+)
 
 
 class RecordingRunner:
@@ -174,14 +183,14 @@ class TestRunDetached:
 
         assert run_detached(['false']).returncode == 1
 
-    def test_an_opener_still_running_after_the_handoff_counts_as_handed_off(self):
+    def test_an_opener_still_running_after_the_handoff_counts_as_handed_off(self, tmp_path):
         from cockpit.backends.t3 import run_detached
 
-        started = time.monotonic()
-        result = run_detached([sys.executable, '-c', 'import time; time.sleep(3)'], handoff_secs=0.2)
+        gate = tmp_path / 'gate'
+        result = run_detached([sys.executable, '-c', _WAIT_FOR_GATE, str(gate)], handoff_secs=0.2)
+        gate.touch()
 
         assert result.returncode == 0
-        assert time.monotonic() - started < 2
 
     def test_a_missing_binary_reports_127_without_raising(self):
         from cockpit.backends.t3 import run_detached

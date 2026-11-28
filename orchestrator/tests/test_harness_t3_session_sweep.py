@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -63,7 +62,9 @@ def _write_live_t3_record(fleet: Path) -> None:
     )
     session_records.write_record(record, root=fleet)
     session_records.write_t3_thread_pointer(_GONE_THREAD_ID, _SLUG, root=fleet)
-    time.sleep(0.01)
+    record_path = session_records.record_path_for_slug(_SLUG, root=fleet)
+    written_before_any_listing = record_path.stat().st_mtime - 60
+    os.utime(record_path, (written_before_any_listing, written_before_any_listing))
 
 
 def _harness_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
