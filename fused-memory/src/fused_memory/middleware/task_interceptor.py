@@ -508,6 +508,13 @@ def _sibling_outcome(sibling: _TicketLifecycle) -> _SiblingOutcome | DeferReason
     return _SiblingOutcome.RESOLVED
 
 
+def _parked_sibling_error(sibling: _TicketLifecycle) -> str:
+    """The error a batch edge onto parked *sibling* parks with: the sibling, and what it hit."""
+    parked = f'batch target ticket {sibling.ticket.ticket_id} parked'
+    sibling_error = sibling.decision.defer_error if sibling.decision is not None else None
+    return f'{parked}: {sibling_error}' if sibling_error else parked
+
+
 _HELD_BY_RESULT_KEY = 'held_by'
 
 
@@ -618,6 +625,23 @@ def _dedupe_skipped_reason(
     if decision is None or not decision.is_usable_create_verdict():
         return ': '.join(_create_labels(decision, curator_unavailable=curator_unavailable))
     return None
+
+
+def _model_verdict_landed(decision: CuratorDecision | None, status: str) -> bool:
+    """Whether a ticket resolved to *status* landed where *decision*'s model verdict put it.
+
+    A drop that fell through to create, or a create that collided into a
+    combine, did not.
+    """
+    if decision is None or not decision.model_judged:
+        return False
+    match decision.action:
+        case 'create':
+            return status == TicketStatus.CREATED
+        case 'drop' | 'combine':
+            return status == TicketStatus.COMBINED
+        case _:
+            return False
 
 
 def _with_declared_scope_stamp(metadata: Any, kwargs: dict[str, Any]) -> Any:
@@ -5390,14 +5414,17 @@ class TaskInterceptor:
             return await self._persist_worker_terminal(
                 ticket_id, status=status, task_id=task_id, reason=reason,
                 result_dict=result_dict, caller=caller, project_root=project_root,
-                attribution=attribution,
+                attribution=attribution, model_verdict=_model_verdict_landed(decision, status),
             )
         assert self._ticket_store is not None
         assert decision is not None and decision.defer_reason is not None, (
             f'ticket {ticket_id}: only a defer decision parks, got {decision!r}'
         )
         attempts = await asyncio.shield(self._ticket_store.mark_awaiting_curation(
-            ticket_id, reason=decision.defer_reason, policy=self._curation_retry_policy(),
+            ticket_id,
+            reason=decision.defer_reason,
+            policy=self._curation_retry_policy(),
+            error=decision.defer_error,
         ))
         return attempts is not None
 
@@ -5412,6 +5439,7 @@ class TaskInterceptor:
         caller: str,
         project_root: str | None = None,
         attribution: CreationAttribution = UNATTRIBUTED,
+        model_verdict: bool = False,
     ) -> bool:
         """Persist a worker's terminal status via asyncio.shield and warn on orphan-race.
 
@@ -5447,6 +5475,7 @@ class TaskInterceptor:
                 task_id=task_id,
                 reason=reason,
                 result_json=json.dumps(result_dict) if result_dict is not None else None,
+                model_verdict=model_verdict,
             )
         )
         if not resolved and status == TicketStatus.CREATED and task_id is not None:
@@ -5492,10 +5521,11 @@ class TaskInterceptor:
         sibling_task = sibling.task_id
         match edge.action, _sibling_outcome(sibling):
             case 'drop' | 'combine', DeferReason() as reason:
-                return CuratorDecision.deferred(reason)
+                return CuratorDecision.deferred(reason, error=_parked_sibling_error(sibling))
             case 'drop', _SiblingOutcome.CREATED | _SiblingOutcome.RESOLVED if sibling_task:
                 drop = CuratorDecision(
                     action='drop', target_id=sibling_task, justification=onto_sibling,
+                    model_judged=edge.model_judged,
                 )
                 await self._audit_drop_onto_sibling(
                     drop, sibling_task, ticket=ticket, candidate=candidate,
@@ -5770,8 +5800,12 @@ class TaskInterceptor:
                             'deferring every one of them',
                             len(batch_decisions), len(curatable_records), project_id,
                         )
+                        mismatch = (
+                            f'curate_prepared returned {len(batch_decisions)} decision(s) '
+                            f'for {len(curatable_records)} bundle(s)'
+                        )
                         batch_decisions = [
-                            CuratorDecision.deferred(DeferReason.CURATOR_RAISED)
+                            CuratorDecision.deferred(DeferReason.CURATOR_RAISED, error=mismatch)
                             for _ in curatable_records
                         ]
                     # Attach each returned decision to its record and resolve
@@ -5816,7 +5850,9 @@ class TaskInterceptor:
                         project_id, len(curatable_records), exc,
                     )
                     for rec in curatable_records:
-                        rec.decision = CuratorDecision.deferred(pool_defer_reason(exc))
+                        rec.decision = CuratorDecision.deferred(
+                            pool_defer_reason(exc), error=exception_summary(exc),
+                        )
                         rec.target = None
 
             # ── Topologically-ordered dispatch ────────────────────────────────

@@ -46,7 +46,7 @@ from fused_memory.middleware._folded_escalation import (
     refresh_folded_escalation,
     resolve_folded_escalations,
 )
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import BacklogKind, DeferReason
 from fused_memory.middleware.ticket_store import CurationBacklog
 from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
 from fused_memory.services.provider_billing import classify_billing_exhaustion, plan_cap_of
@@ -980,10 +980,12 @@ class _OneCurationBacklogStore:
     async def summarise_awaiting_curation(self) -> list[CurationBacklog]:
         return [CurationBacklog(
             project_id='dark_factory', defer_reason=DeferReason.ALL_ACCOUNTS_CAPPED,
-            count=1, oldest_created_at='2026-10-08T00:00:00+00:00', max_attempts=2,
+            kind=BacklogKind.NOTHING_CURATED, count=1,
+            oldest_created_at='2026-10-08T00:00:00+00:00', max_attempts=2,
+            max_reason_attempts=2, curated_meanwhile=0,
         )]
 
-    async def oldest_awaiting_curation(self, project_id, *, defer_reason, limit) -> list[dict]:
+    async def oldest_awaiting_curation(self, project_id, *, defer_reason, kind, limit) -> list[dict]:
         return []
 
 
@@ -1497,10 +1499,12 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'link_heal adjudicator': LINK_HEAL_ADJUDICATOR_ANCHOR,
         'link_heal calibration': LINK_HEAL_CALIBRATION_ANCHOR,
         'link_heal run-report': LINK_HEAL_RUN_REPORT_ANCHOR,
-        # -- the ticket janitor's curation backlog, one anchor per defer reason
+        # -- the ticket janitor's curation backlog, one anchor per defer
+        #    reason and backlog kind
         **{
-            f'ticket_janitor curation-backlog {reason}': curation_backlog_anchor(reason)
+            f'ticket_janitor curation-backlog {reason} {kind}': curation_backlog_anchor(reason, kind)
             for reason in DeferReason
+            for kind in BacklogKind
         },
         # -- the non-member neighbours. They dedupe on content fingerprints
         #    via `submit_or_dedupe`, not on a pending anchor, so they are NOT

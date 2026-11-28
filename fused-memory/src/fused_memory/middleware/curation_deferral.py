@@ -2,9 +2,13 @@
 
 The curator defers a submission when its account pool, its LLM call or its
 corpus is unavailable, when its zero-output breaker is open, or when it raised
-instead of deciding. Why it was deferred (:class:`DeferReason`), how loudly a
-backlog of such deferrals escalates and what restores curation for it
-(:func:`backlog_severity`, :func:`backlog_remediation`), when it is retried
+instead of deciding. Why it was deferred (:class:`DeferReason`), what a parked
+ticket may persist of the error that deferred it (:func:`scrub_defer_error`,
+over :func:`masked_prefix`, the one cut that masks credentials first),
+whether other submissions of its project curated while it kept failing
+(:class:`BacklogKind`), how loudly a backlog of such deferrals escalates and
+what restores curation for it (:func:`backlog_severity`,
+:func:`backlog_remediation`, both over reason and kind), when it is retried
 (:class:`CurationRetryPolicy`; a deferral has no terminal bound, it waits for a
 verdict), and how a create that no curator verdict judged is marked
 (:func:`dedupe_skipped_marker`). The bottom layer of the
@@ -15,12 +19,14 @@ import it; it imports none of them.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Literal, assert_never
 
 from shared.cli_invoke import AllAccountsCappedException
+from shared.invocation_outcome import scrub_credentials
 from shared.usage_gate import PoolFrozen
 
 if TYPE_CHECKING:
@@ -36,7 +42,14 @@ class DeferReason(StrEnum):
     CURATOR_RAISED = 'curator-raised'
 
 
-def backlog_severity(reason: DeferReason) -> Literal['info', 'blocking']:
+class BacklogKind(StrEnum):
+    NOTHING_CURATED = 'nothing-curated'
+    OTHERS_CURATED = 'others-curated'
+
+
+def backlog_severity(reason: DeferReason, kind: BacklogKind) -> Literal['info', 'blocking']:
+    if kind is BacklogKind.OTHERS_CURATED:
+        return 'info'
     match reason:
         case DeferReason.ALL_ACCOUNTS_CAPPED | DeferReason.ZERO_OUTPUT_BREAKER_OPEN:
             return 'info'
@@ -51,7 +64,44 @@ def backlog_severity(reason: DeferReason) -> Literal['info', 'blocking']:
             assert_never(reason)
 
 
-def backlog_remediation(reason: DeferReason) -> str:
+def _others_curated_remediation(reason: DeferReason) -> str:
+    match reason:
+        case DeferReason.ALL_ACCOUNTS_CAPPED:
+            return (
+                'Other submissions of this project reached a model verdict between these '
+                'failures, so an uncapped account served them and the cap is intermittent; '
+                'curation resumes by itself once an account cap resets. Each named '
+                "ticket's last_error is the failure it last hit."
+            )
+        case DeferReason.ACCOUNTS_AUTH_FAILED:
+            return (
+                'Other submissions of this project reached a model verdict between these '
+                'failures, so some account authenticated and the authentication failure is '
+                "intermittent; check the accounts' credentials. Each named ticket's "
+                'last_error is the failure it last hit.'
+            )
+        case DeferReason.ZERO_OUTPUT_BREAKER_OPEN:
+            return (
+                'Other submissions of this project reached a model verdict between these '
+                "failures, so the curator's zero-output breaker is opening intermittently; "
+                'it closes by itself after zero_output_breaker_cooldown_seconds, and the '
+                'hangs that open it fold into the curator_zero_output_hang record.'
+            )
+        case DeferReason.LLM_FAILED | DeferReason.CORPUS_FAILED | DeferReason.CURATOR_RAISED:
+            return (
+                'Other submissions of this project reached a model verdict while these kept '
+                'failing, so the failure is likely particular to these submissions rather '
+                "than an outage; each named ticket's last_error is the failure it last hit. "
+                'A submission the curator can never judge may be withdrawn with '
+                'cancel_ticket; until then it stays parked and retried.'
+            )
+        case _:
+            assert_never(reason)
+
+
+def backlog_remediation(reason: DeferReason, kind: BacklogKind) -> str:
+    if kind is BacklogKind.OTHERS_CURATED:
+        return _others_curated_remediation(reason)
     match reason:
         case DeferReason.ALL_ACCOUNTS_CAPPED:
             return (
@@ -74,7 +124,9 @@ def backlog_remediation(reason: DeferReason) -> str:
         case DeferReason.CORPUS_FAILED:
             return (
                 'The curator could not assemble its candidate corpus and is not known to '
-                'recover by itself; Qdrant, the embedder or the task backend is failing.'
+                'recover by itself. Possible causes are Qdrant, the embedder or the task '
+                'backend being unavailable, an input the embedder rejects, or a defect in '
+                "corpus assembly; each named ticket's last_error is the failure it last hit."
             )
         case DeferReason.ZERO_OUTPUT_BREAKER_OPEN:
             return (
@@ -89,6 +141,30 @@ def backlog_remediation(reason: DeferReason) -> str:
             )
         case _:
             assert_never(reason)
+
+
+_DEFER_ERROR_MAX_CHARS: Final = 500
+_URL_QUERY: Final = re.compile(r'(https?://[^\s?#]*)\?\S*')
+
+
+def masked_prefix(text: str, limit: int) -> str:
+    """*text* cut to *limit* characters, its credentials masked before the cut.
+
+    Masking after the cut could miss a key the cut sliced below its pattern's
+    match floor, and leave the surviving prefix in the text.
+    """
+    return scrub_credentials(text)[:limit]
+
+
+def scrub_defer_error(text: str | None) -> str | None:
+    if text is None:
+        return None
+    first_line = next((line for line in text.splitlines() if line.strip()), None)
+    if first_line is None:
+        return None
+    collapsed = ' '.join(first_line.split())
+    without_queries = _URL_QUERY.sub(r'\1?<redacted>', collapsed)
+    return masked_prefix(without_queries, _DEFER_ERROR_MAX_CHARS)
 
 
 def deferral_justification(reason: DeferReason) -> str:

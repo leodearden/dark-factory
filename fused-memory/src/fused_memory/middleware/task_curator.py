@@ -95,6 +95,7 @@ from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curation_deferral import (
     POOL_UNAVAILABLE_ERRORS,
     DeferReason,
+    masked_prefix,
     pool_defer_reason,
 )
 from fused_memory.middleware.curator_registry import (
@@ -407,7 +408,10 @@ def _corpus_failed_deferral(
         candidate.title, error,
     )
     return CuratorDecision.deferred(
-        DeferReason.CORPUS_FAILED, pool_sizes=empty_pool_sizes(), latency_ms=_elapsed_ms(start),
+        DeferReason.CORPUS_FAILED,
+        error=error,
+        pool_sizes=empty_pool_sizes(),
+        latency_ms=_elapsed_ms(start),
     )
 
 
@@ -688,6 +692,7 @@ def _failure_error(
         cost_usd=agent_result.cost_usd,
         transcript_turns=agent_result.transcript_turns,
         tools_used=evidence.other_tool_uses if evidence else None,
+        output=agent_result.output,
     )
 
 
@@ -1678,13 +1683,15 @@ class TaskCurator:
             return await self._run_pipeline(list(prepared), project_id, project_root, start)
         except POOL_UNAVAILABLE_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 'task_curator: the curation pipeline raised for %d candidate(s) of '
                 'project %s; deferring every one of them',
                 len(prepared), project_id,
             )
-            return _deferred_each(prepared, DeferReason.CURATOR_RAISED, start)
+            return _deferred_each(
+                prepared, DeferReason.CURATOR_RAISED, start, error=exception_summary(exc),
+            )
 
     async def _run_pipeline(
         self,
@@ -1756,7 +1763,7 @@ class TaskCurator:
                 # decision that stands alone may answer a later identical call.
                 if decision.batch_target_index is None:
                     self._store_cache(hashes[i], decision)
-                decided[i] = decision
+                decided[i] = decision.judged_by_model()
 
         stamped = [_with_stream_census(decided[i], bundle) for i, bundle in enumerate(bundles)]
         for i in llm_bound:
@@ -1790,7 +1797,7 @@ class TaskCurator:
                 'deferring them %s',
                 len(bundles), project_id, reason,
             )
-            return _deferred_each(bundles, reason, start)
+            return _deferred_each(bundles, reason, start, error=exception_summary(exc))
 
     async def _flag_unverified_claims_of(self, candidates: list[CandidateTask]) -> None:
         """Run the claim advisory (task 2438) over *candidates*, building the probe at most once.
@@ -1925,7 +1932,7 @@ class TaskCurator:
                 exc,
                 exc_info=True,
             )
-            return PreparedCandidate.corpus_failed(candidate, str(exc))
+            return PreparedCandidate.corpus_failed(candidate, exception_summary(exc))
         # batch_index=0 is fine for the estimate — only a couple of digits of
         # rendered length difference at most across realistic batch sizes.
         # The census IS included: the estimate has to be taken over the section
@@ -2545,7 +2552,7 @@ class TaskCurator:
             admit(dep_entries)
 
         if reads.is_outage():
-            raise _CorpusUnavailableError(tuple(reads.unavailable))
+            raise _CorpusUnavailableError(tuple(reads.unavailable), reads.errors)
 
         # Every stream has run, so seen_ids is now the complete admitted set
         # and a stream's overflow can be resolved into what the pool actually
@@ -3115,14 +3122,9 @@ class TaskCurator:
         a batch the pipeline has given up on leaves no LLM call running.
         """
         mid = len(bundles) // 2
-        detail = (
-            f'subtype={exc.subtype} timed_out={exc.timed_out}'
-            if isinstance(exc, CuratorFailureError)
-            else exception_summary(exc)
-        )
         logger.warning(
-            'task_curator: bisecting a size-%d batch on %s (%s) → halves of %d and %d',
-            len(bundles), type(exc).__name__, detail, mid, len(bundles) - mid,
+            'task_curator: bisecting a size-%d batch on %s → halves of %d and %d',
+            len(bundles), _failure_detail(exc), mid, len(bundles) - mid,
         )
         async with asyncio.TaskGroup() as halves:
             left = halves.create_task(
@@ -3193,7 +3195,10 @@ class TaskCurator:
                 candidate.title, exc,
             )
             return CuratorDecision.deferred(
-                pool_defer_reason(exc), pool_sizes=bundle.pool_sizes, latency_ms=_elapsed_ms(start),
+                pool_defer_reason(exc),
+                error=exception_summary(exc),
+                pool_sizes=bundle.pool_sizes,
+                latency_ms=_elapsed_ms(start),
             )
 
         if not isinstance(exc, CuratorFailureError):
@@ -3210,7 +3215,10 @@ class TaskCurator:
                 'task_curator: LLM call failed, deferring curation of %r', candidate.title,
             )
             return CuratorDecision.deferred(
-                DeferReason.LLM_FAILED, pool_sizes=bundle.pool_sizes, latency_ms=_elapsed_ms(start),
+                DeferReason.LLM_FAILED,
+                error=_failure_detail(exc),
+                pool_sizes=bundle.pool_sizes,
+                latency_ms=_elapsed_ms(start),
             )
 
         # A fresh timestamp, so the cooldown runs from when the hang was
@@ -3314,13 +3322,36 @@ def _elapsed_ms(start: float) -> int:
 
 
 def _deferred_each(
-    bundles: Sequence[PreparedCandidate], reason: DeferReason, start: float,
+    bundles: Sequence[PreparedCandidate], reason: DeferReason, start: float, *, error: str | None,
 ) -> list[CuratorDecision]:
     latency_ms = _elapsed_ms(start)
     return [
-        CuratorDecision.deferred(reason, pool_sizes=bundle.pool_sizes, latency_ms=latency_ms)
+        CuratorDecision.deferred(
+            reason, error=error, pool_sizes=bundle.pool_sizes, latency_ms=latency_ms,
+        )
         for bundle in bundles
     ]
+
+
+_FAILURE_DETAIL_OUTPUT_CHARS = 200
+
+
+def _failure_detail(exc: Exception) -> str:
+    """How a failed curator call is named in a log line and a deferral's error.
+
+    A ``CuratorFailureError``'s message leads with the call's output, which
+    would push its subtype past ``exception_summary``'s cut. So the subtype
+    comes first here, then the head of the output, which is where a failure
+    with no informative subtype (an API error, an over-long prompt) says what
+    went wrong, cut by :func:`masked_prefix`.
+    """
+    if isinstance(exc, CuratorFailureError):
+        output_head = masked_prefix(exc.output, _FAILURE_DETAIL_OUTPUT_CHARS)
+        return (
+            f'{type(exc).__name__}: subtype={exc.subtype!r} timed_out={exc.timed_out} '
+            f'output={output_head!r}'
+        )
+    return exception_summary(exc)
 
 
 def _failure_report(exc: Exception) -> _FailureReport:
@@ -3373,6 +3404,8 @@ class _StreamReads:
     # The subset of ``unavailable`` whose read raised EmbedderRefusal: a
     # refusal of this candidate's input, which a retry will not change.
     refused: list[str] = field(default_factory=list)
+    # Each failed stream's exception_summary, keyed by stream.
+    errors: dict[str, str] = field(default_factory=dict)
 
     async def read(self, stream: str, read: Awaitable[_T], fallback: _T) -> _T:
         """Await *stream*'s *read*; a failure is logged, recorded, and answered with *fallback*."""
@@ -3385,15 +3418,19 @@ class _StreamReads:
                 'which a retry will not change: %s',
                 stream, exception_summary(exc),
             )
-            self.unavailable.append(stream)
+            self._record_failure(stream, exc)
             self.refused.append(stream)
             return fallback
         except Exception as exc:
             logger.warning(
                 'task_curator: corpus stream %s unavailable: %s', stream, exception_summary(exc),
             )
-            self.unavailable.append(stream)
+            self._record_failure(stream, exc)
             return fallback
+
+    def _record_failure(self, stream: str, exc: Exception) -> None:
+        self.unavailable.append(stream)
+        self.errors[stream] = exception_summary(exc)
 
     def is_outage(self) -> bool:
         """Whether some stream was attempted, every attempted stream failed, and a retry could change that.
@@ -3410,8 +3447,9 @@ class _StreamReads:
 class _CorpusUnavailableError(RuntimeError):
     """No attempted corpus stream answered and at least one failed in a way a retry could clear."""
 
-    def __init__(self, streams: tuple[str, ...]) -> None:
-        super().__init__(f'every corpus stream failed: {", ".join(streams)}')
+    def __init__(self, streams: tuple[str, ...], errors: Mapping[str, str]) -> None:
+        failures = '; '.join(f'{stream} ({errors[stream]})' for stream in streams)
+        super().__init__(f'every corpus stream failed: {failures}')
         self.streams = streams
 
 

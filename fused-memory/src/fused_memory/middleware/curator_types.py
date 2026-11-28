@@ -9,7 +9,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
@@ -22,7 +22,12 @@ from shared.followup_items import (
 from shared.task_complexity import SIMPLE_COMPLEXITY
 from shared.task_statuses import TaskStatus
 
-from fused_memory.middleware.curation_deferral import DeferReason, deferral_justification
+from fused_memory.middleware.curation_deferral import (
+    DeferReason,
+    deferral_justification,
+    masked_prefix,
+    scrub_defer_error,
+)
 from fused_memory.middleware.followup_hold import is_holder
 from fused_memory.utils.clip_disclosure import elide_text
 
@@ -37,7 +42,7 @@ class CuratorFailureError(RuntimeError):
     which files an L1 escalation, and decides the candidate.
 
     Attaches ``timed_out``, ``duration_ms``, ``subtype``, ``schema_tool_denied``,
-    and ``cost_usd`` from the underlying ``AgentResult`` so
+    ``cost_usd`` and ``output`` from the underlying ``AgentResult`` so
     :class:`CuratorEscalator` can surface them in the L1 escalation detail
     without the ``AgentResult`` leaking outside
     :meth:`TaskCurator._invoke_curator`, whose failures
@@ -69,6 +74,7 @@ class CuratorFailureError(RuntimeError):
         cost_usd: float | None = None,
         transcript_turns: int | None = None,
         tools_used: tuple[str, ...] | None = None,
+        output: str = '',
     ) -> None:
         super().__init__(message)
         self.timed_out = timed_out
@@ -81,6 +87,7 @@ class CuratorFailureError(RuntimeError):
         self.cost_usd = cost_usd
         self.transcript_turns = transcript_turns
         self.tools_used = tools_used
+        self.output = output
 
 
 _EXCEPTION_SUMMARY_MAX_CHARS = 120
@@ -91,10 +98,11 @@ def exception_summary(exc: BaseException) -> str:
 
     ``<ExcType>: <first line of the message>``, the line cut to
     ``_EXCEPTION_SUMMARY_MAX_CHARS``: diagnostic enough to name a missing
-    binary, yet bounded, so identical failures group under one reason.
+    binary, yet bounded, so identical failures group under one reason. The
+    cut is :func:`masked_prefix`'s, so no key it slices leaks a prefix.
     """
     lines = str(exc).strip().splitlines()
-    first_line = lines[0][:_EXCEPTION_SUMMARY_MAX_CHARS] if lines else ''
+    first_line = masked_prefix(lines[0], _EXCEPTION_SUMMARY_MAX_CHARS) if lines else ''
     name = type(exc).__name__
     return f'{name}: {first_line}' if first_line else name
 
@@ -109,6 +117,8 @@ def exception_summary(exc: BaseException) -> str:
 # target task N", which requires a target). 'defer' — "the curator could not
 # judge this, judge it again later" — is built only by CuratorDecision.deferred.
 Action = Literal['drop', 'combine', 'create', 'route_deterministic', 'refuse', 'defer']
+
+_MODEL_VERDICT_ACTIONS: tuple[Action, ...] = ('create', 'drop', 'combine')
 
 
 DEFAULT_PRIORITY = 'medium'  # canonical fallback used by both record_task and backfill_corpus
@@ -259,6 +269,8 @@ class CuratorDecision:
     degraded_by_zot: bool = False
     zot_escalation_id: str | None = None
     defer_reason: DeferReason | None = None
+    # The error that deferred this candidate, as scrub_defer_error leaves it.
+    defer_error: str | None = None
     # The corpus streams whose read failed for this candidate: see
     # PoolWithheld.unavailable_streams.
     unavailable_streams: tuple[str, ...] = ()
@@ -269,12 +281,19 @@ class CuratorDecision:
     # The drop or combine the LLM chose when POOL STATE vetoed it into this
     # create, so the curator never judged the candidate as a create.
     vetoed_action: Literal['drop', 'combine'] | None = None
+    # True only for a usable create, drop or combine the LLM returned on this call.
+    model_judged: bool = False
 
     def __post_init__(self) -> None:
         if (self.action == 'defer') != (self.defer_reason is not None):
             raise ValueError(
                 "CuratorDecision.defer_reason must be set iff action == 'defer', got "
                 f'action={self.action!r} defer_reason={self.defer_reason!r}'
+            )
+        if self.defer_error is not None and self.action != 'defer':
+            raise ValueError(
+                "CuratorDecision.defer_error must be None unless action == 'defer', got "
+                f'action={self.action!r} defer_error={self.defer_error!r}'
             )
         _require_pool_streams(self.unavailable_streams, 'CuratorDecision')
         if self.complexity_hint not in (None, SIMPLE_COMPLEXITY):
@@ -290,6 +309,19 @@ class CuratorDecision:
                 f'non-degraded create, got vetoed_action={self.vetoed_action!r} '
                 f'action={self.action!r} degraded={self.degraded!r}'
             )
+        if self.model_judged and not self._may_carry_model_verdict():
+            raise ValueError(
+                'CuratorDecision.model_judged may be set only on a non-degraded create, '
+                f'drop or combine, got model_judged={self.model_judged!r} '
+                f'action={self.action!r} degraded={self.degraded!r}'
+            )
+
+    def _may_carry_model_verdict(self) -> bool:
+        return self.action in _MODEL_VERDICT_ACTIONS and not self.degraded
+
+    def judged_by_model(self) -> CuratorDecision:
+        """This decision marked as the model's verdict when a model can give it, else itself."""
+        return replace(self, model_judged=True) if self._may_carry_model_verdict() else self
 
     def is_usable_create_verdict(self) -> bool:
         """True iff a usable verdict, not a fail-open path or a fall-through, decided the candidate be created.
@@ -305,12 +337,14 @@ class CuratorDecision:
         cls,
         reason: DeferReason,
         *,
+        error: str | None = None,
         pool_sizes: dict[str, int] | None = None,
         latency_ms: int = 0,
     ) -> CuratorDecision:
         return cls(
             action='defer',
             defer_reason=reason,
+            defer_error=scrub_defer_error(error),
             justification=deferral_justification(reason),
             pool_sizes=dict(pool_sizes or {}),
             latency_ms=latency_ms,
@@ -329,6 +363,8 @@ class CuratorDecision:
             'unavailable_streams': list(self.unavailable_streams),
             'complexity_hint': self.complexity_hint,
             'vetoed_action': self.vetoed_action,
+            'defer_error': self.defer_error,
+            'model_judged': self.model_judged,
         }
 
 
