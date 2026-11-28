@@ -4819,8 +4819,10 @@ class TestFailedBatchCall:
 
         assert [d.justification for d in decisions] == ['single', 'single']
         [bisect] = [r.getMessage() for r in caplog.records if 'bisecting' in r.getMessage()]
-        assert 'bisecting a size-2 batch on CuratorFailureError' in bisect
-        assert '(subtype=error_max_turns timed_out=False)' in bisect
+        assert (
+            "bisecting a size-2 batch on CuratorFailureError: subtype='error_max_turns' "
+            'timed_out=False'
+        ) in bisect
 
 
 # ----------------------------------------------------------------------
