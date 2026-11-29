@@ -39,8 +39,8 @@ def _server_error_panel() -> ReviewAggregation:
 async def test_transient_reviewer_requeue_stamps_reviewer_transient(tmp_path: Path):
     wf = review_loop_workflow(tmp_path)
     wf._review = AsyncMock(return_value=_server_error_panel())
-    wf.scheduler.set_task_status = AsyncMock()  # type: ignore[method-assign]
-    wf.scheduler.get_status = AsyncMock(return_value='in-progress')  # type: ignore[method-assign]
+    wf.scheduler.set_task_status = AsyncMock()
+    wf.scheduler.get_status = AsyncMock(return_value='in-progress')
 
     outcome = await wf._execute_verify_review_loop()
 

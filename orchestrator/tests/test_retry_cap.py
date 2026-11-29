@@ -1119,7 +1119,7 @@ class TestHarnessThreadsRequeueCause:
         escalations_dir = tmp_path / 'escalations'
         harness = _make_harness(config)
         harness._escalation_queue = EscalationQueue(escalations_dir)
-        harness.scheduler.set_task_status = AsyncMock()  # type: ignore[method-assign]
+        harness.scheduler.set_task_status = AsyncMock()
 
         for _ in range(config.requeue_cap):
             await harness._apply_retry_cap(
