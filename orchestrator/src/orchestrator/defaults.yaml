@@ -665,6 +665,15 @@ git:
   # Safety valve: when >0, every Nth verifying serial attempt runs a
   # from-scratch cold verify in a throwaway ephemeral worktree.  0 = disabled.
   persistent_merge_worktree_safety_valve_every_n: 0
+  # Promote the warm base only when it trails main by more than N first-parent commits (0 = every landing).
+  warm_base_promote_max_landings_behind: 50
+  # Build inputs that promote the warm base at once when changed since its stamp.
+  warm_base_promote_on_change_paths:
+    - "Cargo.lock"
+    - "rust-toolchain.toml"
+    - "rust-toolchain"
+    - ".cargo/config.toml"
+    - ".cargo/config"
   # PRD §10 invariant 6(b) warm-vs-cold SHADOW compare (detective, off serial lane).
   # When true, periodically re-verifies the same just-landed commit COLD and
   # compares TEST-LEVEL against the warm result.  Divergence fires a born-at-L2

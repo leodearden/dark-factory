@@ -2898,6 +2898,29 @@ class GitConfig(BaseModel):
             'plans/warm-lane-infra-repatriation-prd.md D3.'
         ),
     )
+    warm_base_promote_max_landings_behind: int = Field(
+        default=50,
+        ge=0,
+        description=(
+            "Promote the persistent merge-verify lane's build into the warm base "
+            'only when the base is more than this many first-parent commits '
+            'behind main, or at once when a warm_base_promote_on_change_paths '
+            'pathspec differs between the base stamp and the offered build. 0 '
+            'promotes after every eligible landing. Read per landing (task 6696 '
+            'ruling 2); see orchestrator/src/orchestrator/warm_base_promote.py.'
+        ),
+    )
+    warm_base_promote_on_change_paths: list[str] = Field(
+        default_factory=lambda: [
+            'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', '.cargo/config.toml', '.cargo/config',
+        ],
+        description=(
+            'Build-input pathspecs that promote the warm base at once, whatever '
+            'its lag, when they differ between the base stamp and the offered '
+            'build. [] disables the at-once arm. Read per landing (task 6696 '
+            'ruling 2).'
+        ),
+    )
     warm_lane_min_free_gib: int = Field(
         default=50,
         ge=0,
@@ -7481,6 +7504,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # GitOps reads it per resolution off this same GitConfig object (I3): a reload applies
         # from the next wrapper invocation, never to a run already spawned. List leaf, compared by equality.
         'git.warm_lane_df_preferred_scripts',
+        # GitOps reads both per landing off this same GitConfig object (task 6696).
+        'git.warm_base_promote_max_landings_behind',
+        'git.warm_base_promote_on_change_paths',
         # Generic per-project offline-lane commands + legacy-numeric gate (task
         # 2789, D6 green-tier): the worker re-reads config.git each _run_once,
         # so the command list, per-command priorities, and the legacy-numeric
