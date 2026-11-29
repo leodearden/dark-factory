@@ -59,6 +59,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 
 # Suite-wide git isolation (task 3355, incident esc-3072-3).  A run rooted at
 # this directory does not load the repo-root conftest.py, so each test-root
