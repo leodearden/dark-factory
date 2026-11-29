@@ -481,6 +481,18 @@ class TestSeed:
         assert dict(anchors) == {'B': _at(1)}
         assert not isinstance(anchors, MutableMapping)
 
+    def test_anchors_is_a_snapshot_later_observes_and_forgets_leave_alone(
+        self, tmp_path: Path,
+    ) -> None:
+        clock = EligibilityClock(_store(tmp_path), ROOT)
+        clock.observe({'B'}, now=_at(1))
+        anchors = clock.anchors()
+
+        clock.observe({'C'}, now=_at(2))
+        clock.forget({'B'})
+
+        assert dict(anchors) == {'B': _at(1)}
+
 
 class TestFailOpen:
     def test_store_write_errors_leave_memory_authoritative(

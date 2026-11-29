@@ -366,8 +366,8 @@ class EligibilityClock:
         return self._seeded_at is not None
 
     def anchors(self) -> Mapping[str, datetime]:
-        """The watchdog anchors, read-only."""
-        return MappingProxyType(self._anchors)
+        """A frozen snapshot of the watchdog anchors."""
+        return MappingProxyType(dict(self._anchors))
 
     def seed(
         self, stamps: Mapping[str, SeededStamp], *, now: datetime,
