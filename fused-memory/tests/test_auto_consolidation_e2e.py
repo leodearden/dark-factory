@@ -1491,3 +1491,107 @@ async def test_a21_eval_set_tampered_skips_the_executor_and_files_one_blocking_r
     assert (await world.row(TOPIC, 'run-a21')).state == 'proposed'
     assert world.mem0_writes() == writes
     assert world.tasks.calls == []
+
+
+#: ``ProposalOutcome.to_payload``'s keys before the adjudicator fields, as at commit a473533aee.
+PRE_ADJUDICATOR_OUTCOME_KEYS = frozenset({
+    'state', 'acted_run_id', 'acted_at', 'verdict', 'reason_codes', 'predicate_version',
+    'canonical_id', 'canonical_minted', 'tagged_ids', 'tag_failure_ids', 'stripped_ids',
+    'gate_task_id', 'closure_codes',
+})
+
+
+async def pre_adjudicator_row(
+    world: World,
+    *,
+    topic: str,
+    run_id: str,
+    member_ids: Sequence[str],
+    state: str,
+    outcome_fields: dict[str, Any],
+    expires_at: datetime | None,
+) -> ReconLedgerRecord:
+    """A decided proposal row as the executor wrote it before the adjudicator, onto the ledger."""
+    acted_at = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    old_outcome = {
+        'state': state,
+        'acted_run_id': run_id,
+        'acted_at': acted_at,
+        'verdict': None,
+        'reason_codes': [],
+        'predicate_version': None,
+        'canonical_id': None,
+        'canonical_minted': False,
+        'tagged_ids': [],
+        'tag_failure_ids': [],
+        'stripped_ids': [],
+        'gate_task_id': None,
+        'closure_codes': [],
+    } | outcome_fields
+    assert set(old_outcome) == PRE_ADJUDICATOR_OUTCOME_KEYS
+    record = ReconLedgerRecord(
+        project_id=world.project_id,
+        record_kind=RECORD_KIND_CONSOLIDATION_PROPOSAL,
+        task_id='',
+        flag_type=topic,
+        run_id=run_id,
+        payload_json=json.dumps({
+            'member_ids': list(member_ids),
+            'category': CATEGORY,
+            'claim': VALID_CLAIM,
+            'rationale': RATIONALE,
+            'seeded_from': None,
+            'outcome': old_outcome,
+        }),
+        state=state,
+        created_at=acted_at,
+        expires_at=None if expires_at is None else expires_at.isoformat(),
+    )
+    await world.ledger.upsert(record)
+    return record
+
+
+#: The topic an old executed row consolidated, sharing no word with TOPIC.
+EXECUTED_TOPIC = 'legacy-executed-lesson'
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a20_rows_written_before_the_adjudicator_decode_and_feed_no_memo(world):
+    members = [*world.fake.seed_many(2), world.fake.seed(category='preferences_and_norms')]
+    canonical = world.fake.seed(topic=EXECUTED_TOPIC, canonical=True)
+    tagged = world.fake.seed_many(3, topic=EXECUTED_TOPIC)
+    refused = await pre_adjudicator_row(
+        world, topic=TOPIC, run_id='run-a20-old-refused', member_ids=members, state='refused',
+        outcome_fields={'reason_codes': ['mixed_category']},
+        expires_at=datetime.now(UTC) + timedelta(days=7),
+    )
+    executed = await pre_adjudicator_row(
+        world, topic=EXECUTED_TOPIC, run_id='run-a20-old-executed', member_ids=tagged,
+        state='addressed',
+        outcome_fields={
+            'verdict': 'pass', 'predicate_version': '1', 'canonical_minted': True,
+            'canonical_id': canonical, 'tagged_ids': tagged,
+        },
+        expires_at=None,
+    )
+    old_rows = [refused, executed]
+
+    await world.cycle('run-a20', emit=[Emission(TOPIC, members)])
+
+    for old in old_rows:
+        stored = await world.row(old.flag_type, old.run_id)
+        assert (stored.state, stored.payload_json) == (old.state, old.payload_json)
+        decoded = outcome(stored)
+        assert decoded.members_key is None
+        assert decoded.kept_ids == ()
+        assert dict(decoded.repaired) == {}
+        assert decoded.reused_from is None
+        assert decoded.adjudication_reused_from is None
+        assert decoded.adjudication is None
+    assert outcome(await world.row(EXECUTED_TOPIC, 'run-a20-old-executed')).executed is True
+    row = await world.row(TOPIC, 'run-a20')
+    assert row.state == 'refused'
+    assert outcome(row).reason_codes == ('mixed_category',)
+    assert outcome(row).reused_from is None
+    assert _only(world.pending(REFUSED_CATEGORY), 'refusal record').severity == 'info'
