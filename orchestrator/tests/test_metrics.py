@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
 import pytest
 
+from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
+from orchestrator.config import ModelsConfig
 from orchestrator.evals.metrics import (
+    DispatchRecord,
+    EndpointKind,
     EvalMetrics,
     compute_composite,
+    dispatched_models,
     is_false_green,
     is_null_work,
+    off_pin_roles,
 )
+from orchestrator.routing import DispatchedRoute, RoutingDecision
 
 
 class TestComputeComposite:
@@ -190,11 +198,13 @@ class TestNullWorkGuard:
 class TestResolveCostUsd:
     """A PURE resolver of ``(cost_usd, cost_source)`` implementing Invariant P5.
 
-    Cost provenance ∈ {price_table, cli, unpriced_proxy}:
+    Cost provenance ∈ {price_table, price_table_no_cache_rate, cli, unpriced_proxy}:
       - price_table  → the run's model is listed in ``prices`` (trust the table)
+      - price_table_no_cache_rate → listed, but cache tokens met a missing
+                       cache rate and were priced at input_per_1m (WARNING)
       - cli          → NATIVE cloud endpoint, model unlisted (CLI cost is
                        trustworthy for the real Anthropic API)
-      - unpriced_proxy → a PROXIED endpoint (is_local_model) whose model is
+      - unpriced_proxy → a PROXIED endpoint (cli_cost_untrusted) whose model is
                        unlisted → loud WARNING + a DEFINED fallback, never the
                        raw CLI number (which is wrong for proxied endpoints).
     """
@@ -204,11 +214,11 @@ class TestResolveCostUsd:
 
         # 1_000_000 in @ $2/1M + 500_000 out @ $8/1M = 2.0 + 4.0 = 6.0
         cost, source = resolve_cost_usd(
-            1_000_000, 500_000,
+            TokenUsage(input_tokens=1_000_000, output_tokens=500_000),
             model='model-x',
             prices={'model-x': {'input_per_1m': 2.0, 'output_per_1m': 8.0}},
             cli_cost_usd=99.0,          # must be IGNORED when the model is priced
-            is_local_model=False,
+            cli_cost_untrusted=False,
         )
         assert source == 'price_table'
         assert cost == pytest.approx(6.0)
@@ -219,11 +229,11 @@ class TestResolveCostUsd:
         from orchestrator.evals.metrics import resolve_cost_usd
 
         cost, source = resolve_cost_usd(
-            1_000_000, 500_000,
+            TokenUsage(input_tokens=1_000_000, output_tokens=500_000),
             model='model-x',
             prices={'model-x': PriceEntry(input_per_1m=2.0, output_per_1m=8.0)},
             cli_cost_usd=99.0,
-            is_local_model=False,
+            cli_cost_untrusted=False,
         )
         assert source == 'price_table'
         assert cost == pytest.approx(6.0)
@@ -232,11 +242,11 @@ class TestResolveCostUsd:
         from orchestrator.evals.metrics import resolve_cost_usd
 
         cost, source = resolve_cost_usd(
-            1_000_000, 1_000_000,
+            TokenUsage(input_tokens=1_000_000, output_tokens=1_000_000),
             model='claude-sonnet-4',    # not in prices
             prices={},
             cli_cost_usd=3.5,
-            is_local_model=False,       # NATIVE cloud → CLI cost is trustworthy
+            cli_cost_untrusted=False,       # NATIVE cloud → CLI cost is trustworthy
         )
         assert source == 'cli'
         assert cost == pytest.approx(3.5)
@@ -246,11 +256,11 @@ class TestResolveCostUsd:
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.evals.metrics'):
             cost, source = resolve_cost_usd(
-                1_000_000, 1_000_000,
+                TokenUsage(input_tokens=1_000_000, output_tokens=1_000_000),
                 model='local-llama-70b',    # not in prices
                 prices={},
                 cli_cost_usd=0.0,           # raw CLI cost is WRONG for proxied
-                is_local_model=True,        # PROXIED endpoint (ANTHROPIC_BASE_URL)
+                cli_cost_untrusted=True,        # PROXIED endpoint (ANTHROPIC_BASE_URL)
             )
 
         assert source == 'unpriced_proxy'
@@ -269,14 +279,90 @@ class TestResolveCostUsd:
         from orchestrator.evals.metrics import resolve_cost_usd
 
         cost, source = resolve_cost_usd(
-            1_000_000, 500_000,
+            TokenUsage(input_tokens=1_000_000, output_tokens=500_000),
             model='model-x',
             prices={'model-x': {'input_per_1m': 2.0, 'output_per_1m': 8.0}},
             cli_cost_usd=99.0,
-            is_local_model=True,        # proxied — but priced → price_table wins
+            cli_cost_untrusted=True,        # proxied — but priced → price_table wins
         )
         assert source == 'price_table'
         assert cost == pytest.approx(6.0)
+
+    # Measured counts of eval cell endpoint__46074e01, at GLM-5.3's published rates.
+    _MEASURED_USAGE = TokenUsage(
+        input_tokens=1_193,
+        output_tokens=12_537,
+        cache_read_tokens=1_370_402,
+        cache_create_tokens=13_702,
+    )
+    _GLM_RATES = {
+        'input_per_1m': 1.40,
+        'output_per_1m': 4.40,
+        'cached_input_per_1m': 0.26,
+        'cache_write_per_1m': 1.40,
+    }
+
+    def test_priced_model_prices_cache_tokens_at_their_own_rates(self):
+        from orchestrator.evals.metrics import resolve_cost_usd
+
+        cost, source = resolve_cost_usd(
+            self._MEASURED_USAGE,
+            model='glm-5.3',
+            prices={'glm-5.3': self._GLM_RATES},
+            cli_cost_usd=99.0,
+            cli_cost_untrusted=True,
+        )
+        assert (cost, source) == (pytest.approx(0.43232032), 'price_table')
+
+    def test_missing_cached_rate_labels_and_warns(self, caplog):
+        from orchestrator.evals.metrics import resolve_cost_usd
+
+        usage = TokenUsage(input_tokens=100, output_tokens=10, cache_read_tokens=1_000)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.evals.metrics'):
+            cost, source = resolve_cost_usd(
+                usage,
+                model='mimo-pro',
+                prices={'mimo-pro': {'input_per_1m': 1.0, 'output_per_1m': 4.0}},
+                cli_cost_usd=0.0,
+                cli_cost_untrusted=True,
+            )
+
+        assert source == 'price_table_no_cache_rate'
+        assert cost == pytest.approx((100 * 1.0 + 1_000 * 1.0 + 10 * 4.0) / 1e6)
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING and r.name == 'orchestrator.evals.metrics'
+        ]
+        assert any('mimo-pro' in w and 'cached_input_per_1m' in w for w in warnings), warnings
+
+    def test_missing_cache_rates_without_cache_tokens_stay_price_table(self, caplog):
+        from orchestrator.evals.metrics import resolve_cost_usd
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.evals.metrics'):
+            _, source = resolve_cost_usd(
+                TokenUsage(input_tokens=100, output_tokens=10),
+                model='mimo-pro',
+                prices={'mimo-pro': {'input_per_1m': 1.0, 'output_per_1m': 4.0}},
+                cli_cost_usd=0.0,
+                cli_cost_untrusted=True,
+            )
+
+        assert source == 'price_table'
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_proxied_unlisted_prices_cache_tokens_at_the_fallback(self):
+        from orchestrator.evals.metrics import resolve_cost_usd
+
+        cost, source = resolve_cost_usd(
+            self._MEASURED_USAGE,
+            model='local-llama-70b',
+            prices={},
+            cli_cost_usd=0.0,
+            cli_cost_untrusted=True,
+        )
+
+        assert source == 'unpriced_proxy'
+        assert cost == pytest.approx(price_tokens(FALLBACK_PRICE, self._MEASURED_USAGE).cost_usd)
 
 
 class TestComposeCostSource:
@@ -364,11 +450,23 @@ class TestIsProxiedEndpoint:
 
     def test_runner_uses_the_metrics_singleton(self):
         """Identity, not mere equality — a re-declared local copy in runner.py
-        (the price-table seeding site) would fail this, mirroring
-        ``TestCostPrimitivesSingleHome``'s pin on the cost primitives."""
+        (the price-table seeding site) would fail this."""
         from orchestrator.evals import metrics, runner
 
         assert runner.is_proxied_endpoint is metrics.is_proxied_endpoint
+
+
+class TestEndpointKindAndCostTrustPersistence:
+    def test_the_endpoint_kind_survives_a_json_round_trip_as_the_member(self):
+        m = EvalMetrics(endpoint_kind=EndpointKind.VENDOR_CLOUD)
+        persisted = json.loads(json.dumps(m.to_dict()))
+        assert persisted['endpoint_kind'] == 'vendor_cloud'
+        assert EvalMetrics.from_dict(persisted).endpoint_kind is EndpointKind.VENDOR_CLOUD
+
+    def test_an_empty_record_has_no_endpoint_kind_and_trusts_the_cli_cost(self):
+        m = EvalMetrics.from_dict({})
+        assert m.endpoint_kind is None
+        assert m.cli_cost_untrusted is False
 
 
 # ---------------------------------------------------------------------------
@@ -552,25 +650,152 @@ class TestBlendComposite:
 
 
 # ---------------------------------------------------------------------------
-# Amendment (reviewer: code-reuse) — the cost primitives (_FALLBACK_PRICE / _rate)
-# have a SINGLE home in agents.invoke; metrics re-exports rather than
-# re-declares them, so the copy cannot drift. These guards fail loudly if a
-# future edit reintroduces a local copy in metrics.py.
+# Task 8499: the persisted per-role dispatch record and the off-pin accessor.
 # ---------------------------------------------------------------------------
 
-class TestCostPrimitivesSingleHome:
-    """metrics._FALLBACK_PRICE / metrics._rate must BE the invoke singletons
-    (identity, not mere equality) — a re-declared local copy would fail these.
-    """
+_SEATED_SONNET = ModelsConfig(implementer='sonnet', judge='sonnet')
+_CAPACITY_EXHAUSTED = 'config:model-capacity-exhausted'
 
-    def test_fallback_price_is_the_invoke_singleton(self):
-        from orchestrator.agents import invoke
-        from orchestrator.evals import metrics
 
-        assert metrics._FALLBACK_PRICE is invoke._FALLBACK_PRICE
+def _dispatched(
+    role: str, model: str, source_layer: str, rule_id: str | None, served: str | None,
+    *, rejected: tuple[str, ...] = (),
+) -> DispatchedRoute:
+    decision = RoutingDecision(
+        model=model, effort='high', budget_usd=5.0, max_turns=80,
+        source_layer=source_layer, rule_id=rule_id, rejected=rejected,
+    )
+    return DispatchedRoute(role, decision, served)
 
-    def test_rate_accessor_is_the_invoke_singleton(self):
-        from orchestrator.agents import invoke
-        from orchestrator.evals import metrics
 
-        assert metrics._rate is invoke._rate
+def _record(
+    model: str, served: str | None, source_layer: str, rule_id: str | None,
+    *, configured_model: str | None, rejected: list[str] | None = None,
+) -> DispatchRecord:
+    return DispatchRecord(
+        model=model, served_model_id=served, source_layer=source_layer, rule_id=rule_id,
+        configured_model=configured_model, rejected=rejected or [],
+    )
+
+
+class TestDispatchedModels:
+    def test_each_role_keeps_its_distinct_records_in_first_dispatch_order(self):
+        sonnet = _dispatched('implementer', 'sonnet', 'config', 'large-plan-steps', 'claude-sonnet-5-5')
+        routes = [
+            sonnet,
+            sonnet,
+            _dispatched('judge', 'sonnet', 'config', None, 'claude-sonnet-5-5'),
+            sonnet,
+            _dispatched('implementer', 'opus', 'policy_rule', 'retry-tier-up', 'claude-opus-5-5'),
+        ]
+
+        assert dispatched_models(routes, _SEATED_SONNET) == {
+            'implementer': [
+                _record(
+                    'sonnet', 'claude-sonnet-5-5', 'config', 'large-plan-steps',
+                    configured_model='sonnet',
+                ),
+                _record(
+                    'opus', 'claude-opus-5-5', 'policy_rule', 'retry-tier-up',
+                    configured_model='sonnet',
+                ),
+            ],
+            'judge': [_record('sonnet', 'claude-sonnet-5-5', 'config', None, configured_model='sonnet')],
+        }
+
+    def test_no_routes_is_an_empty_mapping(self):
+        assert dispatched_models([], _SEATED_SONNET) == {}
+
+    def test_a_decision_rejection_persists_as_a_list(self):
+        routes = [
+            _dispatched('implementer', 'opus', 'role_default', None, None, rejected=(_CAPACITY_EXHAUSTED,)),
+        ]
+
+        [record] = dispatched_models(routes, _SEATED_SONNET)['implementer']
+
+        assert record['rejected'] == [_CAPACITY_EXHAUSTED]
+
+    def test_configured_model_is_read_from_the_role_seat(self):
+        routes = [
+            _dispatched('reviewer_comprehensive', 'haiku', 'config', None, None),
+            _dispatched('resettled_adjudicator', 'opus', 'role_default', None, None),
+        ]
+
+        dispatched = dispatched_models(routes, ModelsConfig(reviewer='haiku'))
+
+        assert dispatched['reviewer_comprehensive'][0]['configured_model'] == 'haiku'
+        assert dispatched['resettled_adjudicator'][0]['configured_model'] is None
+
+    def test_off_pin_roles_reads_none_as_not_recorded(self):
+        assert off_pin_roles(None) is None
+
+    def test_off_pin_roles_of_an_empty_mapping_is_empty(self):
+        assert off_pin_roles({}) == []
+
+    @pytest.mark.parametrize(
+        ('source_layer', 'rejected'),
+        [
+            ('policy_rule', []),
+            ('metadata_override', []),
+            ('role_default', [_CAPACITY_EXHAUSTED]),
+        ],
+    )
+    def test_a_seated_role_that_ran_another_model_is_off_pin(
+        self, source_layer: str, rejected: list[str],
+    ):
+        dispatched = {
+            'implementer': [
+                _record('sonnet', 'claude-sonnet-5-5', 'config', None, configured_model='sonnet'),
+                _record(
+                    'opus', 'claude-opus-5-5', source_layer, None,
+                    configured_model='sonnet', rejected=rejected,
+                ),
+            ],
+            'judge': [_record('sonnet', 'claude-sonnet-5-5', 'config', None, configured_model='sonnet')],
+        }
+
+        assert off_pin_roles(dispatched) == ['implementer']
+
+    def test_a_role_without_a_seat_is_never_off_pin(self):
+        dispatched = {
+            'implementer': [_record('sonnet', None, 'config', None, configured_model='sonnet')],
+            'resettled_adjudicator': [_record('opus', None, 'role_default', None, configured_model=None)],
+        }
+
+        assert off_pin_roles(dispatched) == []
+
+    def test_running_the_seated_model_is_on_pin_whatever_the_layer(self):
+        dispatched = {
+            'implementer': [_record('sonnet', None, 'metadata_override', None, configured_model='sonnet')],
+        }
+
+        assert off_pin_roles(dispatched) == []
+
+    def test_several_off_pin_roles_come_back_sorted(self):
+        dispatched = {
+            'implementer': [_record('opus', None, 'role_default', None, configured_model='sonnet')],
+            'architect': [_record('opus', None, 'config', None, configured_model='opus')],
+            'debugger': [_record('opus', None, 'policy_rule', 'large-plan-steps', configured_model='sonnet')],
+        }
+
+        assert off_pin_roles(dispatched) == ['debugger', 'implementer']
+
+    def test_a_legacy_cell_reads_back_as_not_recorded(self):
+        assert EvalMetrics.from_dict({}).dispatched_models is None
+
+    def test_dispatched_models_survive_a_json_round_trip(self):
+        m = EvalMetrics(dispatched_models={
+            'implementer': [
+                _record(
+                    'sonnet', 'claude-sonnet-5-5', 'config', 'large-plan-steps',
+                    configured_model='sonnet',
+                ),
+                _record(
+                    'opus', None, 'role_default', None,
+                    configured_model='sonnet', rejected=[_CAPACITY_EXHAUSTED],
+                ),
+            ],
+            'judge': [_record('sonnet', None, 'config', None, configured_model='sonnet')],
+        })
+
+        assert EvalMetrics.from_dict(json.loads(json.dumps(m.to_dict()))) == m

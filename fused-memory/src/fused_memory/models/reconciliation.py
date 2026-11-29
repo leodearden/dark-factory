@@ -20,6 +20,11 @@ class EventType(StrEnum):
     task_deleted = 'task_deleted'
     deferral_restamped = 'deferral_restamped'
     task_text_amended = 'task_text_amended'
+    followup_held = 'followup_held'
+    followup_hold_backfilled = 'followup_hold_backfilled'
+    followup_holder_protected = 'followup_holder_protected'
+    followup_promoted = 'followup_promoted'
+    followup_promotion_deferred = 'followup_promotion_deferred'
 
 
 class EventSource(StrEnum):
@@ -129,7 +134,9 @@ class StageReport(BaseModel):
     items_flagged: list[dict] = Field(default_factory=list)
     stats: dict = Field(default_factory=dict)
     llm_calls: int = 0
-    tokens_used: int = 0
+    tokens_used: int = 0  # input + output only; rule at cli_stage_runner.py::StageResult
+    cache_read_tokens: int = 0
+    cache_create_tokens: int = 0
     # None = unrecorded (legacy journal rows, harness-synthesized reports); never
     # read it as completed.
     agent_outcome: StageAgentOutcome | None = None
@@ -167,13 +174,12 @@ class ReconciliationRun(BaseModel):
     status: RunStatus = RunStatus.running
     triggered_by: str | None = None  # parent run_id for remediation runs
     instance_id: str | None = None  # EventBuffer.instance_id of the harness that started the run
-    # CLI session id minted for the in-flight stage subprocess (cleared between
-    # stages). Best-effort: reflects the value minted before launch and may be
-    # stale after an internal cap retry regenerates the session. See
-    # ReconciliationJournal.record_run_session.
+    # Legacy run-row fields (task 2744), unwritten since task 8745. They surface
+    # a pre-8745 row's values via get_run; their columns stay to avoid a
+    # column-drop migration.
     session_id: str | None = None
-    stage_cursor: str | None = None  # StageId.value of the in-flight stage (cleared between stages)
-    attempt: int = 0  # monotonic count of stage invocations for this run (not subprocess spawns; a cap retry doesn't bump it)
+    stage_cursor: str | None = None
+    attempt: int = 0
 
     @field_validator('project_id', mode='before')
     @classmethod

@@ -4,7 +4,8 @@ Task 5237. Implements PRD ``plans/memory-auto-consolidation-prd.md`` contract
 C2 (:func:`evaluate_auto_predicate` — rules on whether a proposed near-duplicate
 cluster may be consolidated with no human in the loop) and contract C3
 (:func:`build_auto_canonical` — the ONE home of auto-consolidated canonical
-text).
+text). ``plans/consolidation-adjudicator-prd.md`` K1 and K2 add who decides each
+reason code (:data:`REASON_CODE_CLASSES`) and the predicate's waivers.
 
 Import-leaf rule
 ----------------
@@ -44,6 +45,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
@@ -56,14 +58,19 @@ if TYPE_CHECKING:  # pragma: no cover - a runtime import here would cost the lea
 __all__ = [
     'CORRECTION_BANNER_RE',
     'CORRECTION_METADATA_KEYS',
+    'REASON_CODE_CLASSES',
     'UNREADABLE',
     'AutoOutcome',
     'AutoProposal',
     'AutoReason',
     'AutoReasonCode',
     'AutoVerdict',
+    'FlowReasonCode',
+    'ReasonCodeClass',
     'build_auto_canonical',
     'evaluate_auto_predicate',
+    'is_incumbent',
+    'shared_category',
 ]
 
 
@@ -74,7 +81,8 @@ class AutoOutcome(StrEnum):
     unstamped members onto a topic that already has a canonical, touching that
     canonical's content and metadata not at all. ``NOOP`` means there is
     nothing to do (already consolidated, or a human already owns the topic).
-    ``FAIL`` means a hazard fired and the cluster goes to a human.
+    ``FAIL`` means a hazard fired; :data:`REASON_CODE_CLASSES` says who
+    decides each of its reasons.
     """
 
     PASS = 'pass'
@@ -112,6 +120,66 @@ class AutoReasonCode(StrEnum):
     incumbent_canonical_stripped = 'incumbent_canonical_stripped'
     already_consolidated = 'already_consolidated'
     no_retained_members = 'no_retained_members'
+
+
+class ReasonCodeClass(StrEnum):
+    """Who decides a reason code (``plans/consolidation-adjudicator-prd.md`` K1).
+
+    ``NO_OP``: nothing to do; the code is a fact or a disclosure.
+    ``REPAIR``: the executor drops the offending member and re-runs the predicate.
+    ``RETRY``: a read did not answer; the proposal is tried again, boundedly.
+    ``REFUSE``: code refuses the proposal; no model is asked.
+    ``ADJUDICATOR``: a measured judgement the LLM adjudicator makes.
+    """
+
+    NO_OP = 'no_op'
+    REPAIR = 'repair'
+    RETRY = 'retry'
+    REFUSE = 'refuse'
+    ADJUDICATOR = 'adjudicator'
+
+
+#: The ONE home of K1's partition. A lookup of an unclassified code raises
+#: ``KeyError`` at use; ``tests/test_consolidation_auto.py`` checks totality.
+REASON_CODE_CLASSES: Mapping[AutoReasonCode, ReasonCodeClass] = MappingProxyType({
+    AutoReasonCode.already_gated: ReasonCodeClass.NO_OP,
+    AutoReasonCode.already_consolidated: ReasonCodeClass.NO_OP,
+    AutoReasonCode.incumbent_canonical_stripped: ReasonCodeClass.NO_OP,
+    AutoReasonCode.member_not_found: ReasonCodeClass.REPAIR,
+    AutoReasonCode.member_different_topic: ReasonCodeClass.REPAIR,
+    AutoReasonCode.member_already_canonical: ReasonCodeClass.REPAIR,
+    AutoReasonCode.proposal_category_mismatch: ReasonCodeClass.REPAIR,
+    AutoReasonCode.member_unreadable: ReasonCodeClass.RETRY,
+    AutoReasonCode.canonical_count_unavailable: ReasonCodeClass.RETRY,
+    AutoReasonCode.member_id_repeated: ReasonCodeClass.REFUSE,
+    AutoReasonCode.no_retained_members: ReasonCodeClass.REFUSE,
+    AutoReasonCode.mixed_category: ReasonCodeClass.REFUSE,
+    AutoReasonCode.canonical_category_mismatch: ReasonCodeClass.REFUSE,
+    AutoReasonCode.multiple_canonicals: ReasonCodeClass.REFUSE,
+    AutoReasonCode.canonical_count_contradicted: ReasonCodeClass.REFUSE,
+    AutoReasonCode.member_carries_correction_metadata: ReasonCodeClass.REFUSE,
+    AutoReasonCode.canonical_carries_correction: ReasonCodeClass.REFUSE,
+    AutoReasonCode.slug_near_collision: ReasonCodeClass.REFUSE,
+    AutoReasonCode.member_carries_correction_banner: ReasonCodeClass.ADJUDICATOR,
+})
+
+
+class FlowReasonCode(StrEnum):
+    """Reasons the flow rules AROUND the predicate give a proposal.
+
+    K1's keep and size rules and K4's memo and bounded retry. Kept apart from
+    :class:`AutoReasonCode` because every member of that enum must be produced
+    by the predicate itself (``TestEveryReasonCodeIsExercised``). Both land in
+    one flat ``reason_codes`` tuple on the ledger row, so no value here may
+    equal an ``AutoReasonCode`` value.
+    """
+
+    too_few_members_after_repair = 'too_few_members_after_repair'
+    too_many_members_to_adjudicate = 'too_many_members_to_adjudicate'
+    too_few_kept = 'too_few_kept'
+    closure_failed_previously = 'closure_failed_previously'
+    unreadable = 'unreadable'
+    adjudicator_failed = 'adjudicator_failed'
 
 
 @dataclass(frozen=True)
@@ -314,7 +382,7 @@ def _content(record: object) -> str:
     return content if isinstance(content, str) else ''
 
 
-def _is_incumbent(record: object, topic: str) -> bool:
+def is_incumbent(record: object, topic: str) -> bool:
     """Is *record* the canonical THIS topic already has?
 
     One home for the definition, because three rules turn on it: the incumbent
@@ -349,7 +417,7 @@ def _member_categories(
         record = members.get(member_id)
         if record is None or isinstance(record, _Unreadable):
             continue
-        if _is_incumbent(record, proposal.topic):
+        if is_incumbent(record, proposal.topic):
             continue
         category = _metadata(record).get('category')
         if isinstance(category, str):
@@ -374,6 +442,14 @@ def _sole_category(categorised: Sequence[tuple[str, str]]) -> str | None:
     """
     distinct = {category for _, category in categorised}
     return next(iter(distinct)) if len(distinct) == 1 else None
+
+
+def shared_category(
+    proposal: AutoProposal,
+    members: Mapping[str, Mapping[str, Any] | None | _Unreadable],
+) -> str | None:
+    """The one category *proposal*'s readable non-incumbent members share, or ``None``."""
+    return _sole_category(_member_categories(proposal, members))
 
 
 def _slug_jaccard(left: str, right: str) -> float:
@@ -512,7 +588,7 @@ def _member_hazards(
         topic = metadata.get('topic')
         foreign_topic = topic is not None and topic != proposal.topic
 
-        # The conjunct is `not _is_incumbent`, NOT `foreign_topic`: a record
+        # The conjunct is `not is_incumbent`, NOT `foreign_topic`: a record
         # stamped `canonical: True` with NO topic key trips neither, and would
         # otherwise be retained as an ordinary member for the executor to fold
         # or re-stamp. `memory_metadata.validate_memory_metadata` does not
@@ -522,7 +598,7 @@ def _member_hazards(
         # incumbent stays exempt, so this code and the canonical-level codes
         # remain disjoint. `member_different_topic` is an `elif` because this
         # detail already names the foreign topic: one fact, one code.
-        if is_canonical(metadata) and not _is_incumbent(record, proposal.topic):
+        if is_canonical(metadata) and not is_incumbent(record, proposal.topic):
             reasons.append(
                 AutoReason(
                     code=AutoReasonCode.member_already_canonical,
@@ -549,7 +625,7 @@ def _member_hazards(
                 ),
             )
 
-        if not _is_incumbent(record, proposal.topic):
+        if not is_incumbent(record, proposal.topic):
             present = sorted(key for key in CORRECTION_METADATA_KEYS if key in metadata)
             if present:
                 reasons.append(
@@ -642,12 +718,12 @@ def _canonical_hazards(
 
     # ONE home for "who is this topic's incumbent", computed before the count
     # chain because that chain now reads it too. The per-member loop below
-    # iterates this tuple rather than re-deriving `_is_incumbent`, so the three
+    # iterates this tuple rather than re-deriving `is_incumbent`, so the three
     # rules keyed on the incumbent cannot drift apart (SPOT).
     incumbents = tuple(
         member_id
         for member_id in proposal.member_ids
-        if _is_incumbent(members.get(member_id), proposal.topic)
+        if is_incumbent(members.get(member_id), proposal.topic)
     )
 
     if canonical_count is None:
@@ -719,7 +795,7 @@ def _canonical_hazards(
 
     # Only an incumbent of THIS topic contradicts THIS topic's count. A member
     # that is the canonical of a DIFFERENT topic is `member_already_canonical`
-    # (`_member_hazards`), and the two codes stay disjoint — `_is_incumbent`'s
+    # (`_member_hazards`), and the two codes stay disjoint — `is_incumbent`'s
     # docstring draws that same line.
     for member_id in incumbents:
         record = members.get(member_id)
@@ -799,6 +875,32 @@ def _slug_hazards(
     return reasons
 
 
+def _require_adjudicator_waivers(waived: frozenset[tuple[AutoReasonCode, str]]) -> None:
+    """Raise unless every waiver names an adjudicator-class code (K2).
+
+    Every offender is collected into one error, an unknown code included, so a
+    mis-wired caller learns all of them at once.
+    """
+    offenders = sorted(
+        (str(code), str(subject), str(REASON_CODE_CLASSES.get(code, 'unclassified')))
+        for code, subject in waived
+        if REASON_CODE_CLASSES.get(code) is not ReasonCodeClass.ADJUDICATOR
+    )
+    if offenders:
+        named = '; '.join(
+            f'{code} for {subject} (class {cls})' for code, subject, cls in offenders
+        )
+        raise ValueError(f'only adjudicator-class codes may be waived: {named}')
+
+
+def _is_waived(reason: AutoReason, waived: frozenset[tuple[AutoReasonCode, str]]) -> bool:
+    """Is every record *reason* names waived under its code?
+
+    A reason naming no record can never be waived.
+    """
+    return bool(reason.ids) and all((reason.code, member_id) in waived for member_id in reason.ids)
+
+
 def evaluate_auto_predicate(
     proposal: AutoProposal,
     *,
@@ -807,6 +909,7 @@ def evaluate_auto_predicate(
     open_gate_id: str | None,
     existing_canonical_slugs: Sequence[str],
     config: ConsolidationAutoConfig,
+    waived: frozenset[tuple[AutoReasonCode, str]] = frozenset(),
 ) -> AutoVerdict:
     """Rule on whether *proposal* may be consolidated with no human in the loop.
 
@@ -831,6 +934,11 @@ def evaluate_auto_predicate(
        topic's canonical state undecidable here — and a *proposal* whose
        declared ``category`` contradicts the one its members share, which would
        otherwise reach the executor as the minted canonical's own category.
+       A hazard the caller listed in *waived* — ``(code, subject member id)``,
+       derived from its adjudicator's judgement (PRD
+       ``plans/consolidation-adjudicator-prd.md`` K2) — is skipped. Only
+       adjudicator-class codes may be waived; any other waiver raises
+       ``ValueError`` before rung 1. The verdict does not echo waived hazards.
     3. An incumbent canonical of THIS topic named in the member list is
        STRIPPED from the retained set and disclosed.
     4. ``already_consolidated`` -> NOOP, judged over the RETAINED set.
@@ -862,6 +970,8 @@ def evaluate_auto_predicate(
     deleted twice, or a canonical minted over nothing. C1 is not the only door
     into this predicate, so those two are refused here as well.
     """
+    _require_adjudicator_waivers(waived)
+
     # Rung 1. Evaluated before the hazard arm on purpose: when a human already
     # holds the topic, what the members look like is not this function's
     # business, and reporting a hazard here would invite a second filing on a
@@ -893,9 +1003,13 @@ def evaluate_auto_predicate(
     # One flat concatenation, so collecting every offender is structural rather
     # than remembered: no arm can short-circuit another.
     hazards = [
-        *_member_hazards(proposal, members),
-        *_canonical_hazards(proposal, members, canonical_count),
-        *_slug_hazards(proposal, existing_canonical_slugs, config.slug_collision_jaccard),
+        reason
+        for reason in (
+            *_member_hazards(proposal, members),
+            *_canonical_hazards(proposal, members, canonical_count),
+            *_slug_hazards(proposal, existing_canonical_slugs, config.slug_collision_jaccard),
+        )
+        if not _is_waived(reason, waived)
     ]
     if hazards:
         return AutoVerdict(
@@ -916,7 +1030,7 @@ def evaluate_auto_predicate(
     retain_ids: list[str] = []
     stripped_ids: list[str] = []
     for member_id in proposal.member_ids:
-        if _is_incumbent(members.get(member_id), proposal.topic):
+        if is_incumbent(members.get(member_id), proposal.topic):
             stripped_ids.append(member_id)
             reasons.append(
                 AutoReason(

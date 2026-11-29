@@ -37,7 +37,13 @@ from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared.testing_virtual_clock import virtual_clock_test
 
-from orchestrator.config import GitConfig, LaneCommand, OrchestratorConfig
+from orchestrator.config import (
+    RELOADABLE_FIELDS,
+    GitConfig,
+    LaneCommand,
+    OrchestratorConfig,
+    diff_config,
+)
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_confirm import (
     Confirmed,
@@ -113,10 +119,10 @@ def _make_worker(
 
 
 def _child_writing(output: bytes, *, returncode: int):
-    """A fake ``create_subprocess_exec`` whose child writes *output* into the file it is handed."""
+    """A fake ``create_subprocess_exec`` whose child writes *output* to the file descriptor it is handed."""
 
     async def fake_exec(*argv, **kwargs):
-        kwargs['stdout'].write(output)
+        os.write(kwargs['stdout'], output)
         proc = AsyncMock()
         proc.returncode = returncode
         return proc
@@ -158,6 +164,7 @@ def test_git_config_offline_lane_knobs():
     assert cfg_default.offline_lane_persist_passes == 2
     assert cfg_default.offline_lane_recheck_secs == 1800.0
     assert cfg_default.offline_lane_red_unlanded_hours == 24.0
+    assert cfg_default.offline_lane_run_timeout_secs == 28800.0
 
     cfg_set = GitConfig(
         offline_lane_enabled=True,
@@ -166,6 +173,7 @@ def test_git_config_offline_lane_knobs():
         offline_lane_persist_passes=3,
         offline_lane_recheck_secs=600.0,
         offline_lane_red_unlanded_hours=48.5,
+        offline_lane_run_timeout_secs=60.0,
     )
     assert cfg_set.offline_lane_enabled is True
     assert cfg_set.offline_lane_test_threads == 4
@@ -173,12 +181,13 @@ def test_git_config_offline_lane_knobs():
     assert cfg_set.offline_lane_persist_passes == 3
     assert cfg_set.offline_lane_recheck_secs == 600.0
     assert cfg_set.offline_lane_red_unlanded_hours == 48.5
+    assert cfg_set.offline_lane_run_timeout_secs == 60.0
 
 
 def test_git_config_offline_lane_knobs_validation():
     """offline_lane_test_threads is ge=1; offline_lane_poll_interval_secs is gt=0;
-    offline_lane_persist_passes is ge=1; offline_lane_recheck_secs and
-    offline_lane_red_unlanded_hours are gt=0."""
+    offline_lane_persist_passes is ge=1; offline_lane_recheck_secs,
+    offline_lane_red_unlanded_hours and offline_lane_run_timeout_secs are gt=0."""
     with pytest.raises(ValidationError):
         GitConfig(offline_lane_test_threads=0)
     with pytest.raises(ValidationError):
@@ -190,6 +199,22 @@ def test_git_config_offline_lane_knobs_validation():
         GitConfig(offline_lane_recheck_secs=0.0)
     with pytest.raises(ValidationError):
         GitConfig(offline_lane_red_unlanded_hours=0.0)
+    with pytest.raises(ValidationError):
+        GitConfig(offline_lane_run_timeout_secs=0.0)
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_the_run_timeout_is_a_green_tier_reload(tmp_path: Path):
+    path = 'git.offline_lane_run_timeout_secs'
+    assert path in RELOADABLE_FIELDS
+
+    diff = diff_config(
+        OrchestratorConfig(project_root=tmp_path),
+        OrchestratorConfig(project_root=tmp_path, git=GitConfig(offline_lane_run_timeout_secs=60.0)),
+    )
+
+    assert path in diff.applied_candidates
+    assert path not in diff.restart_required
 
 
 def test_git_config_offline_lane_infra_enabled_default_and_settable():
@@ -765,7 +790,7 @@ async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Pa
         '(nice/ionice) lives inside the script (Part A), not re-implemented here'
     )
     _assert_lane_env(kwargs['env'])
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.DETECT)
+    assert lane_pass.output_path(Phase.DETECT).read_bytes() == b'suite output\n'
     assert kwargs['stderr'] == asyncio.subprocess.STDOUT
 
 
@@ -817,7 +842,7 @@ async def test_default_run_command_builds_idle_niced_sh_c_invocation(tmp_path: P
         'cwd must be <worktree>/<cmd.cwd>'
     )
     _assert_lane_env(kwargs['env'])
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.DETECT)
+    assert lane_pass.output_path(Phase.DETECT).read_bytes() == b'command output\n'
     assert kwargs['stderr'] == asyncio.subprocess.STDOUT
 
 
@@ -993,7 +1018,7 @@ async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_
     assert list(confirm_call.args) == ['scripts/run-offline-deep.sh', '--test-threads=1', '--confirm-failed']
     assert confirm_call.kwargs['cwd'] == str(wt_path)
     _assert_lane_env(confirm_call.kwargs['env'])
-    assert Path(confirm_call.kwargs['stdout'].name) == lane_pass.output_path(Phase.CONFIRM)
+    assert lane_pass.output_path(Phase.CONFIRM).read_bytes() == b'tests::test_b\ntests::test_a\n'
     assert confirm_call.kwargs['stderr'] == asyncio.subprocess.STDOUT
     assert _pass_record(worker, LEGACY_NUMERIC_COMMAND).outcome == outcome_to_json(
         Confirmed(ConfirmMode.LEG_NATIVE, ('tests::test_b', 'tests::test_a'), (), ()),
@@ -1035,7 +1060,7 @@ async def test_a_red_generic_pass_confirms_the_detected_failures_narrowed_and_se
     assert '-p no:xdist' in argv[-1]
     assert kwargs['cwd'] == str(wt_path / 'fused-memory')
     _assert_lane_env(kwargs['env'])
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.CONFIRM)
+    assert lane_pass.output_path(Phase.CONFIRM).read_bytes() == stdout
     assert _pass_record(worker, cmd.name).outcome == outcome_to_json(
         Confirmed(ConfirmMode.NARROWED, tuple(failing), (), ()),
     )
@@ -1145,7 +1170,7 @@ async def test_default_infra_runner_builds_run_all_host_infra_command(tmp_path: 
         'DF_VERIFY_ROLE=offline must be set, same as the numeric sub-run'
     )
     _assert_lane_env(kwargs['env'])
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.DETECT)
+    assert lane_pass.output_path(Phase.DETECT).read_bytes() == b'infra output\n'
     assert kwargs['stderr'] == asyncio.subprocess.STDOUT
 
 

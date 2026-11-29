@@ -8,6 +8,7 @@ to the worktree, simulating what real agents would do.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _replanning_review_stub import ReplanningReviewStub
 from _workflow_helpers import (
     PLAN,
     AgentStub,
@@ -28,7 +30,6 @@ from _workflow_helpers import (
     _make_resolving_steward,
     _make_review,
     _make_status_setting_steward,
-    agent_side_artifacts,
     fixed_prompt,
 )
 from escalation.queue import EscalationQueue
@@ -838,61 +839,6 @@ class TestVerifyDebugfixLoop:
 # ---------------------------------------------------------------------------
 
 
-class ReplanningReviewStub(AgentStub):
-    """The comprehensive reviewer blocks the first round; the replan adds step-3, which the implementer lands."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.replans = 0
-
-    def _reviewer(self, role: str, output_schema: dict | None) -> AgentResult:
-        if self.replans == 0 and role == 'reviewer_comprehensive':
-            review = _make_review(role, 'ISSUES_FOUND', [{
-                'severity': 'blocking',
-                'location': 'lib.py:5',
-                'category': 'missing_edge_case',
-                'description': 'No test for empty name',
-                'suggested_fix': 'Add test_farewell_empty',
-            }])
-            return AgentResult(
-                success=True, output=json.dumps(review),
-                structured_output=review, cost_usd=0.10,
-            )
-        review = _make_review(role)
-        return AgentResult(
-            success=True, output=json.dumps(review), structured_output=review, cost_usd=0.10,
-        )
-
-    async def _architect(self, cwd: Path) -> AgentResult:
-        plan_path = agent_side_artifacts(cwd).artifact_path('plan.json')
-        if not plan_path.exists():
-            return await super()._architect(cwd)
-        plan = json.loads(plan_path.read_text())
-        plan['steps'].append({
-            'id': 'step-3', 'type': 'test', 'description': 'Add test for empty name',
-            'status': 'pending', 'commit': None,
-        })
-        plan_path.write_text(json.dumps(plan, indent=2) + '\n')
-        self.replans += 1
-        return AgentResult(success=True, output='Plan updated', cost_usd=0.40)
-
-    async def _implementer(self, cwd: Path) -> AgentResult:
-        artifacts = agent_side_artifacts(cwd)
-        if not any(step['id'] == 'step-3' for step in artifacts.get_pending_steps()):
-            return await super()._implementer(cwd)
-        test_file = cwd / 'test_lib.py'
-        test_file.write_text(
-            test_file.read_text()
-            + '\ndef test_farewell_empty():\n    assert farewell("") == "Goodbye, "\n'
-        )
-        await _run(['git', 'add', '-A'], cwd=cwd)
-        await _run(['git', 'commit', '-m', 'Complete step-3'], cwd=cwd)
-        _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=cwd)
-        artifacts.update_step_status('step-3', 'done', commit=sha)
-        return AgentResult(success=True, output='Completed step-3', cost_usd=1.00)
-
-
-
 @pytest.mark.asyncio
 class TestReviewLoop:
     """Review finds blocking issues → re-plan → re-execute → pass."""
@@ -1570,7 +1516,7 @@ def _make_resolve_then_dismiss_chained_steward(
     Neither waiter reaches ESCALATED through that trailing publication.
     ``_mark_blocked``'s wait is scoped to its own L0 (task 5563), so the
     chained outcome is foreign and discarded; ESCALATED comes from the
-    ``has_open_l1`` source-of-truth override in
+    open-L1 hand-off override in
     ``TaskWorkflow._await_steward_completion``, which replaces the in-scope
     ``StewardResolved``.  ``run()``'s ESCALATED wait never routes on the
     channel at all: its tail reads the open L1 from the escalation queue.
@@ -3006,8 +2952,8 @@ class TestMarkBlockedFalseDoneGuard:
 
         The steward's ``StewardReescalatedL1`` is about the chained L0, so
         ``_mark_blocked``'s scoped wait discards it (task 5563) and receives
-        only its own L0's ``StewardResolved``.  The ``has_open_l1``
-        source-of-truth override in ``_await_steward_completion`` turns that
+        only its own L0's ``StewardResolved``.  The open-L1 hand-off
+        override in ``_await_steward_completion`` turns that
         would-be requeue into ``StewardReescalatedL1``, which
         ``_mark_blocked``'s single isinstance dispatch (SO-1) routes to
         ESCALATED — no re-pend, no duplicate L1.  This still exercises the
@@ -3295,10 +3241,8 @@ class TestMarkBlockedFalseDoneGuard:
         """
         from unittest.mock import AsyncMock, patch
 
-        from orchestrator.merge_lane.worker import (
-            TRANSIENT_INFRA_REASON_PREFIX,
-            MergeOutcome,
-        )
+        from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
+        from orchestrator.merge_lane.worker import MergeOutcome
 
         wt_info = await git_ops.create_worktree(task_assignment.task_id)
         wt = wt_info.path
@@ -5520,7 +5464,12 @@ class TestPlanDoneEarlyReturn:
         stub = AgentStub()
         workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
 
-        workflow._plan = AsyncMock(return_value=WorkflowOutcome.PLANNED)
+        async def plan_written(*args, **kwargs):
+            assert workflow.artifacts is not None
+            workflow.artifacts.write_plan(copy.deepcopy(PLAN))
+            return WorkflowOutcome.PLANNED
+
+        workflow._plan = AsyncMock(side_effect=plan_written)
 
         # run()'s SM-2 exit check reads scheduler.get_status back — the real
         # _execute_verify_review_loop body (which would persist 'blocked')

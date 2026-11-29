@@ -20,7 +20,7 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.reconciliation.child_memory_link import render_parent_link
 from fused_memory.reconciliation.dangling_citation import render_dangling_citation_line
-from fused_memory.reconciliation.task_filter import strip_snapshot_lines
+from fused_memory.reconciliation.recon_prose_grammar import strip_snapshot_lines
 from fused_memory.utils.clip_disclosure import elide_text
 
 logger = logging.getLogger(__name__)

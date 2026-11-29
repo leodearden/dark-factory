@@ -8,14 +8,14 @@ auto-closed — five because their SUBJECT task became terminal (done or
 cancelled), one because the cited defect landed on main (a main-tip-sweep
 integrity gate whose fix commits are now ancestors of main).
 
-This file generalizes the revalidation sweep to auto-close ALL stale open L2
+This file generalizes the revalidation sweep to auto-close stale open
 escalations using only POSITIVE, fail-safe evidence, split across two homes:
 
-  Source C — terminal-subject closure (criterion a, general, all
-  categories/task_kinds): hosted inside the EXISTING
-  ``_run_deterministic_recon_sweep`` pass.  For each pending L2 escalation,
-  reads the subject task's status via ``scheduler.get_statuses`` and closes
-  when the status is terminal (``done`` or ``cancelled``).
+  Source C — moot-subject closure (criterion a): hosted inside the EXISTING
+  ``_run_deterministic_recon_sweep`` pass.  Which pending L1/L2 records are
+  moot is decided by ``orchestrator/src/orchestrator/escalation_moot.py::judge``
+  and applied by ``orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep``
+  (task 3587).
 
   Main-tip-sweep self-heal (criterion b, the main-tip integrity cluster):
   hosted inside ``_run_main_tip_sweep``'s ``vr.passed`` branch.  Closes any
@@ -24,23 +24,27 @@ escalations using only POSITIVE, fail-safe evidence, split across two homes:
 
 This file covers:
   step-1: test_config_defaults_escalation_revalidation
-  step-3: TestRevalidateOpenL2
-  step-5: TestReconSweepSourceC
+  task 3587: TestReconSweepClosesMootEscalations, TestReconSweepSourceCWiring
   step-7: TestCloseSupersededMainSweepEscalations
   step-9: TestMainTipSweepSelfHealWiring
 """
 
 from __future__ import annotations
 
-import logging
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import _init_harness_state_for_test
 from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 
 from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig, diff_config
+from orchestrator.event_store import EventStore
 from orchestrator.harness import EventType, Harness
+from orchestrator.main_tip_sweep_cadence import MainSweepColdControl, SweepSeedMode
 from orchestrator.verify import VerifyResult
 
 # ---------------------------------------------------------------------------
@@ -59,11 +63,15 @@ def test_config_defaults_escalation_revalidation() -> None:
 @pytest.mark.usefixtures("code_default_config")
 def test_config_defaults_escalation_revalidation_allowlist() -> None:
     """OrchestratorConfig exposes escalation_revalidation_allowlist (task 2724),
-    a frozenset defaulting to the two categories where a terminal subject task
-    truly moots the escalation — task_failure and stranded_blocked. infra_issue
-    is deliberately excluded (its real work can outlive the task record)."""
+    a frozenset defaulting to the categories where a terminal subject task
+    truly moots the escalation: task_failure, stranded_blocked and (task 3587)
+    milestone_gate, whose carrier's completion or cancellation moots its gate.
+    infra_issue is deliberately excluded (its real work can outlive the task
+    record)."""
     config = OrchestratorConfig()
-    assert config.escalation_revalidation_allowlist == frozenset({'task_failure', 'stranded_blocked'})
+    assert config.escalation_revalidation_allowlist == frozenset(
+        {'task_failure', 'stranded_blocked', 'milestone_gate'},
+    )
     assert isinstance(config.escalation_revalidation_allowlist, frozenset)
 
 
@@ -137,403 +145,215 @@ def _make_esc(
 
 
 # ---------------------------------------------------------------------------
-# step-3: Harness._revalidate_open_l2 — terminal-subject closure (criterion a)
+# Source C: Harness._close_moot_escalations, driven through the real
+# _run_deterministic_recon_sweep over a real EscalationQueue (task 3587).
+# The single-record judge rules live in test_escalation_moot.py and the
+# sweep's evidence gathering in test_escalation_moot_sweep.py.
 # ---------------------------------------------------------------------------
 
 
-class TestRevalidateOpenL2:
-    """step-3: _revalidate_open_l2 closes an open L2 whose subject task is
-    terminal (done/cancelled), and leaves everything else untouched."""
+def _real_queue_harness(
+    tmp_path: Path,
+    *,
+    statuses: dict[str, str] | None = None,
+    rows: dict[str, dict] | None = None,
+    marker: str | None = None,
+    config: OrchestratorConfig | None = None,
+) -> Harness:
+    h = Harness.__new__(Harness)
+    _init_harness_state_for_test(h)
+    h.config = config or OrchestratorConfig(escalation_revalidation_enabled=True)
+    known = statuses or {}
+    task_rows = rows or {}
+    h.scheduler = MagicMock()
+    h.scheduler.get_tasks = AsyncMock(return_value=[])
+    h.scheduler.get_statuses = AsyncMock(
+        side_effect=lambda ids: ({t: s for t, s in known.items() if t in ids}, None),
+    )
+    h.scheduler.get_task = AsyncMock(side_effect=lambda tid: task_rows.get(tid))
+    h.scheduler.is_actively_held = MagicMock(return_value=False)
+    h._workflow_cancel_events = {}
+    h.git_ops = MagicMock()
+    h.git_ops.find_merge_marker = AsyncMock(return_value=marker)
+    h._escalation_queue = EscalationQueue(tmp_path / 'esc')
+    h.event_store = EventStore(tmp_path / 'runs.db', 'run-test')
+    h._recon_unit_inspector = None
+    h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
+    h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
+    return h
 
-    @pytest.mark.asyncio
-    async def test_done_subject_closes_l2(self) -> None:
-        h = _make_harness()
-        esc = _make_esc(level=2, task_id='tid-done')
-        statuses = {'tid-done': 'done'}
 
-        result = await h._revalidate_open_l2(esc, statuses)
+def _file(h: Harness, esc_id: str, task_id: str, **overrides: Any) -> Escalation:
+    fields: dict[str, Any] = {
+        'id': esc_id, 'task_id': task_id, 'agent_role': 'orchestrator',
+        'severity': 'blocking', 'category': 'task_failure',
+        'summary': f'record {esc_id}', 'level': 1, **overrides,
+    }
+    record = Escalation(**fields)
+    assert h._escalation_queue is not None
+    h._escalation_queue.submit(record)
+    return record
 
-        assert result is True
-        h._escalation_queue.resolve.assert_called_once()  # type: ignore[union-attr, attr-defined]
-        args, kwargs = h._escalation_queue.resolve.call_args  # type: ignore[union-attr, attr-defined]
-        assert args[0] == esc.id
-        resolution = args[1] if len(args) > 1 else kwargs.get('resolution')
-        assert resolution and isinstance(resolution, str)
-        assert kwargs.get('dismiss') is True
-        assert kwargs.get('resolved_by') == 'harness-escalation-revalidation-sweep'
-        h.event_store.emit.assert_called_once()  # type: ignore[attr-defined]
-        emit_args, emit_kwargs = h.event_store.emit.call_args  # type: ignore[attr-defined]
-        assert emit_args[0] == EventType.escalation_resolved
-        data = emit_kwargs.get('data') or {}
-        assert data.get('escalation_id') == esc.id
-        assert data.get('subject_status') == 'done'
-        assert data.get('reason') == 'terminal-subject'
-        h.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
 
-    @pytest.mark.asyncio
-    async def test_cancelled_subject_closes_l2(self) -> None:
-        h = _make_harness()
-        esc = _make_esc(level=2, task_id='tid-cancelled')
-        statuses = {'tid-cancelled': 'cancelled'}
+def _async_mock(attr: object) -> AsyncMock:
+    assert isinstance(attr, AsyncMock)
+    return attr
 
-        result = await h._revalidate_open_l2(esc, statuses)
 
-        assert result is True
-        h._escalation_queue.resolve.assert_called_once()  # type: ignore[union-attr, attr-defined]
-        _args, kwargs = h._escalation_queue.resolve.call_args  # type: ignore[union-attr, attr-defined]
-        assert kwargs.get('dismiss') is True
-        assert kwargs.get('resolved_by') == 'harness-escalation-revalidation-sweep'
-        h.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
+def _status_of(h: Harness, esc_id: str) -> str:
+    assert h._escalation_queue is not None
+    record = h._escalation_queue.get(esc_id)
+    assert record is not None
+    return record.status
 
-    @pytest.mark.asyncio
-    async def test_blocked_subject_leaves_open(self) -> None:
-        h = _make_harness()
-        esc = _make_esc(level=2, task_id='tid-live')
-        statuses = {'tid-live': 'blocked'}
 
-        result = await h._revalidate_open_l2(esc, statuses)
+@pytest.mark.asyncio
+class TestReconSweepClosesMootEscalations:
+    async def test_an_l1_task_failure_on_a_done_subject_is_dismissed(self, tmp_path):
+        h = _real_queue_harness(tmp_path, statuses={'100': 'done'})
+        _file(h, 'esc-100-1', '100')
 
-        assert result is False
-        h._escalation_queue.resolve.assert_not_called()  # type: ignore[union-attr, attr-defined]
+        await h._run_deterministic_recon_sweep()
 
-    @pytest.mark.asyncio
-    async def test_in_progress_subject_leaves_open(self) -> None:
-        h = _make_harness()
-        esc = _make_esc(level=2, task_id='tid-live')
-        statuses = {'tid-live': 'in-progress'}
+        assert h._escalation_queue is not None
+        closed = h._escalation_queue.get('esc-100-1')
+        assert closed is not None
+        assert closed.status == 'dismissed'
+        assert closed.resolution_class == 'moot-terminal-subject'
 
-        result = await h._revalidate_open_l2(esc, statuses)
+    @pytest.mark.usefixtures('code_default_config')
+    async def test_a_milestone_gate_on_a_cancelled_carrier_closes_by_default(
+        self, tmp_path,
+    ):
+        h = _real_queue_harness(
+            tmp_path, statuses={'200': 'cancelled'}, config=OrchestratorConfig(),
+        )
+        _file(
+            h, 'esc-200-1', '200', level=2, category='milestone_gate',
+            agent_role='orchestrator-deterministic',
+        )
 
-        assert result is False
-        h._escalation_queue.resolve.assert_not_called()  # type: ignore[union-attr, attr-defined]
+        await h._run_deterministic_recon_sweep()
 
-    @pytest.mark.asyncio
-    async def test_subject_absent_from_statuses_leaves_open(self) -> None:
-        h = _make_harness()
-        esc = _make_esc(level=2, task_id='tid-unknown')
-        statuses: dict[str, str] = {}
+        assert _status_of(h, 'esc-200-1') == 'dismissed'
 
-        result = await h._revalidate_open_l2(esc, statuses)
-
-        assert result is False
-        h._escalation_queue.resolve.assert_not_called()  # type: ignore[union-attr, attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_non_l2_escalation_ignored(self) -> None:
-        h = _make_harness()
-        esc = _make_esc(level=1, task_id='tid-done')
-        statuses = {'tid-done': 'done'}
-
-        result = await h._revalidate_open_l2(esc, statuses)
-
-        assert result is False
-        h._escalation_queue.resolve.assert_not_called()  # type: ignore[union-attr, attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_disabled_by_config_kill_switch(self) -> None:
-        h = _make_harness()
-        h.config = h.config.model_copy(update={'escalation_revalidation_enabled': False})
-        esc = _make_esc(level=2, task_id='tid-done')
-        statuses = {'tid-done': 'done'}
-
-        result = await h._revalidate_open_l2(esc, statuses)
-
-        assert result is False
-        h._escalation_queue.resolve.assert_not_called()  # type: ignore[union-attr, attr-defined]
-
-    # --- task 2724: category allowlist gate + distinguishable resolution_class ---
-
-    @pytest.mark.asyncio
-    async def test_allowlisted_task_failure_category_closes(self) -> None:
-        """An allowlisted 'task_failure' category on a done subject still closes."""
-        h = _make_harness()
-        esc = _make_esc(level=2, category='task_failure', task_id='tid-done')
-        statuses = {'tid-done': 'done'}
-
-        result = await h._revalidate_open_l2(esc, statuses)
-
-        assert result is True
-        h._escalation_queue.resolve.assert_called_once()  # type: ignore[union-attr, attr-defined]
-        _args, kwargs = h._escalation_queue.resolve.call_args  # type: ignore[union-attr, attr-defined]
-        assert kwargs.get('dismiss') is True
-
-    @pytest.mark.asyncio
-    async def test_allowlisted_stranded_blocked_category_closes(self) -> None:
-        """An allowlisted 'stranded_blocked' category on a done subject still closes."""
-        h = _make_harness()
-        esc = _make_esc(level=2, category='stranded_blocked', task_id='tid-done')
-        statuses = {'tid-done': 'done'}
-
-        result = await h._revalidate_open_l2(esc, statuses)
-
-        assert result is True
-        h._escalation_queue.resolve.assert_called_once()  # type: ignore[union-attr, attr-defined]
-        _args, kwargs = h._escalation_queue.resolve.call_args  # type: ignore[union-attr, attr-defined]
-        assert kwargs.get('dismiss') is True
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('category', [
-        'design_concern', 'infra_issue', 'risk_identified', 'dependency_discovered',
-    ])
-    async def test_non_allowlisted_category_not_closed(self, category: str) -> None:
-        """A terminal (done) subject NO LONGER moots a non-allowlisted category —
-        the escalation stays open for a human (task 2724 core behavior). Proves
-        task-done alone is no longer sufficient to auto-close, and that
-        infra_issue in particular is deliberately excluded."""
-        h = _make_harness()
-        esc = _make_esc(level=2, category=category, task_id='tid-done')
-        statuses = {'tid-done': 'done'}
-
-        result = await h._revalidate_open_l2(esc, statuses)
-
-        assert result is False
-        h._escalation_queue.resolve.assert_not_called()  # type: ignore[union-attr, attr-defined]
-        h.event_store.emit.assert_not_called()  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_close_stamps_moot_terminal_subject_resolution_class(self) -> None:
-        """An allowlisted terminal-subject close stamps the DISTINCT
-        resolution_class='moot-terminal-subject' (NOT 'benign'), and mirrors
-        category + resolution_class into the escalation_resolved event so the
-        swept record stays auditable (task 2724)."""
-        h = _make_harness()
-        esc = _make_esc(level=2, category='task_failure', task_id='tid-done')
-        statuses = {'tid-done': 'done'}
-
-        result = await h._revalidate_open_l2(esc, statuses)
-
-        assert result is True
-        _args, kwargs = h._escalation_queue.resolve.call_args  # type: ignore[union-attr, attr-defined]
-        assert kwargs.get('resolution_class') == 'moot-terminal-subject'
-        assert kwargs.get('resolution_class') != 'benign'
-        # audit fields mirrored to the escalation_resolved event
-        _emit_args, emit_kwargs = h.event_store.emit.call_args  # type: ignore[attr-defined]
-        data = emit_kwargs.get('data') or {}
-        assert data.get('category') == 'task_failure'
-        assert data.get('resolution_class') == 'moot-terminal-subject'
-        assert data.get('reason') == 'terminal-subject'
-
-    @pytest.mark.asyncio
-    async def test_allowlist_reload_changes_gate(self) -> None:
-        """The allowlist drives the gate at RUNTIME: an infra_issue escalation on
-        a done subject is withheld under the default allowlist, then closes after
-        a reload widens the allowlist to include 'infra_issue' — proving the
-        green-tier knob is live, not baked in (task 2724)."""
-        h = _make_harness()
-        esc = _make_esc(level=2, category='infra_issue', task_id='tid-done')
-        statuses = {'tid-done': 'done'}
-
-        # Before: infra_issue is NOT in the default allowlist -> not closed.
-        result_before = await h._revalidate_open_l2(esc, statuses)
-        assert result_before is False
-        h._escalation_queue.resolve.assert_not_called()  # type: ignore[union-attr, attr-defined]
-
-        # After: widen the allowlist to include infra_issue -> now closes.
-        h.config = h.config.model_copy(update={
-            'escalation_revalidation_allowlist': frozenset(
-                {'task_failure', 'stranded_blocked', 'infra_issue'}
+    async def test_the_esc_3713_co_parent_orphan_is_closed(self, tmp_path):
+        h = _real_queue_harness(tmp_path, statuses={'3713': 'in-progress'})
+        _file(h, 'esc-3713-9', '3713', category='design_concern')
+        for esc_id, cause in [('esc-3713-10', 'cause one'), ('esc-3713-12', 'cause two')]:
+            _file(
+                h, esc_id, '3713', level=2, category='design_concern',
+                members=['esc-3713-9'], root_cause=cause,
             )
+        assert h._escalation_queue is not None
+        h._escalation_queue.resolve(
+            'esc-3713-10', 'fixed', dismiss=True, resolution_class='benign',
+        )
+
+        await h._run_deterministic_recon_sweep()
+
+        assert _status_of(h, 'esc-3713-12') == 'dismissed'
+
+    async def test_an_l2_on_a_landed_branch_with_no_workflow_closes(self, tmp_path):
+        h = _real_queue_harness(
+            tmp_path, statuses={'300': 'in-progress'}, marker='abc123',
+        )
+        _file(h, 'esc-300-1', '300', level=2)
+
+        await h._run_deterministic_recon_sweep()
+
+        assert _status_of(h, 'esc-300-1') == 'dismissed'
+        _async_mock(h.git_ops.find_merge_marker).assert_awaited_once_with(
+            f'{h.config.git.branch_prefix}300',
+        )
+
+    async def test_a_cluster_with_a_member_on_a_live_task_keeps_every_hold(
+        self, tmp_path,
+    ):
+        h = _real_queue_harness(tmp_path, statuses={'T1': 'done', 'T2': 'in-progress'})
+        _file(h, 'esc-T1-1', 'T1')
+        _file(h, 'esc-T2-1', 'T2')
+        _file(
+            h, 'esc-T1-2', 'T1', level=2, members=['esc-T1-1', 'esc-T2-1'],
+            root_cause='one cause',
+        )
+
+        await h._run_deterministic_recon_sweep()
+
+        assert [_status_of(h, i) for i in ('esc-T1-2', 'esc-T1-1', 'esc-T2-1')] == [
+            'pending', 'pending', 'pending',
+        ]
+        assert h._escalation_queue is not None
+        flagged = h._escalation_queue.get('esc-T1-2')
+        assert flagged is not None
+        assert [a['agent_role'] for a in flagged.amendments] == [
+            'harness-escalation-revalidation-sweep',
+        ]
+
+
+@pytest.mark.asyncio
+class TestReconSweepSourceCWiring:
+    async def test_source_b_skips_a_closed_record_and_sees_an_open_one(self, tmp_path):
+        rows = {
+            'tid-done': {'id': 'tid-done', 'status': 'done', 'metadata': {}},
+            'tid-live': {'id': 'tid-live', 'status': 'in-progress', 'metadata': {}},
+        }
+        h = _real_queue_harness(
+            tmp_path, statuses={'tid-done': 'done', 'tid-live': 'in-progress'}, rows=rows,
+        )
+        _file(h, 'esc-tid-done-1', 'tid-done')
+        _file(h, 'esc-tid-live-1', 'tid-live', category='infra_issue')
+
+        await h._run_deterministic_recon_sweep()
+
+        spy = _async_mock(h._revalidate_open_deterministic_escalation)
+        assert [call.args[0].id for call in spy.await_args_list] == ['esc-tid-live-1']
+
+    async def test_an_allowlist_reload_takes_effect_on_the_next_pass(self, tmp_path):
+        h = _real_queue_harness(
+            tmp_path, statuses={'100': 'done'},
+            config=OrchestratorConfig(
+                escalation_revalidation_enabled=True,
+                escalation_revalidation_allowlist=frozenset({'task_failure'}),
+            ),
+        )
+        _file(h, 'esc-100-1', '100', category='design_concern')
+
+        await h._run_deterministic_recon_sweep()
+        assert _status_of(h, 'esc-100-1') == 'pending'
+
+        h.config = h.config.model_copy(update={
+            'escalation_revalidation_allowlist': frozenset({'task_failure', 'design_concern'}),
         })
-        result_after = await h._revalidate_open_l2(esc, statuses)
-        assert result_after is True
-        h._escalation_queue.resolve.assert_called_once()  # type: ignore[union-attr, attr-defined]
+        await h._run_deterministic_recon_sweep()
 
+        assert _status_of(h, 'esc-100-1') == 'dismissed'
 
-# ---------------------------------------------------------------------------
-# step-5: _run_deterministic_recon_sweep — Source-C wiring
-# ---------------------------------------------------------------------------
-
-
-class TestReconSweepSourceC:
-    """step-5: _run_deterministic_recon_sweep's new Source-C wiring — a batch
-    get_statuses read over pending L2s feeds _revalidate_open_l2 per pending
-    escalation, and Source B is skipped for whichever escalation Source C
-    just closed."""
-
-    @pytest.mark.asyncio
-    async def test_closed_l2_skips_source_b(self) -> None:
-        h = _make_harness()
-        esc = _make_esc(level=2, task_id='tid-done', esc_id='esc-l2-done')
-        h.scheduler.get_tasks = AsyncMock(return_value=[])  # type: ignore[method-assign]
-        h.scheduler.get_statuses = AsyncMock(  # type: ignore[method-assign]
-            return_value=({esc.task_id: 'done'}, None)
+    async def test_the_kill_switch_closes_nothing_and_reads_no_statuses(self, tmp_path):
+        h = _real_queue_harness(
+            tmp_path, statuses={'100': 'done'},
+            rows={'100': {'id': '100', 'status': 'done', 'metadata': {}}},
+            config=OrchestratorConfig(escalation_revalidation_enabled=False),
         )
-        h._escalation_queue.get_pending = MagicMock(return_value=[esc])  # type: ignore[union-attr]
-        h._escalation_queue.get_by_task = MagicMock(return_value=[])  # type: ignore[union-attr]
-        h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
-        h._revalidate_open_l2 = AsyncMock(return_value=True)  # type: ignore[method-assign]
-        h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
+        _file(h, 'esc-100-1', '100')
 
         await h._run_deterministic_recon_sweep()
 
-        h.scheduler.get_statuses.assert_awaited_once_with([esc.task_id])  # type: ignore[attr-defined]
-        h._revalidate_open_l2.assert_awaited_once_with(esc, {esc.task_id: 'done'})
-        h._revalidate_open_deterministic_escalation.assert_not_awaited()
+        assert _status_of(h, 'esc-100-1') == 'pending'
+        _async_mock(h.scheduler.get_statuses).assert_not_awaited()
+        _async_mock(h._revalidate_open_deterministic_escalation).assert_awaited_once()
 
-    @pytest.mark.asyncio
-    async def test_open_l2_falls_through_to_source_b(self) -> None:
-        h = _make_harness()
-        esc = _make_esc(
-            level=2, category='infra_issue', agent_role='orchestrator-deterministic',
-            task_id='tid-live', esc_id='esc-l2-live',
+    async def test_a_raising_sweep_does_not_abort_the_pass(self, tmp_path):
+        h = _real_queue_harness(
+            tmp_path, rows={'100': {'id': '100', 'status': 'in-progress', 'metadata': {}}},
         )
-        task = {
-            'id': 'tid-live', 'status': 'in-progress',
-            'metadata': {'task_kind': 'deterministic'},
-        }
-        h.scheduler.get_tasks = AsyncMock(return_value=[])  # type: ignore[method-assign]
-        h.scheduler.get_task = AsyncMock(return_value=task)  # type: ignore[method-assign]
-        h.scheduler.get_statuses = AsyncMock(  # type: ignore[method-assign]
-            return_value=({esc.task_id: 'in-progress'}, None)
-        )
-        h._escalation_queue.get_pending = MagicMock(return_value=[esc])  # type: ignore[union-attr]
-        h._escalation_queue.get_by_task = MagicMock(return_value=[])  # type: ignore[union-attr]
-        h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
-        h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
-        h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
+        h.scheduler.get_statuses = AsyncMock(side_effect=RuntimeError('scheduler down'))
+        _file(h, 'esc-100-1', '100', category='infra_issue')
 
         await h._run_deterministic_recon_sweep()
 
-        h._revalidate_open_l2.assert_awaited_once_with(esc, {esc.task_id: 'in-progress'})
-        h._revalidate_open_deterministic_escalation.assert_awaited_once_with(
-            esc, task, task['metadata']
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_statuses_error_degrades_to_empty_and_source_b_still_runs(self) -> None:
-        """DEFENSIVE: get_statuses raising must not abort the pass — statuses
-        degrades to {} and Source B still runs.  This is the property that
-        keeps the existing 2074 suite green (its bare MagicMock scheduler has
-        no get_statuses configured, so the real call raises TypeError)."""
-        h = _make_harness()
-        esc = _make_esc(
-            level=2, category='infra_issue', agent_role='orchestrator-deterministic',
-            task_id='tid-live', esc_id='esc-l2-live',
-        )
-        task = {
-            'id': 'tid-live', 'status': 'in-progress',
-            'metadata': {'task_kind': 'deterministic'},
-        }
-        h.scheduler.get_tasks = AsyncMock(return_value=[])  # type: ignore[method-assign]
-        h.scheduler.get_task = AsyncMock(return_value=task)  # type: ignore[method-assign]
-        h.scheduler.get_statuses = AsyncMock(side_effect=RuntimeError('boom'))  # type: ignore[method-assign]
-        h._escalation_queue.get_pending = MagicMock(return_value=[esc])  # type: ignore[union-attr]
-        h._escalation_queue.get_by_task = MagicMock(return_value=[])  # type: ignore[union-attr]
-        h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
-        h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
-        h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
-
-        await h._run_deterministic_recon_sweep()  # must not raise
-
-        h._revalidate_open_l2.assert_awaited_once_with(esc, {})
-        h._revalidate_open_deterministic_escalation.assert_awaited_once_with(
-            esc, task, task['metadata']
-        )
-
-    @pytest.mark.asyncio
-    async def test_real_revalidate_open_l2_closes_via_sweep_end_to_end(self) -> None:
-        """Integration: drive the REAL (unmocked) _revalidate_open_l2 through
-        _run_deterministic_recon_sweep, proving the batch get_statuses result
-        actually reaches queue.resolve(dismiss=True) end-to-end — not just
-        that the wiring calls a mocked stand-in with the right arguments."""
-        h = _make_harness()
-        esc = _make_esc(
-            level=2, category='task_failure', task_id='tid-done-e2e',
-            esc_id='esc-l2-done-e2e',
-        )
-        h.scheduler.get_tasks = AsyncMock(return_value=[])  # type: ignore[method-assign]
-        h.scheduler.get_statuses = AsyncMock(  # type: ignore[method-assign]
-            return_value=({esc.task_id: 'done'}, None)
-        )
-        h._escalation_queue.get_pending = MagicMock(return_value=[esc])  # type: ignore[union-attr]
-        h._escalation_queue.get_by_task = MagicMock(return_value=[])  # type: ignore[union-attr]
-        h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
-        h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
-        # _revalidate_open_l2 is deliberately LEFT REAL (not mocked) here.
-
-        await h._run_deterministic_recon_sweep()
-
-        h.scheduler.get_statuses.assert_awaited_once_with([esc.task_id])  # type: ignore[attr-defined]
-        h._escalation_queue.resolve.assert_called_once()  # type: ignore[union-attr, attr-defined]
-        args, kwargs = h._escalation_queue.resolve.call_args  # type: ignore[union-attr, attr-defined]
-        assert args[0] == esc.id
-        assert kwargs.get('dismiss') is True
-        assert kwargs.get('resolved_by') == 'harness-escalation-revalidation-sweep'
-        h._revalidate_open_deterministic_escalation.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_disabled_by_config_skips_get_statuses_source_b_still_runs(self) -> None:
-        """Sweep-level kill-switch: with escalation_revalidation_enabled=False,
-        the batch scheduler.get_statuses() call must be skipped entirely
-        (guarded by `if self.config.escalation_revalidation_enabled and
-        l2_ids`), and Source B must still run exactly as before."""
-        h = _make_harness()
-        h.config = h.config.model_copy(update={'escalation_revalidation_enabled': False})
-        esc = _make_esc(
-            level=2, category='infra_issue', agent_role='orchestrator-deterministic',
-            task_id='tid-live', esc_id='esc-l2-live',
-        )
-        task = {
-            'id': 'tid-live', 'status': 'in-progress',
-            'metadata': {'task_kind': 'deterministic'},
-        }
-        h.scheduler.get_tasks = AsyncMock(return_value=[])  # type: ignore[method-assign]
-        h.scheduler.get_task = AsyncMock(return_value=task)  # type: ignore[method-assign]
-        h.scheduler.get_statuses = AsyncMock(  # type: ignore[method-assign]
-            return_value=({esc.task_id: 'done'}, None)
-        )
-        h._escalation_queue.get_pending = MagicMock(return_value=[esc])  # type: ignore[union-attr]
-        h._escalation_queue.get_by_task = MagicMock(return_value=[])  # type: ignore[union-attr]
-        h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
-        h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
-        h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
-
-        await h._run_deterministic_recon_sweep()
-
-        h.scheduler.get_statuses.assert_not_awaited()  # type: ignore[attr-defined]
-        h._revalidate_open_l2.assert_awaited_once_with(esc, {})
-        h._revalidate_open_deterministic_escalation.assert_awaited_once_with(
-            esc, task, task['metadata']
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_statuses_resolver_error_logs_and_degrades_to_empty(
-        self, caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """get_statuses never raises on failure — it returns ({}, exception)
-        — so the bare except branch alone can't distinguish a genuine no-op
-        pass (no L2 subjects are terminal) from a swallowed transient
-        resolver failure.  Source C must log when the tuple's error
-        component is non-None, even though statuses degrades to {} either
-        way, and Source B must still run unaffected."""
-        h = _make_harness()
-        esc = _make_esc(
-            level=2, category='infra_issue', agent_role='orchestrator-deterministic',
-            task_id='tid-live', esc_id='esc-l2-live',
-        )
-        task = {
-            'id': 'tid-live', 'status': 'in-progress',
-            'metadata': {'task_kind': 'deterministic'},
-        }
-        h.scheduler.get_tasks = AsyncMock(return_value=[])  # type: ignore[method-assign]
-        h.scheduler.get_task = AsyncMock(return_value=task)  # type: ignore[method-assign]
-        h.scheduler.get_statuses = AsyncMock(  # type: ignore[method-assign]
-            return_value=({}, OSError('transient'))
-        )
-        h._escalation_queue.get_pending = MagicMock(return_value=[esc])  # type: ignore[union-attr]
-        h._escalation_queue.get_by_task = MagicMock(return_value=[])  # type: ignore[union-attr]
-        h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
-        h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
-        h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
-
-        with caplog.at_level(logging.INFO):
-            await h._run_deterministic_recon_sweep()  # must not raise
-
-        assert 'resolver error' in caplog.text
-        h._revalidate_open_l2.assert_awaited_once_with(esc, {})
-        h._revalidate_open_deterministic_escalation.assert_awaited_once_with(
-            esc, task, task['metadata']
-        )
+        assert _status_of(h, 'esc-100-1') == 'pending'
+        _async_mock(h._revalidate_open_deterministic_escalation).assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -699,48 +519,109 @@ class TestCloseSupersededMainSweepEscalations:
 # ---------------------------------------------------------------------------
 
 
-def _make_main_tip_harness(*, main_sha: str) -> Harness:
-    """Build a minimal bare Harness for main-tip-sweep self-heal wiring tests."""
+def _make_main_tip_harness(
+    *,
+    main_sha: str,
+    config: OrchestratorConfig | None = None,
+    git_ops: MagicMock | None = None,
+    queue: MagicMock | None = None,
+    cold_control: MainSweepColdControl | None = None,
+) -> Harness:
+    """Build a minimal bare Harness for main-tip-sweep self-heal wiring tests.
+
+    A *git_ops* or *queue* passed in replaces the default mock whole, so it
+    must answer every call the exercised path makes (``get_main_sha`` included).
+    """
     h = Harness.__new__(Harness)
     _init_harness_state_for_test(h)
-    h.config = OrchestratorConfig()
-    h.git_ops = MagicMock()
-    h.git_ops.get_main_sha = AsyncMock(return_value=main_sha)
-    h._escalation_queue = MagicMock()
-    h._escalation_queue.make_id = MagicMock(return_value='esc-sweep-1')
-    h._escalation_queue.has_open_l1 = MagicMock(return_value=False)
+    h.config = config if config is not None else OrchestratorConfig()
+    if git_ops is None:
+        git_ops = MagicMock()
+        git_ops.get_main_sha = AsyncMock(return_value=main_sha)
+    h.git_ops = git_ops
+    if queue is None:
+        queue = MagicMock()
+        queue.make_id = MagicMock(return_value='esc-sweep-1')
+        queue.has_open_l1 = MagicMock(return_value=False)
+    h._escalation_queue = queue
     # Distinct from main_sha so the SHA-dedup gate does not short-circuit
     # before verify.run_main_tip_sweep is even called.
     h._last_swept_main_sha = 'stale-' + main_sha[:6]
     h._run_store = None
-    h._main_sweep_cold_control = None
+    h._main_sweep_cold_control = cold_control
     h.event_store = None
     return h
 
 
+_FROZEN_NOW = datetime(2026, 10, 9, tzinfo=UTC)
+
+
+def _cold_control_choosing(mode: SweepSeedMode) -> MainSweepColdControl:
+    """A ledger-less cold control, its clock frozen at ``_FROZEN_NOW``, whose
+    next ``seed_mode()`` is *mode*: a cold verdict recorded at that instant
+    keeps it WARM, no history makes it COLD."""
+    control = MainSweepColdControl(None, 'dark_factory', clock=lambda: _FROZEN_NOW)
+    if mode is SweepSeedMode.WARM:
+        control.record_verdict(SweepSeedMode.COLD, 'a' * 40)
+    return control
+
+
 class TestMainTipSweepSelfHealWiring:
-    """step-9: _run_main_tip_sweep invokes the self-heal ONLY on a real PASS."""
+    """step-9: _run_main_tip_sweep invokes the self-heal ONLY on a real PASS,
+    of either seed mode: a warm (CoW-seeded) pass is accepted close evidence
+    (Leo ruling 2026-10-09, esc-5812-4 option C; task 6574)."""
 
     @pytest.mark.asyncio
-    async def test_pass_invokes_self_heal_with_clean_sha(self) -> None:
+    @pytest.mark.parametrize(
+        'mode', [SweepSeedMode.WARM, SweepSeedMode.COLD], ids=['warm', 'cold'],
+    )
+    async def test_pass_closes_superseded_escalation_in_either_seed_mode(
+        self, mode: SweepSeedMode,
+    ) -> None:
         from orchestrator import verify as verify_module
 
         clean_sha = 'c' * 40
-        h = _make_main_tip_harness(main_sha=clean_sha)
-        h._close_superseded_main_sweep_escalations = AsyncMock()  # type: ignore[method-assign]
+        # The PASS path reads only get_main_sha and is_ancestor from git_ops,
+        # and only get_pending and resolve from the queue.
+        git_ops = MagicMock()
+        git_ops.get_main_sha = AsyncMock(return_value=clean_sha)
+        git_ops.is_ancestor = AsyncMock(return_value=True)
+        esc = _make_esc(
+            level=1, category='infra_issue', agent_role='orchestrator-main-sweep',
+            task_id='main-sweep-deadbeef1234', esc_id='esc-main-sweep-superseded',
+        )
+        queue = MagicMock()
+        queue.get_pending.return_value = [esc]
+        h = _make_main_tip_harness(
+            main_sha=clean_sha,
+            # kwargs pin (task 4481): both fields decide whether the close
+            # runs and which seed mode the control picks
+            config=OrchestratorConfig(
+                escalation_revalidation_enabled=True,
+                main_tip_sweep_cold_interval_secs=86400.0,
+            ),
+            git_ops=git_ops,
+            queue=queue,
+            cold_control=_cold_control_choosing(mode),
+        )
         passing = VerifyResult(
             passed=True, test_output='', lint_output='', type_output='',
             summary='all checks passed',
         )
+        sweep = AsyncMock(return_value=(clean_sha, passing))
 
-        with patch.object(
-            verify_module, 'run_main_tip_sweep',
-            new=AsyncMock(return_value=(clean_sha, passing)),
-        ):
+        with patch.object(verify_module, 'run_main_tip_sweep', new=sweep):
             await h._run_main_tip_sweep()
 
-        h._close_superseded_main_sweep_escalations.assert_awaited_once_with(clean_sha)  # type: ignore[attr-defined]
-        h._escalation_queue.submit.assert_not_called()  # type: ignore[union-attr, attr-defined]
+        assert sweep.call_args.kwargs['seed_mode'] is mode
+        git_ops.is_ancestor.assert_awaited_once_with('deadbeef1234', clean_sha)
+        queue.resolve.assert_called_once()
+        args, kwargs = queue.resolve.call_args
+        assert args[0] == esc.id
+        assert kwargs.get('dismiss') is True
+        assert kwargs.get('resolved_by') == 'harness-main-tip-sweep-selfheal'
+        assert kwargs.get('resolution_class') == 'benign'
+        queue.submit.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_fail_does_not_invoke_self_heal(self) -> None:

@@ -16,15 +16,20 @@ import pytest
 class TestPublicApiSurface:
     def test_public_api_names_resolve(self):
         from cockpit.backends import (
+            ROUTED_KINDS,
+            BackendRouter,
             CommandResult,
             CommandRunner,
             DisplayTarget,
             FakeBackend,
             FocusArrangeBackend,
             FocusResult,
+            T3Backend,
             TmuxBackend,
+            UnsupportedKindBackend,
             WmBackend,
             Zone,
+            is_routed_kind,
             run_command,
         )
 
@@ -38,6 +43,11 @@ class TestPublicApiSurface:
         assert WmBackend is not None
         assert TmuxBackend is not None
         assert FakeBackend is not None
+        assert T3Backend is not None
+        assert BackendRouter is not None
+        assert UnsupportedKindBackend is not None
+        assert callable(is_routed_kind)
+        assert isinstance(ROUTED_KINDS, frozenset)
 
     def test_dunder_all_lists_the_public_surface(self):
         import cockpit.backends as backends_pkg
@@ -53,17 +63,31 @@ class TestPublicApiSurface:
             'WmBackend',
             'TmuxBackend',
             'FakeBackend',
+            'T3Backend',
+            'BackendRouter',
+            'UnsupportedKindBackend',
+            'is_routed_kind',
+            'ROUTED_KINDS',
         }
 
 
 class TestWaylandReadiness:
-    def test_all_three_backends_satisfy_the_protocol(self):
+    def test_every_backend_satisfies_the_protocol(self):
         """A future kdotool/KWin backend only needs to implement the Protocol — no cockpit change."""
-        from cockpit.backends import FakeBackend, FocusArrangeBackend, TmuxBackend, WmBackend
+        from cockpit.backends import (
+            FakeBackend,
+            FocusArrangeBackend,
+            T3Backend,
+            TmuxBackend,
+            UnsupportedKindBackend,
+            WmBackend,
+        )
 
         assert isinstance(WmBackend(), FocusArrangeBackend)
         assert isinstance(TmuxBackend(), FocusArrangeBackend)
         assert isinstance(FakeBackend(), FocusArrangeBackend)
+        assert isinstance(T3Backend(), FocusArrangeBackend)
+        assert isinstance(UnsupportedKindBackend(), FocusArrangeBackend)
 
 
 class TestCrossBackendGoneInvariant:

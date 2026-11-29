@@ -13,14 +13,15 @@ always loses to an existing ``config.prices`` entry).
 
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 
+from orchestrator.agents.token_pricing import price_fields
 from orchestrator.config import default_price_table
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.shadow_types import CostBasis
 
-from .metrics import CANDIDATE_ROLES, RoleUnderTest
+from .metrics import CANDIDATE_ROLES, EndpointKind, RoleUnderTest
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ class EvalConfig:
     role: RoleUnderTest = RoleUnderTest.IMPLEMENTER
     max_budget_usd: float = 20.0
     env_overrides: dict[str, str] = field(default_factory=dict)
+    endpoint_kind: EndpointKind = EndpointKind.NATIVE_ANTHROPIC
     # The implementer brief variant this candidate runs under; becomes the
     # cell's OrchestratorConfig.implementer_brief_variant (task 5385).
     harness_variant: ImplementerBriefVariant = ImplementerBriefVariant.WHOLE_PLAN
@@ -112,7 +114,7 @@ def _vllm_config(
         env.update(extra_env)
     return EvalConfig(
         name=name, backend='claude', model='sonnet', effort=effort,
-        env_overrides=env,
+        env_overrides=env, endpoint_kind=EndpointKind.SELF_HOSTED_VLLM,
         image=image, gpu_type=gpu_type, gpu_count=gpu_count,
         container_disk_gb=container_disk_gb,
     )
@@ -446,7 +448,11 @@ ALL_FINAL_CONFIG_NAMES = [c.name for c in FINAL_RUN_CONFIGS]
 # downstream role is FROZEN (decision 8: noise isolation + token savings). Per
 # the OFAT methodology, each candidate varies exactly one role — here, the
 # architect. These are the substrate the downstream μ OFAT/matrix driver
-# consumes to score the architect role.
+# consumes to score the architect role. Cost: ofat_candidates() takes this list
+# wholesale and cli.py::_run_matrix_driver crosses it with every implementer
+# incumbent (matrix_pairs), so EVERY entry adds one live architect invocation
+# per OFAT fixture/trial cell and one end-to-end pair per implementer incumbent
+# to every default matrix run, not only when named.
 ARCHITECT_EVAL_CONFIGS = [
     EvalConfig('architect-opus-high', 'claude', 'opus', 'high', role=RoleUnderTest.ARCHITECT),
     EvalConfig('architect-opus-max', 'claude', 'opus', 'max', role=RoleUnderTest.ARCHITECT),
@@ -466,17 +472,31 @@ ARCHITECT_EVAL_CONFIGS = [
     # eval-revival ρ: effort-matched to architect-opus-max above — only the
     # model axis varies. Config-only: run_ofat_stage's architect branch
     # (evals/runner.py, task 2478) already dispatches any role='architect'
-    # candidate, and get_config_by_name already searches this list. Cost note:
-    # ARCHITECT_EVAL_CONFIGS is consumed wholesale by ofat_candidates(), so
-    # this is a 5th architect candidate screened by EVERY OFAT run (not just
-    # fable-trial-v2 δ's stage-2 screen) — one extra live architect invocation
-    # per fixture/trial cell for any campaign that pulls the full candidate set.
+    # candidate, and get_config_by_name already searches this list.
     EvalConfig('architect-fable-max', 'claude', 'claude-fable-5', 'max', role=RoleUnderTest.ARCHITECT),
+    # Fable 5.2 arms (task 10488). Separate names from the claude-fable-5 arms
+    # above, whose stored results are keyed by name.
+    EvalConfig('architect-fable52-high', 'claude', 'claude-fable-5-2', 'high', role=RoleUnderTest.ARCHITECT),
+    EvalConfig('architect-fable52-max', 'claude', 'claude-fable-5-2', 'max', role=RoleUnderTest.ARCHITECT),
+]
+
+
+# ===== Named-only native implementer candidates (task 11726) =====
+# Native-cloud implementer arms resolved only by name, e.g. from
+# shadow_eval.candidates. Kept out of EVAL_CONFIGS so they join no default
+# `eval --matrix` run and _cloud_implementer_incumbents never counts the opus
+# control, which is production's implementer (opus at xhigh) run as an
+# ordinary shadow cell, as an OFAT incumbent. Fable 5.2 stays out of production
+# routing; the cell admits it (evals/runner.py::_admitted_claude_role_models).
+NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS = [
+    EvalConfig('implementer-fable52-high', 'claude', 'claude-fable-5-2', 'high', role=RoleUnderTest.IMPLEMENTER),
+    EvalConfig('implementer-fable52-medium', 'claude', 'claude-fable-5-2', 'medium', role=RoleUnderTest.IMPLEMENTER),
+    EvalConfig('implementer-opus-xhigh-control', 'claude', 'opus', 'xhigh', role=RoleUnderTest.IMPLEMENTER),
 ]
 
 
 def get_config_by_name(name: str) -> EvalConfig | None:
-    """Look up an eval config by name (implementer, architect, OR ν/ξ candidates).
+    """Look up an eval config by name (implementer, architect, named native implementer candidates, OR ν/ξ candidates).
 
     ν's ``claude_endpoint_candidates()``, ξ's ``codex_pi_candidates()``,
     ω's ``zcode_candidates()`` and ``mimo_code_candidates()`` bundles are searched LAST, and built only when no static config matched:
@@ -524,19 +544,26 @@ def get_config_by_name(name: str) -> EvalConfig | None:
     return replace(base, name=name, harness_variant=variant)
 
 
+def registered_configs() -> Iterator[EvalConfig]:
+    """Every config ``get_config_by_name`` resolves by name, static families first.
+
+    A generator, so a candidate family is built only once the families before
+    it are exhausted: a lookup that stops at a static config never builds a ν
+    bundle or logs its missing-credential WARNING. Judge candidates are not
+    among these; ``get_config_by_name`` explains why.
+    """
+    yield from EVAL_CONFIGS
+    yield from FINAL_RUN_CONFIGS
+    yield from ARCHITECT_EVAL_CONFIGS
+    yield from NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS
+    yield from claude_endpoint_candidates()
+    yield from codex_pi_candidates()
+    yield from zcode_candidates()
+    yield from mimo_code_candidates()
+
+
 def _find_registered(name: str) -> EvalConfig | None:
-    families: tuple[Callable[[], list[EvalConfig]], ...] = (
-        lambda: [*EVAL_CONFIGS, *FINAL_RUN_CONFIGS, *ARCHITECT_EVAL_CONFIGS],
-        claude_endpoint_candidates,
-        codex_pi_candidates,
-        zcode_candidates,
-        mimo_code_candidates,
-    )
-    for build_family in families:
-        for cfg in build_family():
-            if cfg.name == name:
-                return cfg
-    return None
+    return next((cfg for cfg in registered_configs() if cfg.name == name), None)
 
 
 # ===== μ OFAT→matrix→confirm driver substrate (eval-revival μ / C4) =====
@@ -699,7 +726,7 @@ MIMO_AUTH_TOKEN_ENV = 'MIMO_API_KEY'
 MINIMAX_MODEL = 'MiniMax-M3.1-Flash'
 GLM_MODEL = 'glm-5.3'
 GLM_FLASH_MODEL = 'glm-5.3-flash'
-DEEPSEEK_MODEL = 'deepseek-v4'
+DEEPSEEK_MODEL = 'deepseek-flash'
 KIMI_MODEL = 'kimi-latest'
 MIMO_PRO_MODEL = 'mimo-v2.6-pro'
 MIMO_FLASH_MODEL = 'mimo-v2.6-flash'
@@ -751,6 +778,7 @@ def _claude_endpoint_config(
             'ANTHROPIC_BASE_URL': base_url,
             'ANTHROPIC_AUTH_TOKEN': auth_token,
         },
+        endpoint_kind=EndpointKind.VENDOR_CLOUD,
     )
 
 
@@ -771,7 +799,7 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
     """Incumbents (native cloud Opus/Sonnet) + the non-incumbent endpoint bundles.
 
     Each non-incumbent bundle is a (harness, model) candidate — Claude Code
-    driving MiniMax M3.1 Flash / GLM-5.3 / GLM-5.3-Flash / DeepSeek V4 / Kimi /
+    driving MiniMax M3.1 Flash / GLM-5.3 / GLM-5.3-Flash / DeepSeek V4.1 Flash / Kimi /
     MiMo V2.6 Pro / MiMo V2.6 Flash via their official Anthropic-format
     endpoint (PRD C5). ADDITIVE to
     :func:`ofat_candidates`:
@@ -796,8 +824,11 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
             'glm-5.3-flash-endpoint', GLM_FLASH_MODEL,
             base_url=GLM_BASE_URL, auth_token_env=GLM_AUTH_TOKEN_ENV,
         ),
+        # DEEPSEEK_MODEL is a floating alias (DeepSeek-V4.1-Flash-1017 on
+        # 2026-11-28), so the name pins the version and the cell's
+        # served_model detects a move (PRD decision 12).
         _claude_endpoint_config(
-            'deepseek-v4-endpoint', DEEPSEEK_MODEL,
+            'deepseek-v4.1-flash-endpoint', DEEPSEEK_MODEL,
             base_url=DEEPSEEK_BASE_URL, auth_token_env=DEEPSEEK_AUTH_TOKEN_ENV,
         ),
         _claude_endpoint_config(
@@ -811,16 +842,26 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
 
 @dataclass(frozen=True)
 class CandidateEndpointPrice:
-    """One candidate model's list rates (USD per 1M tokens) and how it is billed."""
+    """One candidate model's list rates (USD per 1M tokens) and how it is billed.
+
+    A None cache rate means the provider published none; resolve_cost_usd then
+    labels a cell carrying those tokens 'price_table_no_cache_rate'.
+    """
 
     input_per_1m: float
     output_per_1m: float
     cost_basis: CostBasis
+    cached_input_per_1m: float | None = None
+    cache_write_per_1m: float | None = None
 
     @property
     def imputed(self) -> bool:
         """The dollar figure is modelled, not measured: see CostBasis.imputes_dollars."""
         return self.cost_basis.imputes_dollars
+
+    def rates(self) -> dict[str, float]:
+        """The PriceEntry-shaped rates, omitting every unset cache rate."""
+        return price_fields(self)
 
 
 # List rates from the 2026-09-10 live market check (task 5384). Keyed EXACTLY
@@ -832,11 +873,25 @@ CANDIDATE_ENDPOINT_PRICES: dict[str, CandidateEndpointPrice] = {
     # MiniMax's native list rate from the 2026-11-01 frontier check (task
     # 8086), no long-context surcharge.
     MINIMAX_MODEL: CandidateEndpointPrice(0.15, 0.60, CostBasis.METERED),
-    GLM_MODEL: CandidateEndpointPrice(1.40, 4.40, CostBasis.SUBSCRIPTION),
+    # GLM cache rates from https://docs.z.ai/guides/overview/pricing, retrieved
+    # 2026-11-15: cached input $0.26 / $0.03 per 1M, cache storage limited-time
+    # free. No cache-write price is listed, so writes bill at the input rate.
+    GLM_MODEL: CandidateEndpointPrice(
+        1.40, 4.40, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.26, cache_write_per_1m=1.40,
+    ),
     # LIST price. The 50% promo (0.075/0.25) expired 2026-09-09 24:00 UTC+8;
     # aggregator pages still quote it.
-    GLM_FLASH_MODEL: CandidateEndpointPrice(0.15, 0.50, CostBasis.SUBSCRIPTION),
-    DEEPSEEK_MODEL: CandidateEndpointPrice(0.28, 0.42, CostBasis.METERED),
+    GLM_FLASH_MODEL: CandidateEndpointPrice(
+        0.15, 0.50, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.03, cache_write_per_1m=0.15,
+    ),
+    # PEAK rates from https://api-docs.deepseek.com/quick_start/pricing/,
+    # retrieved 2026-11-28, a conservative choice: peak is 01:00-04:00 and
+    # 06:00-10:00 UTC Mon-Fri, off-peak is exactly half, and no time-of-day
+    # billing is modelled, so an off-peak cell is over-stated 2x. No
+    # cache-write price is listed, so writes bill at the cache-miss input rate.
+    DEEPSEEK_MODEL: CandidateEndpointPrice(
+        0.30, 1.20, CostBasis.METERED, cached_input_per_1m=0.006, cache_write_per_1m=0.30,
+    ),
     KIMI_MODEL: CandidateEndpointPrice(0.60, 2.50, CostBasis.METERED),
     # Imputed list prices from https://mimo.mi.com/docs/en-US/pricing, retrieved
     # 2026-10-31; the Token Plan bills credits (PRD decision 16).
@@ -856,15 +911,13 @@ def claude_endpoint_price_table() -> dict[str, dict[str, float]]:
     seed it manually — an existing ``config.prices`` entry still wins on
     conflict, so a manual seed remains a valid override.
 
-    Rates only: this projection feeds ``PriceEntry``. The cost-basis tag is
-    carried by ``CANDIDATE_ENDPOINT_PRICES`` itself, not by this table.
+    Rates only, with unset cache rates omitted: this projection feeds
+    ``PriceEntry``. The cost-basis tag is carried by
+    ``CANDIDATE_ENDPOINT_PRICES`` itself, not by this table.
     """
     return {
         **default_price_table(),
-        **{
-            model: {'input_per_1m': p.input_per_1m, 'output_per_1m': p.output_per_1m}
-            for model, p in CANDIDATE_ENDPOINT_PRICES.items()
-        },
+        **{model: p.rates() for model, p in CANDIDATE_ENDPOINT_PRICES.items()},
     }
 
 
@@ -876,15 +929,14 @@ def claude_endpoint_price_table() -> dict[str, dict[str, float]]:
 # dispatch an evaluate-only backend in every default `--matrix` run and
 # perturb the OFAT incumbent floor).
 #
-#   - codex: a three-arm price/capability ladder (Astra / Sol / Terra), effort
-#     held at 'xhigh' on every arm so only the model varies.
+#   - codex: a two-arm price/capability ladder (Sol / Terra), effort held at
+#     'xhigh' on every arm so only the model varies.
 #   - pi + Sonnet: harness-isolating control — same model+effort as the
 #     claude-sonnet-max incumbent, only the backend varies, isolating
 #     harness effect from model effect.
 
-# Codex model ids from the 2026-11-01 frontier check (task 8086); list prices
+# Codex model ids from the 2026-11-25 frontier check (task 11726); list prices
 # live in config.py::_DEFAULT_PRICES.
-#   - Astra needs Codex CLI 0.153.0 or newer; reasoning effort high/xhigh/max.
 #   - Sol is the Rust implementer, evaluate-only (RUST CAUTION, PRD decision
 #     14 — Claude leads the only Rust-bearing public benchmarks and open-model
 #     Rust evidence is thin, so no architect-role variant and no production
@@ -892,8 +944,7 @@ def claude_endpoint_price_table() -> dict[str, dict[str, float]]:
 #   - Terra is the mid-price control.
 # A candidate name embeds its model id and is never re-pointed:
 # plans/live-shadow-eval-prd.md decision 12.
-CODEX_ASTRA_MODEL = 'gpt-6-astra'
-CODEX_SOL_MODEL = 'gpt-6.1-sol'
+CODEX_SOL_MODEL = 'gpt-6.2-sol'
 CODEX_TERRA_MODEL = 'gpt-6.1-terra'
 
 # Mirrors the claude-sonnet-max incumbent's model literal EXACTLY so the pi
@@ -905,20 +956,19 @@ PI_CONTROL_MODEL = 'sonnet'
 
 
 def codex_pi_candidates() -> list[EvalConfig]:
-    """The ξ candidate bundles: the three-arm codex slate + the pi Sonnet control.
+    """The ξ candidate bundles: the two-arm codex slate + the pi Sonnet control.
 
     ADDITIVE, mirroring claude_endpoint_candidates() above: resolved by name
     via get_config_by_name, never added to EVAL_CONFIGS/ofat_candidates.
     """
     return [
         EvalConfig(
-            'codex-gpt6-astra', 'codex', CODEX_ASTRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
-        ),
-        EvalConfig(
-            'codex-gpt6.1-sol', 'codex', CODEX_SOL_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+            'codex-gpt6.2-sol', 'codex', CODEX_SOL_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+            endpoint_kind=EndpointKind.VENDOR_CLOUD,
         ),
         EvalConfig(
             'codex-gpt6.1-terra', 'codex', CODEX_TERRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+            endpoint_kind=EndpointKind.VENDOR_CLOUD,
         ),
         # effort 'max' matches the claude-sonnet-max incumbent exactly (and is
         # a valid _pi_thinking level) — model+effort held constant, backend

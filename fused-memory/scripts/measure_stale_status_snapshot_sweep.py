@@ -77,6 +77,7 @@ if str(_SRC := Path(__file__).resolve().parent.parent / 'src') not in sys.path:
 from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.graphiti_client import PagedRead
+from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
 from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
     flatten_dedup_edges,
     select_stale_status_snapshot_edges,
@@ -87,10 +88,7 @@ from fused_memory.reconciliation.status_snapshot_extraction import (
     extract_marker_task_ids,
     is_token_internal_break,
 )
-from fused_memory.reconciliation.task_filter import (
-    INACTIVE_TASK_STATUSES,
-    TASK_REF_RE,
-)
+from fused_memory.reconciliation.task_filter import INACTIVE_TASK_STATUSES
 from fused_memory.utils.target_store_preflight import (
     TargetStoreUnpopulated,
     assert_task_store_populated,

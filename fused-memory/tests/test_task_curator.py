@@ -10,6 +10,7 @@ import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -30,8 +31,10 @@ from _curator_helpers import (
 from _curator_helpers import make_config as _make_config
 from _curator_helpers import pool_with_ids as _pool_with_ids
 from _curator_helpers import prepared as _bundle
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import AgentResult, no_mcp_servers_config
 from shared.declared_scope import derive_declared_scope
+from shared.defects import DefectDeclaration, DefectOrigin, DefectStatus, mint_explore_ref
 from shared.followup_items import observed_item
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.prompt_artifact import (
@@ -63,7 +66,6 @@ from fused_memory.middleware.curator_types import (
     PoolWithheld,
     PreparedCandidate,
     clip_for_prompt,
-    embedding_text,
     empty_pool_sizes,
     exception_summary,
     is_combine_eligible_status,
@@ -335,22 +337,6 @@ class TestClipForPrompt:
 
     def test_empty_text_fits_a_zero_cap_unchanged(self):
         assert clip_for_prompt('', 0) == ''
-
-
-class TestEmbeddingText:
-    """`embedding_text` is the single owner of the curator corpus embedding text."""
-
-    def test_title_alone(self):
-        assert embedding_text('Fix the bug', '', []) == 'Fix the bug'
-
-    def test_title_and_description_join_with_blank_line(self):
-        assert embedding_text('T', 'D', []) == 'T\n\nD'
-
-    def test_files_are_their_own_newline_block(self):
-        assert embedding_text('T', 'D', ['a.py', 'b.py']) == 'T\n\nD\n\na.py\nb.py'
-
-    def test_empty_description_contributes_nothing(self):
-        assert embedding_text('T', '', ['a.py']) == 'T\n\na.py'
 
 
 class TestTrimPool:
@@ -1635,6 +1621,17 @@ _GOLDEN_CANDIDATE = CandidateTask(
         _GOLDEN_FILES, 'The parser drops trailing commas.', 'See parser.py::parse_list.', basis='submit',
     ),
 )
+def _golden_declaration(ref: str) -> DefectDeclaration:
+    return DefectDeclaration(
+        ref=ref,
+        origin=DefectOrigin.EXPLORATORY,
+        summary='The parser drops trailing commas',
+        declared_at=datetime(2026, 11, 28, 9, 30, tzinfo=UTC),
+        declared_by='claude-task-4242-implementer',
+        status=DefectStatus.OPEN,
+    )
+
+
 _GOLDEN_CENSUS = PoolWithheld(
     by_source={'module': 5},
     caps={'module': 15, 'embedding': 10, 'dependency': 3, 'total_cap': 30},
@@ -1789,6 +1786,7 @@ class TestInjectedInvoker:
             **self._scoping_kwargs(),
             'label': 'task-curator[p]',
             'role': 'task_curator',
+            'work_class': WorkClass(kind=WorkKind.ESSENTIAL, project_id='p', role='task_curator'),
             'output_schema': CURATOR_OUTPUT_SCHEMA,
             'system_prompt': CURATOR_SINGLE_SPEC.in_code_constant,
             'model': cfg.model,
@@ -1821,6 +1819,9 @@ class TestInjectedInvoker:
             **self._scoping_kwargs(),
             'label': 'task-curator-batch[p]',
             'role': 'task_curator_batch',
+            'work_class': WorkClass(
+                kind=WorkKind.ESSENTIAL, project_id='p', role='task_curator_batch',
+            ),
             'output_schema': CURATOR_BATCH_OUTPUT_SCHEMA,
             'system_prompt': CURATOR_BATCH_SPEC.in_code_constant,
             'model': cfg.model,
@@ -1871,6 +1872,29 @@ class TestInjectedInvoker:
 
         assert invoke.await_args is not None
         assert invoke.await_args.kwargs['prompt'] == _GOLDEN_SINGLE_PROMPT
+
+    @pytest.mark.asyncio
+    async def test_a_candidate_s_declared_refs_render_on_a_defects_line(self, tmp_path):
+        refs = (mint_explore_ref('run-1', 2), mint_explore_ref('run-1', 1))
+        candidate = dataclasses.replace(
+            _GOLDEN_CANDIDATE, defects=tuple(_golden_declaration(ref) for ref in refs),
+        )
+        invoke = AsyncMock(return_value=_agent_result({'action': 'create', 'justification': 'x'}))
+        curator = self._curator(tmp_path, invoke)
+        bundle = _bundle(
+            candidate.title, _pool_with_ids(('10', 'pending'), ('11', 'done')),
+            candidate=candidate, withheld=_GOLDEN_CENSUS,
+        )
+
+        await curator.curate_prepared([bundle], 'p', '/p')
+
+        items_line = '  followup_items: 2\n'
+        assert _GOLDEN_SINGLE_PROMPT.count(items_line) == 1
+        expected = _GOLDEN_SINGLE_PROMPT.replace(
+            items_line, f'{items_line}  defects: {refs[0]}, {refs[1]}\n',
+        )
+        assert invoke.await_args is not None
+        assert invoke.await_args.kwargs['prompt'] == expected
 
     @pytest.mark.asyncio
     async def test_the_batch_prompt_is_byte_identical(self, tmp_path):
@@ -1942,6 +1966,14 @@ class TestExceptionSummary:
 
     def test_an_empty_message_leaves_the_type(self):
         assert exception_summary(TimeoutError()) == 'TimeoutError'
+
+    def test_a_credential_straddling_the_cut_is_masked_before_it(self):
+        straddling = 'x' * 110 + ' sk-ant-api03-SECRETSECRETSECRET'
+
+        summary = exception_summary(RuntimeError(straddling))
+
+        assert 'sk-ant' not in summary
+        assert summary.startswith('RuntimeError: ' + 'x' * 110 + ' [REDACTED')
 
 
 async def _invocation_rows(db_path: Path) -> list[dict]:
@@ -2352,6 +2384,141 @@ class TestCuratorDecisionZotMarker:
         assert decision.action == 'create'
         assert decision.degraded_by_zot is False
         assert decision.zot_escalation_id is None
+
+
+class TestModelJudged:
+    """A decision says whether the curator's MODEL judged it on this very call."""
+
+    @staticmethod
+    def _curator(invoke: AsyncMock) -> TaskCurator:
+        return TaskCurator(config=_make_config(), taskmaster=None, invoke=invoke)
+
+    @staticmethod
+    def _answering_single(verdict: dict[str, Any]) -> AsyncMock:
+        return invoke_by_role(
+            single=_agent_result(verdict),
+            batch=tripwire('a single candidate must not take the batch spec'),
+        )
+
+    def test_model_judged_defaults_to_false(self):
+        assert CuratorDecision(action='create').model_judged is False
+
+    @pytest.mark.parametrize('action', ['create', 'drop', 'combine'])
+    def test_a_model_verdict_action_may_carry_the_mark(self, action):
+        target_id = None if action == 'create' else '7'
+        decision = CuratorDecision(action=action, target_id=target_id, model_judged=True)
+        assert decision.model_judged is True
+
+    @pytest.mark.parametrize('action', ['refuse', 'route_deterministic'])
+    def test_a_deterministic_action_cannot_carry_the_mark(self, action):
+        with pytest.raises(ValueError, match=rf"model_judged.*{action!r}"):
+            CuratorDecision(action=action, model_judged=True)
+
+    def test_a_degraded_create_cannot_carry_the_mark(self):
+        with pytest.raises(ValueError, match=r'model_judged.*degraded=True'):
+            CuratorDecision(action='create', degraded=True, model_judged=True)
+
+    def test_a_deferral_cannot_carry_the_mark(self):
+        deferral = CuratorDecision.deferred(DeferReason.LLM_FAILED)
+        with pytest.raises(ValueError, match=r"model_judged.*'defer'"):
+            dataclasses.replace(deferral, model_judged=True)
+
+    @pytest.mark.parametrize('decision', [
+        CuratorDecision(action='create', justification='new'),
+        CuratorDecision(action='drop', target_id='7', justification='dup'),
+        CuratorDecision(action='combine', target_id='7', justification='same cause'),
+    ], ids=['create', 'drop', 'combine'])
+    def test_judged_by_model_marks_a_usable_verdict_and_keeps_its_fields(self, decision):
+        marked = decision.judged_by_model()
+        assert marked.model_judged is True
+        assert dataclasses.replace(marked, model_judged=False) == decision
+
+    @pytest.mark.parametrize('decision', [
+        CuratorDecision.deferred(DeferReason.LLM_FAILED),
+        CuratorDecision(action='create', degraded=True, justification='curator-failed'),
+        CuratorDecision(action='refuse', justification='blocklisted'),
+        CuratorDecision(action='route_deterministic', justification='operational'),
+    ], ids=['defer', 'degraded-create', 'refuse', 'route_deterministic'])
+    def test_judged_by_model_leaves_any_other_decision_unchanged(self, decision):
+        unmarked = decision.judged_by_model()
+        assert unmarked.model_judged is False
+        assert unmarked == decision
+
+    @pytest.mark.asyncio
+    async def test_an_llm_create_is_model_judged(self):
+        curator = self._curator(self._answering_single({'action': 'create', 'justification': 'new'}))
+
+        decision = await curator.curate(CandidateTask(title='New work'), 'p', '/x')
+
+        assert (decision.action, decision.model_judged) == ('create', True)
+
+    @pytest.mark.asyncio
+    async def test_an_llm_drop_onto_a_pooled_task_is_model_judged(self):
+        curator = self._curator(self._answering_single(
+            {'action': 'drop', 'target_id': '7', 'justification': 'already filed as 7'},
+        ))
+
+        [decision] = await curator.curate_prepared(
+            [_bundle('Duplicate work', _pool_with_ids(('7', 'pending')))], 'p', '/x',
+        )
+
+        assert (decision.action, decision.target_id, decision.model_judged) == ('drop', '7', True)
+
+    @pytest.mark.asyncio
+    async def test_a_cache_replay_is_not_model_judged(self):
+        invoke = self._answering_single({'action': 'create', 'justification': 'new'})
+        curator = self._curator(invoke)
+        candidate = CandidateTask(title='Asked twice', description='same payload')
+
+        first = await curator.curate(candidate, 'p', '/x')
+        replayed = await curator.curate(candidate, 'p', '/x')
+
+        assert invoke.await_count == 1
+        assert first.model_judged is True
+        assert (replayed.action, replayed.model_judged) == (first.action, False)
+
+    @pytest.mark.asyncio
+    async def test_a_pre_llm_exact_match_is_not_model_judged(self):
+        curator = self._curator(must_not_invoke())
+        candidate = CandidateTask(title='Landed moments ago')
+        curator.note_created('p', candidate, '101')
+
+        decision = await curator.curate(CandidateTask(title='Landed moments ago'), 'p', '/x')
+
+        assert (decision.action, decision.target_id, decision.model_judged) == ('drop', '101', False)
+
+    @pytest.mark.asyncio
+    async def test_a_batch_answer_marks_both_its_create_and_its_sibling_drop(self):
+        batch_answer = _agent_result({'decisions': [
+            {'candidate_index': 0, 'action': 'create', 'justification': 'new'},
+            {'candidate_index': 1, 'action': 'drop', 'batch_target_index': 0,
+             'justification': 'dup of 0'},
+        ]})
+        curator = self._curator(invoke_by_role(
+            single=tripwire('two candidates must take the batch spec'), batch=batch_answer,
+        ))
+
+        first, second = await curator.curate_prepared(
+            [_bundle('Batch A'), _bundle('Batch B')], 'p', '/x',
+        )
+
+        assert (first.action, first.model_judged) == ('create', True)
+        assert (second.action, second.batch_target_index, second.model_judged) == (
+            'drop', 0, True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_pre_batch_dedup_drop_is_not_model_judged(self):
+        curator = self._curator(self._answering_single({'action': 'create', 'justification': 'new'}))
+
+        first, duplicate = await curator.curate_prepared(
+            [_bundle('Filed twice'), _bundle('Filed twice')], 'p', '/x',
+        )
+
+        assert (first.action, first.model_judged) == ('create', True)
+        assert (duplicate.action, duplicate.batch_target_index, duplicate.model_judged) == (
+            'drop', 0, False,
+        )
 
 
 class TestZeroOutputBreakerCurate:
@@ -3058,6 +3225,9 @@ class TestParserDegradednessTable:
         ('missing-target', {'action': 'combine', 'justification': 'dup'}, True),
         ('ambiguous-drop',
          {'action': 'drop', 'target_id': '1', 'batch_target_index': 0}, True),
+        ('ambiguous-combine',
+         {'action': 'combine', 'target_id': '1', 'target_fingerprint': 'T1',
+          'batch_target_index': 0, 'rewritten_task': REWRITE}, True),
         ('combine-missing-rewrite',
          {'action': 'combine', 'target_id': '1', 'target_fingerprint': 'T1'}, True),
         ('rewrite-parse-failed',
@@ -3102,7 +3272,7 @@ class TestParserDegradednessTable:
         the same payload would leave one branch unpinned while the table still
         looked complete. Keyed on (marker, payload) rather than marker alone:
         'missing-target' legitimately has two rows, since 'drop' and 'combine'
-        reach it by different routes through the is_within_batch_drop test."""
+        reach it by different routes through the parser's target checks."""
         keys = [(marker, repr(raw)) for marker, raw, _ in self.CASES]
         assert len(keys) == len(set(keys)), keys
 
@@ -4239,6 +4409,54 @@ class TestParseDecisionDict:
         assert result.action == 'drop'
         assert result.batch_target_index == 2
 
+    _SIBLING_REWRITE = {
+        'title': 'Unified task',
+        'description': 'both candidates as one',
+        'details': 'every detail of both',
+        'files_to_modify': ['src/a.py'],
+        'priority': 'medium',
+    }
+
+    def test_within_batch_combine_parses_as_a_combine_onto_the_sibling(self):
+        result = self._call(
+            {
+                'action': 'combine',
+                'target_id': None,
+                'batch_target_index': 1,
+                'target_fingerprint': 'Sibling title',
+                'rewritten_task': self._SIBLING_REWRITE,
+                'justification': 'fold into batch item 1',
+            },
+            pool=[],
+        )
+        assert (result.action, result.target_id, result.batch_target_index) == ('combine', None, 1)
+        assert result.target_fingerprint == 'Sibling title'
+        assert result.rewritten_task is not None
+        assert result.rewritten_task.title == 'Unified task'
+        assert result.degraded is False
+
+    def test_within_batch_combine_without_a_rewrite_degrades(self):
+        result = self._call(
+            {
+                'action': 'combine',
+                'target_id': None,
+                'batch_target_index': 1,
+                'target_fingerprint': 'Sibling title',
+                'justification': 'fold into batch item 1',
+            },
+            pool=[],
+        )
+        assert result.action == 'create'
+        assert 'combine-missing-rewrite' in result.justification
+
+    def test_a_create_does_not_keep_a_stray_batch_target_index(self):
+        result = self._call(
+            {'action': 'create', 'batch_target_index': 2, 'justification': 'novel'},
+            pool=[],
+        )
+        assert result.action == 'create'
+        assert result.batch_target_index is None
+
 
 # ----------------------------------------------------------------------
 # _parse_batch_decisions
@@ -4382,6 +4600,65 @@ class TestParseBatchDecisions:
             f'Expected exc_info[0] to be a subclass of ValueError, '
             f'got {record.exc_info[0]!r}'
         )
+
+    @staticmethod
+    def _combine_edge(index: int, target: int) -> dict:
+        return {
+            'candidate_index': index,
+            'action': 'combine',
+            'batch_target_index': target,
+            'target_fingerprint': f'Candidate {target}',
+            'rewritten_task': {'title': 'Unified', 'description': 'd', 'details': 'x'},
+            'justification': f'fold into {target}',
+        }
+
+    def _parse(self, decisions: list[dict]) -> list[CuratorDecision]:
+        n = len(decisions)
+        return _parse_batch_decisions(
+            self._make_result(decisions),
+            pools=[[] for _ in range(n)],
+            pool_sizes_list=[{} for _ in range(n)],
+            latency_ms=10,
+        )
+
+    @pytest.mark.parametrize('target', [1, 5, -1])
+    def test_a_combine_edge_outside_the_batch_or_onto_itself_degrades(self, target):
+        result = self._parse([
+            {'candidate_index': 0, 'action': 'create', 'justification': 'new'},
+            self._combine_edge(1, target),
+        ])
+        assert result[1].action == 'create'
+        assert 'batch-target-out-of-range' in result[1].justification
+        assert result[1].degraded is True
+
+    def test_a_cycle_mixing_combine_and_drop_edges_degrades_both(self):
+        result = self._parse([
+            self._combine_edge(0, 1),
+            {'candidate_index': 1, 'action': 'drop', 'batch_target_index': 0,
+             'justification': 'dup of 0'},
+        ])
+        assert [d.action for d in result] == ['create', 'create']
+        assert all('batch-cycle' in d.justification for d in result)
+
+    def test_a_combine_onto_a_dropped_sibling_is_left_for_dispatch_to_judge(self):
+        result = self._parse([
+            {'candidate_index': 0, 'action': 'create', 'justification': 'new'},
+            {'candidate_index': 1, 'action': 'drop', 'batch_target_index': 0,
+             'justification': 'dup of 0'},
+            self._combine_edge(2, 1),
+        ])
+        assert [d.action for d in result] == ['create', 'drop', 'combine']
+        assert result[2].batch_target_index == 1
+
+    def test_a_valid_batch_with_a_combine_edge_parses_as_given(self):
+        result = self._parse([
+            {'candidate_index': 0, 'action': 'create', 'justification': 'new'},
+            self._combine_edge(1, 0),
+            {'candidate_index': 2, 'action': 'create', 'justification': 'other'},
+        ])
+        assert [d.action for d in result] == ['create', 'combine', 'create']
+        assert [d.batch_target_index for d in result] == [None, 0, None]
+        assert result[1].target_id is None
 
 
 # ----------------------------------------------------------------------
@@ -4721,8 +4998,10 @@ class TestFailedBatchCall:
 
         assert [d.justification for d in decisions] == ['single', 'single']
         [bisect] = [r.getMessage() for r in caplog.records if 'bisecting' in r.getMessage()]
-        assert 'bisecting a size-2 batch on CuratorFailureError' in bisect
-        assert '(subtype=error_max_turns timed_out=False)' in bisect
+        assert (
+            "bisecting a size-2 batch on CuratorFailureError: subtype='error_max_turns' "
+            'timed_out=False'
+        ) in bisect
 
 
 # ----------------------------------------------------------------------
@@ -9193,6 +9472,28 @@ class TestCuratorPromptLoaderWiringBatch:
         assert mock.await_args.kwargs['system_prompt'] == compose_prompt(
             CURATOR_BATCH_SPEC.contract, heuristics,
         )
+
+    @pytest.mark.asyncio
+    async def test_a_pin_under_the_pre_combine_edge_harness_does_not_reach_the_batch_call(
+        self, tmp_path,
+    ):
+        """Heuristics tuned against the contract that forbade a within-batch
+        combine (harness 'curator-v1') must not pair with the contract that
+        allows one."""
+        config = _make_config()
+        store = PromptArtifactStore(tmp_path)
+        store.pin(
+            'curator_batch', config.curator.model, 'curator-v1',
+            heuristics='PINNED: never combine two batch candidates.',
+            provenance=ArtifactProvenance(
+                **_prompt_artifact_provenance_kwargs(harness_version='curator-v1')
+            ),
+        )
+        mock = AsyncMock(return_value=batch_create_result(2))
+        curator = TaskCurator(config=config, taskmaster=None, prompt_store=store, invoke=mock)
+        await curator.curate_prepared([_bundle('T0'), _bundle('T1')], 'p', '/x')
+        assert mock.await_args is not None
+        assert mock.await_args.kwargs['system_prompt'] == CURATOR_BATCH_SPEC.in_code_constant
 
 
 

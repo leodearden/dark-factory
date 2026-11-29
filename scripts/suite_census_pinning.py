@@ -1,7 +1,7 @@
 """Part 2 of the suite census for Python trees (task 5414): how test files pin implementation detail.
 
-Whole-tree and report-only: every tracked ``.py`` test file of the workspace
-domain (``source_measures.workspace_domain``), grouped by its member, measured
+Whole-tree and report-only: every tracked ``.py`` test file of the measurement
+domain (``source_measures.measurement_domain``), grouped by its member, measured
 with the merge-lane ratchet's own measures wherever one exists. The output is a
 count per package, never a ranking.
 """
@@ -25,10 +25,10 @@ from source_measures import (
     MetricsError,
     PatchCall,
     file_size_measures_in_tree,
+    measurement_domain,
     patch_calls_in_tree,
     private_reads_in_tree,
     unique_import_paths,
-    workspace_domain,
 )
 
 _PROSE_MIN_WORDS = 6
@@ -429,7 +429,7 @@ def _member_test_files(domain: Iterable[DomainMember]) -> Iterator[tuple[str, st
 
 
 def measure_python_tree(tree_root: Path) -> PythonPinningCensus:
-    domain = workspace_domain(tree_root)
+    domain = measurement_domain(tree_root)
     first_party = _FirstParty.of(domain)
     prose = _ProseIndex(tree_root, first_party)
     by_package: defaultdict[str, list[_FileMeasures]] = defaultdict(list)
@@ -453,13 +453,26 @@ def measure_python_tree(tree_root: Path) -> PythonPinningCensus:
 _DECLARED_TESTS_ROOT = MemberRoots.declared('<member>').tests_root
 _SINGLE_PACKAGE_TESTS_ROOT = MemberRoots.single_package('<name>').tests_root
 _PSEUDO_MEMBERS_TEXT = ', '.join(f'`{m.name}` (`{m.tests_root}/`)' for m in PSEUDO_MEMBERS)
-_EXTRA_IMPORT_ROOTS_TEXT = ' and '.join(
-    f'`{root}/`' for m in PSEUDO_MEMBERS for root in m.extra_import_roots
+
+
+def _extra_import_roots_sentence(roots: tuple[str, ...]) -> str:
+    if not roots:
+        return ''
+    listed = ' and '.join(f'`{root}/`' for root in roots)
+    are = 'is an import root' if len(roots) == 1 else 'are import roots'
+    return (
+        f' {listed} {are} too, on `sys.path` via `scripts/tests/conftest.py`,'
+        f' so `{roots[0]}/x.py` is also `x`.'
+    )
+
+
+_EXTRA_IMPORT_ROOTS_SENTENCE = _extra_import_roots_sentence(
+    tuple(root for m in PSEUDO_MEMBERS for root in m.extra_import_roots)
 )
 
 _DEFINITIONS = f"""\
-A test file is a tracked `.py` file under a workspace member's tests root, as
-`source_measures.workspace_domain` classifies it: each member listed in the root
+A test file is a tracked `.py` file under a domain member's tests root, as
+`source_measures.measurement_domain` classifies it: each member listed in the root
 pyproject.toml's `[tool.uv.workspace].members` (`{_DECLARED_TESTS_ROOT}/`), plus the
 pseudo-members {_PSEUDO_MEMBERS_TEXT}. A tree with no workspace table is one
 package named by its `[project].name`, whose tests root is
@@ -467,9 +480,8 @@ package named by its `[project].name`, whose tests root is
 package is its member. First-party
 names are the import names of the domain's source files whose every dotted
 segment is an identifier, so `scripts/` is an import root and
-`scripts/legibility/x.py` is `legibility.x`. {_EXTRA_IMPORT_ROOTS_TEXT} are
-import roots too, as `scripts/tests/conftest.py` puts them on `sys.path`, so
-that file is also `x`. A name two files share is refused.
+`scripts/legibility/x.py` is `legibility.x`.{_EXTRA_IMPORT_ROOTS_SENTENCE}
+A name two files share is refused.
 Rows are in package-name order and are not ranked.
 
 - **test fns**: module-level `test*` functions and `test*` methods of `Test*`

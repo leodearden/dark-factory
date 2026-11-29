@@ -7,7 +7,7 @@ constants below, in T3 Code v0.1.6's shapes (``~/src/t3code-v0.1.6``):
 ``packages/contracts/src/project.ts::Project``,
 ``apps/server/src/mcp/toolkits/project/tools.ts`` (``t3_project_list``,
 ``t3_thread_launch``) and ``packages/contracts/src/orchestratorMcp.ts`` (the
-thread list, read and wait results).
+thread list, read and wait results, and ``orchestrator_capabilities``).
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import ANY
+from urllib.parse import unquote
 
 import pytest
 from _fake_t3_server import (
@@ -41,10 +42,10 @@ from _fake_t3_server import (
 )
 from _process_identity_variants import own_identity
 from _process_tree_fakes import claude_process_tree
+from _t3_host_isolation import path_without_t3, write_server_runtime
 from shared.process_identity import ProcessIdentity
 
-from orchestrator import session_hooks, session_records, t3_mcp_client
-from orchestrator import session_registry as sr
+from orchestrator import session_hooks, session_reaper, session_records, t3_mcp_client
 from orchestrator import spawn_t3_lane as lane
 from orchestrator.session_ownership_probes import ProcessTree
 
@@ -123,18 +124,32 @@ THREAD_READ_JSON: dict[str, Any] = {
 """``t3_thread_read``'s ``OrchestratorMcpThreadReadResult``
 (``packages/contracts/src/orchestratorMcp.ts``, the detail abridged); :func:`thread_read` varies it."""
 
-SERVER_RUNTIME_JSON: dict[str, Any] = {
-    'version': 1,
-    'pid': 881190,
-    'port': 1,
-    'origin': DEAD_ORIGIN,
-    'startedAt': '2026-10-23T09:09:43.139Z',
-    'serviceManaged': True,
-    'serverVersion': '0.1.6',
+HAIKU_CAPABILITY: dict[str, Any] = {
+    'id': 'claude-haiku-4-5',
+    'options': [{'id': 'effort', 'values': ['low', 'medium', 'high'], 'default': 'high'}],
 }
-"""``$T3CODE_HOME/userdata/server-runtime.json`` as the live server writes it, but
-naming an origin nothing answers: a test that forgets :func:`point_runtime_at`
-fails as descriptor-unreachable instead of reaching the workstation's real T3 on :3773."""
+
+CAPABILITIES_JSON: dict[str, Any] = {
+    'parentThreadId': None,
+    'inheritedProviderInstanceId': None,
+    'inheritedModel': None,
+    'runtimeMode': 'full-access',
+    'interactionMode': 'default',
+    'providers': [
+        {
+            'providerInstanceId': 'claude-proxy',
+            'driverKind': 'claudeAgent',
+            'displayName': None,
+            'models': [HAIKU_CAPABILITY],
+            'canRunChildTask': True,
+            'canRunCrossProviderChildTask': True,
+            'constraints': [],
+        }
+    ],
+    'features': {'threadManagement': True, 'maxBatchThreads': 8},
+}
+"""``orchestrator_capabilities``' ``OrchestratorMcpCapabilitiesResult`` (features abridged);
+:func:`capabilities_with` varies its one provider's models."""
 
 def waited(*, timed_out: bool, status: str = 'running') -> ToolSuccess:
     return ToolSuccess({**THREAD_WAIT_JSON, 'status': status, 'timedOut': timed_out})
@@ -143,6 +158,13 @@ def waited(*, timed_out: bool, status: str = 'running') -> ToolSuccess:
 def thread_read(**thread: Any) -> ToolSuccess:
     """``t3_thread_read``'s reply with the thread's ``status``, ``archived`` or ``latestRunId`` overridden."""
     return ToolSuccess({**THREAD_READ_JSON, 'thread': {**THREAD_READ_JSON['thread'], **thread}})
+
+
+def capabilities_with(*models: dict[str, Any]) -> ToolSuccess:
+    """``orchestrator_capabilities``' reply listing *models* on its only provider."""
+    [provider] = CAPABILITIES_JSON['providers']
+    listed = {**provider, 'models': list(models)}
+    return ToolSuccess({**CAPABILITIES_JSON, 'providers': [listed]})
 
 
 def project(root: Path | str, **overrides: Any) -> dict[str, Any]:
@@ -161,20 +183,12 @@ class Env:
     projects_dir: Path
 
 
-def path_without_t3() -> str:
-    """PATH minus every directory holding a ``t3``, so a self-pair never reaches the workstation's real one."""
-    dirs = os.environ.get('PATH', '').split(os.pathsep)
-    return os.pathsep.join(d for d in dirs if d and not (Path(d) / 't3').exists())
-
-
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Env:
     project_dir = tmp_path / 'proj'
     (project_dir / 'sub').mkdir(parents=True)
     t3_home = tmp_path / 't3home'
-    userdata = t3_home / 'userdata'
-    userdata.mkdir(parents=True)
-    (userdata / 'server-runtime.json').write_text(json.dumps(SERVER_RUNTIME_JSON))
+    write_server_runtime(t3_home)
     fleet = tmp_path / 'fleet'
     projects_dir = tmp_path / 'claude-projects'
     monkeypatch.setenv('T3CODE_HOME', str(t3_home))
@@ -196,8 +210,7 @@ def point_runtime_at(env: Env, server: FakeT3Server) -> None:
 
 
 def write_runtime_origin(env: Env, origin: object) -> None:
-    runtime = {**SERVER_RUNTIME_JSON, 'origin': origin}
-    (env.t3_home / 'userdata' / 'server-runtime.json').write_text(json.dumps(runtime))
+    write_server_runtime(env.t3_home, origin=origin)
 
 
 def remove_runtime(env: Env) -> None:
@@ -253,6 +266,12 @@ def run_verb(capsys: pytest.CaptureFixture[str], *argv: str) -> str:
     return out.strip()
 
 
+def verdict_tokens(line: str) -> tuple[str, dict[str, str]]:
+    """A verdict line's status word and its decoded ``key=value`` tokens."""
+    word, *tokens = line.split()
+    return word, {key: unquote(value) for key, _, value in (token.partition('=') for token in tokens)}
+
+
 def spawn_record(env: Env, slug: str = 'unblock-df-7489-4242') -> str:
     """A spawn's launching record, with the result file ``_run_launching`` gives every spawn."""
     record_dir = session_records.record_path_for_slug(slug, root=env.fleet).parent
@@ -294,7 +313,7 @@ def sweep_line_levels(caplog: pytest.LogCaptureFixture) -> list[int]:
     return [
         record.levelno
         for record in caplog.records
-        if record.name == 'orchestrator.session_registry'
+        if record.name == 'orchestrator.session_reaper'
         and record.getMessage().startswith('mark_t3_sessions_exited: marked')
     ]
 
@@ -318,6 +337,16 @@ def launch_line(
 def sent_launch(server: FakeT3Server) -> dict[str, Any]:
     [arguments] = server.tool_calls('t3_thread_launch')
     return arguments
+
+
+def echoing_launch() -> ToolResponder:
+    """``t3_thread_launch`` answering with the ``modelSelection`` it was sent, as v0.1.6 stores and echoes it."""
+
+    def respond(arguments: Mapping[str, Any]) -> ToolSuccess:
+        sent = arguments.get('modelSelection', THREAD_LAUNCH_JSON['modelSelection'])
+        return ToolSuccess({**THREAD_LAUNCH_JSON, 'modelSelection': sent})
+
+    return respond
 
 
 PROXY_SETTINGS: dict[str, Any] = {
@@ -411,12 +440,8 @@ def _start_epoch(pid: int) -> float:
 
 
 def _write_runtime(t3_home: Path, pid: int, started: float) -> None:
-    userdata = t3_home / 'userdata'
-    userdata.mkdir(parents=True, exist_ok=True)
     started_at = datetime.fromtimestamp(started, tz=UTC).isoformat().replace('+00:00', 'Z')
-    (userdata / 'server-runtime.json').write_text(
-        json.dumps({**SERVER_RUNTIME_JSON, 'pid': pid, 'startedAt': started_at})
-    )
+    write_server_runtime(t3_home, pid=pid, startedAt=started_at)
 
 
 def _detect_in_new_session(t3_home: Path) -> str:
@@ -604,6 +629,82 @@ class TestLaunch:
         assert line.startswith('started ')
         assert sent_launch(t3)['modelSelection'] == {'instanceId': 'claude-proxy', 'model': 'fable'}
 
+    @pytest.mark.parametrize('level', ['low', 'medium', 'high', 'xhigh', 'max'])
+    def test_an_effort_rides_in_the_model_selection_as_its_effort_option(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str], level: str
+    ) -> None:
+        write_settings(env, PROXY_SETTINGS)
+        t3.tool_replies['t3_thread_launch'] = echoing_launch()
+
+        line = launch_line(capsys, tmp_path, env.project, '--model', 'fable', '--effort', level)
+
+        assert line.split()[0] == 'started'
+        assert sent_launch(t3)['modelSelection'] == {
+            'instanceId': 'claude-proxy',
+            'model': 'fable',
+            'options': [{'id': 'effort', 'value': level}],
+        }
+
+    def test_an_effort_outside_the_closed_set_is_rejected_by_the_verbs_parser(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path
+    ) -> None:
+        argv = [
+            'launch', '--cwd', str(env.project), '--title', 't', '--prompt-file', prompt_file(tmp_path, 'p'),
+            '--record', '', '--model', 'fable', '--effort', 'turbo',
+        ]
+
+        with pytest.raises(SystemExit) as exited:
+            lane.main(argv)
+
+        assert exited.value.code == 2
+        assert t3.tool_calls('t3_thread_launch') == []
+
+    @pytest.mark.parametrize(
+        ('reply', 'got'),
+        [
+            (
+                ToolSuccess({
+                    **THREAD_LAUNCH_JSON,
+                    'modelSelection': {
+                        'instanceId': 'claude-proxy', 'model': 'fable', 'options': [{'id': 'effort', 'value': 'high'}],
+                    },
+                }),
+                'high',
+            ),
+            (ToolSuccess(THREAD_LAUNCH_JSON), 'none'),
+        ],
+        ids=['another-effort', 'no-options'],
+    )
+    def test_a_thread_launched_without_the_asked_effort_is_effort_unconfirmed_and_still_stamped(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        reply: ToolSuccess, got: str,
+    ) -> None:
+        write_settings(env, PROXY_SETTINGS)
+        t3.tool_replies['t3_thread_launch'] = reply
+        record_dir = spawn_record(env)
+
+        line = launch_line(capsys, tmp_path, env.project, '--model', 'fable', '--effort', 'xhigh', record=record_dir)
+
+        word, fields = verdict_tokens(line)
+        assert (word, fields['thread_id'], fields['asked'], fields['got']) == (
+            'effort-unconfirmed', THREAD_ID, 'xhigh', got
+        )
+        record = session_records.read_record(Path(record_dir).name, root=env.fleet)
+        assert record.status == session_records.Status.RUNNING
+        assert record.display is not None and record.display.t3_thread_id == THREAD_ID
+
+    def test_a_thread_launched_with_the_asked_effort_is_started(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        write_settings(env, PROXY_SETTINGS)
+        t3.tool_replies['t3_thread_launch'] = echoing_launch()
+
+        line = launch_line(
+            capsys, tmp_path, env.project, '--model', 'fable', '--effort', 'xhigh', record=spawn_record(env)
+        )
+
+        assert line == f'started thread_id={THREAD_ID} project_id={PROJECT_ID} run_id={RUN_ID}'
+
     def test_a_disabled_explicit_instance_is_refused_before_any_start(
         self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -627,7 +728,7 @@ class TestLaunch:
         launch_line(capsys, tmp_path, env.project)
 
         stale = session_records.read_record(Path(stale_dir).name, root=env.fleet)
-        assert (stale.status, stale.exit_code) == (session_records.Status.EXITED, sr.ORPHAN_EXIT_CODE)
+        assert (stale.status, stale.exit_code) == (session_records.Status.EXITED, session_reaper.ORPHAN_EXIT_CODE)
         assert t3.tool_calls('t3_thread_list') == [{'allProjects': True, 'limit': 100}]
 
     def test_an_unlisted_thread_whose_read_archives_it_is_swept(
@@ -639,7 +740,7 @@ class TestLaunch:
         launch_line(capsys, tmp_path, env.project)
 
         stale = session_records.read_record(Path(stale_dir).name, root=env.fleet)
-        assert (stale.status, stale.exit_code) == (session_records.Status.EXITED, sr.ORPHAN_EXIT_CODE)
+        assert (stale.status, stale.exit_code) == (session_records.Status.EXITED, session_reaper.ORPHAN_EXIT_CODE)
 
     def test_an_unlisted_thread_that_still_reads_present_is_not_swept(
         self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -687,7 +788,7 @@ class TestLaunch:
         capsys: pytest.CaptureFixture[str],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_registry'):
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
             launch_line(capsys, tmp_path, env.project)
 
         assert sweep_line_levels(caplog) == [logging.INFO]
@@ -770,6 +871,73 @@ class TestLaunch:
             assert spill.read_text() == big
         finally:
             spill.unlink()
+
+
+class TestEffortVet:
+    """``launch --effort`` checks the level against T3's ``orchestrator_capabilities`` before any thread starts.
+
+    Which catalogue entries name which levels is ``test_spawn_effort.py``'s.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _proxy_host(self, env: Env, t3: FakeT3Server) -> None:
+        write_settings(env, PROXY_SETTINGS)
+        t3.tool_replies['t3_thread_launch'] = echoing_launch()
+        t3.tool_replies['orchestrator_capabilities'] = ToolSuccess(CAPABILITIES_JSON)
+
+    def test_a_level_t3_does_not_offer_for_the_model_is_launch_failed_without_a_launch(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        line = launch_line(capsys, tmp_path, env.project, '--model', 'claude-haiku-4-5', '--effort', 'max')
+
+        word, fields = verdict_tokens(line)
+        assert word == 'launch-failed'
+        assert all(name in fields['detail'] for name in ('low, medium, high', 'claude-haiku-4-5', 'claude-proxy'))
+        assert t3.tool_calls('t3_thread_launch') == []
+        assert [call.get('search') for call in t3.tool_calls('orchestrator_capabilities')] == ['claude-haiku-4-5']
+
+    def test_a_level_t3_offers_for_the_model_is_started(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        line = launch_line(capsys, tmp_path, env.project, '--model', 'claude-haiku-4-5', '--effort', 'high')
+
+        assert line.split()[0] == 'started'
+        assert sent_launch(t3)['modelSelection']['options'] == [{'id': 'effort', 'value': 'high'}]
+
+    @pytest.mark.parametrize(
+        'capabilities',
+        [
+            None,
+            ToolFailure('orchestration_error', 'the provider catalogue is unavailable'),
+            capabilities_with(),
+        ],
+        ids=['not-served', 'tool-failure', 'no-levels-listed'],
+    )
+    def test_an_unverifiable_level_still_launches_with_its_effort_option_and_one_warning(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture, capabilities: ToolSuccess | ToolFailure | None,
+    ) -> None:
+        if capabilities is None:
+            del t3.tool_replies['orchestrator_capabilities']
+        else:
+            t3.tool_replies['orchestrator_capabilities'] = capabilities
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.spawn_t3_lane'):
+            line = launch_line(capsys, tmp_path, env.project, '--model', 'claude-haiku-4-5', '--effort', 'max')
+
+        assert line.split()[0] == 'started'
+        assert sent_launch(t3)['modelSelection']['options'] == [{'id': 'effort', 'value': 'max'}]
+        unverified = [record.getMessage() for record in caplog.records if 'unverified' in record.getMessage()]
+        assert len(unverified) == 1 and unverified[0].startswith('effort max is unverified')
+
+    def test_an_effort_without_a_model_is_refused_without_a_launch(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        line = launch_line(capsys, tmp_path, env.project, '--effort', 'xhigh')
+
+        word, fields = verdict_tokens(line)
+        assert (word, fields['reason']) == ('refused', 'effort-needs-model')
+        assert t3.tool_calls('t3_thread_launch') == []
 
 
 @dataclass
@@ -1000,6 +1168,54 @@ class TestLaunchFailures:
         assert line.startswith('no-launcher reason=descriptor-unreachable detail=')
 
 
+class TestSweepT3Sessions:
+    """``sweep_t3_sessions``: the sweep the orchestrator runs at startup, outside any verb."""
+
+    def test_a_gone_threads_record_is_marked_and_the_sweep_reports_it(
+        self, env: Env, t3: FakeT3Server, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        stale_dir = stale_t3_record(env)
+        t3.tool_replies['t3_thread_read'] = ToolFailure('thread_not_found', 'Thread th-vanished was not found.')
+
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
+            verdict = lane.sweep_t3_sessions(os.environ)
+
+        assert verdict == f'swept environment_id={ENVIRONMENT_ID} marked=1'
+        stale = session_records.read_record(Path(stale_dir).name, root=env.fleet)
+        assert (stale.status, stale.exit_code) == (session_records.Status.EXITED, session_reaper.ORPHAN_EXIT_CODE)
+        assert t3.tool_calls('t3_thread_list') == [{'allProjects': True, 'limit': 100}]
+        assert sweep_line_levels(caplog) == [logging.INFO]
+
+    def test_an_unpaired_host_is_reported_and_never_self_pairs(
+        self, env: Env, t3_server: FakeT3Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        point_runtime_at(env, t3_server)
+        put_fake_t3_cli_on_path(t3_server, tmp_path, monkeypatch, version_line='t3 v0.1.6')
+
+        verdict = lane.sweep_t3_sessions(os.environ)
+
+        assert verdict.startswith('no-launcher reason=t3-mcp-unpaired')
+        assert t3_mcp_client.read_credential_status(ENVIRONMENT_ID, root=env.fleet).credential is None
+        assert t3_server.mcp_requests() == []
+
+    def test_an_incomplete_listing_is_sweep_skipped(self, env: Env, t3: FakeT3Server) -> None:
+        stale_dir = stale_t3_record(env)
+        t3.tool_replies['t3_thread_list'] = ToolFailure('orchestration_error', 'listing lost')
+
+        verdict = lane.sweep_t3_sessions(os.environ)
+
+        assert verdict == 'sweep-skipped'
+        assert session_records.read_record(Path(stale_dir).name, root=env.fleet).status == session_records.Status.LAUNCHING
+
+    def test_no_server_runtime_is_no_launcher(self, env: Env, t3: FakeT3Server) -> None:
+        remove_runtime(env)
+
+        verdict = lane.sweep_t3_sessions(os.environ)
+
+        assert verdict.startswith('no-launcher reason=server-runtime-missing')
+        assert t3.mcp_requests() == []
+
+
 # ---------------------------------------------------------------------------
 # Transcripts, await-started, binding
 # ---------------------------------------------------------------------------
@@ -1070,8 +1286,9 @@ class TestAwaitStarted:
         )
 
     def test_started_binds_the_transcript_and_folds_the_hand_launched_record(
-        self, env: Env, t3: FakeT3Server, capsys: pytest.CaptureFixture[str]
+        self, env: Env, t3: FakeT3Server, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr(lane, 'STARTED_POLL_SECS', 0.05)
         t3.tool_replies['t3_thread_read'] = replies_in_turn(thread_read(status='preparing'), thread_read(status='running'))
         record_dir = spawn_record(env)
         write_transcript(env, SESSION_ID, trailer(record_dir))
@@ -1087,7 +1304,7 @@ class TestAwaitStarted:
         assert session_records.resolve_session_slug_for_claude_session_id(SESSION_ID, root=env.fleet) == slug
         assert session_records.resolve_session_slug_for_pid(424242, root=env.fleet) == slug
         folded = session_records.read_record(hand_slug, root=env.fleet)
-        assert (folded.status, folded.exit_code) == (session_records.Status.EXITED, sr.FOLDED_EXIT_CODE)
+        assert (folded.status, folded.exit_code) == (session_records.Status.EXITED, session_reaper.FOLDED_EXIT_CODE)
 
     def test_started_copies_the_hand_launched_owner_identity_with_its_pid(
         self, env: Env, t3: FakeT3Server, capsys: pytest.CaptureFixture[str]
@@ -1275,7 +1492,7 @@ def assert_folded_into(env: Env, slug: str, hand: session_records.SessionRecord)
         hand.claude_owner_identity,
     )
     folded = session_records.read_record(hand.session_slug, root=env.fleet)
-    assert (folded.status, folded.exit_code) == (session_records.Status.EXITED, sr.FOLDED_EXIT_CODE)
+    assert (folded.status, folded.exit_code) == (session_records.Status.EXITED, session_reaper.FOLDED_EXIT_CODE)
     assert session_records.resolve_session_slug_for_t3_thread(THREAD_ID, root=env.fleet) == slug
     assert session_records.resolve_session_slug_for_claude_session_id(SESSION_ID, root=env.fleet) == slug
     assert session_records.resolve_session_slug_for_pid(T3_CLAUDE_PID, root=env.fleet) == slug
@@ -1330,7 +1547,7 @@ class TestThreadPointerReconcile:
             lane.BindingSource.TRANSCRIPT,
         )
         folded = session_records.read_record(hand.session_slug, root=env.fleet)
-        assert (folded.status, folded.exit_code) == (session_records.Status.EXITED, sr.FOLDED_EXIT_CODE)
+        assert (folded.status, folded.exit_code) == (session_records.Status.EXITED, session_reaper.FOLDED_EXIT_CODE)
 
 
 def test_a_spilled_launch_message_is_discovered(env: Env) -> None:
@@ -1612,7 +1829,7 @@ class TestWait:
 
         assert wait_for(env, '', FakeClock()) == 'finished code=0'
         stale = session_records.read_record(Path(stale_dir).name, root=env.fleet)
-        assert (stale.status, stale.exit_code) == (session_records.Status.EXITED, sr.ORPHAN_EXIT_CODE)
+        assert (stale.status, stale.exit_code) == (session_records.Status.EXITED, session_reaper.ORPHAN_EXIT_CODE)
         assert t3.tool_calls('t3_thread_list') == [{'allProjects': True, 'limit': 100}]
 
     def test_a_pass_whose_sweep_marks_nothing_logs_its_line_at_debug(
@@ -1620,7 +1837,7 @@ class TestWait:
     ) -> None:
         t3.tool_replies['t3_thread_read'] = thread_read(archived=True)
 
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_registry'):
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
             assert wait_for(env, '', FakeClock()) == 'finished code=0'
 
         assert sweep_line_levels(caplog) == [logging.DEBUG]

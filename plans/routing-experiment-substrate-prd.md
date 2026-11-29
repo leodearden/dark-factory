@@ -68,13 +68,16 @@ imbalance table on an unchanged window and exits non-zero when the split is skew
   the blocked rate with no intervention). Only a concurrent split with an A/A check can; task-id
   parity is skewed (odd ids 11% cheaper in dark-factory), so the split must be a salted hash and
   must be checked on an unchanged window before arming.
-- Where the contrast lives: dark-factory's implementer is opus by config (`models.implementer:
-  opus`), so experiment 1 changes nothing there; reify restates the rule list and its scheduler is
-  halted (2026-11-02 ruling). The treated population is the five client/greenfield projects,
-  about 2,000 implementer-reaching tasks per month between them, so roughly 500 per arm per
-  fortnight; the affected subset (plans with exactly 3 modules and fewer than 12 steps) is
-  unknown until α records `plan_modules`, which is why the sample target is set on the affected
-  subset and the gate is dated at 28 days with an interim read at 14.
+- Where the contrast lives: dark-factory stays out of experiment 1 (its configured implementer
+  turn cap is 160, so arm 1 would change the affected subset's turns from 120 to 160, and its yaml
+  will carry the effort experiment's own splits, task 10581); its yaml keeps the pre-experiment
+  table. Reify restates the rule list and its scheduler is halted (2026-11-02 ruling). The
+  treated population is four client/greenfield projects (solar-challenge-platform, scoping-intake,
+  solar-challenge, stream-touch) (Leo, 2026-11-28, esc-11934-1: know-live dropped, idle 30 days), about 2,000 implementer-reaching
+  tasks per month between them, so roughly 500 per arm per fortnight; the affected subset (plans
+  with exactly 3 modules and fewer than 12 steps) is unknown until α records `plan_modules`,
+  which is why the sample target is set on the affected subset and the gate is dated at 28 days
+  with an interim read at 14.
 - The curator (`fused-memory/src/fused_memory/middleware/task_curator.py::CURATOR_OUTPUT_SCHEMA`,
   sonnet) already returns an optional `rewritten_task` that
   `task_interceptor.py` applies on create via `CandidateTask.from_rewritten_task`; its schema has
@@ -130,9 +133,9 @@ In `defaults.yaml` the rule table becomes, in order: `large-plan-steps` (unchang
 bucket: 1}` → opus, 120 turns); `large-plan-modules` (`plan_min_modules: 3`, `split: {…,
 bucket: 0}` → opus, 120 turns); then the unchanged `simple-saturated-full-path` and
 `retry-tier-up`. Arm 1 plans with exactly 3 modules and fewer than 12 steps fall through to the
-role's configured model (sonnet in the five treated projects). Dark-factory's yaml restates the
-list with the same two rules so its decisions carry the same rule ids (it contributes a null
-contrast, since its implementer is opus by config). Reify's list is left as is.
+role's configured model (sonnet in the five treated projects). Dark-factory's yaml keeps today's
+table, so dark-factory receives no treatment, and experiment 1 is read with dark-factory excluded
+from the readout's `--roots`. Reify's list is left as is.
 
 Pre-registration (written into γ's task text and η's gate text before δ fires): primary metric
 blocked-or-escalated on the affected subset; guard metric workflow-verify minutes per landed task
@@ -143,6 +146,18 @@ from the two rules and reloading. Sample target: 400 affected-subset tasks per a
 whichever first. δ arms it: a deterministic leaf whose `before_done` script runs the readout in
 `--aa` mode on the trailing 30 days with the experiment salt (must exit 0), then issues
 `reload_config` to every running unit and records the flip timestamp in its result.
+
+Sequencing hazard: every load re-reads `defaults.yaml` from main (see "Pre-conditions for
+activating"), so once γ lands, any unit that restarts (the fleet redeploy, a watchdog revival)
+runs the split rules before δ fires. That contaminates both δ's trailing A/A window and the flip
+time η anchors on. So δ runs as soon as γ lands, and the A/A window's end and the arm start are
+taken from γ's landing on main (or, per unit, its first `large-plan-modules-4`
+`routing_decision`), never from δ's reload time. `scripts/routing_experiment_arm.sh` takes γ's
+landing as the commit time of the earliest first-parent commit on main from which the rules file
+has carried every experiment rule id and the experiment's split salt: it ends the `--aa` window
+there (`--until`) and records that time as `treatment_from`, beside `armed_at`, in
+`data/orchestrator/routing_experiments.jsonl`, and η reads experiment 1 with the readout's
+`--since <treatment_from>`.
 
 ### Experiment 2: the curator hint (ε)
 
@@ -156,9 +171,15 @@ non-empty files list, and the submitter did not set `complexity` itself (a filer
 declaration always wins). The arm key is NOT the task id, which does not exist until the store
 inserts the row: it is the candidate key,
 `fused_memory.middleware.candidate_key.compute_candidate_key(title, files)` over the FINAL
-(post-rewrite) title and files, which the store persists in `tasks.candidate_key`, so the readout
-recomputes the arm from the stored column: `split_bucket("routing-exp-2", candidate_key, 2) == 1`.
-A task whose key is uncomputable (empty title) records the hint only. The workflow's existing
+(post-rewrite) title and files. The create path stamps that key on every declarable task, on both
+arms, as `metadata.x_routing_exp2_arm_key`, and the readout recomputes the arm from the stamp
+(`--key x_routing_exp2_arm_key`): `split_bucket("routing-exp-2", x_routing_exp2_arm_key, 2) == 1`.
+It never reads `tasks.candidate_key`:
+`fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.update_task`
+recomputes that column whenever title or metadata is written, so it drifts once `metadata.files`
+is rewritten after create. A task without the stamp is outside experiment 2's affected subset (the
+arm changes nothing for it) and is excluded from the read. A task whose key is uncomputable
+(empty title) records the hint only. The workflow's existing
 hard-blocker veto and 16% architect fallback remain the safety net; nothing else in the fast path
 changes. Readout: per arm, share declared simple, simple-path share, fallback-to-architect share,
 done rate, cost, blocked-or-escalated, with the untreated arm's hint as the counterfactual.
@@ -199,12 +220,16 @@ that already name the fast path (`skills/prd/references/decompose-mode.md`, `ski
 6. **The curator applies the declaration on the treated arm; it never routes.** The declaration
    is the existing contract with its existing fallback; a filer's explicit `complexity` wins; the
    untreated arm keeps the hint as a label so the readout has a counterfactual. The arm key is
-   the stored `candidate_key`, because the task id does not exist when the decision is applied
-   (verified: `compute_candidate_key` hashes normalised title+files and the store persists it).
+   the create-time `candidate_key` stamped in `metadata.x_routing_exp2_arm_key`, because the task
+   id does not exist when the decision is applied (verified: `compute_candidate_key` hashes
+   normalised title+files), and the live `tasks.candidate_key` column drifts on later metadata
+   writes. Decision 1 still holds: the stamp is the KEY, not the arm, and `split_bucket` is the
+   arm's only home.
 7. **Pre-registration lives in the task texts (γ, η), not only in the PRD**, so the gate's
    escalation text carries the stop rule the ruling is made against.
-8. **Treated population for experiment 1 is the five client/greenfield projects**; dark-factory
-   runs the same rules as a null contrast and reify is left out.
+8. **Treated population for experiment 1 is four client/greenfield projects**: solar-challenge-platform,
+   scoping-intake, solar-challenge and stream-touch (Leo, 2026-11-28, esc-11934-1: know-live dropped, idle 30 days). Dark-factory
+   and reify are both left out (amendment 2026-11-17, task 8375).
 9. **Out of scope and deliberately so:** any architect model or effort change, the model
    registry, fable on the ladder, a tier change for any role other than the implementer and
    debugger on the arm rule (debugger follows the same rules as today).
@@ -237,8 +262,8 @@ def split_bucket(salt: str, task_id: str, buckets: int) -> int:
 
 Invariants: `buckets >= 2`; `0 <= result < buckets`; `task_id` is the task's id as a string
 exactly as `RouteInputs.task_id` carries it (digits, no project prefix) for experiment 1, and the
-16-char `candidate_key` for experiment 2 (the second argument is any stable string key; the
-caller names which); the same (salt, key) always yields the same bucket; changing the salt
+create-time `candidate_key` the curator stamped in `metadata.x_routing_exp2_arm_key` for
+experiment 2 (the second argument is any stable string key; the caller names which); the same (salt, key) always yields the same bucket; changing the salt
 re-shuffles arms. Error semantics: `buckets < 2`
 raises `ValueError` at the call site, and `SplitMatch` validation makes that unreachable from
 config.
@@ -268,8 +293,8 @@ Labels are PRD-internal; ids are assigned at decompose. Sizing per the overlay's
   trailing 30 days with salt `routing-exp-1` prints the imbalance table and exits 0; a fixture
   with a forced skew exits non-zero. Prereqs: α.
 - **γ — experiment-1 rule table** (normal, `complexity=simple`; `defaults.yaml`,
-  `dark-factory-orchestrator.yaml` rules block, `test_routing_byte_equivalence.py` or its
-  successor updated to the new table, pre-registration text in the task). Signal: the config
+  `test_routing_byte_equivalence.py` or its successor updated to the new table,
+  pre-registration text in the task). Signal: the config
   tests pass with the two split rules in the stated order; `resolve_route` on a 3-module plan
   yields opus for bucket 0 and the config model for bucket 1. Prereqs: α.
 - **δ — arm experiment 1** (deterministic; `before_done` = `scripts/routing_experiment_arm.sh`,
@@ -307,6 +332,6 @@ failures; a separate one-line ruling).
    split mechanism stays, add a per-task rollup to `digest.py` keyed by salt. Decide at η.
 2. **Interim read mechanics.** Suggested resolution: Leo runs the readout by hand at 14 days; no
    second gate. Decide during δ.
-3. **Whether the debugger should follow the arm rule.** Suggested resolution: yes, as today the
-   two roles share the rule; its decisions are 5% of the implementer's and do not move the
-   readout. Decide during γ.
+3. **Whether the debugger should follow the arm rule.** Decided in γ: yes, both split rules
+   match role `[implementer, debugger]`, as the two roles shared the rule before; its decisions
+   are 5% of the implementer's and do not move the readout.

@@ -1,0 +1,60 @@
+{
+  "task_id": "6661",
+  "reason": "net-additive: docs-class arm of the re-verify gate (ReverifyGateDecision docs invariants, _decide_reverify_gate docs-or-full choice), the decided_gate path of run_post_merge_verify, and the docs_superseded release of stacked successors' pre-rebase commits",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/dead_base_ledger.py",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py",
+      "baseline": 49,
+      "current": 54
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify::_merge_gate_decision",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/reverify_gate_decision.py",
+      "baseline": 7,
+      "current": 15
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/reverify_gate_decision.py::ReverifyGateDecision::__post_init__",
+      "baseline": 4,
+      "current": 7
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/reverify_gate_decision.py::ReverifyGateDecision::event_data",
+      "baseline": 0,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1482,
+      "current": 1483
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_candidate_after_gate",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5426,
+      "current": 5441
+    }
+  ]
+}

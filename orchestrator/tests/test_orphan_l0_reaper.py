@@ -1,28 +1,26 @@
-"""Tests for Harness._reap_orphan_l0_escalations() and ReviewCheckpoint._promote_reviewer_escalations()."""
+"""Tests for Harness._reap_orphan_l0_escalations()."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _curator_fake import FakeCurator
-from _orch_helpers import pydantic_spec
 from escalation.classify import (
     DONE_STEP_COMMIT_ORPHAN_CLASS,
     HARNESS_ROLE,
+    SCOPE_DIVERGENCE_SUGGESTED_ACTION,
     is_done_step_commit_orphan,
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_router import AGGREGATE_ROLE, status_info_sentinel
 from orchestrator.harness import Harness
-from orchestrator.review_checkpoint import ReviewCheckpoint, review_escalation_task_id
-from orchestrator.verify import VerifyResult
 
 
 @pytest.fixture
@@ -187,7 +185,7 @@ class TestOrphanL0Reaper:
         assert l1.task_id == 'review-abc'
         assert l1.agent_role == 'harness-orphan-reaper'
         assert l1.category == 'design_concern'
-        assert l1.suggested_action == 'manual_intervention'
+        assert l1.suggested_action == original.suggested_action
         assert l1.status == 'pending'
         assert original.summary in l1.summary  # original summary preserved
         # A1: the promoted L1 cites a durable branch ref, not the ephemeral
@@ -570,6 +568,29 @@ class TestDoneStepCommitArmUnderTheKillSwitch:
         assert len(l1s) == 0
 
     @pytest.mark.asyncio
+    async def test_done_step_commit_orphan_dismissed_when_subject_cancelled(
+        self, harness: Harness,
+    ):
+        """A cancelled subject will never land the step, so its done-step-commit
+        orphan is moot: dismissed, never promoted (amendment 2026-09-08 (b)(i))."""
+        queue = _bound_queue(harness)
+        orphan = _submit_aged_done_step_commit_orphan(
+            queue, 'task-cancelled', seconds_ago=300.0,
+        )
+        harness.scheduler.get_task = AsyncMock(
+            return_value={'status': 'cancelled', 'metadata': {}},
+        )
+
+        assert await harness._reap_orphan_l0_escalations() == 0
+
+        refreshed = queue.get(orphan.id)
+        assert refreshed is not None
+        assert (refreshed.status, refreshed.resolved_by) == (
+            'dismissed', 'harness-orphan-reaper',
+        )
+        assert _reaper_l1s(queue) == []
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'status',
         [
@@ -642,104 +663,6 @@ class TestDoneStepCommitArmUnderTheKillSwitch:
         assert refreshed.status == 'dismissed'
         assert refreshed.resolution is not None
         assert 'Auto-promoted to level 1' in refreshed.resolution
-
-
-class TestReviewerEscalationPromotion:
-    """ReviewCheckpoint._promote_reviewer_escalations promotes reviewer L0s to L1."""
-
-    @pytest.fixture
-    def checkpoint(self, tmp_path: Path) -> ReviewCheckpoint:
-        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-        config.project_root = tmp_path
-        cp = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
-        cp.escalation_queue = EscalationQueue(tmp_path / 'escalations')
-        return cp
-
-    def test_no_queue_is_noop(self, tmp_path: Path):
-        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-        config.project_root = tmp_path
-        cp = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
-        # escalation_queue defaults to None
-        assert cp._promote_reviewer_escalations('20260418T120000') == 0
-
-    def test_no_pending_escalations(self, checkpoint: ReviewCheckpoint):
-        assert checkpoint._promote_reviewer_escalations('20260418T120000') == 0
-
-    def test_promotes_l0_to_l1(self, checkpoint: ReviewCheckpoint):
-        review_id = '20260418T120000'
-        synthetic = review_escalation_task_id(review_id)
-        assert checkpoint.escalation_queue is not None
-        original = _submit_aged(
-            checkpoint.escalation_queue, synthetic, seconds_ago=1.0,
-        )
-
-        count = checkpoint._promote_reviewer_escalations(review_id)
-        assert count == 1
-
-        # Original dismissed
-        refreshed = checkpoint.escalation_queue.get(original.id)
-        assert refreshed is not None
-        assert refreshed.status == 'dismissed'
-        assert refreshed.resolved_by == 'review-checkpoint'
-
-        # L1 created
-        pending = checkpoint.escalation_queue.get_pending()
-        l1s = [e for e in pending if e.level == 1]
-        assert len(l1s) == 1
-        l1 = l1s[0]
-        assert l1.task_id == synthetic
-        assert l1.agent_role == 'review-checkpoint'
-        assert l1.category == original.category
-        assert l1.summary == original.summary
-        assert l1.detail == original.detail
-        assert l1.suggested_action == 'manual_intervention'
-
-    def test_only_matches_own_review_id(self, checkpoint: ReviewCheckpoint):
-        """An escalation from a different review_id is not promoted."""
-        assert checkpoint.escalation_queue is not None
-        _submit_aged(
-            checkpoint.escalation_queue,
-            review_escalation_task_id('20260418T000000'),
-            seconds_ago=1.0,
-        )
-        assert checkpoint._promote_reviewer_escalations('20260418T999999') == 0
-
-    def test_does_not_touch_l1(self, checkpoint: ReviewCheckpoint):
-        review_id = '20260418T120000'
-        synthetic = review_escalation_task_id(review_id)
-        assert checkpoint.escalation_queue is not None
-        _submit_aged(
-            checkpoint.escalation_queue, synthetic, seconds_ago=1.0, level=1,
-        )
-        assert checkpoint._promote_reviewer_escalations(review_id) == 0
-
-    def test_prompt_names_the_task_id_promotion_keys_on(
-        self, checkpoint: ReviewCheckpoint,
-    ):
-        review_id = '20260418T120000'
-        tid = review_escalation_task_id(review_id)
-        prompt = checkpoint._build_prompt(
-            mode='focused',
-            phase1=VerifyResult(
-                passed=True, summary='OK', test_output='', lint_output='', type_output='',
-            ),
-            modules=['orchestrator'],
-            briefing_content='',
-            review_id=review_id,
-        )
-
-        # Delimited on purpose: the agent_id `claude-review-<id>` already
-        # contains the bare `review-<id>` substring.
-        assert f'`{tid}`' in prompt
-        assert f'escalate_info(task_id="{tid}"' in prompt
-
-        assert checkpoint.escalation_queue is not None
-        _submit_aged(
-            checkpoint.escalation_queue, tid, seconds_ago=1.0, severity='info',
-        )
-        assert checkpoint._promote_reviewer_escalations(review_id) == 1
-        l1s = [e for e in checkpoint.escalation_queue.get_pending() if e.level == 1]
-        assert [e.task_id for e in l1s] == [tid]
 
 
 # ---------------------------------------------------------------------------
@@ -816,18 +739,14 @@ def _submit_aged_divergence(
     *,
     filing_claimant_run_id: str | None,
 ) -> Escalation:
-    """An aged L0 in the shape `TaskWorkflow._escalate_scope_invariant_violation` files.
-
-    `suggested_action='investigate_and_retry'` keeps it off the
-    done-step-commit arm.
-    """
+    """An aged L0 in the shape `TaskWorkflow._escalate_scope_invariant_violation` files."""
     return _submit_aged_blocking(
         harness, task_id, seconds_ago,
         filing_claimant_run_id=filing_claimant_run_id,
         agent_role=HARNESS_ROLE,
         category='infra_issue',
         summary=f'plan.files/metadata.files divergence detected for task {task_id}',
-        suggested_action='investigate_and_retry',
+        suggested_action=SCOPE_DIVERGENCE_SUGGESTED_ACTION,
     )
 
 
@@ -1035,9 +954,10 @@ class TestDivergenceL0FollowsTheFilingIncarnationAlone:
             pytest.param(_merge_phase_stamp, id='fresh-merge-phase'),
         ],
     )
-    async def test_a_signal_less_divergence_l0_is_promoted_without_reading_its_stamps(
+    async def test_a_signal_less_divergence_l0_is_promoted_whatever_its_stamps(
         self, harness: Harness, stamp,
     ) -> None:
+        """The row is read once, by the landing check, and its stamps change nothing."""
         esc = _submit_aged_divergence(
             harness, 'T1', 120.0, filing_claimant_run_id=_FILER_ID,
         )
@@ -1051,7 +971,7 @@ class TestDivergenceL0FollowsTheFilingIncarnationAlone:
         assert refreshed.status == 'dismissed'
         assert refreshed.resolved_by == 'harness-orphan-reaper'
         assert len(_pending_l1s(harness, 'T1')) == 1
-        getter.assert_not_awaited()
+        getter.assert_awaited_once_with('T1')
 
     async def test_a_live_in_slot_reviewers_divergence_l0_is_deferred_however_old_its_dispatch(
         self, harness: Harness,
@@ -1072,6 +992,60 @@ class TestDivergenceL0FollowsTheFilingIncarnationAlone:
         assert refreshed is not None
         assert refreshed.status == 'pending'
         assert _pending_l1s(harness, 'T1') == []
+
+
+@pytest.mark.asyncio
+class TestScopeDivergenceL0OnALandedSubject:
+    """A divergence L0 asks for the task's lock scope to be reconciled before it
+    lands, so a merged or cancelled subject moots it; any other subject still
+    needs a human."""
+
+    @pytest.mark.parametrize(
+        'row',
+        [
+            pytest.param(
+                {'status': 'done', 'metadata': {'done_provenance': {'kind': 'merged'}}},
+                id='done-merged',
+            ),
+            pytest.param({'status': 'cancelled', 'metadata': {}}, id='cancelled'),
+        ],
+    )
+    async def test_it_is_dismissed_not_promoted(self, harness: Harness, row: dict) -> None:
+        esc = _submit_aged_divergence(harness, 'T1', 120.0, filing_claimant_run_id=None)
+        harness.scheduler.get_task = AsyncMock(return_value=row)
+
+        assert await harness._reap_orphan_l0_escalations() == 0
+
+        queue = _bound_queue(harness)
+        refreshed = queue.get(esc.id)
+        assert refreshed is not None
+        assert (refreshed.status, refreshed.resolved_by) == (
+            'dismissed', 'harness-orphan-reaper',
+        )
+        assert _reaper_l1s(queue) == []
+
+    @pytest.mark.parametrize(
+        'row',
+        [
+            pytest.param(
+                {'status': 'done', 'metadata': {'done_provenance': {'kind': 'found_on_main'}}},
+                id='done-found-on-main',
+            ),
+            pytest.param({'status': 'in-progress', 'metadata': {}}, id='in-progress'),
+            pytest.param(None, id='no-row'),
+        ],
+    )
+    async def test_it_is_still_promoted(self, harness: Harness, row: dict | None) -> None:
+        esc = _submit_aged_divergence(harness, 'T1', 120.0, filing_claimant_run_id=None)
+        harness.scheduler.get_task = AsyncMock(return_value=row)
+
+        assert await harness._reap_orphan_l0_escalations() == 1
+
+        queue = _bound_queue(harness)
+        refreshed = queue.get(esc.id)
+        assert refreshed is not None
+        assert refreshed.status == 'dismissed'
+        assert [e.task_id for e in _reaper_l1s(queue)] == ['T1']
 
 
 @pytest.mark.asyncio
@@ -1332,6 +1306,82 @@ def _reaper_l1s(queue: EscalationQueue) -> list[Escalation]:
         e for e in (queue.get(p.stem) for p in queue.queue_dir.glob('esc-*.json'))
         if e is not None and e.level == 1 and e.agent_role == 'harness-orphan-reaper'
     ]
+
+
+@pytest.mark.asyncio
+class TestTheReaperPromotesTheWholeFinding:
+    """The reaper's L1 carries the filer's whole finding, behind the reaper's
+    summary wrap and ahead of its durable-branch note."""
+
+    @staticmethod
+    def _submit_whole_finding(harness: Harness) -> Escalation:
+        queue = _bound_queue(harness)
+        esc = Escalation(
+            id=queue.make_id('T7385'),
+            task_id='T7385',
+            agent_role='implementer',
+            severity='blocking',
+            category='design_concern',
+            summary='Plan drift detected',
+            detail='Line one.\nLine two.',
+            suggested_action='investigate',
+            timestamp=_ago(300.0),
+            worktree='/home/leo/src/dark-factory/.worktrees/T7385',
+            level=0,
+            evidence=[{
+                'observation': 'plan names a file the diff never touches',
+                'measured_at': 'HEAD=9856ed15dc',
+                'ref': 'task/T7385',
+            }],
+            options=['A: keep', 'B: revert'],
+            root_cause='r',
+            project_id='dark_factory',
+        )
+        queue.submit(esc)
+        return esc
+
+    async def test_the_l1_carries_the_finding(self, harness: Harness) -> None:
+        l0 = self._submit_whole_finding(harness)
+
+        assert await harness._reap_orphan_l0_escalations() == 1
+
+        (l1,) = _reaper_l1s(_bound_queue(harness))
+        assert re.fullmatch(
+            r'Orphan L0 \(\d+s old, no active workflow\): ' + re.escape(l0.summary),
+            l1.summary,
+        )
+        assert l1.detail.startswith(l0.detail)
+        assert (
+            f'[promoted from {l0.id}: orphan L0 for task_id=T7385 (no active workflow)]'
+            in l1.detail
+        )
+        assert l1.detail.endswith(
+            '\n\n[note] originating worktree may be reaped; branch=task/T7385',
+        )
+        assert (
+            l1.suggested_action, l1.evidence, l1.options, l1.root_cause,
+            l1.project_id, l1.severity, l1.category,
+        ) == (
+            l0.suggested_action, l0.evidence, l0.options, l0.root_cause,
+            l0.project_id, l0.severity, l0.category,
+        )
+        assert l1.worktree is None
+        assert l1.agent_role == 'harness-orphan-reaper'
+        assert l1.filing_claimant_run_id == harness._filing_claimant_run_id
+
+    async def test_the_l0_is_dismissed_naming_the_l1(self, harness: Harness) -> None:
+        l0 = self._submit_whole_finding(harness)
+
+        await harness._reap_orphan_l0_escalations()
+
+        (l1,) = _reaper_l1s(_bound_queue(harness))
+        stored = _bound_queue(harness).get(l0.id)
+        assert stored is not None
+        assert (stored.status, stored.resolved_by) == ('dismissed', 'harness-orphan-reaper')
+        assert stored.resolution is not None
+        assert stored.resolution.startswith('Auto-promoted to level 1')
+        assert l1.id in stored.resolution
+        assert 'no active workflow' in stored.resolution
 
 
 @pytest.mark.asyncio

@@ -22,7 +22,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from fused_memory.reconciliation.task_filter import (
+from fused_memory.reconciliation.recon_prose_grammar import (
     STRICT_CLAUSE_BOUNDARY_RE,
     TASK_REF_RE,
 )

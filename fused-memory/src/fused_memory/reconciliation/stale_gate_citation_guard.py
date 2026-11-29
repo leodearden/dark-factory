@@ -27,7 +27,7 @@ from typing import Any
 
 from shared.task_metadata import ExternalDep
 
-from fused_memory.reconciliation.task_filter import TERMINAL_OUTCOME_RE
+from fused_memory.reconciliation.recon_prose_grammar import TERMINAL_OUTCOME_RE
 
 __all__ = [
     'ERROR_TYPE',

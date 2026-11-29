@@ -6,7 +6,8 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -19,8 +20,13 @@ from shared.cli_invoke import (
 )
 
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.agents.roles import DEEP_REVIEWER, submit_only_instructions
+from orchestrator.agents.roles import (
+    DEEP_REVIEW_DEFECT_FILING,
+    DEEP_REVIEWER,
+    submit_only_instructions,
+)
 from orchestrator.config import OrchestratorConfig
+from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.relocated_venv import retire_relocated_venvs
 from orchestrator.review_pre_test import (
     PreTestCommandResult,
@@ -134,11 +140,18 @@ class ReviewReport:
         return self.outcome is ReviewOutcome.RAN
 
 
+def _modules_of(merges: Sequence[tuple[str, ...]]) -> list[str]:
+    """The modules the merges touched, each once, in first-merged order."""
+    return list(dict.fromkeys(module for merge in merges for module in merge))
+
+
 class ReviewCheckpoint:
     """Coordinates periodic deep review checkpoints during an orchestrator run.
 
     Tracks successful merges, triggers focused reviews every N merges, and
-    optionally runs a full review after all tasks complete.
+    optionally runs a full review after all tasks complete.  A review's merge
+    scope is fixed when it starts: merges recorded while it runs stay
+    unreviewed and count toward the next review.
     """
 
     def __init__(
@@ -146,10 +159,13 @@ class ReviewCheckpoint:
         config: OrchestratorConfig,
         mcp: McpLifecycle,
         usage_gate: UsageGate | None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.config = config
         self.mcp = mcp
         self.usage_gate = usage_gate
+        self._clock = clock
         self.cost_store: CostStore | None = None
         self.escalation_queue: EscalationQueue | None = None
         self.run_id: str = ''
@@ -160,43 +176,54 @@ class ReviewCheckpoint:
         self.event_store: EventStore | None = None
 
         self._merge_count = 0
-        self._last_review_at_merge = 0
-        self._merged_modules: list[str] = []
+        # The modules of each merge no review that ran has covered, oldest first.
+        self._unreviewed_merges: list[tuple[str, ...]] = []
+        self._review_in_flight = False
         self._reports: list[ReviewReport] = []
 
         # Full-review rate-limit state (run-forever idle path).  Kept SEPARATE
-        # from the focused counters above because run_focused() advances
-        # _last_review_at_merge on every focused checkpoint that ran; the
-        # full-review ceiling must not be perturbed by focused cadence.
+        # from the unreviewed merges above, which every focused checkpoint that
+        # ran trims; the full-review ceiling must not be perturbed by focused
+        # cadence.
         self._last_full_review_time: float | None = None
         self._last_full_review_at_merge: int = 0
 
     def record_merge(self, modules: list[str]) -> None:
         """Record a successful task merge. Called by the harness after a DONE result."""
         self._merge_count += 1
-        # Deduplicate as we accumulate
-        for m in modules:
-            if m not in self._merged_modules:
-                self._merged_modules.append(m)
+        self._unreviewed_merges.append(tuple(modules))
         logger.debug(
-            'Review checkpoint: merge %d recorded, %d modules accumulated',
-            self._merge_count, len(self._merged_modules),
+            'Review checkpoint: merge %d recorded, %d unreviewed merges over %d modules',
+            self._merge_count, len(self._unreviewed_merges),
+            len(_modules_of(self._unreviewed_merges)),
         )
 
     def should_trigger(self) -> bool:
         """Return True when enough merges have accumulated since the last review."""
-        return (
-            self._merge_count - self._last_review_at_merge
-            >= self.config.review.interval
-        )
+        return len(self._unreviewed_merges) >= self.config.review.interval
+
+    @contextmanager
+    def _sole_review(self) -> Iterator[None]:
+        """Hold the one review slot: a review marks reviewed the merges unreviewed when it started, so two must never overlap."""
+        if self._review_in_flight:
+            raise RuntimeError(
+                'a review checkpoint is already running; reviews must not overlap, '
+                'because each marks reviewed the merges unreviewed when it started'
+            )
+        self._review_in_flight = True
+        try:
+            yield
+        finally:
+            self._review_in_flight = False
 
     async def run_focused(self) -> ReviewReport:
-        """Run a focused review scoped to modules that merged since the last checkpoint."""
-        modules = list(self._merged_modules)
-        report = await self._run_review('focused', modules)
-        if report.ran:
-            self._last_review_at_merge = self._merge_count
-            self._merged_modules.clear()
+        """Run a focused review scoped to the modules of the merges unreviewed when it starts."""
+        with self._sole_review():
+            covered = len(self._unreviewed_merges)
+            modules = _modules_of(self._unreviewed_merges)
+            report = await self._run_review('focused', modules)
+            if report.ran:
+                del self._unreviewed_merges[:covered]
         self._reports.append(report)
         return report
 
@@ -207,7 +234,8 @@ class ReviewCheckpoint:
         ``full_review_min_interval_secs`` since the last full review (the very
         first review is unconstrained on time — ``_last_full_review_time`` is
         None) AND at least ``full_review_min_tasks`` merges since the last full
-        review.  ``now`` is a ``time.monotonic()`` reading supplied by the
+        review.  ``now`` must be a reading of this checkpoint's
+        ``clock`` (``time.monotonic`` in production), supplied by the
         caller so it shares a clock with the timestamp ``run_full()`` records.
 
         Only consulted on the run-forever idle path; the exit / --until-idle
@@ -225,14 +253,16 @@ class ReviewCheckpoint:
         return time_gate and task_gate
 
     async def run_full(self) -> ReviewReport:
-        """Run a full review of the entire project."""
-        report = await self._run_review('full', [])
-        if report.ran:
-            self._last_review_at_merge = self._merge_count
-            # Record full-review trackers so should_run_full() re-closes the gate.
-            self._last_full_review_time = time.monotonic()
-            self._last_full_review_at_merge = self._merge_count
-            self._merged_modules.clear()
+        """Run a full review of the entire project, covering the merges recorded when it starts."""
+        with self._sole_review():
+            covered = len(self._unreviewed_merges)
+            merges_at_start = self._merge_count
+            report = await self._run_review('full', [])
+            if report.ran:
+                del self._unreviewed_merges[:covered]
+                # Record full-review trackers so should_run_full() re-closes the gate.
+                self._last_full_review_time = self._clock()
+                self._last_full_review_at_merge = merges_at_start
         self._reports.append(report)
         return report
 
@@ -246,7 +276,7 @@ class ReviewCheckpoint:
             )
 
         review_id = datetime.now(UTC).strftime('%Y%m%dT%H%M%S')
-        start = time.monotonic()
+        start = self._clock()
 
         logger.info(
             'Review checkpoint [%s] starting — mode=%s, modules=%s',
@@ -290,15 +320,9 @@ class ReviewCheckpoint:
             role_name='deep_reviewer',
             role_defaults=RoleDefaults(
                 DEEP_REVIEWER.default_model,
-                # Layer-4 effort base kept == EffortConfig.deep_reviewer's
-                # default ('max') — the value config-layer-3 always supplies
-                # today, and the site's own pre-η getattr fallback was
-                # getattr(config.effort,'deep_reviewer','max'). AgentRole has no
-                # default_effort field, so effort is the one RoleDefaults field
-                # not sourced from DEEP_REVIEWER; matching the config default
-                # means a future EffortConfig field removal degrades to the same
-                # effort, not a silent 'max'→'high' drop.
-                'max',
+                # Kept == EffortConfig.deep_reviewer's default, pinned by
+                # orchestrator/tests/test_out_of_band_routing.py::TestDeepReviewerAdoptsResolveRoute
+                'xhigh',
                 DEEP_REVIEWER.default_budget, DEEP_REVIEWER.default_max_turns,
             ),
             config=self.config,
@@ -347,13 +371,13 @@ class ReviewCheckpoint:
                 tasks_created=[],
                 escalated_findings=0,
                 cost_usd=0.0,
-                duration_ms=int((time.monotonic() - start) * 1000),
+                duration_ms=int((self._clock() - start) * 1000),
                 phase1_working_tree=working_tree,
                 pre_test=pre_test,
             )
         completed_at = datetime.now(UTC).isoformat()
 
-        elapsed_ms = int((time.monotonic() - start) * 1000)
+        elapsed_ms = int((self._clock() - start) * 1000)
 
         if self.cost_store:
             try:
@@ -482,8 +506,6 @@ class ReviewCheckpoint:
         if self.escalation_queue is None:
             return 0
 
-        from escalation.models import Escalation
-
         synthetic_task_id = review_escalation_task_id(review_id)
         pending = self.escalation_queue.get_by_task(
             synthetic_task_id, status='pending', level=0,
@@ -493,25 +515,14 @@ class ReviewCheckpoint:
 
         promoted = 0
         for esc in pending:
-            reesc = Escalation(
-                id=self.escalation_queue.make_id(synthetic_task_id),
-                task_id=synthetic_task_id,
+            promote_l0_to_l1(
+                self.escalation_queue, esc,
                 agent_role='review-checkpoint',
-                severity=esc.severity,
-                category=esc.category,
-                summary=esc.summary,
-                detail=esc.detail,
-                suggested_action='manual_intervention',
-                worktree=esc.worktree,
-                workflow_state=esc.workflow_state,
-                level=1,
-            )
-            self.escalation_queue.submit(reesc)
-            self.escalation_queue.resolve(
-                esc.id,
-                'Auto-promoted to level 1 — review checkpoint has no steward',
-                dismiss=True,
+                why='review checkpoint has no steward',
+                detail_suffix='',
+                filing_claimant_run_id=None,
                 resolved_by='review-checkpoint',
+                worktree=esc.worktree,
             )
             promoted += 1
 
@@ -568,6 +579,7 @@ class ReviewCheckpoint:
             project_root_expr=f'"{project_root}"',
             step_label='1',
             caller_indent='     ',
+            defects=DEEP_REVIEW_DEFECT_FILING,
         )
 
         scope_block = ''
