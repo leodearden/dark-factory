@@ -78,6 +78,7 @@ from _fused_memory_tool_surface import (
     fused_memory_names,
     registered_fused_memory_tools,
 )
+from _pre_adjudicator_outcome import pre_adjudicator_outcome
 from _tool_surface_classification import assert_tool_surface_classified
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -1498,14 +1499,6 @@ async def test_a21_eval_set_tampered_skips_the_executor_and_files_one_blocking_r
     assert world.tasks.calls == []
 
 
-#: ``ProposalOutcome.to_payload``'s keys before the adjudicator fields, as at commit a473533aee.
-PRE_ADJUDICATOR_OUTCOME_KEYS = frozenset({
-    'state', 'acted_run_id', 'acted_at', 'verdict', 'reason_codes', 'predicate_version',
-    'canonical_id', 'canonical_minted', 'tagged_ids', 'tag_failure_ids', 'stripped_ids',
-    'gate_task_id', 'closure_codes',
-})
-
-
 async def pre_adjudicator_row(
     world: World,
     *,
@@ -1518,22 +1511,9 @@ async def pre_adjudicator_row(
 ) -> ReconLedgerRecord:
     """A decided proposal row as the executor wrote it before the adjudicator, onto the ledger."""
     acted_at = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
-    old_outcome = {
-        'state': state,
-        'acted_run_id': run_id,
-        'acted_at': acted_at,
-        'verdict': None,
-        'reason_codes': [],
-        'predicate_version': None,
-        'canonical_id': None,
-        'canonical_minted': False,
-        'tagged_ids': [],
-        'tag_failure_ids': [],
-        'stripped_ids': [],
-        'gate_task_id': None,
-        'closure_codes': [],
-    } | outcome_fields
-    assert set(old_outcome) == PRE_ADJUDICATOR_OUTCOME_KEYS
+    old_outcome = pre_adjudicator_outcome(
+        state=state, acted_run_id=run_id, acted_at=acted_at, **outcome_fields,
+    )
     record = ReconLedgerRecord(
         project_id=world.project_id,
         record_kind=RECORD_KIND_CONSOLIDATION_PROPOSAL,
