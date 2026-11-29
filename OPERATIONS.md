@@ -2743,6 +2743,18 @@ write it.
   `steward_session_mode`: `fresh_per_l0` | `resume`, applies from the next L0
   a steward handles)
 - Scheduler and watcher tuning knobs
+- `digest_enabled`, `digest_every_n_escalations`, `digest_dir`,
+  `digest_ewa_alpha` and `digest_ewa_threshold` (task 4559): the
+  per-N-escalation digest, and the EWA breaker that pauses the scheduler
+  (reason `ewa_trip_<value>`) when the EWA of escalation submissions per
+  done task exceeds `digest_ewa_threshold`. Read fresh at each digest check.
+  Green-tier on purpose: a breaker that halts fleet-wide dispatch must be
+  retunable without a fleet restart, the argument
+  `orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS` records for
+  `zero_progress_requeue` and `recovery_emission`. This is a tier statement,
+  not an invitation to retune: the threshold's default stays 24.6, which the
+  field's own comment in that file calls a held constant, not an empirical
+  number (task 4559 deliberately declined a retune).
 - `review.*` checkpoint knobs
 - `unblock_auto.*`
 - `session_resume.*` (whole submodel, including the `restore_from_archive`
