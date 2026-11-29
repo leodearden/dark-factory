@@ -37,6 +37,9 @@ with (root / 'order.txt').open('a') as order:
 if (module / 'grandchild').exists():
     child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
     (module / 'grandchild.pid').write_text(str(child.pid))
+if (module / 'progress').exists():
+    sys.stdout.write((module / 'progress').read_text())
+    sys.stdout.flush()
 if (module / 'sleep').exists():
     time.sleep(float((module / 'sleep').read_text()))
 if (module / 'signal').exists():
@@ -173,6 +176,10 @@ def _has_summary(lines: list[str]) -> bool:
     return any(line.startswith('== ') and line.endswith(' ==') for line in lines)
 
 
+def _no_verdict_header(module: str) -> str:
+    return f'# {module} reached no verdict; its output ended:'
+
+
 def _logged(report: str, module: str) -> Path:
     """The log path *report*'s end line for *module* names."""
     line = next(line for line in report.splitlines() if line.startswith(f'# {module}:'))
@@ -245,6 +252,30 @@ class TestRunAudit:
         assert not _has_summary(report.splitlines()), report
         grandchild = int((alpha / 'grandchild.pid').read_text())
         await poll_responsive(lambda: not pid_running(grandchild), label=f'grandchild {grandchild} to be reaped')
+
+    async def test_a_timed_out_modules_output_so_far_is_quoted_into_the_report(self, tree, capsys, tmp_path):
+        alpha = tree.module('alpha', output=_GREEN, rc=0, verify_command_timeout_secs=5)
+        (alpha / 'progress').write_text('..F. [ 40%]\nFAILED tests/t.py::hung - echoed\n== 1 failed in 1.0s ==\n')
+        (alpha / 'sleep').write_text('60')
+
+        _, report = await _audit(tree, capsys)
+
+        lines = report.splitlines()
+        header = lines.index(_no_verdict_header('alpha'))
+        assert lines[header + 1:header + 4] == [
+            '#   | ..F. [ 40%]', '#   | FAILED tests/t.py:hung - echoed', '#   | == 1 failed in 1.0s ==',
+        ], report
+        record = await _lane_record(tmp_path, report)
+        assert record.failures == ()
+        assert record.session_complete is False
+
+    async def test_a_timed_out_module_that_printed_nothing_quotes_why_it_ended(self, tree, capsys):
+        alpha = tree.module('alpha', output=_GREEN, rc=0, verify_command_timeout_secs=5)
+        (alpha / 'sleep').write_text('60')
+
+        _, report = await _audit(tree, capsys)
+
+        assert any(line.startswith('#   | Command timed out after') for line in report.splitlines()), report
 
     async def test_a_module_killed_by_a_signal_leaves_the_session_incomplete(self, tree, capsys, tmp_path):
         tree.module('alpha', output=_ALPHA_RED, rc=1)
