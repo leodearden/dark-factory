@@ -39,6 +39,7 @@ from shared.defects import (
     PlanCheckOutcome,
     Proof,
     ProofOutcome,
+    RefComponentSpec,
     Retirement,
     RetirementCode,
     RetirementReason,
@@ -67,6 +68,9 @@ from shared.defects import (
     parse_declare_event,
     parse_outcome_event,
     parse_ref,
+    ref_components,
+    ref_shape,
+    ref_task_id,
     require_unique_refs,
 )
 from shared.finding_key import finding_key
@@ -301,6 +305,48 @@ def test_unknown_prefix_lists_the_known_prefixes() -> None:
         parse_ref('bogus:1')
     for prefix in ('review', 'finding', 'redmain', 'followup', 'human', 'portal', 'explore'):
         assert prefix in str(excinfo.value)
+
+
+class TestGrammarAccessors:
+    def test_ref_shape_names_the_prefix_and_components(self) -> None:
+        assert ref_shape(DefectOrigin.AGENT_FOLLOWUP) == 'followup:<spawned_from>:<suggestion_hash>'
+        assert ref_shape(DefectOrigin.EXPLORATORY) == 'explore:<run>:<n>'
+
+    @pytest.mark.parametrize('origin', list(DefectOrigin), ids=str)
+    def test_every_origin_has_a_shape_and_components(self, origin: DefectOrigin) -> None:
+        components = ref_components(origin)
+        assert components
+        assert all(isinstance(c, RefComponentSpec) for c in components)
+        assert all(c.name and c.description for c in components)
+        assert ref_shape(origin)
+
+    @pytest.mark.parametrize('origin', list(_ROUND_TRIP), ids=str)
+    def test_components_are_in_grammar_order(self, origin: DefectOrigin) -> None:
+        mint, _ = _ROUND_TRIP[origin]
+        parsed_names = [name for name, _ in parse_ref(mint()).components]
+        assert parsed_names == [c.name for c in ref_components(origin)]
+
+    @pytest.mark.parametrize('origin', list(_ROUND_TRIP), ids=str)
+    def test_shape_is_the_one_a_malformed_ref_message_names(self, origin: DefectOrigin) -> None:
+        mint, _ = _ROUND_TRIP[origin]
+        with pytest.raises(MalformedDefectRef) as excinfo:
+            parse_ref(f'{mint()}:extra')
+        assert ref_shape(origin) in str(excinfo.value)
+
+    def test_component_spec_is_a_hashable_value(self) -> None:
+        spec = ref_components(DefectOrigin.EXPLORATORY)[0]
+        assert {spec, RefComponentSpec(spec.name, spec.description)} == {spec}
+
+    @pytest.mark.parametrize('text', ['1', '202', '8414'])
+    def test_ref_task_id_reads_a_task_id_the_grammar_accepts(self, text: str) -> None:
+        assert ref_task_id(text) == int(text)
+        assert parse_ref(mint_followup_ref(int(text), 'abc')).components[0] == ('spawned_from', text)
+
+    @pytest.mark.parametrize('text', ['0', '0202', '', ' 7', '7\n', '-3', '+3', 'abc', '٢'])
+    def test_ref_task_id_refuses_what_the_grammar_refuses(self, text: str) -> None:
+        assert ref_task_id(text) is None
+        with pytest.raises(MalformedDefectRef):
+            parse_ref(f'followup:{text}:abc')
 
 
 # --- Leaf records --------------------------------------------------------------

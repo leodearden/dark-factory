@@ -79,6 +79,7 @@ __all__ = [
     'Proof',
     'ProofOutcome',
     'RETIREMENT_TRANSITIONS',
+    'RefComponentSpec',
     'Retirement',
     'RetirementCode',
     'RetirementReason',
@@ -107,6 +108,9 @@ __all__ = [
     'parse_declare_event',
     'parse_outcome_event',
     'parse_ref',
+    'ref_components',
+    'ref_shape',
+    'ref_task_id',
     'require_unique_refs',
 ]
 
@@ -317,6 +321,29 @@ _REF_GRAMMAR: MappingProxyType[DefectOrigin, _RefForm] = MappingProxyType(
 _ORIGIN_BY_PREFIX: MappingProxyType[str, DefectOrigin] = MappingProxyType(
     {form.prefix: origin for origin, form in _REF_GRAMMAR.items()}
 )
+
+
+@dataclass(frozen=True)
+class RefComponentSpec:
+    """One component of an origin's ref form, as a filer must be told it."""
+
+    name: str
+    description: str
+
+
+def ref_shape(origin: DefectOrigin) -> str:
+    """The ref form of *origin*, e.g. ``followup:<spawned_from>:<suggestion_hash>``."""
+    return _REF_GRAMMAR[origin].shape
+
+
+def ref_components(origin: DefectOrigin) -> tuple[RefComponentSpec, ...]:
+    """The components of *origin*'s ref form, in grammar order."""
+    return tuple(RefComponentSpec(c.name, c.description) for c in _REF_GRAMMAR[origin].components)
+
+
+def ref_task_id(text: str) -> int | None:
+    """The task id *text* spells as a ref component, or None when the grammar refuses it."""
+    return int(text) if _POSITIVE_INT.fullmatch(text) else None
 
 
 class MalformedDefectRef(ValueError):

@@ -7,8 +7,9 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Literal, TypeVar
 
-from shared.defects import IssueKind, RulingSubject
+from shared.defects import DefectOrigin, IssueKind, RulingSubject
 from shared.followup_items import (
+    BUNDLE_MINTED_DEFECT_ORIGIN,
     FOLLOWUP_ITEMS_METADATA_KEY,
     FOLLOWUP_ITEMS_REFUSED_ERROR,
     MAX_FOLLOWUP_ITEMS,
@@ -22,6 +23,7 @@ from orchestrator.agents.branch_history_guidance import (
 )
 from orchestrator.agents.briefing import OPEN_INFO_NOTES_HEADING
 from orchestrator.agents.code_quality import guidance
+from orchestrator.agents.defect_filing import DefectFiling, render_defect_filing
 from orchestrator.agents.detector_guidance import (
     IMPLEMENTER_SUPPRESSION_RULES,
     STEWARD_GUARD_INTENT_RULE,
@@ -1631,6 +1633,7 @@ def submit_only_instructions(
     step_label: str = '1',
     extra_submit_guidance: str = '',
     caller_indent: str = '',
+    defects: DefectFiling | None,
 ) -> str:
     """Return a one-step ``submit_task``-only instruction block.
 
@@ -1656,11 +1659,16 @@ def submit_only_instructions(
         extra_submit_guidance: Optional per-site extra guidance paragraph.
         caller_indent: Prefix string applied to every line of the returned
             block via :func:`textwrap.indent`.
+        defects: How this site's filings declare the defects a candidate carries,
+            rendered after the extra guidance; None for a site that declares none.
+            Required, so every new filing site decides.
     """
     metadata_normalized = metadata_template.replace('\n', '\n   ')
     extra = (
         '\n' + textwrap.indent(extra_submit_guidance.rstrip(), '   ') + '\n'
     ) if extra_submit_guidance.strip() else '\n'
+    if defects is not None:
+        extra += textwrap.indent(render_defect_filing(defects), '   ') + '\n'
     raw = (
         f'{step_label}. Call `submit_task`(title=..., description=..., priority=...,\n'
         f'   metadata={metadata_normalized},\n'
@@ -1679,6 +1687,19 @@ def submit_only_instructions(
         + _COMPLEXITY_RUBRIC
     )
     return textwrap.indent(raw, caller_indent)
+
+
+FOLLOWUP_DEFECT_FILING = DefectFiling.boundary_minted(BUNDLE_MINTED_DEFECT_ORIGIN)
+STEWARD_DEFECT_FILING = DefectFiling.filer_minted(
+    DefectOrigin.AGENT_FOLLOWUP,
+    spawned_from='the `spawned_from` you send in this metadata',
+    suggestion_hash='the `suggestion_hash` you send in this metadata',
+)
+DEEP_REVIEW_DEFECT_FILING = DefectFiling.filer_minted(
+    DefectOrigin.EXPLORATORY,
+    run='the `review_id` you send in this metadata',
+    n="the defect's 1-based number across every defect you declare in this review",
+)
 
 
 # Task 2640 — Source 1: file follow-up work discovered OUTSIDE the current task's
@@ -1732,6 +1753,7 @@ reaper to maybe recover:
         "turns it into a deterministic human gate (docs/task-authoring.md §4-5).\n"
         "Docs, code and test edits are agent work — never mark them operational."
     ),
+    defects=FOLLOWUP_DEFECT_FILING,
 )
 
 ARCHITECT.system_prompt += _FOLLOWUP_FILING_INSTRUCTIONS
@@ -1918,6 +1940,7 @@ classification has already been done by a triage agent. Do NOT re-classify. Inst
         'wait on the curator.'
     ),
     caller_indent='   ',
+    defects=STEWARD_DEFECT_FILING,
 ) + """
 2. For notable conventions among accepted items: write via `add_memory`
    with category `preferences_and_norms` and `entities` set to `[]`, since a
@@ -1943,6 +1966,7 @@ classification has already been done by a triage agent. Do NOT re-classify. Inst
         "R4 idempotency key — required."
     ),
     caller_indent='  ',
+    defects=STEWARD_DEFECT_FILING,
 ) + """
 - **convention** — Pattern-level insight for future agents. Write via `add_memory`
   with category `preferences_and_norms` and `entities` set to `[]`, unless it
@@ -2097,6 +2121,7 @@ convert it into a task candidate and then close it:
         'present so a re-swept note dedupes instead of double-filing.'
     ),
     caller_indent='   ',
+    defects=STEWARD_DEFECT_FILING,
 ) + """
    b. Then close the swept info-note via `resolve_issue`, citing the submitted
       ticket id (or the created/combined task id) so the same note is not swept
@@ -2233,6 +2258,7 @@ or expired tickets as a follow-up escalation):
         '  `escalation_id`/`suggestion_hash` are the R4 idempotency keys — required for dedupe of re-queued findings.\n'
         '- `project_root`: use the value from your Agent Identity section'
     ),
+    defects=DEEP_REVIEW_DEFECT_FILING,
 ) + """
 
 ## Rules
