@@ -96,6 +96,7 @@ from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.reconciliation.consolidation_adjudicator import Decision
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     EVAL_SET_PATH,
+    MAX_UNANSWERED,
     STALL_BACKOFF,
     TRANSPORT_ATTEMPTS,
     BoundName,
@@ -1331,8 +1332,7 @@ class FirstCallObserver(ScriptedResponses):
         super().__init__(answer)
         self._ledger = ledger
         self._identity = identity
-        self._observed = False
-        self.state_at_first_call: str | None = None
+        self.state_at_first_call: CalibrationState | None = None
 
     async def __call__(
         self,
@@ -1345,10 +1345,10 @@ class FirstCallObserver(ScriptedResponses):
         timeout: float,
         reasoning_effort: str | None,
     ) -> ResponsesReply:
-        if not self._observed:
-            self._observed = True
+        if not self.requests:
             row = await self._ledger.get_by_identity(**adjudicator_calibration_key(self._identity))
-            self.state_at_first_call = None if row is None else row.state
+            if row is not None:
+                self.state_at_first_call = CalibrationRecord.from_ledger_record(row).state
         return await super().__call__(
             model=model,
             instructions=instructions,
@@ -1374,7 +1374,7 @@ async def test_a13_calibration_passes_then_the_next_cycle_executes(tmp_path, unc
 
     first = await world.cycle('run-a13-1', emit=[Emission(TOPIC, world.fake.seed_many(3))])
 
-    assert observer.state_at_first_call == 'running'
+    assert observer.state_at_first_call is CalibrationState.RUNNING
     calibration = await world.calibration()
     assert (calibration.state, calibration.attempt) == (CalibrationState.PASS, 1)
     assert first.report.stats['auto_consolidation_calibration'] == 'pass'
@@ -1440,6 +1440,10 @@ async def test_a15_inconclusive_calibration_stalls_after_three_runs_then_restart
     cases = load_eval_set()
     settings = world.adjudicator.settings
     adjudicated_ids = [case.case_id for case in cases if case_exclusion(case, settings) is None]
+    assert len(adjudicated_ids) >= UNANSWERED_CASES > MAX_UNANSWERED, (
+        f'an inconclusive run needs more than {MAX_UNANSWERED} cases unanswered; this row times '
+        f'out {UNANSWERED_CASES} of the {len(adjudicated_ids)} adjudicated cases'
+    )
     timeouts = [sdk_timeout()] * (TRANSPORT_ATTEMPTS * TIMED_OUT_RUNS)
     key = EvalAnswerKey(
         cases, deviations={cid: timeouts for cid in adjudicated_ids[:UNANSWERED_CASES]},
