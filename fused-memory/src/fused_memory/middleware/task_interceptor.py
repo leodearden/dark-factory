@@ -138,6 +138,7 @@ from fused_memory.middleware.followup_hold import (
     release_held,
     releases_holder,
     remove_holder_edge,
+    repromote,
     starts_waiting,
 )
 from fused_memory.middleware.followup_promotion_escalation import file_followup_promotion_failure
@@ -2369,6 +2370,26 @@ class TaskInterceptor:
             emit=self.hold_emit(project_root),
             known_roots=known_roots,
         )
+
+    async def repromote_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> tuple[int, ...]:
+        """One pass of the repromote sweep over *project_root*; see ``followup_hold.repromote``.
+
+        A failed pass is logged and escalated like a failed trigger promotion; the next pass retries.
+        """
+        tm = await self._ensure_taskmaster()
+        promoted = await self._run_promotion(
+            'repromote_sweep',
+            lambda: repromote(
+                tm, project_root,
+                write_lock=self._write_lock(resolve_project_id(project_root)),
+                emit=self.hold_emit(project_root),
+                known_roots=known_roots,
+            ),
+            project_root=project_root, task_id=None,
+        )
+        if promoted:
+            logger.info('followup repromote sweep promoted %s in %s', list(promoted), project_root)
+        return promoted or ()
 
     async def _run_promotion(
         self,

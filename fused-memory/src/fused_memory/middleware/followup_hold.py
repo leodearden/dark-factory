@@ -86,6 +86,7 @@ __all__ = [
     'release_held',
     'releases_holder',
     'remove_holder_edge',
+    'repromote',
     'starts_waiting',
     'unregister_promotion_guard',
     'waits_on_its_dependencies',
@@ -113,6 +114,15 @@ _BACKFILL_FIELDS: Final = (
     *(f'metadata.{key}' for key in (*_HOLD_SCOPE_KEYS, FOLLOWUP_HOLD_METADATA_KEY)),
 )
 _EXTERNAL_DEPS_FIELDS: Final = ('id', 'metadata.external_deps')
+_REPROMOTE_FIELDS: Final = (
+    'id',
+    'status',
+    'dependencies',
+    *(
+        f'metadata.{key}'
+        for key in (FOLLOWUP_HOLD_METADATA_KEY, 'external_deps', *_CITATION_KEYS, FINDING_SET_HOLD_METADATA_KEY)
+    ),
+)
 _METADATA_SOURCE: Final = 'followup_hold'
 _RELEASE_REF: Final = 'release_holder'
 _REMOVE_REF: Final = 'remove_dependency'
@@ -1074,6 +1084,80 @@ async def _cited_by_other_projects(
             task_id for task in waiting['tasks'] for task_id in _external_citations(task, project_id)
         )
     return frozenset(cited)
+
+
+async def repromote(
+    tm: TaskBackendProtocol,
+    project_root: str,
+    *,
+    write_lock: asyncio.Lock,
+    emit: HoldEmit,
+    known_roots: Sequence[str],
+) -> tuple[int, ...]:
+    """Re-drive every promotion whose trigger's write landed without it; returns the promoted ids.
+
+    Three kinds are re-derivable from the store: a held task that a waiting local task depends on;
+    one that a waiting task in a known project names in ``external_deps``; and one carrying a
+    citation, unless it carries ``finding_set_hold``, whose citation is deferred. A combine or a
+    release leaves nothing to re-derive, so its escalation is its recovery.
+
+    Every root is read, with no lock, before any write, so a failed read propagates with nothing
+    promoted. Each promotion then takes *write_lock* on its own and re-checks under it.
+    """
+    rows = {root: await _active_rows(tm, root) for root in dict.fromkeys([project_root, *known_roots])}
+    held_rows = [row for row in rows[project_root] if held_by(row) is not None]
+    held = frozenset(int(row['id']) for row in held_rows)
+    if not held:
+        return ()
+    project_id = resolve_project_id(project_root)
+    external = sorted({
+        seed for root, root_rows in rows.items() for seed in _external_seeds(root, root_rows, project_id, held)
+    })
+    promoted: list[int] = []
+    for dependent in _waiting_local_dependents(rows[project_root], held):
+        async with write_lock:
+            promoted += await promote_dependencies_of(tm, project_root, dependent, emit=emit)
+    for held_id, ref in external:
+        async with write_lock:
+            promoted += await promote(tm, project_root, held_id, by=PromotionCause.DEPENDENT, ref=ref, emit=emit)
+    for held_id, citation in _citation_seeds(held_rows):
+        async with write_lock:
+            promoted += await promote(tm, project_root, held_id, by=PromotionCause.CITATION, ref=citation, emit=emit)
+    return tuple(promoted)
+
+
+async def _active_rows(tm: TaskBackendProtocol, project_root: str) -> list[dict[str, Any]]:
+    return (await tm.get_tasks(project_root, statuses=sorted(ACTIVE), fields=_REPROMOTE_FIELDS))['tasks']
+
+
+def _waiting_local_dependents(rows: Iterable[Mapping[str, object]], held: frozenset[int]) -> list[int]:
+    held_names = {str(task_id) for task_id in held}
+    return sorted(
+        int(str(row['id'])) for row in rows
+        if waits_on_its_dependencies(row) and not held_names.isdisjoint(_local_dependencies(row))
+    )
+
+
+def _external_seeds(
+    root: str, rows: Iterable[Mapping[str, object]], project_id: str, held: frozenset[int],
+) -> set[tuple[int, str]]:
+    """Each held task a waiting row of *root* names in ``external_deps``, with that row's qualified id."""
+    citing_project = resolve_project_id(root)
+    return {
+        (held_id, ExternalDep(project_id=citing_project, task_id=str(row['id'])).render())
+        for row in rows if waits_on_its_dependencies(row)
+        for held_id in external_dependencies(row).get(project_id, frozenset()) & held
+    }
+
+
+def _citation_seeds(held_rows: Iterable[Mapping[str, object]]) -> list[tuple[int, str]]:
+    """Each held row carrying a citation that would promote it: a finding-set member's citation is deferred."""
+    seeds: list[tuple[int, str]] = []
+    for row in held_rows:
+        citation = citation_ref(row.get('metadata'))
+        if citation is not None and _finding_set_deferral(row, PromotionCause.CITATION) is None:
+            seeds.append((int(str(row['id'])), citation))
+    return sorted(seeds)
 
 
 def _external_citations(task: Mapping[str, object], project_id: str) -> frozenset[int]:
