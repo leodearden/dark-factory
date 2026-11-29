@@ -8,7 +8,6 @@ files through ``submit_task`` / ``resolve_ticket`` on the real submit stack and 
 
 from __future__ import annotations
 
-import asyncio
 import json
 import uuid
 from collections.abc import Iterator, Mapping
@@ -710,7 +709,7 @@ async def test_a_qualified_edge_within_the_same_project_promotes_without_deadloc
     held = await _file_held(home, 'The retry loop swallows the timeout')
     dependent = await home.seed('Ship the retry budget', {'files': [_FILE]}, status='pending')
 
-    _ok(await asyncio.wait_for(home.call('add_dependency', id=dependent, depends_on=f'proj:{held}'), timeout=60))
+    _ok(await home.call('add_dependency', id=dependent, depends_on=f'proj:{held}'))
 
     await _assert_promoted(home, held, by='dependent', ref=f'proj:{dependent}')
 

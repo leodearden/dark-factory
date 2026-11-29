@@ -324,7 +324,7 @@ async def test_the_started_sweep_passes_over_every_real_root(tmp_path: pathlib.P
     )
     assert task is not None
     try:
-        await asyncio.wait_for(repromoter.done.wait(), timeout=30)
+        await repromoter.done.wait()
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

@@ -124,6 +124,7 @@ from fused_memory.middleware.followup_hold import (
     PromotionDeferredError,
     backfill,
     carry_hold_record,
+    external_dependencies,
     external_dependencies_to_promote,
     hold_birth,
     hold_scope,
@@ -5413,7 +5414,7 @@ class TaskInterceptor:
                         {'stage': 'record_task', 'error': str(exc)}
                     )
 
-        if birth_holder is None:
+        if birth_holder is None and external_dependencies({'metadata': metadata}):
             await self._run_promotion(
                 'promote_external_dependencies',
                 lambda: self._promote_external_dependencies_of(tm, project_root, task_id_str),
