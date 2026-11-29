@@ -261,7 +261,12 @@ class TestTheTombstoneNeverVetoesTheDelete:
         assert envelope['status'] == 'deleted'
         assert envelope['tombstones_written'] == 0
         assert envelope['tombstones_expected'] == 1
-        assert any(r.levelno == logging.WARNING for r in caplog.records)
+        assert [
+            r.getMessage() for r in caplog.records
+            if r.name == 'fused_memory.server.delete_tombstone'
+            and r.levelno == logging.WARNING
+            and '0 of 1' in r.getMessage()
+        ]
 
     @pytest.mark.asyncio
     async def test_a_failed_pre_read_leaves_an_id_only_tombstone(self, ledger):
@@ -357,7 +362,8 @@ class TestTheSurvivorPointerIsStampedOnlyWhenVerified:
 
     @pytest.mark.asyncio
     async def test_a_non_uuid_replacement_is_never_probed(self, ledger):
-        svc = _make_service(_corpus(), ledger)
+        corpus = _corpus()
+        svc = _make_service(corpus, ledger)
         instruction = 'search(query="the canonical entry")'
 
         envelope = await _call_delete(svc, replacement_memory_id=instruction)
@@ -366,7 +372,4 @@ class TestTheSurvivorPointerIsStampedOnlyWhenVerified:
         assert payload is not None
         assert payload['absorbed_by'] is None
         assert envelope['tombstone_replacement_unverified'] == instruction
-        assert [
-            call for call in svc.memory_exists.await_args_list
-            if instruction in (*call.args, *call.kwargs.values())
-        ] == []
+        assert ('memory_exists', instruction) not in corpus.calls

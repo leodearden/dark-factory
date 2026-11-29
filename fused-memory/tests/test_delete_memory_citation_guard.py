@@ -99,8 +99,13 @@ def _make_service(
 
     ``memory_exists`` is the target-existence probe the tool asks before any
     citation pass; *missing* names the ids it answers False for.
+
+    ``recon_ledger`` is ``None``: no tombstone store is wired, so a confirmed
+    delete writes no tombstone. Tombstoning is pinned in
+    tests/server/test_delete_memory_tombstone.py.
     """
     svc = AsyncMock()
+    svc.recon_ledger = None
     svc.delete_memory = AsyncMock(
         return_value={'status': 'deleted', 'store': 'mem0', 'id': DOOMED},
     )
