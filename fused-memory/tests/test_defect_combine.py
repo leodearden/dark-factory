@@ -28,9 +28,11 @@ from shared.defects import (
 )
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
 from shared.project_layout import tasks_db
+from shared.task_text_fingerprint import task_text_fingerprint
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.middleware.curator_types import CuratorDecision, RewrittenTask
+from fused_memory.models.reconciliation import EventType
 
 _FILES = ['src/app/a.py', 'src/app/b.py']
 _DECLARED_AT = datetime(2026, 11, 28, 9, 30, tzinfo=UTC)
@@ -197,17 +199,32 @@ async def test_a_follow_up_bundle_declares_an_agent_followup_defect(
 async def test_a_failed_declaration_write_creates_the_candidate_carrying_them(
     stack: Stack, curator_script: CuratorScript, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The trade-off: the rewrite has landed, so the candidate's work is on two tasks.
+
+    The rewritten target is finished like any combine (journalled and reembedded), and the
+    candidate is created as well so its declarations are not lost.
+    """
     async def _unwritable(self: SqliteTaskBackend, *args: Any, **kwargs: Any) -> Any:
         raise OSError('disk full')
 
     monkeypatch.setattr(SqliteTaskBackend, 'apply_defect_events', _unwritable)
     target_title = 'The request path'
-    target = await stack.seed(target_title, {'files': list(_FILES)})
+    planned = {'description': 'The original request path.', 'details': '- retry timeout'}
+    target = await stack.seed(target_title, {
+        'files': list(_FILES),
+        'plan_text_fp': task_text_fingerprint(planned['description'], planned['details']),
+        'plan_authored_at': '2026-11-27T00:00:00+00:00',
+    }, **planned)
     _combine_into(curator_script, target, target_title)
 
     _ticket, resolved = await stack.submit(**_candidate(_R, _S))
+    await stack.interceptor.drain()
 
     assert resolved.get('status') == 'created', resolved
     assert resolved['task_id'] != target
-    assert DEFECTS_METADATA_KEY not in await stack.metadata(target)
+    rewritten = await stack.row(target)
+    assert (rewritten['title'], rewritten['metadata']['curator_action']) == (_REWRITE.title, 'combine')
+    assert DEFECTS_METADATA_KEY not in rewritten['metadata']
+    assert [event['task_id'] for event in await stack.events(EventType.task_text_amended)] == [target]
+    assert curator_script.reembedded == [target]
     assert (await stack.metadata(resolved['task_id']))[DEFECTS_METADATA_KEY] == [_R, _S]
