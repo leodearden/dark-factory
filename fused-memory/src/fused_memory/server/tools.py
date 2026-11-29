@@ -164,6 +164,7 @@ from fused_memory.server.consolidation import (
 )
 from fused_memory.server.delete_tombstone import (
     read_delete_victim,
+    read_record_before_delete,
     tombstone_confirmed_delete,
 )
 from fused_memory.server.entities_gate import entities_gate
@@ -6669,20 +6670,10 @@ def create_mcp_server(
             # the consolidation itself. Unguarded, the propagated TimeoutError
             # would escape to `@mcp_tool_errors` and flatten the whole
             # envelope — losing every other id's disposition too.
-            try:
-                victim_record = await memory_service.get_memory_by_id(
-                    project_id=project_id, memory_id=supersede_id
-                )
-            except Exception:
-                logger.warning(
-                    'consolidate_memories: could not read %s before deleting it; '
-                    'its tombstone will carry the id alone, without metadata or '
-                    'created_at',
-                    supersede_id,
-                    exc_info=True,
-                    extra={'project_id': project_id, 'run_id': run_id},
-                )
-                victim_record = None
+            victim_record = await read_record_before_delete(
+                memory_service, project_id, supersede_id,
+                deleting_tool='consolidate_memories',
+            )
             # Where `created_at` lives in this record is the helper's to know:
             # see `reconciliation/mem0_tombstone.py::victim_from_record`.
             victim_content = (victim_record or {}).get('content')

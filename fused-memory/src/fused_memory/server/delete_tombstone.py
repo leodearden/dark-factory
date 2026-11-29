@@ -13,7 +13,10 @@ The tool calls two functions here, one on each side of the service delete:
   confirmed the delete.
 
 Both are fail-safe: a tombstone describes a delete and never vetoes or alters
-one. The coverage map of which delete paths tombstone lives in
+one. ``consolidate_memories`` makes its own pre-delete read through
+:func:`read_record_before_delete`, the policy beneath
+:func:`read_delete_victim`, because it also needs the record's content. The
+coverage map of which delete paths tombstone lives in
 ``reconciliation/mem0_tombstone.py``'s module docstring.
 """
 
@@ -34,23 +37,36 @@ logger = logging.getLogger(__name__)
 MCP_DELETE_MEMORY_DELETER = 'mcp_delete_memory'
 
 
-async def read_delete_victim(memory_service, project_id: str, memory_id: str) -> dict:
-    """The tombstone victim for *memory_id*, read while the record still exists.
+async def read_record_before_delete(
+    memory_service, project_id: str, memory_id: str, *, deleting_tool: str
+) -> dict | None:
+    """*memory_id*'s record, read while it still exists, or None.
 
-    A failed read degrades to an id-only victim with one WARNING: the read is
-    tombstone enrichment, and an enrichment miss must never veto the delete.
+    A failed read answers None with one WARNING naming *deleting_tool*: the
+    read is tombstone enrichment, and an enrichment miss must never veto the
+    delete.
     """
     try:
-        record = await memory_service.get_memory_by_id(project_id, memory_id)
+        return await memory_service.get_memory_by_id(
+            project_id=project_id, memory_id=memory_id
+        )
     except Exception:
         logger.warning(
-            'delete_memory: could not read %s before deleting it; its tombstone '
-            'will carry the id alone, without metadata or created_at',
+            '%s: could not read %s before deleting it; its tombstone will carry '
+            'the id alone, without metadata or created_at',
+            deleting_tool,
             memory_id,
             exc_info=True,
             extra={'project_id': project_id, 'memory_id': memory_id},
         )
-        record = None
+        return None
+
+
+async def read_delete_victim(memory_service, project_id: str, memory_id: str) -> dict:
+    """The tombstone victim for *memory_id*; id-only when the read misses or fails."""
+    record = await read_record_before_delete(
+        memory_service, project_id, memory_id, deleting_tool='delete_memory'
+    )
     return victim_from_record(memory_id, record)
 
 
