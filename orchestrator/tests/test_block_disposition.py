@@ -911,6 +911,71 @@ class TestRunLevelRequeueOutcomeKindSingleSourced:
         assert report.outcome == WorkflowOutcome.REQUEUED
         assert report.reason == 'SENTINEL_hard_down'
 
+    async def test_requeue_cause_is_single_sourced_from_table(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """The clause stamps ``disp.requeue_cause``: a sentinel row naming a
+        cause the real WarmLanePoolExhausted row does not carry shows up on
+        the report (task 6771)."""
+        from orchestrator.git_ops import WarmLanePoolExhausted
+        from orchestrator.requeue_cause import RequeueCause
+        from orchestrator.unblock_types import BlockClass
+        from orchestrator.workflow_types import BlockDisposition, RequeueKind
+
+        sentinel = BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=False,
+            requeue_kind=RequeueKind.REQUEUE,
+            counts_against_requeue_cap=True,
+            reason_prefix='SENTINEL_cause',
+            block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_LOCK_TIMEOUT,
+        )
+        report = await self._run_forcing_warm_lane_exc(
+            tmp_path, monkeypatch,
+            WarmLanePoolExhausted('all lanes assigned'), sentinel,
+        )
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.WARM_LANE_LOCK_TIMEOUT
+
+    async def test_row_without_a_cause_requeues_unclassified(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        from orchestrator.git_ops import WarmLanePoolExhausted
+        from orchestrator.requeue_cause import RequeueCause
+        from orchestrator.unblock_types import BlockClass
+        from orchestrator.workflow_types import BlockDisposition, RequeueKind
+
+        sentinel = BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=False,
+            requeue_kind=RequeueKind.REQUEUE,
+            counts_against_requeue_cap=True,
+            reason_prefix='SENTINEL_no_cause',
+            block_class=BlockClass.AGENT_FAILURE,
+        )
+        report = await self._run_forcing_warm_lane_exc(
+            tmp_path, monkeypatch,
+            WarmLanePoolExhausted('all lanes assigned'), sentinel,
+        )
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.UNCLASSIFIED
+
+    async def test_terminal_report_without_a_cause_reads_unclassified(self):
+        """The report run() synthesizes for a REQUEUED exit that stashed none
+        passes no cause."""
+        from orchestrator.requeue_cause import RequeueCause
+        from orchestrator.workflow_types import TerminalReport, WorkflowState
+
+        report = TerminalReport(
+            outcome=WorkflowOutcome.REQUEUED,
+            reason='',
+            phase=WorkflowState.PLAN,
+            detail='',
+            category=None,
+        )
+        assert report.requeue_cause is RequeueCause.UNCLASSIFIED
+
 
 # ---------------------------------------------------------------------------
 # step-11: _mark_blocked threads disposition.block_class into the dry-run
