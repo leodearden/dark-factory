@@ -248,7 +248,7 @@ class ContextAssembler:
             return []
         return await handler(event, project_id)
 
-    async def _memory_items(
+    async def _memory_items_with_task_facts(
         self, results: Sequence[MemoryResult], project_id: str, *, event_id: str,
     ) -> list[ContextItem]:
         """*results* as context items, then one block of the live facts of the tasks they name."""
@@ -281,7 +281,7 @@ class ContextAssembler:
             categories=categories,
             limit=self._search_limit,
         )
-        return await self._memory_items(results, project_id, event_id=event.id)
+        return await self._memory_items_with_task_facts(results, project_id, event_id=event.id)
 
     async def _ctx_memory_deleted(
         self, event: ReconciliationEvent, project_id: str,
@@ -295,7 +295,7 @@ class ContextAssembler:
             project_id=project_id,
             limit=3,
         )
-        return await self._memory_items(results, project_id, event_id=event.id)
+        return await self._memory_items_with_task_facts(results, project_id, event_id=event.id)
 
     async def _ctx_task_event(
         self, event: ReconciliationEvent, project_id: str,
@@ -391,7 +391,7 @@ class ContextAssembler:
                     _hint_journal_exc_logged = True
                 else:
                     logger.warning('journalling failed for hint query; hint results kept')
-        items.extend(await self._memory_items(hint_results, project_id, event_id=event.id))
+        items.extend(await self._memory_items_with_task_facts(hint_results, project_id, event_id=event.id))
         return items
 
     async def _ctx_task_deleted(
@@ -406,7 +406,7 @@ class ContextAssembler:
             project_id=project_id,
             limit=3,
         )
-        return await self._memory_items(results, project_id, event_id=event.id)
+        return await self._memory_items_with_task_facts(results, project_id, event_id=event.id)
 
     async def _ctx_episode_added(
         self, event: ReconciliationEvent, project_id: str,
@@ -420,5 +420,5 @@ class ContextAssembler:
             project_id=project_id,
             limit=self._search_limit,
         )
-        return await self._memory_items(results, project_id, event_id=event.id)
+        return await self._memory_items_with_task_facts(results, project_id, event_id=event.id)
 

@@ -4781,9 +4781,11 @@ def create_mcp_server(
             'result_ids', 'lookup' (found|no_such_task|could_not_check), plus
             'status'/'title'/'waits_on'/'finished' when found and 'reason' when
             could_not_check}], 'ambiguous', 'omitted_tasks',
-            'results_not_scanned'} for the tasks the results are about or
-            mention.  It is {'unavailable': reason} when no task store is
-            configured or the join failed.  Status words inside the memory text
+            'results_not_scanned'} for the tasks the search's own hits are
+            about or mention.  Text the grouping adds is not scanned: a parent
+            shown in a child-only match's slot, and amendments that were not
+            themselves hits.  It is {'unavailable': reason} when no task store
+            is configured or the join failed.  Status words inside the memory text
             are history; 'task_facts' is the live task store.  Nothing is added
             inside a result.
         """
