@@ -1085,3 +1085,69 @@ class TestHarnessThreadsApiErrorStatus:
 
         assert harness.scheduler._requeue_counts['t1'] == 1
         assert 't1' not in harness.scheduler._transient_requeue_counts
+
+
+class TestHarnessThreadsRequeueCause:
+    """Task 6771: TaskReport.requeue_cause rides _apply_retry_cap into the
+    requeue history, and a retry-cap storm filed through the real
+    EscalationQueue reads back from the digest as an annotated share."""
+
+    def _report(self, cause: RequeueCause):
+        from orchestrator.harness import TaskReport
+        from orchestrator.workflow import WorkflowOutcome
+
+        return TaskReport(
+            task_id='t1',
+            title='T1',
+            outcome=WorkflowOutcome.REQUEUED,
+            cost_usd=1.0,
+            steward_cost_usd=0.0,
+            block_reason=f'{cause} reason',
+            block_detail='d',
+            block_phase='plan',
+            requeue_cause=cause,
+        )
+
+    @pytest.mark.asyncio
+    async def test_apply_retry_cap_records_the_cause(
+        self, config: OrchestratorConfig,
+    ):
+        harness = _make_harness(config)
+
+        await harness._apply_retry_cap(
+            't1', self._report(RequeueCause.MODULE_LOCK_CONFLICT), True,
+        )
+
+        assert harness.scheduler.requeue_history('t1')[-1].requeue_cause is (
+            RequeueCause.MODULE_LOCK_CONFLICT
+        )
+
+    @pytest.mark.asyncio
+    async def test_cap_storm_reads_back_as_an_annotated_share(
+        self, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        from datetime import UTC, datetime, timedelta
+
+        from escalation.queue import EscalationQueue
+
+        from orchestrator import digest
+
+        escalations_dir = tmp_path / 'escalations'
+        harness = _make_harness(config)
+        harness._escalation_queue = EscalationQueue(escalations_dir)
+        harness.scheduler.set_task_status = AsyncMock()  # type: ignore[method-assign]
+
+        for _ in range(config.requeue_cap):
+            await harness._apply_retry_cap(
+                't1', self._report(RequeueCause.WARM_LANE_STEAL_FAILED), True,
+            )
+
+        now = datetime.now(UTC)
+        stats = digest.aggregate_escalations(
+            escalations_dir,
+            (now - timedelta(hours=1)).isoformat(),
+            (now + timedelta(hours=1)).isoformat(),
+        )
+        assert str(stats.dominant_category()) == (
+            '1/1 retry_cap_exhausted(warm_lane_steal_failed)'
+        )
