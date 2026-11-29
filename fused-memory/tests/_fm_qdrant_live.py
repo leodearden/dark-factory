@@ -187,6 +187,18 @@ def _check_absent(client: Any, collection_name: str) -> _SettleCheck:
     return _SettleCheck(settled=not present, seen='present' if present else 'absent')
 
 
+def _may_exist(client: Any, collection_name: str) -> bool:
+    """False only when the server answers that *collection_name* is absent; a check it leaves unanswered may hide a present one."""
+    from qdrant_client.http.exceptions import ResponseHandlingException
+
+    try:
+        return client.collection_exists(collection_name)
+    except ResponseHandlingException as exc:
+        if not _unanswered(exc):
+            raise
+        return True
+
+
 def _create_collection(
     client: Any, collection_name: str, vectors_config: Any, *, settle_timeout: float,
 ) -> None:
@@ -232,7 +244,9 @@ def ensure_fresh_collection(
     loud, no retry. A create or delete whose answer the client abandons on a
     read timeout is judged by whether the collection appears with every local
     shard Active and empty, or disappears, within *settle_timeout*; a state
-    read left unanswered the same way reads as not yet. An abandoned create cannot tell its
+    read left unanswered the same way reads as not yet. An existence check left
+    unanswered the same way is no evidence the collection is absent, so it is
+    deleted first; deleting an absent collection is a no-op. An abandoned create cannot tell its
     own collection from a stale one whose 409 it never read, so one that
     appears holding points fails rather than passing as fresh.
 
@@ -256,7 +270,7 @@ def ensure_fresh_collection(
 
     vectors_config = VectorParams(size=size, distance=distance or Distance.COSINE)
 
-    if client.collection_exists(collection_name):
+    if _may_exist(client, collection_name):
         _delete_collection(client, collection_name, settle_timeout=settle_timeout)
     try:
         _create_collection(
