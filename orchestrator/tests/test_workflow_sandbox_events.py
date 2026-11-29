@@ -159,19 +159,22 @@ class TestInvokeWiresEnsureSandboxDirs:
         hermetic = make_write_set(tmp_path)
         assert not hermetic.claude_fleet.exists()
         assert not hermetic.tree_sitter_cache.exists()
+        assert not hermetic.markup_guard_journal.exists()
         _stub_compute_write_set(monkeypatch, hermetic)
 
-        # Spy: record whether both carve-outs already exist on disk at the
+        # Spy: record whether every carve-out already exists on disk at the
         # moment writable_paths() is consumed into sandbox_extras. If
         # pre-creation is dropped or reordered AFTER this consumption, the
-        # FIRST observation is not (True, True) and the assertion below fails.
-        observations: list[tuple[bool, bool]] = []
+        # FIRST observation is not all True and the assertion below fails.
+        observations: list[tuple[bool, bool, bool]] = []
         orig_writable_paths = WriteSet.writable_paths
 
         def _recording_writable_paths(self):
-            observations.append(
-                (self.claude_fleet.is_dir(), self.tree_sitter_cache.is_dir()),
-            )
+            observations.append((
+                self.claude_fleet.is_dir(),
+                self.tree_sitter_cache.is_dir(),
+                self.markup_guard_journal.is_dir(),
+            ))
             return orig_writable_paths(self)
 
         monkeypatch.setattr(WriteSet, 'writable_paths', _recording_writable_paths)
@@ -185,18 +188,19 @@ class TestInvokeWiresEnsureSandboxDirs:
         assert observations, (
             'sandbox_extras must be built from write_set.writable_paths()'
         )
-        # ...and both carve-outs ALREADY existed on disk at that first
+        # ...and every carve-out ALREADY existed on disk at that first
         # consumption, i.e. _ensure_sandbox_dirs ran before it — the wiring
         # under test.
-        assert observations[0] == (True, True), (
-            'claude_fleet and tree_sitter_cache must be pre-created BEFORE '
-            'sandbox_extras is built: _ensure_sandbox_dirs is wired after '
+        assert observations[0] == (True, True, True), (
+            'claude_fleet, tree_sitter_cache and markup_guard_journal must be '
+            'pre-created BEFORE sandbox_extras is built: _ensure_sandbox_dirs is wired after '
             'compute_write_set and before the write_set.writable_paths() '
             'consumption'
         )
         # And the dirs are actually materialized on disk after dispatch.
         assert hermetic.claude_fleet.is_dir()
         assert hermetic.tree_sitter_cache.is_dir()
+        assert hermetic.markup_guard_journal.is_dir()
 
     async def test_each_failed_carve_out_warns_once_and_dispatch_continues(
         self, tmp_path, monkeypatch, caplog,
@@ -207,6 +211,7 @@ class TestInvokeWiresEnsureSandboxDirs:
             tmp_path,
             claude_fleet=blocker / 'fleet',
             tree_sitter_cache=blocker / 'tree-sitter',
+            markup_guard_journal=blocker / 'markup-guard',
         )
         _stub_compute_write_set(monkeypatch, write_set)
 
@@ -214,7 +219,9 @@ class TestInvokeWiresEnsureSandboxDirs:
             mock_cap_retry = await _invoke_unconfined(workflow, IMPLEMENTER, cwd)
 
         assert mock_cap_retry.await_count == 1
-        for failed in (write_set.claude_fleet, write_set.tree_sitter_cache):
+        for failed in (
+            write_set.claude_fleet, write_set.tree_sitter_cache, write_set.markup_guard_journal,
+        ):
             naming = _warnings_naming(caplog, failed)
             assert len(naming) == 1, naming
             assert 'task 42' in naming[0], naming
@@ -233,7 +240,9 @@ class TestInvokeWiresEnsureSandboxDirs:
 
         assert len(_warnings_naming(caplog, write_set.tree_sitter_cache)) == 1
         assert _warnings_naming(caplog, write_set.claude_fleet) == []
+        assert _warnings_naming(caplog, write_set.markup_guard_journal) == []
         assert write_set.claude_fleet.is_dir()
+        assert write_set.markup_guard_journal.is_dir()
 
 
 async def _task42_workflow(
