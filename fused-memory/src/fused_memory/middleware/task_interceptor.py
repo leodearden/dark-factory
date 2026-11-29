@@ -33,7 +33,7 @@ from shared.followup_items import (
 from shared.git_async import run_git
 from shared.mcp_envelope import write_failure_reason
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
-from shared.task_metadata import DoneProvenance
+from shared.task_metadata import DoneProvenance, ExternalDep
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
@@ -124,6 +124,7 @@ from fused_memory.middleware.followup_hold import (
     PromotionDeferredError,
     backfill,
     carry_hold_record,
+    external_dependencies_to_promote,
     hold_birth,
     hold_scope,
     is_holder,
@@ -2206,6 +2207,12 @@ class TaskInterceptor:
         # this check is a no-op.
         if result.get('success') is False and result.get('error') == 'status_write_not_persisted':
             return result
+        if interceptor_write_succeeded(result) and starts_waiting(old_status, status):
+            await self._run_promotion(
+                'promote_external_dependencies',
+                lambda: self._promote_external_dependencies_of(tm, project_root, task_id),
+                project_root=project_root, task_id=task_id, result=result,
+            )
 
         if (persisted_exception := audit_fields.get('claimant_exception')) is not None:
             logger.warning(
@@ -2392,6 +2399,32 @@ class TaskInterceptor:
                 file_followup_promotion_failure, project_root, stage=stage, task_id=task_id, error=exc,
             )
             return None
+
+    async def _promote_external_dependencies_of(
+        self, tm: TaskBackendProtocol, project_root: str, task_id: str,
+    ) -> None:
+        """Decision 14 across projects: promote each held task a waiting *task_id* names in ``external_deps``.
+
+        The caller holds no write lock. Each promotion takes the held task's own project lock, so
+        two write locks are never held at once, even when a task names its own project. A project
+        the server does not know promotes nothing: the scheduler already escalates an
+        unresolvable external dependency.
+        """
+        dependent = ExternalDep(project_id=resolve_project_id(project_root), task_id=str(task_id)).render()
+        cited = await external_dependencies_to_promote(tm, project_root, task_id)
+        for project_id, held_ids in sorted(cited.items()):
+            root = self._prefix_registry.root_for_project(project_id)
+            if root is None:
+                logger.warning(
+                    'followup promotion: task %s names project %s in external_deps, which this server '
+                    'does not know; nothing promoted there', dependent, project_id,
+                )
+                continue
+            for held_id in sorted(held_ids):
+                async with self._write_lock(resolve_project_id(root)):
+                    await promote(
+                        tm, root, held_id, by=PromotionCause.DEPENDENT, ref=dependent, emit=self.hold_emit(root),
+                    )
 
     def hold_emit(self, project_root: str) -> HoldEmit:
         """Journal a hold or promotion event for *project_root*; the emitter every ``followup_hold`` call takes."""
@@ -5359,6 +5392,14 @@ class TaskInterceptor:
                         {'stage': 'record_task', 'error': str(exc)}
                     )
 
+        if birth_holder is None:
+            await self._run_promotion(
+                'promote_external_dependencies',
+                lambda: self._promote_external_dependencies_of(tm, project_root, task_id_str),
+                project_root=project_root, task_id=task_id_str, result=result_dict,
+                warnings_key='post_create_warnings',
+            )
+
         if (
             decision is not None and decision.degraded_by_zot
             and curator is not None and candidate is not None
@@ -6371,6 +6412,12 @@ class TaskInterceptor:
                     get_task=tm.get_task,
                     file_finding=self._text_write_unconfirmed_filer,
                 )
+        if interceptor_write_succeeded(result) and promotion.external_deps_written:
+            await self._run_promotion(
+                'promote_external_dependencies',
+                lambda: self._promote_external_dependencies_of(tm, project_root, task_id),
+                project_root=project_root, task_id=task_id, result=result,
+            )
         rotation: RotationOutcome | None = None
         if is_recon_stage_write and interceptor_write_succeeded(result):
             result, rotation = await self._with_bounded_audit_trail(
@@ -6638,6 +6685,12 @@ class TaskInterceptor:
                     )
         except DependencyCycle as e:
             return e.to_error_dict()
+        if interceptor_write_succeeded(result):
+            await self._run_promotion(
+                'promote_external_dependencies',
+                lambda: self._promote_external_dependencies_of(tm, project_root, task_id),
+                project_root=project_root, task_id=task_id, result=result,
+            )
         event = self._make_event(
             EventType.task_modified,
             project_root,

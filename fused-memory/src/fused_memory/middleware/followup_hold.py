@@ -67,6 +67,7 @@ __all__ = [
     'carry_hold_record',
     'citation_ref',
     'external_dependencies',
+    'external_dependencies_to_promote',
     'held_by',
     'held_count',
     'hold_at_create',
@@ -667,6 +668,8 @@ class UpdatePromotion:
     """The hold a human ``dependencies`` replacement ends; the write itself drops the holder edge."""
     citation: str | None = None
     dependencies_written: bool = False
+    external_deps_written: bool = False
+    """The update writes ``metadata.external_deps``, which may cite held tasks in other projects."""
 
 
 async def judge_update(
@@ -699,6 +702,7 @@ async def judge_update(
         human_release=human_release,
         citation=citation_ref(metadata),
         dependencies_written=dependencies is not None,
+        external_deps_written='external_deps' in raw_metadata_dict(metadata, source=_METADATA_SOURCE),
     )
 
 
@@ -766,6 +770,20 @@ async def promote_dependencies_of(
         return ()
     seeds = _dependent_seeds(task_id, _local_dependencies(row))
     return (await _promote_frontier(tm, project_root, seeds, emit)).promoted
+
+
+async def external_dependencies_to_promote(
+    tm: TaskBackendProtocol, project_root: str, task_id: int | str,
+) -> dict[str, frozenset[int]]:
+    """The held-task candidates *task_id* names in other projects, by project id: decision 14 across projects.
+
+    Empty unless the task exists and :func:`waits_on_its_dependencies`. Each candidate is promoted
+    by ``dependent`` under its own project's write lock, where :func:`promote` re-checks the hold.
+    """
+    row = await _live_row(tm, project_root, task_id)
+    if row is None or not waits_on_its_dependencies(row):
+        return {}
+    return external_dependencies(row)
 
 
 async def release_held(
