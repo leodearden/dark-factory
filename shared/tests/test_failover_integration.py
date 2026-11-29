@@ -583,13 +583,6 @@ class TestConfigDirLifecycle:
         assert d.path.is_dir()
         d.cleanup()
 
-    def test_cleanup_removes_directory(self, tmp_path):
-        """Cleanup removes the config directory."""
-        d = TaskConfigDir('cleanup-test', base_dir=tmp_path)
-        assert d.path.exists()
-        d.cleanup()
-        assert not d.path.exists()
-
     def test_cleanup_removes_everything(self, tmp_path):
         """Cleanup removes the directory and all contents."""
         d = TaskConfigDir('full-cleanup', base_dir=tmp_path)

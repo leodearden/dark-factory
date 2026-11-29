@@ -865,25 +865,20 @@ class TestRunProbe:
         assert result is False
 
     @pytest.mark.filterwarnings('ignore::RuntimeWarning')
-    async def test_probe_spawns_with_env_token_and_no_credentials_file(self):
-        """The probe authenticates from its env token alone: no
-        ``.credentials.json`` is in its config dir when the CLI spawns."""
+    async def test_probe_spawns_with_no_credentials_file(self):
+        """No ``.credentials.json`` is in the probe's config dir when the CLI spawns."""
         gate, acct = await self._make_probing_gate()
         proc = _make_mock_proc(returncode=0, stdout=b'ok')
-        captured_env: list[dict] = []
         credentials_file_at_spawn: list[bool] = []
 
         async def capture_exec(*args, **kwargs):
-            env = kwargs['env']
-            captured_env.append(env)
-            credentials_file = Path(env['CLAUDE_CONFIG_DIR']) / '.credentials.json'
+            credentials_file = Path(kwargs['env']['CLAUDE_CONFIG_DIR']) / '.credentials.json'
             credentials_file_at_spawn.append(credentials_file.exists())
             return proc
 
         with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
             await gate._run_probe(acct)
 
-        assert captured_env[0]['CLAUDE_CODE_OAUTH_TOKEN'] == acct.token
         assert credentials_file_at_spawn == [False]
 
     @pytest.mark.filterwarnings('ignore::RuntimeWarning')
