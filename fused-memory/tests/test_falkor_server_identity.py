@@ -67,8 +67,9 @@ async def test_a_failed_read_propagates_unchanged():
 def test_the_identity_is_frozen():
     identity = FalkorServerIdentity(run_id='abc123', uptime_seconds=42)
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        setattr(identity, 'run_id', 'other')
+    for field in dataclasses.fields(identity):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(identity, field.name, None)
 
 
 @pytest.mark.asyncio
