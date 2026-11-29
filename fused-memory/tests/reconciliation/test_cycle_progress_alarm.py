@@ -7,16 +7,23 @@ stall episode.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from escalation.queue import EscalationQueue
 
+from fused_memory.config.schema import ReconciliationConfig
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry
+from fused_memory.reconciliation.cli_stage_runner import newest_transcript_write
 from fused_memory.reconciliation.cycle_progress_alarm import (
+    CycleProgressAlarm,
     CycleStall,
     file_cycle_stall,
+    minimum_stall_threshold_seconds,
 )
+from reconciliation._cycle_progress_fixtures import FakeClock, touch_transcript
 
 PROJECT_ID = 'dark_factory'
 RUN_ID = '0123abcd-4567-89ef-0123-456789abcdef'
@@ -106,5 +113,223 @@ async def test_a_failed_write_reports_not_delivered_and_warns(caplog):
         assert await file_cycle_stall(_IdFailingQueue(), _stall()) is False
     assert any(
         rec.levelno == logging.WARNING and RUN_ID in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+# ---------------------------------------------------------------------------
+# CycleProgressAlarm
+# ---------------------------------------------------------------------------
+
+THRESHOLD = 2700.0
+GRACE = 450.0
+STAGE = 'memory_consolidator'
+
+
+class _Rig:
+    """A real registry, real per-run transcript dirs and a real queue."""
+
+    def __init__(self, tmp_path, *, read_transcript_write=None, file_stall=None):
+        self.clock = FakeClock()
+        self.registry = ActiveRunRegistry(clock=self.clock)
+        self.data_dir = tmp_path / 'data'
+        self.queue = EscalationQueue(tmp_path / 'esc')
+        self.alarm = CycleProgressAlarm(
+            read_cycles=self.registry.progress_snapshot,
+            read_transcript_write=read_transcript_write or (
+                lambda rid: newest_transcript_write(self.data_dir, rid)
+            ),
+            file_stall=file_stall or (lambda s: file_cycle_stall(self.queue, s)),
+            threshold_seconds=THRESHOLD,
+            stage_startup_grace_secs=GRACE,
+            clock=self.registry.clock,
+        )
+
+    def track(self, run_id: str = RUN_ID):
+        return self.registry.track(run_id, PROJECT_ID, STARTED_AT)
+
+    def touch(self, run_id: str, *, ago: float = 60.0) -> None:
+        touch_transcript(self.data_dir, run_id, at=self.clock() - timedelta(seconds=ago))
+
+    def stalled_records(self):
+        return [e for e in self.queue.get_pending() if e.category == 'recon_cycle_stalled']
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_without_progress_past_the_threshold_files_one_stall(tmp_path):
+    rig = _Rig(tmp_path)
+    with rig.track() as active:
+        active.stage(STAGE)
+        rig.clock.advance(THRESHOLD + 1)
+
+        (stall,) = await rig.alarm.check_once()
+
+    assert stall.project_id == PROJECT_ID
+    assert stall.run_id == RUN_ID
+    assert stall.stage == STAGE
+    assert stall.stalled_for_seconds >= THRESHOLD + 1
+    assert len(rig.stalled_records()) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_record_per_stall_episode_and_none_resolved(tmp_path):
+    rig = _Rig(tmp_path)
+    with rig.track() as active:
+        active.stage(STAGE)
+        rig.clock.advance(THRESHOLD + 1)
+        assert len(await rig.alarm.check_once()) == 1
+        (first,) = rig.stalled_records()
+
+        for _ in range(2):
+            rig.clock.advance(60)
+            assert await rig.alarm.check_once() == []
+        assert len(rig.stalled_records()) == 1
+
+        active.stage('task_knowledge_sync')
+        rig.clock.advance(THRESHOLD + 1)
+        assert len(await rig.alarm.check_once()) == 1
+        assert len(rig.stalled_records()) == 2
+
+    other_run = 'fedcba98-7654-3210-fedc-ba9876543210'
+    with rig.track(other_run) as active:
+        active.stage(STAGE)
+        rig.clock.advance(THRESHOLD + 1)
+        (stall,) = await rig.alarm.check_once()
+        assert stall.run_id == other_run
+
+    assert len(rig.stalled_records()) == 3
+    record = rig.queue.get(first.id)
+    assert record is not None and record.status == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_a_long_stage_whose_transcript_keeps_advancing_never_alarms(tmp_path):
+    rig = _Rig(tmp_path)
+    with rig.track() as active:
+        active.stage(STAGE)
+        for _ in range(10):
+            rig.clock.advance(810)
+            rig.touch(RUN_ID)
+            assert await rig.alarm.check_once() == []
+
+        rig.registry.enter_stage(
+            RUN_ID, 'task_knowledge_sync', stage_run_id='remediation-run',
+        )
+        for _ in range(10):
+            rig.clock.advance(810)
+            rig.touch('remediation-run')
+            assert await rig.alarm.check_once() == []
+
+    assert rig.queue.get_pending() == []
+
+
+@pytest.mark.asyncio
+async def test_a_transcript_read_glitch_cannot_mint_a_phantom_episode(tmp_path):
+    reads: list[datetime | None] = []
+
+    def read_transcript_write(run_id: str) -> datetime | None:
+        return reads[-1]
+
+    rig = _Rig(tmp_path, read_transcript_write=read_transcript_write)
+    with rig.track() as active:
+        active.stage(STAGE)
+        reads.append(rig.clock() + timedelta(seconds=100))
+        rig.clock.advance(100 + THRESHOLD + 1)
+        assert len(await rig.alarm.check_once()) == 1
+
+        reads.append(None)
+        rig.clock.advance(60)
+        assert await rig.alarm.check_once() == []
+
+    assert len(rig.stalled_records()) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_sentinel_is_claimed_only_on_delivery(tmp_path):
+    calls: list[CycleStall] = []
+
+    async def file_stall(stall: CycleStall) -> bool:
+        calls.append(stall)
+        return len(calls) > 1
+
+    rig = _Rig(tmp_path, file_stall=file_stall)
+    with rig.track() as active:
+        active.stage(STAGE)
+        rig.clock.advance(THRESHOLD + 1)
+
+        assert await rig.alarm.check_once() == []
+        rig.clock.advance(60)
+        (stall,) = await rig.alarm.check_once()
+        assert stall.run_id == RUN_ID
+        rig.clock.advance(60)
+        assert await rig.alarm.check_once() == []
+
+    assert len(calls) == 2
+
+
+def test_the_threshold_floor_is_startup_grace_plus_the_cap_wait_bound():
+    assert minimum_stall_threshold_seconds(GRACE) == GRACE + 1800.0
+
+
+@pytest.mark.parametrize('threshold', [2000.0, GRACE + 1800.0])
+def test_a_threshold_at_or_below_the_floor_is_refused(threshold):
+    with pytest.raises(ValueError) as excinfo:
+        CycleProgressAlarm(
+            read_cycles=tuple,
+            read_transcript_write=lambda rid: None,
+            file_stall=lambda s: file_cycle_stall(None, s),
+            threshold_seconds=threshold,
+            stage_startup_grace_secs=GRACE,
+            clock=FakeClock(),
+        )
+    message = str(excinfo.value)
+    for number in (f'{threshold:g}', '2250', '450', '1800'):
+        assert number in message
+
+
+def test_the_config_defaults_clear_the_floor():
+    config = ReconciliationConfig()
+    assert config.cycle_progress_stall_threshold_seconds > minimum_stall_threshold_seconds(
+        config.stage_startup_grace_secs,
+    )
+    CycleProgressAlarm(
+        read_cycles=tuple,
+        read_transcript_write=lambda rid: None,
+        file_stall=lambda s: file_cycle_stall(None, s),
+        threshold_seconds=config.cycle_progress_stall_threshold_seconds,
+        stage_startup_grace_secs=config.stage_startup_grace_secs,
+        clock=FakeClock(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_forever_survives_a_failed_check_and_cancels_cleanly(caplog):
+    calls: list[int] = []
+
+    def read_cycles():
+        calls.append(len(calls))
+        if len(calls) == 1:
+            raise RuntimeError('registry read failed')
+        return ()
+
+    alarm = CycleProgressAlarm(
+        read_cycles=read_cycles,
+        read_transcript_write=lambda rid: None,
+        file_stall=lambda s: file_cycle_stall(None, s),
+        threshold_seconds=THRESHOLD,
+        stage_startup_grace_secs=GRACE,
+        clock=FakeClock(),
+    )
+    with caplog.at_level(logging.WARNING):
+        task = asyncio.create_task(alarm.run_forever(interval_seconds=0.01))
+        async with asyncio.timeout(5):
+            while len(calls) < 3:
+                await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert any(
+        rec.levelno == logging.WARNING and 'registry read failed' in rec.getMessage()
         for rec in caplog.records
     )
