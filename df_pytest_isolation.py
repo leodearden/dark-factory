@@ -704,7 +704,7 @@ def deploy_clock_snapshot(
 # tests/scripts/test_restart_all_orchestrators.py and
 # tests/scripts/test_watchdog_state.py, which assert against THESE
 # objects rather than against strings of their own.
-PYTEST_SESSION_TOKEN_ENV = 'DF_PYTEST_SESSION_TOKEN'
+PYTEST_SESSION_TOKEN_ENV = 'DF_PYTEST_SESSION_ID'
 CLOCK_PROVENANCE_SOURCE_KEY = 'source'
 CLOCK_PROVENANCE_SESSION_KEY = 'pytest_session'
 
@@ -947,7 +947,7 @@ def deploy_clock_change_report(
     :attr:`~ClockVerdict.FALSIFIED`, under its own CONCURRENT-session headline
     and remedy (task 5282).  It is not a warning because the writing run may be
     killed before its own teardown reports anything, and because a nested
-    session or a test that sets ``$DF_PYTEST_SESSION_TOKEN`` itself stamps a
+    session or a test that sets ``$DF_PYTEST_SESSION_ID`` itself stamps a
     foreign token from inside this run.  Every xdist worker of one run shares
     one token (:func:`run_session_token`), so "foreign" means a writer outside
     this pytest invocation.
@@ -2065,7 +2065,7 @@ def wait_pid_gone(pid: int, *, timeout: float = 3.0) -> bool:
 # tags its descendants with no per-spawner change. Same mechanism and same
 # "the defect class is a spawner that forgets" reasoning as 3797's clock
 # redirect.
-LEAK_TOKEN_ENV = 'DF_PYTEST_LEAK_TOKEN'
+LEAK_TOKEN_ENV = 'DF_PYTEST_LEAK_TAG'
 
 # The one script whose survivors are worth failing a run over.
 DRAIN_SCRIPT_CMDLINE_MARKER = 'restart-all-orchestrators.sh'
@@ -2219,7 +2219,7 @@ def leaked_drain_process_reason(leaks: list[tuple[int, str]]) -> str | None:
     return (
         f'this test run LEAKED {len(leaks)} drain-script process(es) (task 3798):\n'
         f'{listed}\n'
-        'Each carries this session\'s own DF_PYTEST_LEAK_TOKEN, so they are '
+        f'Each carries this session\'s own {LEAK_TOKEN_ENV}, so they are '
         'provably ours — not a concurrent worktree\'s run and not a genuine '
         'machine-operated --drain.\n'
         'Mechanism: a spawn whose timeout kill did not reach the process group. '
@@ -2928,7 +2928,7 @@ def _df_no_synthetic_heartbeats_in_live_fleet():
 
     DETECT-ONLY — it names the file and does NOT delete it, diverging from its
     sibling :func:`_df_no_leaked_drain_processes`, which reaps what it reports.
-    That guard can safely reap because its per-session ``DF_PYTEST_LEAK_TOKEN``
+    That guard can safely reap because its per-session ``DF_PYTEST_LEAK_TAG``
     proves a match belongs to THIS session.  A FILENAME carries no such token.
     ``data/fleet/`` is machine-global and cross-project, and
     ``merge_verify_breadth: "full"`` means several worktrees run this suite
