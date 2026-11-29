@@ -18,6 +18,8 @@ The escape chain this file pins, one layer per test class:
 A conflicted lane can never be detached anyway (``git checkout --detach``
 refuses on an unmerged index), so the correct outcome at every layer is:
 leave the checkout attached, keep or restore the pin, warn, and carry on.
+For a deleted or terminal task the sweep also files one L1 naming the lane
+(task 7957).
 """
 
 from __future__ import annotations
@@ -30,9 +32,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _workflow_helpers import _build_harness, _init_git_repo
+from escalation.queue import EscalationQueue
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.harness import Harness
+from orchestrator.lane_detach_refusal import lane_detach_refused_sentinel
 from orchestrator.startup_steps import EntryFailures
 
 _BARE_ID = '3965'
@@ -245,3 +250,89 @@ class TestReconcileLaneCheckoutsPerLaneGuard:
         assert isinstance(failures, EntryFailures)
         [failure] = failures.failures
         assert _BARE_ID in failure.entry and lane.name in failure.entry
+
+
+_REFUSED_STATUSES = [
+    pytest.param({_BARE_ID: 'done'}, id='terminal'),
+    pytest.param({'999': 'pending'}, id='deleted_id'),
+]
+
+
+def _swept_harness(
+    config: OrchestratorConfig, git_ops: GitOps, statuses: dict[str, str], escalations: Path,
+) -> tuple[Harness, EscalationQueue]:
+    harness = _build_harness(config)
+    harness.git_ops = git_ops
+    harness.scheduler.get_statuses = AsyncMock(return_value=(statuses, None))
+    queue = EscalationQueue(escalations)
+    harness._escalation_queue = queue
+    return harness, queue
+
+
+class TestReconcileLaneCheckoutsRefusalEscalation:
+    """A refused detach of a deleted or terminal task's lane is handed to a human as one L1."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('statuses', _REFUSED_STATUSES)
+    @pytest.mark.parametrize(
+        'make_refused',
+        [
+            pytest.param(_make_index_conflicted, id='index_conflicted'),
+            pytest.param(_make_commit_hook_reject, id='commit_hook_rejects'),
+        ],
+    )
+    async def test_refused_detach_files_one_l1_naming_the_lane(
+        self,
+        tmp_path: Path,
+        statuses: dict[str, str],
+        make_refused: Callable[[Path, Path], Awaitable[None]],
+    ):
+        config, git_ops, lane = await _pool_with_lane(tmp_path)
+        await make_refused(git_ops.project_root, lane)
+        pool = git_ops.warm_lane_pool
+        assert pool is not None
+        checkouts = await git_ops.lane_branch_checkouts()
+        assert checkouts is not None
+        conflicted_lane = checkouts[_BARE_ID]
+        harness, queue = _swept_harness(config, git_ops, statuses, tmp_path / 'escalations')
+
+        await harness._reconcile_lane_checkouts()
+
+        assert pool.assignment_for(_BARE_ID) == conflicted_lane
+        [esc] = queue.get_by_task(
+            lane_detach_refused_sentinel(conflicted_lane.name), status='pending', level=1,
+        )
+        text = esc.summary + esc.detail
+        assert str(conflicted_lane) in text and _TASK_BRANCH in text
+
+    @pytest.mark.asyncio
+    async def test_restarted_sweep_does_not_stack_a_second_l1(self, tmp_path: Path):
+        config, git_ops, lane = await _pool_with_lane(tmp_path)
+        repo = git_ops.project_root
+        await _make_index_conflicted(repo, lane)
+        statuses = {'999': 'pending'}
+        escalations = tmp_path / 'escalations'
+        harness, _queue = _swept_harness(config, git_ops, statuses, escalations)
+        await harness._reconcile_lane_checkouts()
+
+        restarted_git_ops = GitOps(
+            config.git, repo, warm_lane_pool_size=config.max_concurrent_tasks,
+        )
+        restarted, queue = _swept_harness(config, restarted_git_ops, statuses, escalations)
+        await restarted._reconcile_lane_checkouts()
+
+        pending = queue.get_by_task(lane_detach_refused_sentinel(lane.name), status='pending', level=1)
+        assert len(pending) == 1
+
+    @pytest.mark.asyncio
+    async def test_successful_detach_files_nothing(self, tmp_path: Path):
+        config, git_ops, lane = await _pool_with_lane(tmp_path)
+        harness, queue = _swept_harness(
+            config, git_ops, {_BARE_ID: 'done'}, tmp_path / 'escalations',
+        )
+
+        await harness._reconcile_lane_checkouts()
+
+        rc, _, _ = await _run(['git', 'symbolic-ref', '-q', 'HEAD'], cwd=lane)
+        assert rc != 0, 'a clean terminal lane must be detached'
+        assert queue.get_pending() == []
