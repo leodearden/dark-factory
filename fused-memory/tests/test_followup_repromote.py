@@ -8,12 +8,16 @@ journaled events.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import pathlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from _submit_stack import Stack, TwoProjects
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
@@ -21,9 +25,11 @@ from _submit_stack import two_projects as two_projects
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.project_layout import escalation_queue_dir
 
+from fused_memory.config.schema import FollowupHoldConfig, FusedMemoryConfig
 from fused_memory.middleware import followup_promotion_escalation
-from fused_memory.middleware.followup_hold import FollowupHolders, hold_at_create
+from fused_memory.middleware.followup_hold import FollowupHolders, hold_at_create, run_repromote_sweep_loop
 from fused_memory.models.reconciliation import EventType
+from fused_memory.server import main as server_main
 
 _FOLLOWUP = {'source': 'agent-followup', 'spawn_context': 'agent_followup', 'spawned_from': '101'}
 _SET_MEMBER = {
@@ -216,3 +222,108 @@ async def test_a_failed_read_promotes_nothing_and_escalates(
     await home.assert_held(held)
     [escalation] = home.pending_escalations()
     assert 'stage=repromote_sweep' in escalation.detail
+
+
+# -- the loop, its config and its start --------------------------------------------------------------
+
+
+class _OnePass:
+    """An injected sleep that records its interval and ends the loop, so no wall clock runs."""
+
+    def __init__(self) -> None:
+        self.slept: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        raise asyncio.CancelledError
+
+
+@pytest.mark.asyncio
+async def test_the_loop_sweeps_every_root_in_order_then_sleeps_the_interval() -> None:
+    swept: list[str] = []
+
+    async def sweep(root: str) -> tuple[int, ...]:
+        swept.append(root)
+        return ()
+
+    sleep = _OnePass()
+    with pytest.raises(asyncio.CancelledError):
+        await run_repromote_sweep_loop(sweep, ['/a', '/b', '/c'], interval_secs=42.0, sleep=sleep)
+
+    assert swept == ['/a', '/b', '/c']
+    assert sleep.slept == [42.0]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_sweep_is_logged_and_the_other_roots_are_still_swept(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    swept: list[str] = []
+
+    async def sweep(root: str) -> tuple[int, ...]:
+        swept.append(root)
+        if root == '/b':
+            raise RuntimeError('store unreadable under /b')
+        return ()
+
+    caplog.set_level(logging.ERROR, logger='fused_memory.middleware.followup_hold')
+    with pytest.raises(asyncio.CancelledError):
+        await run_repromote_sweep_loop(sweep, ['/a', '/b', '/c'], interval_secs=1.0, sleep=_OnePass())
+
+    assert swept == ['/a', '/b', '/c']
+    assert any('/b' in record.getMessage() for record in caplog.records if record.levelno == logging.ERROR)
+
+
+def test_the_sweep_is_on_every_fifteen_minutes_by_default() -> None:
+    hold = FusedMemoryConfig().followup_hold
+
+    assert (hold.repromote_enabled, hold.repromote_interval_seconds) == (True, 900.0)
+
+
+def test_the_sweep_interval_must_be_positive() -> None:
+    with pytest.raises(ValidationError):
+        FollowupHoldConfig(repromote_interval_seconds=0)
+
+
+class _RecordingRepromoter:
+    def __init__(self, expected_calls: int) -> None:
+        self.calls: list[tuple[str, list[str]]] = []
+        self.done = asyncio.Event()
+        self._expected_calls = expected_calls
+
+    async def repromote_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> tuple[int, ...]:
+        self.calls.append((project_root, list(known_roots)))
+        if len(self.calls) >= self._expected_calls:
+            self.done.set()
+        return ()
+
+
+@pytest.mark.asyncio
+async def test_a_disabled_sweep_is_not_started() -> None:
+    repromoter = _RecordingRepromoter(expected_calls=1)
+    config = FusedMemoryConfig.model_validate({'followup_hold': {'repromote_enabled': False}})
+
+    assert server_main.start_followup_repromote_sweep(config, repromoter, ['/a']) is None
+    assert repromoter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_started_sweep_passes_over_every_real_root(tmp_path: pathlib.Path) -> None:
+    for name in ('first', 'last'):
+        (tmp_path / name).mkdir()
+    real_roots = [str(tmp_path / 'first'), str(tmp_path / 'last')]
+    phantom = str(tmp_path / 'phantom')
+    repromoter = _RecordingRepromoter(expected_calls=len(real_roots))
+
+    task = server_main.start_followup_repromote_sweep(
+        FusedMemoryConfig(), repromoter, [real_roots[0], phantom, real_roots[1]],
+    )
+    assert task is not None
+    try:
+        await asyncio.wait_for(repromoter.done.wait(), timeout=30)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert repromoter.calls[:2] == [(root, real_roots) for root in real_roots]
