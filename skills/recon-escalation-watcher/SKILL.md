@@ -619,10 +619,13 @@ check ran in. Single normative statement of the rule:
   `fused-memory/src/fused_memory/reconciliation/cycle_progress_alarm.py::CycleProgressAlarm`
   under task id `recon-<run8>`. The detail names `project_id`, `run_id`,
   `stage`, `stage_run_id`, `last_progress_at` and the stall age.
-  - **verify-fixed** when `/health` `recon_busy` no longer lists the `run_id`,
-    or the run's journal row is no longer `running`:
-    `resolve_issue(..., action='resume', resolution="Verified fixed: <check>
-    in <context>")`, naming the check and the context it ran in.
+  - **verify-fixed** when the run is no longer in flight. Check from the
+    checkout root:
+    `curl -s --max-time 5 http://127.0.0.1:8002/health | python3 scripts/recon_busy_check.py`.
+    It is verified when line 1 is `idle`, or it is `busy` and no
+    `recon_busy_cycle` line names the `run_id`. `unreachable` verifies
+    nothing. Then `resolve_issue(..., action='resume', resolution="Verified
+    fixed: <check> in <context>")`, naming the check and the context it ran in.
   - Otherwise it is **infrastructure**: tell the human with full detail, leave
     it pending, and file a DecisionRecord via `write-decision`.
   - **NEVER restart fused-memory to clear it.** Diagnose, don't guess: a
