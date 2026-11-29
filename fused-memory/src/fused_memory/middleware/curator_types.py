@@ -703,30 +703,50 @@ def item_count_of(metadata: Mapping[str, Any]) -> int:
 EMBEDDING_INPUT_MAX_BYTES: Final = 8_000
 
 
-def clip_for_embedding(text: str) -> str:
+def clip_for_embedding(text: str, *, subject: str | None = None) -> str:
     """Cut *text* to at most ``EMBEDDING_INPUT_MAX_BYTES`` UTF-8 bytes, never splitting a character.
 
     The one bound every curator embedding input goes through: stored and query
     vectors are comparable only if both sides are cut alike. Never raises, and
     always drops a lone surrogate, which UTF-8 cannot encode and the OpenAI
     client refuses before sending, however short the text.
+
+    A cut emits one ``curator_types.embedding_input_clipped`` census fact naming
+    *subject*, so the cut population is measurable. It counts bytes, never
+    characters: ``utils/clip_disclosure.py::clip_text`` cuts characters and
+    would lose the guarantee that the bytes bound the tokens.
     """
     encoded = text.encode('utf-8', 'ignore')
-    return encoded[:EMBEDDING_INPUT_MAX_BYTES].decode('utf-8', 'ignore')
+    if len(encoded) <= EMBEDDING_INPUT_MAX_BYTES:
+        return encoded.decode('utf-8')
+    clipped = encoded[:EMBEDDING_INPUT_MAX_BYTES].decode('utf-8', 'ignore')
+    before = len(encoded)
+    kept = len(clipped.encode('utf-8'))
+    logger.info(
+        'curator_types.embedding_input_clipped subject=%s bytes_before=%d bytes_kept=%d',
+        subject,
+        before,
+        kept,
+        extra={'subject': subject, 'bytes_before': before, 'bytes_kept': kept},
+    )
+    return clipped
 
 
-def embedding_text(title: str, description: str, files_to_modify: list[str]) -> str:
+def embedding_text(
+    title: str, description: str, files_to_modify: list[str], *, subject: str | None = None,
+) -> str:
     """Compose the text every curator corpus embedding is computed over, bounded by :func:`clip_for_embedding`.
 
     Single owner: a caller comparing cosine scores against stored tasks must
-    compose its query with this, or the scores are not comparable.
+    compose its query with this, or the scores are not comparable. *subject*
+    names the input in the cut census fact.
     """
     parts = [title]
     if description:
         parts.append(description)
     if files_to_modify:
         parts.append('\n'.join(files_to_modify))
-    return clip_for_embedding('\n\n'.join(parts))
+    return clip_for_embedding('\n\n'.join(parts), subject=subject)
 
 
 def clip_for_prompt(text: str, cap: int) -> str:

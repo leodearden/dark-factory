@@ -76,14 +76,14 @@ class TestClipForEmbedding:
 
 
 @pytest.fixture
-def cut_facts(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    """The records curator_types logs while a test runs, captured at INFO."""
+def cut_facts(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    """*caplog*, capturing what curator_types logs at INFO."""
     caplog.set_level(logging.INFO, logger=_CURATOR_TYPES_LOGGER)
-    return caplog.records
+    return caplog
 
 
-def _from_curator_types(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
-    return [record for record in records if record.name == _CURATOR_TYPES_LOGGER]
+def _from_curator_types(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == _CURATOR_TYPES_LOGGER]
 
 
 class TestClipForEmbeddingCutFact:
