@@ -18,16 +18,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-
-# ``_derive_meta_root_like_production`` is an autouse fixture: autouse only
-# applies within a module where pytest can SEE the fixture, so its name is
-# imported explicitly (same precedent as test_workflow_state_machine_boundary.py).
 from _workflow_helpers import (
     AgentStub,
     FakeScheduler,
     _build_workflow_with_escalation,
-    _derive_meta_root_like_production,  # noqa: F401  autouse fixture, see above
     _init_repo,
+)
+from _workflow_helpers import (
+    _derive_meta_root_like_production as _derive_meta_root_like_production,
 )
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import AllAccountsCappedException
