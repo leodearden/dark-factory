@@ -1,5 +1,5 @@
-"""Recon-initiated Mem0 deletion tombstones and the protected-record predicates
-(tasks 3041, 4375, 6241).
+"""Mem0 deletion tombstones and the protected-record predicates
+(tasks 3041, 4375, 6241, 4861).
 
 Four units live here, with DIFFERENT consumers. They are attributed
 separately rather than lumped together because this module's whole value is
@@ -7,11 +7,20 @@ that a reader can tell WHICH deletion paths are guarded without going and
 checking each one:
 
 - The tombstone writers (:func:`record_mem0_deletion_tombstone` and its
-  batched sibling :func:`record_mem0_deletion_tombstones`) are consumed by
-  every recon path that deletes a Mem0 record — the marker-GC sweeps in
-  ``reconciliation.stages.task_knowledge_sync._sweep_stale_mem0_pool`` AND
-  the cycle_summary mirror pool trim in
-  ``reconciliation.summary_pool.enforce_summary_pool_cap``.
+  batched sibling :func:`record_mem0_deletion_tombstones`), with the victim
+  mapping :func:`victim_from_record`. Every production caller uses the batch
+  form, and there are four:
+
+  - ``reconciliation.stages.task_knowledge_sync._sweep_stale_mem0_pool``
+    (the marker-GC sweeps);
+  - ``reconciliation.summary_pool.enforce_summary_pool_cap`` (the
+    cycle_summary mirror pool trim);
+  - ``server.tools.consolidate_memories`` (its supersede arm);
+  - the MCP ``delete_memory`` tool, through
+    ``server.delete_tombstone.tombstone_confirmed_delete``, cascaded
+    children included when the cascade completes.
+
+  The last two build their victims with :func:`victim_from_record`.
 - The two protected-record predicates (:func:`is_protected_mirror_record`,
   :func:`is_protected_audit_record`) are consumed at two choke points: the
   in-cycle ``_sweep_stale_mem0_pool``, and the manual sweep's
@@ -25,6 +34,35 @@ checking each one:
   the callers that opt in with ``pool_kind``),
   ``reconciliation.stages.task_knowledge_sync._TasklessRetirement.permits``,
   and the manual sweep's ``protection_reason``.
+
+Mem0 deletes that write no tombstone
+------------------------------------
+This docstring is the single home of the coverage map;
+``recon_self_model.render_cycle_summary_section`` restates it for agents.
+Besides the four callers above, the task-4861 triage found these deletes:
+
+- Deliberately not tombstoned, because each deletes a record the same code
+  just minted, and nothing else references it:
+
+  - ``reconciliation.consolidation_auto_executor.revert_auto_consolidation``
+    deletes its own minted canonical. Its ledger row moving to ``reverted``
+    is the audit trail.
+  - ``reconciliation.audit_trail_rotation._MemoryServiceArchive.discard`` is
+    a compensating rollback of an archive record it just wrote.
+
+- Not yet tombstoned, an open follow-up (task 12167). Each already holds its
+  victims' full records at the delete site:
+
+  - ``reconciliation.targeted.TargetedReconciler._delete_stale_completion_echoes``;
+  - ``reconciliation.harness.ReconciliationHarness._delete_status_correction_memories``;
+  - ``reconciliation.scope_freshness._pool_cap_scope_snapshots``.
+
+- Not tombstoned: the children that a failed ``cascade=True`` MCP delete
+  had already taken (an open follow-up, ticket tkt_0RXHXSR2HEFP3MAFCH6GC1ZBTP).
+  The service deletes children first, so the call can end with some of them
+  gone and journaled: a ``ParentHasChildrenError`` on a surviving child, or
+  a backend error mid-loop. The tool tombstones only a delete that the
+  service reports as ``deleted``.
 
 Why this module exists
 ----------------------
@@ -126,7 +164,7 @@ from fused_memory.reconciliation.recon_pool_map import (
 logger = logging.getLogger(__name__)
 
 # RECORD_KIND_MEM0_TOMBSTONE ('mem0_tombstone') is the ReconLedgerStore
-# record_kind for a recon-initiated Mem0 deletion tombstone. It is defined in
+# record_kind for a Mem0 deletion tombstone. It is defined in
 # recon_ledger (single source — this module already imports from there, and
 # the reverse edge would be a cycle) and re-exported here alongside the writer
 # that uses it.
@@ -145,6 +183,7 @@ __all__ = [
     'is_protected_mirror_record',
     'record_mem0_deletion_tombstone',
     'record_mem0_deletion_tombstones',
+    'victim_from_record',
 ]
 
 # Retention window for tombstone rows. Follows the same rationale already
@@ -319,6 +358,40 @@ def is_foreign_kind_record(metadata, pool_kind: str) -> TypeGuard[dict]:
     return kind is not None and kind != pool_kind
 
 
+def victim_from_record(memory_id: str, record) -> dict:
+    """Return the writers' victim mapping for *memory_id* from a ``get_memory_by_id`` result.
+
+    The mapping is ``{'id', 'metadata', 'created_at'}``, the shape
+    :func:`record_mem0_deletion_tombstones` consumes. Read the record BEFORE
+    the delete: there is no read path to a deleted point id.
+
+    ``created_at`` comes out of the PAYLOAD, never off the record's top level,
+    and the two are not interchangeable. ``get_memory_by_id`` returns
+    ``{'id', 'content', 'metadata'}`` where ``metadata`` is the full raw Qdrant
+    payload, whereas ``get_memories_by_metadata`` returns a flat
+    ``created_at`` because ``scroll_by_metadata`` LIFTS the field and
+    ``get_point_by_id`` does not. Reading a top-level key would record
+    ``None`` and silently drop one of the tombstone's fields. Do not widen
+    ``get_memory_by_id`` to lift the field either: its return contract is
+    depended on elsewhere. The recon sweeps source victims from the scroll,
+    which lifts it, so they do not use this helper.
+
+    Pure and fully defensive, like the predicates above: ``None``, a non-dict
+    record or a non-dict payload yields ``metadata=None``, and a non-str
+    ``created_at`` yields ``None``. The id alone is still the field an auditor
+    queries by.
+    """
+    payload = record.get('metadata') if isinstance(record, dict) else None
+    if not isinstance(payload, dict):
+        payload = None
+    created_at = (payload or {}).get('created_at')
+    return {
+        'id': memory_id,
+        'metadata': payload,
+        'created_at': created_at if isinstance(created_at, str) else None,
+    }
+
+
 def _build_tombstone_record(
     project_id: str,
     memory_id: str,
@@ -327,6 +400,7 @@ def _build_tombstone_record(
     victim_created_at: str | None,
     deleter: str,
     deleting_run_id: str,
+    deleting_agent_id: str | None = None,
     absorbed_by: str | None = None,
     now_dt: datetime,
 ) -> ReconLedgerRecord:
@@ -348,11 +422,15 @@ def _build_tombstone_record(
     the field existed. It is a top-level field rather than part of the
     projection because :data:`_VICTIM_IDENTITY_KEYS` is deliberately what the
     VICTIM recorded about itself, and the id that absorbed it is not that.
+    ``deleting_agent_id`` (task 4861) takes the same posture for the same
+    reasons: it records who DELETED the record, not anything the victim
+    recorded about itself.
     """
     metadata = victim_metadata if isinstance(victim_metadata, dict) else {}
     payload = {
         'deleter': deleter,
         'deleting_run_id': deleting_run_id,
+        'deleting_agent_id': deleting_agent_id,
         'deleted_at': now_dt.isoformat(),
         'created_at': victim_created_at,
         'absorbed_by': absorbed_by,
@@ -380,10 +458,11 @@ async def record_mem0_deletion_tombstone(
     victim_created_at: str | None,
     deleter: str,
     deleting_run_id: str,
+    deleting_agent_id: str | None = None,
     absorbed_by: str | None = None,
     now: datetime | None = None,
 ) -> bool:
-    """Record that a recon sweep deleted the Mem0 record *memory_id*.
+    """Record one confirmed Mem0 deletion, of the record *memory_id*.
 
     Writes ONE :class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerRecord`
     with ``record_kind='mem0_tombstone'`` and ``task_id=memory_id``, leaving
@@ -395,22 +474,25 @@ async def record_mem0_deletion_tombstone(
     ``_gc_recon_markers`` already runs every cycle, so tombstones cannot grow
     unbounded without any new cleanup code.
 
+    Every production caller uses the batch form,
+    :func:`record_mem0_deletion_tombstones`; the callers are listed in the
+    module docstring.
+
     **Ordering contract — call this only AFTER the delete is confirmed
-    successful.** Both delete paths (``_sweep_stale_mem0_pool`` and
-    ``enforce_summary_pool_cap``) already degrade an individual delete failure
-    to a WARNING and exclude it from their success count; writing the tombstone
-    from the success branch only means a tombstone always means "really gone".
-    A pre-delete write would instead false-positive on every failed delete,
+    successful.** Every caller listed in the module docstring tombstones only
+    deletes it has confirmed and leaves a failed delete out, so a tombstone
+    always means "really gone". A pre-delete write would instead
+    false-positive on every failed delete,
     producing an audit trail that claims records are gone while they are alive
     — strictly worse than the status quo this is fixing. The residual window
     (process dies between a successful delete and this write) is ACCEPTED and
     documented: it is still covered by the pre-existing
     ``WriteJournal.log_write_op`` row that ``delete_memory`` emits.
 
-    Fail-safe throughout, because this runs inside a delete sweep: the whole
+    Fail-safe throughout, because this runs inside a delete path: the whole
     body is wrapped so a missing/None ``recon_ledger`` or a raising ``upsert``
     degrades to one WARNING and a ``False`` return. It can never raise into a
-    sweep and never alters a sweep's returned count.
+    delete path and never alters what that path reports.
 
     Args:
         memory_service: Service that may expose a ``recon_ledger``
@@ -429,13 +511,18 @@ async def record_mem0_deletion_tombstone(
         victim_created_at: The deleted record's ``created_at``, or ``None``.
             Carried verbatim so an auditor can tell how old the evicted record
             was without reconstructing the pool's history.
-        deleter: The delete's ``_source`` audit tag, i.e. WHICH sweep took it
+        deleter: The delete path's audit tag, i.e. WHICH path took it
             (e.g. ``'stage1_cycle_summary_trim'``,
-            ``'stage1_flag_marker_gc_sweep'``).
+            ``'stage1_flag_marker_gc_sweep'``, ``'mcp_delete_memory'``). The
+            closed list is ``recon_self_model.MEM0_TOMBSTONE_DELETERS``.
         deleting_run_id: The run that performed the deletion. Deliberately
             distinct from the victim's own ``metadata['run_id']`` (also stored,
             via ``victim_metadata``) — conflating the two is precisely what
             made the original recon-gate-165 finding unreadable.
+        deleting_agent_id: The agent that issued the delete, or ``None``
+            for a Python sweep. Written into the payload explicitly either
+            way, so absence reads as "no agent recorded" rather than "this
+            predates the field".
         absorbed_by: For a CONSOLIDATION delete, the surviving canonical
             id that absorbed this record — the REVERSE pointer, and the one
             that closes the recon-gate-165 audit dead-end: the survivor
@@ -467,6 +554,7 @@ async def record_mem0_deletion_tombstone(
                 victim_created_at=victim_created_at,
                 deleter=deleter,
                 deleting_run_id=deleting_run_id,
+                deleting_agent_id=deleting_agent_id,
                 absorbed_by=absorbed_by,
                 now_dt=_assume_utc(now or datetime.now(UTC)),
             )
@@ -497,15 +585,16 @@ async def record_mem0_deletion_tombstones(
     *,
     deleter: str,
     deleting_run_id: str,
+    deleting_agent_id: str | None = None,
     absorbed_by: str | None = None,
     now: datetime | None = None,
 ) -> int:
     """Tombstone a whole sweep's worth of deletions in ONE ledger transaction.
 
-    The batch form of :func:`record_mem0_deletion_tombstone`, and the form both
-    recon delete paths actually use (``_sweep_stale_mem0_pool`` and
-    ``summary_pool.enforce_summary_pool_cap``). Same row shape, same ordering
-    contract — call it only with victims whose delete is CONFIRMED successful.
+    The batch form of :func:`record_mem0_deletion_tombstone`, and the form
+    every production caller uses (listed in the module docstring). Same row
+    shape, same ordering contract — call it only with victims whose delete is
+    CONFIRMED successful.
 
     Why batched (task 3041 amendment pass): a per-victim loop issued one
     ``ReconLedgerStore.upsert`` per reaped record, and each upsert is its own
@@ -532,11 +621,14 @@ async def record_mem0_deletion_tombstones(
         memory_service: Service that may expose a ``recon_ledger`` attribute
             (see the singular form for the optional-store precedent).
         project_id: Project scope for the tombstone rows.
-        victims: The deleted members, in the shape both sweeps already hold —
-            mappings with ``'id'`` (the Mem0 uuid), ``'metadata'`` and
-            ``'created_at'``. A victim with no usable ``'id'`` is skipped.
-        deleter: The delete's ``_source`` audit tag — WHICH sweep took them.
+        victims: The deleted members — mappings with ``'id'`` (the Mem0
+            uuid), ``'metadata'`` and ``'created_at'``, the shape the sweeps
+            already hold and :func:`victim_from_record` builds. A victim with
+            no usable ``'id'`` is skipped.
+        deleter: The delete path's audit tag — WHICH path took them.
         deleting_run_id: The run that performed the deletions.
+        deleting_agent_id: The agent that issued the deletes, or ``None``
+            for a Python sweep. Call-level, like ``absorbed_by``.
         absorbed_by: For a CONSOLIDATION delete, the surviving canonical
             id that absorbed this record — the REVERSE pointer, and the one
             that closes the recon-gate-165 audit dead-end: the survivor
@@ -566,6 +658,7 @@ async def record_mem0_deletion_tombstones(
                 victim_created_at=victim.get('created_at'),
                 deleter=deleter,
                 deleting_run_id=deleting_run_id,
+                deleting_agent_id=deleting_agent_id,
                 # Batch-LEVEL by construction: every victim in one
                 # consolidation is absorbed by the same canonical, so this
                 # is a property of the call rather than of each row.

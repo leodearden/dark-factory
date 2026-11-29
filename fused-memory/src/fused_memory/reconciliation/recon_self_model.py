@@ -100,18 +100,26 @@ DELETER_TTL = 'ttl-expiry'
 # The `deleter` audit tags of the ONLY Mem0 delete paths that write a
 # mem0_tombstone ledger row, via mem0_tombstone.record_mem0_deletion_tombstones
 # (the batched/plural writer — see the mem0_tombstone MARKER_LIFECYCLE entry
-# below). There are exactly three production call sites of that writer:
+# below). There are exactly four production call sites of that writer:
 # summary_pool.enforce_summary_pool_cap, task_knowledge_sync._sweep_stale_mem0_pool
-# (a shared choke point for three delegating GC-sweep callers), and
-# server.tools.consolidate_memories — six deleter tags in total. Named by
-# mechanism, not by file:line: line numbers in this module drift silently
-# (see the design decision on this task), while these tags are stable string
-# constants a reader can grep straight to.
+# (a shared choke point for three delegating GC-sweep callers),
+# server.tools.consolidate_memories, and the MCP delete_memory tool via
+# server/delete_tombstone.py, cascaded children included — seven deleter tags
+# in total. Named by mechanism, not by file:line: line numbers in this module
+# drift silently (see the design decision on this task), while these tags are
+# stable string constants a reader can grep straight to.
+#
+# This tuple is ALSO sweep_deletion_guard's benign-deleter set: an id deleted
+# under any of these tags clears a Stage 1 deletion-anomaly flag. That includes
+# an agent's mcp_delete_memory of a protected cycle_summary mirror, which kept
+# its flag while the MCP path was untombstoned; restoring that is ticket
+# tkt_0RXHXSKZKDYHBG8V5E227MH85V.
 #
 # Hand-transcribed here, not imported, because this module is import-light by
 # contract (module docstring above: only recon_pool_map and
-# standing_decision_constants) — the six source constants live in
-# task_knowledge_sync, memory_consolidator, and server.tools, all heavy.
+# standing_decision_constants) — the seven source constants live in
+# task_knowledge_sync, memory_consolidator, server.tools and
+# server.delete_tombstone, all heavy.
 # test_recon_self_model.py cross-checks this tuple against those live
 # constants (imported lazily, inside the test body) so drift between this
 # description and the live code fails a test rather than silently diverging —
@@ -123,6 +131,7 @@ MEM0_TOMBSTONE_DELETERS = (
     'stage1_cycle_summary_trim',
     'stage2_cycle_summary_trim',
     'consolidate_memories',
+    'mcp_delete_memory',
 )
 
 
@@ -253,10 +262,11 @@ MARKER_LIFECYCLE: dict[str, MarkerLifecycle] = {
     'mem0_tombstone': MarkerLifecycle(
         writer=(
             'Python, from mem0_tombstone.record_mem0_deletion_tombstones — one '
-            'per CONFIRMED delete performed by the sweeps that call it: the '
-            'marker-GC sweeps, the cycle_summary pool-cap trim, and the '
-            'consolidate_memories supersede path (not every recon-initiated '
-            "Mem0 delete), keyed by the deleted record's memory uuid"
+            'per CONFIRMED delete performed by the paths that call it: the '
+            'marker-GC sweeps, the cycle_summary pool-cap trim, the '
+            'consolidate_memories supersede path, and the MCP delete_memory '
+            'tool, cascaded children included (not every Mem0 delete), keyed '
+            "by the deleted record's memory uuid"
         ),
         deleter=DELETER_TTL,
     ),
@@ -608,28 +618,31 @@ def render_cycle_summary_section() -> str:
         'The Mem0 record is a best-effort searchable copy; the AUTHORITATIVE '
         'record is the ReconLedgerStore cycle_summary row — check it with '
         '`get_cycle_summary_presence`, never by looking for the mirror.\n\n'
-        f'Deletes performed by these named sweeps — {format_mem0_tombstone_deleters()} — leave a '
+        f'Deletes performed by these named paths — {format_mem0_tombstone_deleters()} — leave a '
         "TOMBSTONE, returned by `get_memory_by_id` on its not-found branch as "
-        "a `'tombstone'` key naming the sweep that deleted the record "
+        "a `'tombstone'` key naming the path that deleted the record "
         '(`deleter`), the run that performed the deletion (`deleting_run_id`), '
-        "and the victim's metadata. Before reporting a missing memory as "
-        'silent loss, consult it: a tombstone means the record was '
-        'deliberately reaped by a named sweep. Reporting a capped-pool '
+        "and the victim's metadata. An `mcp_delete_memory` tombstone also "
+        'names the issuing agent (`deleting_agent_id`) and, for a '
+        'consolidation, the verified survivor (`absorbed_by`). Its '
+        "`deleting_run_id` is the delete's causation id: the recon run when "
+        'the caller passed `metadata._causation_id`, otherwise a per-call id '
+        "that joins only to that delete's write-journal row. Before "
+        'reporting a missing memory as silent loss, consult it: a tombstone '
+        'means the record was deliberately deleted by a named path. Reporting a capped-pool '
         'eviction as fleet-wide data loss is a real failure mode — it '
         'happened (recon gate 165, task 3041).\n\n'
         'A tombstone proves deliberate deletion; its ABSENCE does NOT prove '
         'the converse — never treat a missing tombstone as evidence a record '
         'was not deliberately deleted. Absence is uninformative for two '
         'reasons: (1) several Mem0 delete paths write no tombstone at all — '
-        'most notably the MCP `delete_memory` tool itself (the path the '
-        "recon stages' own flag-reaping instructions call), plus cascade "
-        'child deletes, the targeted-recon '
-        'completion-echo delete, the harness status-correction delete, and '
-        'the scope-freshness snapshot pool cap; and (2) even a written '
-        'tombstone expires after `mem0_tombstone.MEM0_TOMBSTONE_TTL_DAYS` '
-        'days. Widening tombstone coverage to the paths above is tracked as '
-        'task 4422 — treat this as a point-in-time scope, not a closed '
-        'set.\n\n'
+        'the targeted-recon completion-echo delete, the harness '
+        'status-correction delete, the scope-freshness snapshot pool cap, '
+        'the auto-consolidation revert of its own canonical, the '
+        'audit-trail archive discard, and the children that a failed '
+        '`cascade=True` delete had already taken; and (2) even a written tombstone '
+        'expires after `mem0_tombstone.MEM0_TOMBSTONE_TTL_DAYS` days. Treat '
+        'this as a point-in-time scope, not a closed set.\n\n'
         "`record_type='ledger_stamp'` marks Python's deterministic code mirror "
         "described above, and every cycle_summary Mem0 record is Python's. Never "
         'author one yourself — neither on the normal flow nor to repair a PRIOR '
