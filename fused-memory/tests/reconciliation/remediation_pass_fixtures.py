@@ -133,12 +133,13 @@ async def seed_persistence(journal, findings: list[dict]) -> None:
 async def prepare_remediation_pass(
     *, journal, event_buffer, memory_service, tmp_path, monkeypatch,
     findings: list[dict], cited_tasks: list[dict] | None = None,
-    project_root: str = PROJECT_ROOT,
+    project_root: str = PROJECT_ROOT, **harness_kwargs,
 ):
     """Wire a harness to drive ``_run_remediation_pass`` over *findings*.
 
     The pass runs for ``PROJECT_ID`` rooted at *project_root*, which is where
-    the routed-finding filer writes its orchestrator queue.
+    the routed-finding filer writes its orchestrator queue. *harness_kwargs*
+    are forwarded to the harness constructor.
 
     Returns ``(harness, esc_queue, run_pass)`` where ``run_pass()`` returns a
     fresh coroutine for the pass, so a caller can await it or hand it to a
@@ -147,7 +148,7 @@ async def prepare_remediation_pass(
     esc_queue = EscalationQueue(tmp_path / 'esc')
     harness = make_remediation_harness(
         journal, event_buffer, memory_service,
-        project_root=project_root, escalation_queue=esc_queue,
+        project_root=project_root, escalation_queue=esc_queue, **harness_kwargs,
     )
 
     # Pin the two on-disk corroboration inputs to their empty forms so neither

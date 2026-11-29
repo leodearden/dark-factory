@@ -228,7 +228,7 @@ for the whole fleet. Entry: `fused-memory/src/fused_memory/server/main.py`
 | 8003 | fused-memory (same process) | `recon_report` MCP namespace |
 | 8100 | orchestrator (code default) | Default escalation + merge-queue MCP for projects that don't override it |
 | 8102 | orchestrator (this repo's override) | This repo's escalation + merge-queue MCP; matches `.mcp.json` so interactive sessions share the same server |
-| 8103 | fused-memory (reconciliation harness) | Reconciliation-integrity escalation queue (`recon_failure`, `recon_integrity_issue`, `recon_stale_run`, `recon_backlog_overflow`), consumed by `/recon-escalation-watcher` |
+| 8103 | fused-memory (reconciliation harness) | Reconciliation-integrity escalation queue (`recon_failure`, `recon_integrity_issue`, `recon_stale_run`, `recon_backlog_overflow`, `recon_cycle_stalled`), consumed by `/recon-escalation-watcher` |
 | 8080 | dashboard | Web UI (uvicorn, bound to `127.0.0.1`) |
 | 6379 | FalkorDB (docker) | Graph store backing Graphiti |
 | 6333–6334 | Qdrant (docker) | Vector store backing Mem0 |
