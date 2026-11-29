@@ -4,12 +4,13 @@
 splices `BASH_CWD_ANCHOR_GUIDANCE` into every role holding unqualified `Bash`.
 It is a leaf module, imported downward by harness_guidance.py. Provenance:
 reify #7924 via task 5971; dark_factory codebook entry-cand-20260729-4;
-codebook entry-cand-20261118-2 via task 11554.
+codebook entry-cand-20261118-2 via tasks 11554 and 12151.
 
 The block is one section built from two named halves.
 `LINGERING_CD_GUIDANCE` covers a `cd` that outlives its call and moves every
-later relative path. `DELETED_CWD_GUIDANCE` covers a call that removes the
-directory its own shell stands in, which strands the shell.
+later relative path. `DELETED_CWD_GUIDANCE` covers the directory the shell
+stands in being removed, by its own call or by another process, which strands
+the shell.
 
 The mechanical counterpart is
 `orchestrator/src/orchestrator/agents/invoke.py::apply_bash_cwd_reset_env`.
@@ -68,7 +69,8 @@ directories: No such file or directory". The call reported "Exit code 1",
 although every command in it succeeded. Where the `cd` persists, the NEXT call
 is refused unrun with "Working directory ... no longer exists, so this command
 was not run", even a call that opens with an absolute `cd`; the shell is then
-put back at its launch directory (observed 2026-11-18, CLI 2.1.325).
+put back at its launch directory (observed 2026-11-18, CLI 2.1.325). ANOTHER
+process removing the directory your shell stands in strands it the same way.
 
 - Run the entered part in a subshell, `( cd "$D" && <command> )`, so the `cd`
   ends with it. Or pass the directory instead of entering it: `git -C "$D"`,
@@ -78,9 +80,15 @@ put back at its launch directory (observed 2026-11-18, CLI 2.1.325).
   outside it. `cd ..` from a subdirectory of it does not get you out. Nor does
   `cd "$(git rev-parse --show-toplevel)"` from inside a scratch worktree: that
   answers with the scratch worktree itself.
+- Another process can remove the directory your shell stands in: a task
+  worktree is removed when its task merges or is cleaned up, and another
+  session can `git worktree remove` a scratch tree. You cannot prevent that,
+  so do not stand in a directory you do not own: read another checkout or task
+  worktree through `git -C <dir>` and absolute paths, not a `cd`.
 - A getcwd line or "Exit code 1" straight after such a removal is the stranded
   shell, not a failure of your commands: read their own output. A call refused
-  as "not run" did nothing, so re-issue it.
+  as "not run" did nothing, and the shell is back at its launch directory, so
+  re-issue it with absolute paths.
 """
 
 BASH_CWD_ANCHOR_GUIDANCE = LINGERING_CD_GUIDANCE + DELETED_CWD_GUIDANCE
