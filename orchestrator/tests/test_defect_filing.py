@@ -77,6 +77,13 @@ class TestConstruction:
             DefectFiling.filer_minted(DefectOrigin.EXPLORATORY, run='  ', n='x')
         assert repr('run') in str(caught.value)
 
+    def test_a_filer_minted_bundle_filing_still_needs_its_sources(self) -> None:
+        """No sources reads as a boundary mint to __post_init__, so filer_minted must refuse it."""
+        with pytest.raises(ValueError) as caught:
+            DefectFiling.filer_minted(BUNDLE_MINTED_DEFECT_ORIGIN)
+        for component in ref_components(BUNDLE_MINTED_DEFECT_ORIGIN):
+            assert repr(component.name) in str(caught.value)
+
     def test_the_bundle_origin_may_be_boundary_minted(self) -> None:
         filing = DefectFiling.boundary_minted(DefectOrigin.AGENT_FOLLOWUP)
         assert filing.boundary_mints_ref
