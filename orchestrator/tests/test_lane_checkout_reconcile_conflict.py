@@ -102,6 +102,11 @@ async def _make_commit_hook_reject(repo: Path, lane: Path) -> None:
     (lane / 'README.md').write_text('uncommitted lane WIP\n')
 
 
+async def _sweep(harness: Harness) -> EntryFailures:
+    """Run startup step 2c2, the lane-checkout reconcile sweep, the one harness seam this file drives."""
+    return await harness._reconcile_lane_checkouts()
+
+
 class TestDetachLaneCheckoutRefusedSnapshot:
     """``detach_lane_checkout`` answers False, never raises, when its WIP snapshot is refused."""
 
@@ -179,7 +184,7 @@ class TestReconcileLaneCheckoutsConflictedLane:
             pool.restore_assignment(_BARE_ID, expected_pin)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
-            await harness._reconcile_lane_checkouts()
+            await _sweep(harness)
 
         assert await _git(lane, 'symbolic-ref', '-q', 'HEAD') == f'refs/heads/{_TASK_BRANCH}'
         assert pool.assignment_for(_BARE_ID) == expected_pin, (
@@ -220,7 +225,7 @@ class TestReconcileLaneCheckoutsPerLaneGuard:
             return_value=({faulty_id: 'done', other_id: 'done'}, None),
         )
 
-        failures = await harness._reconcile_lane_checkouts()
+        failures = await _sweep(harness)
 
         rc, _, _ = await _run(['git', 'symbolic-ref', '-q', 'HEAD'], cwd=other_lane)
         assert rc != 0, 'the healthy lane must still be detached'
@@ -244,7 +249,7 @@ class TestReconcileLaneCheckoutsPerLaneGuard:
             return_value=({_BARE_ID: 'in-progress'}, None),
         )
 
-        failures = await harness._reconcile_lane_checkouts()
+        failures = await _sweep(harness)
 
         assert pool.assignment_for(_BARE_ID) == trusted_pin
         assert isinstance(failures, EntryFailures)
@@ -296,7 +301,7 @@ class TestReconcileLaneCheckoutsRefusalEscalation:
         conflicted_lane = checkouts[_BARE_ID]
         harness, queue = _swept_harness(config, git_ops, statuses, tmp_path / 'escalations')
 
-        await harness._reconcile_lane_checkouts()
+        await _sweep(harness)
 
         assert pool.assignment_for(_BARE_ID) == conflicted_lane
         [esc] = queue.get_by_task(
@@ -313,13 +318,13 @@ class TestReconcileLaneCheckoutsRefusalEscalation:
         statuses = {'999': 'pending'}
         escalations = tmp_path / 'escalations'
         harness, _queue = _swept_harness(config, git_ops, statuses, escalations)
-        await harness._reconcile_lane_checkouts()
+        await _sweep(harness)
 
         restarted_git_ops = GitOps(
             config.git, repo, warm_lane_pool_size=config.max_concurrent_tasks,
         )
         restarted, queue = _swept_harness(config, restarted_git_ops, statuses, escalations)
-        await restarted._reconcile_lane_checkouts()
+        await _sweep(restarted)
 
         pending = queue.get_by_task(lane_detach_refused_sentinel(lane.name), status='pending', level=1)
         assert len(pending) == 1
@@ -331,7 +336,7 @@ class TestReconcileLaneCheckoutsRefusalEscalation:
             config, git_ops, {_BARE_ID: 'done'}, tmp_path / 'escalations',
         )
 
-        await harness._reconcile_lane_checkouts()
+        await _sweep(harness)
 
         rc, _, _ = await _run(['git', 'symbolic-ref', '-q', 'HEAD'], cwd=lane)
         assert rc != 0, 'a clean terminal lane must be detached'
