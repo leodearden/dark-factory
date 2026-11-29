@@ -158,6 +158,7 @@ from orchestrator.fm_retry import is_fm_null_sentinel
 from orchestrator.git_ops import GitOps, classify_worktree_entry
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
+from orchestrator.lane_detach_refusal import LaneDetachRefusal, file_lane_detach_refusal
 from orchestrator.lane_lifecycle import LaneRecord
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
 from orchestrator.lane_record_divergence import (
@@ -4988,6 +4989,9 @@ class Harness:
           that git still lists) is recorded in the returned ``EntryFailures``
           and re-pinned fail-safe unless a trusted pin exists; the next lane
           is still reconciled.
+        - A deleted or terminal checkout whose detach is refused is re-pinned
+          and reported as one L1 per lane
+          (``orchestrator/src/orchestrator/lane_detach_refusal.py::file_lane_detach_refusal``).
 
         Precedence (consulting ``pool.assignments_snapshot()``, computed once
         per pass): (1) the id is already pinned to THIS exact lane -> skip,
@@ -5111,36 +5115,16 @@ class Harness:
                 'at %s',
                 bare_id, lane,
             )
-            detached = await self.git_ops.detach_lane_checkout(lane, bare_id)
-            if not detached:
-                # No existing pin to protect here (canon_pinned was None) —
-                # fail-safe re-pin so the still-checked-out lane is not
-                # handed to a fresh dispatch, mirroring the degraded-read
-                # posture above.
-                logger.warning(
-                    'Lane-checkout reconciler: FAILED to detach stale '
-                    'checkout of deleted task %s at %s — re-pinning '
-                    'fail-safe so the lane is not handed to a fresh '
-                    'dispatch while still holding this checkout',
-                    bare_id, lane,
-                )
-                pool.restore_assignment(bare_id, lane)
+            if not await self.git_ops.detach_lane_checkout(lane, bare_id):
+                self._hold_refused_lane_checkout(pool, bare_id, lane, None)
         elif live[bare_id] in TERMINAL_STATUSES:
             logger.info(
                 'Lane-checkout reconciler: %s is terminal (%s) — '
                 'detaching stale checkout at %s',
                 bare_id, live[bare_id], lane,
             )
-            detached = await self.git_ops.detach_lane_checkout(lane, bare_id)
-            if not detached:
-                logger.warning(
-                    'Lane-checkout reconciler: FAILED to detach terminal '
-                    'checkout of %s (%s) at %s — re-pinning fail-safe so '
-                    'the lane is not handed to a fresh dispatch while '
-                    'still holding this checkout',
-                    bare_id, live[bare_id], lane,
-                )
-                pool.restore_assignment(bare_id, lane)
+            if not await self.git_ops.detach_lane_checkout(lane, bare_id):
+                self._hold_refused_lane_checkout(pool, bare_id, lane, live[bare_id])
         else:
             logger.info(
                 'Lane-checkout reconciler: re-pinning live task %s -> %s '
@@ -5148,6 +5132,31 @@ class Harness:
                 bare_id, lane,
             )
             pool.restore_assignment(bare_id, lane)
+
+    def _hold_refused_lane_checkout(
+        self, pool: WarmLanePool, bare_id: str, lane: Path, task_status: str | None,
+    ) -> None:
+        """Re-pin a dead task's lane whose detach was refused, then hand it to a human.
+
+        No existing pin needs protecting here (the dup-checkout arm returned
+        earlier), so the still-checked-out lane is re-pinned fail-safe and is
+        not handed to a fresh dispatch.  The re-pin precedes the filing so a
+        filing problem can never skip it.
+        """
+        refusal = LaneDetachRefusal(bare_id, lane, task_status)
+        logger.warning(
+            'Lane-checkout reconciler: FAILED to detach checkout of %s task %s '
+            'at %s — re-pinning fail-safe so the lane is not handed to a fresh '
+            'dispatch while still holding this checkout',
+            refusal.status_phrase, bare_id, lane,
+        )
+        pool.restore_assignment(bare_id, lane)
+        file_lane_detach_refusal(
+            self._escalation_queue,
+            refusal,
+            branch_prefix=self.git_ops.config.branch_prefix,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
 
     async def _reap_orphan_worktrees(self) -> EntryFailures:
         """Reap/quarantine worktrees whose id no longer maps to a live task.
