@@ -41,7 +41,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-from _adjudicator_doubles import verdict_reply
+from _adjudicator_doubles import Answer, reply_json, verdict_reply
 from _auto_consolidation_fakes import (
     CATEGORY,
     PROJECT_ID,
@@ -410,6 +410,11 @@ def outcome(row: ReconLedgerRecord) -> ProposalOutcome:
     recorded = outcome_from_record(row)
     assert recorded is not None, f'no outcome was recorded on the {row.state!r} row'
     return recorded
+
+
+def keep_first(n: int) -> Answer:
+    """An answer that proceeds keeping the first *n* members each request shows."""
+    return lambda request: verdict_reply(Decision.proceed, shown_member_ids(request)[:n])
 
 
 def adjudicated(landed: ProposalOutcome) -> AdjudicationRecord:
@@ -855,10 +860,7 @@ async def test_a1_clean_pass_mints_a_canonical_carrying_the_identity(world):
 @pytest.mark.asyncio
 async def test_a5_keeping_two_of_three_executes_over_the_two(world):
     members = world.fake.seed_many(3)
-    world.adjudicator = scripted_wiring(
-        lambda request: verdict_reply(Decision.proceed, shown_member_ids(request)[:2]),
-        config=world.fake.config.consolidation_auto,
-    )
+    world.adjudicator = scripted_wiring(keep_first(2), config=world.fake.config.consolidation_auto)
 
     result = await world.cycle('run-a5', emit=[Emission(TOPIC, members)])
 
@@ -961,3 +963,108 @@ async def test_a16_dry_run_records_adjudications_and_writes_nothing(tmp_path, le
     assert stats['auto_consolidation_mode'] == 'dry_run'
     assert stats['auto_consolidations_dry_run'] == 2
     assert stats['auto_consolidation_adjudications'] == 2
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a4_a_subset_rescue_below_the_keep_rule_is_dropped(world):
+    members = world.fake.seed_many(6)
+    world.adjudicator = scripted_wiring(keep_first(3), config=world.fake.config.consolidation_auto)
+    writes = world.mem0_writes()
+
+    result = await world.cycle('run-a4', emit=[Emission(TOPIC, members)])
+
+    kept = shown_member_ids(_only(world.requests(), 'request'))[:3]
+    row = await world.row(TOPIC, 'run-a4')
+    assert row.state == 'dropped'
+    landed = outcome(row)
+    assert landed.reason_codes == ('too_few_kept',)
+    assert landed.kept_ids == tuple(kept)
+    assert adjudicated(landed).decision == 'proceed'
+    assert world.mem0_writes() == writes
+    assert world.fake.canonical_ids() == []
+    for member in members:
+        assert 'topic' not in world.fake.metadata_of(member)
+    assert world.queue.get_pending() == []
+    assert result.report.stats['auto_consolidation_dropped'] == 1
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a6_a_deleted_member_is_repaired_away(world):
+    present = world.fake.seed_many(2)
+    missing = new_id()
+
+    result = await world.cycle('run-a6', emit=[Emission(TOPIC, [*present, missing])])
+
+    row = await world.row(TOPIC, 'run-a6')
+    landed = outcome(row)
+    assert dict(landed.repaired) == {'member_not_found': (missing,)}
+    assert result.report.stats['auto_consolidation_repairs'] == {'member_not_found': 1}
+    assert shown_member_ids(_only(world.requests(), 'request')) == present
+    assert row.state == 'addressed'
+    assert landed.kept_ids == tuple(present)
+    assert landed.tagged_ids == tuple(present)
+    canonical = _only(world.fake.canonical_ids(), 'canonical')
+    assert world.fake.metadata_of(canonical)['x_auto_consolidated']['members_count'] == 2
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a7_too_few_members_after_repair_is_refused_without_a_call(world):
+    missing = [new_id(), new_id()]
+    writes = world.mem0_writes()
+
+    await world.cycle('run-a7', emit=[Emission(TOPIC, [*world.fake.seed_many(2), *missing])])
+
+    row = await world.row(TOPIC, 'run-a7')
+    assert row.state == 'refused'
+    landed = outcome(row)
+    assert landed.reason_codes == ('too_few_members_after_repair',)
+    assert set(landed.repaired['member_not_found']) == set(missing)
+    assert world.requests() == []
+    assert world.mem0_writes() == writes
+    assert _only(world.pending(REFUSED_CATEGORY), 'refusal record').severity == 'info'
+
+
+#: A topic whose slug shares no word with :data:`TOPIC`, so no slug check couples them.
+OTHER_TOPIC = 'unrelated-existing-lesson'
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a11_an_other_topic_member_is_shown_excluded_and_the_drop_lands(world):
+    other_canonical = world.fake.seed(
+        content='First paragraph.\n\nSecond paragraph.', topic=OTHER_TOPIC, canonical=True,
+    )
+    stray = world.fake.seed(topic=OTHER_TOPIC)
+    members = world.fake.seed_many(2)
+    world.adjudicator = scripted_wiring(
+        reply_json({
+            'decision': 'drop',
+            'keep_member_ids': [],
+            'claim': None,
+            'reason_code': 'same_referent_as_existing_topic',
+            'reason': 'scripted: the cluster restates the existing topic',
+        }),
+        config=world.fake.config.consolidation_auto,
+    )
+
+    await world.cycle('run-a11', emit=[Emission(TOPIC, [*members, stray])])
+
+    request = _only(world.requests(), 'request')
+    assert shown_member_ids(request) == members
+    assert stray in request['user_content']
+    assert OTHER_TOPIC in request['user_content']
+    assert 'First paragraph.' in request['user_content']
+    assert 'Second paragraph.' not in request['user_content']
+    row = await world.row(TOPIC, 'run-a11')
+    assert row.state == 'dropped'
+    landed = outcome(row)
+    assert adjudicated(landed).reason_code == 'same_referent_as_existing_topic'
+    assert dict(landed.repaired) == {'member_different_topic': (stray,)}
+    assert world.fake.canonical_ids() == [other_canonical]
+    for member in members:
+        assert 'topic' not in world.fake.metadata_of(member)
+    assert world.fake.metadata_of(stray)['topic'] == OTHER_TOPIC
+    assert world.queue.get_pending() == []
