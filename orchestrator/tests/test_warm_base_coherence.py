@@ -534,6 +534,43 @@ class TestPromoteWarmBaseIfDue:
         assert pinned_built_commit(repo) == built
         assert not recorder.exists()
 
+    async def test_a_reloaded_zero_maximum_promotes_one_landing_behind(self, tmp_path: Path) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        stamp = await _head(repo)
+        built = await _commit_file(repo, 'landed.txt', 'y\n')
+        base_target = make_stamped_base(tmp_path / 'base', stamp=f'{stamp}\n')
+        merge_verify, config = _setup_merge_verify_for_refresh(repo, base_target)
+        recorder = tmp_path / 'refresh_args.txt'
+        _install_all_args_recording_stub(merge_verify, recorder)
+        git_ops = GitOps(config, repo, warm_lane_pool_size=1)
+        git_ops.config.warm_base_promote_max_landings_behind = 0
+
+        decision = await git_ops.promote_warm_base_if_due(git_ops.persistent_merge_worktree_path, built)
+
+        assert decision is not None
+        assert decision.reason is PromoteReason.BEHIND
+        assert recorder.exists()
+
+    async def test_no_configured_change_paths_leaves_a_changed_cargo_lock_within_the_lag(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        stamp = await _head(repo)
+        built = await _commit_file(repo, 'Cargo.lock', 'lock\n')
+        base_target = make_stamped_base(tmp_path / 'base', stamp=f'{stamp}\n')
+        merge_verify, config = _setup_merge_verify_for_refresh(repo, base_target)
+        recorder = tmp_path / 'refresh_args.txt'
+        _install_all_args_recording_stub(merge_verify, recorder)
+        git_ops = GitOps(
+            config.model_copy(update={'warm_base_promote_on_change_paths': []}), repo, warm_lane_pool_size=1,
+        )
+
+        decision = await git_ops.promote_warm_base_if_due(git_ops.persistent_merge_worktree_path, built)
+
+        assert decision is not None
+        assert decision.reason is PromoteReason.WITHIN_LAG
+        assert not recorder.exists()
+
     async def test_a_reset_of_the_persistent_lane_unpins_its_build(self, tmp_path: Path) -> None:
         repo = seed_repo(tmp_path / 'repo')
         head = await _head(repo)
