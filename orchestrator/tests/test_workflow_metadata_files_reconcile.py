@@ -768,7 +768,6 @@ def _only_outcome(store: EventStore) -> dict:
 
 
 def _landed_workflow(
-    tmp_path: Path,
     landing: LandedMerge,
     *,
     backend_metadata: dict | None,
@@ -795,7 +794,7 @@ class TestDeclaredScopeOutcomeStamp:
         store = _event_store(tmp_path)
         recorded = ['pkg/src/pkg/x.py', 'docs/x.md']
         wf, _ = _landed_workflow(
-            tmp_path, landing,
+            landing,
             backend_metadata={'files': recorded, 'declared_scope': _OUTCOME_STAMP},
             event_store=store,
         )
@@ -816,7 +815,7 @@ class TestDeclaredScopeOutcomeStamp:
     ):
         store = _event_store(tmp_path)
         wf, _ = _landed_workflow(
-            tmp_path, landing, backend_metadata={'files': ['pkg/src/pkg/x.py']},
+            landing, backend_metadata={'files': ['pkg/src/pkg/x.py']},
             event_store=store,
         )
 
@@ -869,7 +868,7 @@ class TestDeclaredScopeOutcomeStamp:
     ):
         store = _event_store(tmp_path)
         wf, update_task = _landed_workflow(
-            tmp_path, landing, backend_metadata=None, event_store=store,
+            landing, backend_metadata=None, event_store=store,
         )
         wf.scheduler.get_task = AsyncMock(**failed_read)
         wf.task['metadata'] = {'files': ['stale/in_memory.py'], 'memory_hints': _HINTS}
@@ -884,11 +883,11 @@ class TestDeclaredScopeOutcomeStamp:
         )
 
     async def test_without_an_event_store_the_reconcile_reads_the_backend_once(
-        self, tmp_path: Path, landing: LandedMerge,
+        self, landing: LandedMerge,
     ):
         backend = {'files': ['pkg/src/pkg/x.py'], 'declared_scope': _OUTCOME_STAMP}
         wf, update_task = _landed_workflow(
-            tmp_path, landing, backend_metadata=dict(backend), event_store=None,
+            landing, backend_metadata=dict(backend), event_store=None,
         )
 
         await wf._reconcile_metadata_files_for_done()
