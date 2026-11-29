@@ -219,9 +219,9 @@ from fused_memory.server.resolve_prefix_route import (
     resolver_unavailable_body,
 )
 from fused_memory.server.task_facts_reply import (
-    entity_reply_results,
-    episode_results,
-    node_result,
+    entity_task_facts,
+    episode_task_facts,
+    node_task_facts,
     task_facts_field,
 )
 from fused_memory.server.tool_errors import mcp_tool_errors
@@ -5547,9 +5547,8 @@ def create_mcp_server(
                     'edges': len(result.get('edges', [])),
                 },
             )
-            return {**result, 'task_facts': await task_facts_field(
-                entity_reply_results(result), project_id=project_id,
-                reader=_task_facts_reader, known_projects=_kp,
+            return {**result, 'task_facts': await entity_task_facts(
+                result, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
             )}
         except Exception as e:
             await _log_read(
@@ -5641,9 +5640,8 @@ def create_mcp_server(
                     'has_summary': bool(result.get('summary')),
                 },
             )
-            task_facts = await task_facts_field(
-                [node_result(result)], project_id=project_id,
-                reader=_task_facts_reader, known_projects=_kp,
+            task_facts = await node_task_facts(
+                result, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
             )
             if resolved_from_prefix is not None:
                 return {**result, 'resolved_from_prefix': resolved_from_prefix, 'task_facts': task_facts}
@@ -5725,9 +5723,8 @@ def create_mcp_server(
                 params={'last_n': last_n},
                 result_summary={'count': len(episodes)},
             )
-            return {'episodes': episodes, 'task_facts': await task_facts_field(
-                episode_results(episodes), project_id=project_id,
-                reader=_task_facts_reader, known_projects=_kp,
+            return {'episodes': episodes, 'task_facts': await episode_task_facts(
+                episodes, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
             )}
         except Exception as e:
             await _log_read(

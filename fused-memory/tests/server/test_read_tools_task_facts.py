@@ -23,6 +23,7 @@ from fused_memory.services.memory_service import MemoryService, SearchResults
 
 PROJECT = 'dark_factory'
 NO_STORE = {'unavailable': 'no task store configured'}
+NOT_TEXT = ['not', 'text']
 
 
 @pytest_asyncio.fixture
@@ -47,6 +48,11 @@ def _search_service(results: SearchResults) -> AsyncMock:
 
 async def _search(server: FastMCP, **args: Any) -> dict[str, Any]:
     return await server._tool_manager.call_tool('search', {'query': 'q', 'project_id': PROJECT, **args})
+
+
+def _assert_join_failed(field: dict[str, Any]) -> None:
+    assert list(field) == ['unavailable'], field
+    assert field['unavailable'].startswith('task facts join failed: ')
 
 
 def _without_read_at(field: dict[str, Any]) -> dict[str, Any]:
@@ -176,6 +182,19 @@ class TestGetEntity:
 
         assert reply['task_facts'] == NO_STORE
 
+    @pytest.mark.asyncio
+    async def test_a_node_the_join_cannot_read_keeps_the_reply_and_reports_the_join_failed(
+        self, store: TaskFactsStore, graph_service: MemoryService,
+    ):
+        node = {'uuid': 'n1', 'name': 'Task 12', 'summary': NOT_TEXT, 'labels': []}
+        graph_service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[node])
+        graph_service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+
+        reply = await _get_entity(_served(store, graph_service), 'Task 12')
+
+        assert reply['nodes'] == [node]
+        _assert_join_failed(reply['task_facts'])
+
 
 class TestGetEntityByUuid:
     @pytest.mark.asyncio
@@ -205,8 +224,21 @@ class TestGetEntityByUuid:
         assert reply['error_type'] == 'NodeNotFoundError'
         assert 'task_facts' not in reply
 
+    @pytest.mark.asyncio
+    async def test_a_node_the_join_cannot_read_keeps_the_reply_and_reports_the_join_failed(
+        self, store: TaskFactsStore,
+    ):
+        node = {'uuid': 'n1', 'name': 'Task 12', 'summary': NOT_TEXT}
+        service = MagicMock()
+        service.get_entity_by_uuid = AsyncMock(return_value=dict(node))
 
-def _episode(content: str | None) -> SimpleNamespace:
+        reply = await _get_entity_by_uuid(_served(store, service), 'n1')
+
+        assert {key: reply[key] for key in node} == node
+        _assert_join_failed(reply['task_facts'])
+
+
+def _episode(content: object) -> SimpleNamespace:
     return SimpleNamespace(
         uuid='ep1', name='episode', content=content,
         created_at=datetime(2026, 11, 1, tzinfo=UTC), source='text', group_id=PROJECT,
@@ -254,3 +286,14 @@ class TestGetEpisodes:
 
         assert reply['task_facts']['tasks'] == []
         assert reply['episodes'][0]['content'] is None
+
+    @pytest.mark.asyncio
+    async def test_an_episode_the_join_cannot_read_keeps_the_reply_and_reports_the_join_failed(
+        self, store: TaskFactsStore, graph_service: MemoryService,
+    ):
+        graph_service.graphiti.retrieve_episodes = AsyncMock(return_value=[_episode(NOT_TEXT)])
+
+        reply = await _get_episodes(_served(store, graph_service))
+
+        assert reply['episodes'][0]['content'] == NOT_TEXT
+        _assert_join_failed(reply['task_facts'])

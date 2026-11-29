@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,7 +21,7 @@ from fused_memory.models.memory import MemoryResult
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['entity_reply_results', 'episode_results', 'node_result', 'task_facts_field']
+__all__ = ['entity_task_facts', 'episode_task_facts', 'node_task_facts', 'task_facts_field']
 
 
 async def task_facts_field(
@@ -36,17 +36,70 @@ async def task_facts_field(
     ``{'unavailable': reason}`` when no task store is configured or the join
     itself faulted; never raises.
     """
+    return await _contained_field(
+        lambda: results, project_id=project_id, reader=reader, known_projects=known_projects,
+    )
+
+
+async def entity_task_facts(
+    reply: Mapping[str, Any],
+    *,
+    project_id: str,
+    reader: TaskFactsReader | None,
+    known_projects: Mapping[str, str],
+) -> dict[str, Any]:
+    """``task_facts_field`` over get_entity's nodes, then its edges; never raises."""
+    return await _contained_field(
+        lambda: _entity_reply_results(reply),
+        project_id=project_id, reader=reader, known_projects=known_projects,
+    )
+
+
+async def node_task_facts(
+    node: Mapping[str, Any],
+    *,
+    project_id: str,
+    reader: TaskFactsReader | None,
+    known_projects: Mapping[str, str],
+) -> dict[str, Any]:
+    """``task_facts_field`` over one looked-up graph node; never raises."""
+    return await _contained_field(
+        lambda: [_node_result(node)], project_id=project_id, reader=reader, known_projects=known_projects,
+    )
+
+
+async def episode_task_facts(
+    episodes: Sequence[Mapping[str, Any]],
+    *,
+    project_id: str,
+    reader: TaskFactsReader | None,
+    known_projects: Mapping[str, str],
+) -> dict[str, Any]:
+    """``task_facts_field`` over get_episodes' episodes; never raises."""
+    return await _contained_field(
+        lambda: _episode_results(episodes),
+        project_id=project_id, reader=reader, known_projects=known_projects,
+    )
+
+
+async def _contained_field(
+    results_of_reply: Callable[[], Sequence[MemoryResult]],
+    *,
+    project_id: str,
+    reader: TaskFactsReader | None,
+    known_projects: Mapping[str, str],
+) -> dict[str, Any]:
     if reader is None:
         return {'unavailable': NO_TASK_STORE}
     try:
-        bindings = bind_tasks(results, project_id=project_id, known_projects=known_projects)
+        bindings = bind_tasks(results_of_reply(), project_id=project_id, known_projects=known_projects)
         read_at = datetime.now(UTC)
         facts = await read_task_facts(
             [bound.ref for bound in bindings.tasks], reader=reader, known_projects=known_projects,
         )
         return _serialize(bindings, facts, read_at)
     except Exception as exc:
-        logger.warning('task_facts_field: the task facts join failed', exc_info=True)
+        logger.warning('task facts join failed', exc_info=True)
         return {'unavailable': f'task facts join failed: {type(exc).__name__}: {exc}'}
 
 
@@ -91,7 +144,7 @@ def _ref(ref: TaskRef) -> str:
     return f'{ref.project_id}:{ref.task_id}'
 
 
-def node_result(node: Mapping[str, Any]) -> MemoryResult:
+def _node_result(node: Mapping[str, Any]) -> MemoryResult:
     """A looked-up graph node as a result whose entities name the node itself."""
     name = node.get('name')
     return MemoryResult(
@@ -102,10 +155,10 @@ def node_result(node: Mapping[str, Any]) -> MemoryResult:
     )
 
 
-def entity_reply_results(reply: Mapping[str, Any]) -> list[MemoryResult]:
+def _entity_reply_results(reply: Mapping[str, Any]) -> list[MemoryResult]:
     """get_entity's nodes, then its edges, as results."""
     return [
-        *(node_result(node) for node in reply.get('nodes', [])),
+        *(_node_result(node) for node in reply.get('nodes', [])),
         *(
             MemoryResult(
                 id=str(edge.get('uuid') or ''), content=edge.get('fact') or '',
@@ -116,7 +169,7 @@ def entity_reply_results(reply: Mapping[str, Any]) -> list[MemoryResult]:
     ]
 
 
-def episode_results(episodes: Sequence[Mapping[str, Any]]) -> list[MemoryResult]:
+def _episode_results(episodes: Sequence[Mapping[str, Any]]) -> list[MemoryResult]:
     """get_episodes' episodes as results."""
     return [
         MemoryResult(
