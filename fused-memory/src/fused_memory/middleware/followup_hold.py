@@ -9,7 +9,7 @@ import asyncio
 import json
 import logging
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -66,6 +66,7 @@ __all__ = [
     'backfill',
     'carry_hold_record',
     'citation_ref',
+    'external_dependencies',
     'held_by',
     'held_count',
     'hold_at_create',
@@ -1057,9 +1058,18 @@ async def _cited_by_other_projects(
     return frozenset(cited)
 
 
-def _external_citations(task: Mapping[str, object], project_id: str) -> Iterator[int]:
-    """The ids of ``project_id`` tasks that *task* cites; an entry the scheduler cannot resolve cites nothing."""
+def _external_citations(task: Mapping[str, object], project_id: str) -> frozenset[int]:
+    return external_dependencies(task).get(project_id, frozenset())
+
+
+def external_dependencies(task: Mapping[str, object]) -> dict[str, frozenset[int]]:
+    """The task ids *task* names in ``metadata.external_deps``, by normalised project id.
+
+    An entry the scheduler cannot resolve names nothing: one that is not a string, not exactly
+    ``project:id``, or whose id is not an integer.
+    """
     entries = raw_metadata_dict(task.get('metadata'), source=_METADATA_SOURCE).get('external_deps')
+    cited: dict[str, set[int]] = {}
     for entry in entries if isinstance(entries, list) else ():
         if not isinstance(entry, str):
             continue
@@ -1068,8 +1078,8 @@ def _external_citations(task: Mapping[str, object], project_id: str) -> Iterator
             task_id = int(dependency.task_id)
         except ValueError:
             continue
-        if normalize_project_id(dependency.project_id) == project_id:
-            yield task_id
+        cited.setdefault(normalize_project_id(dependency.project_id), set()).add(task_id)
+    return {project_id: frozenset(task_ids) for project_id, task_ids in cited.items()}
 
 
 def _dependency_closure(
