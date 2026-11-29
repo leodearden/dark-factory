@@ -1135,17 +1135,44 @@ class TestReplacementMustResolveAndDiffer:
         ]
 
     @pytest.mark.asyncio
-    async def test_no_live_citers_pays_for_no_existence_read(self):
-        """(e) The checks sit AFTER the no-live-citers early-out, so an ordinary
-        uncited delete takes no extra store read."""
-        service = _make_service()
+    async def test_the_gate_reads_no_replacement_without_live_citers(self):
+        """(e) The gate's replacement checks sit AFTER the no-live-citers
+        early-out, so the gate reads nothing for the replacement. The only
+        probe of it is the tombstone's post-delete ``memory_exists``
+        (server/delete_tombstone.py::tombstone_confirmed_delete)."""
+        service = _make_service(missing=(HALLUCINATED,))
         interceptor = _make_interceptor([_task('1101', 'pending', {'cited': SURVIVOR})])
         mcp_server = self._server(service, interceptor)
+        order: list[tuple[str, str]] = []
+        read_point = service.get_memory_by_id.side_effect
+        probe_existence = service.memory_exists.side_effect
+
+        async def _record_read(project_id, memory_id):
+            order.append(('get_memory_by_id', memory_id))
+            return await read_point(project_id, memory_id)
+
+        async def _record_probe(memory_id, *, store, project_id):
+            order.append(('memory_exists', memory_id))
+            return await probe_existence(memory_id, store=store, project_id=project_id)
+
+        async def _record_delete(**kwargs):
+            order.append(('delete_memory', kwargs['memory_id']))
+            return {'status': 'deleted', 'store': 'mem0', 'id': DOOMED}
+
+        service.get_memory_by_id = AsyncMock(side_effect=_record_read)
+        service.memory_exists = AsyncMock(side_effect=_record_probe)
+        service.delete_memory = AsyncMock(side_effect=_record_delete)
 
         result = await _call_delete(mcp_server, replacement_memory_id=HALLUCINATED)
 
         assert result['status'] == 'deleted'
-        assert _awaits_naming(service.get_memory_by_id, HALLUCINATED) == []
+        assert ('get_memory_by_id', HALLUCINATED) not in order
+        assert [entry for entry in order if entry[1] == HALLUCINATED] == [
+            ('memory_exists', HALLUCINATED)
+        ]
+        assert order.index(('memory_exists', HALLUCINATED)) > order.index(
+            ('delete_memory', DOOMED)
+        )
 
     @pytest.mark.asyncio
     async def test_inactive_gate_pays_for_no_existence_read(self, interceptor):
