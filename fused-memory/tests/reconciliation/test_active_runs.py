@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -196,8 +196,8 @@ def test_registry_clock_is_injected_or_tz_aware_utc_by_default():
     with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
         (progress,) = reg.progress_snapshot()
     assert progress.progressed_at.tzinfo is not None
-    assert progress.progressed_at.utcoffset().total_seconds() == 0
-    assert reg.clock().utcoffset().total_seconds() == 0
+    assert progress.progressed_at.utcoffset() == timedelta(0)
+    assert reg.clock().utcoffset() == timedelta(0)
 
 
 # ---------------------------------------------------------------------------
