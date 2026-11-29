@@ -41,7 +41,7 @@ def _scheduler() -> tuple[Scheduler, _RecordingEventStore]:
     config.fairness.skip_threshold = 1
     store = _RecordingEventStore()
     scheduler = Scheduler(
-        config, event_store=store, mcp_session=HermeticMcpSession(),  # type: ignore[arg-type]
+        config, event_store=store, mcp_session=HermeticMcpSession(),
     )
     scheduler.finish_startup()
     return scheduler, store

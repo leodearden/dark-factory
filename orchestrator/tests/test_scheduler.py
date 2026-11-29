@@ -6846,7 +6846,7 @@ class TestOverrideEventEmission:
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(
-            config, override_store=store, event_store=event_store,  # type: ignore[arg-type]
+            config, override_store=store, event_store=event_store,
             mcp_session=HermeticMcpSession(),
         )
         scheduler.finish_startup()
