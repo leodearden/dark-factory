@@ -166,6 +166,7 @@ admin name (`.git` file → `gitdir`), main-repo common `.git` dir, task id,
 | `<main>/.git/worktrees/<name>/` | RW | index, HEAD.lock, logs/HEAD, COMMIT_EDITMSG, MERGE_* (incl. unlink) |
 | `~/.cache/uv/` | RW | uv cache locks (even warm) |
 | `~/.claude/fleet/` | RW | session-registry hooks |
+| `<main>/data/orchestrator/markup-guard/` | RW | the plan-tools/verdict-tools stdio servers' markup fact journal (task 12150); the only grant under the main checkout's data/, and data/escalations stays read-only |
 | `~/.claude/hooks/state/` | RW | hook state (α1 may drop — see D5) |
 | `/tmp/`, `/dev/` | RW | orchestrator temp files, pytest FIFO, verify-slot semaphores, device nodes |
 | *conditional:* `<project_root>/.git/` | RW | docs-only tasks only — the hook-gated direct-main docs commit (§Docs-only main grant) |
