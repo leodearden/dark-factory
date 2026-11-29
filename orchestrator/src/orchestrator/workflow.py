@@ -217,6 +217,11 @@ from orchestrator.resume_resolution import (
     render_issue_context,
     select_carried_resolutions,
 )
+from orchestrator.review_attribution import (
+    changed_files_from_diff,
+    check_review_attribution,
+    misattributed_review,
+)
 from orchestrator.review_defects import (
     declared_refs,
     reports_a_defect,
@@ -232,10 +237,15 @@ from orchestrator.review_lineage import (
     retired_reviews_since,
 )
 from orchestrator.review_outcome import review_completed_payload
+from orchestrator.review_payload import ReviewPayloadError, normalize_review
+from orchestrator.review_suggestions.amendment_scope import (
+    partition_suggestions_by_delta,
+)
 from orchestrator.review_suggestions.curator_intake import (
     review_suggestion_submit_arguments,
 )
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
+from orchestrator.review_suggestions.location import location_file
 from orchestrator.reviewer_failure import (
     ReviewerFailure,
     classify_reviewer_exception,
@@ -11755,10 +11765,6 @@ class TaskWorkflow:
         real reviewer findings (loud-over-silent).
         """
         assert self.worktree is not None
-        from orchestrator.review_suggestions.amendment_scope import (
-            partition_suggestions_by_delta,
-        )
-
         delta_ranges = await self.git_ops.get_new_side_changed_line_ranges(
             self.worktree, ctx.pre_amendment_head,
         )
@@ -12047,6 +12053,7 @@ class TaskWorkflow:
                 f'{", ".join(not_retried)}'
             )
 
+        changed = changed_files_from_diff(diff)
         for role, result in zip(roster, results, strict=True):
             # BaseException, not Exception: gather returns a child's own
             # CancelledError as a result, and a reviewer with no review would
@@ -12061,9 +12068,44 @@ class TaskWorkflow:
                     classify_reviewer_exception(result),
                     summary=f'Reviewer exception: {result}',
                 )
+            result = self._attributed_review(role, result, changed)
             self.artifacts.write_review(role.name, result)
 
         return self.artifacts.aggregate_reviews()
+
+    def _attributed_review(
+        self, role: AgentRole, review: dict, changed_files: frozenset[str],
+    ) -> dict:
+        """*review*, or a typed ``misattributed`` ERROR if it cites no file of this change.
+
+        Task 4980: a verdict produced for another task's change names the right
+        reviewer, so no name check can see it; the predicate in
+        ``orchestrator/review_attribution.py::check_review_attribution``
+        compares its cited files with *changed_files* instead.  Those are read
+        from the diff the reviewers were shown, so a reviewer is held only to
+        the change it was given.  A review that does not parse is returned
+        unchanged, keeping ``aggregate_reviews``'s own failure surface.
+        """
+        try:
+            payload = normalize_review(review)
+        except ReviewPayloadError:
+            return review
+        check = check_review_attribution(payload, changed_files)
+        if not check.suspect:
+            return review
+        logger.warning(
+            'Task %s: %s verdict cites no file this change touches — discarding '
+            'as suspected cross-task misattribution: %s',
+            self.task_id, role.name, check.reason,
+            extra={
+                'event': 'reviewer_verdict_misattribution_suspected',
+                'task_id': str(self.task_id),
+                'role': role.name,
+                'cited_files': sorted(check.cited_files)[:10],
+                'changed_file_count': len(check.changed_files),
+            },
+        )
+        return misattributed_review(role.name, payload, check)
 
     async def _own_work_base(self) -> str:
         """The base whose ``...HEAD`` range in the worktree is this task's own work.
@@ -12425,11 +12467,7 @@ class TaskWorkflow:
         depth = self.config.lock_depth
         in_scope: list[_SuggestionT] = []
         for s in suggestions:
-            location = (s.get('location') or '').strip()
-            if not location:
-                continue
-            # Location format is 'src/foo.py:42' — strip the line number
-            file_path = location.split(':', 1)[0].strip()
+            file_path = location_file(s.get('location'))
             if not file_path:
                 continue
             module_key = normalize_lock(file_path, depth)
