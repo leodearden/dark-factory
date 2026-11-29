@@ -1654,16 +1654,20 @@ verify_cross_check_remote_green: false
 # precedent). The laptop side (verify_admission_task_slots: 3 since 2026-11-15,
 # verify_admission_pytest_n: "8") lives in leo-laptop's dark-factory-laptop.yaml.
 # 2026-11-13, gate 6673 step 6, Leo's ruling (esc-6673-1): keep remote legs on, turn
-# red-confirm off, and keep the cross-check at 5 until task 7030 lands. 7030 gives the
-# laptop a pinned reify checkout; until then three reify-dependent guards can skip
-# there silently. The cross-check then goes to 0. Measurements:
+# red-confirm off, and keep the cross-check at 5 until reify state could no longer split
+# verdicts between the workstation and leo-laptop. 2026-11-27 (esc-11681-1): that
+# condition is met without task 7030 (cancelled as superseded), so the cross-check is
+# off. Tasks 11623 and 11630 took the lock-charter and verify-plan reify reads off the
+# merge gate. The one reify read left, the watchdog port test, always skips on the
+# workstation, so it can red only the laptop: not the false-green the cross-check samples.
+# Measurements:
 # plans/merge-lane-throughput-prd.measurements/2026-11-10-task-6673-remote-task-leg-window.md.
 # 2026-11-15, Leo: remote_modules [orchestrator] -> remote_all. Every task verify is
 # eligible for leo-laptop, whose dark-factory-laptop.yaml went to 3 task slots.
 verify_task_host_policy: remote_all            # local | remote_modules | remote_all
 verify_task_remote_modules: [orchestrator]     # read only under remote_modules
 verify_task_remote_red_confirms_locally: false # off after the window (2 raw / 0 adjudicated splits)
-verify_task_remote_cross_check_every_n: 5      # kept until task 7030 lands, then 0
+verify_task_remote_cross_check_every_n: 0      # off: reify can no longer cause a false laptop green (11623, 11630); esc-6673-1
 # ROLLBACK: verify_task_host_policy: local (or delete the keys) + mcp__escalation__reload_config.
 
 # Pre-merge rebase: the merge phase only REBASES (Leo, 2026-10-09, task 6580).
