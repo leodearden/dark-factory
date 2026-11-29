@@ -8730,9 +8730,12 @@ class MemoryService:
         :func:`~fused_memory.reconciliation.mem0_tombstone.record_mem0_deletion_tombstone`
         after every confirmed recon-initiated Mem0 delete, and returns its
         decoded payload: which sweep took the record (``deleter``), which run
-        performed the deletion (``deleting_run_id``), when (``deleted_at``),
-        and the victim's identifying metadata (``kind``, ``record_type``,
-        ``source``, ``recon_pool``, ``run_id``, ``created_at``).
+        performed the deletion (``deleting_run_id``), which agent issued it
+        (``deleting_agent_id``, ``None`` for a Python sweep), when
+        (``deleted_at``), the surviving canonical that absorbed it
+        (``absorbed_by``, ``None`` when nothing did), and the victim's
+        identifying metadata (``kind``, ``record_type``, ``source``,
+        ``recon_pool``, ``run_id``, ``created_at``).
 
         The row's own timestamps are added as ``tombstone_created_at`` /
         ``tombstone_expires_at`` rather than merged bare, because the payload

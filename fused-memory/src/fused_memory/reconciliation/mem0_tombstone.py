@@ -327,6 +327,7 @@ def _build_tombstone_record(
     victim_created_at: str | None,
     deleter: str,
     deleting_run_id: str,
+    deleting_agent_id: str | None = None,
     absorbed_by: str | None = None,
     now_dt: datetime,
 ) -> ReconLedgerRecord:
@@ -348,11 +349,15 @@ def _build_tombstone_record(
     the field existed. It is a top-level field rather than part of the
     projection because :data:`_VICTIM_IDENTITY_KEYS` is deliberately what the
     VICTIM recorded about itself, and the id that absorbed it is not that.
+    ``deleting_agent_id`` (task 4861) takes the same posture for the same
+    reasons: it records who DELETED the record, not anything the victim
+    recorded about itself.
     """
     metadata = victim_metadata if isinstance(victim_metadata, dict) else {}
     payload = {
         'deleter': deleter,
         'deleting_run_id': deleting_run_id,
+        'deleting_agent_id': deleting_agent_id,
         'deleted_at': now_dt.isoformat(),
         'created_at': victim_created_at,
         'absorbed_by': absorbed_by,
@@ -380,6 +385,7 @@ async def record_mem0_deletion_tombstone(
     victim_created_at: str | None,
     deleter: str,
     deleting_run_id: str,
+    deleting_agent_id: str | None = None,
     absorbed_by: str | None = None,
     now: datetime | None = None,
 ) -> bool:
@@ -436,6 +442,10 @@ async def record_mem0_deletion_tombstone(
             distinct from the victim's own ``metadata['run_id']`` (also stored,
             via ``victim_metadata``) — conflating the two is precisely what
             made the original recon-gate-165 finding unreadable.
+        deleting_agent_id: The agent that issued the delete, or ``None``
+            for a Python sweep. Written into the payload explicitly either
+            way, so absence reads as "no agent recorded" rather than "this
+            predates the field".
         absorbed_by: For a CONSOLIDATION delete, the surviving canonical
             id that absorbed this record — the REVERSE pointer, and the one
             that closes the recon-gate-165 audit dead-end: the survivor
@@ -467,6 +477,7 @@ async def record_mem0_deletion_tombstone(
                 victim_created_at=victim_created_at,
                 deleter=deleter,
                 deleting_run_id=deleting_run_id,
+                deleting_agent_id=deleting_agent_id,
                 absorbed_by=absorbed_by,
                 now_dt=_assume_utc(now or datetime.now(UTC)),
             )
@@ -497,6 +508,7 @@ async def record_mem0_deletion_tombstones(
     *,
     deleter: str,
     deleting_run_id: str,
+    deleting_agent_id: str | None = None,
     absorbed_by: str | None = None,
     now: datetime | None = None,
 ) -> int:
@@ -537,6 +549,8 @@ async def record_mem0_deletion_tombstones(
             ``'created_at'``. A victim with no usable ``'id'`` is skipped.
         deleter: The delete's ``_source`` audit tag — WHICH sweep took them.
         deleting_run_id: The run that performed the deletions.
+        deleting_agent_id: The agent that issued the deletes, or ``None``
+            for a Python sweep. Call-level, like ``absorbed_by``.
         absorbed_by: For a CONSOLIDATION delete, the surviving canonical
             id that absorbed this record — the REVERSE pointer, and the one
             that closes the recon-gate-165 audit dead-end: the survivor
@@ -566,6 +580,7 @@ async def record_mem0_deletion_tombstones(
                 victim_created_at=victim.get('created_at'),
                 deleter=deleter,
                 deleting_run_id=deleting_run_id,
+                deleting_agent_id=deleting_agent_id,
                 # Batch-LEVEL by construction: every victim in one
                 # consolidation is absorbed by the same canonical, so this
                 # is a property of the call rather than of each row.
