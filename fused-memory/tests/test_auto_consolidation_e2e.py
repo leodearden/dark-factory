@@ -880,3 +880,84 @@ async def test_a5_keeping_two_of_three_executes_over_the_two(world):
     assert landed.closure_codes == ()
     assert result.report.stats['auto_consolidation_closure_failures'] == 0
     assert result.report.stats['auto_consolidations'] == 1
+
+
+def bannered(world: World, n: int) -> list[str]:
+    """*n* members whose text opens with a correction banner (``CORRECTION_BANNER_RE``)."""
+    return [
+        world.fake.seed(content=f'[CORRECTION 2026-11-01] record {new_id()} restates the rule.')
+        for _ in range(n)
+    ]
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a2_bannered_members_kept_are_waived(world):
+    flagged = bannered(world, 2)
+    members = [*flagged, *world.fake.seed_many(1)]
+
+    await world.cycle('run-a2', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a2')
+    assert row.state == 'addressed'
+    landed = outcome(row)
+    assert set(landed.tagged_ids) == set(members)
+    assert set(adjudicated(landed).waivers) == {
+        ('member_carries_correction_banner', member) for member in flagged
+    }
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a3_a_bannered_member_excluded_is_left_untagged(world):
+    (flagged,) = bannered(world, 1)
+    plain = world.fake.seed_many(2)
+    world.adjudicator = scripted_wiring(
+        lambda request: verdict_reply(
+            Decision.proceed, [m for m in shown_member_ids(request) if m != flagged],
+        ),
+        config=world.fake.config.consolidation_auto,
+    )
+
+    await world.cycle('run-a3', emit=[Emission(TOPIC, [flagged, *plain])])
+
+    row = await world.row(TOPIC, 'run-a3')
+    assert row.state == 'addressed'
+    landed = outcome(row)
+    assert landed.kept_ids == tuple(plain)
+    assert landed.tagged_ids == tuple(plain)
+    assert adjudicated(landed).waivers == ()
+    assert 'topic' not in world.fake.metadata_of(flagged)
+    assert 'x_auto_consolidated_run' not in world.fake.metadata_of(flagged)
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a16_dry_run_records_adjudications_and_writes_nothing(tmp_path, ledger):
+    world = build_world(tmp_path, ledger, config=enabled_config(enabled=False, max_auto_per_cycle=1))
+    clusters = {
+        topic: [*bannered(world, 1), *world.fake.seed_many(2)]
+        for topic in (TOPIC, 'dry-run-second-lesson')
+    }
+    corpus = world.corpus_snapshot()
+    writes = world.mem0_writes()
+
+    result = await world.cycle(
+        'run-a16', emit=[Emission(topic, members) for topic, members in clusters.items()],
+    )
+
+    for topic, members in clusters.items():
+        row = await world.row(topic, 'run-a16')
+        assert row.state == 'dry_run'
+        adjudication = adjudicated(outcome(row))
+        assert adjudication.decision == 'proceed'
+        assert adjudication.waivers == (('member_carries_correction_banner', members[0]),)
+    assert world.mem0_writes() == writes
+    assert world.corpus_snapshot() == corpus
+    assert world.fake.canonical_ids() == []
+    assert world.tasks.calls == []
+    assert world.queue.get_pending() == []
+    stats = result.report.stats
+    assert stats['auto_consolidation_mode'] == 'dry_run'
+    assert stats['auto_consolidations_dry_run'] == 2
+    assert stats['auto_consolidation_adjudications'] == 2
