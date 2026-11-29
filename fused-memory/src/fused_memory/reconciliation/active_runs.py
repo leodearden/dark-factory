@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 
@@ -42,16 +42,6 @@ def _utc_now() -> datetime:
 class CycleProgress:
     """An immutable view of one in-flight cycle's progress."""
 
-    project_id: str
-    run_id: str
-    started_at: str
-    stage: str | None
-    stage_run_id: str
-    progressed_at: datetime
-
-
-@dataclass
-class _RunEntry:
     project_id: str
     run_id: str
     started_at: str
@@ -81,7 +71,7 @@ class ActiveRunRegistry:
         self._clock = clock
         # run_id -> entry. Insertion order is preserved by dict, so
         # snapshot() reports runs in the order they started.
-        self._runs: dict[str, _RunEntry] = {}
+        self._runs: dict[str, CycleProgress] = {}
 
     @property
     def clock(self) -> Callable[[], datetime]:
@@ -100,7 +90,7 @@ class ActiveRunRegistry:
         cycle is cancelled mid-stage. Yields a :class:`_RunHandle` whose
         ``stage(name)`` updates the entry's current stage.
         """
-        self._runs[run_id] = _RunEntry(
+        self._runs[run_id] = CycleProgress(
             project_id=project_id,
             run_id=run_id,
             started_at=started_at,
@@ -123,9 +113,9 @@ class ActiveRunRegistry:
         entry = self._runs.get(run_id)
         if entry is None:
             return
-        entry.stage = stage
-        entry.stage_run_id = stage_run_id
-        entry.progressed_at = self._clock()
+        self._runs[run_id] = replace(
+            entry, stage=stage, stage_run_id=stage_run_id, progressed_at=self._clock(),
+        )
 
     def snapshot(self) -> list[dict]:
         """Return the in-flight runs as independent, JSON-serializable dicts
@@ -143,4 +133,4 @@ class ActiveRunRegistry:
 
     def progress_snapshot(self) -> tuple[CycleProgress, ...]:
         """Return each in-flight run's progress, in insertion order."""
-        return tuple(CycleProgress(**asdict(entry)) for entry in self._runs.values())
+        return tuple(self._runs.values())

@@ -48,7 +48,7 @@ from fused_memory.models.scope import (
     configured_known_projects_map,
     configured_primary_root,
 )
-from fused_memory.reconciliation.active_runs import ActiveRunRegistry, CycleProgress
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
@@ -3597,10 +3597,6 @@ class ReconciliationHarness:
         advances that entry's stage through ``enter_stage``.
         """
         return self._active_runs.snapshot()
-
-    def cycle_progress_snapshot(self) -> tuple[CycleProgress, ...]:
-        """Each in-flight full cycle's progress, as the cycle-progress alarm reads it."""
-        return self._active_runs.progress_snapshot()
 
     async def check_cycle_progress(self) -> list[CycleStall]:
         """Run one cycle-progress alarm check; return the stalls it filed."""

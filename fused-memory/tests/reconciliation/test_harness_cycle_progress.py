@@ -73,7 +73,7 @@ async def test_the_remediation_pass_advances_the_parent_cycle(
     async def recording_run(
         self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
     ):
-        seen.append((self.stage_id.value, run_id, harness.cycle_progress_snapshot()))
+        seen.append((self.stage_id.value, run_id, registry.progress_snapshot()))
         now = datetime.now(UTC)
         items_flagged = findings if isinstance(self, IntegrityCheck) else []
         return StageReport(
