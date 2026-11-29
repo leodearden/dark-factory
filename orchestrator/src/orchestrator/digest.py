@@ -163,8 +163,15 @@ class CategoryShare:
 
 
 def escalation_cause(esc: Escalation) -> str | None:
-    """The structured sub-cause *esc* carries, or None (fail-open on a partial record)."""
-    return (esc.retry_cap_trip or {}).get('requeue_cause') or None
+    """The structured sub-cause *esc* carries, or None when its record holds none.
+
+    ``Escalation.from_dict`` checks no field types, so a hand-edited or foreign
+    record may hold any JSON shape here; anything but a non-empty string cause
+    inside a dict trip reads as no cause rather than failing the aggregation.
+    """
+    trip: object = esc.retry_cap_trip
+    cause = trip.get('requeue_cause') if isinstance(trip, dict) else None
+    return cause if isinstance(cause, str) and cause else None
 
 
 @dataclass

@@ -141,7 +141,7 @@ _WINDOW_TS = '2026-11-29T12:00:00+00:00'
 
 def _write_escalation(
     escalations_dir: Path, esc_id: str, category: str,
-    retry_cap_trip: dict | None = None,
+    retry_cap_trip: object = None,
 ) -> None:
     record = Escalation(
         id=esc_id,
@@ -192,6 +192,30 @@ class TestAggregateCauses:
 
         assert stats.category_cause_counts == {}
         assert str(stats.dominant_category()) == '1/1 retry_cap_exhausted'
+
+    @pytest.mark.parametrize('malformed_trip', [
+        pytest.param('x', id='trip-is-a-string'),
+        pytest.param(['warm_lane_steal_failed'], id='trip-is-a-list'),
+        pytest.param({'requeue_cause': 7}, id='cause-is-an-int'),
+        pytest.param({'requeue_cause': ['warm_lane_steal_failed']}, id='cause-is-a-list'),
+        pytest.param({'requeue_cause': {'k': 'v'}}, id='cause-is-a-dict'),
+    ])
+    def test_malformed_trip_counts_its_category_only(
+        self, tmp_path: Path, malformed_trip: object,
+    ) -> None:
+        escalations_dir = tmp_path / 'escalations'
+        escalations_dir.mkdir()
+        _write_escalation(escalations_dir, 'esc-t1-1', 'retry_cap_exhausted', _steal_failed_trip())
+        _write_escalation(escalations_dir, 'esc-t1-2', 'retry_cap_exhausted', malformed_trip)
+
+        stats = self._aggregate(escalations_dir)
+
+        assert stats.category_cause_counts == {
+            ('retry_cap_exhausted', 'warm_lane_steal_failed'): 1,
+        }
+        assert str(stats.dominant_category()) == (
+            '2/2 retry_cap_exhausted(1/2 warm_lane_steal_failed)'
+        )
 
 
 class TestRenderDominantCategory:
