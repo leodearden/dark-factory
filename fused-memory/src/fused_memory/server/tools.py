@@ -6984,6 +6984,7 @@ def create_mcp_server(
                     # that WROTE it. Required at validation time precisely so
                     # this call can never be made without it.
                     deleting_run_id=deleting_run_id,
+                    deleting_agent_id=agent_id,
                     # The REVERSE pointer (task 3133): the survivor id that
                     # absorbed them, which is what makes "where did its
                     # content go?" answerable from the DEAD id alone.
