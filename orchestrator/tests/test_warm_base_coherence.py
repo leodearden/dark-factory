@@ -13,14 +13,11 @@ from pathlib import Path
 
 import pytest
 from _git_fixtures import seed_repo
+from _warm_base_fixtures import make_stamped_base, pinned_built_commit
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
-from orchestrator.warm_base_promote import (
-    MERGE_VERIFY_BUILT_AT_REF,
-    PromoteReason,
-    pin_built_commit,
-)
+from orchestrator.warm_base_promote import PromoteReason, pin_built_commit
 
 # ---------------------------------------------------------------------------
 # Scaffolding helpers (module-local, mirrors test_warm_lane_pool.py patterns)
@@ -457,21 +454,6 @@ async def _head(repo: Path) -> str:
     return sha.strip()
 
 
-async def _pinned(repo: Path) -> str | None:
-    rc, sha, _ = await _run(['git', 'rev-parse', '--verify', '-q', MERGE_VERIFY_BUILT_AT_REF], cwd=repo)
-    return sha.strip() if rc == 0 else None
-
-
-def _make_stamped_base(base_dir: Path, stamp: str) -> Path:
-    """A reify-style base: ``target -> target.gen.1`` stamped with *stamp* in ``target.gen.1.basecommit``."""
-    base_dir.mkdir(parents=True)
-    (base_dir / 'target.gen.1').mkdir()
-    (base_dir / 'target.gen.1.basecommit').write_text(f'{stamp}\n')
-    target = base_dir / 'target'
-    target.symlink_to('target.gen.1')
-    return target
-
-
 @pytest.mark.asyncio
 class TestPromoteWarmBaseIfDue:
     """GitOps.promote_warm_base_if_due: only the persistent lane's own build, pinned, promoted by need."""
@@ -488,7 +470,7 @@ class TestPromoteWarmBaseIfDue:
         )
 
         assert decision is None
-        assert await _pinned(repo) is None
+        assert pinned_built_commit(repo) is None
         assert not recorder.exists()
 
     async def test_a_lane_without_its_own_build_is_never_promoted(self, tmp_path: Path) -> None:
@@ -501,7 +483,7 @@ class TestPromoteWarmBaseIfDue:
         decision = await git_ops.promote_warm_base_if_due(git_ops.persistent_merge_worktree_path, None)
 
         assert decision is None
-        assert await _pinned(repo) is None
+        assert pinned_built_commit(repo) is None
         assert not recorder.exists()
 
     async def test_the_pool_off_never_promotes(self, tmp_path: Path) -> None:
@@ -516,7 +498,7 @@ class TestPromoteWarmBaseIfDue:
         )
 
         assert decision is None
-        assert await _pinned(repo) is None
+        assert pinned_built_commit(repo) is None
         assert not recorder.exists()
 
     async def test_an_unstamped_base_pins_the_build_and_promotes(self, tmp_path: Path) -> None:
@@ -532,14 +514,14 @@ class TestPromoteWarmBaseIfDue:
         assert decision is not None
         assert decision.due
         assert decision.reason is PromoteReason.STAMP_UNREADABLE
-        assert await _pinned(repo) == built
+        assert pinned_built_commit(repo) == built
         assert f'--landed-commit {await _head(merge_verify)}' in recorder.read_text()
 
     async def test_a_base_within_the_lag_is_pinned_but_not_promoted(self, tmp_path: Path) -> None:
         repo = seed_repo(tmp_path / 'repo')
         stamp = await _head(repo)
         built = await _commit_file(repo, 'landed.txt', 'y\n')
-        base_target = _make_stamped_base(tmp_path / 'base', stamp)
+        base_target = make_stamped_base(tmp_path / 'base', stamp=f'{stamp}\n')
         merge_verify, config = _setup_merge_verify_for_refresh(repo, base_target)
         recorder = tmp_path / 'refresh_args.txt'
         _install_all_args_recording_stub(merge_verify, recorder)
@@ -549,7 +531,7 @@ class TestPromoteWarmBaseIfDue:
 
         assert decision is not None
         assert decision.reason is PromoteReason.WITHIN_LAG
-        assert await _pinned(repo) == built
+        assert pinned_built_commit(repo) == built
         assert not recorder.exists()
 
     async def test_a_reset_of_the_persistent_lane_unpins_its_build(self, tmp_path: Path) -> None:
@@ -567,4 +549,4 @@ class TestPromoteWarmBaseIfDue:
 
         await git_ops.reset_persistent_merge_worktree(head)
 
-        assert await _pinned(repo) is None
+        assert pinned_built_commit(repo) is None
