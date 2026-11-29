@@ -64,19 +64,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from shared.project_layout import markup_guard_journal_dir
+
 from orchestrator.mcp import markup_sink
 
 logger = logging.getLogger(__name__)
 
-#: Where the journal lives under project_root. Beside
-#: ``data/orchestrator/agent-transcripts``, in the tree an operator already
-#: greps, and under the repo-root-gitignored ``/data/`` so a journal line can
-#: never contaminate a diff or a verify.
-#:
-#: THIS CONSTANT IS THE SINGLE OWNER of the path an operator is told to read:
-#: the storm escalation's ``attribution_source`` is composed from it rather than
-#: respelling it, so the instruction and the artifact cannot drift apart.
-MARKUP_JOURNAL_DIRNAME = 'data/orchestrator/markup-guard'
+#: The journal directory relative to project_root, for operator prose such as
+#: the storm escalation's ``attribution_source``. The location's owner is
+#: ``shared/src/shared/project_layout.py::markup_guard_journal_dir``.
+MARKUP_JOURNAL_DIRNAME = markup_guard_journal_dir('').as_posix()
 
 #: The opening angle bracket and the JSON unicode escape it is written as.
 #:
@@ -261,7 +258,7 @@ def journal_path(project_root: Path, server_label: str) -> Path:
     part into the one path an operator is told to open. If volume ever changes,
     adding rotation is a later, separable decision.
     """
-    return project_root / MARKUP_JOURNAL_DIRNAME / f'{server_label}.jsonl'
+    return markup_guard_journal_dir(project_root) / f'{server_label}.jsonl'
 
 
 def make_fact_journal(

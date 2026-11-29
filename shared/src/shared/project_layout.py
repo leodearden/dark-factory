@@ -20,6 +20,7 @@ __all__ = [
     'escalation_queue_dir',
     'known_project_roots',
     'main_checkout_of',
+    'markup_guard_journal_dir',
     'offline_lane_dir',
     'orchestrator_data_dir',
     'park_eviction_requests_db',
@@ -53,6 +54,10 @@ def agent_transcripts_dir(root: StrPath) -> Path:
 
 def offline_lane_dir(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'offline-lane'
+
+
+def markup_guard_journal_dir(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'markup-guard'
 
 
 def verify_logs_dir(root: StrPath) -> Path:
