@@ -2639,6 +2639,47 @@ verbatim, the same rule as `done_provenance` above.
 an import side effect of `shared.defects`, so a census script must import
 that module first or it will count both keys as `unknown_key`.
 
+**Hand-filing a defect.** Where no instrument mints the declaration, the filer
+writes one `open` entry into `metadata.defects` of the `submit_task` call.
+Every recipe below fills the same record, differing only in `origin` and
+`ref`:
+
+```python
+submit_task(project_root=project_root, title=..., description=..., details=...,
+            metadata={"defects": [{
+                "ref": "<per origin, below>",
+                "origin": "<per origin, below>",
+                "summary": "<one line: what is wrong>",
+                "declared_at": "2026-11-29T12:00:00Z",   # timezone-aware
+                "declared_by": "<who filed it>",
+                "status": "open",                        # the only value creation accepts
+            }]})
+```
+
+Mint the `ref` with the origin's function in `shared/src/shared/defects.py`
+rather than composing the string; `parse_ref` there is the grammar.
+
+- **`human`** (`origin = "human"`): `ref = mint_human_ref(filed_at, summary)`,
+  i.e. `human:<filed_at_utc>:<hash8>`, with `hash8` taken over the same
+  `summary` the entry carries. It names no task id, so it can be minted
+  before the task exists.
+- **`red_main`** (`origin = "red_main"`): `ref = mint_redmain_ref(signature)`,
+  where `signature` is the fix-main task's `metadata.main_health_signature`,
+  which the merge lane stamps
+  (`orchestrator/src/orchestrator/main_health_fix_owner.py`). Read it with
+  `get_task` from the task that owns the break; never recompute it.
+- **`client`** (`origin = "client"`), interim until the client-feed revision
+  lands (`plans/defect-tests-prd.md`): `ref = mint_portal_ref(project, block, n)`,
+  i.e. `portal:<project>:<block>:<n>`, with `n` a count of at least 1.
+- **`review_instrument`**: filed by `/review`, `/hotspot-survey` and
+  `/review-all` for correctness findings, `ref = mint_finding_ref(key)` for
+  the finding's `fk-…` key
+  (`docs/quality-findings-contract.md` §8).
+
+After creation a declared defect changes only through `declare_defect` and
+`record_defect_outcome`. `lookup_defect_ref` says whether a ref is already
+declared on some task.
+
 ---
 
 ## 9. Practical recipes

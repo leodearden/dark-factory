@@ -83,6 +83,12 @@ resolve = resolve_ticket(ticket=submit_result["ticket"], project_root=project_ro
                          timeout_seconds=<see skills/_shared/ticket-failure-handling.md>)
 ```
 
+A correctness finding also carries `defects` in that `metadata` (contract §8):
+
+<!-- findings-defect-pointer:begin  mirrored in docs/quality-findings-contract.md §8 and the three filing skills; pinned by tests/scripts/test_findings_defect_pointer_mirror.py -->
+Correctness findings declare `metadata.defects` with `origin = review_instrument` and `ref = finding:<fk-key>`; maintainability findings never do. The entry's shape and the filing recipe are in `docs/task-authoring.md` §8, "Defect keys".
+<!-- findings-defect-pointer:end -->
+
 `escalation_id` + `suggestion_hash` opt the filing into the curator's R4 idempotency gate, so a retried submit cannot file twice (`skills/_shared/ticket-failure-handling.md` §"R4 idempotency gate", case B).
 
 | `resolve["status"]` | Disposition |

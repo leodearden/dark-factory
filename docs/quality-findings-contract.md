@@ -204,6 +204,10 @@ member left unheld. The fused-memory log carries a WARNING naming the task
 and why, for example a priority above `low`. The report records the member
 as unheld rather than assuming it was held.
 
+<!-- findings-defect-pointer:begin  mirrored in docs/quality-findings-contract.md §8 and the three filing skills; pinned by tests/scripts/test_findings_defect_pointer_mirror.py -->
+Correctness findings declare `metadata.defects` with `origin = review_instrument` and `ref = finding:<fk-key>`; maintainability findings never do. The entry's shape and the filing recipe are in `docs/task-authoring.md` §8, "Defect keys".
+<!-- findings-defect-pointer:end -->
+
 Before filing, in this order, and the report records the step that
 decided each finding:
 
