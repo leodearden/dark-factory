@@ -194,9 +194,10 @@ switched on; and reify's userspace throttles stop holding reify's tokens back fo
 - **D10 — Reporting rank of `dispatch_deferred.metric`.** Today `scheduler.py::_note_heavy_deferral`
   ranks `cpu > mem_some > mem_full > io` (pinned by
   `test_scheduler_dispatch_admission.py::TestDispatchAdmissionMetricRanking`). Amended to
-  `mem_full > runqueue_ratio > own_cpu_some > mem_some > io > cpu_some`: the swap-thrash arm first
-  (it is the catastrophic one, DA-D1), then the live CPU arms, then the legacy arm. This is a
-  DA-D1 reporting-rank amendment and the pinned test moves with it.
+  `mem_full > runqueue_ratio > own_cpu_some > mem_some > io_full > io_some > cpu_some`: the
+  swap-thrash arm first (it is the catastrophic one, DA-D1), then the live CPU arms, then the
+  legacy arm. This is a DA-D1 reporting-rank amendment and the pinned test moves with it. The
+  `io_full` rung was inserted by the §6.2 amendment of 2026-11-26.
 - **D11 — Intended steady state.** In the calibrated regime the gate holds on a **minority of
   ticks** (target ≤ 20%) and never sits at the floor for hours; ε1/ε2 report the
   actual hold fraction per candidate threshold, and a threshold whose hold fraction exceeds the
@@ -283,7 +284,8 @@ class PsiSample:
 | `cpu_some_avg10` | `float \| None` | **`None`** (was 85.0) | `[0, 100]` when set |
 | `mem_some_avg10` | `float \| None` | 15.0 | `[0, 100]` |
 | `mem_full_avg10` | `float \| None` | 3.0 | `[0, 100]` |
-| `io_some_avg10` | `float \| None` | 40.0 | `[0, 100]` |
+| `io_full_avg10` | `float \| None` | 8.0 | `[0, 100]` |
+| `io_some_avg10` | `float \| None` | **`None`** (was 40.0; §6.2 amendment 2026-11-26) | `[0, 100]` |
 | `runqueue_ratio` | `float \| None` | **`None`** | `> 0` |
 | `own_cpu_some_avg10` | `float \| None` | **`None`** | `[0, 100]` |
 | `min_inflight_floor` | int | 1 | `≥ 1` |
@@ -295,11 +297,23 @@ pointer, not a restatement (INV-9):
 psi_admission:            # PRD plans/load-throttle-harmonisation-prd.md §6.2 (2026-09-08)
   mem_some_avg10: 15.0
   mem_full_avg10: 3.0
-  io_some_avg10: 40.0
+  io_full_avg10: 8.0      # §6.2 amendment of 2026-11-26 (was io_some_avg10: 40.0)
   runqueue_ratio: 4.0     # provisional (D9); the calibration gate re-derives it
   min_inflight_floor: 3
   # cpu_some_avg10 and own_cpu_some_avg10 deliberately absent: off (D1, D2)
 ```
+
+> **Amended 2026-11-26, Leo's ruling, task 11899.** The gate judges I/O by PSI io
+> **`full`**, not `some`: on this 32-thread host io `some` measures occupancy (at least one
+> task waiting on I/O), while io `full` means every runnable task is stalled on I/O at once,
+> which is lost throughput. Only ~20% of io-full trips coincide with `mem_full > 3`, so the new
+> arm is not a shadow of the memory arm. Replayed over 7 days of `data/load-samples.db`,
+> `io_full_avg10` at 8 holds 4.5% of ticks on its own and the whole gate 29.2%, against 45.5%
+> with `io_some_avg10` at 40. So `io_full_avg10` (default 8.0) is added, ranked directly
+> above `io_some_avg10` in D10, and `io_some_avg10` keeps its field but defaults to `None`.
+> Reify's yaml keeps `io_some_avg10: 40.0` until its sibling task, so until then the
+> calibration drift check (`scripts/load-threshold-calibration.py::compare_blocks`) reports
+> `io_full_avg10` as local-only and `io_some_avg10` as peer-only.
 
 ### 6.3 Slice naming and `@own-slice`
 
@@ -383,7 +397,8 @@ mappings**, not text (INV-10).
 >
 > **`tripping_metric()` returns the suffixed config field names** —
 > `mem_full_avg10` > `runqueue_ratio` > `own_cpu_some_avg10` > `mem_some_avg10`
-> > `io_some_avg10` > `cpu_some_avg10`. §0 item 2, D10 and §7 rows 5/7 spell the
+> > `io_full_avg10` > `io_some_avg10` > `cpu_some_avg10` (`io_full_avg10` per the §6.2
+> amendment of 2026-11-26). §0 item 2, D10 and §7 rows 5/7 spell the
 > domain three different ways; this is the settled spelling (it is already the
 > `dispatch_deferred` payload's domain). The **rank** is unchanged.
 
