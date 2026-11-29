@@ -32,7 +32,7 @@ import contextlib
 import copy
 import functools
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,7 +41,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-from _adjudicator_doubles import Answer, reply_json, verdict_reply
+from _adjudicator_doubles import Answer, connection_error, reply_json, verdict_reply
 from _auto_consolidation_fakes import (
     CATEGORY,
     PROJECT_ID,
@@ -53,6 +53,7 @@ from _auto_consolidation_fakes import (
     propose,
 )
 from _auto_consolidation_wiring import (
+    keep_shown_reply,
     requests_of,
     scripted_wiring,
     seed_passed_calibration,
@@ -77,6 +78,7 @@ from fused_memory.config.schema import (
     FusedMemoryConfig,
     ReconciliationConfig,
 )
+from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.reconciliation.consolidation_adjudicator import Decision
@@ -1175,3 +1177,112 @@ async def test_a10_an_unresolved_verdict_is_reused_under_another_topic_and_claim
     assert len(world.requests()) == 1
     assert result.report.stats['auto_consolidation_memo_hits'] == 1
     assert world.queue.get_pending() == []
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a12_adjudicator_down_three_cycles_ends_unresolved_and_reports_unreachable(world):
+    world.adjudicator = scripted_wiring(
+        connection_error(), config=world.fake.config.consolidation_auto,
+    )
+    members = world.fake.seed_many(3)
+    failed = ('adjudicator_failed',)
+    # (row state, attempts counted, calls made, the row's reason codes) after each cycle.
+    expected = [
+        ('proposed', 1, 1, None),
+        ('proposed', 2, 2, None),
+        ('unresolved', 3, 3, failed),
+        ('unresolved', 3, 3, failed),
+    ]
+
+    for n, after in enumerate(expected, start=1):
+        await world.cycle(f'run-a12-{n}', emit=[Emission(TOPIC, members)])
+
+        row = await world.row(TOPIC, f'run-a12-{n}')
+        landed = outcome_from_record(row)
+        assert (
+            row.state,
+            await world.attempt_count(members),
+            len(world.requests()),
+            None if landed is None else landed.reason_codes,
+        ) == after, f'cycle {n}'
+
+    assert _only(world.findings('adjudicator_unreachable'), 'outage record').severity == 'blocking'
+    assert world.tasks.calls == []
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a17_a_closure_failure_is_reverted_and_the_members_refused_next_cycle(world):
+    members = world.fake.seed_many(4)
+    world.fake.update_returns[members[1]] = {'error': 'gone', 'error_type': 'MemoryNotFound'}
+
+    first = await world.cycle('run-a17-1', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a17-1')
+    assert row.state == 'reverted'
+    assert outcome(row).closure_codes == ('unstamped_cluster_member',)
+    assert world.fake.canonical_ids() == []
+    for member in members:
+        assert 'topic' not in world.fake.metadata_of(member)
+    assert _only(world.findings('closure_failed_reverted'), 'revert record').severity == 'info'
+    assert first.report.stats['auto_consolidation_reverted'] == 1
+    folds = pending_folds(world)
+
+    del world.fake.update_returns[members[1]]
+    await world.cycle('run-a17-2', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a17-2')
+    assert row.state == 'refused'
+    assert outcome(row).reason_codes == ('closure_failed_previously',)
+    assert outcome(row).reused_from == ProposalRef(topic=TOPIC, run_id='run-a17-1')
+    assert len(world.requests()) == 1
+    assert pending_folds(world) == folds
+    assert world.tasks.calls == []
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a18_the_execution_cap_leaves_the_rest_proposed_and_uncalled(tmp_path, ledger):
+    world = build_world(tmp_path, ledger, config=enabled_config(max_auto_per_cycle=3))
+    topics = ['amber-harbor', 'basalt-meadow', 'cobalt-river', 'dune-lantern', 'ember-quarry']
+
+    result = await world.cycle(
+        'run-a18', emit=[Emission(topic, world.fake.seed_many(3)) for topic in topics],
+    )
+
+    rows = [await world.row(topic, 'run-a18') for topic in topics]
+    assert len(world.requests()) == 3
+    assert sorted(row.state for row in rows) == ['addressed'] * 3 + ['proposed'] * 2
+    assert [outcome_from_record(row) for row in rows if row.state == 'proposed'] == [None, None]
+    assert len(world.fake.canonical_ids()) == 3
+    assert result.report.stats['auto_consolidations'] == 3
+    assert result.report.stats['auto_consolidation_unexecuted'] == 2
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a19_a_member_deleted_after_the_call_is_refused_on_re_read(world):
+    members = world.fake.seed_many(3)
+    gone = members[0]
+
+    def delete_then_keep_all(request: Mapping[str, Any]) -> ResponsesReply:
+        world.fake.records.pop(gone, None)
+        return keep_shown_reply(request)
+
+    world.adjudicator = scripted_wiring(
+        delete_then_keep_all, config=world.fake.config.consolidation_auto,
+    )
+    writes = world.mem0_writes()
+
+    await world.cycle('run-a19', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a19')
+    assert row.state == 'refused'
+    landed = outcome(row)
+    assert landed.reason_codes == ('member_not_found',)
+    assert adjudicated(landed).decision == 'proceed'
+    assert world.mem0_writes() == writes
+    assert world.fake.canonical_ids() == []
+    for member in members[1:]:
+        assert 'topic' not in world.fake.metadata_of(member)
