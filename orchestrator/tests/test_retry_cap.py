@@ -512,8 +512,15 @@ class TestTriggerRetryCapExhausted:
                 emitted.append((event_type, kwargs))
 
         scheduler.event_store = _FakeEventStore()  # type: ignore[assignment]
-        for i in range(3):
-            _record_one(scheduler, 't1', reason=f'r{i}', cost_usd=1.0)
+        for i, cause in enumerate((
+            RequeueCause.WARM_LANE_STEAL_FAILED,
+            RequeueCause.WARM_LANE_STEAL_FAILED,
+            RequeueCause.MODULE_LOCK_CONFLICT,
+        )):
+            scheduler.record_requeue(
+                't1', phase='plan', reason=f'r{i}', detail='d',
+                run_id='run-abc', cost_usd=1.0, requeue_cause=cause,
+            )
 
         await scheduler.trigger_retry_cap_exhausted(
             't1',
@@ -531,6 +538,7 @@ class TestTriggerRetryCapExhausted:
         assert data['cap'] == 3
         assert data['requeue_count'] == 3
         assert data['last_reason'] == 'r2'
+        assert data['requeue_cause'] == 'module_lock_conflict'
         assert data['report_path']  # non-empty
 
     @pytest.mark.asyncio
@@ -686,30 +694,6 @@ class TestRequeueCauseRecorded:
         [esc] = queue.submitted
         assert esc.retry_cap_trip is not None
         assert esc.retry_cap_trip['cap'] == 10
-
-    @pytest.mark.asyncio
-    async def test_event_carries_the_last_cause(
-        self, scheduler: Scheduler, tmp_path: Path,
-    ):
-        scheduler.set_task_status = AsyncMock()
-        emitted: list[tuple] = []
-
-        class _FakeEventStore:
-            def emit(self, event_type, **kwargs) -> None:
-                emitted.append((event_type, kwargs))
-
-        scheduler.event_store = _FakeEventStore()  # type: ignore[assignment]
-        self._record_storm(scheduler)
-
-        await scheduler.trigger_retry_cap_exhausted(
-            't1', run_id='run-abc', cost_usd=3.0,
-            escalation_queue=None, reports_dir=tmp_path / 'reports',
-        )
-
-        [data] = [
-            kw['data'] for (et, kw) in emitted if et == EventType.retry_cap_exhausted
-        ]
-        assert data['requeue_cause'] == 'module_lock_conflict'
 
 
 # --- Harness-level integration -----------------------------------------------
