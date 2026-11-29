@@ -176,7 +176,7 @@ ROW_READ_FIELDS: tuple[str, ...] = (
     *(f'metadata.{key}' for key in (
         'files', 'train', 'external_deps', 'deferral', 'infra_hold',
         'task_kind', 'always_escalates', 'milestone', 'milestone_deps_satisfied_at',
-        'pending_since', 'pending_since_backfilled', 'source',
+        'pending_since', 'pending_since_backfilled', 'source', 'followup_holder',
         *LINEAGE_METADATA_KEYS,
     )),
 )
