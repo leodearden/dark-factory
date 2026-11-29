@@ -6194,6 +6194,12 @@ class ReconciliationHarness:
             await self._flush_cycle_summaries(
                 run, run_id, project_id, current_stage_name, run.started_at,
             )
+            # Hand the parent's entry back before the GC deletes this run's
+            # transcripts, so the cycle's tail ages from this pass's end.
+            if current_stage_name is not None:
+                self._active_runs.enter_stage(
+                    parent_run_id, current_stage_name, stage_run_id=parent_run_id,
+                )
             await self._persist_stage_reports_then_gc_config_dir(run)
 
 

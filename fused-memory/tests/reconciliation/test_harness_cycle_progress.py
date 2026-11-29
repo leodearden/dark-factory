@@ -19,6 +19,7 @@ from escalation.queue import EscalationQueue
 import fused_memory.reconciliation.harness as harness_module
 from fused_memory.models.reconciliation import StageReport
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
+from fused_memory.reconciliation.cli_stage_runner import run_config_dir_path
 from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
 from reconciliation._cycle_progress_fixtures import FakeClock, touch_transcript
 from reconciliation.blocked_calls import wait_until_entered
@@ -95,6 +96,52 @@ async def test_the_remediation_pass_advances_the_parent_cycle(
         assert entry.stage == stage_name
         assert entry.stage_run_id == run_id
         assert run_id != PARENT_RUN_ID
+
+
+@pytest.mark.asyncio
+async def test_a_check_in_the_cycle_tail_after_a_long_remediation_stage_files_nothing(
+    journal, event_buffer, tmp_path, monkeypatch,
+):
+    async def _no_worktree_index(_project_root):
+        return {}
+
+    monkeypatch.setattr(harness_module, 'worktree_index_kwargs', _no_worktree_index)
+    clock = FakeClock()
+    registry = ActiveRunRegistry(clock=clock)
+    findings = [finding_citing('901')]
+    harness, queue, run_pass = await prepare_remediation_pass(
+        journal=journal, event_buffer=event_buffer, memory_service=make_memory_service(),
+        tmp_path=tmp_path, monkeypatch=monkeypatch,
+        findings=findings, cited_tasks=[in_progress_task('901')],
+        project_root=str(tmp_path / 'project'),
+        active_runs=registry,
+    )
+    monkeypatch.setattr(harness.config, 'transcript_archive_enabled', False)
+    remediation_run_ids: set[str] = set()
+
+    async def long_stage_run(
+        self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+    ):
+        remediation_run_ids.add(run_id)
+        clock.advance(THRESHOLD + 60)
+        touch_transcript(harness.journal.data_dir, run_id, at=clock())
+        now = datetime.now(UTC)
+        items_flagged = findings if isinstance(self, IntegrityCheck) else []
+        return StageReport(
+            stage=self.stage_id, started_at=now, completed_at=now, items_flagged=items_flagged,
+        )
+
+    stub_stage_runs(monkeypatch, long_stage_run)
+
+    with registry.track(PARENT_RUN_ID, PROJECT_ID, STARTED_AT):
+        await run_pass()
+        (remediation_run_id,) = remediation_run_ids
+        assert not run_config_dir_path(harness.journal.data_dir, remediation_run_id).exists()
+        clock.advance(60)
+
+        assert await harness.check_cycle_progress() == []
+
+    assert [e for e in queue.get_pending() if e.category == 'recon_cycle_stalled'] == []
 
 
 @pytest.mark.asyncio
