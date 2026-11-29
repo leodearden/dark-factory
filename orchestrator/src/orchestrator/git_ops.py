@@ -2768,7 +2768,7 @@ async def _settled_lane_lock_holder_pids(
     * CEILING — this is what forbids simply copying that 2.0.  Every test that
       drives a contended raise inside a ``with foreign_lane_lock_holder(...)``
       block pays this bound ON TOP of that helper's 34.0s unconditional stack
-      (12 startup + 12 attribution + 5 teardown + 5 kill-wait) against a
+      (12 startup + 12 attribution + 10 reap wall limit) against a
       ceiling of 0.6 x 60s = 36.0s — 2.0s of headroom total, and task 3836's
       amendment states explicitly that a further bounded wait paid inside the
       block is not covered by that computation.  0.5s leaves such a consumer

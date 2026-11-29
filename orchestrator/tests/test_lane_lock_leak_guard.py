@@ -48,7 +48,6 @@ import errno
 import itertools
 import os
 import re
-import signal
 import subprocess
 import sys
 import threading
@@ -58,6 +57,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from shared.testing_own_time import (
+    OwnTimeExceeded,
+    Reading,
+    WallLimitExceeded,
+    exited_unreaped,
+    wait_on_own_time,
+)
 
 # Real-git fixtures + helpers reused from the sibling lease-guard module (the
 # suite's established cross-module-helper convention, cf.
@@ -110,8 +116,8 @@ __all__ = [
 
 
 #: How long the ``flock(1)`` child holds the lane lock before exiting on its
-#: own.  Long enough that no test races it; the contextmanager terminates the
-#: child on exit regardless, so this is only a leak backstop.
+#: own.  Long enough that no test races it; the contextmanager kills and reaps
+#: the child on exit regardless, so this is only a leak backstop.
 _FOREIGN_HOLDER_HOLD_SECS = 120
 
 #: Bound on how long :func:`foreign_lane_lock_holder` waits for the child to
@@ -154,13 +160,6 @@ _FOREIGN_HOLDER_HOLD_SECS = 120
 #: exhausted.
 _FOREIGN_HOLDER_STARTUP_SECS = 12.0
 
-#: Bound on how long :func:`foreign_lane_lock_holder` waits, on exit, for the
-#: kernel to stop attributing the lock to the child.  Left UNCHANGED at 5.0:
-#: this polls for the DISAPPEARANCE of an attribution after a SIGKILL to an
-#: already-running process group, which is not gated on spawn latency and has
-#: not been observed to flake.
-_FOREIGN_HOLDER_TEARDOWN_SECS = 5.0
-
 #: Bound on how long :func:`wait_for_lane_lock_holder` polls for the kernel
 #: to ATTRIBUTE the lock to a specific pid (as opposed to merely being held
 #: by somebody).  Same FLOOR/CEILING derivation as
@@ -170,12 +169,15 @@ _FOREIGN_HOLDER_TEARDOWN_SECS = 5.0
 #: kernel attribution of the pid, not mere heldness of the lock.
 _FOREIGN_HOLDER_ATTRIBUTION_SECS = 12.0
 
-#: The ``child.wait(timeout=...)`` :func:`foreign_lane_lock_holder`'s
-#: ``_kill_group`` spends reaping the SIGKILLed child.  Unconditional on every
-#: exit path, so it is a term of both ceiling models below — named here rather
-#: than copied into them as a bare ``5.0`` so the fixture and the models cannot
-#: disagree about it (task 3783 review amendment).
-_FOREIGN_HOLDER_KILL_WAIT_SECS = 5.0
+#: Budget of the SIGKILLed holder's OWN time to exit, in
+#: :mod:`shared.testing_own_time`'s sense: time queued for a CPU does not count,
+#: so a starved host never trips it, while a holder stuck in state D does.
+_FOREIGN_HOLDER_REAP_OWN_TIME_SECS = 5.0
+
+#: Wall-clock backstop of that same reap: how long a starved host may keep the
+#: SIGKILLed holder queued for a CPU before teardown fails.  A term of both
+#: ceiling models below, which pin it, so raising it moves both stacks.
+_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS = 10.0
 
 #: The acquire wait a consumer shortens ``_RESET_WARM_LANE_LOCK_WAIT_SECS`` /
 #: ``_MERGE_VERIFY_LEASE_WAIT_SECS`` to before driving a contended raise INSIDE
@@ -214,6 +216,16 @@ _CEILING_FRACTION = 0.6
 #: sites assert :func:`lane_is_free` once, after the orphaned acquire settles,
 #: so this bound is the whole retry budget of their one read.
 _LANE_LOCK_STRICT_READ_SECS = 2.0
+
+
+def _unreaped_holder_cause(stuck: TimeoutError) -> str:
+    """Why a SIGKILLed foreign holder outlived its reap, as the teardown failure states it."""
+    if isinstance(stuck, WallLimitExceeded):
+        return (
+            'the host is starved: the holder is still queued for a CPU, within '
+            'its own-time budget, so this is host load rather than a broken fixture'
+        )
+    return 'the holder is stuck: it spent its whole own-time budget without exiting'
 
 
 @contextlib.contextmanager
@@ -271,29 +283,39 @@ def foreign_lane_lock_holder(
     the ceiling invariant below computed until it was eliminated by
     threading this value through instead.)
 
-    Teardown kills the child's whole PROCESS GROUP, not just the child.
-    Verified empirically: util-linux ``flock(1)`` FORKS the command rather than
-    exec'ing it, so ``sleep`` inherits the locked fd; ``child.terminate()``
-    alone reaps only the ``flock`` parent and the grandchild keeps the open file
-    description — and therefore the flock — alive, with ``/proc/locks`` still
-    naming the now-dead ``flock`` pid.  Hence ``start_new_session=True`` (the
-    child leads its own group, which also makes it foreign in the strongest
-    sense) plus :func:`os.killpg`, and a bounded poll proving the kernel has
-    actually dropped the attribution.  Without this, every test that RELEASES
-    the foreign holder to hand the lane over would silently be testing a lane
+    ``--no-fork`` makes the yielded child the lock's ONLY holder: ``flock(1)``
+    execs ``sleep`` in place rather than forking it, so no second process
+    shares the locked open file description, and killing and reaping the
+    child frees the lane (pinned by
+    ``test_reaping_the_yielded_foreign_holder_frees_the_lane``).  So teardown
+    proves the release by reaping the child, bounded by the child's own time
+    (:data:`_FOREIGN_HOLDER_REAP_OWN_TIME_SECS`) and, on a host starved for
+    CPUs, by :data:`_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS`; it reads no
+    ``/proc/locks``.
+    ``start_new_session=True`` keeps the holder foreign in the strongest
+    sense.  Without that sole-holder property, every test that RELEASES the
+    foreign holder to hand the lane over would silently be testing a lane
     that is still locked.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     child = subprocess.Popen(
-        ['flock', '-x', str(lock_path), 'sleep', str(_FOREIGN_HOLDER_HOLD_SECS)],
+        ['flock', '--no-fork', '-x', str(lock_path), 'sleep', str(_FOREIGN_HOLDER_HOLD_SECS)],
         start_new_session=True,
     )
 
-    def _kill_group() -> None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(child.pid, signal.SIGKILL)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            child.wait(timeout=_FOREIGN_HOLDER_KILL_WAIT_SECS)
+    def _kill_and_reap() -> TimeoutError | None:
+        child.kill()
+        if child.returncode is None:
+            try:
+                wait_on_own_time(
+                    child.pid, lambda: exited_unreaped(child.pid),
+                    budget=_FOREIGN_HOLDER_REAP_OWN_TIME_SECS,
+                    wall_limit=_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS,
+                )
+            except (OwnTimeExceeded, WallLimitExceeded) as stuck:
+                return stuck
+        child.wait()
+        return None
 
     clean_exit = False
     try:
@@ -304,7 +326,6 @@ def foreign_lane_lock_holder(
                 break  # the child owns it — contention is observable
             release_merge_verify_flock(probe)
             if time.monotonic() >= deadline:
-                _kill_group()
                 pytest.fail(
                     f'flock(1) child never took {lock_path} within '
                     f'{_FOREIGN_HOLDER_STARTUP_SECS}s — the foreign-holder '
@@ -316,7 +337,6 @@ def foreign_lane_lock_holder(
             lock_path, child.pid, timeout=_FOREIGN_HOLDER_ATTRIBUTION_SECS,
         )
         if child.pid not in holders:
-            _kill_group()
             pytest.fail(
                 f'{lock_path} is held, but /proc/locks does not attribute it '
                 f'to flock(1) child {child.pid} within '
@@ -328,23 +348,15 @@ def foreign_lane_lock_holder(
         yield child, holders
         clean_exit = True
     finally:
-        _kill_group()
-        released = False
-        teardown_deadline = time.monotonic() + _FOREIGN_HOLDER_TEARDOWN_SECS
-        while True:
-            if child.pid not in lane_lock_holder_pids(lock_path):
-                released = True
-                break
-            if time.monotonic() >= teardown_deadline:
-                break
-            time.sleep(0.02)
+        stuck = _kill_and_reap()
         # Only report this when the body itself succeeded, so a genuine test
         # failure is never masked by its own cleanup.
-        if clean_exit and not released:
+        if clean_exit and stuck is not None:
             pytest.fail(
-                f'the foreign holder still owns {lock_path} after killing its '
-                f'process group — a test that hands the lane over by releasing '
-                f'it would be asserting against a still-locked lane'
+                f'the foreign holder {child.pid} of {lock_path} was SIGKILLed '
+                f'but has not exited; {_unreaped_holder_cause(stuck)} '
+                f'({stuck}) — a test that hands the lane over by releasing it '
+                f'would be asserting against a still-locked lane'
             )
 
 
@@ -574,7 +586,7 @@ def lane_is_free(
 
 # ---------------------------------------------------------------------------
 # `wait_for_lane_lock_holder` — the bounded-poll idiom already used above, in
-# the startup and teardown polls of `foreign_lane_lock_holder`, factored out
+# the startup poll of `foreign_lane_lock_holder`, factored out
 # and given a name so the fixture's own attribution gate (step-4) and the
 # flaky test's staging read (step-7) can share ONE settle bound instead of
 # each hand-rolling — or, as the flaky assertion did, omitting — one.
@@ -1124,9 +1136,9 @@ class TestSettledLaneLockHolderRead:
         (``test_foreign_holder_is_contention_not_a_leak``,
         test_merge_verify_lease_guard.py's reset-lock case, and the new
         ``TestContendedRaiseSurvivesALossyHolderRead`` cases below), so the
-        sum asserted here — 12.0 startup + 12.0 attribution + 5.0 teardown +
-        5.0 kill-wait + 1.0 monkeypatched acquire wait + the settle bound —
-        is their real worst case.
+        sum asserted here — 12.0 startup + 12.0 attribution + 10.0 reap wall
+        limit + 1.0 monkeypatched acquire wait + the settle bound — is their
+        real worst case.
 
         Breaching the ceiling would not merely slow a failure: no test in
         this module or its sibling consumer opts out with
@@ -1152,8 +1164,8 @@ class TestSettledLaneLockHolderRead:
 
         settle = git_ops_mod._LANE_LOCK_HOLDER_SETTLE_SECS
         # Every term is the SAME symbol its owner uses (task 3783 review
-        # amendment): the kill-wait is what `_kill_group` passes to
-        # `child.wait`, and the shortened acquire is what the raise-driving
+        # amendment): the reap wall limit is what `_kill_and_reap` passes to
+        # `wait_on_own_time`, and the shortened acquire is what the raise-driving
         # consumers monkeypatch _RESET_WARM_LANE_LOCK_WAIT_SECS /
         # _MERGE_VERIFY_LEASE_WAIT_SECS to — so a consumer that lengthens
         # either one cannot leave this model silently describing something
@@ -1161,8 +1173,7 @@ class TestSettledLaneLockHolderRead:
         consumer_stack = (
             _FOREIGN_HOLDER_STARTUP_SECS
             + _FOREIGN_HOLDER_ATTRIBUTION_SECS
-            + _FOREIGN_HOLDER_TEARDOWN_SECS
-            + _FOREIGN_HOLDER_KILL_WAIT_SECS
+            + _FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS
             + _SHORTENED_ACQUIRE_WAIT_SECS
             + settle
         )
@@ -1174,8 +1185,7 @@ class TestSettledLaneLockHolderRead:
             f'worst case of {consumer_stack}s '
             f'({_FOREIGN_HOLDER_STARTUP_SECS} startup + '
             f'{_FOREIGN_HOLDER_ATTRIBUTION_SECS} attribution + '
-            f'{_FOREIGN_HOLDER_TEARDOWN_SECS} teardown + '
-            f'{_FOREIGN_HOLDER_KILL_WAIT_SECS} kill-wait + '
+            f'{_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS} reap wall limit + '
             f'{_SHORTENED_ACQUIRE_WAIT_SECS} shortened acquire wait + '
             f'{settle} settle), which exceeds '
             f'{_CEILING_FRACTION:.0%} of '
@@ -1386,15 +1396,9 @@ def test_foreign_holder_fixture_survives_a_transient_empty_holder_read(
     ``assert 658016 in []`` observed under 16-worker xdist load — and
     delegates to the real probe on every later call.
 
-    Today, :func:`foreign_lane_lock_holder` never reads
-    ``lane_lock_holder_pids`` before yielding — its startup gate checks a
-    probe *acquire* instead, and its only read of ``lane_lock_holder_pids``
-    is in TEARDOWN, after the child is already dead.  So the injected empty
-    snapshot is consumed by THIS test's own single read below, and the
-    assertion fails exactly as the reported flake did:
-    ``assert <child.pid> in []``.  Once the fixture itself polls for
-    attribution (step-4), it is the one that absorbs the bad read, and this
-    test's single read lands on a settled, real snapshot instead.
+    :func:`foreign_lane_lock_holder`'s attribution gate reads
+    ``lane_lock_holder_pids`` before it yields and absorbs the injected empty
+    read, so this test's single bare read lands on a settled, real snapshot.
     """
     calls: list[Path] = []
     real_reader = lane_lock_holder_pids
@@ -1412,11 +1416,10 @@ def test_foreign_holder_fixture_survives_a_transient_empty_holder_read(
         # Deliberately NOT using _fixture_holders below: this test's whole
         # point is that a single BARE read (not the fixture's own settled
         # snapshot) can legitimately observe the transient empty read.
-        # Captured BEFORE the bare read below adds its own call, and before
-        # the `with` exits and teardown adds more still — otherwise a
+        # Captured BEFORE the bare read below adds its own call — otherwise a
         # post-block count could not tell "the fixture polled" from "the
-        # test's own read plus teardown's poll happened to add up to >1",
-        # which a fixture that never polls at all would also satisfy.
+        # test's own read happened to make it >1", which a fixture that never
+        # polls at all would also satisfy.
         calls_at_yield = len(calls)
         holders = lane_lock_holder_pids(lock_path)  # deliberately a bare single read
         assert child.pid in holders, (
@@ -1443,7 +1446,7 @@ def test_foreign_holder_fixture_fails_loudly_when_attribution_never_settles(
 
     Only the transient-single-bad-read path is pinned above. A regression
     that inverted the gate's ``if child.pid not in holders:`` condition, or
-    that raised without killing the process group first, would let every
+    that failed without killing the holder, would let every
     downstream "the foreign holder" assertion go back to racing
     ``/proc/locks`` while this whole suite stayed green — precisely the
     failure mode task 3598 exists to prevent.
@@ -1451,13 +1454,10 @@ def test_foreign_holder_fixture_fails_loudly_when_attribution_never_settles(
     Patches ``wait_for_lane_lock_holder`` itself — the exact symbol
     ``foreign_lane_lock_holder``'s attribution gate calls by bare name — to a
     fake that always reports "no holders", rather than patching the
-    lower-level ``lane_lock_holder_pids``. The latter would ALSO defeat the
-    fixture's teardown poll (which reads the very same function to confirm
-    the killed child has genuinely released the lock), racing this test's own
-    post-block verification against a real SIGKILL under load — precisely
-    the single-shot-read hazard this task exists to fix. Patching the
-    higher-level poll leaves the teardown poll's real, bounded kernel reads
-    untouched, so the verification below is itself race-free.
+    lower-level ``lane_lock_holder_pids``, so the fake answers only the
+    attribution gate. Teardown reaps the killed child, the lock's sole
+    holder, before the ``with`` exits, so the verification below is itself
+    race-free.
     """
     def _never_attributed(*_args, **_kwargs) -> list[int]:
         return []
@@ -1474,18 +1474,117 @@ def test_foreign_holder_fixture_fails_loudly_when_attribution_never_settles(
             'attribution never settles'
         )
 
-    # The gate's side effect: it must kill the foreign holder's process
-    # group before failing, not merely raise and leave it running. A
+    # The failure must leave the ``with`` only after the fixture has killed
+    # the foreign holder, not leave it running. A
     # genuinely killed child releases the flock, so a fresh probe-acquire
-    # now succeeds; a gate that raised without cleaning up would leave the
+    # now succeeds; a fixture that failed without cleaning up would leave the
     # lock held, and this probe would return None instead.
     probe = acquire_merge_verify_flock(lock_path, 0.0)
     assert probe is not None, (
-        'the gate must kill the foreign-holder process group before '
-        'failing — a broken gate that raised without cleaning up would '
-        'leak the held lane lock past this very test'
+        'the fixture must kill the foreign holder before its '
+        'failure leaves the with block — a fixture that failed without '
+        'cleaning up would leak the held lane lock past this very test'
     )
     release_merge_verify_flock(probe)
+
+
+def test_reaping_the_yielded_foreign_holder_frees_the_lane(tmp_path: Path):
+    """The pid the fixture yields must be the lane lock's ONLY holder."""
+    lock_path = lane_lock_path(tmp_path / 'lane')
+    with foreign_lane_lock_holder(lock_path) as (child, _holders):
+        child.kill()
+        child.wait()
+        probe = acquire_merge_verify_flock(lock_path, 0.0)
+        assert probe is not None, (
+            f'reaping the foreign holder the fixture yields (pid {child.pid}, '
+            f'the pid /proc/locks names) must release {lock_path}: the '
+            f'fixture\'s teardown can prove a release only by reaping its own '
+            f'child, so a second process sharing the locked open file '
+            f'description leaves it guessing at that process\'s exit by wall '
+            f'clock'
+        )
+        release_merge_verify_flock(probe)
+
+
+def _holder_that_never_exits(
+    _pid: int, _done: Callable[[], bool], *, budget: float, wall_limit: float,
+) -> None:
+    """Stands in for ``wait_on_own_time`` reaping a SIGKILLed holder stuck in state D."""
+    raise OwnTimeExceeded(
+        budget=budget,
+        reading=Reading(
+            elapsed=budget + 1.0, on_cpu=0.0, run_delay=0.5, state='D',
+            uncredited=0.0,
+        ),
+    )
+
+
+def _holder_queued_past_the_wall_limit(
+    _pid: int, _done: Callable[[], bool], *, budget: float, wall_limit: float,
+) -> None:
+    """Stands in for ``wait_on_own_time`` reaping a SIGKILLed holder a starved host never schedules."""
+    raise WallLimitExceeded(
+        wall_limit=wall_limit,
+        reading=Reading(
+            elapsed=wall_limit + 1.0, on_cpu=0.0, run_delay=wall_limit, state='R',
+            uncredited=1.0,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ('unreaped_holder', 'cause'),
+    [
+        (_holder_that_never_exits, 'the holder is stuck'),
+        (_holder_queued_past_the_wall_limit, 'the host is starved'),
+    ],
+)
+def test_foreign_holder_teardown_reports_a_holder_that_never_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    unreaped_holder: Callable[..., None], cause: str,
+):
+    """A passing body whose holder outlives its SIGKILL must fail its teardown, naming why."""
+    monkeypatch.setattr(
+        sys.modules[__name__], 'wait_on_own_time', unreaped_holder,
+    )
+    lock_path = lane_lock_path(tmp_path / 'lane')
+    yielded: list[subprocess.Popen] = []
+    with (
+        pytest.raises(pytest.fail.Exception, match='has not exited') as failure,
+        foreign_lane_lock_holder(lock_path) as (child, _holders),
+    ):
+        yielded.append(child)
+    (child,) = yielded
+    child.wait()  # the fake skipped the reap, but the SIGKILL landed
+
+    assert str(child.pid) in str(failure.value), (
+        f'the teardown failure must name the holder it could not reap; '
+        f'got {failure.value}'
+    )
+    assert cause in str(failure.value), (
+        f'the teardown failure must say {cause!r}, so a holder queued behind a '
+        f'starved host never reads as one stuck in the kernel, nor the reverse; '
+        f'got {failure.value}'
+    )
+
+
+def test_foreign_holder_teardown_never_masks_its_body_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """A failing body's own error must propagate, not a teardown report about its holder."""
+    monkeypatch.setattr(
+        sys.modules[__name__], 'wait_on_own_time', _holder_that_never_exits,
+    )
+    lock_path = lane_lock_path(tmp_path / 'lane')
+    yielded: list[subprocess.Popen] = []
+    with (
+        pytest.raises(RuntimeError, match='body failed'),
+        foreign_lane_lock_holder(lock_path) as (child, _holders),
+    ):
+        yielded.append(child)
+        raise RuntimeError('body failed')
+    (child,) = yielded
+    child.wait()
 
 
 # ---------------------------------------------------------------------------
@@ -1713,7 +1812,7 @@ def test_foreign_holder_bounds_clear_measured_spawn_latency():
     Task 3836 review amendment: asserts ``>= 12.0`` exactly, not merely
     ``>= 8.0``. The old ``>= 8.0`` floor, combined with the sibling ceiling
     invariant's constraint that the two bounds sum to at most 26.0 (so their
-    ``+ teardown(5.0) + kill-wait(5.0)`` stays within the 36.0 ceiling),
+    ``+ reap wall limit(10.0)`` stays within the 36.0 ceiling),
     PERMITTED — without pinning — any pair satisfying both ``>= 8.0``
     individually and ``<= 26.0`` jointly: e.g. 8.0/8.0, or an asymmetric
     18.0/8.0, neither of which is the 12.0/12.0 actually chosen. A future
@@ -1749,16 +1848,15 @@ def test_foreign_holder_bounds_stay_clear_of_the_global_pytest_timeout(pytestcon
     ``foreign_lane_lock_holder`` runs its startup poll
     (``_FOREIGN_HOLDER_STARTUP_SECS``) then its attribution poll
     (``_FOREIGN_HOLDER_ATTRIBUTION_SECS``) back-to-back, and on the way out
-    — via ``finally`` — the ``_kill_group`` kill-wait
-    (``child.wait(timeout=5)``) followed by the teardown poll
-    (``_FOREIGN_HOLDER_TEARDOWN_SECS``). All four are entered
+    — via ``finally`` — the ``_kill_and_reap`` reap, bounded on wall clock by
+    ``_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS``. All three are entered
     UNCONDITIONALLY on every use and run in sequence, not in parallel, so
     their SUM is the WORST-CASE wall clock a single use can spend inside the
     helper — not what it typically costs. Each poll returns the instant its
     condition holds (the startup loop ``break``s the moment the probe
     acquire returns ``None``; ``wait_for_lane_lock_holder`` returns the
-    instant the pid appears; ``child.wait`` returns immediately once the
-    SIGKILL it waits on lands), so on the happy path this costs
+    instant the pid appears; the reap returns the instant the SIGKILLed
+    child exits), so on the happy path this costs
     milliseconds, not seconds — the margin asserted below costs nothing in
     practice; it exists for the day the staging is genuinely broken and
     every poll runs out its deadline.
@@ -1818,13 +1916,12 @@ def test_foreign_holder_bounds_stay_clear_of_the_global_pytest_timeout(pytestcon
         pytestconfig, premise='the foreign-holder bounds in this module',
     )
 
-    # The _kill_group kill-wait runs unconditionally on every exit path, in
-    # addition to the three named _FOREIGN_HOLDER_* bounds.
+    # The _kill_and_reap reap runs unconditionally on every exit path, after
+    # the startup and attribution polls.
     unconditional_stack = (
         _FOREIGN_HOLDER_STARTUP_SECS
         + _FOREIGN_HOLDER_ATTRIBUTION_SECS
-        + _FOREIGN_HOLDER_TEARDOWN_SECS
-        + _FOREIGN_HOLDER_KILL_WAIT_SECS
+        + _FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS
     )
     ceiling = _CEILING_FRACTION * global_timeout
     assert unconditional_stack <= ceiling, (
@@ -1832,8 +1929,7 @@ def test_foreign_holder_bounds_stay_clear_of_the_global_pytest_timeout(pytestcon
         f'foreign_lane_lock_holder is {unconditional_stack}s '
         f'({_FOREIGN_HOLDER_STARTUP_SECS} startup + '
         f'{_FOREIGN_HOLDER_ATTRIBUTION_SECS} attribution + '
-        f'{_FOREIGN_HOLDER_TEARDOWN_SECS} teardown + '
-        f'{_FOREIGN_HOLDER_KILL_WAIT_SECS} kill-wait), which '
+        f'{_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS} reap wall limit), which '
         f'exceeds {_CEILING_FRACTION:.0%} of '
         f'the effective per-test timeout ({global_timeout}s, '
         f'resolved from {pytestconfig.inipath}) — only {ceiling}s of '
