@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -233,3 +235,53 @@ class TestGetEntityByUuid:
 
         assert reply['error_type'] == 'NodeNotFoundError'
         assert 'task_facts' not in reply
+
+
+def _episode(content: str | None) -> SimpleNamespace:
+    return SimpleNamespace(
+        uuid='ep1', name='episode', content=content,
+        created_at=datetime(2026, 11, 1, tzinfo=UTC), source='text', group_id=PROJECT,
+    )
+
+
+async def _get_episodes(server: FastMCP) -> dict[str, Any]:
+    return await server._tool_manager.call_tool('get_episodes', {'project_id': PROJECT})
+
+
+class TestGetEpisodes:
+    @pytest.mark.asyncio
+    async def test_a_task_an_episode_mentions_carries_its_live_status(
+        self, store: Store, graph_service: MemoryService,
+    ):
+        task_id = await store.add('Land the store read')
+        store.merge(task_id, 'abc123def')
+        text = f'Merged after task {task_id} landed'
+        graph_service.graphiti.retrieve_episodes = AsyncMock(return_value=[_episode(text)])
+
+        reply = await _get_episodes(store.server(graph_service))
+
+        [entry] = reply['task_facts']['tasks']
+        assert (entry['ref'], entry['binding'], entry['result_ids'], entry['status']) == (
+            f'{PROJECT}:{task_id}', 'mentioned', ['ep1'], 'done',
+        )
+        [episode] = reply['episodes']
+        assert (episode['uuid'], episode['content']) == ('ep1', text)
+
+    @pytest.mark.asyncio
+    async def test_no_task_store_is_unavailable(self, graph_service: MemoryService):
+        graph_service.graphiti.retrieve_episodes = AsyncMock(return_value=[_episode('Task 12 merged')])
+
+        reply = await _get_episodes(create_mcp_server(graph_service))
+
+        assert reply['task_facts'] == NO_STORE
+
+    @pytest.mark.asyncio
+    async def test_an_episode_without_content_does_not_break_the_reply(
+        self, store: Store, graph_service: MemoryService,
+    ):
+        graph_service.graphiti.retrieve_episodes = AsyncMock(return_value=[_episode(None)])
+
+        reply = await _get_episodes(store.server(graph_service))
+
+        assert reply['task_facts']['tasks'] == []
+        assert reply['episodes'][0]['content'] is None
