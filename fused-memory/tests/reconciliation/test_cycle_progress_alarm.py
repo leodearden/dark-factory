@@ -12,6 +12,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from fused_memory.config.schema import ReconciliationConfig
@@ -115,6 +116,39 @@ async def test_a_failed_write_reports_not_delivered_and_warns(caplog):
         rec.levelno == logging.WARNING and RUN_ID in rec.getMessage()
         for rec in caplog.records
     )
+
+
+class _UnlandedQueue(EscalationQueue):
+    """A real queue whose submit accepts a record but writes it only once ``lands``."""
+
+    def __init__(self, queue_dir):
+        super().__init__(queue_dir)
+        self.submitted: list[Escalation] = []
+        self.lands = False
+
+    def submit(self, escalation: Escalation) -> str:
+        self.submitted.append(escalation)
+        if self.lands:
+            return super().submit(escalation)
+        return escalation.id
+
+
+@pytest.mark.asyncio
+async def test_an_unconfirmed_write_reports_not_delivered_and_warns(tmp_path, caplog):
+    queue = _UnlandedQueue(tmp_path / 'esc')
+
+    with caplog.at_level(logging.WARNING):
+        assert await file_cycle_stall(queue, _stall()) is False
+
+    assert any(
+        rec.levelno == logging.WARNING and RUN_ID in rec.getMessage()
+        for rec in caplog.records
+    )
+    assert not any(
+        'reconciliation.cycle_stalled' in rec.getMessage() for rec in caplog.records
+    )
+    assert queue.get_pending() == []
+    assert len(queue.submitted) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +299,30 @@ async def test_the_sentinel_is_claimed_only_on_delivery(tmp_path):
         assert await rig.alarm.check_once() == []
 
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_unconfirmed_write_is_refiled_on_the_next_tick(tmp_path):
+    unlanded = _UnlandedQueue(tmp_path / 'unlanded')
+    rig = _Rig(tmp_path, file_stall=lambda s: file_cycle_stall(unlanded, s))
+    with rig.track() as active:
+        active.stage(STAGE)
+        rig.clock.advance(THRESHOLD + 1)
+
+        assert await rig.alarm.check_once() == []
+        rig.clock.advance(60)
+        assert await rig.alarm.check_once() == []
+        assert len(unlanded.submitted) == 2
+
+        unlanded.lands = True
+        rig.clock.advance(60)
+        (stall,) = await rig.alarm.check_once()
+        assert stall.run_id == RUN_ID
+        (record,) = unlanded.get_pending()
+        assert record.category == 'recon_cycle_stalled'
+
+        rig.clock.advance(60)
+        assert await rig.alarm.check_once() == []
 
 
 def test_the_threshold_floor_is_startup_grace_plus_the_cap_wait_bound():
