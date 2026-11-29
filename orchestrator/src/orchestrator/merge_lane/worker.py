@@ -15064,7 +15064,8 @@ class SpeculativeMergeWorker:
                 self, self._git_ops, req, merge_commit,
                 verifier=self._verifier,
             )
-            # Which landings promote, and when: orchestrator/warm_base_promote.py.
+            # Which landings promote, and when:
+            # orchestrator/src/orchestrator/git_ops.py::GitOps::promote_warm_base_if_due.
             await self._git_ops.promote_warm_base_if_due(merge_wt, candidate.built_commit)
         # ── task 3186 (PRD δ): THE IN-ORDER CAS WALK ────────────
         # Chain item #1 (this entry) is now on main; I2..Ik follow,

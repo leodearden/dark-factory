@@ -1899,11 +1899,7 @@ class LandingCandidate:
         self, item: RealMergeItem, sha: str, *, docs_superseded: tuple[str, ...],
     ) -> LandingCandidate:
         """The same verified tree, landing *sha* as the rebuilt *item*, having superseded *docs_superseded*."""
-        return LandingCandidate(
-            item=item, sha=sha, merge_wt=self.merge_wt, spec_warm=self.spec_warm,
-            warm_results=self.warm_results, verified_commit=self.verified_commit,
-            docs_superseded=docs_superseded, own_verify_passed=self.own_verify_passed,
-        )
+        return dataclasses.replace(self, item=item, sha=sha, docs_superseded=docs_superseded)
 
 
 @dataclass(frozen=True)
