@@ -17,15 +17,14 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from escalation.dedupe import (
+    DedupeConfig,
+    compute_content_fingerprint,
+    submit_or_dedupe_off_loop,
+)
+from escalation.models import Escalation, EvidenceEntry
+
 logger = logging.getLogger(__name__)
-
-try:
-    from escalation import dedupe  # type: ignore[import-untyped]
-    from escalation.models import Escalation  # type: ignore[import-untyped]
-except ImportError:  # pragma: no cover - exercised only without the optional package
-    dedupe = None  # type: ignore[assignment]
-    Escalation = None  # type: ignore[assignment,misc]
-
 
 CYCLE_STALLED_CATEGORY = 'recon_cycle_stalled'
 
@@ -81,7 +80,7 @@ def _episode_key(stall: CycleStall) -> str:
     return f'{stall.project_id}:{stall.run_id}:{stall.progressed_at.isoformat()}'
 
 
-def _evidence(stall: CycleStall) -> list[dict]:
+def _evidence(stall: CycleStall) -> list[EvidenceEntry]:
     return [{
         'observation': (
             f'run {stall.run_id}: no stage transition or stage-CLI transcript '
@@ -96,10 +95,10 @@ async def file_cycle_stall(queue, stall: CycleStall) -> bool:
     """Put *stall* on the recon queue; True when a record now carries it.
 
     Minted and folded both count as delivered. Never raises: a missing
-    package, a missing queue or any failure is a WARNING and False, the
-    not-delivered signal the alarm's sentinel keys on.
+    queue or any failure is a WARNING and False, the not-delivered signal
+    the alarm's sentinel keys on.
     """
-    if Escalation is None or dedupe is None or queue is None:
+    if queue is None:
         logger.warning(
             'cycle_progress_alarm: no escalation queue; stall of run %s not filed',
             stall.run_id,
@@ -118,12 +117,12 @@ async def file_cycle_stall(queue, stall: CycleStall) -> bool:
             suggested_action=_SUGGESTED_ACTION,
             level=1,
             evidence=_evidence(stall),
-            dedupe_fingerprint=dedupe.compute_content_fingerprint(
+            dedupe_fingerprint=compute_content_fingerprint(
                 CYCLE_STALLED_CATEGORY, 'cycle_stalled', [_episode_key(stall)],
             ),
         )
-        await dedupe.submit_or_dedupe_off_loop(
-            queue, esc, dedupe.DedupeConfig.for_content_fingerprint(CYCLE_STALLED_CATEGORY),
+        await submit_or_dedupe_off_loop(
+            queue, esc, DedupeConfig.for_content_fingerprint(CYCLE_STALLED_CATEGORY),
         )
     except Exception as exc:
         logger.warning(
