@@ -41,6 +41,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+from _adjudicator_doubles import verdict_reply
 from _auto_consolidation_fakes import (
     CATEGORY,
     PROJECT_ID,
@@ -56,6 +57,7 @@ from _auto_consolidation_wiring import (
     scripted_wiring,
     seed_passed_calibration,
     settings_for,
+    shown_member_ids,
 )
 from _fastmcp_tool_result import tool_result_dict
 from _fused_memory_tool_surface import (
@@ -77,6 +79,7 @@ from fused_memory.config.schema import (
 )
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.reconciliation.consolidation_adjudicator import Decision
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import CalibrationRecord
 from fused_memory.reconciliation.consolidation_auto import AutoOutcome, build_auto_canonical
 from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
@@ -90,6 +93,7 @@ from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.reconciliation.consolidation_proposal import (
     PROPOSER_AGENT_ID,
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
+    AdjudicationRecord,
     ProposalOutcome,
     adjudicator_calibration_key,
     members_key,
@@ -406,6 +410,11 @@ def outcome(row: ReconLedgerRecord) -> ProposalOutcome:
     recorded = outcome_from_record(row)
     assert recorded is not None, f'no outcome was recorded on the {row.state!r} row'
     return recorded
+
+
+def adjudicated(landed: ProposalOutcome) -> AdjudicationRecord:
+    assert landed.adjudication is not None, f'the {landed.state!r} outcome carries no adjudication'
+    return landed.adjudication
 
 
 async def _no_executor(*_args: Any, **_kwargs: Any) -> None:
@@ -808,3 +817,66 @@ def test_b12_stage_surfaces_hold_exactly_the_sanctioned_consolidation_tools():
             'REVIEWED_FUSED_MEMORY_STAGE_SAFE in tests/_fused_memory_tool_surface.py.'
         ),
     )
+
+
+# ---- adjudicated executor rows (plans/consolidation-adjudicator-prd.md §5) ----
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a1_clean_pass_mints_a_canonical_carrying_the_identity(world):
+    members = world.fake.seed_many(3)
+
+    result = await world.cycle('run-a1', emit=[Emission(TOPIC, members)])
+
+    canonical = _only(world.fake.canonical_ids(), 'canonical')
+    stamp = world.fake.metadata_of(canonical)['x_auto_consolidated']
+    assert stamp['adjudicator_identity'] == world.adjudicator.identity
+    for member in members:
+        assert world.fake.metadata_of(member).get('topic') == TOPIC
+    row = await world.row(TOPIC, 'run-a1')
+    assert row.state == 'addressed'
+    landed = outcome(row)
+    adjudication = adjudicated(landed)
+    assert adjudication.decision == 'proceed'
+    assert adjudication.identity == world.adjudicator.identity
+    assert adjudication.waivers == ()
+    assert landed.kept_ids == tuple(members)
+    assert shown_member_ids(_only(world.requests(), 'request')) == members
+    stats = result.report.stats
+    assert stats['auto_consolidation_mode'] == 'live'
+    assert stats['auto_consolidation_adjudications'] == 1
+    assert stats['auto_consolidation_adjudicator_identity'] == world.adjudicator.identity
+    assert world.tasks.calls == []
+    assert world.queue.get_pending() == []
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a5_keeping_two_of_three_executes_over_the_two(world):
+    members = world.fake.seed_many(3)
+    world.adjudicator = scripted_wiring(
+        lambda request: verdict_reply(Decision.proceed, shown_member_ids(request)[:2]),
+        config=world.fake.config.consolidation_auto,
+    )
+
+    result = await world.cycle('run-a5', emit=[Emission(TOPIC, members)])
+
+    kept = shown_member_ids(_only(world.requests(), 'request'))[:2]
+    (unkept,) = set(members) - set(kept)
+    row = await world.row(TOPIC, 'run-a5')
+    assert row.state == 'addressed'
+    landed = outcome(row)
+    assert landed.kept_ids == tuple(kept)
+    assert landed.tagged_ids == tuple(kept)
+    assert 'topic' not in world.fake.metadata_of(unkept)
+    canonical = world.fake.records[_only(world.fake.canonical_ids(), 'canonical')]
+    assert canonical['content'] == build_auto_canonical(VALID_CLAIM, TOPIC, 2, 'run-a5')
+    assert canonical['metadata']['x_auto_consolidated']['members_count'] == 2
+    facts = _only(world.system_records('auto_consolidation'), 'system record')['metadata'][
+        'x_auto_consolidation'
+    ]
+    assert (facts['member_ids'], facts['tagged_ids']) == (kept, kept)
+    assert landed.closure_codes == ()
+    assert result.report.stats['auto_consolidation_closure_failures'] == 0
+    assert result.report.stats['auto_consolidations'] == 1
