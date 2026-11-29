@@ -14326,6 +14326,28 @@ entries:
     invariant_violated: no-silent-fail-soft
     note: The digest renders df_guard trips as '(record N) blocked:' with nothing after the colon, so the matched substring is dropped and the guard evidence is unusable.
     evidence_quote: '- (record 45) blocked:'
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 6529e3e2-2583-423d-999b-710f911dbc47
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'Digest renders guard trips and not-found signals as bare templates: the ''blocked:'' guard entries and the ''no such file or directory'' entries show no matched substring, so the digest drops the evidence the signal needs.'
+    evidence_quote: '- (record 90) blocked:'
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 2ff2ffd1-6ca2-47e5-80fe-ccb6bbedea88/subagents/agent-a110b74115ad60c26
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'The digest renders the Guard Trips entry as a bare ''blocked:'' with no reason, and each Not Found entry as the bare template ''no such file or directory''. The transcript has the matched text (the sleep-chaining block message and the ''env: uv'' / ''.venv/bin/python'' errors), but the digest drops it.'
+    evidence_quote: '- (record 224) blocked:'
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 431c38c7-f97d-4c40-ae16-22a732d7ed46
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: structured-facts-at-failure
+    note: 'The digest''s Guard Trips section lists four df_guard blocks with no matched text after ''blocked:'', which is the bare-template rendering this entry names. Phases are unknown because the digest does not say when or where the guard fired. Tentative: the digest alone cannot confirm that the matched substring was dropped rather than absent from the source.'
+    evidence_quote: '- (record 65) blocked:'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -25045,6 +25067,45 @@ entries:
     manifested_phase: unknown
     note: 'Orchestrated worktree session (cwd .worktrees/3346) with not_found: 4 and repeated ''does not exist'' entries, while tool_error, self_correct, and interrupt all read 0, so the failures carry no other diagnostic signal. The digest does not show the phase.'
     evidence_quote: 'not_found: 4 ... - (record 230) does not exist ... - (record 495) does not exist'
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 43a03733-d718-4e58-8da4-bdde08359774
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree session (cwd under .worktrees/12094) with 14 'no such file or directory' not_found signals and no other diagnostic signal fired (tool_error 1, designed_outcome 0), matching the entry's title mechanism.
+    evidence_quote: '- (record 245) no such file or directory
+
+      - (record 322) no such file or directory
+
+      - (record 529) no such file or directory'
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 6529e3e2-2583-423d-999b-710f911dbc47
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree task (cwd .worktrees/6485) records three bare 'no such file or directory' not_found signals with no path or other diagnostic detail, matching the title's mechanism.
+    evidence_quote: '- (record 31) no such file or directory'
+  - date: '2026-11-28'
+    project: dark_factory
+    session: f0dbca78-b407-4e80-aab2-4d362c03bfab
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session in a worktree cwd shows repeated 'no such file or directory' not_found signals (records 53 and 213). The record 213 Bash call exits 2 with no other diagnostic in the digest. Phase is not determinable from the digest.
+    evidence_quote: (record 53) no such file or directory; (record 213) no such file or directory; [exit 2] Exit code 2
+  - date: '2026-11-28'
+    project: dark_factory
+    session: e5575541-9d60-4bd0-a773-709a2759b386
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Four 'no such file or directory' not_found signals plus one 'does not exist' occur inside an orchestrated worktree session with no other diagnostic text, matching the entry's title.
+    evidence_quote: '- (record 85) no such file or directory'
+  - date: '2026-11-28'
+    project: dark_factory
+    session: a2447006-09d8-4a8f-9f9a-8cc3d737d440
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session in a .worktrees/9491 cwd shows repeated 'no such file or directory' not_found signals (records 35, 78, 432) with tool_error at 0 and no other diagnostic text, which is the mechanism this entry names. The digest does not show the phase, so both phases are unknown.
+    evidence_quote: (record 35) no such file or directory
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -29604,6 +29665,13 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: Orchestrated-task session had a read-only git log Bash call denied in don't-ask mode. The digest does not show the verify-failure diagnosis the title also names, and no phase is evidenced.
+    evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 96d3ea2d-007c-485c-8d7b-d3dbc0c06cfe
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A read-only git inspection (merge-base --is-ancestor, status) was denied by don't-ask mode. The digest does not show the verify-failure diagnosis or the blind-guess follow-on that the entry title also names, so this is a partial match on the denial mechanism only.
     evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
   filed_tickets:
   - ticket: null
@@ -47989,6 +48057,71 @@ candidates:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: "from shared.task_metadata import RetryLedger\n  File \"/home/leo/src/dark-factory/shared/src/shared/task_metadata.py\", line 26, in <module>\n    from pydantic import (\nModuleNotFoundError: No module named 'pydantic'"
+- id: cand-20261128-1
+  title: Agent sub-dispatch retried verbatim after a concurrency-limit refusal that said not to retry
+  cause: The harness refused an Agent launch with 'Do not retry', but the orchestrating agent re-dispatched the same seat (P37) three times with identical prompts, wasting dispatches and ignoring the refusal.
+  area: subagent-dispatch
+  first_seen: '2026-11-28'
+  disposition: pending
+  sightings:
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 20f6a57a-c864-4416-85df-47ad483a9c8b
+    origin_phase: review
+    manifested_phase: review
+    evidence_quote: Concurrent subagent limit reached. You can run 20 subagents at once. Do not retry. If the user wants more concurrent subagents, ask them to increase CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS.
+- id: cand-20261128-2
+  title: t3_background_wait is called with task IDs that are not background work and the agent has no way to tell which IDs qualify
+  cause: The agent passes stale or placeholder IDs to t3_background_wait; the tool rejects them with a message that says Agent-tool and delegate_task IDs are excluded, so the agent cannot tell from the call which IDs are waitable.
+  area: harness-tool-contract
+  first_seen: '2026-11-28'
+  disposition: pending
+  sightings:
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 20f6a57a-c864-4416-85df-47ad483a9c8b
+    origin_phase: review
+    manifested_phase: review
+    evidence_quote: None of these IDs is running background work on this thread, so this request registers no wait for them.
+- id: cand-20261128-3
+  title: load_config accepts only a Path, and a str argument fails deep inside config.py with an unrelated AttributeError
+  cause: load_config(config_path) calls config_path.exists() without type coercion, so a str argument raises AttributeError at the first attribute access instead of a typed error at the boundary. The agent must read the source to learn the expected type.
+  area: config-loader-api
+  first_seen: '2026-11-28'
+  disposition: pending
+  sightings:
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 20f6a57a-c864-4416-85df-47ad483a9c8b
+    origin_phase: review
+    manifested_phase: review
+    evidence_quote: 'AttributeError: ''str'' object has no attribute ''exists'''
+- id: cand-20261128-4
+  title: Pinned review clone keeps an inline verify_runners block after upstream removed it, and the loader hard-fails on the dual declaration
+  cause: The reviewer's pinned clone (df-pin) still declares verify hosts inline, but upstream commit d4ffbfd1a3 moved them to the roster file. The loader treats the two declarations as an error and the error text points at a file the agent must edit by hand.
+  area: config-declaration-duplication
+  first_seen: '2026-11-28'
+  disposition: pending
+  sightings:
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 20f6a57a-c864-4416-85df-47ad483a9c8b
+    origin_phase: review
+    manifested_phase: review
+    evidence_quote: 'project ''dark_factory'' names its verify hosts twice: inline runners [''laptop''], declared by /home/leo/.cache/reviewer-r2/df-pin/dark-factory-orchestrator.yaml or by the ORCH_VERIFY_RUNNERS environment variable'
+- id: cand-20261128-5
+  title: Agent acts on a recalled memory claim about code state without re-verifying it against the tree, and the claim is false
+  cause: A memory recorded from an earlier sweep asserted that no test pins the CLI command set. The agent carried that claim forward as fact, and the session self-corrects only after the claim is found to be false. A stale memory treated as current truth can steer the next change away from the tests that would have caught a regression.
+  area: memory-retrieval
+  first_seen: '2026-11-28'
+  disposition: pending
+  sightings:
+  - date: '2026-11-28'
+    project: dark_factory
+    session: 0cc39795-09dd-45a1-b68a-156e7b510712
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'The memory from the config-reload sweep says no test pins the CLI command set, and that is now false. Recording the correction:'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
