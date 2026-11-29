@@ -2743,6 +2743,18 @@ write it.
   `steward_session_mode`: `fresh_per_l0` | `resume`, applies from the next L0
   a steward handles)
 - Scheduler and watcher tuning knobs
+- `digest_enabled`, `digest_every_n_escalations`, `digest_dir`,
+  `digest_ewa_alpha` and `digest_ewa_threshold` (task 4559): the
+  per-N-escalation digest, and the EWA breaker that pauses the scheduler
+  (reason `ewa_trip_<value>`) when the EWA of escalation submissions per
+  done task exceeds `digest_ewa_threshold`. Read fresh at each digest check.
+  Green-tier on purpose: a breaker that halts fleet-wide dispatch must be
+  retunable without a fleet restart, the argument
+  `orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS` records for
+  `zero_progress_requeue` and `recovery_emission`. This is a tier statement,
+  not an invitation to retune: the threshold's default stays 24.6, which the
+  field's own comment in that file calls a held constant, not an empirical
+  number (task 4559 deliberately declined a retune).
 - `review.*` checkpoint knobs
 - `unblock_auto.*`
 - `session_resume.*` (whole submodel, including the `restore_from_archive`
@@ -2906,7 +2918,8 @@ allowlist over `fused-memory/config/config.yaml`, applied by
 process, different file. Do not look for one config's leaves in the
 other's list. Its green tier currently covers several `reconciliation.*`
 leaves (the near-dup/topic-guard knobs and `stale_run_recovery_seconds`),
-`write_triage.*`, and the in-place-update leaves below — read
+`write_triage.*`, and the in-place-update (`mem0_update.*`) and entity-mint
+(`entity_mint.*`) leaves below — read
 `RELOADABLE_FIELDS` in `fused-memory/src/fused_memory/config/reload.py` as
 the authoritative list rather than treating this enumeration as exhaustive.
 `server.*` (the bind host, the port and `recon_report_port`) is not in it, so
@@ -2965,6 +2978,28 @@ a bind change is restart-only in both processes (the orchestrator's
   calls do not count toward it). Genuinely reload-safe because the shared
   `StormCounter` takes both values per `record()` call rather than
   capturing them at construction.
+- `entity_mint.enabled` — **the kill switch for `ensure_entity_node`**, the
+  MCP tool that mints a Graphiti Entity node (task 4932). Green-tier for the
+  reason the `mem0_update.enabled` bullet above gives. Flipping it to
+  `false` denies EVERY caller on the very next call, allowlisted prefix or
+  not, with no restart: this is the knob for a runaway-mint incident.
+  Shipped default `true`.
+- `entity_mint.allowed_agent_prefixes` — the `agent_id`-prefix allowlist
+  for minting, shipped as `['recon-stage-', 'curator-']`. Widening it on a
+  running server is the supported way to admit a new repair flow.
+  (`agent_id` is self-reported, so this is a misuse deterrent for
+  cooperating callers, not a security boundary.)
+- `entity_mint.storm_threshold` and `entity_mint.storm_window_seconds` —
+  the mint burst alarm (defaults: 10 mints by one `agent_id` in one project
+  within 3600 s). It escalates and never blocks: crossing it files an
+  `entity_mint_storm` escalation, and minting is not halted while that
+  escalation is open. Resolves and refusals do not count toward it.
+  Reload-safe for the same per-`record()` reason as the `mem0_update` storm
+  leaves above.
+- `entity_mint.lock_timeout_seconds` — the bound (default 5.0 s) on the
+  wait for the per-`group_id` write-identity lock. On expiry the tool
+  returns an `EntityMintLockBusy` refusal and mints nothing. Read per call,
+  so a reload applies from the next mint.
 
 A full restart is expensive by comparison: a graceful stop (SIGTERM, up to
 90s before SIGKILL) cancels in-flight agent tasks and verify suites, then
