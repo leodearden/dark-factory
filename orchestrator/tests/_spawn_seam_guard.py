@@ -86,13 +86,19 @@ def _leaked_seams(snapshot: SpawnSeamSnapshot) -> list[tuple[SpawnSeam, object, 
     return leaked
 
 
-def enforce_spawn_seams_restored(snapshot: SpawnSeamSnapshot) -> None:
-    """Put back every seam left replaced since *snapshot*, then fail naming them."""
+def restore_spawn_seams(snapshot: SpawnSeamSnapshot) -> list[tuple[SpawnSeam, object, object]]:
+    """Put back every seam left replaced since *snapshot*: (seam, captured, leftover) each."""
     leaked = _leaked_seams(snapshot)
-    if not leaked:
-        return
     for seam, captured, _ in leaked:
         setattr(importlib.import_module(seam.module), seam.attribute, captured)
+    return leaked
+
+
+def enforce_spawn_seams_restored(snapshot: SpawnSeamSnapshot) -> None:
+    """Put back every seam left replaced since *snapshot*, then fail naming them."""
+    leaked = restore_spawn_seams(snapshot)
+    if not leaked:
+        return
     offenders = '; '.join(
         f'{seam.qualname} was {captured!r}, left as {leftover!r}'
         for seam, captured, leftover in leaked
@@ -101,6 +107,8 @@ def enforce_spawn_seams_restored(snapshot: SpawnSeamSnapshot) -> None:
 
 
 _SNAPSHOT = pytest.StashKey[SpawnSeamSnapshot]()
+
+_SESSION_INTERRUPTS = (KeyboardInterrupt, pytest.exit.Exception)
 
 
 @pytest.hookimpl(wrapper=True)
@@ -113,7 +121,18 @@ def pytest_runtest_setup(item: pytest.Item) -> Generator[None, object, object]:
 def pytest_runtest_teardown(
     item: pytest.Item, nextitem: pytest.Item | None,
 ) -> Generator[None, object, object]:
+    """Check after every function-scoped fixture of *item* has been torn down.
+
+    An interrupt of the teardown only has the seams put back, which leaves the
+    ``finally`` nothing to fail on: pytest stops a session only for
+    ``KeyboardInterrupt`` and ``pytest.exit``, so a failure raised in place of
+    one would carry the session on.
+    """
+    snapshot = item.stash[_SNAPSHOT]
     try:
         return (yield)
+    except _SESSION_INTERRUPTS:
+        restore_spawn_seams(snapshot)
+        raise
     finally:
-        enforce_spawn_seams_restored(item.stash[_SNAPSHOT])
+        enforce_spawn_seams_restored(snapshot)
