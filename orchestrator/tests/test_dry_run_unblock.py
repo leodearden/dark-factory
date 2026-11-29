@@ -3383,6 +3383,25 @@ class TestInvestigationPermissionEnvelope:
         assert not undenied, f'file-writing git forms the envelope does not deny: {undenied}'
 
 
+class TestEnvelopeAdmitsTheBlockDiagnosisReads:
+    """After task 8704 the investigator still had these reads denied under
+    dontAsk (task 12149). It needs them to answer "is this commit on main?"
+    for an unattributable already-done block, and "does main's tree hold this
+    path?" for a post-merge verify failure."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('command', [
+        'git merge-base --is-ancestor 2d4d70982ac3 main',
+        'git ls-tree -r --name-only main -- fused-memory/tests/test_plan_cap_alarm.py',
+    ])
+    async def test_the_envelope_admits_the_read(self, tmp_path, command):
+        kwargs = await _capture_investigation_call(tmp_path, _TaskDocScheduler())
+
+        assert _admitted(command, kwargs), (
+            f'the envelope denies {command!r}; allowed_tools={kwargs["allowed_tools"]}'
+        )
+
+
 @pytest.fixture
 def landlock_backend():
     """Prefer landlock for one test, restoring the process-global backend and refusal dedup after."""
