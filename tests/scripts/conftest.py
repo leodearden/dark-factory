@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 
 if TYPE_CHECKING:
     from collections.abc import Callable

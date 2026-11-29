@@ -31,7 +31,7 @@ LogSink = Callable[[str], None]
 # tests/scripts/test_watchdog_state.py. CLOCK_SOURCE names the writer
 # tier deploy_clock_change_report attributes, not this file.
 CLOCK_SOURCE = "orchestrator-watchdog.py"
-PYTEST_SESSION_TOKEN_ENV = "DF_PYTEST_SESSION_TOKEN"
+PYTEST_SESSION_TOKEN_ENV = "DF_PYTEST_SESSION_ID"
 
 
 def atomic_write_json(path: str, payload: dict, log: LogSink) -> bool:
