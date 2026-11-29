@@ -22,6 +22,7 @@ from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockSto
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
+from orchestrator.strict_event_reads import EventReadError
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
 HOUR = 3600.0
@@ -113,6 +114,7 @@ def _rig(
     tasks: list[dict[str, Any]] | None = None,
     wall: list[datetime] | None = None,
     run_id: str = 'run-first-eligible',
+    events_db: str | None = 'runs.db',
 ) -> _Rig:
     config = OrchestratorConfig(
         project_root=tmp_path,
@@ -130,7 +132,7 @@ def _rig(
     failing_task_reads = [0]
     scheduler = Scheduler(
         config,
-        event_store=EventStore(tmp_path / 'runs.db', run_id=run_id),
+        event_store=None if events_db is None else EventStore(tmp_path / events_db, run_id=run_id),
         time_source=lambda: mono[0],
         wall_time_source=lambda: wall[0],
         override_store=OverrideStore(tmp_path / 'scheduler_overrides.db'),
@@ -422,7 +424,8 @@ async def test_a_stamping_tick_writes_nothing_to_the_task_store(tmp_path: Path) 
     assert await rig.tick() is None
 
     assert rig.anchor('N3') == stamped_at
-    assert len(rig.status_reads()) <= 1
+    assert rig.status_reads() == [['X']]
+    assert rig.anchor('X') is None
     assert rig.write_tools() == set()
 
 
@@ -477,7 +480,7 @@ def _seeded(rig: _Rig) -> dict[str, datetime | None]:
 def _expected_seed(tmp_path: Path) -> dict[str, datetime | None]:
     return {
         'C': T_ANCHOR, 'D1': _d1_task_started(tmp_path), 'D2': T_UPDATED,
-        'B': T_BLOCKED, 'F': None, 'P': None,
+        'B': None, 'F': None, 'P': None,
     }
 
 
@@ -495,7 +498,7 @@ async def test_the_seed_stamps_candidates_and_dispatched_tasks_from_their_eviden
         r.getMessage() for r in caplog.records
         if r.name == 'orchestrator.scheduler' and 'first_eligible seed' in r.getMessage()
     ]
-    for count in ('eligibility_anchor=1', 'dispatch_event=1', 'updated_at=2'):
+    for count in ('eligibility_anchor=1', 'dispatch_event=1', 'updated_at=1'):
         assert count in line
 
 
@@ -547,6 +550,39 @@ async def test_a_failed_task_read_seeds_nothing_and_a_later_start_seeds(
     assert _seeded(rig) == _expected_seed(tmp_path)
 
 
+@pytest.mark.asyncio
+async def test_without_an_event_store_the_seed_raises_and_a_later_start_seeds(
+    tmp_path: Path,
+) -> None:
+    tasks = _seed_scene(tmp_path)
+    rig = _rig(tmp_path, tasks=tasks, events_db=None)
+
+    with pytest.raises(RuntimeError, match='no event store'):
+        await rig.scheduler.seed_first_eligible()
+
+    assert _seeded(rig) == dict.fromkeys(('C', 'D1', 'D2', 'B', 'F', 'P'))
+    restarted = _rig(tmp_path, tasks=tasks, run_id='run-restarted')
+    await restarted.scheduler.seed_first_eligible()
+    assert _seeded(restarted) == _expected_seed(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_dispatch_history_seeds_nothing_and_a_later_start_seeds(
+    tmp_path: Path,
+) -> None:
+    tasks = _seed_scene(tmp_path)
+    (tmp_path / 'not-a-db').mkdir()
+    rig = _rig(tmp_path, tasks=tasks, events_db='not-a-db')
+
+    with pytest.raises(EventReadError, match='dispatch history'):
+        await rig.scheduler.seed_first_eligible()
+
+    assert _seeded(rig) == dict.fromkeys(('C', 'D1', 'D2', 'B', 'F', 'P'))
+    restarted = _rig(tmp_path, tasks=tasks, run_id='run-restarted')
+    await restarted.scheduler.seed_first_eligible()
+    assert _seeded(restarted) == _expected_seed(tmp_path)
+
+
 async def _unseeded_run(tmp_path: Path) -> tuple[_Rig, list[datetime], datetime]:
     """A run whose seed failed: start-up 2d re-pends D1, and the first tick dispatches C."""
     tasks = _seed_scene(tmp_path)
@@ -574,7 +610,7 @@ async def test_a_candidate_dispatched_while_unseeded_keeps_its_anchor_through_th
 
     assert rebuilt.anchor('C') == T_ANCHOR
     assert rebuilt.anchor('D2') == T_UPDATED
-    assert rebuilt.anchor('B') == T_BLOCKED
+    assert rebuilt.anchor('B') is None
 
 
 @pytest.mark.asyncio

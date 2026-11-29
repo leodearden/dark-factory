@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -11,9 +13,11 @@ import pytest
 from orchestrator.eligibility_clock import SeededStamp, SeedSource
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.first_eligible_seed import first_dispatches, seed_stamps
+from orchestrator.strict_event_reads import EventReadError
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
-DISPATCHED = ('in-progress', 'review', 'merge-deferred', 'blocked')
+DISPATCH_PROVEN = ('in-progress', 'review', 'merge-deferred')
+DISPATCHED = (*DISPATCH_PROVEN, 'blocked')
 
 
 def _at(hours: float) -> datetime:
@@ -80,7 +84,7 @@ class TestSeedStamps:
 
         assert stamps == {'D': SeededStamp(_at(-5), SeedSource.DISPATCH_EVENT)}
 
-    @pytest.mark.parametrize('status', DISPATCHED)
+    @pytest.mark.parametrize('status', DISPATCH_PROVEN)
     @pytest.mark.parametrize(('updated_at', 'expected'), [
         ('2026-10-01T04:00:00Z', datetime(2026, 10, 1, 4, tzinfo=UTC)),
         (
@@ -96,6 +100,11 @@ class TestSeedStamps:
 
         assert stamps == {'D': SeededStamp(expected, SeedSource.UPDATED_AT)}
         assert stamps['D'].at.tzinfo is not None
+
+    def test_a_blocked_task_without_events_is_not_stamped_from_updated_at(self) -> None:
+        stamps = seed_stamps({}, [_task('B', 'blocked', updatedAt=_at(-1).isoformat())], {})
+
+        assert stamps == {}
 
     @pytest.mark.parametrize('extra', [{}, {'updatedAt': 'yesterday'}, {'updatedAt': 7}])
     def test_a_dispatched_task_with_no_usable_evidence_is_not_stamped(
@@ -143,7 +152,7 @@ class TestFirstDispatches:
         later = _event_store(tmp_path, 'run-2')
         later.emit(EventType.lock_acquired, task_id='D')
 
-        answer = first_dispatches(later)
+        answer = first_dispatches(later.db_path)
 
         assert answer == {'D': _first_timestamp(later, EventType.task_started, 'D')}
 
@@ -154,7 +163,7 @@ class TestFirstDispatches:
         store.emit(EventType.lock_acquired, task_id='D')
         store.emit(EventType.task_started, task_id='D')
 
-        answer = first_dispatches(store)
+        answer = first_dispatches(store.db_path)
 
         assert answer == {'D': _first_timestamp(store, EventType.lock_acquired, 'D')}
 
@@ -165,7 +174,7 @@ class TestFirstDispatches:
         store.emit(EventType.lock_acquired, task_id='D')
         store.emit(EventType.task_started, task_id='E')
 
-        assert first_dispatches(store) == {
+        assert first_dispatches(store.db_path) == {
             'D': _first_timestamp(store, EventType.task_started, 'D'),
             'E': _first_timestamp(store, EventType.lock_acquired, 'E'),
         }
@@ -174,10 +183,27 @@ class TestFirstDispatches:
         store = _event_store(tmp_path, 'run-1')
         store.emit(EventType.task_started, task_id='OTHER')
 
-        answer = first_dispatches(store)
+        answer = first_dispatches(store.db_path)
 
         assert 'D' not in answer
         assert answer.keys() == {'OTHER'}
 
-    def test_no_event_store_answers_nothing(self) -> None:
-        assert first_dispatches(None) == {}
+    def test_a_store_with_no_dispatch_events_answers_nothing(self, tmp_path: Path) -> None:
+        store = _event_store(tmp_path, 'run-1')
+
+        assert first_dispatches(store.db_path) == {}
+
+    def test_a_missing_store_raises(self, tmp_path: Path) -> None:
+        missing = tmp_path / 'runs.db'
+
+        with pytest.raises(EventReadError, match='dispatch history'):
+            first_dispatches(missing)
+        assert not missing.exists()
+
+    def test_a_store_without_an_events_table_raises(self, tmp_path: Path) -> None:
+        schema_less = tmp_path / 'runs.db'
+        with closing(sqlite3.connect(schema_less)) as conn:
+            conn.execute('CREATE TABLE unrelated (x INTEGER)')
+
+        with pytest.raises(EventReadError, match='dispatch history'):
+            first_dispatches(schema_less)

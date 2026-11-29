@@ -36,9 +36,10 @@ the active fetch: one `get_statuses` read per tick, never on absence alone.
   Candidates are seeded from their watchdog anchor, or from their first
   dispatch when a re-pended task's is older. In-progress, review,
   merge-deferred and blocked tasks are seeded from their first `lock_acquired`
-  or `task_started` event, whichever is earlier, across runs, else from
-  `updatedAt`. Seeded rows carry `seeded_from`, and one INFO line logs the
-  count per source. A failed seed fails the step (an L1). Ticks of that run
+  or `task_started` event, whichever is earlier, across runs; failing that,
+  all but blocked ones from `updatedAt`. Seeded rows carry `seeded_from`, and
+  one INFO line logs the count per source. A failed seed, including an absent
+  or unreadable dispatch history, fails the step (an L1). Ticks of that run
   still stamp, and the next start's seed moves any such stamp earlier where
   older evidence exists, never later
   (`orchestrator/src/orchestrator/eligibility_clock.py::EligibilityClock.seed`).

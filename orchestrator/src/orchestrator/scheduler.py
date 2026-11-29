@@ -9900,17 +9900,19 @@ class Scheduler:
 
         The planning rules live in first_eligible_seed.py
         (plans/priority-at-later-gates-prd.md §6.2).  A raise, from the task
-        read or the store, leaves the project unseeded.  Ticks of that run
-        still stamp, and the next start's seed moves those stamps earlier
-        where older evidence exists
-        (eligibility_clock.py::EligibilityClock.seed).
+        read, the dispatch history (absent, or unreadable) or the store,
+        leaves the project unseeded.  Ticks of that run still stamp, and the
+        next start's seed moves those stamps earlier where older evidence
+        exists (eligibility_clock.py::EligibilityClock.seed).
         """
         if self._eligibility.first_eligible_seeded:
             return
+        if self.event_store is None:
+            raise RuntimeError('first_eligible seed: no event store holds the dispatch history; nothing seeded')
         tasks = await self.get_tasks(statuses=ACTIVE_TASK_STATUSES, distinguish_failure=True)
         if tasks is None:
             raise RuntimeError('first_eligible seed: the active task read failed; nothing seeded')
-        dispatches = await asyncio.to_thread(first_dispatches, self.event_store)
+        dispatches = await asyncio.to_thread(first_dispatches, self.event_store.db_path)
         stamps = seed_stamps(self._eligibility.anchors(), tasks, dispatches)
         counts = self._eligibility.seed(stamps, now=self._wall_now())
         logger.info(
