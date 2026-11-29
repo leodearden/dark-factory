@@ -64,7 +64,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.project_layout import markup_guard_journal_dir
+from shared.project_layout import MARKUP_GUARD_JOURNAL_RELPATH, markup_guard_journal_dir
 
 from orchestrator.mcp import markup_sink
 
@@ -72,8 +72,8 @@ logger = logging.getLogger(__name__)
 
 #: The journal directory relative to project_root, for operator prose such as
 #: the storm escalation's ``attribution_source``. The location's owner is
-#: ``shared/src/shared/project_layout.py::markup_guard_journal_dir``.
-MARKUP_JOURNAL_DIRNAME = markup_guard_journal_dir('').as_posix()
+#: ``shared/src/shared/project_layout.py::MARKUP_GUARD_JOURNAL_RELPATH``.
+MARKUP_JOURNAL_DIRNAME = MARKUP_GUARD_JOURNAL_RELPATH
 
 #: The opening angle bracket and the JSON unicode escape it is written as.
 #:

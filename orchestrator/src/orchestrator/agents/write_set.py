@@ -371,7 +371,8 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     ``_add_path`` skips any other path (landlock_exec.py). Both merely warn and
     drop the grant. The agent cannot create these dirs from inside either,
     because their parents ``~/.claude``, ``~/.cache`` and the main checkout's
-    ``data/`` (for ``markup_guard_journal``) are read-only under both backends. So the orchestrator materializes them OUTSIDE the sandbox,
+    ``data/`` (for ``markup_guard_journal``) are read-only under both
+    backends. So the orchestrator materializes them OUTSIDE the sandbox,
     once, before dispatch. Kept SEPARATE from the pure derivation but
     co-located with the single-source ``WriteSet`` (PRD D11).
 
