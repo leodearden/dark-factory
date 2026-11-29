@@ -1,19 +1,24 @@
 """Tests for orchestrator.warm_base_promote: the promote-by-need policy (task 6696 ruling 2)."""
 
 import subprocess
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
 from _git_fixtures import seed_repo
 
 from orchestrator.warm_base_promote import (
+    MERGE_VERIFY_BUILT_AT_REF,
     BaseLag,
     PromoteDecision,
     PromotePolicy,
     PromoteReason,
     decide_promote,
     measure_base_lag,
+    pin_built_commit,
+    promote_if_due,
     read_base_stamp,
+    unpin_built_commit,
 )
 
 _STAMP = 'a' * 40
@@ -192,3 +197,110 @@ class TestMeasureBaseLag:
         )
         assert lag.landings_behind is None
         assert lag.build_inputs_changed is None
+
+
+def _pinned(repo: Path) -> str | None:
+    out = subprocess.run(
+        ['git', 'rev-parse', '--verify', '-q', MERGE_VERIFY_BUILT_AT_REF],
+        cwd=repo, capture_output=True, text=True,
+    )
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+@pytest.mark.asyncio
+class TestBuiltAtPin:
+    async def test_pin_writes_the_ref(self, side_branched_repo: tuple[Path, dict[str, str]]) -> None:
+        repo, shas = side_branched_repo
+        assert await pin_built_commit(repo, shas['S']) is True
+        assert _pinned(repo) == shas['S']
+
+    async def test_unpin_deletes_the_ref(self, side_branched_repo: tuple[Path, dict[str, str]]) -> None:
+        repo, shas = side_branched_repo
+        await pin_built_commit(repo, shas['S'])
+        assert await unpin_built_commit(repo) is True
+        assert _pinned(repo) is None
+
+    async def test_unpin_of_an_absent_ref_succeeds(
+        self, side_branched_repo: tuple[Path, dict[str, str]],
+    ) -> None:
+        repo, _shas = side_branched_repo
+        assert await unpin_built_commit(repo) is True
+        assert _pinned(repo) is None
+
+    async def test_pin_refuses_a_non_commit(self, side_branched_repo: tuple[Path, dict[str, str]]) -> None:
+        repo, _shas = side_branched_repo
+        assert await pin_built_commit(repo, '0' * 40) is False
+        assert _pinned(repo) is None
+
+
+class _RecordingRefresh:
+    """A refresh that records the pin the project script would read at each call."""
+
+    def __init__(self, repo: Path) -> None:
+        self._repo = repo
+        self.pins_seen: list[str | None] = []
+
+    async def __call__(self) -> bool:
+        self.pins_seen.append(_pinned(self._repo))
+        return True
+
+
+async def _promote(
+    repo: Path, base_target: Path, built_commit: str, refresh: Callable[[], Awaitable[bool]],
+) -> PromoteDecision:
+    return await promote_if_due(
+        repo, base_target=base_target, built_commit=built_commit,
+        main_ref='refs/heads/main', policy=_policy(50), refresh=refresh,
+    )
+
+
+def _offered_build_changing_cargo_lock(repo: Path) -> str:
+    _git(repo, 'checkout', '-q', '-b', 'offered')
+    sha = _commit(repo, 'Cargo.lock', 'lock v2\n')
+    _git(repo, 'checkout', '-q', 'main')
+    return sha
+
+
+@pytest.mark.asyncio
+class TestPromoteIfDue:
+    async def test_no_stamp_on_disk_pins_and_promotes(
+        self, tmp_path: Path, side_branched_repo: tuple[Path, dict[str, str]],
+    ) -> None:
+        repo, shas = side_branched_repo
+        refresh = _RecordingRefresh(repo)
+        decision = await _promote(repo, tmp_path / 'no-base' / 'target', shas['D'], refresh)
+        assert decision.reason is PromoteReason.STAMP_UNREADABLE
+        assert refresh.pins_seen == [shas['D']]
+
+    async def test_a_stamp_within_the_lag_pins_without_promoting(
+        self, tmp_path: Path, side_branched_repo: tuple[Path, dict[str, str]],
+    ) -> None:
+        repo, shas = side_branched_repo
+        base_target = _gen_dir_base(tmp_path / 'base', stamp_text=f"{shas['C']}\n")
+        refresh = _RecordingRefresh(repo)
+        decision = await _promote(repo, base_target, shas['D'], refresh)
+        assert decision.reason is PromoteReason.WITHIN_LAG
+        assert decision.lag == BaseLag(stamp=shas['C'], landings_behind=1, build_inputs_changed=False)
+        assert refresh.pins_seen == []
+        assert _pinned(repo) == shas['D']
+
+    async def test_a_changed_cargo_lock_promotes_at_once(
+        self, tmp_path: Path, side_branched_repo: tuple[Path, dict[str, str]],
+    ) -> None:
+        repo, shas = side_branched_repo
+        base_target = _gen_dir_base(tmp_path / 'base', stamp_text=f"{shas['C']}\n")
+        offered = _offered_build_changing_cargo_lock(repo)
+        refresh = _RecordingRefresh(repo)
+        decision = await _promote(repo, base_target, offered, refresh)
+        assert decision.reason is PromoteReason.BUILD_INPUTS_CHANGED
+        assert refresh.pins_seen == [offered]
+
+    async def test_a_rejected_pin_never_promotes(
+        self, tmp_path: Path, side_branched_repo: tuple[Path, dict[str, str]],
+    ) -> None:
+        repo, _shas = side_branched_repo
+        refresh = _RecordingRefresh(repo)
+        decision = await _promote(repo, tmp_path / 'no-base' / 'target', '0' * 40, refresh)
+        assert decision == PromoteDecision(PromoteReason.PIN_FAILED, None)
+        assert refresh.pins_seen == []
+        assert _pinned(repo) is None
