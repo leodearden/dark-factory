@@ -702,15 +702,14 @@ class TestDeepChainPlacementBuild:
     async def test_a_firing_build_stamps_its_wall_clock_cost(
         self, git_repo: Path, monkeypatch,
     ):
-        """``build_ms`` is stamped so the per-round DISPATCH STALL is measurable.
+        """``build_ms`` is stamped so the build's cost is measurable apart from the verify.
 
-        The build is awaited INLINE on ``_verifier_loop``'s dispatch path, so
-        for its whole duration no head can be finalized or landed and nothing
-        else can dispatch.  ``merge_deep.chain_build_timeout_secs`` bounds that stall but
-        does not remove it, and the PRD's whole justification is throughput —
-        so the cost has to reach telemetry (as ``chain_build_ms``) before ζ
-        raises the cap.  Stamped by the CALLER, not by ``build_chain``, so it
-        covers lane acquisition and the timeout wrapper too.
+        The build runs inside the dispatched item's verify task (task 7824),
+        on that verify's host lease, before the tip verify starts, and the
+        PRD's whole justification is throughput — so the cost has to reach
+        telemetry (as ``chain_build_ms``) rather than be read as verify time.
+        Stamped by the CALLER, not by ``build_chain``, so it covers lane
+        acquisition and the timeout wrapper too.
         """
         git_ops, worker, item, _head, _cfg = await self._fixture(
             git_repo, chain_cap=6,
@@ -2361,10 +2360,10 @@ class TestDeepDispatchRoundsIntegration:
             'head=False, deep(6)=True, shallower(3)=True, off(adjacent)=False'
         )
         # The nullable companion must agree with the SAME classifier, event for
-        # event: `chain_build_ms` is the per-round DISPATCH STALL, so a
-        # non-None on a round that chained nothing would attribute a build cost
-        # to a build that never happened, and a None on a deep round would hide
-        # the stall η1 reads it for.  Asserted against `verdicts` rather than
+        # event: `chain_build_ms` is the round's build time, so a non-None on
+        # a round that chained nothing would attribute a build cost to a build
+        # that never happened, and a None on a deep round would hide the cost
+        # η1 reads it for.  Asserted against `verdicts` rather than
         # re-derived, so the two fields cannot drift apart.
         stalls = [e['data']['chain_build_ms'] for e in events]
         assert [v is not None for v in stalls] == verdicts, (

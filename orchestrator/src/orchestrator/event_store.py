@@ -223,18 +223,16 @@ class EventType(StrEnum):
     #                genuine "absent" state here and 0 would be a lie rather
     #                than an absence (whereas every verify exercises at least
     #                one item, so chain_items has no absent state at all).
-    #                WHY IT EXISTS: the chain build is awaited INLINE on the
-    #                merge worker's dispatch path, so for its whole duration
-    #                _verifier_loop cannot run FINALIZE-HEAD -- an
-    #                already-green head verify can neither finalize nor land,
-    #                and nothing else can dispatch.  That is a per-round
-    #                DISPATCH STALL, not verify time, and the PRD's whole
-    #                justification for deep merge-ahead is throughput, so the
-    #                cost must be measurable before ζ raises the cap.  η1 reads
-    #                it alongside drain-time for exactly that attribution.
-    #                Measured by _deep_chain_placement, not by build_chain, so
-    #                it covers the FULL stall: lane acquisition, the sequential
-    #                merges, and the asyncio.timeout wrapper's overhead.
+    #                WHY IT EXISTS: the chain is built inside the dispatched
+    #                item's verify task (task 7824), on that verify's host
+    #                lease, before its tip verify starts.  That is BUILD time,
+    #                not verify time, and the PRD's whole justification for
+    #                deep merge-ahead is throughput, so the cost must be
+    #                measurable on its own; η1 reads it alongside drain-time
+    #                for exactly that attribution.  Measured by
+    #                _build_deep_chain, not by build_chain, so it covers the
+    #                whole build: lane acquisition, the sequential merges, and
+    #                the asyncio.timeout wrapper's overhead.
     # PLUS three always-present, nullable keys (task 5651): plan_hash,
     # cache_mode and units, defined by
     # orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields.

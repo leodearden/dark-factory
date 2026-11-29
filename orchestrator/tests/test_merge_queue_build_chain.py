@@ -1984,7 +1984,7 @@ def _merge_lane_messages(caplog: pytest.LogCaptureFixture, prefix: str) -> list[
 class TestBuildChainPhaseVisibility:
     """Which phase a deadline cut short, and what each phase of a build cost.
 
-    ``_deep_chain_placement``'s timeout surfaces as a bare ``TimeoutError``
+    ``_build_deep_chain``'s timeout surfaces as a bare ``TimeoutError``
     one frame up, which cannot see whether the lane acquisition (seed) or
     the merge loop was running, so ``build_chain`` says so itself.
     """

@@ -1756,11 +1756,11 @@ class TestDispatchChainItems:
         assert data['chain_build_ms'] is None
 
     async def test_explicit_chain_build_ms_is_emitted_verbatim(self):
-        """The per-round DISPATCH STALL reaches telemetry alongside chain_items.
+        """The chain's build time reaches telemetry alongside chain_items.
 
         Non-None implies a chain was built, so it always rides with
-        ``chain_items >= 2``; η1 reads the pair against drain-time so a
-        dispatch stall cannot be misattributed to verify time.
+        ``chain_items >= 2``; η1 reads the pair against drain-time so build
+        time inside the verify task cannot be misattributed to verify time.
         """
         from orchestrator.event_store import EventType
 

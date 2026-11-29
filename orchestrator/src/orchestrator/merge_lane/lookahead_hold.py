@@ -1,8 +1,10 @@
 """The merger waits here, before its look-ahead pop, for the verifier to dispatch the item it just queued.
 
-The decision is what the item's successors stack on, as its dispatch left it
-(its chain tip when it chained), or None. The contract is
-``plans/deep-merge-ahead-prd.md`` (dispatch contract).
+The decision is what the item's successors stack on (its chain tip when it
+chained), or None. It is published at dispatch or, for a dispatch that
+reserved a chain, by its verify task once the build returns and its chain
+and tested tree are on the entry; if that task ends first, the decision is
+None. The contract is ``plans/deep-merge-ahead-prd.md`` (dispatch contract).
 """
 from __future__ import annotations
 

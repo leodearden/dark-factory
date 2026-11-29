@@ -1944,8 +1944,10 @@ async def build_chain(
     than reached for).
 
     **Sole caller: γ (task 3185).**
-    :meth:`SpeculativeMergeWorker._deep_chain_placement` — the slot-2 deep
-    gate — is the only thing that calls this, and it bounds the call the way
+    :meth:`SpeculativeMergeWorker._build_planned_chain`, reached from the
+    dispatched item's verify task (``InflightVerifyRun._build_planned_chain``,
+    task 7824) for a chain :meth:`SpeculativeMergeWorker._deep_chain_placement`
+    planned, is the only thing that calls this, and it bounds the call the way
     the caller-cost note below requires: one ``asyncio.timeout``
     (``MergeDeepConfig.chain_build_timeout_secs``) wrapped around the whole invocation,
     with a timeout, an unexpected exception, an unavailable lane and a
@@ -1972,7 +1974,7 @@ async def build_chain(
     See the module section comment above for the three invariants (purity,
     one-worktree and base) this function exists to uphold.
 
-    **Caller cost — γ must bound this.**  One call blocks on one lane
+    **Caller cost — the caller must bound this.**  One call blocks on one lane
     acquisition (for a local verify a warm lane's ``git reset --hard``,
     ``git clean -xfd`` and CoW seed; for a remote one a ``git worktree add``)
     plus up to *depth* sequential real ``git merge`` subprocesses, plus one
@@ -1991,17 +1993,9 @@ async def build_chain(
     names the phase.  Every build that reaches the merge loop logs
     ``elapsed_ms``, ``acquire_ms`` and ``merge_ms`` on its one-line summary.
 
-    γ took the SECOND option (``_deep_chain_placement`` wraps this in
-    ``asyncio.timeout(chain_build_timeout_secs)``), which BOUNDS the dispatch
-    stall but does not remove it: the build is still awaited inline, so for its
-    duration ``_verifier_loop`` cannot run FINALIZE-HEAD.  The residual stall is
-    therefore MEASURED rather than assumed — ``_deep_chain_placement`` stamps
-    the caller-side wall clock onto ``ChainResult.build_ms`` (covering the lane
-    acquisition and the timeout wrapper as well as this body) and γ emits it as
-    ``chain_build_ms`` on the merge_verify event, where η1 reads it alongside
-    drain-time.  The first option — build off the dispatch path, consume on a
-    later round — remains open to a later leaf if that measurement says the
-    stall matters.
+    Task 7824 took both options: a deadline, and off the dispatch path, with
+    the chain decided and its links reserved at dispatch and built inside the
+    dispatched item's verify task, so ``_verifier_loop`` stays live.
 
     Args:
         git_ops: Live :class:`~orchestrator.git_ops.GitOps` instance.
@@ -2016,7 +2010,7 @@ async def build_chain(
         cap: Hard ceiling on the links: the depth *d* that
             :func:`~orchestrator.merge_lane.chain_policy.choose_depth` chose
             via :meth:`SpeculativeMergeWorker._deep_chain_placement`, minus
-            one.  ``chain_cap`` bounds nothing here; it is only the kill
+            one (the plan's ``depth - 1``).  ``chain_cap`` bounds nothing here; it is only the kill
             switch, read before this call.  Keyword-only, so a call site can
             never transpose it with *target_depth*.
         target_depth: How deep this round actually wants to go.
@@ -7566,9 +7560,8 @@ class SpeculativeMergeWorker:
         # default sits above reify's measured whole-process p99 (seeds, n=401
         # over 2026-10-15..30: p99 899 s, last 7 d 1003 s, week 44 1168 s, max
         # 1272 s; plus <=28 s reset/clean, <=30 s lock wait, ~0.5 s per merge).
-        # The build blocks _verifier_loop for its whole duration, so this is
-        # also the worst-case stall on finalising a green head. A cancel during
-        # acquisition gives the lane back: see build_chain's Caller-cost note.
+        # A cancel during acquisition gives the lane back: see build_chain's
+        # Caller-cost note.
         chain_build_timeout_secs = item.request.config.merge_deep.chain_build_timeout_secs
         _build_t0 = self._clock.monotonic()
         try:
@@ -7633,23 +7626,12 @@ class SpeculativeMergeWorker:
         # NON-EMPTY: this result HOLDS its lane, and release is now the
         # CALLER's obligation, exactly once, on every exit.
         #
-        # DISPATCH-STALL COST (amend, reviewer_comprehensive performance): this
-        # build was awaited INLINE on `_verifier_loop`'s dispatch path, so for
-        # its whole duration the loop could not run FINALIZE-HEAD -- an
-        # already-green slot-1 head verify could not be finalized or landed, and
-        # no other item could dispatch. `merge_deep.chain_build_timeout_secs` BOUNDS that
-        # stall but does not remove it, and since the PRD's whole justification
-        # is throughput the cost has to be MEASURABLE before ζ raises the cap.
-        # So stamp the wall clock onto the result and emit it as
-        # `chain_build_ms` on the same merge_verify event that carries
-        # `chain_items`, where η1 reads it alongside drain-time: a per-round
-        # dispatch stall must never be mistaken for verify time.
-        #
-        # Measured out HERE rather than inside build_chain on purpose -- this
-        # span is the stall the dispatch loop actually pays (lane acquisition,
-        # the sequential merges, AND the timeout wrapper's own overhead),
-        # whereas build_chain's internal `elapsed_ms` log line covers only its
-        # own body.
+        # BUILD COST: the build's wall clock inside the verify task (task
+        # 7824), held on the verify's host lease. Measured here, caller-side,
+        # so it covers lane acquisition and the timeout wrapper as well as
+        # build_chain's body, and emitted as `chain_build_ms` on the
+        # merge_verify event beside `chain_items`, so build time is never read
+        # as verify time.
         result.build_ms = _elapsed_ms(_build_t0)
         return result
 
@@ -11636,7 +11618,9 @@ class SpeculativeMergeWorker:
         non-speculative one when it is then alone in the verify frontier,
         which the merger cannot know yet; PRD D5), so the look-ahead waits for
         every dispatch's decision while ``merge_deep.chain_cap`` (read live)
-        is on and a live verifier loop can decide."""
+        is on and a live verifier loop can decide. A dispatch that reserved a
+        chain decides only once its verify task has built it (task 7824; see
+        :meth:`_dispatch_deciding`)."""
         verifier = self._verifier_task
         return (
             item.request.config.merge_deep.chain_cap > 0
@@ -11645,8 +11629,9 @@ class SpeculativeMergeWorker:
         )
 
     async def _await_dispatch_decision(self, req: MergeRequest) -> str | None:
-        """What *req*'s successors stack on, as its dispatch left it, or None
-        when no dispatch decided (see :meth:`_dispatch_deciding`).
+        """What *req*'s successors stack on, as its dispatch (or, for a
+        dispatch that reserved a chain, its build) left it, or None when no
+        dispatch decided (see :meth:`_dispatch_deciding`).
 
         Races the verifier loop, so a verifier that dies undecided can never
         wedge the merger; ``stop()`` releases every hold.  Requests arriving
@@ -15592,7 +15577,13 @@ class SpeculativeMergeWorker:
         tip, else its own commit, which a dispatch-time re-merge replaced
         after the merger queued it. None on a raise, or when the entry built
         no commit. A :class:`NoHost` return decides nothing, since the item
-        dispatches again later."""
+        dispatches again later.
+
+        The decision is published here, at dispatch, unless the dispatch
+        reserved a chain (task 7824). Then its verify task publishes it once
+        the build returns and the chain and tested tree are on the entry
+        (``VerifyDispatcher._publish_build``); if that task ends first, the
+        decision is None."""
         rid = item.request.request_id
         try:
             dispatched = await self._verify_dispatch.dispatch(item)
