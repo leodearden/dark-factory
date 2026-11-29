@@ -1010,11 +1010,8 @@ def shape_performance(
 # parity verdict alone (``data/burndown.py::compute_parity_alarm``).
 _BURNDOWN_KEYS = tuple(census.SERIES_KEYS.values())
 
-# Read for a per-project block's newest counts only (task 8419). Never summed:
-# _carry_last_sum turns a None into a hole, so an aggregate held would read
-# "no holder minted" fleet-wide whenever one project lacks a holder. Never sent
-# as a series: no client reads one, and per-row values would cost the 90-day
-# payload about 160 KB (dashboard/src/dashboard/payload_budgets.json).
+# Served in a per-project block's newest counts only, never as a series and
+# never summed into the aggregate (budget: dashboard/src/dashboard/payload_budgets.json).
 _PROJECT_LATEST_ONLY_KEYS = ('held',)
 
 

@@ -207,7 +207,11 @@ def _is_followup_holder(row: Mapping[str, Any]) -> bool:
 
 
 def _followup_held(rows: Sequence[Mapping[str, Any]]) -> int | None:
-    """The pending *rows* depending on a follow-up holder; None when no row is a holder."""
+    """The pending *rows* depending on a follow-up holder; None when no row is a holder.
+
+    Pending only, where fused-memory/src/fused_memory/middleware/followup_hold.py::held_count
+    counts every active dependent.
+    """
     holders = {str(row['id']) for row in rows if _is_followup_holder(row)}
     if not holders:
         return None

@@ -48,6 +48,7 @@ from types import MappingProxyType
 from typing import Any, Generic, TypeVar
 
 import httpx
+from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.process_identity import Liveness
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
@@ -176,7 +177,7 @@ ROW_READ_FIELDS: tuple[str, ...] = (
     *(f'metadata.{key}' for key in (
         'files', 'train', 'external_deps', 'deferral', 'infra_hold',
         'task_kind', 'always_escalates', 'milestone', 'milestone_deps_satisfied_at',
-        'pending_since', 'pending_since_backfilled', 'source', 'followup_holder',
+        'pending_since', 'pending_since_backfilled', 'source', FOLLOWUP_HOLDER_METADATA_KEY,
         *LINEAGE_METADATA_KEYS,
     )),
 )
