@@ -43,7 +43,6 @@ _NOT_YET_MIGRATED = frozenset({
     'test_merge_queue_invariant_integration_gate.py',
     'test_merge_queue_multihost_wiring.py',
     'test_merge_queue_two_layer_integration.py',
-    'test_reconcile_done_step_commits.py',
     'test_reopen_sticks_e2e.py',  # debt: task 11025
     'test_roles_ancestry_check.py',  # debt: task 11025
     'test_roles_staging_command.py',  # debt: task 11026
@@ -54,7 +53,6 @@ _NOT_YET_MIGRATED = frozenset({
     'test_verify_events_units.py',  # debt: task 11025
     'test_verify_scope_inversion_boundary.py',
     'test_workflow.py',
-    'test_workflow_truthful_commit_stamp.py',
 })
 
 
