@@ -106,6 +106,7 @@ from orchestrator.config import (  # noqa: E402
     OrchestratorConfig,
     ReviewConfig,
     SandboxConfig,
+    TaskMetaGcConfig,
 )
 from orchestrator.merge_lane import worker  # noqa: E402
 
@@ -1358,6 +1359,8 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # asyncio.sleep() argument instead of a MagicMock crash.
     config.warm_lane_gc_enabled = False
     config.warm_lane_gc_interval_secs = 600.0
+    # Disabled like warm-lane-gc; a real model so its interval is a float (task 3159).
+    config.task_meta_gc = TaskMetaGcConfig(enabled=False)
     # Gates both the deterministic recon sweep and the scheduled-deploy
     # settler, which share this interval.
     config.deterministic_recon_sweep_enabled = False
