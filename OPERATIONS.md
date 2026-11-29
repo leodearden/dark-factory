@@ -4027,6 +4027,20 @@ when `TIMEOUT` is below `graphiti.falkordb.expected_graph_timeout_ms` or
 under `graphiti.server_settings` (`ok`, `shortfalls`, `read_errors`). It never
 sets them.
 
+While running, fused-memory re-reads both settings and `INFO server` every
+`graphiti.falkordb.server_alarm.check_interval_seconds` (60 s) and files ONE
+escalation, never one per project, into the primary project's queue (L1,
+`risk_identified`, `blocking`) in three cases (task 7797). First, FalkorDB's
+uptime is shorter than fused-memory's: anchor `falkordb-restart`, one record
+per restart, keyed on `run_id`. The gate's recreate runs in `ExecStartPre`,
+before fused-memory starts, so a firing is a crash or a manual restart; the
+next step is `docker logs docker-falkordb-1 | grep -a 'crashed by signal'`.
+Second, a settings shortfall: anchor `falkordb-settings-shortfall`, once per
+distinct shortfall text. Third, reads failing for longer than
+`unreadable_alarm_after_seconds` (600 s; a restart's LOADING window answered
+errors for 165 s on 2026-10-30): anchor `falkordb-unreadable`. A transient
+failure or a LOADING window only logs a WARNING. It never sets anything.
+
 The unit's `ExecStartPre` (and `scripts/setup-host.sh`) runs
 `scripts/falkordb_aof_gate.py` instead of a bare compose-up, and the
 fused-memory parity checker reports a unit that does not as drift. A recreate
