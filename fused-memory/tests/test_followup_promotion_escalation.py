@@ -9,25 +9,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-from shared.project_layout import escalation_queue_dir
+from _submit_stack import pending_promotion_escalations
 
-from fused_memory.middleware import _folded_escalation
-from fused_memory.middleware.followup_promotion_escalation import (
-    ANCHOR_TASK_ID,
-    file_followup_promotion_failure,
-)
-
-pytestmark = pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION,
-    reason='escalation package unavailable (minimal env); the lost-alarm arm is fenced in test_folded_escalation.py',
-)
-
-
-def _pending(root: Path) -> list:
-    from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
-
-    return EscalationQueue(escalation_queue_dir(str(root))).get_by_task(ANCHOR_TASK_ID, status='pending')
+from fused_memory.middleware.followup_promotion_escalation import file_followup_promotion_failure
 
 
 def test_a_failure_files_one_blocking_record_in_the_projects_queue(tmp_path: Path) -> None:
@@ -35,7 +19,7 @@ def test_a_failure_files_one_blocking_record_in_the_projects_queue(tmp_path: Pat
         str(tmp_path), stage='promote_dependencies', task_id='42', error=RuntimeError('table locked'),
     )
 
-    [record] = _pending(tmp_path)
+    [record] = pending_promotion_escalations(str(tmp_path))
     assert filed == record.id
     assert record.severity == 'blocking'
     assert record.category == 'followup_promotion_failed'
@@ -52,13 +36,13 @@ def test_a_second_failure_folds_into_the_pending_record(tmp_path: Path) -> None:
     )
 
     assert second == first
-    assert len(_pending(tmp_path)) == 1
+    assert len(pending_promotion_escalations(str(tmp_path))) == 1
 
 
 def test_a_sweep_failure_names_no_single_task(tmp_path: Path) -> None:
     file_followup_promotion_failure(str(tmp_path), stage='repromote_sweep', task_id=None, error=RuntimeError('x'))
 
-    [record] = _pending(tmp_path)
+    [record] = pending_promotion_escalations(str(tmp_path))
     assert 'no single task' in record.detail
 
 

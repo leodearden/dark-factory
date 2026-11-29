@@ -13,6 +13,10 @@ Import the fixtures in the explicit re-export form so pytest registers them in t
 ``two_projects`` is two project roots on one shared stack, whose interceptor knows both, so a
 citation in one project can reach a task in the other.
 
+``pending_promotion_escalations(root)`` reads a project's pending follow-up promotion-failure
+escalations. It is a plain function, not a fixture: import it as ``from _submit_stack import
+pending_promotion_escalations``.
+
 ``curator_creates`` creates every curated candidate as filed; ``curator_script`` answers each one
 with the next scripted ``CuratorDecision`` (create when the script is empty) and never re-embeds.
 A test uses one of the two, never both.
@@ -36,11 +40,15 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _curator_helpers import ExhaustibleEmbedder, in_memory_corpus_curator
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
+from shared.project_layout import escalation_queue_dir
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate
+from fused_memory.middleware.followup_promotion_escalation import ANCHOR_TASK_ID
 from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -49,6 +57,10 @@ from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
+
+
+def pending_promotion_escalations(root: str) -> list[Escalation]:
+    return EscalationQueue(escalation_queue_dir(root)).get_by_task(ANCHOR_TASK_ID, status='pending')
 
 
 @pytest.fixture(autouse=True)

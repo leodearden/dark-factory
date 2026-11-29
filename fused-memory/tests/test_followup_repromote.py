@@ -17,16 +17,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from _submit_stack import Stack, TwoProjects
+from _submit_stack import Stack, TwoProjects, pending_promotion_escalations
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from _submit_stack import two_projects as two_projects
 from pydantic import ValidationError
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
-from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.schema import FollowupHoldConfig, FusedMemoryConfig
-from fused_memory.middleware import followup_promotion_escalation
 from fused_memory.middleware.followup_hold import (
     FollowupHolders,
     hold_at_create,
@@ -106,12 +104,6 @@ class _Project:
 
     async def events(self, event_type: EventType) -> list[dict[str, Any]]:
         return await self.stack.events(event_type)
-
-    def pending_escalations(self) -> list[Any]:
-        from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
-
-        queue = EscalationQueue(escalation_queue_dir(self.stack.root))
-        return queue.get_by_task(followup_promotion_escalation.ANCHOR_TASK_ID, status='pending')
 
 
 async def _project(stack: Stack) -> _Project:
@@ -224,7 +216,7 @@ async def test_a_failed_read_promotes_nothing_and_escalates(
     assert await home.sweep(unreadable) == ()
 
     await home.assert_held(held)
-    [escalation] = home.pending_escalations()
+    [escalation] = pending_promotion_escalations(home.stack.root)
     assert 'stage=repromote_sweep' in escalation.detail
 
 
