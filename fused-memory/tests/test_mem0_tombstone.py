@@ -38,6 +38,7 @@ from fused_memory.reconciliation.mem0_tombstone import (
     is_protected_mirror_record,
     record_mem0_deletion_tombstone,
     record_mem0_deletion_tombstones,
+    victim_from_record,
 )
 
 _LOGGER = 'fused_memory.reconciliation.mem0_tombstone'
@@ -825,6 +826,90 @@ class TestTheDeletingAgent:
         assert written == 3
         payloads = [json.loads(r.payload_json) for r in ledger.upsert_many.await_args.args[0]]
         assert [p['deleting_agent_id'] for p in payloads] == ['claude-interactive'] * 3
+
+
+class TestVictimFromRecord:
+    """`victim_from_record` maps a `get_memory_by_id` result onto the
+    writers' victim mapping (task 4861).
+
+    `get_memory_by_id` returns the RAW Qdrant payload as `metadata` and does
+    not lift `created_at` to the top level, so the helper reads it from
+    inside the payload.
+    """
+
+    _PAYLOAD = {**_VICTIM_METADATA, 'created_at': '2026-07-28T00:00:00+00:00'}
+
+    def test_created_at_is_read_from_inside_the_payload(self):
+        record = {'id': 'mem-victim-uuid', 'content': 'text', 'metadata': self._PAYLOAD}
+
+        assert victim_from_record('mem-victim-uuid', record) == {
+            'id': 'mem-victim-uuid',
+            'metadata': self._PAYLOAD,
+            'created_at': '2026-07-28T00:00:00+00:00',
+        }
+
+    def test_a_top_level_created_at_does_not_displace_the_payloads(self):
+        record = {
+            'id': 'mem-victim-uuid',
+            'content': 'text',
+            'metadata': self._PAYLOAD,
+            'created_at': '1999-01-01T00:00:00+00:00',
+        }
+
+        assert victim_from_record('mem-victim-uuid', record)['created_at'] == (
+            '2026-07-28T00:00:00+00:00'
+        )
+
+    def test_no_record_yields_an_id_only_victim(self):
+        assert victim_from_record('mem-victim-uuid', None) == {
+            'id': 'mem-victim-uuid',
+            'metadata': None,
+            'created_at': None,
+        }
+
+    @pytest.mark.parametrize(
+        'record',
+        [
+            'not a record',
+            ['metadata'],
+            {'id': 'mem-victim-uuid', 'metadata': 'not a payload'},
+            {'id': 'mem-victim-uuid', 'metadata': ['kind', 'cycle_summary']},
+        ],
+    )
+    def test_a_malformed_record_or_payload_yields_no_metadata(self, record):
+        victim = victim_from_record('mem-victim-uuid', record)
+
+        assert victim == {'id': 'mem-victim-uuid', 'metadata': None, 'created_at': None}
+
+    @pytest.mark.parametrize('created_at', [1722124800, None, ['2026-07-28'], {'at': 'x'}])
+    def test_a_non_string_created_at_yields_none(self, created_at):
+        payload = {**_VICTIM_METADATA, 'created_at': created_at}
+
+        victim = victim_from_record('mem-victim-uuid', {'metadata': payload})
+
+        assert victim['metadata'] == payload
+        assert victim['created_at'] is None
+
+    @pytest.mark.asyncio
+    async def test_the_batch_writer_accepts_it_end_to_end(self):
+        memory_service, ledger = _svc_with_ledger()
+        record = {'id': 'mem-victim-uuid', 'content': 'text', 'metadata': self._PAYLOAD}
+
+        written = await record_mem0_deletion_tombstones(
+            memory_service,
+            'dark_factory',
+            [victim_from_record('mem-victim-uuid', record)],
+            deleter='mcp_delete_memory',
+            deleting_run_id='run-deleter',
+            now=_NOW,
+        )
+
+        assert written == 1
+        row = ledger.upsert_many.await_args.args[0][0]
+        payload = json.loads(row.payload_json)
+        assert row.task_id == 'mem-victim-uuid'
+        assert payload['created_at'] == '2026-07-28T00:00:00+00:00'
+        assert payload['kind'] == 'cycle_summary'
 
 
 class TestSweepDeletionGuardReadsRealTombstones:
