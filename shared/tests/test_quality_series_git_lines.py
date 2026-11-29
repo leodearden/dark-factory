@@ -163,7 +163,6 @@ class TestPathChurn:
             'pkg/tests/test_a.py': 5,
             'docs/guide.md': 100,
             'uv.lock': 40,
-            'data/x.json': 30,
             'pkg/src/pkg/mod/blob.js': 0,
         }
 

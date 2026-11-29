@@ -22,6 +22,7 @@ __all__ = [
     'git_output',
     'landed_lines',
     'module_key',
+    'path_churn',
     'path_class',
 ]
 
@@ -153,9 +154,10 @@ def git_output(
     return result.stdout
 
 
-def _numstat(
+def path_churn(
     repo: str | os.PathLike[str], base_sha: str, sha: str, timeout_s: float
 ) -> list[tuple[str, int]]:
+    """One (path, added + deleted lines) row per path ``base_sha..sha`` changes; binary reads 0."""
     stdout = git_output(
         repo, ['diff', '--numstat', '--no-renames', '-z', base_sha, sha], timeout_s,
         objects=(base_sha, sha),
@@ -179,7 +181,7 @@ def landed_lines(
     """
     by_class: Counter[PathClass] = Counter()
     by_module: Counter[str] = Counter()
-    for path, lines in _numstat(repo, base_sha, sha, timeout_s):
+    for path, lines in path_churn(repo, base_sha, sha, timeout_s):
         if lines == 0:
             continue
         cls = path_class(path)
