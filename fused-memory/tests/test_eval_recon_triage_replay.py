@@ -532,6 +532,23 @@ class _RecordingStage:
         return self._result
 
 
+class _TranscriptWritingStage:
+    """A run_stage_via_cli stand-in that, like the CLI, leaves a session transcript in
+    the ask's config dir, then returns or raises."""
+
+    def __init__(self, *, raises: Exception | None = None) -> None:
+        self.config_dirs: list[Path] = []
+        self._raises = raises
+
+    async def __call__(self, **arguments: Any) -> StageResult:
+        config_dir = arguments['config_dir'].path
+        self.config_dirs.append(config_dir)
+        (config_dir / 'session.jsonl').write_text('{"turn": 1}\n')
+        if self._raises is not None:
+            raise self._raises
+        return StageResult(report=_reply(), success=True, model='sonnet')
+
+
 class TestTheStageCliAsker:
     def _asker(
         self, tmp_path: Path, stage: Callable[..., Awaitable[StageResult]], **extra: Any,
@@ -571,6 +588,19 @@ class TestTheStageCliAsker:
         first, second = stage.calls
         assert first['session_id'] != second['session_id']
         assert first['config_dir'].path != second['config_dir'].path
+
+    def test_an_asks_transcript_is_kept_once_it_ends(self, tmp_path: Path) -> None:
+        stage = _TranscriptWritingStage()
+        asyncio.run(self._asker(tmp_path, stage)(_p1_worklist(tmp_path)))
+        [config_dir] = stage.config_dirs
+        assert (config_dir / 'session.jsonl').read_text() == '{"turn": 1}\n'
+
+    def test_an_asks_transcript_is_kept_when_the_ask_raises(self, tmp_path: Path) -> None:
+        stage = _TranscriptWritingStage(raises=RuntimeError('CLI crashed'))
+        with pytest.raises(RuntimeError, match='CLI crashed'):
+            asyncio.run(self._asker(tmp_path, stage)(_p1_worklist(tmp_path)))
+        [config_dir] = stage.config_dirs
+        assert (config_dir / 'session.jsonl').read_text() == '{"turn": 1}\n'
 
     def test_a_failed_run_hands_back_its_error_and_cost(self, tmp_path: Path) -> None:
         stage = _RecordingStage(StageResult(cost_usd=0.1, error='CLI exited 1', model='sonnet'))
