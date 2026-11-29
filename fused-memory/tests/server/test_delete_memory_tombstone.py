@@ -126,6 +126,12 @@ async def _tombstone(ledger: ReconLedgerStore, memory_id: str) -> dict[str, Any]
     return None if row is None else json.loads(row.payload_json)
 
 
+async def _written_tombstone(ledger: ReconLedgerStore, memory_id: str) -> dict[str, Any]:
+    payload = await _tombstone(ledger, memory_id)
+    assert payload is not None, f'no tombstone was written for {memory_id}'
+    return payload
+
+
 def _tombstone_keys(envelope: dict[str, Any]) -> set[str]:
     return {key for key in envelope if key.startswith('tombstone')}
 
@@ -182,12 +188,10 @@ class TestAConfirmedDeleteLeavesATombstone:
 
         envelope = await _call_delete(svc, cascade=True)
 
-        target = await _tombstone(ledger, TARGET)
-        children = [await _tombstone(ledger, child) for child in (CHILD_1, CHILD_2)]
-        assert target is not None
+        target = await _written_tombstone(ledger, TARGET)
+        children = [await _written_tombstone(ledger, child) for child in (CHILD_1, CHILD_2)]
         assert target['kind'] == 'stage1_flag_marker'
         for child in children:
-            assert child is not None
             assert child['kind'] is None
             assert child['created_at'] is None
         for payload in (target, *children):
