@@ -12,7 +12,9 @@ who drops them:
   only once the task is done or cancelled (``drop_first_eligible``).
 
 The first-eligible table is seeded once per project (``seed``), from older
-evidence for tasks that predate it; a marker row makes that once-only.
+evidence for tasks that predate it; a marker row makes that once-only.  After
+the seed nothing moves a stamp; before it, only the seed does, and only
+earlier.
 
 Because candidacy already requires satisfied dependencies, the age measured
 from either stamp excludes any dependency wait before the task's first
@@ -184,7 +186,8 @@ class EligibilityClockStore:
         """Write the once-only marker and *stamps* in one transaction.
 
         The marker's primary key refuses a second seed, which rolls back
-        whole; a task that already has a stamp keeps it.
+        whole; a task that already has a stamp keeps it unless *stamps*
+        holds an earlier one, so no stamp ever moves later.
         """
         conn = self._connect()
         try:
@@ -196,8 +199,11 @@ class EligibilityClockStore:
                         (project_root, _stored_instant(seeded_at)),
                     )
                     conn.executemany(
-                        'INSERT OR IGNORE INTO first_eligible '
-                        '(project_root, task_id, at, seeded_from) VALUES (?, ?, ?, ?)',
+                        'INSERT INTO first_eligible '
+                        '(project_root, task_id, at, seeded_from) VALUES (?, ?, ?, ?) '
+                        'ON CONFLICT (project_root, task_id) DO UPDATE SET '
+                        'at = excluded.at, seeded_from = excluded.seeded_from '
+                        'WHERE julianday(excluded.at) < julianday(first_eligible.at)',
                         [
                             (project_root, task_id, _stored_instant(stamp.at),
                              stamp.source.value)
@@ -366,26 +372,28 @@ class EligibilityClock:
     def seed(
         self, stamps: Mapping[str, SeededStamp], *, now: datetime,
     ) -> dict[SeedSource, int]:
-        """Adopt *stamps* for tasks with no first-eligible stamp, once per project.
+        """Once per project, adopt each of *stamps* the task lacks or holds later.
 
-        Unlike ``observe``, a store fault propagates and nothing is adopted:
-        a swallowed fault would let the first tick stamp ``now`` durably
-        where the seed's older stamp belongs.  Returns the adopted count per
-        source.
+        A stamp observed before the seed (ticks of a run whose seed failed)
+        moves earlier when the evidence is older, never later, so the next
+        start's seed repairs a failed one.  Unlike ``observe``, a store
+        fault propagates and nothing is adopted, so the start-up step
+        reports FAILED and the marker stays unwritten.  Returns the adopted
+        count per source.
         """
         if self._seeded_at is not None:
             raise FirstEligibleAlreadySeeded(self._project_root, self._seeded_at)
         naive = sorted(tid for tid, stamp in stamps.items() if stamp.at.tzinfo is None)
         if naive:
             raise ValueError(f'first_eligible seed: naive stamp for task(s) {naive}')
-        new = {
+        adopted = {
             tid: stamp for tid, stamp in stamps.items()
-            if tid not in self._first_eligible
+            if (held := self._first_eligible.get(tid)) is None or stamp.at < held
         }
         if self._store is not None:
-            self._store.seed_first_eligible(self._project_root, new, seeded_at=now)
+            self._store.seed_first_eligible(self._project_root, adopted, seeded_at=now)
         counts = dict.fromkeys(SeedSource, 0)
-        for tid, stamp in new.items():
+        for tid, stamp in adopted.items():
             self._first_eligible[tid] = stamp.at
             counts[stamp.source] += 1
         self._seeded_at = now
