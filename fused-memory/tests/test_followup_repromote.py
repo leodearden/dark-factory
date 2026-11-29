@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import pathlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -27,8 +26,10 @@ from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from fused_memory.config.schema import FollowupHoldConfig, FusedMemoryConfig
 from fused_memory.middleware.followup_hold import (
     FollowupHolders,
+    PromotionDeferral,
     hold_at_create,
-    run_repromote_sweep_loop,
+    register_promotion_guard,
+    unregister_promotion_guard,
 )
 from fused_memory.models.reconciliation import EventType
 from fused_memory.server import main as server_main
@@ -195,79 +196,118 @@ async def test_a_second_sweep_promotes_nothing_and_journals_nothing(stack: Stack
     assert await project.events(EventType.followup_promoted) == journaled
 
 
+class _FailingReads:
+    """The shared backend's ``get_tasks``, raising for one root and recording every root it is asked for."""
+
+    def __init__(self, stack: Stack, unreadable: str | None) -> None:
+        self._read = stack.backend.get_tasks
+        self._unreadable = unreadable
+        self.roots: list[str] = []
+
+    async def __call__(self, project_root: str, *args: Any, **kwargs: Any) -> Any:
+        self.roots.append(project_root)
+        if project_root == self._unreadable:
+            raise RuntimeError('store locked')
+        return await self._read(project_root, *args, **kwargs)
+
+
 @pytest.mark.asyncio
-async def test_a_failed_read_promotes_nothing_and_escalates(
+async def test_an_unreadable_home_store_promotes_nothing_and_escalates_naming_it(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = await _project(stack)
+    held = await project.held('The retry loop swallows the timeout')
+    await project.plain('Ship the retry budget', dependencies=[held])
+    monkeypatch.setattr(stack.backend, 'get_tasks', _FailingReads(stack, unreadable=stack.root))
+
+    assert await project.sweep() == ()
+
+    await project.assert_held(held)
+    [escalation] = pending_promotion_escalations(stack.root)
+    assert 'stage=repromote_sweep' in escalation.detail
+    assert f'project_root={stack.root!r}' in escalation.detail
+    assert 'store locked' in escalation.detail
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_other_store_is_escalated_by_name_and_the_local_seeds_still_promote(
     two_projects: TwoProjects, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home = await _project(two_projects.home)
     held = await home.held('The retry loop swallows the timeout')
-    await home.plain('Ship the retry budget', dependencies=[held])
-    backend = two_projects.home.backend
-    read = backend.get_tasks
+    dependent = await home.plain('Ship the retry budget', dependencies=[held])
     unreadable = two_projects.other.root
+    monkeypatch.setattr(two_projects.home.backend, 'get_tasks', _FailingReads(two_projects.home, unreadable))
 
-    async def get_tasks(project_root: str, *args: Any, **kwargs: Any) -> Any:
-        if project_root == unreadable:
-            raise RuntimeError('other project store locked')
-        return await read(project_root, *args, **kwargs)
+    assert await home.sweep(unreadable) == (held,)
 
-    monkeypatch.setattr(backend, 'get_tasks', get_tasks)
-
-    assert await home.sweep(unreadable) == ()
-
-    await home.assert_held(held)
+    await home.assert_promoted(held, by='dependent', ref=str(dependent))
     [escalation] = pending_promotion_escalations(home.stack.root)
     assert 'stage=repromote_sweep' in escalation.detail
-
-
-# -- the loop, its config and its start --------------------------------------------------------------
-
-
-class _OnePass:
-    """An injected sleep that records its interval and ends the loop, so no wall clock runs."""
-
-    def __init__(self) -> None:
-        self.slept: list[float] = []
-
-    async def __call__(self, seconds: float) -> None:
-        self.slept.append(seconds)
-        raise asyncio.CancelledError
+    assert f'cannot read {unreadable}: RuntimeError: store locked' in escalation.detail
 
 
 @pytest.mark.asyncio
-async def test_the_loop_sweeps_every_root_in_order_then_sleeps_the_interval() -> None:
-    swept: list[str] = []
-
-    async def sweep(root: str) -> tuple[int, ...]:
-        swept.append(root)
-        return ()
-
-    sleep = _OnePass()
-    with pytest.raises(asyncio.CancelledError):
-        await run_repromote_sweep_loop(sweep, ['/a', '/b', '/c'], interval_secs=42.0, sleep=sleep)
-
-    assert swept == ['/a', '/b', '/c']
-    assert sleep.slept == [42.0]
-
-
-@pytest.mark.asyncio
-async def test_a_failing_sweep_is_logged_and_the_other_roots_are_still_swept(
-    caplog: pytest.LogCaptureFixture,
+async def test_a_project_with_no_held_task_reads_no_other_store(
+    two_projects: TwoProjects, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    swept: list[str] = []
+    home = await _project(two_projects.home)
+    await home.plain('Ship the retry budget')
+    reads = _FailingReads(two_projects.home, unreadable=None)
+    monkeypatch.setattr(two_projects.home.backend, 'get_tasks', reads)
 
-    async def sweep(root: str) -> tuple[int, ...]:
-        swept.append(root)
-        if root == '/b':
-            raise RuntimeError('store unreadable under /b')
-        return ()
+    assert await home.sweep(two_projects.other.root) == ()
 
-    caplog.set_level(logging.ERROR, logger='fused_memory.middleware.followup_hold')
-    with pytest.raises(asyncio.CancelledError):
-        await run_repromote_sweep_loop(sweep, ['/a', '/b', '/c'], interval_secs=1.0, sleep=_OnePass())
+    assert reads.roots == [two_projects.home.root]
 
-    assert swept == ['/a', '/b', '/c']
-    assert any('/b' in record.getMessage() for record in caplog.records if record.levelno == logging.ERROR)
+
+@pytest.mark.asyncio
+async def test_a_seed_whose_promotion_fails_is_escalated_by_name_and_the_pass_goes_on(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = await _project(stack)
+    poisoned = await project.held('The retry loop swallows the timeout', metadata={**_FOLLOWUP, 'x_finding_key': ['fk-1']})
+    healthy = await project.held('The tenant leaks into the log', metadata={**_FOLLOWUP, 'x_finding_key': ['fk-2']})
+    write = stack.backend.update_task
+
+    async def update_task(task_id: str, *args: Any, **kwargs: Any) -> Any:
+        if str(task_id) == str(poisoned):
+            raise RuntimeError('row locked')
+        return await write(task_id, *args, **kwargs)
+
+    monkeypatch.setattr(stack.backend, 'update_task', update_task)
+
+    assert await project.sweep() == (healthy,)
+
+    await project.assert_held(poisoned)
+    await project.assert_promoted(healthy, by='citation', ref='fk-2')
+    [escalation] = pending_promotion_escalations(stack.root)
+    assert f'task_id={poisoned}' in escalation.detail
+    assert 'row locked' in escalation.detail
+    assert escalation.summary == f'Follow-up repromote sweep failed in {stack.root} at task {poisoned}'
+
+
+@pytest.mark.asyncio
+async def test_a_task_a_guard_defers_stays_held_and_the_sweep_journals_no_deferral(stack: Stack) -> None:
+    project = await _project(stack)
+    held = await project.held('The retry loop swallows the timeout')
+    await project.plain('Ship the retry budget', dependencies=[held])
+
+    def defer_every_promotion(row: Mapping[str, object], by: str, ref: str | None) -> PromotionDeferral:
+        return PromotionDeferral(guard='defer_every_promotion', reason='the test defers every promotion')
+
+    register_promotion_guard(defer_every_promotion)
+    try:
+        assert await project.sweep() == ()
+        assert await project.sweep() == ()
+    finally:
+        unregister_promotion_guard(defer_every_promotion)
+
+    await project.assert_held(held)
+    assert await project.events(EventType.followup_promotion_deferred) == []
+
+
+# -- its config and its start ----------------------------------------------------------------------
 
 
 def test_the_sweep_is_on_every_fifteen_minutes_by_default() -> None:

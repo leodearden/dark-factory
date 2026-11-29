@@ -1150,7 +1150,7 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         'followup_promotion_escalation',
         'fused_memory.middleware.followup_promotion_escalation',
         lambda m, root: m.file_followup_promotion_failure(
-            root, stage='promote_dependencies', task_id='42', error=RuntimeError('x'),
+            root, stage=m.PromotionStage.DEPENDENCIES, task_id='42', error=RuntimeError('x'),
         ),
         1,
     ),

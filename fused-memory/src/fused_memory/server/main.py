@@ -1770,7 +1770,7 @@ def start_followup_repromote_sweep(
     if not config.followup_hold.repromote_enabled:
         logger.info('  Follow-up repromote sweep: disabled (followup_hold.repromote_enabled)')
         return None
-    from fused_memory.middleware.followup_hold import run_repromote_sweep_loop
+    from fused_memory.utils.per_root_sweep import run_per_root_sweep
 
     interval_secs = config.followup_hold.repromote_interval_seconds
     roots = tuple(project_roots)
@@ -1782,10 +1782,12 @@ def start_followup_repromote_sweep(
             interval_secs,
             len(real_roots),
         )
-        await run_repromote_sweep_loop(
+        await run_per_root_sweep(
             partial(repromoter.repromote_followup_holds, known_roots=real_roots),
             real_roots,
             interval_secs=interval_secs,
+            log=logger,
+            failure_label='followup_repromote_sweep_failed',
         )
 
     return asyncio.create_task(sweep_real_roots(), name='followup_repromote_sweep')

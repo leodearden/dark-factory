@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -62,6 +63,10 @@ __all__ = [
     'PromotionDeferral',
     'PromotionDeferredError',
     'PromotionGuard',
+    'PromotionStage',
+    'RepromoteFailure',
+    'Repromoted',
+    'UnreadableRootError',
     'UpdatePromotion',
     'backfill',
     'carry_hold_record',
@@ -87,7 +92,6 @@ __all__ = [
     'releases_holder',
     'remove_holder_edge',
     'repromote',
-    'run_repromote_sweep_loop',
     'starts_waiting',
     'unregister_promotion_guard',
     'waits_on_its_dependencies',
@@ -621,6 +625,19 @@ HoldEmit = Callable[[EventType, Mapping[str, object]], Awaitable[None]]
 A caller outside the interceptor takes the journaling one from ``TaskInterceptor.hold_emit``.
 """
 
+
+class PromotionStage(StrEnum):
+    """The promotion a failure warning or escalation names: which trigger ran it, or the sweep."""
+
+    ON_TRANSITION = 'promote_on_transition'
+    DEPENDENCIES = 'promote_dependencies'
+    EXTERNAL_DEPENDENCIES = 'promote_external_dependencies'
+    AFTER_UPDATE = 'promote_after_update'
+    COMBINED = 'promote_combined'
+    RELEASE_HOLDER = 'release_holder'
+    REPROMOTE_SWEEP = 'repromote_sweep'
+
+
 _Seed = tuple[int, PromotionCause, str | None]
 
 
@@ -786,10 +803,11 @@ async def promote_dependencies_of(
 async def external_dependencies_to_promote(
     tm: TaskBackendProtocol, project_root: str, task_id: int | str,
 ) -> dict[str, frozenset[int]]:
-    """The held-task candidates *task_id* names in other projects, by project id: decision 14 across projects.
+    """Every task a waiting *task_id* names in ``external_deps``, by project id: decision 14 across projects.
 
-    Empty unless the task exists and :func:`waits_on_its_dependencies`. Each candidate is promoted
-    by ``dependent`` under its own project's write lock, where :func:`promote` re-checks the hold.
+    Empty unless the task exists and :func:`waits_on_its_dependencies`. The ids are not filtered:
+    held or not, and the task's own project when an entry names it. Each is promoted by
+    ``dependent`` under its own project's write lock, where :func:`promote` skips one not held.
     """
     row = await _live_row(tm, project_root, task_id)
     if row is None or not waits_on_its_dependencies(row):
@@ -1087,6 +1105,32 @@ async def _cited_by_other_projects(
     return frozenset(cited)
 
 
+class UnreadableRootError(RuntimeError):
+    """A known project's store the repromote sweep could not read; the message names its root."""
+
+    def __init__(self, root: str, error: Exception) -> None:
+        self.root = root
+        super().__init__(f'cannot read {root}: {type(error).__name__}: {error}')
+        self.__cause__ = error
+
+
+@dataclass(frozen=True)
+class RepromoteFailure:
+    """One step of a sweep pass that raised and was skipped, so the pass went on without it."""
+
+    task_id: int | None
+    """The seed whose promotion raised: a waiting local dependent, else the held task; None for a read."""
+    error: Exception
+
+
+@dataclass(frozen=True)
+class Repromoted:
+    """One sweep pass: the ids it promoted, in promotion order, and each step that raised."""
+
+    promoted: tuple[int, ...] = ()
+    failures: tuple[RepromoteFailure, ...] = ()
+
+
 async def repromote(
     tm: TaskBackendProtocol,
     project_root: str,
@@ -1094,54 +1138,69 @@ async def repromote(
     write_lock: asyncio.Lock,
     emit: HoldEmit,
     known_roots: Sequence[str],
-) -> tuple[int, ...]:
-    """Re-drive every promotion whose trigger's write landed without it; returns the promoted ids.
+) -> Repromoted:
+    """Re-drive every promotion whose trigger's write landed without it.
 
     Three kinds are re-derivable from the store: a held task that a waiting local task depends on;
     one that a waiting task in a known project names in ``external_deps``; and one carrying a
     citation, unless it carries ``finding_set_hold``, whose citation is deferred. A combine or a
     release leaves nothing to re-derive, so its escalation is its recovery.
 
-    Every root is read, with no lock, before any write, so a failed read propagates with nothing
-    promoted. Each promotion then takes *write_lock* on its own and re-checks under it.
+    *project_root* is read first, and a failed read of it propagates. A project with no held task
+    reads nothing else. Every other known root is then read, with no lock, before any write; one
+    that cannot be read is an :class:`UnreadableRootError` failure, and only its external seeds
+    are lost. Each seed then takes *write_lock* on its own and re-checks under it; a seed that
+    raises is a failure naming it, and the pass goes on.
+
+    A deferral the sweep meets is not journaled: the sweep meets a deferred task again every pass,
+    and the trigger that first met it journaled it.
     """
-    rows = {root: await _active_rows(tm, root) for root in dict.fromkeys([project_root, *known_roots])}
-    held_rows = [row for row in rows[project_root] if held_by(row) is not None]
+    home_rows = await _active_rows(tm, project_root)
+    held_rows = [row for row in home_rows if held_by(row) is not None]
     held = frozenset(int(row['id']) for row in held_rows)
     if not held:
-        return ()
+        return Repromoted()
     project_id = resolve_project_id(project_root)
-    external = sorted({
-        seed for root, root_rows in rows.items() for seed in _external_seeds(root, root_rows, project_id, held)
-    })
+    failures: list[RepromoteFailure] = []
+    external = _external_seeds(project_root, home_rows, project_id, held)
+    for root in dict.fromkeys(known_roots):
+        if root == project_root:
+            continue
+        try:
+            external |= _external_seeds(root, await _active_rows(tm, root), project_id, held)
+        except Exception as exc:
+            failures.append(RepromoteFailure(task_id=None, error=UnreadableRootError(root, exc)))
+    sweep_emit = _without_deferrals(emit)
+    seeds: list[tuple[int, Callable[[], Awaitable[tuple[int, ...]]]]] = [
+        *(
+            (dependent, partial(promote_dependencies_of, tm, project_root, dependent, emit=sweep_emit))
+            for dependent in _waiting_local_dependents(home_rows, held)
+        ),
+        *(
+            (held_id, partial(promote, tm, project_root, held_id, by=PromotionCause.DEPENDENT, ref=ref, emit=sweep_emit))
+            for held_id, ref in sorted(external)
+        ),
+        *(
+            (held_id, partial(promote, tm, project_root, held_id, by=PromotionCause.CITATION, ref=ref, emit=sweep_emit))
+            for held_id, ref in _citation_seeds(held_rows)
+        ),
+    ]
     promoted: list[int] = []
-    for dependent in _waiting_local_dependents(rows[project_root], held):
-        async with write_lock:
-            promoted += await promote_dependencies_of(tm, project_root, dependent, emit=emit)
-    for held_id, ref in external:
-        async with write_lock:
-            promoted += await promote(tm, project_root, held_id, by=PromotionCause.DEPENDENT, ref=ref, emit=emit)
-    for held_id, citation in _citation_seeds(held_rows):
-        async with write_lock:
-            promoted += await promote(tm, project_root, held_id, by=PromotionCause.CITATION, ref=citation, emit=emit)
-    return tuple(promoted)
+    for task_id, promotion in seeds:
+        try:
+            async with write_lock:
+                promoted += await promotion()
+        except Exception as exc:
+            failures.append(RepromoteFailure(task_id=task_id, error=exc))
+    return Repromoted(promoted=tuple(promoted), failures=tuple(failures))
 
 
-async def run_repromote_sweep_loop(
-    sweep: Callable[[str], Awaitable[object]],
-    project_roots: Sequence[str],
-    *,
-    interval_secs: float,
-    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> None:
-    """Sweep every root, then sleep *interval_secs*, until cancelled; one root's failure is logged."""
-    while True:
-        for root in project_roots:
-            try:
-                await sweep(root)
-            except Exception:
-                logger.exception('followup_repromote_sweep_failed: project_root=%s', root)
-        await sleep(interval_secs)
+def _without_deferrals(emit: HoldEmit) -> HoldEmit:
+    async def emit_unless_deferred(event_type: EventType, payload: Mapping[str, object]) -> None:
+        if event_type is not EventType.followup_promotion_deferred:
+            await emit(event_type, payload)
+
+    return emit_unless_deferred
 
 
 async def _active_rows(tm: TaskBackendProtocol, project_root: str) -> list[dict[str, Any]]:

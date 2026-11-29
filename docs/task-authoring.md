@@ -1065,15 +1065,26 @@ project's write lock and re-checked there:
 - a held task that a waiting, unheld task in any known project names in
   `metadata.external_deps`;
 - a held task carrying a citation, unless it carries `finding_set_hold`,
-  whose citation stays deferred and is not journaled again.
+  whose citation stays deferred.
+
+A task a promotion guard defers stays held, and the sweep does not journal
+the deferral again on each pass.
 
 The closure does not cross projects, so the sweep is also how the external
 dependencies of a task promoted by citation, combine or release get
 promoted. A combine or a release leaves nothing in the store to re-derive,
-so its escalation is its recovery. If the project's store, or another known
-project's, cannot be read, that project's pass promotes nothing and files
-the escalation above. Both keys are restart-only;
-`followup_hold.repromote_enabled` (default `true`) is the kill switch.
+so its escalation is its recovery. A project with no held task reads no
+other project's store. Each failure files the escalation above and names
+what failed:
+
+- if the project's own store cannot be read, its pass promotes nothing;
+- if another known project's store cannot be read, only the promotions its
+  tasks would drive are skipped, and the escalation names that root;
+- if one promotion fails, the escalation names its task (the waiting local
+  dependent, or the held task), and the pass goes on.
+
+Both keys are restart-only; `followup_hold.repromote_enabled` (default
+`true`) is the kill switch.
 
 **The closure.** Promoting a task also promotes every held task it depends
 on, transitively and each task once, with `by: dependent` and `ref` the id
