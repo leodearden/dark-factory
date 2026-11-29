@@ -35,6 +35,22 @@ class LookaheadHold:
         if decision is not None and not decision.done():
             decision.set_result(successor_base)
 
+    def decide_on_exit(self, request_id: str, task: asyncio.Future[object]) -> None:
+        """Decide None on *request_id*'s current hold if *task* ends first.
+
+        The hold registered now is captured, so a later hold for the same id
+        is never decided by this *task*; a no-op when nothing holds it.
+        """
+        decision = self._decisions.get(request_id)
+        if decision is None:
+            return
+
+        def _undecided_at_exit(_task: asyncio.Future[object]) -> None:
+            if not decision.done():
+                decision.set_result(None)
+
+        task.add_done_callback(_undecided_at_exit)
+
     def is_held(self, request_id: str) -> bool:
         return request_id in self._decisions
 

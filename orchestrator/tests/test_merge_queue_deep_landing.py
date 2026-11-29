@@ -72,6 +72,7 @@ from _merge_deep_scene import (
     _abort_hook_at,
     _canary_predicate_items_per,
     _CapturingEventStore,
+    _chain_verified,
     _create_branch_editing,
     _drain_residue,
     _ephemeral_merge_wt,
@@ -91,6 +92,7 @@ from _merge_deep_scene import (
     _spy_advance_main,
     _spy_chain_lane_release,
     _verify_row,
+    place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import (
@@ -598,7 +600,7 @@ class TestTipPassAdoptionSignal:
             _make_req('101', '101', config, git_repo), head,
             _ephemeral_merge_wt(git_ops, 'adopt'),
         )
-        chain = (await worker._deep_chain_placement(item)).chain
+        chain = (await place_and_build(worker, item)).chain
         assert chain is not None and len(chain.links) == 2
 
         releases = _spy_chain_lane_release(monkeypatch)
@@ -717,7 +719,7 @@ class TestTipPassAdoptionSignal:
             _make_req('101', '101', config, git_repo), head,
             _ephemeral_merge_wt(git_ops, 'feed'),
         )
-        placement = await worker._deep_chain_placement(item)
+        placement = await place_and_build(worker, item)
         chain = placement.chain
         assert chain is not None and len(chain.links) == 2
 
@@ -725,7 +727,7 @@ class TestTipPassAdoptionSignal:
             item, _local_lease(), chain=chain, dispatch_facts=_placed_facts(placement),
         )
 
-        reason = (await worker._deep_chain_placement(item)).depth_reason
+        reason = (await place_and_build(worker, item)).depth_reason
         assert reason is not None
         assert reason.pass_estimate == pytest.approx(0.5 ** (1 / 2))
 
@@ -747,7 +749,7 @@ class TestTipPassAdoptionSignal:
             git_repo, monkeypatch, verdict=_red_tip(),
         )
         assert worker.chain_snapshot() == ()
-        assert await worker._deep_chain_placement(item) == NO_DEEP_PLACEMENT
+        assert worker._deep_chain_placement(item) == NO_DEEP_PLACEMENT
 
         assert res.status == InflightStatus.REQUEUED
         assert res.outcome is None, 'a defer renders no MergeOutcome at all'
@@ -899,7 +901,7 @@ async def _prefix_scene_upto_finalize(
         speculative=True,
     )
     permits_before_build = _permit_census(worker)
-    placement = await worker._deep_chain_placement(item)
+    placement = await place_and_build(worker, item)
     chain = placement.chain
     permits_after_build = _permit_census(worker)
     assert chain is not None
@@ -907,7 +909,7 @@ async def _prefix_scene_upto_finalize(
     assert chain.truncated_at == _DELTA_TRUNCATOR
     assert chain.truncated_reason == 'conflict'
 
-    # Installed AFTER `_deep_chain_placement`, deliberately: the lane the chain
+    # Installed AFTER `place_and_build`, deliberately: the lane the chain
     # build acquired is held across the verify and returned on the way OUT of
     # `_run_inflight_verify` (its `finally`), so a spy armed here sees exactly
     # the releases attributable to the EXIT — which is the thing δ adds a
@@ -1364,7 +1366,7 @@ class TestStaleCasAbortLeavesTheRestAlone:
         item2 = dataclasses.replace(
             s['item'], merge_wt=_ephemeral_merge_wt(git_ops, 'tipfail2'),
         )
-        assert await worker._deep_chain_placement(item2) == NO_DEEP_PLACEMENT, (
+        assert worker._deep_chain_placement(item2) == NO_DEEP_PLACEMENT, (
             "the head's re-dispatch verifies its own tree, un-chained"
         )
         assert [r.task_id for r in worker.chain_snapshot()] == [_DELTA_TRUNCATOR], (
@@ -1828,7 +1830,7 @@ async def _head_and_prefix_scene(
         # would be the SECOND entry (merge_queue.py:13504-13508).
         worker._inflight_popleft()
 
-    chain = (await worker._deep_chain_placement(spec_item)).chain
+    chain = (await place_and_build(worker, spec_item)).chain
     assert chain is not None
     assert [tid for tid, _ in chain.links] == list(_DELTA_LINKS)
     assert chain.truncated_at == _DELTA_TRUNCATOR
@@ -3418,8 +3420,12 @@ async def _make_delta_scene(
 
     async def _recording(_item, _lease, **kwargs):
         rec = dict(kwargs)
+        rec['chain'] = kwargs.get('chain')
         scene.calls.append(rec)
-        rec['result'] = await real_verify(_item, _lease, **kwargs)
+        try:
+            rec['result'] = await real_verify(_item, _lease, **kwargs)
+        finally:
+            rec['chain'] = _chain_verified(kwargs)
         return rec['result']
 
     monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)

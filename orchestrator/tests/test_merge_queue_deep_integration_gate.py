@@ -293,6 +293,7 @@ import pytest
 from _merge_deep_scene import (
     _abort_hook_at,
     _canary_predicate_items_per,
+    _chain_verified,
     _create_branch_editing,
     _drain_residue,
     _ephemeral_merge_wt,
@@ -2118,8 +2119,12 @@ async def _make_gate_scene(
 
     async def _recording(_item, _lease, **kwargs):
         rec = dict(kwargs)
+        rec['chain'] = kwargs.get('chain')
         scene.calls.append(rec)
-        rec['result'] = await real_verify(_item, _lease, **kwargs)
+        try:
+            rec['result'] = await real_verify(_item, _lease, **kwargs)
+        finally:
+            rec['chain'] = _chain_verified(kwargs)
         return rec['result']
 
     monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)

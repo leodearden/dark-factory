@@ -43,6 +43,7 @@ from orchestrator.merge_lane.inflight_verify import (
     InflightVerifyCounters,
     InflightVerifyLane,
     InflightVerifyRun,
+    PlannedChainBuild,
 )
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
 from orchestrator.merge_lane.post_merge_verify import (
@@ -50,8 +51,9 @@ from orchestrator.merge_lane.post_merge_verify import (
     run_post_merge_verify,
 )
 from orchestrator.merge_lane.remerge_base import RemergeClaim, entry_successor_base
-from orchestrator.merge_lane.tested_tree import TreeMember, resolve_tested_tree
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
+    ChainPlan,
     ChainResult,
     DecidedItem,
     GroupMergeRequest,
@@ -124,38 +126,37 @@ class _StaleMerge:
 
 @dataclasses.dataclass(frozen=True)
 class _Placement:
-    """Where one held-lease dispatch verifies: its facts, labels and any deep chain."""
+    """Where one held-lease dispatch verifies: its facts, labels and any planned deep chain."""
 
     facts: MergeVerifyDispatchFacts
     depth: int
     probe_base: str | None
-    chain: ChainResult | None
+    plan: ChainPlan | None
     divergence: VerifyBaseDivergence | None
     base_on_main: bool
 
 
-def _own_members(item: RealMergeItem, chain: ChainResult | None) -> tuple[TreeMember, ...]:
-    """The verifying entry's own members: its owner, then each chained link in land order.
-
-    An owner that is a gate-rebased head has no branch tip of its own.
-    """
-    merge_commit = (item.merge_result.merge_commit or '').strip()
-    owner = TreeMember(
+def _owner_member(item: RealMergeItem) -> TreeMember:
+    """The verifying entry's owner; a gate-rebased head has no branch tip of its own."""
+    return TreeMember(
         request_id=item.request.request_id,
         task_id=item.request.task_id,
-        merge_commit=merge_commit,
+        merge_commit=(item.merge_result.merge_commit or '').strip(),
         tip=None if item.gate_rebase_of is not None else item.merged_branch_tip,
         own=True,
     )
+
+
+def _link_members(chain: ChainResult | None) -> tuple[TreeMember, ...]:
+    """Each link a built chain stacked on the owner, in land order."""
     if chain is None:
-        return (owner,)
-    links = (
+        return ()
+    return tuple(
         TreeMember(request_id=rid, task_id=task_id, merge_commit=commit, tip=tip, own=True)
         for rid, (task_id, commit), tip in zip(
             chain.link_request_ids, chain.links, chain.link_tips, strict=True,
         )
     )
-    return (owner, *links)
 
 
 def _passthrough(
@@ -321,6 +322,7 @@ class VerifyDispatcher:
         verify_wt: VerifyWorktreeHandle | None = None,
         entry_slot: InflightEntrySlot | None = None,
         dispatch_facts: MergeVerifyDispatchFacts | None = None,
+        planned_build: PlannedChainBuild | None = None,
     ) -> InflightVerifyResult:
         """Verify *item* on *lease*; see :class:`InflightVerifyCall` for the arguments.
 
@@ -333,7 +335,7 @@ class VerifyDispatcher:
         call = InflightVerifyCall(
             item=item, lease=lease, depth=depth, probe_base=probe_base,
             chain_items=chain_items, chain=chain, verify_wt=verify_wt,
-            entry_slot=entry_slot, dispatch_facts=dispatch_facts,
+            entry_slot=entry_slot, dispatch_facts=dispatch_facts, planned_build=planned_build,
         )
         return await InflightVerifyRun(self._inflight_lane, call).run()
 
@@ -558,10 +560,14 @@ class VerifyDispatcher:
 
         LEASE/PERMIT LEAK GUARD (task 3185): from the acquire until the verify
         task exists, the lease and the speculation permit are held by this
-        frame alone, across a chain build that lets an external cancel
-        propagate. Any raise hands both back (``release``, not
-        ``cancel_and_release``: nothing is dispatched on the lease yet) and
-        re-raises unchanged. A ``return`` in that window would leak the lease.
+        frame alone, across the awaits of :meth:`_place`. Any raise hands both
+        back (``release``, not ``cancel_and_release``: nothing is dispatched
+        on the lease yet) and re-raises unchanged. A ``return`` in that window
+        would leak the lease. A planned chain's reservation needs no release
+        here: it is taken by :meth:`_place`'s last, synchronous call, and
+        nothing after it awaits or raises before the verify task exists. From
+        then on lease, permit and reservation follow the entry's own release
+        paths (task 7824).
         """
         lease = await allocator.acquire(
             self._local_runner_factory(item), policy=item.request.config.verify_host_policy,
@@ -585,13 +591,12 @@ class VerifyDispatcher:
         return lambda: placeholder_local_runner(item.merge_wt, item.request, self._verifier)
 
     async def _place(self, item: RealMergeItem, lease: HostLease) -> _Placement:
-        """Decide this held-lease dispatch's facts, depth label and deep chain.
+        """Decide this held-lease dispatch's facts, depth label and deep chain plan.
 
         A firing probe relabels only the depth and attributed base, never the
-        tree verified (``worker.py::ProbePlacement``). A built chain holds a
-        scratch lane the verify's ``finally`` releases, so the chain is the
-        last thing bound before the verify task exists; a cancel inside the
-        build is released by the builder, before any chain reaches this frame.
+        tree verified (``worker.py::ProbePlacement``). The plan reserves its
+        links, so it is the last call, after every await: no await separates
+        the reservation from the verify task that builds the chain (task 7824).
         """
         divergence, guard_main = await self._observe_verify_base(item)
         base_on_main = await self._base_on_main(item, guard_main)
@@ -605,12 +610,12 @@ class VerifyDispatcher:
         )
         probe = self._chain_planning.probe_placement(item)
         depth = probe.depth if probe is not None else self._frontier.frontier_depth()
-        deep = await self._chain_planning.deep_chain_placement(item, depth, lease.is_local)
+        deep = self._chain_planning.deep_chain_placement(item, depth, lease.is_local)
         return _Placement(
             facts=facts.with_chain_depth_reason(deep.depth_reason),
             depth=depth,
             probe_base=probe.base if probe is not None else None,
-            chain=deep.chain,
+            plan=deep.plan,
             divergence=divergence,
             base_on_main=base_on_main,
         )
@@ -618,8 +623,8 @@ class VerifyDispatcher:
     async def _base_on_main(self, item: RealMergeItem, guard_main: str | None) -> bool:
         """Whether main contains *item*'s base; a failed read is logged and reads as not on main.
 
-        Read before the chain build: an await after it would leak the chain's
-        lane on an external cancel (see :meth:`_place`).
+        Read before the chain plan: an await after it would separate the
+        plan's reservation from the verify task (see :meth:`_place`).
         """
         base_sha = item.base_sha
         if not base_sha or not guard_main:
@@ -664,16 +669,22 @@ class VerifyDispatcher:
         and the frontier is the base, not the chain (``chain_items >= 2`` is
         the deep-verify discriminator). The entry's ``merge_wt`` is the item's
         own ephemeral even on the chain arm, where the verify disposes of it.
+        The tested tree's base is resolved here, at dispatch; a planned chain's
+        tree is published by its verify task when the build returns.
         """
         verify_wt = VerifyWorktreeHandle(merge_wt=item.merge_wt, spec_warm=False)
         entry_slot = InflightEntrySlot()
+        base_tree = self._resolve_base_tree(item, placement.base_on_main)
+        planned_build = None if placement.plan is None else PlannedChainBuild(
+            placement.plan, functools.partial(self._publish_build, entry_slot, base_tree),
+        )
         verify_task = asyncio.ensure_future(
             self._custody.release_at_verdict(
                 functools.partial(
                     self.run_inflight_verify,
                     item, lease, depth=placement.depth, probe_base=placement.probe_base,
-                    chain_items=1, chain=placement.chain, verify_wt=verify_wt,
-                    entry_slot=entry_slot, dispatch_facts=placement.facts,
+                    chain_items=1, verify_wt=verify_wt, entry_slot=entry_slot,
+                    dispatch_facts=placement.facts, planned_build=planned_build,
                 ),
                 entry_slot,
             ),
@@ -686,35 +697,71 @@ class VerifyDispatcher:
             was_speculative=was_speculative,
             started_at=self._clock.now(),
             permit=item.permit,
-            chain=placement.chain,
             verify_wt=verify_wt,
             verify_base_divergence=placement.divergence,
+            chain_plan=placement.plan,
         )
         entry_slot.entry = entry
-        self._record_tested_tree(entry_slot, entry, item, placement)
+        if placement.plan is None:
+            self._publish_tree(entry_slot, base_tree, None)
         return entry
 
-    def _record_tested_tree(
-        self, entry_slot: InflightEntrySlot, entry: InflightEntry, item: RealMergeItem,
-        placement: _Placement,
+    def _publish_build(
+        self, entry_slot: InflightEntrySlot, base_tree: TestedTree | None,
+        chain: ChainResult | None,
     ) -> None:
-        """Publish the tree *entry* verifies, before its verify first runs (PRD §6.1).
+        """Publish what a planned build produced, then decide the merger's hold on it.
+
+        The chain, then the tree, go on the entry first, so a successor the
+        merger stacks on the chain tip finds that tree among the live trees.
+        """
+        if chain is not None:
+            entry_slot.publish_chain(chain)
+        self._publish_tree(entry_slot, base_tree, chain)
+        self._chain_planning.decide_successor_base(entry_slot)
+
+    def _resolve_base_tree(self, item: RealMergeItem, base_on_main: bool) -> TestedTree | None:
+        """The owner-only tree of *item*, its base resolved now (PRD §6.1).
+
+        Never raises: a tree that cannot be resolved is logged, and the entry
+        keeps ``tree`` None.
+        """
+        try:
+            return resolve_tested_tree(
+                base_commit=item.base_sha,
+                base_on_main=base_on_main,
+                live_trees=self._frontier.live_trees(),
+                own_members=(_owner_member(item),),
+            )
+        except Exception:
+            logger.exception(
+                'Task %s: tested tree not recorded; the entry carries none',
+                item.request.task_id,
+            )
+            return None
+
+    def _publish_tree(
+        self, entry_slot: InflightEntrySlot, base_tree: TestedTree | None,
+        chain: ChainResult | None,
+    ) -> None:
+        """Publish *base_tree* extended by *chain*'s links, once, before the verify runs.
 
         Never raises: it runs after the lease-holding verify task is
         scheduled, so a raise would orphan that task. A tree that cannot be
         recorded is logged and the entry keeps ``tree`` None.
         """
+        if base_tree is None:
+            return
+        owner = base_tree.owner
         try:
-            tree = resolve_tested_tree(
-                base_commit=item.base_sha,
-                base_on_main=placement.base_on_main,
-                live_trees=self._frontier.live_trees(),
-                own_members=_own_members(item, placement.chain),
+            tree = dataclasses.replace(
+                base_tree, members=(*base_tree.members, *_link_members(chain)),
             )
-            tree.require_verifies(item.request.request_id, entry_successor_base(entry) or '')
+            entry = entry_slot.entry
+            if entry is not None:
+                tree.require_verifies(owner.request_id, entry_successor_base(entry) or '')
             entry_slot.publish_tree(tree)
         except Exception:
             logger.exception(
-                'Task %s: tested tree not recorded; the entry carries none',
-                item.request.task_id,
+                'Task %s: tested tree not recorded; the entry carries none', owner.task_id,
             )

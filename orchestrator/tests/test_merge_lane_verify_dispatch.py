@@ -53,10 +53,10 @@ from orchestrator.merge_lane.dispatch_ports import (
 )
 from orchestrator.merge_lane.git_read import GitReadFailed
 from orchestrator.merge_lane.halt import HaltState
+from orchestrator.merge_lane.inflight_verify import InflightVerifyCall, PlannedChainBuild
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.remerge_base import RemergeClaim
-from orchestrator.merge_lane.inflight_verify import InflightVerifyCall, PlannedChainBuild
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
     CapPermit,

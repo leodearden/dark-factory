@@ -1581,18 +1581,44 @@ class ChainResult:
 
 
 @dataclass(frozen=True)
-class DeepPlacement:
-    """What the deep gate decided for one dispatch: the chain it built, if
-    any, and why the policy chose its depth (``None`` when it was not asked).
+class ChainPlan:
+    """A chain decided and reserved at dispatch, which the dispatch's verify task builds (task 7824).
 
-    A non-``None`` *chain* holds its scratch lane (see :class:`ChainResult`).
+    *snapshot* is the buffered queue the decision read, *base* the
+    dispatching item's merge commit the chain anchors on, and *depth* the
+    chain's items, the dispatching item being #1.
     """
 
-    chain: ChainResult | None
+    snapshot: tuple[MergeRequest, ...]
+    base: str
+    depth: int
+    verify_is_local: bool
+
+    def __post_init__(self) -> None:
+        if self.depth < 2 or not self.base:
+            raise ValueError(
+                f'a chain plan needs depth >= 2 and a base; got depth={self.depth!r} '
+                f'base={self.base!r}',
+            )
+
+    @property
+    def candidates(self) -> tuple[MergeRequest, ...]:
+        """The requests reserved as links: the snapshot's first ``depth - 1``."""
+        return self.snapshot[:self.depth - 1]
+
+
+@dataclass(frozen=True)
+class DeepPlacement:
+    """What the deep gate decided for one dispatch: the chain it planned and
+    reserved, if any, and why the policy chose its depth (``None`` when it
+    was not asked). The dispatch's verify task builds *plan*.
+    """
+
+    plan: ChainPlan | None
     depth_reason: ChainDepthReason | None
 
 
-NO_DEEP_PLACEMENT = DeepPlacement(chain=None, depth_reason=None)
+NO_DEEP_PLACEMENT = DeepPlacement(plan=None, depth_reason=None)
 
 
 class InflightStatus(StrEnum):
@@ -2070,7 +2096,10 @@ class InflightEntry:
                      :meth:`release_lease_at_verdict`.
     chain          : the :class:`ChainResult` this dispatch's verify was
                      REDIRECTED onto (task 3185, PRD γ), or ``None`` on the
-                     ordinary adjacent-verify path.  Its READER is
+                     ordinary adjacent-verify path.  The verify publishes it
+                     through :meth:`InflightEntrySlot.publish_chain` when its
+                     build returns (task 7824), so it is ``None`` until then
+                     and stays ``None`` on a degraded build.  Its READER is
                      SpeculativeMergeWorker._land_chain_prefix (task 3186, PRD
                      δ), the in-order CAS walk that lands ``links`` once the
                      tip has passed; a red or errored tip still adopts nothing
@@ -2109,7 +2138,11 @@ class InflightEntry:
                      ``None`` (task 5302).
     tree           : the :class:`TestedTree` this entry verifies, published once
                      through :meth:`InflightEntrySlot.publish_tree`; ``None`` for
-                     passthroughs and hand-built entries.
+                     passthroughs and hand-built entries, and for a chaining
+                     entry until its build returns.
+    chain_plan     : the :class:`ChainPlan` this dispatch reserved and its
+                     verify task builds (task 7824), written once at dispatch;
+                     ``None`` when the dispatch planned no chain.
     """
 
     item: SpeculativeItem
@@ -2131,6 +2164,7 @@ class InflightEntry:
     verify_base_divergence: VerifyBaseDivergence | None = None
     verdict_host: str | None = None
     tree: TestedTree | None = None
+    chain_plan: ChainPlan | None = None
 
     @property
     def pending_task(self) -> asyncio.Task[object] | None:
@@ -2234,6 +2268,18 @@ class InflightEntrySlot:
             )
             return
         self.entry.verify_base = facts
+
+    def publish_chain(self, chain: ChainResult) -> None:
+        """Record the chain the verify built on the entry (task 7824).
+
+        An empty slot warns and returns, as :meth:`publish_verify_base` does.
+        """
+        if self.entry is None:
+            logger.warning(
+                'chain tip %s not published: the entry slot was never filled', chain.tip,
+            )
+            return
+        self.entry.chain = chain
 
     def publish_tree(self, tree: TestedTree) -> None:
         """Record the entry's tested tree, once (plans/merge-pool-batches-prd.md §6.1).

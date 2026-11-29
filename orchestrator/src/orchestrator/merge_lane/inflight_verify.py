@@ -47,6 +47,7 @@ from orchestrator.merge_lane.shadow import (
     build_warm_shadow_results,
 )
 from orchestrator.merge_lane.types import (
+    ChainPlan,
     ChainResult,
     InflightEntrySlot,
     InflightStatus,
@@ -185,6 +186,18 @@ class InflightVerifyLane:
 
 
 @dataclass(frozen=True)
+class PlannedChainBuild:
+    """A chain the dispatch planned, for the verify task to build (task 7824).
+
+    *publish* is the dispatcher's never-raising hook, called once with the
+    build's result (None when it degraded) before the verify starts.
+    """
+
+    plan: ChainPlan
+    publish: Callable[[ChainResult | None], None]
+
+
+@dataclass(frozen=True)
 class InflightVerifyCall:
     """One dispatch's verify arguments.
 
@@ -195,9 +208,11 @@ class InflightVerifyCall:
     dispatching item is #1); ``chain_items >= 2`` is the deep-verify
     discriminator scripts/merge-deep-canary-predicate.sh keys on. *chain*
     (task 3185) REDIRECTS the verify onto its cumulative tip, inside its lane,
-    whose release is this verify's obligation. *verify_wt* receives the
-    post-swap worktree; *entry_slot* is the entry every requeue or drop exit
-    vacates and the RunnerUnavailable exit benches.
+    whose release is this verify's obligation. *planned_build* (task 7824) is
+    a chain still to build, which the verify builds first and then verifies
+    as it would *chain*; a call takes one or the other. *verify_wt* receives
+    the post-swap worktree; *entry_slot* is the entry every requeue or drop
+    exit vacates and the RunnerUnavailable exit benches.
     """
 
     item: RealMergeItem
@@ -209,6 +224,14 @@ class InflightVerifyCall:
     verify_wt: VerifyWorktreeHandle | None = None
     entry_slot: InflightEntrySlot | None = None
     dispatch_facts: MergeVerifyDispatchFacts | None = None
+    planned_build: PlannedChainBuild | None = None
+
+    def __post_init__(self) -> None:
+        if self.chain is not None and self.planned_build is not None:
+            raise ValueError(
+                f'task {self.item.request.task_id}: a verify takes a built chain or '
+                f'a planned_build, not both (chain tip={self.chain.tip!r})',
+            )
 
 
 @dataclass(frozen=True)
@@ -243,12 +266,7 @@ class InflightVerifyRun:
         self._chain = call.chain
         self._slot = call.entry_slot
         self._dispatch_facts = with_chain_members(call.dispatch_facts, self._req, call.chain)
-        target = self._resolve_target()
-        self._merge_wt: Path = target.merge_wt
-        self._merge_commit: str = target.merge_commit
-        self._chain_items = target.chain_items
-        self._chain_build_ms: int | None = target.chain_build_ms
-        self._is_warm_path = target.is_warm_path
+        self._apply_target(self._resolve_target())
         self._warm_capture: list[VerifyResult] = []
         self._attempt0_shadow: dict[str, str] = {}
         self._spec_warm = False
@@ -258,16 +276,24 @@ class InflightVerifyRun:
         self._chain_item_wt_dropped = False
         self._chain_adopting = False
 
+    def _apply_target(self, target: _VerifyTarget) -> None:
+        self._merge_wt: Path = target.merge_wt
+        self._merge_commit: str = target.merge_commit
+        self._chain_items = target.chain_items
+        self._chain_build_ms: int | None = target.chain_build_ms
+        self._is_warm_path = target.is_warm_path
+
     def _resolve_target(self) -> _VerifyTarget:
-        """Choose WHAT is verified and WHERE, once, so no later phase consults
-        ``chain`` again. On the chain arm both, and the item count and build
+        """Choose WHAT is verified and WHERE once the chain is known (at
+        construction, or when a planned build returns), so no later phase
+        consults ``chain`` again. On the chain arm both, and the item count and build
         cost, are read off the ChainResult that actually ran: computed, never
         accumulated onto the caller's count."""
         chain = self._chain
         if chain is not None:
             assert chain.lane is not None, (
                 'a non-empty ChainResult always HOLDS a lane (merge_types.py, '
-                '"Lane ownership") — a None lane here means _deep_chain_placement '
+                '"Lane ownership") — a None lane here means _build_planned_chain '
                 'returned an empty result it should have declined'
             )
             return _VerifyTarget(
@@ -310,6 +336,7 @@ class InflightVerifyRun:
     # ── the verify ──────────────────────────────────────────────────────
 
     async def _verify(self) -> _Verdict | InflightVerifyResult:
+        await self._build_planned_chain()
         if self._lease.is_local and self._chain is None:
             await self._swap_to_warm_lane()
         logger.info(
@@ -319,6 +346,21 @@ class InflightVerifyRun:
         verify_base = await self._publish_verify_base()
         self._verify_task = asyncio.ensure_future(self._launch(verify_base))
         return await self._await_verdict(self._verify_task)
+
+    async def _build_planned_chain(self) -> None:
+        """Build the chain the dispatch planned, publish it, and retarget onto its tip.
+
+        The chain is stored before the publish hook runs, so the ``finally``
+        owns its lane whatever follows. A None result is the adjacent verify
+        on the item's own merge commit, exactly as an unplanned dispatch.
+        """
+        planned = self._call.planned_build
+        if planned is None:
+            return
+        self._chain = await self._lane.chain_planning.build_planned_chain(self._item, planned.plan)
+        planned.publish(self._chain)
+        self._dispatch_facts = with_chain_members(self._call.dispatch_facts, self._req, self._chain)
+        self._apply_target(self._resolve_target())
 
     async def _swap_to_warm_lane(self) -> None:
         """Swap a local verify onto the persistent warm merge-verify lane.

@@ -207,6 +207,7 @@ from orchestrator.merge_lane.types import (
     CHAIN_FAULT_REASONS,
     NO_DEEP_PLACEMENT,
     CapPermit,
+    ChainPlan,
     ChainResult,
     ChainTruncationReason,
     Decided,
@@ -6244,6 +6245,8 @@ class SpeculativeMergeWorker:
                 deep_chain_placement=lambda item, depth, is_local: self._deep_chain_placement(
                     item, frontier_depth=depth, verify_is_local=is_local,
                 ),
+                build_planned_chain=lambda item, plan: self._build_planned_chain(item, plan),
+                decide_successor_base=lambda slot: self._decide_lookahead(slot.entry),
                 note_tip_result=lambda reason, depth, out: self._note_tip_result(
                     reason, depth, out,
                 ),
@@ -7392,7 +7395,7 @@ class SpeculativeMergeWorker:
             return None
         return ProbePlacement(depth=d, base=base)
 
-    async def _deep_chain_placement(
+    def _deep_chain_placement(
         self, item: RealMergeItem, *, frontier_depth: int | None = None,
         verify_is_local: bool = True,
     ) -> DeepPlacement:
@@ -7449,9 +7452,10 @@ class SpeculativeMergeWorker:
           3. ``(d, reason) = choose_depth(...)``
              (:mod:`~orchestrator.merge_lane.chain_policy`): the depth table
              over the rolling pass estimate, bounded by the queue.
-             ``d < 2`` builds nothing.  ``snapshot`` is bound ONCE and reused
-             as ``build_chain``'s argument below; no ``await`` intervenes
-             between the bind and the use.
+             ``d < 2`` plans nothing.  ``snapshot`` is bound ONCE and carried
+             in the :class:`ChainPlan` the verify task builds from; its
+             candidates are reserved here, synchronously, and the reservation
+             is what keeps the snapshot valid until the build (task 7824).
 
         *verify_is_local* is the dispatch's host-lease locality.  It picks the
         lane the chain is built in (and its tip verified in): a warm ``_spec-``
@@ -7470,9 +7474,10 @@ class SpeculativeMergeWorker:
         decision.
 
         Returns:
-            A :class:`DeepPlacement`.  A non-``None`` ``chain`` HOLDS its
-            scratch lane (the caller must release it exactly once — see
-            :meth:`VerifyDispatcher.run_inflight_verify`'s chain arm).
+            A :class:`DeepPlacement`.  A non-``None`` ``plan`` has its
+            candidates reserved provisionally; the dispatch's verify task
+            builds it (:meth:`_build_planned_chain`), which confirms or
+            releases the reservation.
         """
         if not may_chain(speculative=item.speculative, frontier_depth=frontier_depth):
             return NO_DEEP_PLACEMENT
@@ -7488,18 +7493,16 @@ class SpeculativeMergeWorker:
         snapshot = self.chain_snapshot()
         d, reason = choose_depth(self._chain_policy, 1 + len(snapshot), deep.depth_table)
         if d < 2:
-            return DeepPlacement(chain=None, depth_reason=reason)
-        chain = await self._reserve_and_build_chain(
-            item, snapshot, d, verify_is_local=verify_is_local,
-        )
-        return DeepPlacement(chain=chain, depth_reason=reason)
+            return DeepPlacement(plan=None, depth_reason=reason)
+        plan = self._reserve_chain(item, snapshot, d, verify_is_local=verify_is_local)
+        return DeepPlacement(plan=plan, depth_reason=reason)
 
-    async def _reserve_and_build_chain(
+    def _reserve_chain(
         self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...], d: int,
         *, verify_is_local: bool,
-    ) -> ChainResult | None:
-        """Build a *d*-item chain from *item* over *snapshot*, its candidates
-        reserved to the round's end; ``None`` when nothing was built."""
+    ) -> ChainPlan | None:
+        """Plan a *d*-item chain from *item* over *snapshot* and reserve its
+        candidates provisionally; ``None`` when *item* has no merge commit."""
         # UNIT CONVERSION. *d* counts ITEMS IN THE CHAIN, with the dispatching
         # item as #1; build_chain counts ADDITIONAL LINKS BEYOND the base it is
         # handed, and the base here IS the dispatching item's merge commit.
@@ -7518,12 +7521,19 @@ class SpeculativeMergeWorker:
             # than assert: this is the OPTIONAL deep path, and it must never be
             # the thing that crashes a dispatch.
             return None
+        plan = ChainPlan(snapshot=snapshot, base=base, depth=d, verify_is_local=verify_is_local)
+        self._chain_reservations.reserve_candidates(item.request, plan.candidates)
+        return plan
+
+    async def _build_planned_chain(
+        self, item: RealMergeItem, plan: ChainPlan,
+    ) -> ChainResult | None:
+        """Build *plan* inside *item*'s verify task, then confirm its reservation
+        onto the built links, or release it on None or any raise (task 7824)."""
         owner = item.request
-        candidates = snapshot[:d - 1]
-        self._chain_reservations.reserve_candidates(owner, candidates)
         try:
             result = await self._build_deep_chain(
-                item, snapshot, base, d=d, verify_is_local=verify_is_local,
+                item, plan.snapshot, plan.base, d=plan.depth, verify_is_local=plan.verify_is_local,
             )
         except BaseException:
             self._chain_reservations.release(owner.request_id)
@@ -7534,7 +7544,7 @@ class SpeculativeMergeWorker:
         chained = {task_id for task_id, _ in result.links}
         self._chain_reservations.confirm(
             owner.request_id,
-            link_request_ids={c.request_id for c in candidates if c.task_id in chained},
+            link_request_ids={c.request_id for c in plan.candidates if c.task_id in chained},
             tip=result.tip,
             timeout_secs=owner.config.merge_deep.chain_reservation_timeout_secs,
         )
@@ -7581,11 +7591,11 @@ class SpeculativeMergeWorker:
             # DELIBERATELY NARROW -- `asyncio.CancelledError` is NOT caught
             # here, and must not be added. `asyncio.timeout` converts its OWN
             # expiry into TimeoutError (3.11+), so a CancelledError escaping
-            # the context manager above can ONLY be EXTERNAL cancellation of
-            # the verifier-loop task. Absorbing it would CONSUME the cancel
-            # request and let VerifyDispatcher.dispatch run on to launch a whole verify
-            # for a dispatch that was cancelled -- breaking the "CancelledError
-            # is never absorbed" invariant _verifier_loop states, and logging
+            # the context manager above can ONLY be EXTERNAL cancellation: the
+            # teardown of the verify task this build runs in (task 7824).
+            # Absorbing it would CONSUME the cancel request and launch a whole
+            # verify for an entry that was torn down -- breaking the
+            # "CancelledError is never absorbed" invariant, and logging
             # the "exceeded %.0fs" WARNING below at an operator hunting a
             # wedged lane that does not exist. CancelledError derives from
             # BaseException, not Exception, so the fail-open arm directly below
@@ -15589,9 +15599,19 @@ class SpeculativeMergeWorker:
         except BaseException:
             self._lookahead_hold.decide(rid, None)
             raise
-        if not isinstance(dispatched, NoHost):
-            self._lookahead_hold.decide(rid, entry_successor_base(dispatched))
+        if isinstance(dispatched, NoHost):
+            return dispatched
+        if dispatched.chain_plan is None:
+            self._decide_lookahead(dispatched)
+        elif dispatched.verify_task is not None:
+            self._lookahead_hold.decide_on_exit(rid, dispatched.verify_task)
         return dispatched
+
+    def _decide_lookahead(self, entry: InflightEntry | None) -> None:
+        """Publish *entry*'s successor base to a merger held on its request."""
+        if entry is None:
+            return
+        self._lookahead_hold.decide(entry.item.request.request_id, entry_successor_base(entry))
 
 
 # ── MQ-invariants iota (task 1994): resource-audit escalation ───────────────
