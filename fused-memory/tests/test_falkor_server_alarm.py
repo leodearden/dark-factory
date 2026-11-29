@@ -1,0 +1,264 @@
+"""FalkorServerAlarm: one record when FalkorDB restarts while fused-memory keeps running (task 7797).
+
+No FalkorDB I/O: the server is a fake with the alarm's two reads, the clock is
+a fake, and every record lands in a real escalation queue under tmp_path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from redis.exceptions import BusyLoadingError
+from shared.project_layout import escalation_queue_dir
+
+from fused_memory.backends.falkor_server_identity import FalkorServerIdentity
+from fused_memory.backends.falkor_server_settings import FalkorServerSettings
+from fused_memory.config.schema import FalkorServerAlarmConfig
+from fused_memory.middleware import _folded_escalation
+from fused_memory.services.falkor_server_alarm import (
+    ANCHOR_TASK_IDS,
+    FalkorAlarmKind,
+    FalkorServerAlarm,
+)
+
+pytestmark = pytest.mark.skipif(
+    not _folded_escalation.HAS_ESCALATION,
+    reason='escalation package unavailable (minimal env)',
+)
+
+_ROLE = 'fused-memory/falkordb-server-alarm'
+_ALARM_LOGGER = 'fused_memory.services.falkor_server_alarm'
+_START = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+_A_DAY = 86400
+_TICK = 60
+_OK = FalkorServerSettings(expected_graph_timeout_ms=30000, graph_timeout_ms=30000, appendonly='yes')
+_RESTART_ANCHOR = ANCHOR_TASK_IDS[FalkorAlarmKind.RESTART]
+
+
+def _records(root: Path) -> list[dict]:
+    records = (json.loads(p.read_text()) for p in escalation_queue_dir(root).rglob('esc-*.json'))
+    return [r for r in records if r['agent_role'] == _ROLE and r['status'] == 'pending']
+
+
+def _under(root: Path, anchor: str) -> list[dict]:
+    return [r for r in _records(root) if r['task_id'] == anchor]
+
+
+class _FakeServer:
+    def __init__(
+        self, *, run_id: str = 'r1', uptime_seconds: int = _A_DAY,
+        settings: FalkorServerSettings = _OK,
+    ) -> None:
+        self.run_id = run_id
+        self.uptime_seconds = uptime_seconds
+        self.settings = settings
+        self.identity_error: Exception | None = None
+        self.settings_error: Exception | None = None
+
+    async def read_server_identity(self) -> FalkorServerIdentity:
+        if self.identity_error is not None:
+            raise self.identity_error
+        return FalkorServerIdentity(self.run_id, self.uptime_seconds)
+
+    async def read_server_settings(self) -> FalkorServerSettings:
+        if self.settings_error is not None:
+            raise self.settings_error
+        return self.settings
+
+
+class _HungIdentityServer(_FakeServer):
+    async def read_server_identity(self) -> FalkorServerIdentity:
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable: the event never fires')
+
+
+class _Clock:
+    def __init__(self, now: datetime = _START) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+def _alarm(server: _FakeServer, clock: _Clock, root: Path) -> FalkorServerAlarm:
+    return FalkorServerAlarm(
+        server,
+        project_root=str(root),
+        config=FalkorServerAlarmConfig(read_timeout_seconds=0.05),
+        clock=clock,
+    )
+
+
+async def _tick(alarm: FalkorServerAlarm, clock: _Clock, server: _FakeServer, seconds: int = _TICK):
+    clock.advance(seconds)
+    server.uptime_seconds += seconds
+    return await alarm.check()
+
+
+class TestNoRestart:
+    @pytest.mark.asyncio
+    async def test_a_healthy_server_raises_nothing(self, tmp_path: Path) -> None:
+        clock, server = _Clock(), _FakeServer()
+        alarm = _alarm(server, clock, tmp_path)
+
+        for _ in range(10):
+            assert await _tick(alarm, clock, server) == ()
+
+        assert _records(tmp_path) == []
+
+    @pytest.mark.asyncio
+    async def test_a_server_started_before_fused_memory_is_not_a_restart(
+        self, tmp_path: Path,
+    ) -> None:
+        clock, server = _Clock(), _FakeServer(run_id='never-seen', uptime_seconds=500)
+        alarm = _alarm(server, clock, tmp_path)
+
+        assert await _tick(alarm, clock, server) == ()
+        assert _records(tmp_path) == []
+
+    @pytest.mark.asyncio
+    async def test_whole_second_uptime_truncation_is_within_the_slack(
+        self, tmp_path: Path,
+    ) -> None:
+        clock, server = _Clock(), _FakeServer(uptime_seconds=100)
+        alarm = _alarm(server, clock, tmp_path)
+        clock.advance(100.6)
+
+        assert await alarm.check() == ()
+        assert _records(tmp_path) == []
+
+
+class TestRestart:
+    @pytest.mark.asyncio
+    async def test_one_restart_files_one_alarm(self, tmp_path: Path) -> None:
+        clock, server = _Clock(), _FakeServer()
+        alarm = _alarm(server, clock, tmp_path)
+        for _ in range(5):
+            await _tick(alarm, clock, server)
+        server.run_id, server.uptime_seconds = 'r2', 30
+
+        [fired] = await alarm.check()
+
+        assert fired.kind is FalkorAlarmKind.RESTART
+        [record] = _records(tmp_path)
+        assert record['task_id'] == _RESTART_ANCHOR
+        assert record['level'] == 1
+        assert record['category'] == 'risk_identified'
+        assert record['severity'] == 'blocking'
+        started = clock.now - timedelta(seconds=30)
+        assert f'{started:%Y-%m-%dT%H:%M:%SZ}' in record['summary']
+        assert 'a crash or a manual restart' in record['summary']
+        assert 'run_id=r2' in record['detail'].splitlines()
+        assert 'ExecStartPre' in record['detail']
+        assert 'before fused-memory starts' in record['detail']
+        assert "docker logs docker-falkordb-1 | grep -a 'crashed by signal'" in (
+            record['suggested_action']
+        )
+
+    @pytest.mark.asyncio
+    async def test_repeat_ticks_on_the_same_run_id_file_nothing_more(
+        self, tmp_path: Path,
+    ) -> None:
+        clock, server = _Clock(), _FakeServer()
+        alarm = _alarm(server, clock, tmp_path)
+        for _ in range(5):
+            await _tick(alarm, clock, server)
+        server.run_id, server.uptime_seconds = 'r2', 30
+        await alarm.check()
+
+        for _ in range(5):
+            assert await _tick(alarm, clock, server) == ()
+
+        assert len(_records(tmp_path)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_second_restart_files_a_new_alarm(self, tmp_path: Path) -> None:
+        clock, server = _Clock(), _FakeServer()
+        alarm = _alarm(server, clock, tmp_path)
+        for _ in range(5):
+            await _tick(alarm, clock, server)
+        server.run_id, server.uptime_seconds = 'r2', 30
+        await alarm.check()
+        for _ in range(5):
+            await _tick(alarm, clock, server)
+        server.run_id, server.uptime_seconds = 'r3', 20
+
+        [fired] = await alarm.check()
+
+        assert fired.kind is FalkorAlarmKind.RESTART
+        assert len(_under(tmp_path, _RESTART_ANCHOR)) == 2
+
+
+class TestTheLoadingWindow:
+    @pytest.mark.asyncio
+    async def test_failing_reads_through_loading_wait_then_the_restart_alarms_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        clock, server = _Clock(), _FakeServer()
+        alarm = _alarm(server, clock, tmp_path)
+        for _ in range(2):
+            await _tick(alarm, clock, server)
+        loading = BusyLoadingError('Redis is loading the dataset in memory')
+        server.identity_error = server.settings_error = loading
+
+        with caplog.at_level(logging.WARNING, logger=_ALARM_LOGGER):
+            for _ in range(180 // _TICK):
+                assert await _tick(alarm, clock, server) == ()
+
+        assert _records(tmp_path) == []
+        assert any(
+            r.name == _ALARM_LOGGER and r.levelno == logging.WARNING
+            and 'identity' in r.getMessage()
+            for r in caplog.records
+        )
+
+        server.identity_error = server.settings_error = None
+        server.run_id, server.uptime_seconds = 'r2', 200
+        clock.advance(_TICK)
+        fired = await alarm.check()
+
+        assert [a.kind for a in fired] == [FalkorAlarmKind.RESTART]
+        assert [r['task_id'] for r in _records(tmp_path)] == [_RESTART_ANCHOR]
+
+    @pytest.mark.asyncio
+    async def test_settings_errors_while_info_answers_raise_nothing(
+        self, tmp_path: Path,
+    ) -> None:
+        clock, server = _Clock(), _FakeServer()
+        alarm = _alarm(server, clock, tmp_path)
+        await _tick(alarm, clock, server)
+        server.settings = FalkorServerSettings(
+            expected_graph_timeout_ms=30000,
+            graph_timeout_ms=None,
+            appendonly='yes',
+            read_errors=("GRAPH.CONFIG GET TIMEOUT: BusyLoadingError('loading')",),
+        )
+
+        for _ in range(180 // _TICK):
+            assert await _tick(alarm, clock, server) == ()
+
+        assert _records(tmp_path) == []
+
+
+class TestAHungRead:
+    @pytest.mark.asyncio
+    async def test_a_hung_read_is_bounded_and_logged(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        clock, server = _Clock(), _HungIdentityServer()
+        alarm = _alarm(server, clock, tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger=_ALARM_LOGGER):
+            assert await asyncio.wait_for(alarm.check(), timeout=2) == ()
+
+        assert any(
+            r.name == _ALARM_LOGGER and r.levelno == logging.WARNING for r in caplog.records
+        )
