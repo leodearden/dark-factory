@@ -53,7 +53,13 @@ from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
     gc_run_config_dir,
+    newest_transcript_write,
     recon_archive_root,
+)
+from fused_memory.reconciliation.cycle_progress_alarm import (
+    CycleProgressAlarm,
+    CycleStall,
+    file_cycle_stall,
 )
 from fused_memory.reconciliation.dangling_citation import dangling_citation_identity
 from fused_memory.reconciliation.drained_event_restore import (
@@ -848,6 +854,7 @@ class ReconciliationHarness:
         escalation_queue: EscalationQueue | None = None,
         usage_gate: UsageGate | None = None,
         cost_store: CostStore | None = None,
+        active_runs: ActiveRunRegistry | None = None,
     ):
         self.memory = memory_service
         # systemd-held listening socket for the escalation port, so it stays
@@ -1004,11 +1011,23 @@ class ReconciliationHarness:
         self._drain_complete_logged: bool = False
 
         # In-flight full-cycle registry — source of the machine-readable
-        # `recon_busy` signal on /health (task 2703 δ). Updated only inside
+        # `recon_busy` signal on /health (task 2703 δ) and of the progress the
+        # cycle-progress alarm ages (task 3767). Entries open only inside
         # run_full_cycle via `with self._active_runs.track(...)`, so an entry
         # clears on every exit path (return / Exception / the CancelledError a
         # drain or timeout raises mid-stage), never leaking a phantom-busy run.
-        self._active_runs = ActiveRunRegistry()
+        self._active_runs = active_runs if active_runs is not None else ActiveRunRegistry()
+        self._cycle_progress_alarm = CycleProgressAlarm(
+            read_cycles=self._active_runs.progress_snapshot,
+            read_transcript_write=lambda run_id: newest_transcript_write(
+                self.journal.data_dir, run_id,
+            ),
+            file_stall=self._file_cycle_stall,
+            threshold_seconds=self.config.cycle_progress_stall_threshold_seconds,
+            stage_startup_grace_secs=self.config.stage_startup_grace_secs,
+            clock=self._active_runs.clock,
+        )
+        self._cycle_progress_task: asyncio.Task | None = None
 
         # Q4 (task 3709): last-reported set of UNEXPECTED (operator-added)
         # indices per graph, so `_detect_index_drift` logs one at INFO only when
@@ -3073,6 +3092,18 @@ class ReconciliationHarness:
         except Exception as e:
             logger.warning(f'_check_index_health_at_startup at startup failed: {e}')
 
+        self._cycle_progress_task = asyncio.create_task(
+            self._cycle_progress_alarm.run_forever(), name='recon-cycle-progress-alarm',
+        )
+
+    async def _stop_cycle_progress_alarm(self) -> None:
+        task, self._cycle_progress_task = self._cycle_progress_task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._cycle_progress_alarm.close()
+
     async def run_loop(self) -> None:
         """Management loop — discover active projects, spawn per-project loops.
 
@@ -3145,6 +3176,7 @@ class ReconciliationHarness:
                     *self._project_tasks.values(), return_exceptions=True,
                 )
             self._project_tasks.clear()
+            await self._stop_cycle_progress_alarm()
             # Drain in-flight judge tasks too (task 2708). Cancelled judges leave
             # their judge_pending markers intact for startup re-run, so no verdict
             # is silently dropped by the shutdown.
@@ -3561,9 +3593,18 @@ class ReconciliationHarness:
         accepted trade-off, since the expensive, interruption-sensitive work a
         cycle-aware restart must protect is the stage pipeline, not the judge.
         The inline remediation pass runs inside the same ``track(...)`` block, so
-        it reuses the parent cycle's entry rather than opening its own.
+        it reuses the parent cycle's entry rather than opening its own, and
+        advances that entry's stage through ``enter_stage``.
         """
         return self._active_runs.snapshot()
+
+    async def check_cycle_progress(self) -> list[CycleStall]:
+        """Run one cycle-progress alarm check; return the stalls it filed."""
+        return await self._cycle_progress_alarm.check_once()
+
+    def _file_cycle_stall(self, stall: CycleStall) -> bool:
+        # Read at file time: _start_escalation_server may create the queue lazily.
+        return file_cycle_stall(self._escalation_queue, stall)
 
     async def run_full_cycle(
         self,
@@ -5552,6 +5593,9 @@ class ReconciliationHarness:
             reports = []
             for stage in stages:
                 current_stage_name = stage.stage_id.value
+                self._active_runs.enter_stage(
+                    parent_run_id, current_stage_name, stage_run_id=run_id,
+                )
 
                 # Task 4186 — pre-Stage-3 cycle_summary flush, the very same
                 # call run_full_cycle makes (see the long WHY comment there);
@@ -6150,6 +6194,12 @@ class ReconciliationHarness:
             await self._flush_cycle_summaries(
                 run, run_id, project_id, current_stage_name, run.started_at,
             )
+            # Hand the parent's entry back before the GC deletes this run's
+            # transcripts, so the cycle's tail ages from this pass's end.
+            if current_stage_name is not None:
+                self._active_runs.enter_stage(
+                    parent_run_id, current_stage_name, stage_run_id=parent_run_id,
+                )
             await self._persist_stage_reports_then_gc_config_dir(run)
 
 

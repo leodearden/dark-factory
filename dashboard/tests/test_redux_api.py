@@ -1588,7 +1588,7 @@ def test_shape_burndown_latest_is_fresh_for_a_project_measured_at_the_newest_sam
     completion = burndown.compute_window_completion(_ALPHA)
     assert block['latest'] == {
         'value': {
-            'counts': {key: _ALPHA[key][-1] for key in _WIRE_SERIES_KEYS},
+            'counts': {**{key: _ALPHA[key][-1] for key in _WIRE_SERIES_KEYS}, 'held': None},
             'completed': completion['completed'],
             'velocity': completion['velocity'],
             'window_days': completion['window_days'],
@@ -1610,7 +1610,9 @@ def test_shape_burndown_latest_is_stale_for_a_project_carried_to_the_newest_samp
     assert latest['as_of'] == _label(10)
     assert _label(20) in latest['reason']
     assert '600s' in latest['reason']
-    assert latest['value']['counts'] == {key: _BRAVO[key][-1] for key in _WIRE_SERIES_KEYS}
+    assert latest['value']['counts'] == {
+        **{key: _BRAVO[key][-1] for key in _WIRE_SERIES_KEYS}, 'held': None,
+    }
 
 
 def test_shape_burndown_latest_is_unknown_for_a_project_with_no_measured_row():
@@ -1823,9 +1825,10 @@ def _split_series(
 def test_shape_burndown_serves_only_the_census_series_and_still_judges_parity_on_the_split():
     """The rows' in-progress split and the cap are read for the parity verdict, never sent.
 
-    No client reads the split, so every block's series, and its latest counts,
-    are exactly the census vocabulary. The verdict still comes from each
-    project's raw ``in_progress_live`` against its own ``concurrency_cap``.
+    No client reads the split, so every block's series are exactly the census
+    vocabulary, as are its latest counts, plus ``held`` on a per-project block
+    (task 8419). The verdict still comes from each project's raw
+    ``in_progress_live`` against its own ``concurrency_cap``.
     """
     labels = ['2026-08-01T00:00:00', '2026-08-02T00:00:00']
     breaching = {**_nine_member_series(labels, base=1), 'concurrency_cap': [24, 24]}
@@ -1837,16 +1840,71 @@ def test_shape_burndown_serves_only_the_census_series_and_still_judges_parity_on
 
     census_keys = set(census.SERIES_KEYS.values())
     not_series = {'labels', 'label_spans', 'parity_projects'}
-    for block in (body['BURNDOWN'], *body['BURNDOWN_BY_PROJECT'].values()):
+    served = [
+        (body['BURNDOWN'], census_keys),
+        *((block, census_keys | {'held'}) for block in body['BURNDOWN_BY_PROJECT'].values()),
+    ]
+    for block, count_keys in served:
         assert {key for key, value in block.items() if isinstance(value, list)} - not_series == census_keys
         assert not {*_SPLIT_SERIES_KEYS, 'concurrency_cap'} & set(block)
-        assert set(block['latest']['value']['counts']) == census_keys
+        assert set(block['latest']['value']['counts']) == count_keys
 
     project = body['BURNDOWN_BY_PROJECT']['breaching']
     assert project['parity_alarm'] is True
     assert project['parity_peak'] == max(breaching['in_progress_live'])
     assert body['BURNDOWN_BY_PROJECT']['healthy']['parity_alarm'] is False
     assert body['BURNDOWN']['parity_projects'] == ['breaching']
+
+
+# ---------------------------------------------------------------------------
+# shape_burndown — the per-project follow-up held count (task 8419)
+# ---------------------------------------------------------------------------
+
+
+def _held_series(held: list[int | None], base: int = 1) -> dict:
+    labels = [_label(10 * i) for i in range(len(held))]
+    return {**_nine_member_series(labels, base=base), 'held': held}
+
+
+def _project(body: dict, pid: str = 'alpha') -> dict:
+    return body['BURNDOWN_BY_PROJECT'][pid]
+
+
+def test_shape_burndown_project_block_carries_the_newest_held_count_and_no_series():
+    """No client reads a held series, and per-row values would break the payload budget."""
+    body = redux_api.shape_burndown({'alpha': _held_series([2, 5])}, labels=_BASENAME_LABELS)
+
+    assert _project(body)['latest']['value']['counts']['held'] == 5
+    assert 'held' not in _project(body)
+
+
+def test_shape_burndown_no_holder_minted_is_a_null_held_beside_a_measured_pending():
+    body = redux_api.shape_burndown(
+        {'alpha': _held_series([None, None])}, labels=_BASENAME_LABELS,
+    )
+
+    counts = _project(body)['latest']['value']['counts']
+    assert counts['held'] is None
+    assert isinstance(counts['pending'], int)
+
+
+def test_shape_burndown_a_series_without_held_reads_a_null_held_count():
+    """An un-migrated peer DB's series carries no held key at all."""
+    body = redux_api.shape_burndown({'alpha': _ALPHA}, labels=_BASENAME_LABELS)
+
+    assert _project(body)['latest']['value']['counts']['held'] is None
+
+
+def test_shape_burndown_the_aggregate_carries_no_held():
+    """A summed held would read 'no holder minted' fleet-wide whenever one project lacks one."""
+    body = redux_api.shape_burndown(
+        {'alpha': _held_series([2, 5]), 'bravo': _held_series([None, 3], base=1000)},
+        labels=_BASENAME_LABELS,
+    )
+
+    assert 'held' not in body['BURNDOWN']
+    assert 'held' not in body['BURNDOWN']['latest']['value']['counts']
+    assert _project(body, 'bravo')['latest']['value']['counts']['held'] == 3
 
 
 def test_shape_burndown_per_project_carries_parity_block():

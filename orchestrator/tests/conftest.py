@@ -646,7 +646,9 @@ def pytest_configure(config: pytest.Config) -> None:
     It also arms the UsageGate probe-dir sweep confinement (task 6275) and
     registers the ``_orch_suite_fixtures`` fixture plugin, importing both here
     because a module-level import after this file's ``sys.path`` setup would
-    need a new ``E402`` suppression.
+    need a new ``E402`` suppression. It registers the ``_spawn_seam_guard``
+    hook plugin too, which fails a test that leaves a spawn seam stubbed
+    (``_spawn_seam_guard.py``, ``test_spawn_seam_guard.py``; task 12094).
 
     ``orchestrator/pyproject.toml``'s ``[tool.pytest.ini_options] markers``
     list is outside this task's locked scope, so the marker used by the
@@ -666,6 +668,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
     arm_usage_gate_sweep_confinement(config, usage_gate)
     config.pluginmanager.import_plugin('_orch_suite_fixtures')
+    config.pluginmanager.import_plugin('_spawn_seam_guard')
     config.addinivalue_line(
         'markers',
         'real_psi_reader: opt a test OUT of the autouse `_hermetic_psi_reader` '

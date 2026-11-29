@@ -9,6 +9,9 @@ export @@TOOL_PATH_PRELUDE@@
 @@WRAPPER_ENV@@
 _LOG="${XDG_STATE_HOME:-$HOME/.local/state}/orchestrator/wrapper.log"
 mkdir -p "$(dirname "$_LOG")"
+if [ "$(stat -c %s "$_LOG" 2>/dev/null || echo 0)" -gt 4194304 ]; then
+    mv -f "$_LOG" "$_LOG.1"
+fi
 echo "$(date -Is) $$ START $*" >> "$_LOG"
 "${ORCH_GATE_BIN:-@@DF_CHECKOUT_PATH@@/.venv/bin/orchestrator}" "$@" 2> >(tee -a "$_LOG" >&2)
 rc=$?

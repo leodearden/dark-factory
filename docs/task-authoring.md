@@ -2592,10 +2592,22 @@ either key must also pass the whole list through
   - *Who writes it:* at creation, `submit_task` accepts only fresh `open`
     entries and refuses anything else synchronously with
     `error == 'defect_creation_refused'`, whose `detail` names the allowed
-    values. After creation `declare_defect` (`Declare`, `DeclareClosure`,
-    `Sighting`) and `record_defect_outcome` (`Proof`, `Rule`) are its only
-    writers. A defect leaves `open` only through a recorded I2 transition
-    (`shared/src/shared/defects.py::apply_event`).
+    values. For a follow-up bundle, the submit boundary mints the
+    `agent_followup` entry's ref
+    (`shared/src/shared/followup_items.py::with_derived_bundle_keys`) as
+    `followup:<spawned_from>:<suggestion_hash>` and overwrites any caller
+    value, so a bundle declares at most one such entry. A `spawned_from`
+    the ref grammar does not accept as a task id (`0202`, `abc`) mints
+    nothing, and the creation floor refuses the unreffed entry. After creation
+    `declare_defect` (`Declare`, `DeclareClosure`, `Sighting`) and
+    `record_defect_outcome` (`Proof`, `Rule`) are its only tool writers.
+    A curator combine is its one other writer: it carries a candidate's
+    entries onto a pending target as `Declare`/`Sighting` events through
+    the backend core
+    (`fused-memory/src/fused_memory/middleware/combine_defects.py`), and a
+    target that cannot take them makes the curator create the candidate
+    as its own task, carrying them. A defect leaves `open` only through a
+    recorded I2 transition (`shared/src/shared/defects.py::apply_event`).
   - *PRD:* `plans/defect-tests-prd.md` decisions 7, 13 and 15; Contract I1
     and I2.
 - **`defect_test_retirements`**: a list of `Retirement` records, carried on

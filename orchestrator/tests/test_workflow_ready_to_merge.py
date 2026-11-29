@@ -39,6 +39,7 @@ from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow_types import WorkflowState
 
 _TASK_ID = '50'
 _TIP = 'aaaa111122223333444455556666777788889999'
@@ -334,6 +335,27 @@ class TestReadyToMergeHappyPath:
         assert f.merge_queue.qsize() == 1  # the merge still went out
         f.scheduler.set_task_status.assert_awaited_once()  # no retry
         assert f.status_forcing_updates() == []  # and no forced re-write
+
+    @pytest.mark.parametrize(('row', 'observed'), [
+        ('pending', WorkflowOutcome.SOFT_CANCELLED),
+        ('cancelled', WorkflowOutcome.CANCELLED),
+    ])
+    async def test_park_yields_to_an_owning_action_teardown(
+        self, tmp_path: Path, row: str, observed: WorkflowOutcome,
+    ):
+        """A restart ('pending') or abandon ('cancelled') teardown owns the
+        row and absorbs the 'blocked' park: the exit is the teardown's, and
+        the enqueued merge is never undone."""
+        f = _make(tmp_path=tmp_path)
+        f.scheduler.blocked_writes_suppressed = MagicMock(return_value=True)
+        f.scheduler.get_status = AsyncMock(return_value=row)
+
+        await _report(f, _TIP)
+
+        assert f.outcome == observed
+        assert f.wf.machine.state == WorkflowState.CANCELLED
+        assert f.merge_queue.qsize() == 1
+        f.mark_blocked.assert_not_awaited()
 
     async def test_status_write_failure_never_fails_the_enqueue(
         self, tmp_path: Path,

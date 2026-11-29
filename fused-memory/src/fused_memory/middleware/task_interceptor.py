@@ -20,7 +20,7 @@ from shared.declared_scope import (
     derive_declared_scope,
     stamp_violation,
 )
-from shared.defects import DeclareEvent, OutcomeEvent
+from shared.defects import Declare, DeclareEvent, OutcomeEvent, Sighting
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, PromotionCause
 from shared.followup_items import (
     FOLLOWUP_ITEMS_METADATA_KEY,
@@ -79,6 +79,7 @@ from fused_memory.middleware.amendment_advisory import (
     text_fields_written,
 )
 from fused_memory.middleware.candidate_key import normalize_title
+from fused_memory.middleware.combine_defects import combine_defect_events
 from fused_memory.middleware.curation_deferral import (
     POOL_UNAVAILABLE_ERRORS,
     CurationRetryPolicy,
@@ -93,6 +94,7 @@ from fused_memory.middleware.curator_types import (
     CuratorDecision,
     PreparedCandidate,
     declared_scope_of,
+    defects_of,
     exception_summary,
     followup_items_of,
     is_combine_eligible,
@@ -262,6 +264,15 @@ class _CombineRewrite(TypedDict):
     title: str
     description: str
     details: str
+
+
+class _CombineCarry(StrEnum):
+    """Whether a combine that rewrote its target also landed the candidate's declarations there."""
+
+    CARRIED = 'carried'
+    """The candidate is combined."""
+    STRANDED = 'stranded'
+    """The rewrite stands without them, so the candidate is created as well, to carry them."""
 
 
 def _has_branch_base_sha(metadata: Any) -> bool:
@@ -2883,6 +2894,7 @@ class TaskInterceptor:
             spawn_context=str(meta.get('spawn_context') or 'manual'),
             execution_class=meta.get('execution_class'),
             items=followup_items_of(meta),
+            defects=defects_of(meta),
             declared_scope=declared_scope_of(meta),
         )
 
@@ -3677,11 +3689,12 @@ class TaskInterceptor:
         candidate: CandidateTask,
         ticket_id: str,
         candidate_metadata: Any = None,
-    ) -> dict | None:
+    ) -> _CombineCarry | None:
         """Apply a curator combine decision to the target task.
 
-        Returns the update_task result on success, None on failure (caller
-        falls back to create). Combine is implemented via Taskmaster's
+        Returns None when nothing was written (the caller falls back to
+        create), else whether the rewrite also carried the candidate's
+        declarations (:class:`_CombineCarry`). Combine is implemented via Taskmaster's
         ``update_task``, writing the curator's rewrite as structured fields
         and MERGING the combine's keys into the target's existing metadata
         blob (``metadata_mode='merge'``) — it does not replace that blob. See
@@ -3730,6 +3743,14 @@ class TaskInterceptor:
         ``None``. Under the old ``'replace'`` that same row was silently
         overwritten — combine is not a corrupt-row repair, so refusing is the
         wanted behaviour (loud over silent).
+
+        The candidate's ``defects`` reach the target as Declare/Sighting events
+        (``combine_defects.py::combine_defect_events``), dry-run as a guard before
+        the rewrite and written through the backend core after it; a refusal
+        degrades to ``create``, which carries them. A write that fails after the
+        rewrite cannot undo it: the target is finished like any combine and the
+        result is ``STRANDED``, so the candidate is created as well and its work
+        is on two tasks.
         """
         if decision.rewritten_task is None or decision.target_id is None:
             return None
@@ -3934,6 +3955,20 @@ class TaskInterceptor:
             )
             return None
 
+        # Unaudited, like the items guard: a dry run, so the post-rewrite write below can fail only on I/O.
+        try:
+            defect_events = combine_defect_events(target_meta or {}, candidate.defects)
+        except DefectWriteRefused as exc:
+            logger.warning(
+                'combine-guard: target %s cannot take the candidate\'s defect declarations '
+                '(%s: %s; refs=%s) — aborting combine. Degrading to create.',
+                decision.target_id,
+                exc.refusal.value,
+                exc.message,
+                [defect.ref for defect in candidate.defects],
+            )
+            return None
+
         # The curator already produced the coherent rewrite — push it to the
         # backend as structured fields. No prompt, no LLM rewrite at the
         # write boundary; sqlite writes the columns directly. The
@@ -4029,6 +4064,7 @@ class TaskInterceptor:
                 exc,
             )
             return None
+        carry = await self._carry_combine_defects(tm, project_root, decision.target_id, defect_events)
         if not hold_scope(candidate_metadata, candidate.priority):
             target_id = decision.target_id
             await self._promote_after_write(
@@ -4046,7 +4082,30 @@ class TaskInterceptor:
             writer_source=AmendmentWriter.CURATOR_COMBINE,
             agent_id=None,
         )
-        return combined
+        return carry
+
+    @staticmethod
+    async def _carry_combine_defects(
+        tm: Any, project_root: str, target_id: str, events: Sequence[Declare | Sighting],
+    ) -> _CombineCarry:
+        """Write a combine's defect *events* onto its already-rewritten target."""
+        if not events:
+            return _CombineCarry.CARRIED
+        # The backend core, not self.apply_defect_events: our caller holds the
+        # non-reentrant _write_lock that method would take again.
+        try:
+            await tm.apply_defect_events(target_id, project_root, events)
+        except Exception as exc:
+            logger.error(
+                'task_curator: combine rewrote target=%s but could not write its defect '
+                'declarations (refs=%s): %s — creating the candidate as well, to carry them, '
+                'so its work is now on two tasks',
+                target_id,
+                [event.ref for event in events],
+                exc,
+            )
+            return _CombineCarry.STRANDED
+        return _CombineCarry.CARRIED
 
     # ── Write pass-throughs (emit event, no targeted reconciliation) ───
 
@@ -5102,23 +5161,23 @@ class TaskInterceptor:
                 # pure_gate_stamped and serialised into tm.add_task
                 # below. _execute_combine reads it to refuse absorbing a gated
                 # candidate into an ungated target (task 3446).
-                combine_result = await self._execute_combine(
+                carry = await self._execute_combine(
                     project_root, decision,
                     candidate=candidate, ticket_id=ticket_id, candidate_metadata=metadata,
                 )
-            if combine_result is not None:
-                if decision.rewritten_task is not None and curator is not None:
-                    rt_candidate = CandidateTask.from_rewritten_task(decision.rewritten_task)
-                    bg = asyncio.create_task(
-                        curator.reembed_task(
-                            decision.target_id,
-                            rt_candidate,
-                            project_id,
-                        ),
-                        name=f'curator-reembed-{decision.target_id}',
-                    )
-                    self._background_tasks.add(bg)
-                    bg.add_done_callback(lambda t: self._background_tasks.discard(t))
+            if carry is not None and decision.rewritten_task is not None and curator is not None:
+                rt_candidate = CandidateTask.from_rewritten_task(decision.rewritten_task)
+                bg = asyncio.create_task(
+                    curator.reembed_task(
+                        decision.target_id,
+                        rt_candidate,
+                        project_id,
+                    ),
+                    name=f'curator-reembed-{decision.target_id}',
+                )
+                self._background_tasks.add(bg)
+                bg.add_done_callback(lambda t: self._background_tasks.discard(t))
+            if carry is _CombineCarry.CARRIED:
                 result_dict = {
                     'id': decision.target_id,
                     'title': (
@@ -5136,7 +5195,7 @@ class TaskInterceptor:
                     f'combine: {decision.justification}',
                     result_dict,
                 )
-            # combine failed → fall through to create
+            # Nothing written, or the declarations were stranded: create the candidate.
 
         if decision is not None and decision.action == 'route_deterministic':
             # Operational-ask registry match (filing-policy gate): stamp

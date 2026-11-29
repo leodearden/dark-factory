@@ -206,6 +206,21 @@ class TestTheRenderedWrapper:
         assert ' START ' in log
         assert 'EXIT rc=3' in log
 
+    def test_a_log_past_four_mib_rolls_to_one_previous_generation(self, tmp_path: Path, wrapper: Path) -> None:
+        log = tmp_path / 'state' / 'orchestrator' / 'wrapper.log'
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b'x' * (4 * 1024 * 1024 + 1))
+        self._call(tmp_path, wrapper, 'verify-merge')
+        assert log.with_name('wrapper.log.1').stat().st_size == 4 * 1024 * 1024 + 1
+        assert log.read_text().count(' START ') == 1
+
+    def test_a_log_under_four_mib_keeps_growing(self, tmp_path: Path, wrapper: Path) -> None:
+        self._call(tmp_path, wrapper, 'verify-merge')
+        self._call(tmp_path, wrapper, 'verify-merge')
+        log = tmp_path / 'state' / 'orchestrator' / 'wrapper.log'
+        assert log.read_text().count(' START ') == 2
+        assert not log.with_name('wrapper.log.1').exists()
+
     def test_it_puts_the_dispatchers_tool_path_first(self, tmp_path: Path, wrapper: Path) -> None:
         proc = self._call(tmp_path, wrapper, ORCH_GATE_BIN='/usr/bin/env')
         path_line = next(line for line in proc.stdout.splitlines() if line.startswith('PATH='))

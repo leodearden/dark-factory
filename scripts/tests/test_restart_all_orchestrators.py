@@ -1351,13 +1351,15 @@ _DRAIN_POLL_INTERVAL_SECS = 1
 # ONE binding feeding both the grace and the timeout -- see
 # df_pytest_isolation.py::wait_proof_grace_secs. Here the grace is a
 # MUST-NEVER-BE-REACHED bound rather than a wait-proving one: if the
-# in-loop resume regresses, the run silently consumes the spawn timeout
-# instead of force-firing early and looking like a pass.
-_IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS = 15
+# in-loop resume regresses, the run stalls out on this bound instead of
+# force-firing early and looking like a pass.
+_IN_LOOP_RESUME_STALL_TIMEOUT_SECS = 15
 # Longer than the worst spawn-to-first-poll latency measured under load (2.80s
 # at loadavg ~90 on 32 cores, task 5838) and than the 3s wall-clock offset the
 # old timer-driven rewrites fired at.
 _SLOW_START_SECS = 4
+# Delays every interpreter start (fake systemctl and drain_check.py) so the run's sleep floor alone outlasts the in-loop bound.
+_STARVED_IN_LOOP_SPAWN_LATENCY_SECS = 2.5
 # Small, so each counted run (see _polls_outlasting) is a handful of polls. At
 # least 2 because of the ONE wall-clock race the counted tests keep: the
 # watcher's first rewrite reacts to the gate's first busy poll and must land
@@ -1388,7 +1390,7 @@ _REWRITE_WATCH_INTERVAL_SECS = 0.02
 @contextlib.contextmanager
 def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     """Apply `rewrites` to <fleet_dir>/<unit>.json in order, each once the
-    drain gate has polled the verdict it waits for, while `_run_script` blocks.
+    drain gate has polled the verdict it waits for, while the script runs.
 
     `drain_check.py` classifies a verdict purely from the on-disk heartbeat
     JSON (scripts/drain_check.py::classify), so a single static file can
@@ -1415,9 +1417,10 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     must never fire on correct code, and the callers' ledger assertions
     report everything else. An exception on the watcher thread is collected
     and surfaced on exit, so a failed rewrite can never masquerade as a
-    passing test: as an AssertionError, or, if the with-body raised too (a
-    `subprocess.TimeoutExpired` from `_run_script`, say), as a note on that
-    exception, which is the more diagnostic of the two and stays primary.
+    passing test: as an AssertionError, or, if the with-body raised too (the
+    stall `subprocess.TimeoutExpired` from `_run_sweep_while_progressing`,
+    say), as a note on that exception, which is the more diagnostic of the
+    two and stays primary.
 
     Rewriting real heartbeat JSON, rather than shimming a fake `python3` onto
     PATH to script drain_check.py's own output, is deliberate: this module's
@@ -1469,7 +1472,8 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
 
 
 def _run_busy_unit_through(
-    tmp_path, rewrites, *, spawn_timeout, initial=None, fixed_epoch=None, **knobs,
+    tmp_path, rewrites, *, stall_timeout, initial=None, fixed_epoch=None,
+    spawn_latency_secs=None, **knobs,
 ):
     """Run restart-all-orchestrators.sh --drain on a busy UNIT_R, applying
     `rewrites` as the gate polls, and return (result, state, polls).
@@ -1477,12 +1481,14 @@ def _run_busy_unit_through(
     `initial` replaces the busy starting heartbeat (`_write_heartbeat`
     overrides), and `fixed_epoch` pins the script's `date +%s` -- so the
     requested_ts a new-producer heartbeat must echo is known in advance.
+    `spawn_latency_secs` delays every interpreter start via `_install_spawn_latency`.
 
-    `knobs` are merged into `_run_script`'s env over
+    `knobs` are merged into the env the script runs with, over
     {"RESTART_VERIFY_TIMEOUT": "5", "ORCH_DRAIN_POLL_INTERVAL_SECS":
-    str(_DRAIN_POLL_INTERVAL_SECS)}. `state` is the fake systemctl's
-    recorded state and `polls` the gate's finished poll ledger, as read by
-    `read_drain_poll_trace`.
+    str(_DRAIN_POLL_INTERVAL_SECS)}. The run is stopped once it has gone
+    `stall_timeout` seconds without progress (`_run_sweep_while_progressing`).
+    `state` is the fake systemctl's recorded state and `polls` the gate's
+    finished poll ledger, as read by `read_drain_poll_trace`.
     """
     assert "ORCH_DRAIN_POLL_TRACE_FILE" not in knobs, (
         "_run_busy_unit_through OWNS ORCH_DRAIN_POLL_TRACE_FILE: its rewrite "
@@ -1497,6 +1503,8 @@ def _run_busy_unit_through(
     _write_heartbeat(fleet_dir, UNIT_R, **(_HB_BUSY if initial is None else initial))
     if fixed_epoch is not None:
         _install_fixed_epoch(bin_dir, fixed_epoch)
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
 
     env = {
         "RESTART_VERIFY_TIMEOUT": "5",
@@ -1506,8 +1514,9 @@ def _run_busy_unit_through(
     env.update(knobs)
 
     with _rewrites_on_gate_polls(fleet_dir, UNIT_R, trace_path, rewrites):
-        result = _run_script(
-            bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=spawn_timeout,
+        result = _run_sweep_while_progressing(
+            bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+            stall_timeout=stall_timeout,
         )
 
     return result, _load_state(state_path), read_drain_poll_trace(trace_path)
@@ -1578,6 +1587,20 @@ def _assert_resumed_from_the_busy_loop(result, state, polls):
     )
 
 
+def _run_in_loop_resume(tmp_path, *, stall_timeout, **extra):
+    """`_run_busy_unit_through` for the in-loop resume: UNIT_R drains once the
+    gate has polled it busy, and the busy grace is derived from
+    `stall_timeout` (the ONE binding, see _IN_LOOP_RESUME_STALL_TIMEOUT_SECS)
+    so a regressed resume stalls out instead of force-firing. `extra` goes to
+    `_run_busy_unit_through` as is."""
+    return _run_busy_unit_through(
+        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
+        stall_timeout=stall_timeout,
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
+        **extra,
+    )
+
+
 def test_busy_unit_that_drains_mid_defer_resumes_and_restarts(tmp_path):
     """The ordinary successful outcome of a --drain redeploy: drain_gate's
     IN-LOOP idle verdict (scripts/restart-all-orchestrators.sh::drain_gate,
@@ -1587,12 +1610,8 @@ def test_busy_unit_that_drains_mid_defer_resumes_and_restarts(tmp_path):
     than waiting out the full busy grace. The drain lands only after the
     gate's first busy poll, so the defer-then-resume order does not depend on
     how fast the script starts."""
-    spawn_timeout = _IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS
-
-    result, state, polls = _run_busy_unit_through(
-        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
-        spawn_timeout=spawn_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+    result, state, polls = _run_in_loop_resume(
+        tmp_path, stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS,
     )
 
     _assert_resumed_from_the_busy_loop(result, state, polls)
@@ -1603,24 +1622,43 @@ def test_a_slow_start_still_defers_before_the_drain_lands(tmp_path):
     host load makes it land: the 2026-09-23 merge-gate red.
 
     BASH_ENV is sourced by bash before the script's first line, so the late
-    start is charged against the same spawn budget real slowness is, and
-    modelling it needs no change to FAKE_SYSTEMCTL_SRC, whose verbatim mirror
-    lives in tests/scripts/test_orchestrator_watchdog.py. The budget is the
-    test above's plus the deterministic stall, so the load-dependent part of
-    the run keeps exactly that test's headroom.
+    start is charged to the run's first no-progress stretch, the same stall
+    budget real slowness is, and modelling it needs no change to
+    FAKE_SYSTEMCTL_SRC, whose verbatim mirror lives in
+    tests/scripts/test_orchestrator_watchdog.py. The stall bound is the test
+    above's plus the deterministic stall, so the first no-progress stretch
+    keeps that test's headroom after paying the stall, and every later
+    stretch, which does not pay it, has the stall's worth more.
     """
     slow_start = tmp_path / "slow-start.sh"
     slow_start.write_text(f"sleep {_SLOW_START_SECS}\n")
-    spawn_timeout = _IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS + _SLOW_START_SECS
 
-    result, state, polls = _run_busy_unit_through(
-        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
-        spawn_timeout=spawn_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+    result, state, polls = _run_in_loop_resume(
+        tmp_path, stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS + _SLOW_START_SECS,
         BASH_ENV=str(slow_start),
     )
 
     _assert_resumed_from_the_busy_loop(result, state, polls)
+
+
+def test_the_in_loop_resume_completes_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12058 (pass 20261128T081954-ad1ad6) made
+    deterministic. The run is correct and keeps making progress, so it must
+    complete however long its interpreter starts take."""
+    result, state, polls = _run_in_loop_resume(
+        tmp_path, stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS,
+        spawn_latency_secs=_STARVED_IN_LOOP_SPAWN_LATENCY_SECS,
+    )
+
+    _assert_resumed_from_the_busy_loop(result, state, polls)
+    starved_starts = len(state["calls"]) + len(polls)
+    assert starved_starts * _STARVED_IN_LOOP_SPAWN_LATENCY_SECS > _IN_LOOP_RESUME_STALL_TIMEOUT_SECS, (
+        f"{starved_starts} starved interpreter starts sleep only "
+        f"{starved_starts * _STARVED_IN_LOOP_SPAWN_LATENCY_SECS}s in all, inside the "
+        f"{_IN_LOOP_RESUME_STALL_TIMEOUT_SECS}s bound, so a whole-run bound of that size "
+        "would not have killed this run either and this guard proves nothing; raise "
+        "_STARVED_IN_LOOP_SPAWN_LATENCY_SECS"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1647,17 +1685,17 @@ def test_unit_that_stops_heartbeating_mid_defer_drops_into_the_shorter_grace(
     is 0. A regression that kept waiting out the 60s busy grace instead would
     still eventually restart with the same "proceeding" text, but only after
     consuming the whole busy grace -- which is exactly what the RED proof
-    (mutant MB) demonstrates via `_run_script`'s own timeout.
+    (mutant MB) demonstrates via the run's stall bound.
     """
     # ONE binding feeding both the grace and the timeout -- see
     # df_pytest_isolation.py::wait_proof_grace_secs. Deliberately unreachable here:
     # the point is that the run finishes long before this busy grace would.
-    spawn_timeout = 15
+    stall_timeout = 15
 
     result, state, polls = _run_busy_unit_through(
         tmp_path, [_Rewrite(after="busy", to=overrides)],
-        spawn_timeout=spawn_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        stall_timeout=stall_timeout,
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
         ORCH_DRAIN_UNKNOWN_GRACE_SECS="0",
     )
 
@@ -1716,13 +1754,13 @@ def test_unit_that_stops_heartbeating_mid_defer_proceeds_after_a_nonzero_grace_e
     """
     # ONE binding feeding both the grace and the timeout -- see
     # df_pytest_isolation.py::wait_proof_grace_secs. Deliberately unreachable here.
-    spawn_timeout = 15
+    stall_timeout = 15
     unknown_grace = 3
 
     result, state, polls = _run_busy_unit_through(
         tmp_path, [_Rewrite(after="busy", to=_HB_STALE)],
-        spawn_timeout=spawn_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        stall_timeout=stall_timeout,
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
         ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(unknown_grace),
     )
 
@@ -1793,8 +1831,8 @@ def test_unit_that_drains_during_the_unknown_grace_resumes_after_the_await(
     """
     # ORCH_DRAIN_UNKNOWN_GRACE_SECS is the must-never-elapse bound here (the
     # unit drains on its own a few polls into it); ONE binding still feeds it
-    # from spawn_timeout, per df_pytest_isolation.py::wait_proof_grace_secs.
-    spawn_timeout = 20
+    # from stall_timeout, per df_pytest_isolation.py::wait_proof_grace_secs.
+    stall_timeout = 20
     outlasting = _polls_outlasting(_SHORT_FORCE_FIRE_SECS)
 
     result, state, polls = _run_busy_unit_through(
@@ -1803,9 +1841,9 @@ def test_unit_that_drains_during_the_unknown_grace_resumes_after_the_await(
             _Rewrite(after="busy", to=overrides),
             _Rewrite(after=verdict_label, to=_HB_IDLE, polls=outlasting),
         ],
-        spawn_timeout=spawn_timeout,
+        stall_timeout=stall_timeout,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(_SHORT_FORCE_FIRE_SECS),
-        ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(wait_proof_grace_secs(stall_timeout)),
     )
 
     assert result.returncode == 0, (
@@ -1885,7 +1923,7 @@ def test_busy_stale_busy_oscillation_does_not_reset_the_force_fire_anchor(tmp_pa
     """
     # ORCH_DRAIN_UNKNOWN_GRACE_SECS is a must-never-elapse bound here (the
     # unit comes back busy on its own a few polls into it), so this site wants
-    # the LARGEST spawn timeout a wait-proving test may legally take -- which
+    # the LARGEST stall bound a wait-proving test may legally take -- which
     # is precisely what WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS is defined to be.
     # The 22 -> wait_proof_grace_secs(22)=88 <= 90 derivation, and why that
     # ceiling is load-bearing, live ONCE at that constant in
@@ -1895,7 +1933,7 @@ def test_busy_stale_busy_oscillation_does_not_reset_the_force_fire_anchor(tmp_pa
     # silently-wrong comment, out of reach of
     # test_the_spawn_timeout_cap_is_the_largest_the_ceiling_permits, which
     # pins the constant but cannot see a copy of its arithmetic.
-    spawn_timeout = WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS
+    stall_timeout = WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS
     outlasting = _polls_outlasting(_SHORT_FORCE_FIRE_SECS)
 
     result, state, polls = _run_busy_unit_through(
@@ -1905,9 +1943,9 @@ def test_busy_stale_busy_oscillation_does_not_reset_the_force_fire_anchor(tmp_pa
             _Rewrite(after="stale", to=_HB_BUSY, polls=outlasting),
             _Rewrite(after="busy", to=_HB_IDLE),  # the TRAP -- see the docstring
         ],
-        spawn_timeout=spawn_timeout,
+        stall_timeout=stall_timeout,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(_SHORT_FORCE_FIRE_SECS),
-        ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(wait_proof_grace_secs(stall_timeout)),
     )
 
     context = f"ledger={polls!r} stdout={result.stdout!r}"
@@ -2341,7 +2379,6 @@ def test_every_exit_after_acquisition_is_covered_by_the_release_trap():
 _REQUESTED_TS = 1_791_240_000
 _INVOCATION_R = "caaef715c93445dbb0c1cc608a9f4ef8"
 _INVOCATION_S = "0123456789abcdef0123456789abcdef"
-_DRAIN_SPAWN_TIMEOUT_SECS = 15
 
 
 def _verifying_entry(*, deadline_in):
@@ -2720,7 +2757,7 @@ def test_a_verifying_unit_is_awaited_without_the_busy_grace_until_it_drains(tmp_
     result, state, polls = _run_busy_unit_through(
         tmp_path,
         [_Rewrite(after="verifying", to=_hb_drain([]), polls=2)],
-        spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         initial=_hb_drain([_verifying_entry(deadline_in=3600)]),
         fixed_epoch=_REQUESTED_TS,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS="0",
@@ -2738,7 +2775,7 @@ def test_a_verifying_unit_is_awaited_without_the_busy_grace_until_it_drains(tmp_
 
 def test_an_overdue_unit_is_force_restarted_at_once(tmp_path):
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        tmp_path, [], stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         initial=_hb_drain([_verifying_entry(deadline_in=-10)]),
         fixed_epoch=_REQUESTED_TS,
     )
@@ -2755,7 +2792,7 @@ def test_an_overdue_unit_is_force_restarted_at_once(tmp_path):
 
 def test_a_refused_request_falls_back_to_the_merge_idle_gate_and_force_fires(tmp_path):
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        tmp_path, [], stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         initial=_hb_drain([], halted=False, refused="invocation_mismatch"),
         fixed_epoch=_REQUESTED_TS,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS="0",
@@ -2779,7 +2816,7 @@ def test_a_refused_but_merge_idle_unit_restarts_without_a_defer(tmp_path):
     """The fallback is to the merge-idle gate itself, not to `busy`: a unit
     that refused the request and is idle by the old measure restarts at once."""
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        tmp_path, [], stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         initial={**_hb_drain([], halted=False, refused="sweep_dead"), "merge_idle": True},
         fixed_epoch=_REQUESTED_TS,
     )
@@ -2793,7 +2830,7 @@ def test_a_refused_but_merge_idle_unit_restarts_without_a_defer(tmp_path):
 
 def test_the_verify_wait_cap_force_restarts_a_unit_still_verifying(tmp_path):
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=30,
+        tmp_path, [], stall_timeout=30,
         initial=_hb_drain([_verifying_entry(deadline_in=3600)]),
         fixed_epoch=_REQUESTED_TS,
         ORCH_DRAIN_VERIFY_MAX_WAIT_SECS="2",
@@ -2812,7 +2849,7 @@ def test_a_legacy_heartbeat_under_drain_behaves_exactly_as_before(tmp_path):
     """A unit still on pre-5371 code cannot see the request: the busy gate and
     its force-fire are unchanged, and none of the new lines or verdicts appear."""
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        tmp_path, [], stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         fixed_epoch=_REQUESTED_TS,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS="0",
     )
@@ -3172,17 +3209,17 @@ def test_a_unit_that_acknowledges_the_request_mid_defer_moves_from_busy_to_verif
     """An unacknowledged request reads busy (the unit has not yet halted
     admission), which defers; the later verdicts are announced once each, as
     the verdict changes, and the busy grace stops applying once verifying."""
-    spawn_timeout = _DRAIN_SPAWN_TIMEOUT_SECS
+    stall_timeout = _SWEEP_STALL_TIMEOUT_SECS
     result, state, polls = _run_busy_unit_through(
         tmp_path,
         [
             _Rewrite(after="busy", to=_hb_drain([_verifying_entry(deadline_in=3600)])),
             _Rewrite(after="verifying", to=_hb_drain([])),
         ],
-        spawn_timeout=spawn_timeout,
+        stall_timeout=stall_timeout,
         initial={"merge_idle": False, "drain": None, "verifies_in_flight": []},
         fixed_epoch=_REQUESTED_TS,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
     )
 
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"

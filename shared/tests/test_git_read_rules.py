@@ -21,6 +21,8 @@ _REVISION_ARGS = {
     'status': [],
     'rev-parse': ['HEAD'],
     'ls-files': [],
+    'merge-base': ['HEAD~1', 'HEAD'],
+    'ls-tree': ['HEAD'],
 }
 
 _MUTATING_SUBCOMMANDS = ['commit', 'branch', 'checkout', 'reset', 'push', 'config', 'tag', 'stash']
@@ -35,7 +37,7 @@ class TestRules:
         )
 
     def test_subcommands_without_write_flags_deny_nothing(self) -> None:
-        assert git_read_rules('status', 'rev-parse', 'ls-files').deny == ()
+        assert git_read_rules('status', 'rev-parse', 'ls-files', 'merge-base', 'ls-tree').deny == ()
 
     @pytest.mark.parametrize('subcommand', _MUTATING_SUBCOMMANDS)
     def test_unknown_subcommand_is_refused_by_name(self, subcommand: str) -> None:

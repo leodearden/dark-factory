@@ -1975,6 +1975,20 @@ class ReconciliationConfig(BaseModel):
             'Basis: plans/recon-stage-startup-wedge-rca-2026-09-27.md.'
         ),
     )
+    cycle_progress_stall_threshold_seconds: float = Field(
+        default=3000.0,
+        gt=0,
+        description=(
+            'How long (s) an in-flight full cycle may go without PROGRESS (a '
+            'stage transition, or a write to the executing stage CLI\'s '
+            'transcript) before the cycle-progress alarm files one '
+            'recon_cycle_stalled escalation. Not total elapsed time. Must '
+            'exceed stage_startup_grace_secs plus the 1800s stage cap-wait '
+            'bound plus the 600s stage pre-spawn allowance; that floor is enforced by '
+            'reconciliation/cycle_progress_alarm.py::minimum_stall_threshold_seconds. '
+            'Restart-required.'
+        ),
+    )
     @model_validator(mode='after')
     def _validate_cli_timeouts_within_stage(self) -> 'ReconciliationConfig':
         """Enforce timeout hierarchy: per-CLI budgets and the stage startup grace

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import NamedTuple
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.offline_lane_records import EndedBy, classify_exit
@@ -34,6 +35,12 @@ PYTEST_TESTS_FAILED = 1
 
 #: How much of one failure's pytest section the report quotes; the rest stays in the module's log.
 SECTION_MAX_LINES = 60
+
+#: How much of the end of a no-verdict module's output the report quotes; the rest stays in its log.
+TAIL_MAX_LINES = 40
+
+#: How much of one tail line the report quotes, so one long line cannot flood the lane's record.
+TAIL_LINE_MAX_CHARS = 500
 
 _NODE_SEPARATOR = '::'
 _QUOTE = '#   | '
@@ -76,6 +83,7 @@ class ModuleRun:
     failures: tuple[PytestFailure, ...]
     log_path: Path
     sections: Mapping[PytestFailure, str] = field(default_factory=dict)
+    output_tail: tuple[str, ...] = ()
 
     @property
     def completed(self) -> bool:
@@ -130,9 +138,10 @@ async def run_module(tree: Path, mc: ModuleConfig, env: dict[str, str], timeout:
     if not mc.test_command:
         raise ValueError(f'module {mc.prefix!r} declares no test_command')
     log_path = log_dir / f'{mc.prefix.replace("/", "--")}.log'
-    returncode, _, timed_out = await _run_cmd(mc.test_command, tree, timeout, env=env, log_path=log_path)
-    failures, sections = await asyncio.to_thread(_parse_log, log_path)
-    return ModuleRun(mc.prefix, returncode, _module_end(returncode, timed_out), failures, log_path, sections)
+    returncode, message, timed_out = await _run_cmd(mc.test_command, tree, timeout, env=env, log_path=log_path)
+    log = await asyncio.to_thread(_parse_log, log_path)
+    ended = _module_end(returncode, timed_out)
+    return ModuleRun(mc.prefix, returncode, ended, log.failures, log_path, log.sections, _output_tail(log.text, message))
 
 
 def _module_end(returncode: int, timed_out: bool) -> ModuleEnd:
@@ -141,19 +150,45 @@ def _module_end(returncode: int, timed_out: bool) -> ModuleEnd:
     return ModuleEnd.SIGNAL if classify_exit(returncode) is EndedBy.SIGNAL else ModuleEnd.EXIT
 
 
-def _parse_log(log_path: Path) -> tuple[tuple[PytestFailure, ...], dict[PytestFailure, str]]:
-    output = log_path.read_bytes().decode(errors='replace') if log_path.exists() else ''
-    failures = parse_pytest_failures(output)
-    return failures, failure_sections(output, failures)
+class _ParsedLog(NamedTuple):
+    text: str
+    failures: tuple[PytestFailure, ...]
+    sections: dict[PytestFailure, str]
+
+
+def _parse_log(log_path: Path) -> _ParsedLog:
+    """*log_path*'s text, the failures it names and their sections; a log never written holds nothing."""
+    text = log_path.read_bytes().decode(errors='replace') if log_path.exists() else ''
+    failures = parse_pytest_failures(text)
+    return _ParsedLog(text, failures, failure_sections(text, failures))
+
+
+def _output_tail(output: str, message: str) -> tuple[str, ...]:
+    """The last TAIL_MAX_LINES lines of *output*, ending with *message* whenever it is not *output* itself.
+
+    *message* is verify.py::_run_cmd's second slot: the output on a clean exit, otherwise the
+    cause of the run's end (its timeout and budget, or the exception that cut it short), which
+    no log line records.
+    """
+    cause = message.rstrip('\n').splitlines() if message != output else []
+    lines = [*output.rstrip('\n').splitlines(), *cause][-TAIL_MAX_LINES:]
+    return tuple(_clipped(line) for line in lines)
+
+
+def _clipped(line: str) -> str:
+    hidden = len(line) - TAIL_LINE_MAX_CHARS
+    return f'{line[:TAIL_LINE_MAX_CHARS]}... {hidden} more chars' if hidden > 0 else line
 
 
 def render_report(runs: Sequence[ModuleRun], elapsed: float) -> list[str]:
-    """The report's lines: each failure module-qualified, their quoted sections, each module's end, then a pytest-shaped summary.
+    """The report's lines: each failure module-qualified, their quoted sections, the quoted end of each
+    no-verdict module's output, each module's end, then a pytest-shaped summary.
 
     The summary line is the lane's proof of a complete session, so it is printed only when every module completed.
     """
     lines = [_failure_line(run.module, failure) for run in runs for failure in run.failures]
     lines += [line for run in runs for failure in run.failures for line in _section_lines(run, failure)]
+    lines += [line for run in runs for line in _tail_lines(run)]
     lines += [f'# {run.module}: rc={run.returncode} ended={run.ended} log={run.log_path}' for run in runs]
     if runs and all(run.completed for run in runs):
         kinds = [failure.kind for run in runs for failure in run.failures]
@@ -180,6 +215,16 @@ def _section_lines(run: ModuleRun, failure: PytestFailure) -> list[str]:
         f'# {failure.kind} {AuditNode(run.module, failure.node_id)}:',
         *(f'{_QUOTE}{_unlinked(line)}' for line in shown),
         *([f'{_QUOTE}... {hidden} more lines in {run.log_path}'] if hidden else []),
+    ]
+
+
+def _tail_lines(run: ModuleRun) -> list[str]:
+    """The end of *run*'s output if it reached no verdict, quoted so its cause outlives the tree."""
+    if run.completed or not run.output_tail:
+        return []
+    return [
+        f'# {run.module} reached no verdict; its output ended:',
+        *(f'{_QUOTE}{_unlinked(line)}' for line in run.output_tail),
     ]
 
 

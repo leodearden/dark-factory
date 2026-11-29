@@ -64,19 +64,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from shared.project_layout import MARKUP_GUARD_JOURNAL_RELPATH, markup_guard_journal_dir
+
 from orchestrator.mcp import markup_sink
 
 logger = logging.getLogger(__name__)
 
-#: Where the journal lives under project_root. Beside
-#: ``data/orchestrator/agent-transcripts``, in the tree an operator already
-#: greps, and under the repo-root-gitignored ``/data/`` so a journal line can
-#: never contaminate a diff or a verify.
-#:
-#: THIS CONSTANT IS THE SINGLE OWNER of the path an operator is told to read:
-#: the storm escalation's ``attribution_source`` is composed from it rather than
-#: respelling it, so the instruction and the artifact cannot drift apart.
-MARKUP_JOURNAL_DIRNAME = 'data/orchestrator/markup-guard'
+#: The journal directory relative to project_root, for operator prose such as
+#: the storm escalation's ``attribution_source``. The location's owner is
+#: ``shared/src/shared/project_layout.py::MARKUP_GUARD_JOURNAL_RELPATH``.
+MARKUP_JOURNAL_DIRNAME = MARKUP_GUARD_JOURNAL_RELPATH
 
 #: The opening angle bracket and the JSON unicode escape it is written as.
 #:
@@ -261,7 +258,7 @@ def journal_path(project_root: Path, server_label: str) -> Path:
     part into the one path an operator is told to open. If volume ever changes,
     adding rotation is a later, separable decision.
     """
-    return project_root / MARKUP_JOURNAL_DIRNAME / f'{server_label}.jsonl'
+    return markup_guard_journal_dir(project_root) / f'{server_label}.jsonl'
 
 
 def make_fact_journal(
@@ -438,10 +435,16 @@ def make_fact_journal(
         # seek-and-write atomic with no cross-process lock to take, but that
         # atomicity is guaranteed only for a BOUNDED write — so the record is
         # capped rather than trusted to be small.
+        #
+        # O_NOFOLLOW because sandboxed agents can write this directory (task
+        # 12150) while unsandboxed servers append here too: a planted symlink
+        # fails the open with ELOOP instead of redirecting the append.
         payload = line.encode('utf-8')
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            fd = os.open(
+                path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644,
+            )
             try:
                 # THE RETURN VALUE IS NOT IGNORED. ``write(2)`` may report a
                 # SHORT count — classically near ENOSPC, or on a large write

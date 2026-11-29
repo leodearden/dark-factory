@@ -17,10 +17,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
+from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
 from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, load_program_dotenv, pass_config
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.verify_cancel import (
@@ -792,6 +793,22 @@ def check_config(config_path: Path | None):
         else:
             click.echo(f'  {uk.path}')
     sys.exit(1)
+
+
+@main.command('describe-config-key')
+@click.argument('path')
+def describe_config_key_cmd(path: str):
+    """Say whether PATH is an orchestrator config key, and what kind.
+
+    PATH is a dotted YAML path such as git.spare_warm_lanes. The command reads
+    the OrchestratorConfig schema and no config file, so it answers the same for
+    any project. The reload tier comes from config.py::RELOADABLE_FIELDS. Exits 0
+    for a key or section and 1 when no such key exists. To lint a whole config
+    file, use check-config.
+    """
+    result = describe_config_key(path, OrchestratorConfig, RELOADABLE_FIELDS)
+    click.echo(render_config_key_lookup(result))
+    sys.exit(0 if isinstance(result, ConfigKey) else 1)
 
 
 def _hand_exit_to_fired_watchdog(
