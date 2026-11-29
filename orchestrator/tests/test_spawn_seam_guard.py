@@ -7,6 +7,7 @@ import sys
 import types
 from unittest.mock import patch
 
+import _spawn_seam_guard
 import pytest
 from _spawn_seam_guard import (
     SpawnSeam,
@@ -132,3 +133,13 @@ class TestEnforceSpawnSeamsRestored:
             assert orchestrator.verify._run_cmd is real_run_cmd
         finally:
             leaked.stop()
+
+
+class TestSuiteWiring:
+    def test_the_guard_is_registered_as_a_plugin(self, request):
+        assert request.config.pluginmanager.is_registered(_spawn_seam_guard)
+
+    def test_a_monkeypatched_seam_is_undone_before_the_check(self, monkeypatch):
+        """Pins the hook placement; why a fixture would fail here: ``_spawn_seam_guard.py``."""
+        monkeypatch.setattr('orchestrator.verify._run_cmd', _Sentinel('monkeypatched run_cmd'))
+        monkeypatch.setattr('asyncio.create_subprocess_exec', _Sentinel('monkeypatched exec'))
