@@ -23,7 +23,7 @@ class TestArmFields:
         assert asked == ARM_FIELDS
 
     def test_it_names_every_gate_arm(self):
-        assert ARM_FIELDS == {
+        every_gate_arm = {
             'mem_full_avg10',
             'runqueue_ratio',
             'own_cpu_some_avg10',
@@ -32,6 +32,7 @@ class TestArmFields:
             'io_some_avg10',
             'cpu_some_avg10',
         }
+        assert every_gate_arm == ARM_FIELDS
 
     def test_it_is_public(self):
         assert 'ARM_FIELDS' in shared.psi.__all__
