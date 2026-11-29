@@ -69,7 +69,8 @@ directories: No such file or directory". The call reported "Exit code 1",
 although every command in it succeeded. Where the `cd` persists, the NEXT call
 is refused unrun with "Working directory ... no longer exists, so this command
 was not run", even a call that opens with an absolute `cd`; the shell is then
-put back at its launch directory (observed 2026-11-18, CLI 2.1.325).
+put back at its launch directory (observed 2026-11-18, CLI 2.1.325). ANOTHER
+process removing the directory your shell stands in strands it the same way.
 
 - Run the entered part in a subshell, `( cd "$D" && <command> )`, so the `cd`
   ends with it. Or pass the directory instead of entering it: `git -C "$D"`,
@@ -79,16 +80,15 @@ put back at its launch directory (observed 2026-11-18, CLI 2.1.325).
   outside it. `cd ..` from a subdirectory of it does not get you out. Nor does
   `cd "$(git rev-parse --show-toplevel)"` from inside a scratch worktree: that
   answers with the scratch worktree itself.
-- The same getcwd line and "not run" refusal follow when ANOTHER process
-  removes the directory your shell stands in: a task worktree removed when its
-  task merges or is cleaned up, another session's `git worktree remove`. You
-  cannot prevent that, so do not stand in a directory you do not own: read
-  another checkout or task worktree through `git -C <dir>` and absolute paths,
-  not a `cd`. Once refused that way, the directory is gone: re-issue the
-  command from an absolute path.
+- Another process can remove the directory your shell stands in: a task
+  worktree is removed when its task merges or is cleaned up, and another
+  session can `git worktree remove` a scratch tree. You cannot prevent that,
+  so do not stand in a directory you do not own: read another checkout or task
+  worktree through `git -C <dir>` and absolute paths, not a `cd`.
 - A getcwd line or "Exit code 1" straight after such a removal is the stranded
   shell, not a failure of your commands: read their own output. A call refused
-  as "not run" did nothing, so re-issue it.
+  as "not run" did nothing, and the shell is back at its launch directory, so
+  re-issue it with absolute paths.
 """
 
 BASH_CWD_ANCHOR_GUIDANCE = LINGERING_CD_GUIDANCE + DELETED_CWD_GUIDANCE
