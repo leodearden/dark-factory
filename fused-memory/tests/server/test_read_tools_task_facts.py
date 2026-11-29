@@ -7,19 +7,21 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _fm_helpers import _make_rate_limit_error
 from _out_of_band_task_writes import write_task_out_of_band
 from mcp.server.fastmcp import FastMCP
 
+from fused_memory.backends.graphiti_client import NodeNotFoundError
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_service import MemoryService, SearchResults
 
 PROJECT = 'dark_factory'
 NO_STORE = {'unavailable': 'no task store configured'}
@@ -133,4 +135,101 @@ class TestSearch:
         reply = await _search(store.server(_search_service(SearchResults([]))), limit=0)
 
         assert reply['error_type'] == 'ValidationError'
+        assert 'task_facts' not in reply
+
+
+@pytest.fixture
+def graph_service(mock_config) -> MemoryService:
+    service = MemoryService(mock_config)
+    service.graphiti = MagicMock()
+    service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+    return service
+
+
+async def _get_entity(server: FastMCP, name: str) -> dict[str, Any]:
+    return await server._tool_manager.call_tool('get_entity', {'name': name, 'project_id': PROJECT})
+
+
+async def _get_entity_by_uuid(server: FastMCP, entity_uuid: str) -> dict[str, Any]:
+    return await server._tool_manager.call_tool(
+        'get_entity_by_uuid', {'entity_uuid': entity_uuid, 'project_id': PROJECT},
+    )
+
+
+class TestGetEntity:
+    @pytest.mark.asyncio
+    async def test_the_node_is_structural_and_an_edge_mention_is_mentioned(
+        self, store: Store, graph_service: MemoryService,
+    ):
+        node_task = await store.add('Wire the reply')
+        edge_task = await store.add('Land the store read')
+        store.merge(edge_task, 'feedc0de')
+        node = {'uuid': 'n1', 'name': f'Task {node_task}', 'summary': 's', 'labels': []}
+        edge = {
+            'uuid': 'e1', 'fact': f'Task {node_task} waits for task {edge_task}',
+            'valid_at': None, 'invalid_at': None,
+        }
+        graph_service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[node])
+        graph_service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[edge])
+
+        reply = await _get_entity(store.server(graph_service), f'Task {node_task}')
+
+        first, second = reply['task_facts']['tasks']
+        assert (first['ref'], first['binding'], first['status']) == (
+            f'{PROJECT}:{node_task}', 'structural', 'pending',
+        )
+        assert 'n1' in first['result_ids']
+        assert (second['ref'], second['binding'], second['result_ids'], second['status']) == (
+            f'{PROJECT}:{edge_task}', 'mentioned', ['e1'], 'done',
+        )
+        assert reply['nodes'] == [node]
+        assert [(e['uuid'], e['fact']) for e in reply['edges']] == [('e1', edge['fact'])]
+
+    @pytest.mark.asyncio
+    async def test_a_degraded_lookup_still_carries_task_facts(self, store: Store, graph_service: MemoryService):
+        graph_service.graphiti.search_nodes = AsyncMock(return_value=[])
+        graph_service.graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
+
+        reply = await _get_entity(store.server(graph_service), 'X')
+
+        assert reply['degraded'] is True
+        assert reply['task_facts']['tasks'] == []
+
+    @pytest.mark.asyncio
+    async def test_no_task_store_is_unavailable(self, graph_service: MemoryService):
+        node = {'uuid': 'n1', 'name': 'Task 12', 'summary': 's', 'labels': []}
+        graph_service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[node])
+        graph_service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+
+        reply = await _get_entity(create_mcp_server(graph_service), 'Task 12')
+
+        assert reply['task_facts'] == NO_STORE
+
+
+class TestGetEntityByUuid:
+    @pytest.mark.asyncio
+    async def test_the_node_is_structural_with_its_live_status(self, store: Store):
+        task_id = await store.add('Wire the reply')
+        store.merge(task_id, 'abc123def')
+        node = {'uuid': 'n1', 'name': f'Task {task_id}', 'summary': 's'}
+        service = MagicMock()
+        service.get_entity_by_uuid = AsyncMock(return_value=dict(node))
+
+        reply = await _get_entity_by_uuid(store.server(service), 'n1')
+
+        assert reply['task_facts']['tasks'] == [{
+            'ref': f'{PROJECT}:{task_id}', 'binding': 'structural', 'result_ids': ['n1'],
+            'lookup': 'found', 'status': 'done', 'title': 'Wire the reply',
+            'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
+        }]
+        assert {key: reply[key] for key in node} == node
+
+    @pytest.mark.asyncio
+    async def test_a_missing_node_carries_no_task_facts(self, store: Store):
+        service = MagicMock()
+        service.get_entity_by_uuid = AsyncMock(side_effect=NodeNotFoundError('Entity node not found: n1'))
+
+        reply = await _get_entity_by_uuid(store.server(service), 'n1')
+
+        assert reply['error_type'] == 'NodeNotFoundError'
         assert 'task_facts' not in reply
