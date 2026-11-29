@@ -609,7 +609,9 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   tracked template `scripts/deploy/verify-host-wrapper.template.sh`, never
   hand-written: it exports the dispatcher's own tool PATH
   (`verify_runner.py::REMOTE_TOOL_PATH_PRELUDE`) and the host's
-  `wrapper_env` defaults, logs a START and an EXIT line, and runs the
+  `wrapper_env` defaults, logs a START and an EXIT line (to
+  `~/.local/state/orchestrator/wrapper.log`, rolled to `wrapper.log.1` once it
+  passes 4 MiB, so it stays bounded), and runs the
   Dark-Factory checkout's venv entry point.
   **The shim contract (task 6565).** The run line is
   `"${ORCH_GATE_BIN:-<df_checkout_path>/.venv/bin/orchestrator}" "$@"`.
