@@ -7,6 +7,7 @@ a fake, and every record lands in a real escalation queue under tmp_path.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -25,6 +26,7 @@ from fused_memory.services.falkor_server_alarm import (
     ANCHOR_TASK_IDS,
     FalkorAlarmKind,
     FalkorServerAlarm,
+    start_falkor_server_alarm,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -432,3 +434,73 @@ class TestPersistentlyUnreadable:
         _, fired = await self._fail_until_alarm(alarm, clock, server)
 
         assert _kinds(fired) == [FalkorAlarmKind.UNREADABLE]
+
+
+_LOOP_CONFIG = FalkorServerAlarmConfig(check_interval_seconds=0.01, read_timeout_seconds=0.05)
+
+
+class _CountingServer(_FakeServer):
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.identity_reads = 0
+        self._read = asyncio.Event()
+
+    async def read_server_identity(self) -> FalkorServerIdentity:
+        self.identity_reads += 1
+        self._read.set()
+        return await super().read_server_identity()
+
+    async def reads(self, count: int) -> None:
+        """Return once the server has been read *count* times in all."""
+        while self.identity_reads < count:
+            self._read.clear()
+            await self._read.wait()
+
+
+async def _stop(task: asyncio.Task[None]) -> None:
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+class TestTheLoop:
+    @virtual_clock_test
+    async def test_the_loop_reads_the_server_repeatedly(self, tmp_path: Path) -> None:
+        server = _CountingServer()
+        task = start_falkor_server_alarm(server, _LOOP_CONFIG, project_root=str(tmp_path))
+        try:
+            await asyncio.wait_for(server.reads(2), timeout=2)
+            assert task.get_name() == 'falkor_server_alarm'
+        finally:
+            await _stop(task)
+
+    @virtual_clock_test
+    async def test_cancelling_the_task_ends_it_cleanly(self, tmp_path: Path) -> None:
+        server = _CountingServer()
+        task = start_falkor_server_alarm(server, _LOOP_CONFIG, project_root=str(tmp_path))
+        await asyncio.wait_for(server.reads(1), timeout=2)
+
+        await _stop(task)
+
+        assert task.done()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_filing_does_not_stop_the_loop(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        unopenable = escalation_queue_dir(tmp_path).parent
+        unopenable.parent.mkdir(parents=True, exist_ok=True)
+        unopenable.write_text('a file where the queue directory must go')
+        server = _CountingServer(settings=_LOW_TIMEOUT)
+
+        with caplog.at_level(logging.ERROR, logger=_ALARM_LOGGER):
+            task = start_falkor_server_alarm(server, _LOOP_CONFIG, project_root=str(tmp_path))
+            try:
+                await server.reads(3)
+            finally:
+                await _stop(task)
+
+        assert any(
+            r.name == _ALARM_LOGGER and 'could not open the escalation queue' in r.getMessage()
+            for r in caplog.records
+        )
