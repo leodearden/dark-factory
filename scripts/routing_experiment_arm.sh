@@ -24,11 +24,18 @@
 # 4. Calls reload_config on every experiment unit through the shared transport
 #    (scripts/_config_reload_gate.py). A unit whose MCP is not listening is SKIPPED
 #    with a warning, never a failure: its config is re-read at its next start, so
-#    a halted or idle unit arms itself when it comes back. A unit that answers with
-#    a reload error FAILS the arming.
-# 5. Appends one JSON line to data/orchestrator/routing_experiments.jsonl recording
-#    the salt, rule ids, treatment_from and the commit it names (rules_landed_in),
-#    armed_at and per-unit dispositions. treatment_from is the readout gate's anchor
+#    a halted or idle unit arms itself when it comes back. Each unit's reload must
+#    confirm it committed a re-read of <project_root>/dark-factory-orchestrator.yaml,
+#    the file that unit's `orchestrator run --config` names (its ORCH_CONFIG_PATH);
+#    see scripts/_config_reload_gate.py::fetch_reload_report. A unit that answers
+#    with a reload error, re-read another file (a port mis-paired with another
+#    root, say) or rolled its reload back FAILS the arming. So does any other
+#    error raised while reloading or recording a unit (reason `unexpected`). A
+#    failed unit never stops the loop: the rest are still reloaded and recorded.
+# 5. Appends one JSON line to data/orchestrator/routing_experiments.jsonl, whether
+#    or not a unit failed, recording the salt, rule ids, treatment_from and the
+#    commit it names (rules_landed_in), armed_at and per-unit dispositions.
+#    treatment_from is the readout gate's anchor
 #    for "when did arm 1 start"; armed_at records when every reachable unit
 #    reloaded. plans/routing-experiment-substrate-prd.md, section "Experiment 1:
 #    rules (γ, δ)", "Sequencing hazard".
@@ -119,10 +126,12 @@ echo "routing_experiment_arm: treatment from ${TREATMENT_FROM}: main ${RULES_LAN
 # 4. Reload every reachable unit; 5. record the flip.
 "$PY" - "$HERE" "$SALT" "$RULES" "$TREATMENT_FROM" "$RULES_LANDED_IN" \
     "$ROOT/data/orchestrator/routing_experiments.jsonl" "${ROOT_PORT_PAIRS[@]}" <<'PYEOF'
-import json, sys, datetime, pathlib
+import json, os, sys, datetime, pathlib, traceback
 here, salt, rules, treatment_from, rules_landed_in, ledger, *root_port_pairs = sys.argv[1:]
 sys.path.insert(0, here)
 import _config_reload_gate as gate
+
+UNIT_CONFIG_NAME = "dark-factory-orchestrator.yaml"
 
 record = {
     "salt": salt, "rule_ids": rules.split(","),
@@ -132,8 +141,9 @@ record = {
 }
 failed = False
 for root, port in zip(root_port_pairs[0::2], root_port_pairs[1::2]):
+    config_path = os.path.join(root, UNIT_CONFIG_NAME)
     try:
-        report = gate.fetch_reload_report(port, committed_as=f"routing split {salt}", config_path=None)
+        report = gate.fetch_reload_report(port, committed_as=f"routing split {salt}", config_path=config_path)
         applied = report.get("applied")
         record["units"].append({"root": root, "port": port, "status": "reloaded", "applied": applied})
         print(f"routing_experiment_arm: {root}:{port} reloaded; applied={applied}")
@@ -146,6 +156,11 @@ for root, port in zip(root_port_pairs[0::2], root_port_pairs[1::2]):
             failed = True
             record["units"].append({"root": root, "port": port, "status": "failed", "reason": kind, "detail": exc.detail})
             print(f"routing_experiment_arm: FAILED {root}:{port}: {exc.detail}", file=sys.stderr)
+    except Exception as exc:
+        failed = True
+        record["units"].append({"root": root, "port": port, "status": "failed", "reason": "unexpected", "detail": repr(exc)})
+        traceback.print_exc()
+        print(f"routing_experiment_arm: FAILED {root}:{port}: unexpected {exc!r}; its reload may or may not have run", file=sys.stderr)
 
 path = pathlib.Path(ledger); path.parent.mkdir(parents=True, exist_ok=True)
 with path.open("a") as fh:
