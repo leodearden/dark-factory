@@ -96,6 +96,7 @@ def _psi(
     own_cgroup: str = '',
     own_read_ok: bool = False,
     cpu_some60: float = 0.0,
+    io_full10: float = 0.0,
 ) -> PsiSample:
     """Build a PsiSample; all metrics idle (0.0) unless overridden."""
     return PsiSample(
@@ -110,6 +111,7 @@ def _psi(
         own_cgroup=own_cgroup,
         own_read_ok=own_read_ok,
         cpu_some60=cpu_some60,
+        io_full10=io_full10,
     )
 
 
@@ -286,25 +288,29 @@ class TestDispatchAdmissionMetricRanking:
     """The metric reported in the dispatch_deferred event is the highest-ranked
     tripping arm, in PRD plans/load-throttle-harmonisation-prd.md D10 rank:
     mem_full_avg10 > runqueue_ratio > own_cpu_some_avg10 > mem_some_avg10 >
-    io_some_avg10 > cpu_some_avg10 (the legacy CPU arm ranks last)."""
+    io_full_avg10 > io_some_avg10 > cpu_some_avg10 (the legacy CPU arm ranks
+    last). The io tests drive io_full_avg10, the default-on io arm (ruling
+    2026-11-26, task 11899)."""
 
-    async def test_cpu_and_io_both_saturated_reports_io(self) -> None:
-        data = await _sole_deferral_data(_psi(cpu_some10=90.0, io_some10=50.0), cpu_arm_cfg())
+    async def test_cpu_and_io_full_both_saturated_reports_io_full(self) -> None:
+        data = await _sole_deferral_data(_psi(cpu_some10=90.0, io_full10=50.0), cpu_arm_cfg())
 
-        assert data['metric'] == 'io_some_avg10'
+        assert data['metric'] == 'io_full_avg10'
 
-    async def test_io_only_saturated_reports_io(self) -> None:
-        data = await _sole_deferral_data(_psi(io_some10=50.0), cpu_arm_cfg())
+    async def test_io_full_only_saturated_reports_io_full(self) -> None:
+        data = await _sole_deferral_data(_psi(io_full10=50.0), cpu_arm_cfg())
 
-        assert data['metric'] == 'io_some_avg10'
+        assert data['metric'] == 'io_full_avg10'
 
-    async def test_mem_some_outranks_io(self) -> None:
-        data = await _sole_deferral_data(_psi(mem_some10=20.0, io_some10=50.0), cpu_arm_cfg())
+    async def test_mem_some_outranks_io_full(self) -> None:
+        data = await _sole_deferral_data(_psi(mem_some10=20.0, io_full10=50.0), cpu_arm_cfg())
 
         assert data['metric'] == 'mem_some_avg10'
 
     async def test_mem_full_outranks_every_other_arm(self) -> None:
-        sample = _psi(cpu_some10=90.0, mem_some10=99.0, mem_full10=50.0, io_some10=99.0)
+        sample = _psi(
+            cpu_some10=90.0, mem_some10=99.0, mem_full10=50.0, io_some10=99.0, io_full10=99.0,
+        )
 
         data = await _sole_deferral_data(sample, cpu_arm_cfg())
 
@@ -331,6 +337,24 @@ class TestDispatchAdmissionV2Arms:
             own_cpu_some10=99.0,
             own_read_ok=True,
         )
+        scheduler._dispatched = {'inflight1'}
+        scheduler.get_tasks = AsyncMock(return_value=[_heavy_task('H')])
+
+        result = await scheduler.acquire_next()
+
+        assert result is not None
+        assert result.task_id == 'H'
+        assert [e for e in event_store.events if e[0] == 'dispatch_deferred'] == []
+
+    async def test_default_config_ignores_io_some_when_io_full_is_low(self) -> None:
+        """Ruling 2026-11-26 (task 11899): io "some" is off by default."""
+        event_store = _RecordingEventStore()
+        scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1, psi_admission=PsiAdmissionConfig()),
+            event_store=cast(EventStore, event_store),
+        )
+        scheduler.finish_startup()
+        scheduler._read_psi_sample = lambda: _psi(io_some10=99.0, io_full10=1.0)
         scheduler._dispatched = {'inflight1'}
         scheduler.get_tasks = AsyncMock(return_value=[_heavy_task('H')])
 
