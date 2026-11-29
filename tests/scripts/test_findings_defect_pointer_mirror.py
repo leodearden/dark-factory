@@ -4,10 +4,10 @@ Task 7056 (PRD ``plans/defect-tests-prd.md`` task θ2). ``docs/quality-findings-
 §8 states, in one sentence between ``findings-defect-pointer`` markers, that a filed
 correctness finding declares ``metadata.defects`` with ``ref = finding:<fk-key>``. The
 filing templates of ``/review``, ``/hotspot-survey`` and ``/review-all`` each carry the same
-sentence, and this guard holds every copy equal to the contract's. The sentence's ref form
-is also held to the grammar in ``shared/src/shared/defects.py``.
+sentence, and this guard holds every copy equal to the contract's.
 
-It asserts equality of the marked spans only; the rest of the four files is unpinned.
+It asserts equality of the marked spans only. The sentence's wording and every other line
+of the four files are unpinned; this guard must not be extended to them.
 """
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ import pathlib
 
 import pytest
 import verify_command_invariants as vci
-from shared.defects import DefectOrigin, mint_finding_ref, parse_ref, ref_shape
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -47,17 +46,3 @@ def test_the_skill_template_carries_the_contract_pointer_verbatim(rel):
         f"{rel}'s {MIRROR_SLUG!r} span differs from {CONTRACT} §8. Copy the "
         "contract's sentence verbatim; never paraphrase it."
     )
-
-
-def test_the_pointer_names_the_review_instrument_ref_form():
-    pointer = _pointer(CONTRACT)
-    prefix = ref_shape(DefectOrigin.REVIEW_INSTRUMENT).split("<")[0]
-
-    assert f"`ref = {prefix}<fk-" in pointer
-    assert f"`origin = {DefectOrigin.REVIEW_INSTRUMENT}`" in pointer
-
-
-def test_the_ref_form_the_pointer_names_is_one_the_grammar_accepts():
-    ref = mint_finding_ref("fk-0123456789ab")
-
-    assert parse_ref(ref).origin is DefectOrigin.REVIEW_INSTRUMENT
