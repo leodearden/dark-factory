@@ -109,11 +109,10 @@ DELETER_TTL = 'ttl-expiry'
 # drift silently (see the design decision on this task), while these tags are
 # stable string constants a reader can grep straight to.
 #
-# This tuple is ALSO sweep_deletion_guard's benign-deleter set: an id deleted
-# under any of these tags clears a Stage 1 deletion-anomaly flag. That includes
-# an agent's mcp_delete_memory of a protected cycle_summary mirror, which kept
-# its flag while the MCP path was untombstoned; restoring that is ticket
-# tkt_0RXHXSKZKDYHBG8V5E227MH85V.
+# This tuple is ALSO sweep_deletion_guard's benign-deleter set, except that an
+# MCP_DELETE_MEMORY_DELETER tombstone whose victim matches
+# mem0_tombstone.is_protected_mirror_record keeps the flag
+# (sweep_deletion_guard.py::_classify).
 #
 # Hand-transcribed here, not imported, because this module is import-light by
 # contract (module docstring above: only recon_pool_map and
@@ -124,6 +123,7 @@ DELETER_TTL = 'ttl-expiry'
 # constants (imported lazily, inside the test body) so drift between this
 # description and the live code fails a test rather than silently diverging —
 # the same arrangement MARKER_KINDS already has with recon_ledger.MARKER_KINDS.
+MCP_DELETE_MEMORY_DELETER = 'mcp_delete_memory'
 MEM0_TOMBSTONE_DELETERS = (
     'stage1_flag_marker_gc_sweep',
     'stage2_persistence_marker_gc_sweep',
@@ -131,7 +131,7 @@ MEM0_TOMBSTONE_DELETERS = (
     'stage1_cycle_summary_trim',
     'stage2_cycle_summary_trim',
     'consolidate_memories',
-    'mcp_delete_memory',
+    MCP_DELETE_MEMORY_DELETER,
 )
 
 

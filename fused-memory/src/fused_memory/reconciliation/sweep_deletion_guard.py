@@ -18,8 +18,8 @@ absent too, and would keep every flag.  The cycle whose buffer held that
 deletion does see it, and keeps any flag naming it; the Stage-1 prompt tells
 the LLM to report such an id in a flag of its own.
 
-This module imports only downward (flag_identity, recon_self_model, the
-event model); none of those may import it back.
+This module imports only downward (flag_identity, mem0_tombstone,
+recon_self_model, the event model); none of those may import it back.
 """
 
 from __future__ import annotations
@@ -31,7 +31,11 @@ from typing import Any
 
 from fused_memory.models.reconciliation import EventType, ReconciliationEvent
 from fused_memory.reconciliation.flag_identity import FlagTypeFamily, extract_flag_uuids
-from fused_memory.reconciliation.recon_self_model import MEM0_TOMBSTONE_DELETERS
+from fused_memory.reconciliation.mem0_tombstone import is_protected_mirror_record
+from fused_memory.reconciliation.recon_self_model import (
+    MCP_DELETE_MEMORY_DELETER,
+    MEM0_TOMBSTONE_DELETERS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,20 +85,25 @@ async def _read_tombstone(
     return tombstone if isinstance(tombstone, dict) else None
 
 
-def _swept_record(memory_id: str, tombstone: dict[str, Any] | None) -> dict[str, Any]:
-    """The provenance of one swept id, classified by who (if anyone) tombstoned it."""
-    deleter = tombstone.get('deleter') if tombstone is not None else None
+def _classify(tombstone: dict[str, Any] | None) -> str:
+    """Who (if anyone) tombstoned a swept id, and whether that was expected."""
     if tombstone is None:
-        classification = 'untombstoned'
-    elif isinstance(deleter, str) and deleter in _BENIGN_SWEEP_DELETERS:
-        classification = 'benign'
-    else:
-        classification = 'undocumented_deleter'
+        return 'untombstoned'
+    deleter = tombstone.get('deleter')
+    if not isinstance(deleter, str) or deleter not in _BENIGN_SWEEP_DELETERS:
+        return 'undocumented_deleter'
+    if deleter == MCP_DELETE_MEMORY_DELETER and is_protected_mirror_record(tombstone):
+        return 'agent_deleted_protected_record'
+    return 'benign'
+
+
+def _swept_record(memory_id: str, tombstone: dict[str, Any] | None) -> dict[str, Any]:
+    """The provenance of one swept id, classified by :func:`_classify`."""
     return {
         'memory_id': memory_id,
-        'deleter': deleter,
+        'deleter': tombstone.get('deleter') if tombstone is not None else None,
         'deleting_run_id': tombstone.get('deleting_run_id') if tombstone is not None else None,
-        'classification': classification,
+        'classification': _classify(tombstone),
     }
 
 
@@ -115,8 +124,12 @@ async def filter_benign_sweep_deletion_flags(
     id is ``benign`` when its tombstone's ``deleter`` is in
     :data:`~fused_memory.reconciliation.recon_self_model.MEM0_TOMBSTONE_DELETERS`,
     ``undocumented_deleter`` when it names any other deleter, and
-    ``untombstoned`` otherwise.  The events arm is what makes an untombstoned
-    deletion visible at all.
+    ``untombstoned`` otherwise.  An ``mcp_delete_memory`` tombstone whose victim
+    is a protected cycle_summary mirror is ``agent_deleted_protected_record``:
+    attributed but not expected, because the MCP tool deletes whatever an agent
+    names, while the sweeps and ``consolidate_memories`` delete against a
+    validated policy.  The events arm is what makes an untombstoned deletion
+    visible at all.
 
     **Fail direction is KEEP.**  A flag is dropped only when it has at least
     one swept id and every one is benign.  A single unexplained swept id, or
