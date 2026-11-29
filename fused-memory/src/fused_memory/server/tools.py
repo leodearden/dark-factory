@@ -5280,9 +5280,11 @@ def create_mcp_server(
         its original shape. Absence is NOT proof of the converse: a miss with
         no ``tombstone`` key is not evidence that the record was not
         deliberately deleted, for two independent reasons. (1) Several Mem0
-        delete paths write no tombstone at all;
+        delete paths write no tombstone at all. The maintained enumeration
+        of them is the module docstring of
+        ``reconciliation/mem0_tombstone.py``, and
         ``reconciliation/recon_self_model.py::render_cycle_summary_section``
-        is the maintained enumeration of them. (2) Even a written tombstone
+        restates it for agents. (2) Even a written tombstone
         expires after ``mem0_tombstone.MEM0_TOMBSTONE_TTL_DAYS``. The
         lookup is guarded and never runs on the hit branch, so it can only add
         information to an already-correct answer — a tombstone failure can
@@ -5324,7 +5326,11 @@ def create_mcp_server(
             and the field that answers "where did its content go?" from the
             dead id alone. It is ``None`` for a GC/trim sweep, which absorbs
             nothing into anything. ``deleting_agent_id`` (task 4861) is the
-            agent that issued the delete, ``None`` for a Python sweep.
+            agent that issued the delete, ``None`` for a Python sweep. For
+            the ``mcp_delete_memory`` deleter, ``deleting_run_id`` is the
+            delete's causation id. That is the recon run when the caller
+            passed ``metadata._causation_id``, and otherwise a per-call id
+            that joins only to that delete's write-journal row.
 
             A hit additionally carries an optional ``grouped`` key (task 3129)
             when the record participates in a parent/child group: a CANONICAL
@@ -5817,7 +5823,9 @@ def create_mcp_server(
         A confirmed ``store='mem0'`` delete leaves a deletion tombstone for
         every record it destroyed, cascaded children included, readable from
         ``get_memory_by_id`` on the dead id; the result reports
-        ``tombstones_written`` and ``tombstones_expected``.
+        ``tombstones_written`` and ``tombstones_expected``. A cascade that
+        fails partway is not confirmed, so the children it had already
+        destroyed get no tombstone.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)

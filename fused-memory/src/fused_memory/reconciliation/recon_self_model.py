@@ -110,7 +110,10 @@ DELETER_TTL = 'ttl-expiry'
 # stable string constants a reader can grep straight to.
 #
 # This tuple is ALSO sweep_deletion_guard's benign-deleter set: an id deleted
-# under any of these tags clears a Stage 1 deletion-anomaly flag.
+# under any of these tags clears a Stage 1 deletion-anomaly flag. That includes
+# an agent's mcp_delete_memory of a protected cycle_summary mirror, which kept
+# its flag while the MCP path was untombstoned; restoring that is ticket
+# tkt_0RXHXSKZKDYHBG8V5E227MH85V.
 #
 # Hand-transcribed here, not imported, because this module is import-light by
 # contract (module docstring above: only recon_pool_map and
@@ -621,7 +624,10 @@ def render_cycle_summary_section() -> str:
         '(`deleter`), the run that performed the deletion (`deleting_run_id`), '
         "and the victim's metadata. An `mcp_delete_memory` tombstone also "
         'names the issuing agent (`deleting_agent_id`) and, for a '
-        'consolidation, the verified survivor (`absorbed_by`). Before '
+        'consolidation, the verified survivor (`absorbed_by`). Its '
+        "`deleting_run_id` is the delete's causation id: the recon run when "
+        'the caller passed `metadata._causation_id`, otherwise a per-call id '
+        "that joins only to that delete's write-journal row. Before "
         'reporting a missing memory as silent loss, consult it: a tombstone '
         'means the record was deliberately deleted by a named path. Reporting a capped-pool '
         'eviction as fleet-wide data loss is a real failure mode — it '
@@ -632,8 +638,9 @@ def render_cycle_summary_section() -> str:
         'reasons: (1) several Mem0 delete paths write no tombstone at all — '
         'the targeted-recon completion-echo delete, the harness '
         'status-correction delete, the scope-freshness snapshot pool cap, '
-        'the auto-consolidation revert of its own canonical, and the '
-        'audit-trail archive discard; and (2) even a written tombstone '
+        'the auto-consolidation revert of its own canonical, the '
+        'audit-trail archive discard, and the children that a failed '
+        '`cascade=True` delete had already taken; and (2) even a written tombstone '
         'expires after `mem0_tombstone.MEM0_TOMBSTONE_TTL_DAYS` days. Treat '
         'this as a point-in-time scope, not a closed set.\n\n'
         "`record_type='ledger_stamp'` marks Python's deterministic code mirror "

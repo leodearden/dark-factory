@@ -18,7 +18,7 @@ checking each one:
   - ``server.tools.consolidate_memories`` (its supersede arm);
   - the MCP ``delete_memory`` tool, through
     ``server.delete_tombstone.tombstone_confirmed_delete``, cascaded
-    children included.
+    children included when the cascade completes.
 
   The last two build their victims with :func:`victim_from_record`.
 - The two protected-record predicates (:func:`is_protected_mirror_record`,
@@ -56,6 +56,13 @@ Besides the four callers above, the task-4861 triage found these deletes:
   - ``reconciliation.targeted.TargetedReconciler._delete_stale_completion_echoes``;
   - ``reconciliation.harness.ReconciliationHarness._delete_status_correction_memories``;
   - ``reconciliation.scope_freshness._pool_cap_scope_snapshots``.
+
+- Not tombstoned: the children that a failed ``cascade=True`` MCP delete
+  had already taken (an open follow-up, ticket tkt_0RXHXSR2HEFP3MAFCH6GC1ZBTP).
+  The service deletes children first, so the call can end with some of them
+  gone and journaled: a ``ParentHasChildrenError`` on a surviving child, or
+  a backend error mid-loop. The tool tombstones only a delete that the
+  service reports as ``deleted``.
 
 Why this module exists
 ----------------------
