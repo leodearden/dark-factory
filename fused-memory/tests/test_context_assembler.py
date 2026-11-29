@@ -10,8 +10,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from _clip_assertions import assert_elided
+from _out_of_band_task_writes import write_task_out_of_band
 
-from fused_memory.config.schema import ReconciliationConfig
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import ReconciliationConfig, TaskmasterConfig
 from fused_memory.models.memory import MemoryCategory, MemoryResult, SourceStore
 from fused_memory.models.reconciliation import (
     ContextFetchFailure,
@@ -28,6 +30,7 @@ from fused_memory.reconciliation.context_assembler import (
     estimate_tokens,
     format_event,
 )
+from fused_memory.reconciliation.stage1_payload_format import format_context_items
 
 
 def _make_event(
@@ -1440,3 +1443,121 @@ class TestAFailedContextFetchIsRecorded:
 
         assert [e.id for e in result.events] == [event.id]
         assert result.context_fetch_failures == ()
+
+
+
+# ── Live task facts block (plans/live-task-facts-at-recall-prd.md B11) ──
+
+LIVE_PROJECT = 'test_project'
+
+
+@pytest_asyncio.fixture
+async def task_store(tmp_path):
+    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
+    await backend.start()
+    try:
+        yield backend
+    finally:
+        await backend.close()
+
+
+async def _add_task(backend: SqliteTaskBackend, root: str, title: str, *, status: str | None = None) -> str:
+    task_id = (await backend.add_task(project_root=root, title=title))['id']
+    if status is not None:
+        write_task_out_of_band(root, task_id, status=status)
+    return task_id
+
+
+def _searching(*results: MemoryResult) -> AsyncMock:
+    return AsyncMock(search=AsyncMock(return_value=list(results)))
+
+
+def _live_assembler(memory, taskmaster, root: str, known_projects: dict[str, str] | None = None) -> ContextAssembler:
+    return ContextAssembler(
+        memory_service=memory,
+        taskmaster=taskmaster,
+        config=_make_config(),
+        project_root=root,
+        known_projects=known_projects if known_projects is not None else {LIVE_PROJECT: root},
+    )
+
+
+def _block(payload, event: ReconciliationEvent) -> str:
+    item = payload.context_items[f'task-facts:{event.id}']
+    assert item.source == 'task'
+    assert item.formatted.startswith('**Live task status**')
+    return item.formatted
+
+
+class TestLiveTaskFactsBlock:
+    @pytest.mark.asyncio
+    async def test_a_mentioned_task_gets_its_live_status_and_survives_stage1_formatting(
+        self, task_store, tmp_path,
+    ):
+        root = str(tmp_path / 'proj')
+        done = await _add_task(task_store, root, 'Ship the fix', status='done')
+        event = _make_event(project_id=LIVE_PROJECT, payload={'content_preview': 'the fix'})
+        memory = _searching(_make_memory_result(content=f'Task {done} remains pending'))
+
+        payload = await _live_assembler(memory, task_store, root).assemble([event], LIVE_PROJECT)
+
+        [line] = [ln for ln in _block(payload, event).splitlines() if '(done)' in ln]
+        assert f'{done} "Ship the fix" (done)' in line
+        assert line in format_context_items(payload.context_items)[0]
+
+    @pytest.mark.asyncio
+    async def test_results_naming_no_task_add_no_block(self, task_store, tmp_path):
+        root = str(tmp_path / 'proj')
+        results = [_make_memory_result(content='Leo prefers small commits') for _ in range(2)]
+        event = _make_event(project_id=LIVE_PROJECT, payload={'content_preview': 'commits'})
+
+        payload = await _live_assembler(_searching(*results), task_store, root).assemble([event], LIVE_PROJECT)
+
+        assert set(payload.context_items) == {r.id for r in results}
+
+    @pytest.mark.asyncio
+    async def test_a_task_event_gets_one_block_over_all_its_hint_searches(self, task_store, tmp_path):
+        root = str(tmp_path / 'proj')
+        hinted = await _add_task(task_store, root, 'Hinted task')
+        write_task_out_of_band(
+            root, hinted, metadata=json.dumps({'memory_hints': {'queries': ['first', 'second']}}),
+        )
+        mentioned = await _add_task(task_store, root, 'Mentioned task', status='in-progress')
+        event = _make_event(
+            EventType.task_created, project_id=LIVE_PROJECT, payload={'task_id': hinted},
+        )
+        memory = _searching(_make_memory_result(content=f'Task {mentioned} still needs review'))
+
+        payload = await _live_assembler(memory, task_store, root).assemble([event], LIVE_PROJECT)
+
+        assert [key for key in payload.context_items if key.startswith('task-facts:')] == [
+            f'task-facts:{event.id}',
+        ]
+        assert f'{mentioned} "Mentioned task" (in-progress)' in _block(payload, event)
+
+    @pytest.mark.asyncio
+    async def test_the_registry_reaches_the_read_of_a_foreign_project(self, task_store, tmp_path):
+        root = str(tmp_path / 'proj')
+        reify_root = str(tmp_path / 'reify')
+        cancelled = await _add_task(task_store, reify_root, 'Reify cleanup', status='cancelled')
+        event = _make_event(project_id=LIVE_PROJECT, payload={'content_preview': 'reify'})
+        memory = _searching(_make_memory_result(content=f'Reify task {cancelled} was cancelled'))
+        assembler = _live_assembler(
+            memory, task_store, root, known_projects={LIVE_PROJECT: root, 'reify': reify_root},
+        )
+
+        payload = await assembler.assemble([event], LIVE_PROJECT)
+
+        assert f'reify:{cancelled} "Reify cleanup" (cancelled)' in _block(payload, event)
+
+    @pytest.mark.asyncio
+    async def test_no_task_store_says_it_could_not_check(self, tmp_path):
+        root = str(tmp_path / 'proj')
+        event = _make_event(project_id=LIVE_PROJECT, payload={'content_preview': 'the fix'})
+        memory = _searching(_make_memory_result(content='Task 31 remains pending'))
+
+        payload = await _live_assembler(memory, None, root).assemble([event], LIVE_PROJECT)
+
+        [line] = [ln for ln in _block(payload, event).splitlines() if 'could not check' in ln]
+        assert '31' in line
+        assert 'no task store configured' in line
