@@ -575,3 +575,17 @@ async def test_a_candidate_dispatched_while_unseeded_keeps_its_anchor_through_th
     assert rebuilt.anchor('C') == T_ANCHOR
     assert rebuilt.anchor('D2') == T_UPDATED
     assert rebuilt.anchor('B') == T_BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_a_task_repended_at_start_while_unseeded_ages_from_its_first_dispatch_after_the_next_seed(
+    tmp_path: Path,
+) -> None:
+    rig, wall, d1_started = await _unseeded_run(tmp_path)
+
+    rebuilt = _rig(tmp_path, tasks=rig.tasks, wall=wall, run_id='run-next-start')
+    await rebuilt.scheduler.seed_first_eligible()
+
+    assert rebuilt.anchor('D1') == d1_started
+    restarted = _rig(tmp_path, tasks=rig.tasks, wall=wall, run_id='run-after-the-seed')
+    assert restarted.anchor('D1') == d1_started
