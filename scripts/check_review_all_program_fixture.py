@@ -1051,46 +1051,44 @@ def _sitting(run: ProgramRun) -> Invocation:
     return expect_exit(_render(run, '--sitting', '1'), 0, 'program_doc.py --sitting 1')
 
 
-SITTING_SCREEN = re.compile(r'^screen \d+ of \d+$')
-SITTING_CLOSING = 'lead_rulable — one uncontested yes/no block'
 SITTING_ITEM = re.compile(r'^(\S+:\S+) \[\w+\] ')
+SITTING_UNTRIAGED = re.compile(r'^\S+:\S+ \[\w+\] \[untriaged\] ')
+SITTING_FOR_LEAD = 'for the lead: '
 
 
-def _sitting_blocks(stdout: str) -> list[tuple[str, dict[str, str]]]:
-    """Each screen or closing block: its header, and each item ref's line with its detail lines."""
-    blocks: list[tuple[str, dict[str, str]]] = []
+def _sitting_items(stdout: str) -> dict[str, str]:
+    """Each item ref the sitting lists for the human, with its line and detail lines, in order."""
+    items: dict[str, str] = {}
     ref = None
     for line in stdout.splitlines():
-        if SITTING_SCREEN.match(line) or line == SITTING_CLOSING:
-            blocks.append((line, {}))
-            ref = None
-        elif blocks and (item := SITTING_ITEM.match(line)):
+        if item := SITTING_ITEM.match(line):
             ref = item[1]
-            blocks[-1][1][ref] = line
-        elif blocks and ref is not None and line.startswith(' '):
-            blocks[-1][1][ref] += '\n' + line.strip()
-    return blocks
+            items[ref] = line
+        elif ref is not None and line.startswith(' '):
+            items[ref] += '\n' + line.strip()
+        else:
+            ref = None
+    return items
 
 
-def _pending_refs(sitting: Invocation) -> list[str]:
-    return [ref for header, items in _sitting_blocks(sitting.stdout) if header != SITTING_CLOSING for ref in items]
+def _for_lead(sitting: Invocation) -> str | None:
+    lines = [line for line in sitting.stdout.splitlines() if line.startswith(SITTING_FOR_LEAD)]
+    return lines[0][len(SITTING_FOR_LEAD):] if len(lines) == 1 else None
 
 
 def _expect_first_sitting(run: ProgramRun) -> None:
     sitting = _sitting(run)
-    blocks = _sitting_blocks(sitting.stdout)
-    questions = fixture_return('S1.author.amend.json')['open_questions']
-    human = {f'S1:{q["id"]}': q for q in questions if q['needs_human']}
+    items = _sitting_items(sitting.stdout)
+    questions = {f'S1:{q["id"]}': q for q in fixture_return('S1.author.amend.json')['open_questions']}
+    refs = list(dict.fromkeys(f'{line["stream"]}:{line["id"]}' for line in run.ledger() if line['op'] == 'question'))
     draft = f'draft: {run.home}/prds/S1/{Path(fixture_return("S1.author.json")["prd_path"]).name}'
-    screens = [items for header, items in blocks if header != SITTING_CLOSING]
-    expect(any(set(human) <= set(items) for items in screens), f'{sorted(human)} share one screen', sitting)
-    items = {ref: text for screen in screens for ref, text in screen.items()}
-    for ref, question in human.items():
-        expect(f'recommendation: {question["recommendation"]}' in items.get(ref, '') and draft in items.get(ref, ''),
+    expect(list(items) == refs, f'with no triage the sitting lists {refs} for the human in recorded order, '
+                                f'not {list(items)}', sitting)
+    for ref, question in questions.items():
+        text = items.get(ref, '')
+        expect(bool(SITTING_UNTRIAGED.match(text)), f'{ref} is marked untriaged', sitting)
+        expect(f'recommendation: {question["recommendation"]}' in text and draft in text,
                f'{ref} shows its recommendation and {draft}', sitting)
-    closing = [ref for header, block in blocks if header == SITTING_CLOSING for ref in block]
-    lead = [f'S1:{q["id"]}' for q in questions if q.get('lead_rulable')]
-    expect(closing == lead, f'the closing lead_rulable block holds {lead}, not {closing}', sitting)
 
 
 def b16_sitting(walk: Walk) -> str:
@@ -1104,12 +1102,72 @@ def b16_sitting(walk: Walk) -> str:
                               ('probe it first', 'human', ('--answers', 'S1:Q2', '--reask'))):
         expect_exit(_rule(run, ruling, *extra, by=by), 0, f'record.py rule {" ".join(extra)}')
     ruled = _sitting(run)
-    expect(_pending_refs(ruled) == ['S1:Q2'], 'after the rulings only the re-asked S1:Q2 is pending', ruled)
+    expect(list(_sitting_items(ruled.stdout)) == ['S1:Q2'], 'after the rulings only the re-asked S1:Q2 is pending', ruled)
     expect_exit(run.run('apply_return.py', run.put_inbox('S1.investigate-Q2.json')), 0,
                 'apply_return.py applies S1.investigate-Q2')
     settled = _sitting(run)
     expect(settled.stdout == 'nothing pending\n', 'after the investigate return nothing is pending', settled)
-    return 'Q1+Q2 on one screen with recommendations and draft, Q3 closing; Q2 alone after rulings; then nothing'
+    return 'untriaged Q1-Q3 listed for the human with recommendations and draft; Q2 alone after rulings; then nothing'
+
+
+SITTING_FIXTURE = FIXTURE_DIR / 'sitting'
+
+
+def _sitting_run(walk: Walk) -> ProgramRun:
+    """S1 authored and amended, and S3 authored with its two sitting questions: wave 1's five questions."""
+    run = walk.new_run('b17-sitting-document')
+    run.init()
+    run.apply_returns('S1.author.json')
+    run.apply_returns('S1.author.amend.json', amend=True)
+    run.apply_returns('S3.author.sitting.json')
+    return run
+
+
+def _triaged(run: ProgramRun) -> Invocation:
+    return expect_exit(run.run('triage.py', '--run', run.run_id, SITTING_FIXTURE / 'triage.json'), 0,
+                       'triage.py records the fixture triage draft')
+
+
+SITTING_FILES = ('sections/S1.json', 'sections/S3.json', 'carried.json')
+
+
+def _sitting_round(run: ProgramRun) -> Path:
+    return run.home / 'sittings' / 'wave-1' / 'round-1'
+
+
+def _put_sitting_files(run: ProgramRun) -> None:
+    """The fixture sections and carried-over points, at their wave 1 round 1 paths."""
+    for name in SITTING_FILES:
+        target = _sitting_round(run) / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SITTING_FIXTURE / name, target)
+
+
+def b17_sitting_document(walk: Walk) -> str:
+    run = _sitting_run(walk)
+    triaged = _triaged(run)
+    expect(str(run.home / 'triage.json') in triaged.stdout, 'triage.py names the record it wrote', triaged)
+    sitting = _sitting(run)
+    listed = list(_sitting_items(sitting.stdout))
+    expect(listed == ['S1:Q1', 'S1:Q2', 'S3:Q1'], f'the triaged sitting lists S1:Q1, S1:Q2, S3:Q1, not {listed}', sitting)
+    expect(_for_lead(sitting) == 'S1:Q3 (lead), S3:Q2 (duplicate of S1:Q1)',
+           'the for-the-lead line names S1:Q3 and S3:Q2', sitting)
+    run.record_copy()
+    brief = _sitting_round(run) / 'briefs' / 'S1.md'
+    written = expect_exit(_brief(run, 'S1', 'sitting'), 0, 'gen_brief.py S1 sitting')
+    expect(written.stdout == f'wrote {brief}\n' and brief.is_file(), f'the sitting brief is written at {brief}', written)
+    _put_sitting_files(run)
+    expect_exit(run.run('sitting_check.py', '--run', run.run_id, '--wave', '1'), 0,
+                'sitting_check.py passes the fixture sections and carried-over points')
+    rendered = expect_exit(run.run('sitting_render.py', '--run', run.run_id, '--wave', '1'), 0,
+                           'sitting_render.py renders the fixture sitting')
+    outputs = [_sitting_round(run) / name for name in ('sitting.md', 'answer-key.json')]
+    expect(all(path.is_file() and str(path) in rendered.stdout for path in outputs),
+           f'sitting_render.py writes and names {", ".join(map(str, outputs))}', rendered)
+    expect_exit(run.run('sitting_answers.py', '--run', run.run_id, '--wave', '1', SITTING_FIXTURE / 'reply.md'), 0,
+                'sitting_answers.py reads the fixture reply')
+    return ('triage recorded; --sitting lists three for the human and names two for the lead; S1 writer brief; '
+            'fixture sitting checked, rendered and its reply read')
 
 
 def _entry_points() -> list[Path]:
@@ -1164,6 +1222,7 @@ SCENARIOS = (
     Scenario('B12', 'rulings', b12_rulings),
     Scenario('B13', 'clerk ingest', b13_clerk_ingest),
     Scenario('B16', 'sitting', b16_sitting),
+    Scenario('B17', 'sitting document', b17_sitting_document),
     Scenario('B14', 'stdlib and any-cwd', b14_stdlib_and_any_cwd),
 )
 
