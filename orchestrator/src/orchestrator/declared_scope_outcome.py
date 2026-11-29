@@ -31,6 +31,9 @@ logger = logging.getLogger(__name__)
 
 _LANDED_LINES_TIMEOUT_SECONDS = 60.0
 
+# Orchestrator scratch: files_landed leaves it out too (git_ops.py::GitOps.get_merge_diff_files).
+_TASK_SCRATCH_PREFIX = '.task/'
+
 
 @dataclass(frozen=True)
 class DeclaredScopeOutcome:
@@ -63,7 +66,7 @@ def _stamp(task_id: str, metadata: Mapping[str, object]) -> DeclaredScope | None
 async def _landed_lines(
     task_id: str, repo: str | os.PathLike[str], merge_sha: str,
 ) -> tuple[int, int] | None:
-    """(every path, every non-test path) added + deleted lines of ``merge_sha^1..merge_sha``."""
+    """(all, non-test) added + deleted lines of the paths ``merge_sha^1..merge_sha`` lands."""
     try:
         churn = await asyncio.to_thread(
             path_churn, repo, f'{merge_sha}^1', merge_sha, _LANDED_LINES_TIMEOUT_SECONDS,
@@ -74,8 +77,9 @@ async def _landed_lines(
             task_id, merge_sha, exc,
         )
         return None
-    total = sum(lines for _path, lines in churn)
-    nontest = sum(lines for path, lines in churn if path_class(path) is not PathClass.TEST)
+    landed = [(path, lines) for path, lines in churn if not path.startswith(_TASK_SCRATCH_PREFIX)]
+    total = sum(lines for _path, lines in landed)
+    nontest = sum(lines for path, lines in landed if path_class(path) is not PathClass.TEST)
     return total, nontest
 
 

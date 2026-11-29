@@ -14,6 +14,7 @@ from shared.quality_series.git_lines import (
     LandedLines,
     ModuleLines,
     PathClass,
+    git_output,
     landed_lines,
     module_key,
     path_churn,
@@ -166,11 +167,6 @@ class TestPathChurn:
             'pkg/src/pkg/mod/blob.js': 0,
         }
 
-    def test_a_binary_blob_reads_zero_lines(self, merged) -> None:
-        repo, base, merge = merged
-        churn = dict(path_churn(repo.root, base, merge, timeout_s=60))
-        assert churn['pkg/src/pkg/mod/blob.js'] == 0
-
     def test_an_unknown_sha_is_a_missing_object(self, merged) -> None:
         repo, base, _ = merged
         with pytest.raises(GitObjectMissing):
@@ -181,3 +177,15 @@ class TestPathChurn:
         plain.mkdir()
         with pytest.raises(GitUnavailable):
             path_churn(plain, 'a' * 40, 'b' * 40, timeout_s=60)
+
+
+def test_a_git_that_cannot_be_spawned_is_git_unavailable(
+    merged, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _, _ = merged
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    (bin_dir / 'git').write_text('#!/bin/sh\n')
+    monkeypatch.setenv('PATH', str(bin_dir))
+    with pytest.raises(GitUnavailable):
+        git_output(repo.root, ['rev-parse', 'HEAD'], timeout_s=60)

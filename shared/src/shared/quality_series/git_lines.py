@@ -28,7 +28,7 @@ __all__ = [
 
 
 class GitUnavailable(Exception):
-    """git is not installed, the directory is not a repository, or git failed for another reason."""
+    """git is missing or cannot be spawned, the directory is not a repository, or git failed."""
 
 
 class GitObjectMissing(Exception):
@@ -120,6 +120,8 @@ def _run_git(
         raise GitTimeout(f'git {args[0]} in {os.fspath(repo)} exceeded {timeout_s}s') from exc
     except FileNotFoundError as exc:
         raise GitUnavailable(f'no git binary to run in {os.fspath(repo)}') from exc
+    except OSError as exc:
+        raise GitUnavailable(f'cannot spawn git in {os.fspath(repo)}: {exc}') from exc
 
 
 def _classify_failure(

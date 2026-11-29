@@ -131,6 +131,37 @@ class TestLandedLines:
         assert (outcome.lines_total, outcome.lines_nontest) == (None, None)
         assert (outcome.band, outcome.files_landed) == ('narrow', len(landing.files))
 
+    async def test_a_git_that_cannot_be_spawned_is_unknown_lines(
+        self, landing: LandedMerge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=_LOGGER)
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'git').write_text('#!/bin/sh\n')
+        monkeypatch.setenv('PATH', str(bin_dir))
+
+        outcome = await _outcome(landing, metadata=_stamped(['a.py']))
+
+        assert (outcome.lines_total, outcome.lines_nontest) == (None, None)
+        assert (outcome.band, outcome.files_landed) == ('narrow', len(landing.files))
+        assert len(_warnings(caplog)) == 1
+
+    async def test_task_scratch_lines_count_nowhere_as_its_files_do_not_land(
+        self, tmp_path: Path,
+    ) -> None:
+        scratch = land_branch(tmp_path / 'scratch', {
+            'pkg/src/pkg/x.py': numbered_lines(_SRC_LINES, 'src'),
+            '.task/plan.json': numbered_lines(9, 'plan'),
+        })
+
+        outcome = await declared_scope_outcome(
+            task_id=_TASK_ID, metadata={}, recorded_files=None, landed=['pkg/src/pkg/x.py'],
+            repo=scratch.repo, merge_sha=scratch.merge_sha,
+        )
+
+        assert (outcome.lines_total, outcome.lines_nontest) == (_SRC_LINES, _SRC_LINES)
+
 
 @pytest.mark.asyncio
 async def test_event_data_is_exactly_the_six_fields(landing: LandedMerge) -> None:
