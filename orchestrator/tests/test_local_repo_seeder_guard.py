@@ -38,7 +38,6 @@ _NOT_YET_MIGRATED = frozenset({
     'test_deterministic_provenance_wire_e2e.py',  # debt: task 11025
     'test_dry_run_unblock.py',  # debt: task 11026
     'test_git_repo_isolation_guard.py',
-    'test_merge_queue_bounce.py',
     'test_merge_queue_conflict_graph.py',
     'test_merge_queue_invariant_integration_gate.py',
     'test_merge_queue_multihost_wiring.py',
