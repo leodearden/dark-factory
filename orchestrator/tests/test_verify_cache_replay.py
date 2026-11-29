@@ -158,7 +158,7 @@ class TestPlanReplay:
         alpha = modules[0]
         task_plan = verify_plan.derive_verify_plan(
             ['alpha/src/alpha/__init__.py'], [alpha], cache_config(repo),
-            lambda path: (repo / path).read_text(), role='task',
+            lambda path: (repo / path).read_text() if (repo / path).is_file() else None, role='task',
         )
         task_replay = await _replay(repo, [alpha], access, role='task', plan=task_plan)
         keyed = {unit_id for unit_id, decided in task_replay.modules.items() if decided.key is not None}

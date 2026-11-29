@@ -182,6 +182,12 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
         'maps; its makereport hookwrapper never replaces a result. A host that skips it can only fail a '
         'strict-marker project closed. The I5 gates the mode also governs are not on the merge path.',
     ),
+    'merge_screen': Classified(
+        Fidelity.MERGE_NEUTRAL,
+        'Task 7920: read only by the task-role merge screen. verify_plan.py::_task_screen_applies '
+        "tests role == 'task' before it reads merge_screen.manifest, so a merge-role verify never "
+        'reads it and plans exactly as under the kill switch.',
+    ),
     'verify_admission_background_promote_secs': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
     'verify_admission_enabled': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
     'verify_admission_nice_background': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),

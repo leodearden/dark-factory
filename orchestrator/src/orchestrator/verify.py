@@ -5401,7 +5401,7 @@ class VerifyResult:
     contention: dict | None = None
     # Machine-readable record of the VerifyPlan (verify_plan.py, PRD task γ)
     # that drove this verification attempt: VerifyPlan.to_dict() — {'runs':
-    # [...], 'needs_pipeline_guard_check': bool}. Deliberately a plain
+    # [...], 'needs_pipeline_guard_check': bool, 'screen_notes': [...]}. Deliberately a plain
     # JSON-native dict (NOT a nested VerifyPlan dataclass), mirroring
     # `contention` immediately above, so the generic codec
     # (result_to_dict=asdict / result_from_dict=VerifyResult(**d)) round-trips
@@ -10309,6 +10309,11 @@ async def _run_scoped_verification_body(
         # their work. The artifact widening and both planner sites below read
         # this one on-disk set.
         existing_files = [f for f in task_files or () if (worktree / f).exists()]
+        # Shared structural-content cache (task γ amendment): threaded into
+        # every worktree_reader below, so a touched file or the screen
+        # manifest is read from disk at most once per attempt instead of once
+        # per (module, observability) consumer.
+        _content_cache: dict[str, str | None] = {}
         narrowed = await _run_narrow_gate(
             narrow_gate if role == 'merge' else None,
             list(config.module_configs_or_empty.values()),
@@ -10319,19 +10324,28 @@ async def _run_scoped_verification_body(
         )
         if narrowed is not None:
             return narrowed
+        screen: verify_plan.TaskScreen | None = None
         if task_files:
-            # Task 5296: a touched behavioural artifact (a skills/ script, an
-            # agent-prompt SKILL.md, the root yaml) runs the registered
-            # modules whose tests consume it, even when the task owns none.
-            # Idempotent: the remote task leg already receives the widened
-            # set from task_verify_dispatch.py::TaskVerifyDispatcher._scope_of.
-            widened_modules = verify_plan.with_artifact_consumer_modules(
-                config, module_configs, existing_files, role,
+            # Tasks 5296 and 7920: the task-role module set is widened by the
+            # registered modules the plan demands, the consumers of a touched
+            # behavioural artifact and the modules holding runnable merge
+            # screen ids (verify_plan.py::with_demanded_modules). Idempotent:
+            # the remote task leg already receives the widened set from
+            # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of. The
+            # screen is evaluated once per attempt, on a worker thread, and
+            # shared with derive_verify_plan below (verify_plan.py::task_screen).
+            screen = await asyncio.to_thread(
+                verify_plan.task_screen, config, module_configs, existing_files, role,
+                _worktree_reader(worktree, cache=_content_cache),
+            )
+            widened_modules = verify_plan.with_demanded_modules(
+                config, module_configs, existing_files, role, screen,
             )
             added = [mc.prefix for mc in widened_modules[len(module_configs):]]
             if added:
                 logger.info(
-                    'Verification scope: adding %d behavioural-artifact consumer module(s): %s',
+                    'Verification scope: adding %d module(s) the plan demands '
+                    '(behavioural-artifact consumers, merge screen): %s',
                     len(added), ', '.join(added),
                 )
             module_configs = widened_modules
@@ -10376,11 +10390,6 @@ async def _run_scoped_verification_body(
                 )
             # Apply file-level scoping within each subproject when task_files given
             if task_files:
-                # Shared structural-content cache (task γ amendment): threaded
-                # into derive_verify_plan's worktree_reader below, so a
-                # touched file is read from disk at most once per attempt
-                # instead of once per (module, observability) consumer.
-                _content_cache: dict[str, str | None] = {}
                 # Plan-authoritative execution (task κ,
                 # verify-scope-inversion-prd.md): derive_verify_plan is the
                 # SOLE decision tree for module scope now — classify_file
@@ -10395,6 +10404,7 @@ async def _run_scoped_verification_body(
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_pkg_tests=_worktree_pkg_test_lister(worktree),
+                    screen=screen,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)
                 scoped_prefixes = {mc.prefix for mc in scoped}
