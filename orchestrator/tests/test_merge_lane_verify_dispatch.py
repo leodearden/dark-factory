@@ -1021,17 +1021,6 @@ def _plan_for(item: RealMergeItem) -> ChainPlan:
     return ChainPlan(snapshot=(), base=merge_commit, depth=2, verify_is_local=True)
 
 
-def _released_lanes(monkeypatch: pytest.MonkeyPatch) -> list[Path | None]:
-    """Each chain lane the verify gives back, recorded instead of released."""
-    released: list[Path | None] = []
-
-    async def _record(git_ops: GitOps, lane: Path | None, *, warm: bool) -> None:
-        released.append(lane)
-
-    monkeypatch.setattr('orchestrator.merge_lane.inflight_verify.release_chain_build_lane', _record)
-    return released
-
-
 def _decisions(ports: _Ports) -> list[tuple[Any, ...]]:
     return [call[1:] for call in ports.calls if call[0] == 'decide_successor_base']
 
@@ -1072,7 +1061,6 @@ class TestAPlannedChainBuildsInTheVerifyTask:
     ) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         calls = _recorded_per_call(dispatcher, monkeypatch)
-        released = _released_lanes(monkeypatch)
         item = await scene.merged_item()
         link = await scene.merged_item('link')
         link_commit = link.merge_result.merge_commit
@@ -1084,6 +1072,7 @@ class TestAPlannedChainBuildsInTheVerifyTask:
             link_request_ids=(link.request.request_id,), link_tips=('k' * 40,),
         )
         scene.ports.built = chain
+        assert link.merge_wt is not None and link.merge_wt.exists()
 
         entry = await _launched(await asyncio.wait_for(dispatcher.dispatch(item), 5))
 
@@ -1098,7 +1087,7 @@ class TestAPlannedChainBuildsInTheVerifyTask:
         assert decided_tree.verified_commit == link_commit
         assert entry.chain is chain and entry.tree is decided_tree
         assert [(call['merge_sha'], call['chain_items']) for call in calls] == [(link_commit, 2)]
-        assert released == [link.merge_wt]
+        assert not link.merge_wt.exists(), 'the verify gave the cold chain lane back'
 
     async def test_a_planned_entrys_tree_base_is_resolved_at_dispatch(
         self, scene: _Scene,
