@@ -92,7 +92,7 @@ def read_base_stamp(base_target: Path) -> str | None:
             return None
         gen = base_target.parent / base_target.readlink()
         stamp = gen.with_name(gen.name + '.basecommit').read_text().strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     return stamp or None
 

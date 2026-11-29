@@ -113,6 +113,10 @@ class TestReadBaseStamp:
         target = make_stamped_base(tmp_path / 'base', stamp=stamp_text)
         assert read_base_stamp(target) is None
 
+    def test_a_basecommit_that_is_not_utf8_has_no_stamp(self, tmp_path: Path) -> None:
+        target = make_stamped_base(tmp_path / 'base', stamp=b'\xff\xfe\n')
+        assert read_base_stamp(target) is None
+
 
 @pytest.fixture
 def side_branched_repo(tmp_path: Path) -> tuple[Path, dict[str, str]]:
