@@ -3098,11 +3098,11 @@ class ReconciliationHarness:
 
     async def _stop_cycle_progress_alarm(self) -> None:
         task, self._cycle_progress_task = self._cycle_progress_task, None
-        if task is None:
-            return
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._cycle_progress_alarm.close()
 
     async def run_loop(self) -> None:
         """Management loop — discover active projects, spawn per-project loops.
@@ -3602,9 +3602,9 @@ class ReconciliationHarness:
         """Run one cycle-progress alarm check; return the stalls it filed."""
         return await self._cycle_progress_alarm.check_once()
 
-    async def _file_cycle_stall(self, stall: CycleStall) -> bool:
+    def _file_cycle_stall(self, stall: CycleStall) -> bool:
         # Read at file time: _start_escalation_server may create the queue lazily.
-        return await file_cycle_stall(self._escalation_queue, stall)
+        return file_cycle_stall(self._escalation_queue, stall)
 
     async def run_full_cycle(
         self,

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -30,6 +32,7 @@ PROJECT_ID = 'dark_factory'
 RUN_ID = '0123abcd-4567-89ef-0123-456789abcdef'
 STARTED_AT = '2026-11-24T06:00:00+00:00'
 PROGRESSED_AT = datetime(2026, 11, 24, 6, 5, tzinfo=UTC)
+STALLED_FOR = timedelta(seconds=3001.4)
 SUBJECT = f'recon-{RUN_ID[:8]}'
 
 
@@ -41,8 +44,8 @@ def _stall(progressed_at: datetime = PROGRESSED_AT) -> CycleStall:
         stage_run_id=RUN_ID,
         started_at=STARTED_AT,
         progressed_at=progressed_at,
-        stalled_for_seconds=2701.4,
-        threshold_seconds=2700.0,
+        observed_at=progressed_at + STALLED_FOR,
+        threshold_seconds=3000.0,
     )
 
 
@@ -55,11 +58,10 @@ def _pending(queue: EscalationQueue, subject: str = SUBJECT):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_filing_a_stall_mints_one_l1_blocking_record(tmp_path):
+def test_filing_a_stall_mints_one_l1_blocking_record(tmp_path):
     queue = EscalationQueue(tmp_path / 'esc')
 
-    assert await file_cycle_stall(queue, _stall()) is True
+    assert file_cycle_stall(queue, _stall()) is True
 
     (esc,) = _pending(queue)
     assert esc.category == 'recon_cycle_stalled'
@@ -69,49 +71,49 @@ async def test_filing_a_stall_mints_one_l1_blocking_record(tmp_path):
         assert PROJECT_ID in text
         assert RUN_ID in text
         assert 'memory_consolidator' in text
-    assert '2701' in esc.detail
-    assert '2700' in esc.detail
+    assert '3001' in esc.detail
+    assert '3000' in esc.detail
     assert STARTED_AT in esc.detail
     assert PROGRESSED_AT.isoformat() in esc.detail
-    assert esc.evidence and esc.evidence[0]['measured_at']
+    assert esc.evidence and esc.evidence[0]['measured_at'] == (
+        (PROGRESSED_AT + STALLED_FOR).isoformat()
+    )
     assert esc.dedupe_fingerprint
 
 
-@pytest.mark.asyncio
-async def test_identical_stall_folds_into_the_pending_record(tmp_path):
+def test_identical_stall_folds_into_the_pending_record(tmp_path):
     queue = EscalationQueue(tmp_path / 'esc')
-    assert await file_cycle_stall(queue, _stall()) is True
+    assert file_cycle_stall(queue, _stall()) is True
 
-    assert await file_cycle_stall(queue, _stall()) is True
+    assert file_cycle_stall(queue, _stall()) is True
 
     assert len(_pending(queue)) == 1
 
 
-@pytest.mark.asyncio
-async def test_a_later_stall_episode_is_its_own_record(tmp_path):
+def test_a_later_stall_episode_is_its_own_record(tmp_path):
     queue = EscalationQueue(tmp_path / 'esc')
-    assert await file_cycle_stall(queue, _stall()) is True
+    assert file_cycle_stall(queue, _stall()) is True
 
     later = PROGRESSED_AT + timedelta(minutes=50)
-    assert await file_cycle_stall(queue, _stall(later)) is True
+    assert file_cycle_stall(queue, _stall(later)) is True
 
     assert len(_pending(queue)) == 2
 
 
-@pytest.mark.asyncio
-async def test_no_queue_files_nothing():
-    assert await file_cycle_stall(None, _stall()) is False
+def test_no_queue_files_nothing():
+    assert file_cycle_stall(None, _stall()) is False
 
 
-class _IdFailingQueue:
+class _IdFailingQueue(EscalationQueue):
+    """A real queue whose id mint fails, as on a vanished disk."""
+
     def make_id(self, key: str) -> str:
         raise OSError('disk gone')
 
 
-@pytest.mark.asyncio
-async def test_a_failed_write_reports_not_delivered_and_warns(caplog):
+def test_a_failed_write_reports_not_delivered_and_warns(tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
-        assert await file_cycle_stall(_IdFailingQueue(), _stall()) is False
+        assert file_cycle_stall(_IdFailingQueue(tmp_path / 'esc'), _stall()) is False
     assert any(
         rec.levelno == logging.WARNING and RUN_ID in rec.getMessage()
         for rec in caplog.records
@@ -133,12 +135,11 @@ class _UnlandedQueue(EscalationQueue):
         return escalation.id
 
 
-@pytest.mark.asyncio
-async def test_an_unconfirmed_write_reports_not_delivered_and_warns(tmp_path, caplog):
+def test_an_unconfirmed_write_reports_not_delivered_and_warns(tmp_path, caplog):
     queue = _UnlandedQueue(tmp_path / 'esc')
 
     with caplog.at_level(logging.WARNING):
-        assert await file_cycle_stall(queue, _stall()) is False
+        assert file_cycle_stall(queue, _stall()) is False
 
     assert any(
         rec.levelno == logging.WARNING and RUN_ID in rec.getMessage()
@@ -282,7 +283,7 @@ async def test_a_transcript_read_glitch_cannot_mint_a_phantom_episode(tmp_path):
 async def test_the_sentinel_is_claimed_only_on_delivery(tmp_path):
     calls: list[CycleStall] = []
 
-    async def file_stall(stall: CycleStall) -> bool:
+    def file_stall(stall: CycleStall) -> bool:
         calls.append(stall)
         return len(calls) > 1
 
@@ -382,7 +383,7 @@ async def test_run_forever_survives_a_failed_check_and_cancels_cleanly(caplog):
         clock=FakeClock(),
     )
     with caplog.at_level(logging.WARNING):
-        task = asyncio.create_task(alarm.run_forever(interval_seconds=0.01))
+        task = asyncio.create_task(alarm.run_forever(interval_seconds=0))
         await checked_after_the_failure.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -392,3 +393,61 @@ async def test_run_forever_survives_a_failed_check_and_cancels_cleanly(caplog):
         rec.levelno == logging.WARNING and 'registry read failed' in rec.getMessage()
         for rec in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_a_wedged_default_executor_cannot_silence_the_alarm(tmp_path):
+    release = threading.Event()
+    wedged = ThreadPoolExecutor(max_workers=1)
+    wedged.submit(release.wait)
+    asyncio.get_running_loop().set_default_executor(wedged)
+    rig = _Rig(tmp_path)
+    try:
+        with rig.track() as active:
+            active.stage(STAGE)
+            rig.clock.advance(THRESHOLD + 1)
+
+            (stall,) = await rig.alarm.check_once()
+    finally:
+        release.set()
+        rig.alarm.close()
+
+    assert stall.run_id == RUN_ID
+    assert len(rig.stalled_records()) == 1
+
+
+class _OverrunSignal(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.seen = asyncio.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if 'still running' in record.getMessage():
+            self.seen.set()
+
+
+@pytest.mark.asyncio
+async def test_a_check_blocked_on_its_worker_thread_is_reported_while_blocked(tmp_path):
+    release = threading.Event()
+
+    def blocked_read(run_id: str) -> datetime | None:
+        release.wait()
+        return None
+
+    rig = _Rig(tmp_path, read_transcript_write=blocked_read)
+    signal = _OverrunSignal()
+    alarm_logger = logging.getLogger('fused_memory.reconciliation.cycle_progress_alarm')
+    alarm_logger.addHandler(signal)
+    try:
+        with rig.track() as active:
+            active.stage(STAGE)
+            task = asyncio.create_task(rig.alarm.run_forever(interval_seconds=0))
+            await signal.seen.wait()
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        release.set()
+        alarm_logger.removeHandler(signal)
+        rig.alarm.close()

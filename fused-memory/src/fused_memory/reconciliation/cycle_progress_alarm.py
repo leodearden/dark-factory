@@ -15,16 +15,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 
 from escalation.dedupe import (
     DedupeConfig,
     compute_content_fingerprint,
-    submit_or_dedupe_off_loop,
+    submit_or_dedupe,
 )
 from escalation.models import STATUS_ACCEPTED_UNPERSISTED, Escalation, EvidenceEntry
+from escalation.queue import EscalationQueue
 
 from fused_memory.reconciliation import RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
 from fused_memory.reconciliation.active_runs import CycleProgress
@@ -47,7 +49,7 @@ _SUGGESTED_ACTION = (
 
 @dataclass(frozen=True)
 class CycleStall:
-    """One in-flight cycle observed making no progress past the threshold."""
+    """One in-flight cycle observed, at *observed_at*, making no progress past the threshold."""
 
     project_id: str
     run_id: str
@@ -55,8 +57,12 @@ class CycleStall:
     stage_run_id: str
     started_at: str
     progressed_at: datetime
-    stalled_for_seconds: float
+    observed_at: datetime
     threshold_seconds: float
+
+    @property
+    def stalled_for_seconds(self) -> float:
+        return (self.observed_at - self.progressed_at).total_seconds()
 
 
 def _subject(stall: CycleStall) -> str:
@@ -93,12 +99,12 @@ def _evidence(stall: CycleStall) -> list[EvidenceEntry]:
             f'run {stall.run_id}: no stage transition or stage-CLI transcript '
             f'write since {stall.progressed_at.isoformat()}'
         ),
-        'measured_at': datetime.now(UTC).isoformat(),
+        'measured_at': stall.observed_at.isoformat(),
         'ref': 'ActiveRunRegistry.progress_snapshot + newest_transcript_write',
     }]
 
 
-def _escalation(queue, stall: CycleStall) -> Escalation:
+def _escalation(queue: EscalationQueue, stall: CycleStall) -> Escalation:
     subject = _subject(stall)
     return Escalation(
         id=queue.make_id(subject),
@@ -117,7 +123,7 @@ def _escalation(queue, stall: CycleStall) -> Escalation:
     )
 
 
-async def file_cycle_stall(queue, stall: CycleStall) -> bool:
+def file_cycle_stall(queue: EscalationQueue | None, stall: CycleStall) -> bool:
     """Put *stall* on the recon queue and report whether it is on record.
 
     True when the queue confirms a record carries the stall: a minted record
@@ -125,6 +131,9 @@ async def file_cycle_stall(queue, stall: CycleStall) -> bool:
     queue could not read back (accepted_unpersisted), a missing queue, or any
     failure is a WARNING and False, the not-delivered signal the alarm's
     sentinel keys on.
+
+    Blocking queue I/O from the id mint to the read-back: the alarm runs it
+    on its own worker thread.
     """
     if queue is None:
         logger.warning(
@@ -133,7 +142,7 @@ async def file_cycle_stall(queue, stall: CycleStall) -> bool:
         )
         return False
     try:
-        outcome = await submit_or_dedupe_off_loop(
+        outcome = submit_or_dedupe(
             queue,
             _escalation(queue, stall),
             DedupeConfig.for_content_fingerprint(CYCLE_STALLED_CATEGORY),
@@ -178,19 +187,17 @@ def _stall_of(
     threshold_seconds: float,
 ) -> CycleStall | None:
     progressed_at = max(cycle.progressed_at, transcript_write or cycle.progressed_at)
-    stalled_for = (now - progressed_at).total_seconds()
-    if stalled_for <= threshold_seconds:
-        return None
-    return CycleStall(
+    stall = CycleStall(
         project_id=cycle.project_id,
         run_id=cycle.run_id,
         stage=cycle.stage,
         stage_run_id=cycle.stage_run_id,
         started_at=cycle.started_at,
         progressed_at=progressed_at,
-        stalled_for_seconds=stalled_for,
+        observed_at=now,
         threshold_seconds=threshold_seconds,
     )
+    return stall if stall.stalled_for_seconds > threshold_seconds else None
 
 
 def find_stalled_cycles(
@@ -224,6 +231,11 @@ class CycleProgressAlarm:
     alarm remembers the instant it delivered for each run, so it files again
     only once that run has progressed past it and stalled anew, or for a new
     run.
+
+    The transcript reads and the filing run on a worker thread the alarm
+    owns, so a default executor exhausted by threads stuck elsewhere cannot
+    silence it, and queue I/O never blocks the loop. ``close()`` releases
+    that thread.
     """
 
     def __init__(
@@ -231,7 +243,7 @@ class CycleProgressAlarm:
         *,
         read_cycles: Callable[[], Sequence[CycleProgress]],
         read_transcript_write: Callable[[str], datetime | None],
-        file_stall: Callable[[CycleStall], Awaitable[bool]],
+        file_stall: Callable[[CycleStall], bool],
         threshold_seconds: float,
         stage_startup_grace_secs: float,
         clock: Callable[[], datetime],
@@ -250,14 +262,21 @@ class CycleProgressAlarm:
         self._threshold_seconds = threshold_seconds
         self._clock = clock
         self._delivered: dict[str, datetime] = {}
+        self._worker = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix='recon-progress-alarm',
+        )
 
     async def check_once(self) -> list[CycleStall]:
         """File each new stall episode; return the stalls delivered."""
         cycles = self._read_cycles()
         self._forget_ended_runs(cycles)
+        stage_run_ids = frozenset(cycle.stage_run_id for cycle in cycles)
+        transcript_writes = await asyncio.get_running_loop().run_in_executor(
+            self._worker, self._read_transcript_writes, stage_run_ids,
+        )
         stalls = find_stalled_cycles(
             cycles,
-            await self._read_transcript_writes(cycles),
+            transcript_writes,
             now=self._clock(),
             threshold_seconds=self._threshold_seconds,
         )
@@ -268,34 +287,54 @@ class CycleProgressAlarm:
         return delivered
 
     async def run_forever(self, interval_seconds: float = CHECK_INTERVAL_SECONDS) -> None:
-        """Check every *interval_seconds* until cancelled; a failed check is logged."""
+        """Check every *interval_seconds* until cancelled.
+
+        A failed check is a WARNING, and so is a check still running after
+        *interval_seconds*: the sign of a blocked worker thread.
+        """
         while True:
-            try:
-                await self.check_once()
-            except Exception as exc:
-                logger.warning('cycle_progress_alarm: check failed: %r', exc)
+            await self._check_reporting_overrun(interval_seconds)
             await asyncio.sleep(interval_seconds)
+
+    def close(self) -> None:
+        """Release the worker thread, never waiting on a blocked one."""
+        self._worker.shutdown(wait=False, cancel_futures=True)
+
+    async def _check_reporting_overrun(self, interval_seconds: float) -> None:
+        check = asyncio.ensure_future(self.check_once())
+        try:
+            _, still_running = await asyncio.wait({check}, timeout=interval_seconds)
+            if still_running:
+                logger.warning(
+                    'cycle_progress_alarm: a check is still running after %gs; its '
+                    'worker thread may be blocked on transcript or queue I/O',
+                    interval_seconds,
+                )
+            await check
+        except Exception as exc:
+            logger.warning('cycle_progress_alarm: check failed: %r', exc)
+        finally:
+            check.cancel()
 
     def _forget_ended_runs(self, cycles: Sequence[CycleProgress]) -> None:
         live = {cycle.run_id for cycle in cycles}
         for run_id in self._delivered.keys() - live:
             del self._delivered[run_id]
 
-    async def _read_transcript_writes(
-        self, cycles: Sequence[CycleProgress],
+    def _read_transcript_writes(
+        self, stage_run_ids: Iterable[str],
     ) -> dict[str, datetime | None]:
-        stage_run_ids = {cycle.stage_run_id for cycle in cycles}
-        return {
-            run_id: await asyncio.to_thread(self._read_transcript_write, run_id)
-            for run_id in stage_run_ids
-        }
+        return {run_id: self._read_transcript_write(run_id) for run_id in stage_run_ids}
 
     def _already_delivered(self, stall: CycleStall) -> bool:
         delivered_for = self._delivered.get(stall.run_id)
         return delivered_for is not None and stall.progressed_at <= delivered_for
 
     async def _deliver(self, stall: CycleStall) -> bool:
-        if not await self._file_stall(stall):
+        filed = await asyncio.get_running_loop().run_in_executor(
+            self._worker, self._file_stall, stall,
+        )
+        if not filed:
             return False
         self._delivered[stall.run_id] = stall.progressed_at
         return True
