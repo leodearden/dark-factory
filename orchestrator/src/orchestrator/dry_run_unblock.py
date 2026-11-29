@@ -285,7 +285,9 @@ def _task_context(task: dict[str, Any] | None) -> _TaskContext:
 # reaches this envelope. _INVESTIGATION_ENV_OVERRIDES restores what the host's
 # settings file used to supply: transcript persistence, which the watchdog and
 # the zero-output retry read, and compaction off.
-_GIT_READS = git_read_rules('log', 'diff', 'status', 'show', 'rev-parse', 'ls-files')
+_GIT_READS = git_read_rules(
+    'log', 'diff', 'status', 'show', 'rev-parse', 'ls-files', 'merge-base', 'ls-tree',
+)
 
 _ALLOWED_TOOLS: list[str] = [
     'Read',
