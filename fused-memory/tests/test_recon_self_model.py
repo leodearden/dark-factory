@@ -297,7 +297,7 @@ def _sole_swept_id_flag() -> dict:
 
 
 class TestSweepDeletionGuardBenignSetIsTheDeleterTuple:
-    """sweep_deletion_guard's benign-deleter set IS MEM0_TOMBSTONE_DELETERS
+    """sweep_deletion_guard's documented-deleter set IS MEM0_TOMBSTONE_DELETERS
     (task 5271): every documented deleter clears a flag for an ORDINARY
     victim, and a deleter outside the tuple does not.  The one exception, an
     MCP delete of a protected mirror, is pinned in

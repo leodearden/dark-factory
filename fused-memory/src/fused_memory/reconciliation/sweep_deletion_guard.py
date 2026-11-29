@@ -16,7 +16,10 @@ them.  A flag re-aggregating such an id alongside benign-tombstoned ones is
 therefore dropped.  "Absent from Mem0" cannot close the gap: a run id is
 absent too, and would keep every flag.  The cycle whose buffer held that
 deletion does see it, and keeps any flag naming it; the Stage-1 prompt tells
-the LLM to report such an id in a flag of its own.
+the LLM to report such an id in a flag of its own.  An ``mcp_delete_memory``
+tombstone written after the tool's pre-delete read failed carries the id
+alone, with no ``kind`` or ``record_type``, so it classifies by deleter alone
+and reads as benign even when its victim was a protected mirror.
 
 This module imports only downward (flag_identity, mem0_tombstone,
 recon_self_model, the event model); none of those may import it back.
@@ -49,8 +52,6 @@ EVIDENTIARY_ANCHOR_DELETION_FAMILY = FlagTypeFamily(
     }),
     drift_tokens=frozenset({'anchor'}),
 )
-
-_BENIGN_SWEEP_DELETERS: frozenset[str] = frozenset(MEM0_TOMBSTONE_DELETERS)
 
 
 def _deleted_memory_ids(events: Iterable[ReconciliationEvent]) -> set[str]:
@@ -90,7 +91,7 @@ def _classify(tombstone: dict[str, Any] | None) -> str:
     if tombstone is None:
         return 'untombstoned'
     deleter = tombstone.get('deleter')
-    if not isinstance(deleter, str) or deleter not in _BENIGN_SWEEP_DELETERS:
+    if deleter not in MEM0_TOMBSTONE_DELETERS:
         return 'undocumented_deleter'
     if deleter == MCP_DELETE_MEMORY_DELETER and is_protected_mirror_record(tombstone):
         return 'agent_deleted_protected_record'

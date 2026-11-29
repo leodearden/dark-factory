@@ -109,7 +109,8 @@ DELETER_TTL = 'ttl-expiry'
 # drift silently (see the design decision on this task), while these tags are
 # stable string constants a reader can grep straight to.
 #
-# This tuple is ALSO sweep_deletion_guard's benign-deleter set, except that an
+# This tuple is ALSO sweep_deletion_guard's documented-deleter set: a tombstone
+# from any of these deleters is benign, except that an
 # MCP_DELETE_MEMORY_DELETER tombstone whose victim matches
 # mem0_tombstone.is_protected_mirror_record keeps the flag
 # (sweep_deletion_guard.py::_classify).
