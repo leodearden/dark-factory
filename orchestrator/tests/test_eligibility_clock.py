@@ -299,7 +299,7 @@ class TestSeed:
             'O': FirstEligibleRow(_at(-1), None),
         }
 
-    def test_an_observed_stamp_is_kept_uncounted_and_unmarked(
+    def test_an_observed_stamp_later_than_the_evidence_moves_earlier(
         self, tmp_path: Path,
     ) -> None:
         store = _store(tmp_path)
@@ -308,9 +308,57 @@ class TestSeed:
 
         counts = clock.seed(_three_sources(), now=_at(0))
 
+        assert counts[SeedSource.ELIGIBILITY_ANCHOR] == 1
+        assert clock.first_eligible_at('A') == _at(-10)
+        assert store.first_eligible_rows(ROOT)['A'] == FirstEligibleRow(
+            _at(-10), SeedSource.ELIGIBILITY_ANCHOR,
+        )
+        assert EligibilityClock(_store(tmp_path), ROOT).first_eligible_at('A') == _at(-10)
+
+    @pytest.mark.parametrize('observed_hours', [-20, -10])
+    def test_an_observed_stamp_no_later_than_the_evidence_is_kept_uncounted_and_unmarked(
+        self, tmp_path: Path, observed_hours: float,
+    ) -> None:
+        store = _store(tmp_path)
+        clock = EligibilityClock(store, ROOT)
+        clock.observe({'A'}, now=_at(observed_hours))
+
+        counts = clock.seed(_three_sources(), now=_at(0))
+
         assert counts[SeedSource.ELIGIBILITY_ANCHOR] == 0
-        assert clock.first_eligible_at('A') == _at(-1)
-        assert store.first_eligible_rows(ROOT)['A'] == FirstEligibleRow(_at(-1), None)
+        assert clock.first_eligible_at('A') == _at(observed_hours)
+        assert store.first_eligible_rows(ROOT)['A'] == FirstEligibleRow(
+            _at(observed_hours), None,
+        )
+
+    def test_the_store_never_moves_a_stamp_later(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        EligibilityClock(store, ROOT).observe({'A'}, now=_at(-20))
+
+        store.seed_first_eligible(ROOT, {
+            'A': SeededStamp(_at(-10), SeedSource.DISPATCH_EVENT),
+            'N': SeededStamp(_at(-5), SeedSource.UPDATED_AT),
+        }, seeded_at=_at(0))
+
+        assert store.first_eligible_rows(ROOT) == {
+            'A': FirstEligibleRow(_at(-20), None),
+            'N': FirstEligibleRow(_at(-5), SeedSource.UPDATED_AT),
+        }
+
+    def test_the_store_compares_stamps_chronologically(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        EligibilityClock(store, ROOT).observe(
+            {'A'}, now=_at(-1) + timedelta(seconds=0.5),
+        )
+
+        store.seed_first_eligible(
+            ROOT, {'A': SeededStamp(_at(-1), SeedSource.DISPATCH_EVENT)},
+            seeded_at=_at(0),
+        )
+
+        assert store.first_eligible_rows(ROOT)['A'] == FirstEligibleRow(
+            _at(-1), SeedSource.DISPATCH_EVENT,
+        )
 
     def test_a_restarted_clock_reads_the_marker_and_the_seeded_stamps(
         self, tmp_path: Path,
