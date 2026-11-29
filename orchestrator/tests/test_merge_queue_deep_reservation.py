@@ -18,7 +18,7 @@ import dataclasses
 import logging
 import sqlite3
 import subprocess
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +33,11 @@ from _merge_lane_fakes import (
     fails,
     hangs_until,
     healthy_verify_clock,
+    lane_entry,
     lane_scene_config,
     lane_state,
     make_lane,
+    passes,
     raises,
     running_lane,
 )
@@ -88,11 +90,13 @@ def _scene(
     )
 
 
-def _deep(chain_cap: int = 3, *, reservation_timeout: float = 1e9) -> MergeDeepConfig:
+def _deep(
+    chain_cap: int = 3, *, reservation_timeout: float = 1e9, build_timeout: float = 300.0,
+) -> MergeDeepConfig:
     """Deep chains switched on by *chain_cap* and bounded at that many items by
     the one-row depth table ``[(0.0, chain_cap)]``."""
     return MergeDeepConfig(
-        chain_cap=chain_cap, chain_build_timeout_secs=300,
+        chain_cap=chain_cap, chain_build_timeout_secs=build_timeout,
         chain_reservation_timeout_secs=reservation_timeout,
         depth_table=[DepthRow(0.0, max(chain_cap, 2))],
     )
@@ -1230,3 +1234,239 @@ class TestTheMergerStacksOnWhatTheDispatchVerifies:
             outcome = await wait_responsive(reqs['S'].result, label='S outcome')
             assert outcome.status == 'done', outcome
             assert await _landed_task_files(scene) == ['S']
+
+
+_FirstBuild = Callable[..., Awaitable[Any]]
+"""``(real_build_chain, *args, **kwargs)``: what the first chain build does instead."""
+
+
+def _patch_first_build(monkeypatch: pytest.MonkeyPatch, first: _FirstBuild) -> None:
+    """Route the FIRST ``build_chain`` call through *first*; every later one builds for real."""
+    real_build = merge_queue.build_chain
+    builds = 0
+
+    async def _build(*args: Any, **kwargs: Any) -> Any:
+        nonlocal builds
+        builds += 1
+        if builds == 1:
+            return await first(real_build, *args, **kwargs)
+        return await real_build(*args, **kwargs)
+
+    monkeypatch.setattr('orchestrator.merge_lane.worker.build_chain', _build)
+
+
+def _held_until(entered: asyncio.Event, release: asyncio.Event) -> _FirstBuild:
+    async def _held(real_build: _FirstBuild, *args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await real_build(*args, **kwargs)
+    return _held
+
+
+async def _raises(real_build: _FirstBuild, *args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError('chain build exploded')
+
+
+async def _never_returns(real_build: _FirstBuild, *args: Any, **kwargs: Any) -> Any:
+    await asyncio.Event().wait()
+
+
+def _entry_tree(lane: MergeLane, request: MergeRequest) -> dict[str, Any]:
+    entry = lane_entry(lane, request.request_id)
+    assert entry is not None and entry['tree'] is not None, request.task_id
+    return entry['tree']
+
+
+def _all_done(outcomes: dict[str, MergeOutcome]) -> bool:
+    return {n: o.status for n, o in outcomes.items()} == dict.fromkeys(outcomes, 'done')
+
+
+class TestHTheChainBuildsInsideTheVerifyTask:
+    """H (task 7824): a dispatch decides and reserves its chain, and its verify
+    task builds it, so the verifier loop stays live for the whole build."""
+
+    async def test_a_green_head_finalizes_and_lands_while_s_builds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """S's tree is resolved at dispatch: H landing mid-build leaves its root
+        the main that H was built on."""
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        build_entered, release_build = asyncio.Event(), asyncio.Event()
+        _patch_first_build(monkeypatch, _held_until(build_entered, release_build))
+        release_s, s_entered = asyncio.Event(), asyncio.Event()
+        async with _deep_round(
+            scene, ('F1', 'F2'), s_script=hangs_until(release_s, entered=s_entered),
+        ) as rnd:
+            lane, reqs = rnd.lane, rnd.reqs
+            main_before_h = await _main_sha(scene)
+            await wait_responsive(build_entered.wait(), label="S's chain build under way")
+            await rnd.land_head_and_p()
+            assert _reservations(lane) == [{
+                'owner_task_id': 'S', 'link_task_ids': ['F1', 'F2'],
+                'tip': None, 'seconds_left': None,
+            }]
+            s_entry = lane_entry(lane, reqs['S'].request_id)
+            assert s_entry is not None and s_entry['tree'] is None
+
+            release_build.set()
+            await wait_responsive(s_entered.wait(), label="S's tip verify under way")
+            (row,) = _reservations(lane)
+            s_tree = _entry_tree(lane, reqs['S'])
+            release_s.set()
+            outcomes = await _outcomes(rnd, ('S', 'F1', 'F2'))
+
+            members = s_tree['members']
+            assert [m['task_id'] for m in members][-3:] == ['S', 'F1', 'F2']
+            assert [m['task_id'] for m in members if m['own']] == ['S', 'F1', 'F2']
+            assert members[-1]['merge_commit'] == row['tip']
+            assert s_tree['root_commit'] == main_before_h
+            assert _all_done(outcomes)
+            assert [outcomes[n].landed_via_chain for n in ('S', 'F1', 'F2')] == [1, 1, 1]
+            assert await _landed_task_files(scene) == ['H', 'P', 'S', 'F1', 'F2']
+            (s_verify,) = _verify_events_for(scene, {'S'})
+            assert s_verify['data']['chain_items'] == 3
+            assert s_verify['data']['chain_build_ms'] is not None
+            assert len(scene.lane_releases) == 1, scene.lane_releases
+            assert _reservations(lane) == []
+            _assert_no_live_permit(lane)
+
+    async def test_a_head_alone_chains_while_a_second_entry_dispatches_mid_build(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Epsilon (task 8527): H was merged and S stacked on it while chains
+        were off. A reload turns them on before H dispatches, alone in the
+        frontier, and reserves F1 and F2. S dispatches onto the other host
+        mid-build, sits behind H, and lands after H's chain."""
+        deep = MergeDeepConfig(
+            chain_cap=0, chain_build_timeout_secs=300,
+            chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
+        )
+        scene = _scene(tmp_path, monkeypatch, merge_deep=deep)
+        reqs = await _requests(scene, 'H', 'S', 'F1', 'F2')
+        build_entered, release_build = asyncio.Event(), asyncio.Event()
+        s_entered = asyncio.Event()
+        other_host = FakeRemoteRunner('other-host', entered=s_entered)
+        async with _running(
+            scene, verifier=FakeVerifier(), remotes=[other_host], speculation_depth=1,
+        ) as run:
+            lane = run.lane
+            allocator = lane.ensure_host_allocator(scene.config)
+            local_lease = allocator.acquire_local(lambda: None)
+            remote_lease = allocator.acquire_remote()
+            assert local_lease is not None and remote_lease is not None
+            run.put(reqs['H'], reqs['S'], reqs['F1'], reqs['F2'])
+            await _until(
+                lambda: (
+                    lane_state(lane, reqs['S'].request_id) in _AWAITING_DISPATCH
+                    and lane.unfrozen_suffix() == (reqs['F1'].request_id, reqs['F2'].request_id)
+                ),
+                label='H and S merged hold-less and waiting for a host, F1 and F2 buffered',
+            )
+            assert lane_state(lane, reqs['H'].request_id) in _AWAITING_DISPATCH
+
+            scene.config.merge_deep.chain_cap = 3
+            _patch_first_build(monkeypatch, _held_until(build_entered, release_build))
+            await allocator.release(local_lease)
+            await wait_responsive(build_entered.wait(), label="H's chain build under way")
+            rows = [(r['owner_task_id'], r['link_task_ids']) for r in _reservations(lane)]
+            assert rows == [('H', ['F1', 'F2'])]
+
+            await allocator.release(remote_lease)
+            await wait_responsive(s_entered.wait(), label="S's verify under way mid-build")
+            assert not release_build.is_set()
+            assert [r['owner_task_id'] for r in _reservations(lane)] == ['H']
+
+            release_build.set()
+            outcomes = {
+                name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
+                for name in ('H', 'S', 'F1', 'F2')
+            }
+            assert _all_done(outcomes)
+            assert [outcomes[n].landed_via_chain for n in ('H', 'F1', 'F2')] == [1, 1, 1]
+            assert await _landed_task_files(scene) == ['H', 'F1', 'F2', 'S']
+            cancelled = [
+                event for event in scene.events.fetch_events_by_type(
+                    EventType.merge_verify_cancelled,
+                ) if event.get('task_id') == 'H'
+            ]
+            assert cancelled == []
+            assert _reservations(lane) == []
+            _assert_no_live_permit(lane)
+
+    @pytest.mark.parametrize('failure', ['raise', 'timeout'])
+    async def test_a_failed_or_timed_out_build_degrades_to_s_own_verify_in_the_same_task(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture, failure: str,
+    ) -> None:
+        build_timeout = 0.2 if failure == 'timeout' else 300.0
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep(build_timeout=build_timeout))
+        _patch_first_build(monkeypatch, _raises if failure == 'raise' else _never_returns)
+        caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
+        release_s, s_entered = asyncio.Event(), asyncio.Event()
+        async with _deep_round(
+            scene, ('F1', 'F2'), s_script=hangs_until(release_s, entered=s_entered),
+        ) as rnd:
+            lane, reqs = rnd.lane, rnd.reqs
+            await wait_responsive(s_entered.wait(), label="S's own verify under way")
+            scene.config.merge_deep.chain_build_timeout_secs = 300.0
+            assert _reservations(lane) == []
+            s_tree = _entry_tree(lane, reqs['S'])
+            assert [m['task_id'] for m in s_tree['members'] if m['own']] == ['S']
+            release_s.set()
+            await rnd.land_head_and_p()
+            outcomes = await _outcomes(rnd, ('S', 'F1', 'F2'))
+
+            assert _all_done(outcomes)
+            assert outcomes['S'].landed_via_chain is None
+            (s_verify,) = _verify_events_for(scene, {'S'})
+            assert (s_verify['data']['chain_items'], s_verify['data']['chain_build_ms']) == (1, None)
+            assert rnd.verifier.verified.count('S') == 1
+            assert lane.speculation_accounting_violations() == []
+        exceeded = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and 'exceeded' in r.getMessage()
+        ]
+        assert len(exceeded) == (1 if failure == 'timeout' else 0), exceeded
+
+    async def test_a_cascade_cancelling_s_mid_build_leaks_no_lane_lease_permit_or_hold(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """S's real build holds a lane, stalled in its first merge, when P's
+        abandonment cascades over S. The lane and the reservation come back,
+        and the merger's hold on S is decided, so S, F1 and F2 still land."""
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        merge_entered, never = asyncio.Event(), asyncio.Event()
+        real_merge = scene.git_ops.merge_branch_into_worktree
+        merges = 0
+
+        async def _first_merge_stalls(lane: Path, branch: str) -> Any:
+            nonlocal merges
+            merges += 1
+            if merges == 1:
+                merge_entered.set()
+                await never.wait()
+            return await real_merge(lane, branch)
+
+        monkeypatch.setattr(scene.git_ops, 'merge_branch_into_worktree', _first_merge_stalls)
+        async with _deep_round(scene, ('F1', 'F2'), s_script=passes()) as rnd:
+            lane, reqs = rnd.lane, rnd.reqs
+            await wait_responsive(merge_entered.wait(), label="S's chain build holds a lane")
+            rnd.release_head.set()
+            outcome = await wait_responsive(reqs['H'].result, label='H landed mid-build')
+            assert outcome.status == 'done', outcome
+            assert scene.lane_releases == []
+            reqs['P'].result.cancel()
+            await _until(
+                lambda: bool(scene.lane_releases),
+                label="the cascade gave S's chain lane back",
+                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            )
+            rnd.release_p.set()
+            outcomes = await _outcomes(rnd, ('S', 'F1', 'F2'))
+
+            assert _all_done(outcomes)
+            assert _reservations(lane) == []
+            assert lane.worktree_ledger_violations(grace_secs=0.0) == []
+            assert lane.speculation_accounting_violations() == []
+            assert lane.ensure_host_allocator(scene.config).free_host_count() == 3
+            _assert_no_live_permit(lane)

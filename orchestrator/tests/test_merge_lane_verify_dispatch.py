@@ -56,10 +56,14 @@ from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.remerge_base import RemergeClaim
+from orchestrator.merge_lane.inflight_verify import InflightVerifyCall, PlannedChainBuild
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
     CapPermit,
+    ChainPlan,
+    ChainResult,
     DecidedItem,
+    DeepPlacement,
     InflightEntry,
     InflightEntrySlot,
     InflightStatus,
@@ -102,6 +106,9 @@ class _Ports:
         self.main = 'f' * 40
         self.remerged: Any = None
         self.placement_error: BaseException | None = None
+        self.placement: DeepPlacement = NO_DEEP_PLACEMENT
+        self.built: ChainResult | None = None
+        self.build_gate: asyncio.Event | None = None
         self.live_trees: tuple[tested_tree.TestedTree, ...] = ()
         self.live_trees_error: BaseException | None = None
         self._streak = 0
@@ -143,11 +150,21 @@ class _Ports:
         self.record('remerge', req.task_id)
         return self.remerged
 
-    async def _deep_chain_placement(self, item: Any, depth: int, is_local: bool) -> Any:
+    def _deep_chain_placement(self, item: Any, depth: int, is_local: bool) -> DeepPlacement:
         self.record('deep_chain_placement', depth)
         if self.placement_error is not None:
             raise self.placement_error
-        return NO_DEEP_PLACEMENT
+        return self.placement
+
+    async def _build_planned_chain(self, item: Any, plan: ChainPlan) -> ChainResult | None:
+        self.record('build_planned_chain')
+        if self.build_gate is not None:
+            await self.build_gate.wait()
+        return self.built
+
+    def _decide_successor_base(self, slot: InflightEntrySlot) -> None:
+        assert slot.entry is not None
+        self.record('decide_successor_base', slot.entry.chain, slot.entry.tree)
 
     def _live_trees(self) -> tuple[tested_tree.TestedTree, ...]:
         if self.live_trees_error is not None:
@@ -189,6 +206,8 @@ class _Ports:
         return ChainPlanning(
             probe_placement=lambda item: None,
             deep_chain_placement=self._deep_chain_placement,
+            build_planned_chain=self._build_planned_chain,
+            decide_successor_base=self._decide_successor_base,
             note_tip_result=lambda reason, depth, out: self.record('note_tip_result', depth),
             mark_next_dispatch_unchained=lambda ids: self.record('unchained', tuple(ids)),
             end_chain_reservation=lambda rid: self.record('end_chain_reservation', rid),
@@ -796,15 +815,15 @@ class TestDispatch:
         ))
         assert _stale_discards(scene.ports) == ['chain_invalidated', 'chain_invalidated']
 
-    async def test_a_cancel_in_deep_placement_releases_the_lease_and_permit(
+    async def test_a_raise_in_deep_placement_releases_the_lease_and_permit(
         self, scene: _Scene,
     ) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         item = dataclasses.replace(await scene.merged_item(), permit=SpecPermit())
         scene.ports.main = item.base_sha
-        scene.ports.placement_error = asyncio.CancelledError()
+        scene.ports.placement_error = RuntimeError('placement exploded')
 
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(RuntimeError, match='placement exploded'):
             await dispatcher.dispatch(item)
 
         assert scene.hosts.released == scene.hosts.acquired != []
@@ -993,6 +1012,135 @@ class TestTheTestedTree:
         assert record.exc_info is not None
         assert isinstance(record.exc_info[1], GitReadFailed)
         assert record.exc_info[1].stderr
+
+
+
+def _plan_for(item: RealMergeItem) -> ChainPlan:
+    merge_commit = item.merge_result.merge_commit
+    assert merge_commit is not None
+    return ChainPlan(snapshot=(), base=merge_commit, depth=2, verify_is_local=True)
+
+
+def _released_lanes(monkeypatch: pytest.MonkeyPatch) -> list[Path | None]:
+    """Each chain lane the verify gives back, recorded instead of released."""
+    released: list[Path | None] = []
+
+    async def _record(git_ops: GitOps, lane: Path | None, *, warm: bool) -> None:
+        released.append(lane)
+
+    monkeypatch.setattr('orchestrator.merge_lane.inflight_verify.release_chain_build_lane', _record)
+    return released
+
+
+def _decisions(ports: _Ports) -> list[tuple[Any, ...]]:
+    return [call[1:] for call in ports.calls if call[0] == 'decide_successor_base']
+
+
+@pytest.mark.asyncio
+class TestAPlannedChainBuildsInTheVerifyTask:
+    """Task 7824: a dispatch that plans a chain returns at once, and its verify task builds it."""
+
+    async def test_dispatch_returns_before_a_planned_chain_is_built(
+        self, scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        calls = _recorded_per_call(dispatcher, monkeypatch)
+        item = await scene.merged_item()
+        scene.ports.main = item.base_sha
+        plan = _plan_for(item)
+        scene.ports.placement = DeepPlacement(plan=plan, depth_reason=None)
+        gate = scene.ports.build_gate = asyncio.Event()
+
+        entry = await asyncio.wait_for(dispatcher.dispatch(item), 5)
+
+        assert isinstance(entry, InflightEntry)
+        assert entry.chain_plan is plan
+        assert entry.chain is None and entry.tree is None
+        assert entry.verify_task is not None and not entry.verify_task.done()
+        gate.set()
+        await _launched(entry)
+        assert entry.verify_task.result().outcome is None
+        assert [call['merge_sha'] for call in calls] == [item.merge_result.merge_commit]
+        names = scene.ports.names()
+        assert names.index('build_planned_chain') < names.index('decide_successor_base')
+        assert ('note_tip_result', 1) in scene.ports.calls
+        assert entry.tree is not None
+        assert entry.tree.members == (_owner_of(item, item.merged_branch_tip),)
+
+    async def test_a_built_chain_and_its_tree_are_published_before_the_tip_verify(
+        self, scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        calls = _recorded_per_call(dispatcher, monkeypatch)
+        released = _released_lanes(monkeypatch)
+        item = await scene.merged_item()
+        link = await scene.merged_item('link')
+        link_commit = link.merge_result.merge_commit
+        assert link_commit is not None
+        scene.ports.main = item.base_sha
+        scene.ports.placement = DeepPlacement(plan=_plan_for(item), depth_reason=None)
+        chain = ChainResult(
+            links=[('link', link_commit)], tip=link_commit, lane=link.merge_wt,
+            link_request_ids=(link.request.request_id,), link_tips=('k' * 40,),
+        )
+        scene.ports.built = chain
+
+        entry = await _launched(await asyncio.wait_for(dispatcher.dispatch(item), 5))
+
+        link_member = tested_tree.TreeMember(
+            request_id=link.request.request_id, task_id='link',
+            merge_commit=link_commit, tip='k' * 40, own=True,
+        )
+        [(decided_chain, decided_tree)] = _decisions(scene.ports)
+        assert decided_chain is chain
+        assert decided_tree is not None
+        assert decided_tree.members == (_owner_of(item, item.merged_branch_tip), link_member)
+        assert decided_tree.verified_commit == link_commit
+        assert entry.chain is chain and entry.tree is decided_tree
+        assert [(call['merge_sha'], call['chain_items']) for call in calls] == [(link_commit, 2)]
+        assert released == [link.merge_wt]
+
+    async def test_a_planned_entrys_tree_base_is_resolved_at_dispatch(
+        self, scene: _Scene,
+    ) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        main = await scene.git_ops.get_main_sha()
+        ahead = await scene.merged_item('ahead')
+        ahead_owner = _owner_of(ahead, 't' * 40)
+        scene.ports.live_trees = (
+            tested_tree.TestedTree(base_commit=main, root_commit=main, members=(ahead_owner,)),
+        )
+        item = dataclasses.replace(
+            await scene.merged_item(), base_sha=ahead_owner.merge_commit, speculative=True,
+        )
+        scene.ports.placement = DeepPlacement(plan=_plan_for(item), depth_reason=None)
+        gate = scene.ports.build_gate = asyncio.Event()
+
+        entry = await asyncio.wait_for(dispatcher.dispatch(item), 5)
+        assert isinstance(entry, InflightEntry)
+        scene.ports.live_trees = ()
+        gate.set()
+        await _launched(entry)
+
+        assert entry.tree is not None
+        assert (entry.tree.base_commit, entry.tree.root_commit) == (ahead_owner.merge_commit, main)
+        assert entry.tree.members == (ahead_owner.as_built_on(), _owner_of(item, None))
+
+    async def test_an_inflight_verify_call_takes_a_chain_or_a_planned_build_not_both(
+        self, scene: _Scene,
+    ) -> None:
+        item = await scene.merged_item()
+        merge_commit = item.merge_result.merge_commit
+        assert merge_commit is not None
+
+        with pytest.raises(ValueError) as refused:
+            InflightVerifyCall(
+                item=item, lease=_local_lease(),
+                chain=ChainResult(links=[], tip=merge_commit),
+                planned_build=PlannedChainBuild(_plan_for(item), lambda chain: None),
+            )
+
+        assert 'chain' in str(refused.value) and 'planned_build' in str(refused.value)
 
 
 _HOMES = {
