@@ -160,6 +160,15 @@ PRD §5 contract: seeding a lane and refreshing the warm base are inherently
 project-specific (what to build, what to prime), so dark-factory names them
 rather than implements them.
 
+What dark-factory does hand `refresh-warm-base.sh` is the commit the
+`_merge-verify` target was built at, as the git ref
+`refs/dark-factory/warm-base/merge-verify-built-at`. It is written at a
+landing whose own verify passed in `_merge-verify`, and deleted at every reset
+of that lane, so it exists only while the target holds that commit's finished
+build. A rebased landing's HEAD is not that commit, so the project script
+should stamp the base with the ref, not with `--landed-commit` (task 6696;
+`orchestrator/src/orchestrator/warm_base_promote.py`).
+
 ## Documented deltas from the reify sources
 
 Every file here that HAS a reify source is **byte-identical** to it except as
