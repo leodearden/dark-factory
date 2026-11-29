@@ -125,9 +125,38 @@ class TestFirstEligible:
         assert restarted.age_secs('A', _at(1)) == 3600
 
         restarted.observe({'A'}, now=_at(7))
-        assert restarted.first_eligible_at('A') == _at(7)
+        assert restarted.first_eligible_at('A') == _at(0)
         assert restarted.age_secs('A', _at(8)) == 8 * 3600
+        assert EligibilityClock(_store(tmp_path), ROOT).first_eligible_at('A') == _at(0)
+
+    def test_a_task_with_neither_stamp_is_stamped_at_the_observing_tick(
+        self, tmp_path: Path,
+    ) -> None:
+        clock = EligibilityClock(_store(tmp_path), ROOT)
+        clock.observe({'A'}, now=_at(0))
+        clock.forget({'A'})
+        clock.drop_first_eligible({'A'})
+
+        clock.observe({'A'}, now=_at(7))
+
+        assert clock.first_eligible_at('A') == _at(7)
+        assert clock.age_secs('A', _at(8)) == 3600
         assert EligibilityClock(_store(tmp_path), ROOT).first_eligible_at('A') == _at(7)
+
+    def test_a_missing_stamp_is_taken_from_the_held_watchdog_anchor(
+        self, tmp_path: Path,
+    ) -> None:
+        store = _store(tmp_path)
+        clock = EligibilityClock(store, ROOT)
+        clock.observe({'A'}, now=_at(-3))
+        clock.drop_first_eligible({'A'})
+
+        clock.observe({'A'}, now=_at(0))
+
+        assert clock.first_eligible_at('A') == _at(-3)
+        assert store.first_eligible_rows(ROOT)['A'] == FirstEligibleRow(_at(-3), None)
+        assert EligibilityClock(_store(tmp_path), ROOT).first_eligible_at('A') == _at(-3)
+        assert clock.age_secs('A', _at(0)) == 3 * 3600
 
     def test_stamps_are_scoped_to_their_project(self, tmp_path: Path) -> None:
         EligibilityClock(_store(tmp_path), ROOT).observe({'A'}, now=_at(0))
@@ -202,7 +231,7 @@ class TestFirstEligible:
         clock.observe({'OLD', 'NEW'}, now=_at(0))
 
         assert clock.age_secs('OLD', _at(0)) == 3600
-        assert clock.first_eligible_at('OLD') == _at(0)
+        assert clock.first_eligible_at('OLD') == _at(-1)
         assert clock.first_eligible_at('NEW') == _at(0)
         assert EligibilityClock(EligibilityClockStore(db), ROOT).first_eligible_ids() == (
             frozenset({'OLD', 'NEW'})

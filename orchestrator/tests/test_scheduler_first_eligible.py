@@ -545,3 +545,33 @@ async def test_a_failed_task_read_seeds_nothing_and_a_later_start_seeds(
     assert _seeded(rig) == dict.fromkeys(('C', 'D1', 'D2', 'B', 'F', 'P'))
     await rig.scheduler.seed_first_eligible()
     assert _seeded(rig) == _expected_seed(tmp_path)
+
+
+async def _unseeded_run(tmp_path: Path) -> tuple[_Rig, list[datetime], datetime]:
+    """A run whose seed failed: start-up 2d re-pends D1, and the first tick dispatches C."""
+    tasks = _seed_scene(tmp_path)
+    next(t for t in tasks if t['id'] == 'C')['priority'] = 'high'
+    d1_started = _d1_task_started(tmp_path)
+    wall = [d1_started + timedelta(hours=1)]
+    rig = _rig(tmp_path, tasks=tasks, wall=wall)
+    rig.failing_task_reads[0] = 1
+    with pytest.raises(RuntimeError):
+        await rig.scheduler.seed_first_eligible()
+    rig.set_status('D1', 'pending')
+    assert await rig.tick() == 'C'
+    return rig, wall, d1_started
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_dispatched_while_unseeded_keeps_its_anchor_through_the_next_seed(
+    tmp_path: Path,
+) -> None:
+    rig, wall, _ = await _unseeded_run(tmp_path)
+    assert rig.anchor('C') == T_ANCHOR
+
+    rebuilt = _rig(tmp_path, tasks=rig.tasks, wall=wall, run_id='run-next-start')
+    await rebuilt.scheduler.seed_first_eligible()
+
+    assert rebuilt.anchor('C') == T_ANCHOR
+    assert rebuilt.anchor('D2') == T_UPDATED
+    assert rebuilt.anchor('B') == T_BLOCKED
