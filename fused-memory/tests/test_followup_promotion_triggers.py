@@ -9,6 +9,7 @@ files through ``submit_task`` / ``resolve_ticket`` on the real submit stack and 
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Iterator, Mapping
 from typing import Any
@@ -706,17 +707,22 @@ async def test_a_qualified_edge_within_the_same_project_promotes_without_deadloc
 
 
 @pytest.mark.asyncio
-async def test_a_citation_of_an_unknown_project_promotes_nothing_and_warns_nothing(
-    two_projects: TwoProjects, curator_creates: list[PreparedCandidate],
+async def test_a_citation_of_an_unknown_project_promotes_nothing_and_logs_a_warning_naming_it(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate], caplog: pytest.LogCaptureFixture,
 ) -> None:
     held = await _file_held(two_projects.home, 'The retry loop swallows the timeout')
     dependent = await two_projects.other.seed('Ship the retry budget', {'files': [_FILE]}, status='pending')
 
+    caplog.set_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor')
     answer = await two_projects.other.call('add_dependency', id=dependent, depends_on=f'nowhere:{held}')
 
     _ok(answer)
     assert 'post_write_warnings' not in answer
     await _assert_held(two_projects.home, held)
+    assert any(
+        f'other:{dependent}' in record.getMessage() and 'nowhere' in record.getMessage()
+        for record in caplog.records if record.levelno == logging.WARNING
+    ), caplog.text
 
 
 @pytest.mark.asyncio

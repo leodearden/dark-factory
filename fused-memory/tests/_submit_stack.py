@@ -169,6 +169,14 @@ class TwoProjects:
 
 @asynccontextmanager
 async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry | None = None) -> AsyncIterator[Stack]:
+    """A stack at ``tmp_path/'proj'``; with no *prefix_registry* its interceptor knows that root alone.
+
+    The interceptor's own default knows the real dark-factory checkout, so a project id in a
+    test's ``external_deps`` could otherwise open and write the production task store.
+    """
+    root = str(tmp_path / 'proj')
+    if prefix_registry is None:
+        prefix_registry = ProjectPrefixRegistry(project_to_root={resolve_project_id(root): root})
     backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)), task_metadata_enforce=True)
     await backend.start()
     event_buffer = EventBuffer(db_path=tmp_path / 'events.db', buffer_size_threshold=100)
@@ -188,7 +196,7 @@ async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry
     server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
     try:
         yield Stack(
-            root=str(tmp_path / 'proj'), backend=backend, interceptor=interceptor, curator=curator,
+            root=root, backend=backend, interceptor=interceptor, curator=curator,
             server=server, ticket_store=ticket_store, event_buffer=event_buffer,
         )
     finally:
