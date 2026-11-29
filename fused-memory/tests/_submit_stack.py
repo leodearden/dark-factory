@@ -3,11 +3,15 @@
 Import the fixtures in the explicit re-export form so pytest registers them in the importing module
 (the autouse ``passthrough_main_checkout`` included):
 
-    from _submit_stack import Stack
+    from _submit_stack import Stack, TwoProjects
     from _submit_stack import curator_creates as curator_creates
     from _submit_stack import curator_script as curator_script
     from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
     from _submit_stack import stack as stack
+    from _submit_stack import two_projects as two_projects
+
+``two_projects`` is two project roots on one shared stack, whose interceptor knows both, so a
+citation in one project can reach a task in the other.
 
 ``curator_creates`` creates every curated candidate as filed; ``curator_script`` answers each one
 with the next scripted ``CuratorDecision`` (create when the script is empty) and never re-embeds.
@@ -20,8 +24,10 @@ never reaches a network service or the LLM, and takes its decisions from ``curat
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,6 +41,7 @@ from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import ResolveReason, TicketStatus, TicketStore
@@ -140,8 +147,16 @@ class Stack:
         return str(result['task_id'])
 
 
-@pytest_asyncio.fixture
-async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
+@dataclass(frozen=True)
+class TwoProjects:
+    """Two project roots on one stack: every store, the interceptor and the server are shared."""
+
+    home: Stack
+    other: Stack
+
+
+@asynccontextmanager
+async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry | None = None) -> AsyncIterator[Stack]:
     backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)), task_metadata_enforce=True)
     await backend.start()
     event_buffer = EventBuffer(db_path=tmp_path / 'events.db', buffer_size_threshold=100)
@@ -155,7 +170,8 @@ async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
         ExhaustibleEmbedder(config.embedder.dimensions), config, taskmaster=backend,
     )
     interceptor = TaskInterceptor(
-        backend, None, event_buffer, config, ticket_store=ticket_store, curator=curator,
+        backend, None, event_buffer, config,
+        ticket_store=ticket_store, curator=curator, prefix_registry=prefix_registry,
     )
     server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
     try:
@@ -167,6 +183,23 @@ async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
         await interceptor.close()
         await event_buffer.close()
         await backend.close()
+
+
+@pytest_asyncio.fixture
+async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
+    async with _built_stack(tmp_path) as built:
+        yield built
+
+
+@pytest_asyncio.fixture
+async def two_projects(tmp_path: Path) -> AsyncIterator[TwoProjects]:
+    """``home`` at ``tmp_path/'proj'`` and ``other`` at ``tmp_path/'other'``; the interceptor knows both."""
+    home_root, other_root = str(tmp_path / 'proj'), str(tmp_path / 'other')
+    registry = ProjectPrefixRegistry(
+        project_to_root={resolve_project_id(root): root for root in (home_root, other_root)},
+    )
+    async with _built_stack(tmp_path, prefix_registry=registry) as home:
+        yield TwoProjects(home=home, other=dataclasses.replace(home, root=other_root))
 
 
 @pytest.fixture
