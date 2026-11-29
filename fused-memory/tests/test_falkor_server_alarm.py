@@ -263,3 +263,172 @@ class TestAHungRead:
         assert any(
             r.name == _ALARM_LOGGER and r.levelno == logging.WARNING for r in caplog.records
         )
+
+
+_SHORTFALL_ANCHOR = ANCHOR_TASK_IDS[FalkorAlarmKind.SETTINGS_SHORTFALL]
+_UNREADABLE_ANCHOR = ANCHOR_TASK_IDS[FalkorAlarmKind.UNREADABLE]
+_PATIENCE_TICKS = int(FalkorServerAlarmConfig().unreadable_alarm_after_seconds // _TICK)
+
+
+def _settings(*, graph_timeout_ms: int | None = 30000, appendonly: str | None = 'yes',
+              read_errors: tuple[str, ...] = ()) -> FalkorServerSettings:
+    return FalkorServerSettings(
+        expected_graph_timeout_ms=30000, graph_timeout_ms=graph_timeout_ms,
+        appendonly=appendonly, read_errors=read_errors,
+    )
+
+
+_LOW_TIMEOUT = _settings(graph_timeout_ms=1000)
+_LOW_TIMEOUT_NO_AOF = _settings(graph_timeout_ms=1000, appendonly='no')
+_ERRORS_ONLY = _settings(
+    graph_timeout_ms=None, appendonly=None,
+    read_errors=("GRAPH.CONFIG GET TIMEOUT: ConnectionError('refused')",),
+)
+
+
+def _kinds(alarms) -> list[FalkorAlarmKind]:
+    return [a.kind for a in alarms]
+
+
+class TestSettingsShortfall:
+    @pytest.mark.asyncio
+    async def test_one_shortfall_files_one_alarm(self, tmp_path: Path) -> None:
+        clock, server = _Clock(), _FakeServer(settings=_LOW_TIMEOUT)
+        alarm = _alarm(server, clock, tmp_path)
+
+        fired = await _tick(alarm, clock, server)
+
+        assert _kinds(fired) == [FalkorAlarmKind.SETTINGS_SHORTFALL]
+        [record] = _records(tmp_path)
+        assert record['task_id'] == _SHORTFALL_ANCHOR
+        assert record['level'] == 1
+        assert record['category'] == 'risk_identified'
+        assert record['severity'] == 'blocking'
+        assert _LOW_TIMEOUT.shortfalls[0] in record['summary']
+        detail = record['detail'].splitlines()
+        assert 'graph_timeout_ms=1000' in detail
+        assert 'appendonly=yes' in detail
+        assert 'FalkorDB settings and the recreate gate' in record['suggested_action']
+        assert 'fused-memory never sets' in record['suggested_action']
+
+    @pytest.mark.asyncio
+    async def test_the_same_shortfall_on_repeat_ticks_files_nothing_more(
+        self, tmp_path: Path,
+    ) -> None:
+        clock, server = _Clock(), _FakeServer(settings=_LOW_TIMEOUT)
+        alarm = _alarm(server, clock, tmp_path)
+        await _tick(alarm, clock, server)
+
+        for _ in range(5):
+            assert await _tick(alarm, clock, server) == ()
+
+        assert len(_records(tmp_path)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_different_shortfall_text_is_a_new_event_folded_into_the_open_record(
+        self, tmp_path: Path,
+    ) -> None:
+        clock, server = _Clock(), _FakeServer(settings=_LOW_TIMEOUT)
+        alarm = _alarm(server, clock, tmp_path)
+        await _tick(alarm, clock, server)
+        server.settings = _LOW_TIMEOUT_NO_AOF
+
+        fired = await _tick(alarm, clock, server)
+
+        assert _kinds(fired) == [FalkorAlarmKind.SETTINGS_SHORTFALL]
+        assert len(_under(tmp_path, _SHORTFALL_ANCHOR)) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_ok_read_rearms_the_shortfall(self, tmp_path: Path) -> None:
+        clock, server = _Clock(), _FakeServer(settings=_LOW_TIMEOUT)
+        alarm = _alarm(server, clock, tmp_path)
+        await _tick(alarm, clock, server)
+        server.settings = _OK
+        assert await _tick(alarm, clock, server) == ()
+        server.settings = _LOW_TIMEOUT
+
+        fired = await _tick(alarm, clock, server)
+
+        assert _kinds(fired) == [FalkorAlarmKind.SETTINGS_SHORTFALL]
+
+    @pytest.mark.asyncio
+    async def test_a_read_error_alone_is_not_a_shortfall(self, tmp_path: Path) -> None:
+        clock, server = _Clock(), _FakeServer(settings=_ERRORS_ONLY)
+        alarm = _alarm(server, clock, tmp_path)
+
+        assert await _tick(alarm, clock, server) == ()
+        assert _under(tmp_path, _SHORTFALL_ANCHOR) == []
+
+    @pytest.mark.asyncio
+    async def test_a_read_error_does_not_rearm_the_shortfall(self, tmp_path: Path) -> None:
+        clock, server = _Clock(), _FakeServer(settings=_LOW_TIMEOUT)
+        alarm = _alarm(server, clock, tmp_path)
+        await _tick(alarm, clock, server)
+        server.settings = _ERRORS_ONLY
+        await _tick(alarm, clock, server)
+        server.settings = _LOW_TIMEOUT
+
+        assert await _tick(alarm, clock, server) == ()
+
+
+class TestPersistentlyUnreadable:
+    @staticmethod
+    async def _fail_until_alarm(
+        alarm: FalkorServerAlarm, clock: _Clock, server: _FakeServer,
+    ) -> tuple[datetime, tuple]:
+        server.identity_error = server.settings_error = ConnectionError('refused')
+        assert await _tick(alarm, clock, server) == ()
+        since = clock.now
+        for _ in range(_PATIENCE_TICKS - 1):
+            assert await _tick(alarm, clock, server) == ()
+        return since, await _tick(alarm, clock, server)
+
+    @pytest.mark.asyncio
+    async def test_reads_failing_past_the_patience_file_one_alarm(
+        self, tmp_path: Path,
+    ) -> None:
+        clock, server = _Clock(), _FakeServer()
+        alarm = _alarm(server, clock, tmp_path)
+        await _tick(alarm, clock, server)
+
+        since, fired = await self._fail_until_alarm(alarm, clock, server)
+
+        assert _kinds(fired) == [FalkorAlarmKind.UNREADABLE]
+        [record] = _records(tmp_path)
+        assert record['task_id'] == _UNREADABLE_ANCHOR
+        assert record['level'] == 1
+        assert record['category'] == 'risk_identified'
+        waited = int((clock.now - since).total_seconds())
+        assert f'unreadable for {waited}s' in record['summary']
+        assert f'{since:%Y-%m-%dT%H:%M:%SZ}' in record['summary']
+        assert "ConnectionError('refused')" in record['summary']
+        action = record['suggested_action']
+        for needle in (
+            'docker ps -a', 'INFO persistence', 'loading:1', 'crashed by signal',
+            'FalkorDB settings and the recreate gate',
+        ):
+            assert needle in action, needle
+
+        for _ in range(3):
+            assert await _tick(alarm, clock, server) == ()
+
+    @pytest.mark.asyncio
+    async def test_a_clean_read_ends_the_episode(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        clock, server = _Clock(), _FakeServer()
+        alarm = _alarm(server, clock, tmp_path)
+        await self._fail_until_alarm(alarm, clock, server)
+        server.identity_error = server.settings_error = None
+
+        with caplog.at_level(logging.INFO, logger=_ALARM_LOGGER):
+            assert await _tick(alarm, clock, server) == ()
+
+        assert any(
+            r.name == _ALARM_LOGGER and r.levelno == logging.INFO
+            and 'readable again' in r.getMessage()
+            for r in caplog.records
+        )
+        _, fired = await self._fail_until_alarm(alarm, clock, server)
+
+        assert _kinds(fired) == [FalkorAlarmKind.UNREADABLE]
