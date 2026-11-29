@@ -21,7 +21,7 @@ from fused_memory.models.memory import MemoryResult
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['entity_reply_results', 'node_result', 'task_facts_field']
+__all__ = ['entity_reply_results', 'episode_results', 'node_result', 'task_facts_field']
 
 
 async def task_facts_field(
@@ -113,4 +113,15 @@ def entity_reply_results(reply: Mapping[str, Any]) -> list[MemoryResult]:
             )
             for edge in reply.get('edges', [])
         ),
+    ]
+
+
+def episode_results(episodes: Sequence[Mapping[str, Any]]) -> list[MemoryResult]:
+    """get_episodes' episodes as results."""
+    return [
+        MemoryResult(
+            id=str(episode.get('uuid') or ''), content=episode.get('content') or '',
+            source_store=SourceStore.graphiti,
+        )
+        for episode in episodes
     ]

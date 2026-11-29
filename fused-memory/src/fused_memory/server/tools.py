@@ -220,6 +220,7 @@ from fused_memory.server.resolve_prefix_route import (
 )
 from fused_memory.server.task_facts_reply import (
     entity_reply_results,
+    episode_results,
     node_result,
     task_facts_field,
 )
@@ -5692,6 +5693,9 @@ def create_mcp_server(
         timestamp, source type, and content. Useful for reviewing interaction history,
         tracing provenance of extracted facts, or auditing what was ingested.
 
+        The reply also carries search's top-level 'task_facts' field (see search)
+        for the tasks the episodes mention.
+
         Args:
             project_id: Project scope (required)
             last_n: Number of most recent episodes to return (default: 10)
@@ -5721,7 +5725,10 @@ def create_mcp_server(
                 params={'last_n': last_n},
                 result_summary={'count': len(episodes)},
             )
-            return {'episodes': episodes}
+            return {'episodes': episodes, 'task_facts': await task_facts_field(
+                episode_results(episodes), project_id=project_id,
+                reader=_task_facts_reader, known_projects=_kp,
+            )}
         except Exception as e:
             await _log_read(
                 operation='get_episodes',
