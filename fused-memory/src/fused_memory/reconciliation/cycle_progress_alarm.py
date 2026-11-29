@@ -13,7 +13,9 @@ would destroy the in-flight cycle it exists to diagnose.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -24,7 +26,12 @@ from escalation.dedupe import (
 )
 from escalation.models import Escalation, EvidenceEntry
 
+from fused_memory.reconciliation import RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+from fused_memory.reconciliation.active_runs import CycleProgress
+
 logger = logging.getLogger(__name__)
+
+CHECK_INTERVAL_SECONDS = 60.0
 
 CYCLE_STALLED_CATEGORY = 'recon_cycle_stalled'
 
@@ -135,3 +142,144 @@ async def file_cycle_stall(queue, stall: CycleStall) -> bool:
         stall.run_id, stall.project_id, stall.stage, int(stall.stalled_for_seconds),
     )
     return True
+
+
+def minimum_stall_threshold_seconds(stage_startup_grace_secs: float) -> float:
+    """The floor a stall threshold must exceed.
+
+    One stage CLI call may legitimately write nothing for its startup grace
+    and then for its whole usage-cap park, so a threshold at or below their
+    sum would alarm on a healthy call.
+    """
+    return stage_startup_grace_secs + RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+
+
+def _stall_of(
+    cycle: CycleProgress,
+    transcript_write: datetime | None,
+    *,
+    now: datetime,
+    threshold_seconds: float,
+) -> CycleStall | None:
+    progressed_at = max(cycle.progressed_at, transcript_write or cycle.progressed_at)
+    stalled_for = (now - progressed_at).total_seconds()
+    if stalled_for <= threshold_seconds:
+        return None
+    return CycleStall(
+        project_id=cycle.project_id,
+        run_id=cycle.run_id,
+        stage=cycle.stage,
+        stage_run_id=cycle.stage_run_id,
+        started_at=cycle.started_at,
+        progressed_at=progressed_at,
+        stalled_for_seconds=stalled_for,
+        threshold_seconds=threshold_seconds,
+    )
+
+
+def find_stalled_cycles(
+    cycles: Iterable[CycleProgress],
+    transcript_writes: Mapping[str, datetime | None],
+    *,
+    now: datetime,
+    threshold_seconds: float,
+) -> list[CycleStall]:
+    """Each cycle whose last progress is older than *threshold_seconds*.
+
+    Last progress is the later of the registry's stamp and the newest
+    transcript write of the run executing the cycle's stage.
+    """
+    stalls = (
+        _stall_of(
+            cycle,
+            transcript_writes.get(cycle.stage_run_id),
+            now=now,
+            threshold_seconds=threshold_seconds,
+        )
+        for cycle in cycles
+    )
+    return [stall for stall in stalls if stall is not None]
+
+
+class CycleProgressAlarm:
+    """Files one recon_cycle_stalled escalation per stall episode.
+
+    A stall episode is one run stuck at one last-progress instant. The
+    alarm remembers the instant it delivered for each run, so it files again
+    only once that run has progressed past it and stalled anew, or for a new
+    run.
+    """
+
+    def __init__(
+        self,
+        *,
+        read_cycles: Callable[[], Sequence[CycleProgress]],
+        read_transcript_write: Callable[[str], datetime | None],
+        file_stall: Callable[[CycleStall], Awaitable[bool]],
+        threshold_seconds: float,
+        stage_startup_grace_secs: float,
+        clock: Callable[[], datetime],
+    ) -> None:
+        floor = minimum_stall_threshold_seconds(stage_startup_grace_secs)
+        if threshold_seconds <= floor:
+            raise ValueError(
+                f'cycle_progress_stall_threshold_seconds={threshold_seconds:g} must '
+                f'exceed {floor:g}s: stage_startup_grace_secs '
+                f'({stage_startup_grace_secs:g}s) plus the stage cap-wait bound '
+                f'({RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS:g}s)'
+            )
+        self._read_cycles = read_cycles
+        self._read_transcript_write = read_transcript_write
+        self._file_stall = file_stall
+        self._threshold_seconds = threshold_seconds
+        self._clock = clock
+        self._delivered: dict[str, datetime] = {}
+
+    async def check_once(self) -> list[CycleStall]:
+        """File each new stall episode; return the stalls delivered."""
+        cycles = self._read_cycles()
+        self._forget_ended_runs(cycles)
+        stalls = find_stalled_cycles(
+            cycles,
+            await self._read_transcript_writes(cycles),
+            now=self._clock(),
+            threshold_seconds=self._threshold_seconds,
+        )
+        delivered = []
+        for stall in stalls:
+            if not self._already_delivered(stall) and await self._deliver(stall):
+                delivered.append(stall)
+        return delivered
+
+    async def run_forever(self, interval_seconds: float = CHECK_INTERVAL_SECONDS) -> None:
+        """Check every *interval_seconds* until cancelled; a failed check is logged."""
+        while True:
+            try:
+                await self.check_once()
+            except Exception as exc:
+                logger.warning('cycle_progress_alarm: check failed: %r', exc)
+            await asyncio.sleep(interval_seconds)
+
+    def _forget_ended_runs(self, cycles: Sequence[CycleProgress]) -> None:
+        live = {cycle.run_id for cycle in cycles}
+        for run_id in self._delivered.keys() - live:
+            del self._delivered[run_id]
+
+    async def _read_transcript_writes(
+        self, cycles: Sequence[CycleProgress],
+    ) -> dict[str, datetime | None]:
+        stage_run_ids = {cycle.stage_run_id for cycle in cycles}
+        return {
+            run_id: await asyncio.to_thread(self._read_transcript_write, run_id)
+            for run_id in stage_run_ids
+        }
+
+    def _already_delivered(self, stall: CycleStall) -> bool:
+        delivered_for = self._delivered.get(stall.run_id)
+        return delivered_for is not None and stall.progressed_at <= delivered_for
+
+    async def _deliver(self, stall: CycleStall) -> bool:
+        if not await self._file_stall(stall):
+            return False
+        self._delivered[stall.run_id] = stall.progressed_at
+        return True
