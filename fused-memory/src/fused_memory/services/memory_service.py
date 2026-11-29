@@ -8724,12 +8724,13 @@ class MemoryService:
         project_id: str,
         memory_id: str,
     ) -> dict | None:
-        """Why a recon sweep deleted Mem0 record *memory_id*, or ``None``.
+        """Why a tombstoning delete path deleted Mem0 record *memory_id*, or ``None``.
 
-        Reads the ``mem0_tombstone`` ledger row written by
-        :func:`~fused_memory.reconciliation.mem0_tombstone.record_mem0_deletion_tombstone`
-        after every confirmed recon-initiated Mem0 delete, and returns its
-        decoded payload: which sweep took the record (``deleter``), which run
+        Reads the ``mem0_tombstone`` ledger row written by the
+        :mod:`~fused_memory.reconciliation.mem0_tombstone` writers after a
+        confirmed delete on a tombstoning path (enumerated in that module's
+        docstring), and returns its decoded payload: which delete path took
+        the record (``deleter``), which run
         performed the deletion (``deleting_run_id``), which agent issued it
         (``deleting_agent_id``, ``None`` for a Python sweep), when
         (``deleted_at``), the surviving canonical that absorbed it

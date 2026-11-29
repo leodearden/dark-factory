@@ -639,9 +639,10 @@ async def scan_prose_citations(
     Two blind spots remain, and NEITHER is closable from here, because both are
     a readable ledger truthfully reporting no row:
 
-    - a delete that was never recon-initiated writes no tombstone at all (the
-      ledger only records recon-initiated Mem0 deletes); and
-    - a recon delete older than
+    - a delete on a path that writes no tombstone leaves no row at all
+      (``reconciliation/mem0_tombstone.py``'s module docstring lists which
+      paths tombstone); and
+    - a tombstoned delete older than
       :data:`~fused_memory.reconciliation.mem0_tombstone.MEM0_TOMBSTONE_TTL_DAYS`
       (30 days) has had its tombstone expire —
       ``get_mem0_deletion_tombstone``'s own docstring already says "a tombstone
