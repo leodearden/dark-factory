@@ -391,6 +391,18 @@ class TaskConfigDir:
                 except OSError as e:
                     logger.warning('Failed to symlink %s → %s: %s', src, dst, e)
 
+    def recreate_if_missing(self) -> None:
+        """Restore the dir as construction left it if something removed it since.
+
+        Callers run this before each CLI spawn: neither the CLI nor a sandbox
+        grant for the dir can be relied on to supply a missing one.
+        """
+        if self._dir.exists():
+            return
+        logger.warning('Config dir %s was deleted — recreating', self._dir)
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._setup_symlinks()
+
     @property
     def path(self) -> Path:
         """Absolute path to the config directory."""

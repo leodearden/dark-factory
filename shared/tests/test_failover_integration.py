@@ -1153,6 +1153,55 @@ class TestConfigDirIntegrationWithFailover:
 
         config_dir.cleanup()
 
+    async def test_a_config_dir_removed_between_attempts_is_back_before_the_next(
+        self, tmp_path,
+    ):
+        gate = make_gate(['A', 'B'])
+        config_dir = TaskConfigDir('reaped-mid-run', base_dir=tmp_path)
+
+        results = iter([
+            make_cap_result(stderr=_cap_stderr('A')),
+            make_result(success=True, output='ok'),
+        ])
+        dir_present_at_dispatch = []
+
+        async def reap_after_dispatch(**kwargs):
+            dir_present_at_dispatch.append(kwargs['config_dir'].is_dir())
+            config_dir.cleanup()
+            return next(results)
+
+        with (
+            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
+                  side_effect=reap_after_dispatch),
+            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
+        ):
+            await invoke_with_cap_retry(
+                gate, 'test-reaped-config-dir',
+                config_dir=config_dir,
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            )
+
+        assert dir_present_at_dispatch == [True, True]
+
+    async def test_a_removed_config_dir_is_back_before_an_ungated_dispatch(self, tmp_path):
+        config_dir = TaskConfigDir('reaped-ungated', base_dir=tmp_path)
+        config_dir.cleanup()
+        dir_present_at_dispatch = []
+
+        async def record_dispatch(**kwargs):
+            dir_present_at_dispatch.append(kwargs['config_dir'].is_dir())
+            return make_result(success=True, output='ok')
+
+        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
+                   side_effect=record_dispatch):
+            await invoke_with_cap_retry(
+                None, 'test-reaped-ungated',
+                config_dir=config_dir,
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            )
+
+        assert dir_present_at_dispatch == [True]
+
     async def test_config_dir_path_passed_to_invoke(self, tmp_path):
         """config_dir.path passed to invoke_claude_agent."""
         gate = make_gate(['A'])

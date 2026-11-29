@@ -378,7 +378,7 @@ class TestCapRetryFailover:
             detect_cap_hit=MagicMock(side_effect=[True, False]),
             active_account_name='acct-b',
         )
-        config_dir = MagicMock(spec=['path'])
+        config_dir = MagicMock(spec=TaskConfigDir)
         config_dir.path = '/tmp/test-config'
         result = make_result()
         with (
@@ -1678,7 +1678,7 @@ class TestCapRetryEdgeCases:
 
     async def test_no_gate_dispatches_config_dir_without_a_token(self):
         """No gate -> the dispatch carries the config dir path and no token."""
-        config_dir = MagicMock(spec=['path'])
+        config_dir = MagicMock(spec=TaskConfigDir)
         config_dir.path = '/tmp/test'
         result = make_result()
         with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result) as mock_inv:

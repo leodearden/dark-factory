@@ -2737,6 +2737,8 @@ async def invoke_with_cap_retry(
             ):
                 retry_aborted = True
                 break
+            if config_dir:
+                config_dir.recreate_if_missing()
             started_at = datetime.now(UTC).isoformat()
             result = await invoke(
                 **invoke_kwargs,
@@ -2820,6 +2822,9 @@ async def invoke_with_cap_retry(
                 # actually invoked, not a differently-phased one (finding 3 /
                 # boundary test B5).
                 account_name = slot.account_name
+
+                if config_dir:
+                    config_dir.recreate_if_missing()
 
                 started_at = datetime.now(UTC).isoformat()
                 logger.info(f'{label}: dispatching on account {account_name!r}')

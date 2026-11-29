@@ -848,6 +848,39 @@ class TestTaskConfigDirCleanupAtExit:
         assert register.call_count == 2
 
 
+class TestRecreateIfMissing:
+    def test_a_removed_dir_comes_back_with_its_settings_link_and_a_warning(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        home_claude = tmp_path / 'home-claude'
+        home_claude.mkdir()
+        (home_claude / 'settings.json').write_text('{}')
+        monkeypatch.setattr(config_dir_module, '_HOME_CLAUDE', home_claude)
+        config_dir = TaskConfigDir('reaped', base_dir=tmp_path / 'base')
+        shutil.rmtree(tmp_path / 'base')
+
+        with caplog.at_level(logging.WARNING, logger='shared.config_dir'):
+            config_dir.recreate_if_missing()
+
+        assert config_dir.path.is_dir()
+        assert (config_dir.path / 'settings.json').resolve() == home_claude / 'settings.json'
+        assert [r.getMessage() for r in caplog.records] == [
+            f'Config dir {config_dir.path} was deleted — recreating',
+        ]
+
+    def test_a_present_dir_is_left_alone_silently(self, tmp_path, caplog):
+        config_dir = TaskConfigDir('present', base_dir=tmp_path)
+        transcript = config_dir.path / 'projects' / 'p' / 's.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text('{}')
+
+        with caplog.at_level(logging.WARNING, logger='shared.config_dir'):
+            config_dir.recreate_if_missing()
+
+        assert transcript.read_text() == '{}'
+        assert not caplog.records
+
+
 class TestAmbientConfigDir:
     def test_returns_the_inherited_claude_config_dir(self):
         assert ambient_config_dir({'CLAUDE_CONFIG_DIR': '/x/cfg'}) == Path('/x/cfg')

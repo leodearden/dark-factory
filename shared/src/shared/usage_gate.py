@@ -3186,6 +3186,7 @@ class UsageGate:
         _PROBE_TIMEOUT = 30
 
         config_dir = self._config_dir_for(acct)
+        config_dir.recreate_if_missing()
 
         cmd = [
             claude_binary_spec(),

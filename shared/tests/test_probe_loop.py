@@ -886,6 +886,22 @@ class TestRunProbe:
         assert captured_env[0]['CLAUDE_CODE_OAUTH_TOKEN'] == acct.token
         assert credentials_file_at_spawn == [False]
 
+    @pytest.mark.filterwarnings('ignore::RuntimeWarning')
+    async def test_a_removed_probe_config_dir_is_back_before_the_spawn(self):
+        gate, acct = await self._make_probing_gate()
+        proc = _make_mock_proc(returncode=0, stdout=b'ok')
+        gate._config_dir_for(acct).cleanup()
+        dir_present_at_spawn: list[bool] = []
+
+        async def capture_exec(*args, **kwargs):
+            dir_present_at_spawn.append(Path(kwargs['env']['CLAUDE_CONFIG_DIR']).is_dir())
+            return proc
+
+        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
+            await gate._run_probe(acct)
+
+        assert dir_present_at_spawn == [True]
+
     async def test_env_oauth_token_set(self):
         """Env var CLAUDE_CODE_OAUTH_TOKEN set to acct.token."""
         gate, acct = await self._make_probing_gate()
