@@ -19,7 +19,9 @@ from _submit_stack import curator_script as curator_script
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
+from shared.project_layout import escalation_queue_dir
 
+from fused_memory.middleware import followup_promotion_escalation
 from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate, RewrittenTask
 from fused_memory.middleware.followup_hold import (
     PromotionDeferral,
@@ -80,6 +82,13 @@ async def _promoted_events(stack: Stack) -> list[dict[str, Any]]:
 
 def _ok(answer: Any) -> None:
     assert isinstance(answer, dict) and 'error' not in answer, answer
+
+
+def _promotion_escalations(stack: Stack) -> list[Any]:
+    from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
+
+    queue = EscalationQueue(escalation_queue_dir(stack.root))
+    return queue.get_by_task(followup_promotion_escalation.ANCHOR_TASK_ID, status='pending')
 
 
 @pytest.mark.asyncio
@@ -584,6 +593,9 @@ async def test_a_release_that_fails_after_the_status_write_warns_and_can_be_fini
 
     _ok(answer)
     assert answer['post_write_warnings'] == [{'stage': 'promote_on_transition', 'error': 'dependency table locked'}]
+    [escalation] = _promotion_escalations(stack)
+    assert 'stage=promote_on_transition' in escalation.detail
+    assert f'task_id={holder}' in escalation.detail
     assert (await stack.row(holder))['status'] == 'cancelled'
     assert [event['task_id'] for event in await stack.events(EventType.task_status_changed)][-1] == holder
     await _assert_held(stack, held)
@@ -591,3 +603,29 @@ async def test_a_release_that_fails_after_the_status_write_warns_and_can_be_fini
     _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
 
     await _assert_promoted(stack, held, by='human', ref='release_holder')
+
+
+@pytest.mark.asyncio
+async def test_an_edge_whose_promotion_fails_escalates_and_a_later_trigger_finishes_it(
+    stack: Stack, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held = await _file_held(stack, 'The retry loop swallows the timeout')
+    dependent = await _file_followup(stack, 'Ship the retry budget', priority='medium')
+
+    async def refused(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError('task table locked')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.backend, 'update_task', refused)
+        answer = await stack.call('add_dependency', id=dependent, depends_on=held)
+
+    _ok(answer)
+    assert answer['post_write_warnings'] == [{'stage': 'promote_dependencies', 'error': 'task table locked'}]
+    [escalation] = _promotion_escalations(stack)
+    assert 'stage=promote_dependencies' in escalation.detail
+    assert f'task_id={dependent}' in escalation.detail
+    await _assert_held(stack, held)
+
+    _ok(await stack.call('add_dependency', id=dependent, depends_on=held))
+
+    await _assert_promoted(stack, held, by='dependent', ref=dependent)
