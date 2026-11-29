@@ -35,5 +35,8 @@
         "sighting_count": 0
       }
     }
-  ]
+  ],
+  "task_facts": {
+    "unavailable": "no task store configured"
+  }
 }

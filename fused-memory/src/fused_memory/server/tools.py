@@ -218,6 +218,7 @@ from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
 )
+from fused_memory.server.task_facts_reply import task_facts_field
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
 from fused_memory.server.write_triage import (
@@ -4768,6 +4769,18 @@ def create_mcp_server(
             (still PENDING), not this transform's.  No live-corpus recall
             improvement is claimed.  Task 3659 (briefing assembler) is a FUTURE
             consumer, explicitly not a live one.
+
+            LIVE TASK FACTS (plans/live-task-facts-at-recall-prd.md C3).  Every
+            successful reply carries a top-level 'task_facts' field: {'read_at',
+            'tasks': [{'ref' ('project:id'), 'binding' (structural|mentioned),
+            'result_ids', 'lookup' (found|no_such_task|could_not_check), plus
+            'status'/'title'/'waits_on'/'finished' when found and 'reason' when
+            could_not_check}], 'ambiguous', 'omitted_tasks',
+            'results_not_scanned'} for the tasks the results are about or
+            mention.  It is {'unavailable': reason} when no task store is
+            configured or the join failed.  Status words inside the memory text
+            are history; 'task_facts' is the live task store.  Nothing is added
+            inside a result.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -4837,6 +4850,9 @@ def create_mcp_server(
                 )
                 grouped_results = [r.model_dump() for r in results]
             response: dict[str, Any] = {'results': grouped_results}
+            response['task_facts'] = await task_facts_field(
+                results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+            )
             # Fault-only loudness: surface degraded/failed_stores only when the
             # search was degraded (a selected store timed out or raised).  Uses
             # getattr so a plain list return (back-compat callers) is harmless.
