@@ -6,6 +6,7 @@ A plain module rather than conftest.py, for the reason ``_fm_helpers.py`` gives.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
@@ -29,6 +30,24 @@ from fused_memory.middleware.curator_types import (
 )
 from fused_memory.middleware.task_curator import CorpusEmbedder, TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
+
+_CURATOR_TYPES_LOGGER = 'fused_memory.middleware.curator_types'
+_EMBEDDING_CUT_EVENT = 'curator_types.embedding_input_clipped'
+
+
+def capture_embedding_cuts(caplog: pytest.LogCaptureFixture) -> None:
+    """Make *caplog* capture the curator_types INFO line clip_for_embedding emits per cut input."""
+    caplog.set_level(logging.INFO, logger=_CURATOR_TYPES_LOGGER)
+
+
+def embedding_cut_subjects(caplog: pytest.LogCaptureFixture) -> list[str | None]:
+    """The subject each captured embedding-input cut fact names, in emission order."""
+    return [
+        record.subject
+        for record in caplog.records
+        if record.name == _CURATOR_TYPES_LOGGER
+        and record.getMessage().startswith(_EMBEDDING_CUT_EVENT)
+    ]
 
 
 def make_config() -> FusedMemoryConfig:

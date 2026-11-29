@@ -12,7 +12,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from _curator_helpers import curator_double, in_memory_corpus_curator, make_config
+from _curator_helpers import (
+    capture_embedding_cuts,
+    curator_double,
+    embedding_cut_subjects,
+    exhaustible_embedder,
+    in_memory_corpus_curator,
+    make_config,
+)
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import PointsList, UpdateResult
@@ -329,6 +336,19 @@ class TestBackfillEdgeCases:
         assert result.errors == 1
         assert result.upserted == 2
         assert result.skipped == 0
+
+
+class TestBackfillEmbeddingCutFact:
+    @pytest.mark.asyncio
+    async def test_an_over_long_task_names_its_task_id_in_the_cut_fact(self, caplog):
+        capture_embedding_cuts(caplog)
+        curator = in_memory_corpus_curator(exhaustible_embedder())
+        try:
+            await curator.backfill_corpus([{'id': 5, 'title': 'T', 'description': 'x' * 60_000}], 'p')
+        finally:
+            await curator.close()
+
+        assert embedding_cut_subjects(caplog) == ['5']
 
 
 class TestBackfillBatching:

@@ -29,7 +29,15 @@ import httpx
 import openai
 import pytest
 import pytest_asyncio
-from _curator_helpers import agent_result, invoke_by_role, make_config, must_not_invoke, tripwire
+from _curator_helpers import (
+    agent_result,
+    capture_embedding_cuts,
+    embedding_cut_subjects,
+    invoke_by_role,
+    make_config,
+    must_not_invoke,
+    tripwire,
+)
 from qdrant_client import AsyncQdrantClient
 from shared.cli_invoke import AgentResult
 from shared.task_statuses import ACTIVE
@@ -873,6 +881,31 @@ async def test_an_over_long_task_is_recorded_and_found_by_an_over_long_query(tmp
 
     assert count == 1
     assert [hit['task_id'] for hit in hits] == ['1']
+
+
+@pytest.mark.asyncio
+async def test_an_over_long_recorded_task_names_its_task_id_in_the_cut_fact(tmp_path, caplog):
+    capture_embedding_cuts(caplog)
+    async with _open_stack(
+        tmp_path / 'project', SqliteTaskBackend, embedder=_windowed_embedder(),
+    ) as stack:
+        await stack.curator.record_task(
+            '1', CandidateTask(title='T', description=_OVER_THE_WINDOW), 'p',
+        )
+
+    assert embedding_cut_subjects(caplog) == ['1']
+
+
+@pytest.mark.asyncio
+async def test_an_over_long_candidate_names_its_payload_hash_in_the_cut_fact(tmp_path, caplog):
+    capture_embedding_cuts(caplog)
+    candidate = CandidateTask(title='T', description=_OVER_THE_WINDOW)
+    async with _open_stack(
+        tmp_path / 'project', SqliteTaskBackend, embedder=_windowed_embedder(),
+    ) as stack:
+        await stack.prepare(candidate)
+
+    assert embedding_cut_subjects(caplog) == [candidate.payload_hash()]
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,12 @@ import asyncio
 from datetime import datetime, timedelta
 
 import pytest
-from _curator_helpers import exhaustible_embedder, in_memory_corpus_curator
+from _curator_helpers import (
+    capture_embedding_cuts,
+    embedding_cut_subjects,
+    exhaustible_embedder,
+    in_memory_corpus_curator,
+)
 
 from fused_memory.middleware.curator_types import CandidateTask, embedding_text
 from fused_memory.middleware.curator_zot_duplicate_sweep import (
@@ -221,6 +226,17 @@ async def _sweep(curator, read_statuses, **overrides):
 
 
 class TestSweepZotDuplicate:
+    @pytest.mark.asyncio
+    async def test_an_over_long_query_names_its_task_id_in_the_cut_fact(self, caplog):
+        capture_embedding_cuts(caplog)
+
+        await _sweep(
+            _FakeSearchCurator([]), _RecordingStatusReader(), task_id='99',
+            description='x' * 60_000,
+        )
+
+        assert embedding_cut_subjects(caplog) == ['99']
+
     @pytest.mark.asyncio
     async def test_flags_the_near_duplicate_not_the_self_hit(self):
         curator = _FakeSearchCurator([_hit('99', 1.0, 'self'), _hit('42', 0.80, 'Existing')])
