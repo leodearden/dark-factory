@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from test_digest import _make_digest_inputs
 import orchestrator.digest as digest
 from orchestrator.digest import (
     CategoryShare,
+    CauseShare,
     EscalationStats,
     OverdueEscalation,
     PauseVisibility,
@@ -64,6 +66,134 @@ class TestDominantCategory:
             setattr(share, field_name, 4)
 
 
+_STORM_COUNTS = {
+    ('retry_cap_exhausted', 1, 'pending'): 22,
+    ('design_concern', 0, 'pending'): 7,
+}
+
+
+class TestDominantCategoryCause:
+    """Task 6771: the dominant category names its structured top sub-cause."""
+
+    def test_unanimous_cause_renders_bare(self) -> None:
+        stats = EscalationStats(
+            category_level_status_counts=dict(_STORM_COUNTS),
+            category_cause_counts={('retry_cap_exhausted', 'warm_lane_steal_failed'): 22},
+        )
+        share = stats.dominant_category()
+        assert share == CategoryShare(
+            'retry_cap_exhausted', 22, 29,
+            top_cause=CauseShare('warm_lane_steal_failed', 22),
+        )
+        assert str(share) == '22/29 retry_cap_exhausted(warm_lane_steal_failed)'
+
+    def test_mixed_causes_render_the_top_cause_share(self) -> None:
+        stats = EscalationStats(
+            category_level_status_counts=dict(_STORM_COUNTS),
+            category_cause_counts={
+                ('retry_cap_exhausted', 'warm_lane_steal_failed'): 18,
+                ('retry_cap_exhausted', 'module_lock_conflict'): 4,
+            },
+        )
+        assert str(stats.dominant_category()) == (
+            '22/29 retry_cap_exhausted(18/22 warm_lane_steal_failed)'
+        )
+
+    def test_cause_tie_breaks_to_smallest_name(self) -> None:
+        stats = EscalationStats(
+            category_level_status_counts=dict(_STORM_COUNTS),
+            category_cause_counts={
+                ('retry_cap_exhausted', 'warm_lane_steal_failed'): 11,
+                ('retry_cap_exhausted', 'module_lock_conflict'): 11,
+            },
+        )
+        share = stats.dominant_category()
+        assert share is not None
+        assert share.top_cause == CauseShare('module_lock_conflict', 11)
+
+    def test_a_non_dominant_categorys_causes_never_attach(self) -> None:
+        stats = EscalationStats(
+            category_level_status_counts=dict(_STORM_COUNTS),
+            category_cause_counts={('design_concern', 'warm_lane_steal_failed'): 7},
+        )
+        share = stats.dominant_category()
+        assert share is not None
+        assert share.top_cause is None
+        assert str(share) == '22/29 retry_cap_exhausted'
+
+    def test_no_cause_counts_leave_the_string_unchanged(self) -> None:
+        share = EscalationStats(
+            category_level_status_counts=dict(_STORM_COUNTS),
+        ).dominant_category()
+        assert share is not None
+        assert share.top_cause is None
+        assert str(share) == '22/29 retry_cap_exhausted'
+
+    def test_cause_share_is_frozen(self) -> None:
+        cause = CauseShare('warm_lane_steal_failed', 22)
+        field_name = 'count'
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(cause, field_name, 4)
+
+
+_WINDOW_TS = '2026-11-29T12:00:00+00:00'
+
+
+def _write_escalation(
+    escalations_dir: Path, esc_id: str, category: str,
+    retry_cap_trip: dict | None = None,
+) -> None:
+    record = Escalation(
+        id=esc_id,
+        task_id='t1',
+        agent_role='orchestrator',
+        severity='blocking',
+        category=category,
+        summary=f'summary of {esc_id}',
+        timestamp=_WINDOW_TS,
+        level=1,
+    ).to_dict()
+    record['retry_cap_trip'] = retry_cap_trip
+    (escalations_dir / f'{esc_id}.json').write_text(json.dumps(record))
+
+
+def _steal_failed_trip() -> dict:
+    return {'requeue_cause': 'warm_lane_steal_failed', 'cap': 3, 'requeue_count': 3}
+
+
+class TestAggregateCauses:
+    def _aggregate(self, escalations_dir: Path) -> EscalationStats:
+        return digest.aggregate_escalations(
+            escalations_dir, '2026-11-29T11:00:00+00:00', '2026-11-29T13:00:00+00:00',
+        )
+
+    def test_structured_causes_annotate_the_dominant_category(self, tmp_path: Path) -> None:
+        escalations_dir = tmp_path / 'escalations'
+        escalations_dir.mkdir()
+        _write_escalation(escalations_dir, 'esc-t1-1', 'retry_cap_exhausted', _steal_failed_trip())
+        _write_escalation(escalations_dir, 'esc-t1-2', 'retry_cap_exhausted', _steal_failed_trip())
+        _write_escalation(escalations_dir, 'esc-t1-3', 'retry_cap_exhausted')
+        _write_escalation(escalations_dir, 'esc-t1-4', 'design_concern')
+
+        stats = self._aggregate(escalations_dir)
+
+        assert str(stats.dominant_category()) == (
+            '3/4 retry_cap_exhausted(2/3 warm_lane_steal_failed)'
+        )
+
+    def test_trip_without_a_cause_counts_its_category_only(self, tmp_path: Path) -> None:
+        escalations_dir = tmp_path / 'escalations'
+        escalations_dir.mkdir()
+        _write_escalation(
+            escalations_dir, 'esc-t1-1', 'retry_cap_exhausted', {'cap': 3, 'requeue_count': 3},
+        )
+
+        stats = self._aggregate(escalations_dir)
+
+        assert stats.category_cause_counts == {}
+        assert str(stats.dominant_category()) == '1/1 retry_cap_exhausted'
+
+
 class TestRenderDominantCategory:
     def _render(self, stats: EscalationStats) -> str:
         inputs = dataclasses.replace(_make_digest_inputs(), escalation_stats=stats)
@@ -85,6 +215,19 @@ class TestRenderDominantCategory:
         line = '- Dominant escalation category: none'
         assert line in _section(markdown, '## EWA').splitlines()
         assert markdown.count(line) == 1
+
+    def test_unanimous_cause_renders_in_ewa_section(self) -> None:
+        markdown = self._render(EscalationStats(
+            category_level_status_counts={
+                ('retry_cap_exhausted', 1, 'pending'): 3,
+                ('design_concern', 0, 'pending'): 1,
+            },
+            category_cause_counts={('retry_cap_exhausted', 'warm_lane_steal_failed'): 3},
+        ))
+        line = (
+            '- Dominant escalation category: 3/4 retry_cap_exhausted(warm_lane_steal_failed)'
+        )
+        assert line in _section(markdown, '## EWA').splitlines()
 
 
 def _emit_repend(store: EventStore, task_id: str, escalation_id: str) -> None:
