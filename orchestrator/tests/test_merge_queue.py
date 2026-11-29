@@ -23087,7 +23087,7 @@ class TestRefreshWarmBaseWiring:
     """
 
     async def test_warm_path_offers_its_own_build_for_promotion(
-        self, git_ops: GitOps, config: OrchestratorConfig,
+        self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
     ):
         """A merge verified and landed in _merge-verify offers that lane's own
         build, the landed merge commit (no rebase here), for promotion.
@@ -23115,7 +23115,7 @@ class TestRefreshWarmBaseWiring:
         async def _record_offer(lane: Path, built_commit: str | None) -> None:
             offers.append((lane, built_commit))
 
-        git_ops.promote_warm_base_if_due = _record_offer  # type: ignore[method-assign]
+        monkeypatch.setattr(git_ops, 'promote_warm_base_if_due', _record_offer)
 
         worker_task = asyncio.create_task(worker.run())
         try:
@@ -23131,7 +23131,7 @@ class TestRefreshWarmBaseWiring:
         assert [(lane.name, built) for lane, built in offers] == [('_merge-verify', outcome.merge_sha)]
 
     async def test_a_disjoint_cleared_rebase_offers_its_pre_rebase_build(
-        self, git_ops: GitOps, config: OrchestratorConfig,
+        self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A disjoint gate clears the rebased tip without a rebuild, so the
         lane's build is still the PRE-REBASE merge commit: that is the
@@ -23159,7 +23159,7 @@ class TestRefreshWarmBaseWiring:
         async def _record_offer(lane: Path, built_commit: str | None) -> None:
             offers.append((lane, built_commit))
 
-        git_ops.promote_warm_base_if_due = _record_offer  # type: ignore[method-assign]
+        monkeypatch.setattr(git_ops, 'promote_warm_base_if_due', _record_offer)
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -23174,7 +23174,7 @@ class TestRefreshWarmBaseWiring:
         assert pre_rebase != outcome.merge_sha
 
     async def test_cold_path_offers_its_ephemeral_lane_for_promotion(
-        self, git_ops: GitOps, config: OrchestratorConfig,
+        self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
     ):
         """A merge verified in an ephemeral _merge-<uuid> worktree (knob off)
         offers that lane, never _merge-verify. GitOps refuses an ephemeral
@@ -23190,7 +23190,7 @@ class TestRefreshWarmBaseWiring:
         async def _record_offer(lane: Path, built_commit: str | None) -> None:
             offers.append((lane, built_commit))
 
-        git_ops.promote_warm_base_if_due = _record_offer  # type: ignore[method-assign]
+        monkeypatch.setattr(git_ops, 'promote_warm_base_if_due', _record_offer)
 
         worker_task = asyncio.create_task(worker.run())
         try:
