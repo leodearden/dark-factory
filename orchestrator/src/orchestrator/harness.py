@@ -234,6 +234,7 @@ from orchestrator.recovery_emission import (
     veto_signature,
 )
 from orchestrator.recovery_pins import records_pin_recovery
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
@@ -1074,6 +1075,12 @@ class TaskReport:
     # consume it (the transient breakdown / HTTP-status distribution) are PRD
     # task θ's scope, and that is where the durability question belongs.
     api_error_status: int | None = None
+    # Task 6771: the structured cause of a REQUEUED outcome, mapped from
+    # ``TerminalReport.requeue_cause`` in _run_slot and passed to
+    # ``scheduler.record_requeue(requeue_cause=...)`` in _apply_retry_cap,
+    # whence it reaches the retry_cap_exhausted escalation.  In-memory only,
+    # like api_error_status.
+    requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
 
 
 @dataclass
@@ -10772,6 +10779,7 @@ class Harness:
                 # through to the same call, where it routes the requeue
                 # to the transient bucket (INV-1).
                 api_error_status=terminal_report.api_error_status,
+                requeue_cause=terminal_report.requeue_cause,
             )
 
             if self.event_store:
@@ -11599,6 +11607,7 @@ class Harness:
                 # closes the TerminalReport -> TaskReport -> record_requeue
                 # -> _transient_requeue_counts chain.
                 api_error_status=report.api_error_status,
+                requeue_cause=report.requeue_cause,
             )
             genuine_exhausted = count >= self.config.requeue_cap
             transient_exhausted = (
