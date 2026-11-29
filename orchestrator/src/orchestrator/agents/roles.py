@@ -1698,7 +1698,7 @@ STEWARD_DEFECT_FILING = DefectFiling.filer_minted(
 DEEP_REVIEW_DEFECT_FILING = DefectFiling.filer_minted(
     DefectOrigin.EXPLORATORY,
     run='the `review_id` you send in this metadata',
-    n="the finding's 1-based number in this review",
+    n="the defect's 1-based number across every defect you declare in this review",
 )
 
 
