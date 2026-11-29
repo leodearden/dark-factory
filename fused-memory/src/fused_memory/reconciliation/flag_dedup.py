@@ -2210,11 +2210,11 @@ _INCORRECT_WORD_RE: re.Pattern[str] = re.compile(r'\bincorrect\b', re.IGNORECASE
 #: Count-group regex: matches ≥2 integers joined by separators that appear in
 #: task-count snapshot strings.  The separators allow optional status words
 #: (done|cancelled|pending|in-progress|blocked|deferred|review|total|merge-deferred)
-#: between the integers, mirroring the lexicon in task_filter.COUNT_SNAPSHOT_RE.
+#: between the integers, mirroring the lexicon in recon_prose_grammar.COUNT_SNAPSHOT_RE.
 #:
 #: NOTE: this is a LOCAL copy of the snapshot-detection lexicon from
-#: task_filter.COUNT_SNAPSHOT_RE to honour the no-import-inversion convention
-#: (reconciliation must not import from middleware).  If task_filter's status-word
+#: recon_prose_grammar.COUNT_SNAPSHOT_RE to honour the no-import-inversion convention
+#: (reconciliation must not import from middleware).  If recon_prose_grammar's status-word
 #: list ever changes, update this regex accordingly.
 #:
 #: The pattern requires at least 2 integers (arity≥2) so that stray single-digit
@@ -2225,7 +2225,7 @@ _COUNT_GROUP_RE: re.Pattern[str] = re.compile(
     r'(?:'                                           # separator group (non-capturing)
     r'[\s,/]+'                                       # plain separator: space, comma, slash
     r'(?:'                                           # optional status-word interleave
-    # Status-word alternation kept aligned with task_filter.COUNT_SNAPSHOT_RE:
+    # Status-word alternation kept aligned with recon_prose_grammar.COUNT_SNAPSHOT_RE:
     #   cancell?ed  — matches both 'canceled' (US) and 'cancelled' (UK)
     #   in[-_ ]?progress — matches 'in-progress', 'in_progress', 'in progress'
     #   merge[-_ ]?deferred — matches 'merge-deferred', 'merge_deferred', 'merge deferred'
@@ -2303,7 +2303,7 @@ def filter_stale_count_snapshot_corrections(
 
     This is the third (finding-side) layer of the snapshot-discipline defense:
     - Layer 1 (input-side): ``strip_snapshot_lines`` / ``is_count_snapshot`` in
-      ``task_filter.py`` strips count-snapshot lines from the pre-assembled payload.
+      ``recon_prose_grammar.py`` strips count-snapshot lines from the pre-assembled payload.
     - Layer 2 (write-side): ``ReconSnapshotWriteRejected`` server guard in
       ``server/tools.py`` blocks ``recon-stage-*`` agents from writing
       ``temporal_facts`` count-snapshot edges.
@@ -4352,12 +4352,12 @@ def _is_task_count_snapshot_finding(flag: dict[str, Any]) -> bool:
        carry no raw count numbers): the combined description + suggested_action
        text contains any substring from :data:`_TASK_COUNT_SNAPSHOT_MARKERS`
        (case-insensitive).
-    2. ``is_count_snapshot`` from task_filter (catches memory_stale findings
+    2. ``is_count_snapshot`` from recon_prose_grammar (catches memory_stale findings
        that quote raw paired count strings like '607 done / 148 cancelled').
 
     Pure, sync, no I/O.
     """
-    from fused_memory.reconciliation.task_filter import is_count_snapshot
+    from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
 
     description = flag.get('description') or ''
     suggested_action = flag.get('suggested_action') or ''

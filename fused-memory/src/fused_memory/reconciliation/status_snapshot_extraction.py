@@ -19,7 +19,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from fused_memory.reconciliation.task_filter import STRICT_CLAUSE_BOUNDARY_RE, TASK_REF_RE
+from fused_memory.reconciliation.recon_prose_grammar import STRICT_CLAUSE_BOUNDARY_RE, TASK_REF_RE
 
 # --------------------------------------------------------------------------- #
 # Marker vocabulary, gates and the clause-scoped guards
@@ -387,7 +387,7 @@ LIST_INTRODUCER_RE: re.Pattern[str] = _UNION_PATTERNS.list_introducer
 _BARE_DIGIT_RE: re.Pattern[str] = re.compile(r'\b\d+\b')
 
 
-# Closed by the STRICT boundary, never task_filter.WIDE_CLAUSE_BOUNDARY_RE: a
+# Closed by the STRICT boundary, never recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE: a
 # longer segment harvests more incidental digits as task ids. See
 # docs/stale-status-snapshot-sweep.md §"The segment boundary".
 def _list_segment(text: str, start: int, open_char: str) -> str:

@@ -19,7 +19,7 @@ CONTRACT, and the two ways it differs from its closest sibling
 * It applies to ALL writers, not only ``recon-stage-`` agents.
 
 The content used throughout says "has been applied" deliberately: `applied` is
-NOT in ``task_filter.PRESENT_TENSE_COMPLETION_RE``'s vocabulary, so the 2824
+NOT in ``recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE``'s vocabulary, so the 2824
 gate cannot fire on it and these tests observe THIS gate in isolation even for
 a recon-stage agent id.
 """

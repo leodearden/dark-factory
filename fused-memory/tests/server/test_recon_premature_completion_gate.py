@@ -29,7 +29,7 @@ pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 _COMPLETION_CONTENT = 'task 5252 has landed and now enforces the manifest gate'
 # (task 3403) The same claim, with a dotted doc-and-line citation between the
 # ref and its completion phrase. Byte-identical to the unit fixture in
-# test_task_filter.py, keeping the unit and gate layers in lockstep. Before the
+# test_recon_prose_grammar.py, keeping the unit and gate layers in lockstep. Before the
 # clause-splitter widening every dot ended a clause, so this shattered into
 # 'Task 5252 (see CLAUDE' + 'md:95) has landed and now enforces the gate' — the
 # first clause holds the ref with no completion phrase, the second holds the

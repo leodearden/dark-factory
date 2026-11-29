@@ -142,9 +142,7 @@ from fused_memory.reconciliation.flag_record_contract import (
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,
 )
-from fused_memory.reconciliation.task_filter import (
-    ACTIVE_TASK_STATUSES,
-    INACTIVE_TASK_STATUSES,
+from fused_memory.reconciliation.recon_prose_grammar import (
     find_conflicting_task_status_ids,
     find_present_tense_completion_claim_task_ids,
     frames_live_task_status_as_current_fact,
@@ -152,6 +150,10 @@ from fused_memory.reconciliation.task_filter import (
     is_count_snapshot,
     is_mixed_temporal_framing,
     is_proposed_resolution_framing,
+)
+from fused_memory.reconciliation.task_filter import (
+    ACTIVE_TASK_STATUSES,
+    INACTIVE_TASK_STATUSES,
 )
 from fused_memory.server.consolidation import (
     ProposalLimits,
@@ -2072,7 +2074,7 @@ def create_mcp_server(
         registry, get_statuses raises, or a named task's status is unknown/absent.
         Blocking every completion write on a transient status-read failure would
         be worse than the occasional stale claim the manual remediation passes
-        already catch. (nonterminal_completion_claim_task_ids in task_filter.py is
+        already catch. (nonterminal_completion_claim_task_ids in recon_prose_grammar.py is
         the pure, unit-tested twin of the block computation below.)
         """
         named = find_present_tense_completion_claim_task_ids(content)

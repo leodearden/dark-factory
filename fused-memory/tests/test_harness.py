@@ -18554,7 +18554,7 @@ class TestHarnessReconcileStatusCorrection:
         # (2) the corrected content must NOT match the count-snapshot regex —
         # it must survive strip_snapshot_lines / filter_stale_count_snapshot_corrections
         # when it re-enters a future Stage 1 payload.
-        from fused_memory.reconciliation.task_filter import is_count_snapshot
+        from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
         assert not is_count_snapshot(add_kwargs['content']), (
             f"Corrected memory content must not match the count-snapshot regex; "
             f"got {add_kwargs['content']!r}"
