@@ -7,6 +7,7 @@ pins ``ORCH_PROJECT_ROOT`` to ``tmp_path``, so the fixture tree IS ``tmp_path``.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import sys
@@ -176,8 +177,18 @@ def _has_summary(lines: list[str]) -> bool:
     return any(line.startswith('== ') and line.endswith(' ==') for line in lines)
 
 
+_QUOTED = '#   | '
+
+
 def _no_verdict_header(module: str) -> str:
     return f'# {module} reached no verdict; its output ended:'
+
+
+def _tail_under(report: str, module: str) -> list[str]:
+    """The quoted lines under *module*'s no-verdict header in *report*."""
+    lines = report.splitlines()
+    after = lines[lines.index(_no_verdict_header(module)) + 1:]
+    return list(itertools.takewhile(lambda line: line.startswith(_QUOTED), after))
 
 
 def _logged(report: str, module: str) -> Path:
@@ -276,6 +287,34 @@ class TestRunAudit:
         _, report = await _audit(tree, capsys)
 
         assert any(line.startswith('#   | Command timed out after') for line in report.splitlines()), report
+
+    async def test_a_no_verdict_modules_quote_is_the_last_lines_of_its_output(self, tree, capsys):
+        output = ''.join(f'line {n}\n' for n in range(audit_run.TAIL_MAX_LINES + 5))
+        tree.module('alpha', output=output, rc=2)
+
+        _, report = await _audit(tree, capsys)
+
+        assert _tail_under(report, 'alpha') == [
+            f'{_QUOTED}line {n}' for n in range(5, audit_run.TAIL_MAX_LINES + 5)
+        ], report
+
+    async def test_a_module_that_reached_a_verdict_quotes_no_output_tail(self, tree, capsys):
+        tree.module('alpha', output=_ALPHA_RED, rc=1)
+
+        _, report = await _audit(tree, capsys)
+
+        lines = report.splitlines()
+        assert not [line for line in lines if 'reached no verdict' in line], report
+        assert not [line for line in lines if line.startswith(_QUOTED)], report
+
+    async def test_a_module_whose_log_could_not_be_written_quotes_why_it_failed(self, tree, tmp_path):
+        mc = tree.config().module_configs_or_empty['alpha']
+
+        run = await audit_run.run_module(tree.root, mc, {}, 30.0, tmp_path / 'missing-dir')
+
+        assert not run.completed
+        lines = audit_run.render_report([run], 1.0)
+        assert any(line.startswith(f'{_QUOTED}Command failed:') for line in lines), lines
 
     async def test_a_module_killed_by_a_signal_leaves_the_session_incomplete(self, tree, capsys, tmp_path):
         tree.module('alpha', output=_ALPHA_RED, rc=1)
@@ -449,6 +488,17 @@ class TestRenderReport:
         report = '\n'.join(audit_run.render_report([run], 1.0)) + '\n'
 
         assert (await _lane_record(tmp_path, report)).session_complete is False
+
+    @pytest.mark.parametrize(('rc', 'failures'), [(0, ()), (1, (_FAILED_ONE,))])
+    def test_a_completed_runs_tail_is_never_quoted(self, rc, failures):
+        run = audit_run.ModuleRun(
+            'alpha', rc, audit_run.ModuleEnd.EXIT, failures, Path('/logs/alpha.log'), {}, ('== 3 passed in 1.0s ==',),
+        )
+
+        lines = audit_run.render_report([run], 1.0)
+
+        assert run.completed
+        assert not [line for line in lines if line.startswith(_QUOTED)], lines
 
     def test_a_long_section_is_cut_and_points_at_the_log(self):
         section = ''.join(f'line {n}\n' for n in range(audit_run.SECTION_MAX_LINES + 5))
