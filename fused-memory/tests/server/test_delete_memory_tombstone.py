@@ -274,3 +274,95 @@ class TestTheTombstoneNeverVetoesTheDelete:
         assert payload['kind'] is None
         assert payload['created_at'] is None
         assert payload['deleter'] == MCP_DELETE_MEMORY_DELETER
+
+
+class TestTheSurvivorPointerIsStampedOnlyWhenVerified:
+    """`absorbed_by` names the replacement only once it resolves AFTER the delete.
+
+    The citation gate reads `replacement_memory_id` only when live task citers
+    exist. With none, as in this harness, a hallucinated id passes unread, and
+    copying it would mint a 30-day audit row naming a survivor that does not
+    exist.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_surviving_replacement_is_the_absorber(self, ledger):
+        svc = _make_service(_corpus(), ledger)
+
+        envelope = await _call_delete(svc, replacement_memory_id=SURVIVOR)
+
+        payload = await _tombstone(ledger, TARGET)
+        assert payload is not None
+        assert payload['absorbed_by'] == SURVIVOR
+        assert 'tombstone_replacement_unverified' not in envelope
+
+    @pytest.mark.asyncio
+    async def test_a_cascade_stamps_the_absorber_on_every_row(self, ledger):
+        svc = _make_service(_corpus(), ledger)
+
+        envelope = await _call_delete(svc, cascade=True, replacement_memory_id=SURVIVOR)
+
+        for memory_id in (TARGET, CHILD_1, CHILD_2):
+            payload = await _tombstone(ledger, memory_id)
+            assert payload is not None
+            assert payload['absorbed_by'] == SURVIVOR
+        assert 'tombstone_replacement_unverified' not in envelope
+
+    @pytest.mark.asyncio
+    async def test_a_replacement_absent_from_the_store_is_not_stamped(self, ledger):
+        svc = _make_service(_corpus(), ledger)
+
+        envelope = await _call_delete(svc, replacement_memory_id=ABSENT)
+
+        payload = await _tombstone(ledger, TARGET)
+        assert payload is not None
+        assert payload['absorbed_by'] is None
+        assert envelope['status'] == 'deleted'
+        assert envelope['tombstone_replacement_unverified'] == ABSENT
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('replacement', [TARGET, CHILD_1])
+    async def test_a_replacement_this_call_destroyed_is_not_stamped(
+        self, ledger, replacement
+    ):
+        svc = _make_service(_corpus(), ledger)
+
+        envelope = await _call_delete(svc, cascade=True, replacement_memory_id=replacement)
+
+        for memory_id in (TARGET, CHILD_1, CHILD_2):
+            payload = await _tombstone(ledger, memory_id)
+            assert payload is not None
+            assert payload['absorbed_by'] is None
+        assert envelope['tombstone_replacement_unverified'] == replacement
+
+    @pytest.mark.asyncio
+    async def test_a_raising_existence_probe_is_not_stamped(self, ledger):
+        corpus = _corpus()
+        svc = _make_service(corpus, ledger)
+        svc.memory_exists = AsyncMock(side_effect=TimeoutError('qdrant read timed out'))
+
+        envelope = await _call_delete(svc, replacement_memory_id=SURVIVOR)
+
+        payload = await _tombstone(ledger, TARGET)
+        assert payload is not None
+        assert payload['absorbed_by'] is None
+        assert envelope['status'] == 'deleted'
+        assert envelope['tombstones_written'] == 1
+        assert envelope['tombstone_replacement_unverified'] == SURVIVOR
+        assert TARGET not in corpus.records
+
+    @pytest.mark.asyncio
+    async def test_a_non_uuid_replacement_is_never_probed(self, ledger):
+        svc = _make_service(_corpus(), ledger)
+        instruction = 'search(query="the canonical entry")'
+
+        envelope = await _call_delete(svc, replacement_memory_id=instruction)
+
+        payload = await _tombstone(ledger, TARGET)
+        assert payload is not None
+        assert payload['absorbed_by'] is None
+        assert envelope['tombstone_replacement_unverified'] == instruction
+        assert [
+            call for call in svc.memory_exists.await_args_list
+            if instruction in (*call.args, *call.kwargs.values())
+        ] == []
