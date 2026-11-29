@@ -83,7 +83,7 @@ resolve = resolve_ticket(ticket=submit_result["ticket"], project_root=project_ro
                          timeout_seconds=<see skills/_shared/ticket-failure-handling.md>)
 ```
 
-A correctness finding also carries `defects` in that `metadata` (contract §8):
+A correctness finding (a contract §6 live correctness defect, or one whose `tags[0]` is `kind:defect`, `run-record.md`) also carries `defects` in that `metadata` (contract §8):
 
 <!-- findings-defect-pointer:begin  mirrored in docs/quality-findings-contract.md §8 and the three filing skills; pinned by tests/scripts/test_findings_defect_pointer_mirror.py -->
 Correctness findings declare `metadata.defects` with `origin = review_instrument` and `ref = finding:<fk-key>`; maintainability findings never do. The entry's shape and the filing recipe are in `docs/task-authoring.md` §8, "Defect keys".

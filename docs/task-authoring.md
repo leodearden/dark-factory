@@ -2582,10 +2582,10 @@ touches the key is still refused.
 Both are registered submodels with list cardinality. Their record shapes,
 enums, ref grammar and transition table live in one place,
 `shared/src/shared/defects.py`. This subsection names who writes each key
-and deliberately restates none of that. The registration validates each
-entry alone, so it passes a list that names one ref twice; every writer of
-either key must also pass the whole list through
-`shared/src/shared/defects.py::require_unique_refs`.
+and deliberately restates none of that beyond the one creation call below.
+The registration validates each entry alone, so it passes a list that names
+one ref twice; every writer of either key must also pass the whole list
+through `shared/src/shared/defects.py::require_unique_refs`.
 
 - **`defects`**: a list of `DefectDeclaration` records, one per declared
   defect, each keyed by its ref.
@@ -2639,10 +2639,10 @@ verbatim, the same rule as `done_provenance` above.
 an import side effect of `shared.defects`, so a census script must import
 that module first or it will count both keys as `unknown_key`.
 
-**Hand-filing a defect.** Where no instrument mints the declaration, the filer
-writes one `open` entry into `metadata.defects` of the `submit_task` call.
-Every recipe below fills the same record, differing only in `origin` and
-`ref`:
+**Filing a defect at creation.** The filer, whether a person or an
+instrument, writes one `open` entry into `metadata.defects` of the
+`submit_task` call. Every recipe below fills the same record, differing only
+in `origin` and `ref`:
 
 ```python
 submit_task(project_root=project_root, title=..., description=..., details=...,
@@ -2660,17 +2660,15 @@ Mint the `ref` with the origin's function in `shared/src/shared/defects.py`
 rather than composing the string; `parse_ref` there is the grammar.
 
 - **`human`** (`origin = "human"`): `ref = mint_human_ref(filed_at, summary)`,
-  i.e. `human:<filed_at_utc>:<hash8>`, with `hash8` taken over the same
-  `summary` the entry carries. It names no task id, so it can be minted
-  before the task exists.
+  passing the same `summary` the entry carries. It names no task id, so it
+  can be minted before the task exists.
 - **`red_main`** (`origin = "red_main"`): `ref = mint_redmain_ref(signature)`,
   where `signature` is the fix-main task's `metadata.main_health_signature`,
   which the merge lane stamps
   (`orchestrator/src/orchestrator/main_health_fix_owner.py`). Read it with
   `get_task` from the task that owns the break; never recompute it.
 - **`client`** (`origin = "client"`), interim until the client-feed revision
-  lands (`plans/defect-tests-prd.md`): `ref = mint_portal_ref(project, block, n)`,
-  i.e. `portal:<project>:<block>:<n>`, with `n` a count of at least 1.
+  lands (`plans/defect-tests-prd.md`): `ref = mint_portal_ref(project, block, n)`.
 - **`review_instrument`**: filed by `/review`, `/hotspot-survey` and
   `/review-all` for correctness findings, `ref = mint_finding_ref(key)` for
   the finding's `fk-…` key
