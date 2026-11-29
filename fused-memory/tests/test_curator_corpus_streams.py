@@ -903,6 +903,47 @@ async def test_a_refused_embedding_is_curated_over_the_remaining_streams_not_def
     )
 
 
+def _creating_over_a_refusing_embedder(tmp_path: Path) -> Any:
+    """A stack whose embedder refuses every input and whose single spec answers 'create'."""
+    invoke = invoke_by_role(
+        single=_creating_and_recording([]),
+        batch=tripwire('one candidate must take the single spec'),
+    )
+    return _open_stack(
+        tmp_path / 'project', SqliteTaskBackend, invoke=invoke,
+        embedder=_FailingEmbedder(_embedder_refusal()),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_whose_only_stream_refused_reports_every_stream_refused(tmp_path):
+    async with _creating_over_a_refusing_embedder(tmp_path) as stack:
+        prepared = await stack.prepare(CandidateTask(title='t'))
+        [decision] = await stack.curator.curate_prepared([prepared], 'p', stack.root)
+
+    assert prepared.withheld is not None
+    assert prepared.withheld.every_stream_refused is True
+    assert decision.action == 'create'
+    assert decision.every_stream_refused is True
+    assert decision.unavailable_streams == ('embedding',)
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_whose_module_stream_answered_does_not_report_every_stream_refused(
+    tmp_path,
+):
+    async with _creating_over_a_refusing_embedder(tmp_path) as stack:
+        await stack.seed_module_task()
+
+        prepared = await stack.prepare(CandidateTask(title='t', files_to_modify=[_CANDIDATE_FILE]))
+        [decision] = await stack.curator.curate_prepared([prepared], 'p', stack.root)
+
+    assert _unavailable(prepared) == ('embedding',)
+    assert prepared.withheld is not None
+    assert prepared.withheld.every_stream_refused is False
+    assert decision.every_stream_refused is False
+
+
 @pytest.mark.asyncio
 async def test_a_refused_embedding_with_a_failed_module_read_still_defers(tmp_path):
     async with _open_stack(
