@@ -42,6 +42,15 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "describe-config-key": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] PATH"
+  },
   "eval": {
     "options": [
       [

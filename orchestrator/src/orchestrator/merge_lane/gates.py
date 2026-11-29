@@ -49,8 +49,9 @@ from orchestrator.merge_lane.types import (
     OutcomeKind,
     TerminalOutcomeRetention,
 )
+from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.rebase_drops import DroppedCommit, RebaseDropLedger
-from orchestrator.verify import VerifyResult, run_verification
+from orchestrator.verify import VerifyResult, rebase_docs_gate_decision, run_verification
 from orchestrator.verify_evidence import GREEN_OUTCOMES, Leg, module_leg_name, units_from_wire
 from orchestrator.verify_plan import full_suite_type_check_modules, merge_breadth_is_full
 
@@ -3577,6 +3578,7 @@ def _declared_history_leg(req: MergeRequest) -> str | None:
 async def _decide_reverify_gate(
     git_ops: GitOps,
     req: MergeRequest,
+    merge_wt: Path,
     *,
     verified_merge_sha: str,
     merge_sha: str,
@@ -3607,13 +3609,41 @@ async def _decide_reverify_gate(
     if overlap == _OVERLAP_GIT_ERROR_SENTINEL:
         return decide(reason=ReverifyGateReason.overlap_unknown)
     if overlap:
-        return decide(reason=ReverifyGateReason.overlap, overlap=tuple(overlap))
+        return await _docs_class_or_full_gate(
+            decide(reason=ReverifyGateReason.overlap, overlap=tuple(overlap)), merge_wt, req.config,
+        )
     blockers = _disjoint_skip_blockers(
         req, project_root=git_ops.project_root, rebased_onto=rebased_onto,
     )
     if blockers:
-        return decide(reason=ReverifyGateReason.disjoint_untrusted, blockers=tuple(blockers))
+        return await _docs_class_or_full_gate(
+            decide(reason=ReverifyGateReason.disjoint_untrusted, blockers=tuple(blockers)),
+            merge_wt, req.config,
+        )
     return decide(reason=ReverifyGateReason.disjoint)
+
+
+async def _docs_class_or_full_gate(
+    full_gate: ReverifyGateDecision, merge_wt: Path, config: OrchestratorConfig,
+) -> ReverifyGateDecision:
+    """*full_gate*, unless the rebased tree at *merge_wt* differs from the verified tree only by a docs-class main delta.
+
+    Then only the docs checks run (``ReverifyGateReason.docs_delta``, task 6661,
+    docs/narrow-merge-gate.md), and the decision still names the arm it replaced, with that
+    arm's overlap paths or blockers; otherwise *full_gate* stands, recording why the docs arm missed.
+    """
+    docs_gate = await rebase_docs_gate_decision(
+        merge_wt, config,
+        verified_merge_sha=full_gate.verified_merge_sha,
+        rebased_from=full_gate.rebased_from,
+        rebased_onto=full_gate.rebased_onto,
+        merge_sha=full_gate.merge_sha,
+    )
+    if docs_gate.resolution is not MergeGateResolution.DOCS:
+        return dataclasses.replace(full_gate, docs_miss=docs_gate.miss)
+    return dataclasses.replace(
+        full_gate, reason=ReverifyGateReason.docs_delta, docs_gate=docs_gate, docs_replaced=full_gate.reason,
+    )
 
 
 def _log_reverify_gate_decision(decision: ReverifyGateDecision) -> None:
@@ -3692,7 +3722,19 @@ async def _reverify_rebased_tree(
        :func:`_disjoint_skip_blockers`: clear as ``GateClearance.disjoint``
        with no verify.  Disjointness alone is NOT sufficient: see that
        function's docstring for the two premises.
-    2. Otherwise (an overlap, an unknown overlap, or untrusted disjointness):
+    2. **Docs-class main delta**, consulted only for an overlap or untrusted
+       disjointness: when ``verify.py::rebase_docs_gate_decision`` finds both
+       the intervening main delta and the verified-to-rebased delta
+       docs-class, with the narrow gate's evidence on *merge_wt*, only task
+       5411's docs checks run, inline through *run_post_merge_verify* with
+       ``decided_gate``, never as a dispatch; a pass clears as
+       ``GateClearance.docs_delta``.  It fails closed to step 3, recording the
+       miss on the row, while ``narrow_merge_gate.reverify_docs_delta`` or
+       ``enabled`` is off, on a non-docs or deleted path, a comments-only
+       change, an empty or unreadable range, absent evidence or an empty
+       command set (docs/narrow-merge-gate.md).  An unknown overlap stays on
+       the full gate.
+    3. Otherwise (an overlap, an unknown overlap, or untrusted disjointness):
        delegate to *run_post_merge_verify* against the rebased *merge_wt*;
        the worker's handles it carries write the re-verify's ``merge_verify``
        row.  ``None`` from it → ``GateClearance.reverified``; a
@@ -3727,8 +3769,9 @@ async def _reverify_rebased_tree(
     run_post_merge_verify:
         The worker's verify callable, carrying the worker's handles, its
         event store included.  This gate delegates the re-verify to it when
-        it fires, and the declared history leg to it, as
-        ``history_leg_command``, on a same tree.
+        it fires, the declared history leg to it, as
+        ``history_leg_command``, on a same tree, and the docs checks to it, as
+        ``decided_gate``, on a docs-class main delta.
     event_store:
         Receives the decision row only.
     dispatch_reverify:
@@ -3736,7 +3779,7 @@ async def _reverify_rebased_tree(
         running it.  Trains leave it False and re-verify inline.
     """
     decision = await _decide_reverify_gate(
-        git_ops, req,
+        git_ops, req, merge_wt,
         verified_merge_sha=verified_merge_sha,
         merge_sha=merge_sha,
         rebased_from=rebased_from,
@@ -3757,12 +3800,11 @@ async def _reverify_rebased_tree(
         merge_sha=merge_sha,
         keep_worktrees=keep_worktrees,
         history_leg_command=decision.history_leg_command,
+        decided_gate=decision.decided_gate,
     )
     if failure is not None:
         return failure
-    if decision.history_leg_command is None:
-        return GateClearance.reverified
-    return GateClearance.history_leg
+    return decision.reason.verified_clearance
 
 
 async def _check_post_merge_pyright(

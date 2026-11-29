@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from script_virtual_clock import install_virtual_clock
 from shared.testing_own_time import OwnTimeClock
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
@@ -779,6 +780,42 @@ def test_run_script_until_stops_the_whole_process_group(tmp_path, monkeypatch):
                 os.kill(leaked_pid, signal.SIGKILL)
 
 
+def test_run_sweep_while_progressing_stops_the_whole_process_group(tmp_path, monkeypatch):
+    """The leaker writes no ledger and calls no systemctl, so its progress never
+    changes and the stall bound is what stops it."""
+    pidfile = tmp_path / "leaked.pid"
+    leaker = tmp_path / "leaker.sh"
+    leaker.write_text(PIPE_CLOSING_LEAKER_SRC)
+    monkeypatch.setattr(sys.modules[__name__], "SCRIPT", leaker)
+
+    fleet_dir = tmp_path / "fleet"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+
+    leaked_pid = None
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            _run_sweep_while_progressing(
+                bin_dir, state_path, fleet_dir, trace_path, "--drain",
+                env={"LEAK_PIDFILE": str(pidfile), "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path)},
+                stall_timeout=_STALL_PIN_TIMEOUT_SECS,
+            )
+
+        leaked_pid = read_leaked_pid(pidfile)
+        assert wait_pid_gone(leaked_pid), (
+            f"pid {leaked_pid} -- a grandchild backgrounded by the spawned "
+            "script -- is STILL ALIVE after _run_sweep_while_progressing stopped "
+            "it as stalled. The stall stop reached only the direct child. Fix: "
+            "spawn via df_pytest_isolation.run_in_new_session_while_progressing."
+        )
+    finally:
+        if leaked_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(leaked_pid, signal.SIGKILL)
+
+
 def _decode(maybe_bytes):
     """subprocess.run's TimeoutExpired attaches partial output as bytes
     even when text=True was passed to the original call -- normalize."""
@@ -1314,21 +1351,24 @@ _DRAIN_POLL_INTERVAL_SECS = 1
 # ONE binding feeding both the grace and the timeout -- see
 # df_pytest_isolation.py::wait_proof_grace_secs. Here the grace is a
 # MUST-NEVER-BE-REACHED bound rather than a wait-proving one: if the
-# in-loop resume regresses, the run silently consumes the spawn timeout
-# instead of force-firing early and looking like a pass.
-_IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS = 15
+# in-loop resume regresses, the run stalls out on this bound instead of
+# force-firing early and looking like a pass.
+_IN_LOOP_RESUME_STALL_TIMEOUT_SECS = 15
 # Longer than the worst spawn-to-first-poll latency measured under load (2.80s
 # at loadavg ~90 on 32 cores, task 5838) and than the 3s wall-clock offset the
 # old timer-driven rewrites fired at.
 _SLOW_START_SECS = 4
+# Delays every interpreter start (fake systemctl and drain_check.py) so the run's sleep floor alone outlasts the in-loop bound.
+_STARVED_IN_LOOP_SPAWN_LATENCY_SECS = 2.5
 # Small, so each counted run (see _polls_outlasting) is a handful of polls. At
 # least 2 because of the ONE wall-clock race the counted tests keep: the
 # watcher's first rewrite reacts to the gate's first busy poll and must land
-# before the busy loop's last pre-force poll, and bash's whole-second $SECONDS
-# can shrink an F-second deadline to about F-1 seconds, one poll interval at
-# F=2. Losing that race force-fires with no stale/absent detour, so the test
-# fails rather than passes. If it ever flakes, raise this constant, which only
-# adds polls via _polls_outlasting. Never put a wall-clock offset back.
+# before the busy loop's last pre-force poll, and the script's whole-second
+# monotonic clock can shrink an F-second deadline to about F-1 seconds, one
+# poll interval at F=2. Losing that race force-fires with no stale/absent
+# detour, so the test fails rather than passes. If it ever flakes, raise this
+# constant, which only adds polls via _polls_outlasting. Never put a
+# wall-clock offset back.
 _SHORT_FORCE_FIRE_SECS = 2
 
 
@@ -1350,7 +1390,7 @@ _REWRITE_WATCH_INTERVAL_SECS = 0.02
 @contextlib.contextmanager
 def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     """Apply `rewrites` to <fleet_dir>/<unit>.json in order, each once the
-    drain gate has polled the verdict it waits for, while `_run_script` blocks.
+    drain gate has polled the verdict it waits for, while the script runs.
 
     `drain_check.py` classifies a verdict purely from the on-disk heartbeat
     JSON (scripts/drain_check.py::classify), so a single static file can
@@ -1377,9 +1417,10 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     must never fire on correct code, and the callers' ledger assertions
     report everything else. An exception on the watcher thread is collected
     and surfaced on exit, so a failed rewrite can never masquerade as a
-    passing test: as an AssertionError, or, if the with-body raised too (a
-    `subprocess.TimeoutExpired` from `_run_script`, say), as a note on that
-    exception, which is the more diagnostic of the two and stays primary.
+    passing test: as an AssertionError, or, if the with-body raised too (the
+    stall `subprocess.TimeoutExpired` from `_run_sweep_while_progressing`,
+    say), as a note on that exception, which is the more diagnostic of the
+    two and stays primary.
 
     Rewriting real heartbeat JSON, rather than shimming a fake `python3` onto
     PATH to script drain_check.py's own output, is deliberate: this module's
@@ -1431,7 +1472,8 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
 
 
 def _run_busy_unit_through(
-    tmp_path, rewrites, *, spawn_timeout, initial=None, fixed_epoch=None, **knobs,
+    tmp_path, rewrites, *, stall_timeout, initial=None, fixed_epoch=None,
+    spawn_latency_secs=None, **knobs,
 ):
     """Run restart-all-orchestrators.sh --drain on a busy UNIT_R, applying
     `rewrites` as the gate polls, and return (result, state, polls).
@@ -1439,12 +1481,14 @@ def _run_busy_unit_through(
     `initial` replaces the busy starting heartbeat (`_write_heartbeat`
     overrides), and `fixed_epoch` pins the script's `date +%s` -- so the
     requested_ts a new-producer heartbeat must echo is known in advance.
+    `spawn_latency_secs` delays every interpreter start via `_install_spawn_latency`.
 
-    `knobs` are merged into `_run_script`'s env over
+    `knobs` are merged into the env the script runs with, over
     {"RESTART_VERIFY_TIMEOUT": "5", "ORCH_DRAIN_POLL_INTERVAL_SECS":
-    str(_DRAIN_POLL_INTERVAL_SECS)}. `state` is the fake systemctl's
-    recorded state and `polls` the gate's finished poll ledger, as read by
-    `read_drain_poll_trace`.
+    str(_DRAIN_POLL_INTERVAL_SECS)}. The run is stopped once it has gone
+    `stall_timeout` seconds without progress (`_run_sweep_while_progressing`).
+    `state` is the fake systemctl's recorded state and `polls` the gate's
+    finished poll ledger, as read by `read_drain_poll_trace`.
     """
     assert "ORCH_DRAIN_POLL_TRACE_FILE" not in knobs, (
         "_run_busy_unit_through OWNS ORCH_DRAIN_POLL_TRACE_FILE: its rewrite "
@@ -1459,6 +1503,8 @@ def _run_busy_unit_through(
     _write_heartbeat(fleet_dir, UNIT_R, **(_HB_BUSY if initial is None else initial))
     if fixed_epoch is not None:
         _install_fixed_epoch(bin_dir, fixed_epoch)
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
 
     env = {
         "RESTART_VERIFY_TIMEOUT": "5",
@@ -1468,8 +1514,9 @@ def _run_busy_unit_through(
     env.update(knobs)
 
     with _rewrites_on_gate_polls(fleet_dir, UNIT_R, trace_path, rewrites):
-        result = _run_script(
-            bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=spawn_timeout,
+        result = _run_sweep_while_progressing(
+            bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+            stall_timeout=stall_timeout,
         )
 
     return result, _load_state(state_path), read_drain_poll_trace(trace_path)
@@ -1540,6 +1587,20 @@ def _assert_resumed_from_the_busy_loop(result, state, polls):
     )
 
 
+def _run_in_loop_resume(tmp_path, *, stall_timeout, **extra):
+    """`_run_busy_unit_through` for the in-loop resume: UNIT_R drains once the
+    gate has polled it busy, and the busy grace is derived from
+    `stall_timeout` (the ONE binding, see _IN_LOOP_RESUME_STALL_TIMEOUT_SECS)
+    so a regressed resume stalls out instead of force-firing. `extra` goes to
+    `_run_busy_unit_through` as is."""
+    return _run_busy_unit_through(
+        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
+        stall_timeout=stall_timeout,
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
+        **extra,
+    )
+
+
 def test_busy_unit_that_drains_mid_defer_resumes_and_restarts(tmp_path):
     """The ordinary successful outcome of a --drain redeploy: drain_gate's
     IN-LOOP idle verdict (scripts/restart-all-orchestrators.sh::drain_gate,
@@ -1549,12 +1610,8 @@ def test_busy_unit_that_drains_mid_defer_resumes_and_restarts(tmp_path):
     than waiting out the full busy grace. The drain lands only after the
     gate's first busy poll, so the defer-then-resume order does not depend on
     how fast the script starts."""
-    spawn_timeout = _IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS
-
-    result, state, polls = _run_busy_unit_through(
-        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
-        spawn_timeout=spawn_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+    result, state, polls = _run_in_loop_resume(
+        tmp_path, stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS,
     )
 
     _assert_resumed_from_the_busy_loop(result, state, polls)
@@ -1565,24 +1622,43 @@ def test_a_slow_start_still_defers_before_the_drain_lands(tmp_path):
     host load makes it land: the 2026-09-23 merge-gate red.
 
     BASH_ENV is sourced by bash before the script's first line, so the late
-    start is charged against the same spawn budget real slowness is, and
-    modelling it needs no change to FAKE_SYSTEMCTL_SRC, whose verbatim mirror
-    lives in tests/scripts/test_orchestrator_watchdog.py. The budget is the
-    test above's plus the deterministic stall, so the load-dependent part of
-    the run keeps exactly that test's headroom.
+    start is charged to the run's first no-progress stretch, the same stall
+    budget real slowness is, and modelling it needs no change to
+    FAKE_SYSTEMCTL_SRC, whose verbatim mirror lives in
+    tests/scripts/test_orchestrator_watchdog.py. The stall bound is the test
+    above's plus the deterministic stall, so the first no-progress stretch
+    keeps that test's headroom after paying the stall, and every later
+    stretch, which does not pay it, has the stall's worth more.
     """
     slow_start = tmp_path / "slow-start.sh"
     slow_start.write_text(f"sleep {_SLOW_START_SECS}\n")
-    spawn_timeout = _IN_LOOP_RESUME_SPAWN_TIMEOUT_SECS + _SLOW_START_SECS
 
-    result, state, polls = _run_busy_unit_through(
-        tmp_path, [_Rewrite(after="busy", to=_HB_IDLE)],
-        spawn_timeout=spawn_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+    result, state, polls = _run_in_loop_resume(
+        tmp_path, stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS + _SLOW_START_SECS,
         BASH_ENV=str(slow_start),
     )
 
     _assert_resumed_from_the_busy_loop(result, state, polls)
+
+
+def test_the_in_loop_resume_completes_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12058 (pass 20261128T081954-ad1ad6) made
+    deterministic. The run is correct and keeps making progress, so it must
+    complete however long its interpreter starts take."""
+    result, state, polls = _run_in_loop_resume(
+        tmp_path, stall_timeout=_IN_LOOP_RESUME_STALL_TIMEOUT_SECS,
+        spawn_latency_secs=_STARVED_IN_LOOP_SPAWN_LATENCY_SECS,
+    )
+
+    _assert_resumed_from_the_busy_loop(result, state, polls)
+    starved_starts = len(state["calls"]) + len(polls)
+    assert starved_starts * _STARVED_IN_LOOP_SPAWN_LATENCY_SECS > _IN_LOOP_RESUME_STALL_TIMEOUT_SECS, (
+        f"{starved_starts} starved interpreter starts sleep only "
+        f"{starved_starts * _STARVED_IN_LOOP_SPAWN_LATENCY_SECS}s in all, inside the "
+        f"{_IN_LOOP_RESUME_STALL_TIMEOUT_SECS}s bound, so a whole-run bound of that size "
+        "would not have killed this run either and this guard proves nothing; raise "
+        "_STARVED_IN_LOOP_SPAWN_LATENCY_SECS"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1609,17 +1685,17 @@ def test_unit_that_stops_heartbeating_mid_defer_drops_into_the_shorter_grace(
     is 0. A regression that kept waiting out the 60s busy grace instead would
     still eventually restart with the same "proceeding" text, but only after
     consuming the whole busy grace -- which is exactly what the RED proof
-    (mutant MB) demonstrates via `_run_script`'s own timeout.
+    (mutant MB) demonstrates via the run's stall bound.
     """
     # ONE binding feeding both the grace and the timeout -- see
     # df_pytest_isolation.py::wait_proof_grace_secs. Deliberately unreachable here:
     # the point is that the run finishes long before this busy grace would.
-    spawn_timeout = 15
+    stall_timeout = 15
 
     result, state, polls = _run_busy_unit_through(
         tmp_path, [_Rewrite(after="busy", to=overrides)],
-        spawn_timeout=spawn_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        stall_timeout=stall_timeout,
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
         ORCH_DRAIN_UNKNOWN_GRACE_SECS="0",
     )
 
@@ -1678,13 +1754,13 @@ def test_unit_that_stops_heartbeating_mid_defer_proceeds_after_a_nonzero_grace_e
     """
     # ONE binding feeding both the grace and the timeout -- see
     # df_pytest_isolation.py::wait_proof_grace_secs. Deliberately unreachable here.
-    spawn_timeout = 15
+    stall_timeout = 15
     unknown_grace = 3
 
     result, state, polls = _run_busy_unit_through(
         tmp_path, [_Rewrite(after="busy", to=_HB_STALE)],
-        spawn_timeout=spawn_timeout,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        stall_timeout=stall_timeout,
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
         ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(unknown_grace),
     )
 
@@ -1755,8 +1831,8 @@ def test_unit_that_drains_during_the_unknown_grace_resumes_after_the_await(
     """
     # ORCH_DRAIN_UNKNOWN_GRACE_SECS is the must-never-elapse bound here (the
     # unit drains on its own a few polls into it); ONE binding still feeds it
-    # from spawn_timeout, per df_pytest_isolation.py::wait_proof_grace_secs.
-    spawn_timeout = 20
+    # from stall_timeout, per df_pytest_isolation.py::wait_proof_grace_secs.
+    stall_timeout = 20
     outlasting = _polls_outlasting(_SHORT_FORCE_FIRE_SECS)
 
     result, state, polls = _run_busy_unit_through(
@@ -1765,9 +1841,9 @@ def test_unit_that_drains_during_the_unknown_grace_resumes_after_the_await(
             _Rewrite(after="busy", to=overrides),
             _Rewrite(after=verdict_label, to=_HB_IDLE, polls=outlasting),
         ],
-        spawn_timeout=spawn_timeout,
+        stall_timeout=stall_timeout,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(_SHORT_FORCE_FIRE_SECS),
-        ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(wait_proof_grace_secs(stall_timeout)),
     )
 
     assert result.returncode == 0, (
@@ -1847,7 +1923,7 @@ def test_busy_stale_busy_oscillation_does_not_reset_the_force_fire_anchor(tmp_pa
     """
     # ORCH_DRAIN_UNKNOWN_GRACE_SECS is a must-never-elapse bound here (the
     # unit comes back busy on its own a few polls into it), so this site wants
-    # the LARGEST spawn timeout a wait-proving test may legally take -- which
+    # the LARGEST stall bound a wait-proving test may legally take -- which
     # is precisely what WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS is defined to be.
     # The 22 -> wait_proof_grace_secs(22)=88 <= 90 derivation, and why that
     # ceiling is load-bearing, live ONCE at that constant in
@@ -1857,7 +1933,7 @@ def test_busy_stale_busy_oscillation_does_not_reset_the_force_fire_anchor(tmp_pa
     # silently-wrong comment, out of reach of
     # test_the_spawn_timeout_cap_is_the_largest_the_ceiling_permits, which
     # pins the constant but cannot see a copy of its arithmetic.
-    spawn_timeout = WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS
+    stall_timeout = WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS
     outlasting = _polls_outlasting(_SHORT_FORCE_FIRE_SECS)
 
     result, state, polls = _run_busy_unit_through(
@@ -1867,9 +1943,9 @@ def test_busy_stale_busy_oscillation_does_not_reset_the_force_fire_anchor(tmp_pa
             _Rewrite(after="stale", to=_HB_BUSY, polls=outlasting),
             _Rewrite(after="busy", to=_HB_IDLE),  # the TRAP -- see the docstring
         ],
-        spawn_timeout=spawn_timeout,
+        stall_timeout=stall_timeout,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(_SHORT_FORCE_FIRE_SECS),
-        ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        ORCH_DRAIN_UNKNOWN_GRACE_SECS=str(wait_proof_grace_secs(stall_timeout)),
     )
 
     context = f"ledger={polls!r} stdout={result.stdout!r}"
@@ -2303,7 +2379,6 @@ def test_every_exit_after_acquisition_is_covered_by_the_release_trap():
 _REQUESTED_TS = 1_791_240_000
 _INVOCATION_R = "caaef715c93445dbb0c1cc608a9f4ef8"
 _INVOCATION_S = "0123456789abcdef0123456789abcdef"
-_DRAIN_SPAWN_TIMEOUT_SECS = 15
 
 
 def _verifying_entry(*, deadline_in):
@@ -2682,7 +2757,7 @@ def test_a_verifying_unit_is_awaited_without_the_busy_grace_until_it_drains(tmp_
     result, state, polls = _run_busy_unit_through(
         tmp_path,
         [_Rewrite(after="verifying", to=_hb_drain([]), polls=2)],
-        spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         initial=_hb_drain([_verifying_entry(deadline_in=3600)]),
         fixed_epoch=_REQUESTED_TS,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS="0",
@@ -2700,7 +2775,7 @@ def test_a_verifying_unit_is_awaited_without_the_busy_grace_until_it_drains(tmp_
 
 def test_an_overdue_unit_is_force_restarted_at_once(tmp_path):
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        tmp_path, [], stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         initial=_hb_drain([_verifying_entry(deadline_in=-10)]),
         fixed_epoch=_REQUESTED_TS,
     )
@@ -2717,7 +2792,7 @@ def test_an_overdue_unit_is_force_restarted_at_once(tmp_path):
 
 def test_a_refused_request_falls_back_to_the_merge_idle_gate_and_force_fires(tmp_path):
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        tmp_path, [], stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         initial=_hb_drain([], halted=False, refused="invocation_mismatch"),
         fixed_epoch=_REQUESTED_TS,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS="0",
@@ -2741,7 +2816,7 @@ def test_a_refused_but_merge_idle_unit_restarts_without_a_defer(tmp_path):
     """The fallback is to the merge-idle gate itself, not to `busy`: a unit
     that refused the request and is idle by the old measure restarts at once."""
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        tmp_path, [], stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         initial={**_hb_drain([], halted=False, refused="sweep_dead"), "merge_idle": True},
         fixed_epoch=_REQUESTED_TS,
     )
@@ -2755,7 +2830,7 @@ def test_a_refused_but_merge_idle_unit_restarts_without_a_defer(tmp_path):
 
 def test_the_verify_wait_cap_force_restarts_a_unit_still_verifying(tmp_path):
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=30,
+        tmp_path, [], stall_timeout=30,
         initial=_hb_drain([_verifying_entry(deadline_in=3600)]),
         fixed_epoch=_REQUESTED_TS,
         ORCH_DRAIN_VERIFY_MAX_WAIT_SECS="2",
@@ -2774,7 +2849,7 @@ def test_a_legacy_heartbeat_under_drain_behaves_exactly_as_before(tmp_path):
     """A unit still on pre-5371 code cannot see the request: the busy gate and
     its force-fire are unchanged, and none of the new lines or verdicts appear."""
     result, state, polls = _run_busy_unit_through(
-        tmp_path, [], spawn_timeout=_DRAIN_SPAWN_TIMEOUT_SECS,
+        tmp_path, [], stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
         fixed_epoch=_REQUESTED_TS,
         ORCH_RESTART_FORCE_FIRE_AFTER_SECS="0",
     )
@@ -2806,55 +2881,60 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     most of it; the ceiling trips while UNIT_S is verifying -- long before
     UNIT_S's own cap, and after fewer polls than a clock restarted at UNIT_S
     would allow; UNIT_SELF still gets its request and is restarted at its first
-    acknowledged poll instead of awaited."""
-    ceiling_secs = load_scaled_grace(8, cap_secs=WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS)
+    acknowledged poll instead of awaited.
+
+    Runs on the script's virtual clock (script_virtual_clock): the gate's
+    deadlines advance only through its own poll sleeps, and UNIT_R's drained
+    heartbeat lands inside the sleep that reaches its second, so each poll is
+    exactly one second of the ceiling. drain_check.py still classifies on the
+    wall clock, so the heartbeats' freshness window and their verifies' own
+    deadlines are put an hour out, where no run's wall-clock length can change
+    a verdict."""
+    ceiling_secs = 8
     unit_r_polls = ceiling_secs * 5 // 8
+    wall_clock_horizon_secs = 3600
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
         {
-            UNIT_R: _hb_drain([_verifying_entry(deadline_in=3600)]),
-            UNIT_S: _hb_drain([_verifying_entry(deadline_in=3600)]),
-            UNIT_SELF: _hb_drain([_verifying_entry(deadline_in=3600)]),
+            unit: _hb_drain([_verifying_entry(deadline_in=wall_clock_horizon_secs)])
+            for unit in (UNIT_R, UNIT_S, UNIT_SELF)
         },
     )
+    clock = install_virtual_clock(bin_dir, tmp_path / "virtual-clock")
+    staged_dir = tmp_path / "staged"
+    _write_heartbeat(staged_dir, UNIT_R, **_hb_drain([]))
+    clock.replace_at(unit_r_polls, staged_dir / f"{UNIT_R}.json", fleet_dir / f"{UNIT_R}.json")
+    env.update(clock.env)
+    env["ORCH_DRAIN_FRESH_WINDOW_SECS"] = str(wall_clock_horizon_secs)
     env["ORCH_DRAIN_VERIFY_MAX_WAIT_SECS"] = "600"
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
 
-    with _rewrites_on_gate_polls(
-        fleet_dir, UNIT_R, trace_path,
-        [_Rewrite(after="verifying", to=_hb_drain([]), polls=unit_r_polls)],
-    ):
-        result = _run_script(
-            bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=3 * ceiling_secs + 30,
-        )
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+    )
 
     polls = read_drain_poll_trace(trace_path)
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode == 0, context
     out = result.stdout
-    [trip] = _ceiling_trips(out) or [None]
-    assert trip is not None and len(_ceiling_trips(out)) == 1, (
-        f"the ceiling must be announced exactly once. {context}"
-    )
-    assert trip["unit"] == UNIT_S and int(trip["ceiling"]) == ceiling_secs, context
-    assert ceiling_secs <= int(trip["elapsed"]) <= (
-        ceiling_secs + _DRAIN_POLL_INTERVAL_SECS + load_scaled_grace(2, cap_secs=10)
-    ), f"the trip must be caught within about one poll of the ceiling. {context}"
-    assert polls.count(("verifying", UNIT_R)) >= unit_r_polls, context
-    assert polls.count(("verifying", UNIT_S)) <= (
-        (ceiling_secs - unit_r_polls * _DRAIN_POLL_INTERVAL_SECS) // _DRAIN_POLL_INTERVAL_SECS + 1
+    assert polls == (
+        [("verifying", UNIT_R)] * unit_r_polls
+        + [("idle", UNIT_R)]
+        + [("verifying", UNIT_S)] * (ceiling_secs - unit_r_polls + 1)
+        + [("verifying", UNIT_SELF)]
     ), (
-        f"{UNIT_R} spent >= {unit_r_polls}s of the {ceiling_secs}s ceiling, so "
+        f"{UNIT_R} spent {unit_r_polls}s of the {ceiling_secs}s ceiling, so "
         f"{UNIT_S} may be polled only for what is left of it: more polls mean "
         f"the ceiling's clock restarted at {UNIT_S}. {context}"
     )
+    assert _ceiling_trips(out) == [
+        {"ceiling": str(ceiling_secs), "elapsed": str(ceiling_secs), "unit": UNIT_S},
+    ], f"the ceiling must be announced exactly once, at {UNIT_S}, the poll it is spent. {context}"
     assert f"force-restarting {UNIT_S}: sweep-wide drain verify-wait ceiling spent" in out, context
     assert f"force-restarting {UNIT_SELF}: sweep-wide drain verify-wait ceiling spent" in out, context
+    assert f"resuming restart of {UNIT_R}: drained" in out, context
     assert "drain verify-wait cap of" not in out, (
         f"no unit may reach its own per-unit cap. {context}"
-    )
-    assert [p for p in polls if p[1] == UNIT_SELF] == [("verifying", UNIT_SELF)], (
-        f"after the ceiling {UNIT_SELF} must be restarted at its first acknowledged poll. {context}"
     )
     assert f"awaiting in-flight merge verify on {UNIT_SELF}" not in out, context
     held_at_each_restart = [
@@ -2911,6 +2991,150 @@ def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_
     assert held_at_each_restart == [
         (unit, [f"{unit}.drain.json"]) for unit in (UNIT_R, UNIT_S, UNIT_SELF)
     ], context
+
+
+def _restart_calls(state_path):
+    return [
+        call for call in _load_state(state_path)["calls"]
+        if [arg for arg in call if arg != "--user"][:1] == ["restart"]
+    ]
+
+
+def _assert_the_script_named_the_clock(stderr, clock_path, context):
+    """A line of the script's own naming the clock, not bash's diagnostic for
+    a redirection from a missing file, which names it too."""
+    own_lines = [
+        line for line in stderr.splitlines()
+        if str(clock_path) in line and "No such file" not in line
+    ]
+    assert own_lines, f"the script must itself name the clock it refused. {context}"
+
+
+def _install_clock_that_breaks_at_the_first_sleep(bin_dir, clock_path):
+    """A clock reading 100, and a `sleep` that returns at once having made the
+    clock unreadable, so the sweep's first wait finds its clock gone."""
+    clock_path.write_text("100\n")
+    shim = bin_dir / "sleep"
+    shim.write_text(f"#!/bin/sh\nprintf 'garbage\\n' > {shlex.quote(str(clock_path))}\n")
+    shim.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [None, "", "abc\n", ".5 1\n", "08 1\n"],
+    ids=["missing", "empty", "non-numeric", "fractional-only", "leading-zero"],
+)
+def test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart(tmp_path, reading):
+    """Every deadline is measured on the clock ORCH_RESTART_MONOTONIC_CLOCK
+    names, so one whose first field is not a decimal count of whole seconds
+    stops the sweep loudly before it restarts anything, and the EXIT trap
+    still releases the lease. A leading zero counts as unreadable: bash
+    arithmetic would read it as octal."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+    clock_path = tmp_path / "monotonic-clock"
+    if reading is not None:
+        clock_path.write_text(reading)
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _write_heartbeat(fleet_dir, UNIT_R, **_HB_IDLE)
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path,
+        env={
+            "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
+            "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+            "RESTART_VERIFY_TIMEOUT": "5",
+        },
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode != 0, context
+    _assert_the_script_named_the_clock(result.stderr, clock_path, context)
+    assert _restart_calls(state_path) == [], context
+    assert not lease_path.exists(), context
+
+
+def test_a_clock_that_goes_unreadable_while_a_restart_is_verified_ends_the_sweep(tmp_path):
+    """A unit that never comes up fresh is re-probed until its verify deadline,
+    so a clock that stops reading mid-verify must end that wait, not leave it
+    with no deadline at all."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+    clock_path = tmp_path / "monotonic-clock"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "stale"}},
+    )
+    _install_clock_that_breaks_at_the_first_sleep(bin_dir, clock_path)
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path,
+        env={
+            "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
+            "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+            "RESTART_VERIFY_TIMEOUT": "5",
+        },
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode != 0, context
+    _assert_the_script_named_the_clock(result.stderr, clock_path, context)
+    assert [call[-1] for call in _restart_calls(state_path)] == [UNIT_R], context
+    assert not lease_path.exists(), context
+
+
+def _heartbeat_awaited_as(verdict):
+    """Built when the test runs: a verify entry's deadline is absolute, so one
+    built at collection reads overdue in a session longer than its window."""
+    if verdict == "busy":
+        return _HB_BUSY
+    return _hb_drain([_verifying_entry(deadline_in=3600)])
+
+
+@pytest.mark.parametrize("verdict", ["busy", "verifying"], ids=["busy", "verifying"])
+def test_a_clock_that_goes_unreadable_mid_drain_wait_ends_the_sweep_before_the_restart(
+    tmp_path, verdict,
+):
+    """The busy grace, the per-unit verify cap and the sweep-wide ceiling are
+    all measured on the clock, so a clock that stops reading while a unit is
+    awaited must end the sweep at the next poll, before that unit is
+    restarted, rather than leave the wait with no deadline."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+    clock_path = tmp_path / "monotonic-clock"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _install_fixed_epoch(bin_dir, _REQUESTED_TS)
+    _install_clock_that_breaks_at_the_first_sleep(bin_dir, clock_path)
+    _write_heartbeat(fleet_dir, UNIT_R, **_heartbeat_awaited_as(verdict))
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain",
+        env={
+            "ORCH_RESTART_MONOTONIC_CLOCK": str(clock_path),
+            "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+            "RESTART_VERIFY_TIMEOUT": "5",
+        },
+    )
+
+    polls = read_drain_poll_trace(trace_path)
+    context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode != 0, context
+    assert polls == [(verdict, UNIT_R)] * 2, (
+        f"the sweep must end at the first poll after the clock broke. {context}"
+    )
+    _assert_the_script_named_the_clock(result.stderr, clock_path, context)
+    assert _restart_calls(state_path) == [], context
+    assert not lease_path.exists(), context
+    assert not list(fleet_dir.glob("*.drain.json")), context
 
 
 def test_a_failed_restart_still_removes_that_units_request(tmp_path):
@@ -2985,17 +3209,17 @@ def test_a_unit_that_acknowledges_the_request_mid_defer_moves_from_busy_to_verif
     """An unacknowledged request reads busy (the unit has not yet halted
     admission), which defers; the later verdicts are announced once each, as
     the verdict changes, and the busy grace stops applying once verifying."""
-    spawn_timeout = _DRAIN_SPAWN_TIMEOUT_SECS
+    stall_timeout = _SWEEP_STALL_TIMEOUT_SECS
     result, state, polls = _run_busy_unit_through(
         tmp_path,
         [
             _Rewrite(after="busy", to=_hb_drain([_verifying_entry(deadline_in=3600)])),
             _Rewrite(after="verifying", to=_hb_drain([])),
         ],
-        spawn_timeout=spawn_timeout,
+        stall_timeout=stall_timeout,
         initial={"merge_idle": False, "drain": None, "verifies_in_flight": []},
         fixed_epoch=_REQUESTED_TS,
-        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(spawn_timeout)),
+        ORCH_RESTART_FORCE_FIRE_AFTER_SECS=str(wait_proof_grace_secs(stall_timeout)),
     )
 
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"

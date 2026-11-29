@@ -338,6 +338,40 @@ def briefing(tmp_path: Path) -> BriefingAssembler:
     return BriefingAssembler(config)
 
 
+#: Guaranteed-absent ORCH_VERIFY_HOSTS_FILE (orchestrator/src/orchestrator/verify_host_roster_file.py::ROSTER_FILE_ENV); fixed like _ABSENT_WARM_LANE_SCRIPT_DIR below.
+_ABSENT_VERIFY_HOSTS_FILE = "/nonexistent/df-verify-hosts.yaml"
+
+#: The roster-locating inputs as the session inherited them, before any test pins them.
+_SESSION_ROSTER_LOCATING_ENV = {
+    name: value for name in ("HOME", "XDG_CONFIG_HOME") if (value := os.environ.get(name)) is not None
+}
+
+
+def _refuse_the_operators_roster_file(monkeypatch) -> None:
+    """Make any config load that would resolve the session's default roster path fail the test.
+
+    The ORCH_VERIFY_HOSTS_FILE pin alone cannot see a test that rebuilds the
+    environment (stripping every ORCH_ variable) before calling load_config.
+    """
+    from orchestrator.verify_host_roster_file import RosterFileError, roster_file_path
+
+    try:
+        operators_roster = roster_file_path(_SESSION_ROSTER_LOCATING_ENV)
+    except RosterFileError:
+        return
+
+    def guarded_roster_file_path(env):
+        resolved = roster_file_path(env)
+        if resolved == operators_roster:
+            raise AssertionError(
+                f"a config load under test resolved the operator's roster file {resolved}; "
+                "keep ORCH_VERIFY_HOSTS_FILE pinned (conftest.py::_isolate_orch_config)"
+            )
+        return resolved
+
+    monkeypatch.setattr("orchestrator.config.roster_file_path", guarded_roster_file_path)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_orch_config(monkeypatch, tmp_path):
     """Isolate OrchestratorConfig from the real project tree for every test.
@@ -359,9 +393,10 @@ def _isolate_orch_config(monkeypatch, tmp_path):
 
     Precedence keeps this safe: explicit kwargs still win over the env, which overrides
     only ``project_root`` and the host-reaching knobs: laptop runner, ``prefer_remote``
-    (task 5053), ``verify_use_cgroup_scope`` (task 5206) and
-    ``verify_cold_preprovision_command`` (task 6917), so a bare config never ssh's the
-    laptop, spawns a real systemd scope or runs a real ``uv sync``; all else loads from
+    (task 5053), ``verify_use_cgroup_scope`` (task 5206),
+    ``verify_cold_preprovision_command`` (task 6917) and the verify-host roster file
+    (task 11734), so a bare config never ssh's the laptop, spawns a real systemd scope,
+    runs a real ``uv sync`` or reads the operator's roster; all else loads from
     yaml/defaults.
     Config-loading tests already use ``tmp_path`` as their project_root, so the
     env value agrees with the YAML they write.  The opt-in
@@ -375,6 +410,8 @@ def _isolate_orch_config(monkeypatch, tmp_path):
     monkeypatch.setenv("ORCH_CONFIG_PATH", str(REPO_ROOT / "dark-factory-orchestrator.yaml"))
     monkeypatch.setenv("ORCH_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("ORCH_VERIFY_RUNNERS", "[]")
+    monkeypatch.setenv("ORCH_VERIFY_HOSTS_FILE", _ABSENT_VERIFY_HOSTS_FILE)
+    _refuse_the_operators_roster_file(monkeypatch)
     monkeypatch.setenv("ORCH_VERIFY_HOST_POLICY", "prefer_local")
     monkeypatch.setenv("ORCH_VERIFY_USE_CGROUP_SCOPE", "false")
     monkeypatch.setenv("ORCH_VERIFY_COLD_PREPROVISION_COMMAND", "")
@@ -467,6 +504,27 @@ def _isolate_warm_lane_script_dir(monkeypatch):
     monkeypatch.setenv(
         "ORCH_WARM_LANE_SCRIPT_DIR", _ABSENT_WARM_LANE_SCRIPT_DIR,
     )
+
+
+#: Guaranteed-absent T3 home for the autouse pin below; fixed like _ABSENT_WARM_LANE_SCRIPT_DIR above.
+_ABSENT_T3_HOME = "/nonexistent/df-t3-home"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_t3_home(monkeypatch):
+    """Pin T3CODE_HOME ABSENT so no test reaches the workstation's real T3 server.
+
+    The orchestrator-startup T3 session sweep
+    (``orchestrator/src/orchestrator/harness.py::Harness._sweep_t3_sessions``)
+    would otherwise read the real ``~/.t3/userdata/server-runtime.json``, call
+    the live T3 server and mark records in the real ``~/.claude/fleet``.  With
+    the home absent, ``spawn_t3_lane.py::read_server_runtime`` finds nothing and
+    the sweep answers ``no-launcher reason=server-runtime-missing`` before any
+    network or fleet access.  ``tests/scripts/test_spawn_claude.py`` pins
+    T3CODE_HOME to a /nonexistent path the same way; a test needing a T3 home
+    sets its own with ``monkeypatch.setenv``, which wins.
+    """
+    monkeypatch.setenv("T3CODE_HOME", _ABSENT_T3_HOME)
 
 
 #: The repr of every unittest.mock class, plus its sqlite -wal/-shm/-journal sidecars.
@@ -587,7 +645,9 @@ def pytest_configure(config: pytest.Config) -> None:
     It also arms the UsageGate probe-dir sweep confinement (task 6275) and
     registers the ``_orch_suite_fixtures`` fixture plugin, importing both here
     because a module-level import after this file's ``sys.path`` setup would
-    need a new ``E402`` suppression.
+    need a new ``E402`` suppression. It registers the ``_spawn_seam_guard``
+    hook plugin too, which fails a test that leaves a spawn seam stubbed
+    (``_spawn_seam_guard.py``, ``test_spawn_seam_guard.py``; task 12094).
 
     ``orchestrator/pyproject.toml``'s ``[tool.pytest.ini_options] markers``
     list is outside this task's locked scope, so the marker used by the
@@ -607,6 +667,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
     arm_usage_gate_sweep_confinement(config, usage_gate)
     config.pluginmanager.import_plugin('_orch_suite_fixtures')
+    config.pluginmanager.import_plugin('_spawn_seam_guard')
     config.addinivalue_line(
         'markers',
         'real_psi_reader: opt a test OUT of the autouse `_hermetic_psi_reader` '

@@ -117,7 +117,7 @@ SCHEMA_SQL = TABLE_SQL + INDEX_SQL
 # changing either side should check the other.
 MARKER_KINDS = ('stage1_flag_marker', 'stage2_persistence_marker', 'flag_for_stage2')
 
-# record_kind for a recon-initiated Mem0 deletion tombstone (task 3041).
+# record_kind for a Mem0 deletion tombstone (task 3041).
 #
 # Defined HERE rather than in reconciliation.mem0_tombstone (which owns the
 # writer) because that module already imports ReconLedgerRecord from this one,
@@ -458,11 +458,12 @@ class ReconLedgerStore:
     ) -> ReconLedgerRecord | None:
         """Return the deletion tombstone for Mem0 record *memory_id*, or None.
 
-        A tombstone (task 3041) records that a recon sweep deliberately deleted
-        a Mem0 record: which sweep took it, which run it belonged to, and the
-        victim's identifying metadata. It is written by
-        :func:`~fused_memory.reconciliation.mem0_tombstone.record_mem0_deletion_tombstone`
-        after every confirmed recon-initiated delete.
+        A tombstone (task 3041) records that a Mem0 record was deliberately
+        deleted: which delete path took it, which run performed the deletion,
+        and the victim's identifying metadata. It is written by the
+        :mod:`~fused_memory.reconciliation.mem0_tombstone` writers after a
+        confirmed delete on a tombstoning path (enumerated in that module's
+        docstring).
 
         This is a thin delegation to :meth:`get_by_identity` with
         ``flag_type``/``run_id`` left at their ``''`` defaults — matching how

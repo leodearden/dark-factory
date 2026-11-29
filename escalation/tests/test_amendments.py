@@ -28,6 +28,7 @@ from escalation.amendments import (
     MAX_AMENDMENT_LINE_CHARS,
     MAX_AMENDMENT_OPTIONS,
     MAX_AMENDMENTS,
+    RepeatScope,
     amendment_room,
     append_amendment_capped,
     elide,
@@ -199,3 +200,77 @@ class TestAppendAmendmentCapped:
         ]
         assert shed, 'shedding an amendment must WARN on the escalation.amendments logger'
         assert any(esc.id in r.getMessage() and 'shed-probe' in r.getMessage() for r in shed)
+
+
+def _say(
+    esc: Escalation, role: str, summary: str, evidence: str = '',
+    scope: RepeatScope = RepeatScope.RECORD_POSITION,
+) -> tuple[bool, int]:
+    """One writer's statement onto *esc*, through the one append chokepoint."""
+    return append_amendment_capped(
+        esc, root_cause='', summary=summary, evidence=evidence, options=None,
+        agent_role=role, caller='t', repeat_scope=scope,
+    )
+
+
+class TestRoleLatestRepeatScope:
+    """A periodic writer re-stating one fact must not read as new because
+    another role wrote in between (task 3587)."""
+
+    def test_an_interleaved_writer_does_not_make_a_role_latest_restatement_new(self):
+        esc = _esc()
+
+        assert _say(esc, 'sweep', 'S', 'D', RepeatScope.ROLE_LATEST) == (True, 0)
+        assert _say(esc, 'watcher', 'W') == (True, 0)
+        assert _say(esc, 'sweep', 'S', 'D', RepeatScope.ROLE_LATEST) == (False, 0)
+
+        assert [a['agent_role'] for a in esc.amendments] == ['sweep', 'watcher']
+
+    def test_the_default_scope_compares_the_last_position_only(self):
+        esc = _esc()
+
+        assert _say(esc, 'sweep', 'S', 'D') == (True, 0)
+        assert _say(esc, 'watcher', 'W') == (True, 0)
+        assert _say(esc, 'sweep', 'S', 'D') == (True, 0), (
+            'an A -> B -> A reframing returns to a previous position and IS new '
+            'relative to what the record currently says'
+        )
+
+        assert [a['agent_role'] for a in esc.amendments] == ['sweep', 'watcher', 'sweep']
+
+    def test_role_latest_compares_against_the_roles_latest_entry_not_its_history(self):
+        esc = _esc()
+
+        assert _say(esc, 'sweep', 'X', scope=RepeatScope.ROLE_LATEST) == (True, 0)
+        assert _say(esc, 'sweep', 'Y', scope=RepeatScope.ROLE_LATEST) == (True, 0)
+        assert _say(esc, 'watcher', 'W') == (True, 0)
+        assert _say(esc, 'sweep', 'X', scope=RepeatScope.ROLE_LATEST) == (True, 0), (
+            "the sweep's own latest statement is Y, so returning to X is new"
+        )
+
+        assert [a['summary'] for a in esc.amendments] == ['X', 'Y', 'W', 'X']
+
+    def test_role_latest_still_counts_the_records_current_position(self):
+        esc = _esc()
+        assert _say(esc, 'watcher', 'W', 'D') == (True, 0)
+
+        assert _say(esc, 'sweep', 'W', 'D', RepeatScope.ROLE_LATEST) == (False, 0)
+        assert [a['agent_role'] for a in esc.amendments] == ['watcher']
+
+        fresh = _esc()
+        assert append_amendment_capped(
+            fresh, root_cause=fresh.root_cause, summary=fresh.summary,
+            evidence=fresh.detail, options=list(fresh.options),
+            agent_role='sweep', caller='t', repeat_scope=RepeatScope.ROLE_LATEST,
+        ) == (False, 0), "with no amendments the record's own framing is its position"
+        assert fresh.amendments == []
+
+    def test_an_elided_role_latest_restatement_is_still_a_repeat(self):
+        esc = _esc()
+        long_detail = 'D' * (MAX_AMENDMENT_DETAIL_CHARS + 50)
+
+        assert _say(esc, 'sweep', 'S', long_detail, RepeatScope.ROLE_LATEST) == (True, 0)
+        assert _say(esc, 'watcher', 'W') == (True, 0)
+        assert _say(esc, 'sweep', 'S', long_detail, RepeatScope.ROLE_LATEST) == (False, 0)
+
+        assert [a['agent_role'] for a in esc.amendments] == ['sweep', 'watcher']

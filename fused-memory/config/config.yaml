@@ -37,6 +37,18 @@ llm:
   # response_format (llama.cpp#21228).
   # structured_output_mode: "json_object"
 
+  # graphiti's extract_nodes/extract_edges prompts for decisions_and_rationale
+  # episodes ride the ChatGPT plan through the plan_route proxy (ruling
+  # esc-9522-1, task 9943). A cap parks the write (task 9944) and never falls
+  # back onto OPENAI_API_KEY. Every other call and the embedders stay on
+  # providers.openai. Restart-tier.
+  extraction_routes:
+    decisions_and_rationale:
+      model: "gpt-6.1-sol"
+      reasoning_effort: "low"
+      api_url: ${OPENAI_PLAN_PROXY_URL}
+      api_key: ${OPENAI_PLAN_PROXY_KEY}
+
   # NOTE: api_url below is always passed explicitly to the LLM/embedder
   # clients, so this config WINS over the ambient OPENAI_BASE_URL /
   # OPENAI_API_BASE environment variables that the openai SDK and mem0 would
@@ -73,6 +85,12 @@ embedder:
     openai:
       api_key: ${OPENAI_API_KEY}
       api_url: ${OPENAI_API_URL:https://api.openai.com/v1}
+
+  # The stalled schedule must fit queue.backend_write_timeout_seconds (enforced
+  # at load); the defaults also fit the 30 s read budget. Restart-only.
+  request_attempts:
+    per_attempt_timeout_seconds: ${EMBEDDER_ATTEMPT_TIMEOUT:8}
+    max_attempts: ${EMBEDDER_MAX_ATTEMPTS:3}
 
 graphiti:
   provider: "falkordb"
@@ -164,6 +182,7 @@ queue:
     - ConnectionResetError
     - ServerDisconnectedError
     - OperationalError
+    - APITimeoutError
 
 # ── Project isolation (task 1143) ────────────────────────────────────────────
 # The reconciliation harness hard-binds project_root per project_id via a
@@ -712,7 +731,7 @@ link_heal:
 # Deterministic auto-consolidation of Mem0 near-duplicate clusters (task 5237,
 # plans/memory-auto-consolidation-prd.md). Recon Stage 1 proposes a cluster, a
 # pure predicate rules on it, and a passing cluster is consolidated WITH NO
-# HUMAN IN THE LOOP. All twenty-two leaves are green-tier hot-reloadable: they
+# HUMAN IN THE LOOP. All twenty-one leaves are green-tier hot-reloadable: they
 # are registered in `config/reload.py::RELOADABLE_FIELDS`, which is the
 # authoritative list, and `mcp__escalation__reload_config` applies a change to
 # any of them to a RUNNING server with no restart.
@@ -754,14 +773,13 @@ link_heal:
 #   # Cap on the LLM-supplied claim, which becomes the canonical's FIRST
 #   # PARAGRAPH verbatim. Inclusive — a claim of exactly this length is accepted.
 #   claim_max_chars: 200
-#   # Blast-radius caps, per reconciliation cycle. 0 is legal on both and is the
-#   # narrow off switch: it stops execution (or gate filing) while leaving the
-#   # rest of the pipeline proposing and recording.
+#   # Blast-radius cap, per reconciliation cycle. 0 is legal and is the narrow
+#   # off switch: it stops execution while leaving the rest of the pipeline
+#   # proposing and recording.
 #   max_auto_per_cycle: 3
-#   max_gate_filings_per_cycle: 3
-#   # Proposals above (max_auto_per_cycle + max_gate_filings_per_cycle) x this
-#   # trip the backlog regime: the cycle executes and files nothing and emits
-#   # ONE aggregate escalation.
+#   # Proposals above max_adjudications_per_cycle x this trip the backlog
+#   # regime: the cycle adjudicates and executes nothing and emits ONE aggregate
+#   # escalation.
 #   backlog_multiplier: 5
 #   # Ranking multiplier for a cluster whose topic has no canonical yet. Orders
 #   # the slice only; it never raises how much a cycle executes. At least 1.0.

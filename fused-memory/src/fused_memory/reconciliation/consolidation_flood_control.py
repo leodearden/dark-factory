@@ -3,7 +3,7 @@
 This module is the single home of that policy (``plans/memory-auto-consolidation-prd.md``
 D6). Its caller is the auto-consolidation executor
 (``reconciliation/consolidation_auto_executor.py``), which passes
-``cap = max_auto_per_cycle + max_gate_filings_per_cycle``, read from the
+``cap = max_adjudications_per_cycle``, read from the
 ``consolidation_auto`` config block. Like
 ``reconciliation/consolidation_auto.py`` it imports only the standard library;
 the config type is referenced under ``TYPE_CHECKING`` only.

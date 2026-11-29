@@ -61,7 +61,7 @@ from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
 from fused_memory.mcp_tools.scheduler_state import (
     read_scheduler_events,
-    read_scheduler_state,
+    served_scheduler_state,
 )
 from fused_memory.memory_metadata import (
     SUPERSEDED_BY_METADATA_KEY,
@@ -98,6 +98,7 @@ from fused_memory.middleware.operational_suggestion_guard import (
     operational_suggestion_warning,
 )
 from fused_memory.middleware.premise_lint_guard import premise_lint_error
+from fused_memory.middleware.preserved_specimen_gate_guard import preserved_specimen_gate_error
 from fused_memory.middleware.recurring_gate_guard import recurring_gate_guard_error
 from fused_memory.middleware.retired_key_modules_guard import retired_key_modules_error
 from fused_memory.middleware.routing_intent_guard import (
@@ -140,10 +141,9 @@ from fused_memory.reconciliation.flag_record_contract import (
 )
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,
+    victim_from_record,
 )
-from fused_memory.reconciliation.task_filter import (
-    ACTIVE_TASK_STATUSES,
-    INACTIVE_TASK_STATUSES,
+from fused_memory.reconciliation.recon_prose_grammar import (
     find_conflicting_task_status_ids,
     find_present_tense_completion_claim_task_ids,
     frames_live_task_status_as_current_fact,
@@ -152,11 +152,20 @@ from fused_memory.reconciliation.task_filter import (
     is_mixed_temporal_framing,
     is_proposed_resolution_framing,
 )
+from fused_memory.reconciliation.task_filter import (
+    ACTIVE_TASK_STATUSES,
+    INACTIVE_TASK_STATUSES,
+)
 from fused_memory.server.consolidation import (
     ProposalLimits,
     build_consolidation_result,
     validate_consolidate_args,
     validate_proposal_args,
+)
+from fused_memory.server.delete_tombstone import (
+    read_delete_victim,
+    read_record_before_delete,
+    tombstone_confirmed_delete,
 )
 from fused_memory.server.entities_gate import entities_gate
 from fused_memory.server.entity_mint_authz import (
@@ -2071,7 +2080,7 @@ def create_mcp_server(
         registry, get_statuses raises, or a named task's status is unknown/absent.
         Blocking every completion write on a transient status-read failure would
         be worse than the occasional stale claim the manual remediation passes
-        already catch. (nonterminal_completion_claim_task_ids in task_filter.py is
+        already catch. (nonterminal_completion_claim_task_ids in recon_prose_grammar.py is
         the pure, unit-tested twin of the block computation below.)
         """
         named = find_present_tense_completion_claim_task_ids(content)
@@ -5272,9 +5281,11 @@ def create_mcp_server(
         its original shape. Absence is NOT proof of the converse: a miss with
         no ``tombstone`` key is not evidence that the record was not
         deliberately deleted, for two independent reasons. (1) Several Mem0
-        delete paths write no tombstone at all;
+        delete paths write no tombstone at all. The maintained enumeration
+        of them is the module docstring of
+        ``reconciliation/mem0_tombstone.py``, and
         ``reconciliation/recon_self_model.py::render_cycle_summary_section``
-        is the maintained enumeration of them. (2) Even a written tombstone
+        restates it for agents. (2) Even a written tombstone
         expires after ``mem0_tombstone.MEM0_TOMBSTONE_TTL_DAYS``. The
         lookup is guarded and never runs on the hit branch, so it can only add
         information to an already-correct answer — a tombstone failure can
@@ -5306,8 +5317,8 @@ def create_mcp_server(
             ``{'found': True, 'memory_id', 'project_id', 'content', 'metadata'}``
             on a hit (``metadata`` is the full raw Qdrant payload); ``{'found':
             False, 'memory_id', 'project_id'}`` on a genuine miss — plus
-            ``'tombstone': {'deleter', 'deleting_run_id', 'deleted_at',
-            'absorbed_by', victim
+            ``'tombstone': {'deleter', 'deleting_run_id', 'deleting_agent_id',
+            'deleted_at', 'absorbed_by', victim
             'kind'/'record_type'/'source'/'recon_pool'/'run_id'/'created_at',
             'tombstone_created_at', 'tombstone_expires_at'}`` when the record
             was deliberately reaped; or ``{'error', 'error_type'}`` on a
@@ -5315,7 +5326,12 @@ def create_mcp_server(
             canonical id that folded this record in — the REVERSE pointer,
             and the field that answers "where did its content go?" from the
             dead id alone. It is ``None`` for a GC/trim sweep, which absorbs
-            nothing into anything.
+            nothing into anything. ``deleting_agent_id`` (task 4861) is the
+            agent that issued the delete, ``None`` for a Python sweep. For
+            the ``mcp_delete_memory`` deleter, ``deleting_run_id`` is the
+            delete's causation id. That is the recon run when the caller
+            passed ``metadata._causation_id``, and otherwise a per-call id
+            that joins only to that delete's write-journal row.
 
             A hit additionally carries an optional ``grouped`` key (task 3129)
             when the record participates in a parent/child group: a CANONICAL
@@ -5773,7 +5789,8 @@ def create_mcp_server(
                 Forwarding citations to a record the same call destroys
                 reports success while every citation still addresses a
                 destroyed entry. Copy the value from the search/consolidation
-                result rather than reconstructing it.
+                result rather than reconstructing it. Once it resolves after
+                the delete, it becomes the tombstone's ``absorbed_by``.
             cascade: Delete this record's CHILDREN too (default False).
                 ``store='mem0'`` only — ``metadata.parent_id`` is a Mem0
                 payload key, so a graphiti edge has no children and the
@@ -5803,6 +5820,13 @@ def create_mcp_server(
         repoints anything, so a delete refused for having children has not
         rewritten any task's metadata either — nothing happened, in both
         senses.
+
+        A confirmed ``store='mem0'`` delete leaves a deletion tombstone for
+        every record it destroyed, cascaded children included, readable from
+        ``get_memory_by_id`` on the dead id; the result reports
+        ``tombstones_written`` and ``tombstones_expected``. A cascade that
+        fails partway is not confirmed, so the children it had already
+        destroyed get no tombstone.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -6019,6 +6043,11 @@ def create_mcp_server(
                     'hint': ' '.join(p for p in (rejection.get('hint'), note) if p),
                 }
             return rejection
+        victim = (
+            await read_delete_victim(memory_service, project_id, resolved_id)
+            if store == 'mem0'
+            else None
+        )
         result = await memory_service.delete_memory(
             memory_id=resolved_id,
             store=store,
@@ -6031,6 +6060,15 @@ def create_mcp_server(
         )
         if repoint_stats and isinstance(result, dict):
             result = {**result, **repoint_stats}
+        if victim is not None and isinstance(result, dict):
+            result = {
+                **result,
+                **await tombstone_confirmed_delete(
+                    memory_service, project_id, victim, result,
+                    agent_id=agent_id, causation_id=causation_id,
+                    replacement_memory_id=replacement_memory_id,
+                ),
+            }
         return result
 
     @mcp.tool()
@@ -6632,43 +6670,16 @@ def create_mcp_server(
             # the consolidation itself. Unguarded, the propagated TimeoutError
             # would escape to `@mcp_tool_errors` and flatten the whole
             # envelope — losing every other id's disposition too.
-            try:
-                victim_record = await memory_service.get_memory_by_id(
-                    project_id=project_id, memory_id=supersede_id
-                )
-            except Exception:
-                logger.warning(
-                    'consolidate_memories: could not read %s before deleting it; '
-                    'its tombstone will carry the id alone, without metadata or '
-                    'created_at',
-                    supersede_id,
-                    exc_info=True,
-                    extra={'project_id': project_id, 'run_id': run_id},
-                )
-                victim_record = None
-            # `created_at` comes out of the PAYLOAD, not off the top level, and
-            # the two are not interchangeable: `get_memory_by_id` returns
-            # {'id', 'content', 'metadata'} where metadata is the FULL
-            # unprocessed Qdrant payload, whereas `get_memories_by_metadata`
-            # returns a flat `created_at` because `scroll_by_metadata` LIFTS
-            # the field and `get_point_by_id` does not. Reading a top-level key
-            # here records None and silently drops one of the tombstone's three
-            # fields — in the very change whose purpose is making a dead id
-            # answerable. Do NOT "simplify" this back to a top-level `.get()`,
-            # and do NOT widen `get_memory_by_id` to lift the field: its return
-            # contract is documented verbatim and depended on elsewhere, so
-            # fixing one caller there would put the change in the wrong layer.
-            # The two recon sweeps are unaffected — they source victims from
-            # the scroll, which lifts it.
-            victim_payload = (victim_record or {}).get('metadata')
+            victim_record = await read_record_before_delete(
+                memory_service, project_id, supersede_id,
+                deleting_tool='consolidate_memories',
+            )
+            # Where `created_at` lives in this record is the helper's to know:
+            # see `reconciliation/mem0_tombstone.py::victim_from_record`.
             victim_content = (victim_record or {}).get('content')
             if isinstance(victim_content, str) and victim_content:
                 superseded_texts.append(victim_content)
-            victims_by_id[supersede_id] = {
-                'id': supersede_id,
-                'metadata': victim_payload,
-                'created_at': (victim_payload or {}).get('created_at'),
-            }
+            victims_by_id[supersede_id] = victim_from_record(supersede_id, victim_record)
 
             # (5c) RE-HOME THIS SUPERSEDE'S CHILDREN, THEN delete it. The
             # order is not a preference: a child re-pointed AFTER its parent
@@ -6996,6 +7007,7 @@ def create_mcp_server(
                     # that WROTE it. Required at validation time precisely so
                     # this call can never be made without it.
                     deleting_run_id=deleting_run_id,
+                    deleting_agent_id=agent_id,
                     # The REVERSE pointer (task 3133): the survivor id that
                     # absorbed them, which is what makes "where did its
                     # content go?" answerable from the DEAD id alone.
@@ -9780,6 +9792,23 @@ def create_mcp_server(
             return _exec_err
         metadata = inject_execution_class(metadata)
 
+        # Preserved-specimen reset refusal (task 5456); rationale in its module
+        # docstring. Reads DECLARED metadata, before inject_operational_routing,
+        # and runs ahead of the recurring-gate dedupe so a reset request for a
+        # preserved specimen is refused outright, never steered into amending a
+        # carrier. Covers the curator and planning_mode paths alike. Exempt
+        # callers pay one startswith.
+        _specimen_err = await preserved_specimen_gate_error(
+            metadata,
+            agent_id,
+            project_root,
+            title=title,
+            description=description,
+            memory_service=memory_service,
+        )
+        if _specimen_err is not None:
+            return _specimen_err
+
         # Recurring-human-gate dedupe guard (task 3588) — refuse to mint a
         # SECOND open human gate for a subject that already has one.
         #
@@ -11512,9 +11541,10 @@ def create_mcp_server(
         Returns:
             ``{'pin_queue': [{'task_id': ..., 'boost_tier': ..., 'pinned': ...,
             'pin_order': ..., 'reserve_now': ..., 'ttl_until': ...,
-            'source': ...}, ...]}`` where ``source`` is ``'operator'`` or
+            'source': ...}, ...]}`` where ``source`` is ``'operator'``,
             ``'starvation_watchdog'`` (a watchdog auto-pin, which carries a
-            ``ttl_until``).
+            ``ttl_until``) or ``'main_health_fix'`` (a main-health fix pin at
+            the head, armed with ``reserve_now``).
         """
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
@@ -11552,11 +11582,12 @@ def create_mcp_server(
     async def get_scheduler_state(
         project_root: str,
     ) -> dict[str, Any]:
-        """Return the latest in-memory scheduler state snapshot.
+        """Return the latest scheduler state snapshot, its pause verdict cross-checked.
 
         The snapshot is written atomically by the orchestrator after every
-        ``acquire_next`` tick.  This tool reads the JSON file from disk;
-        it never touches the live scheduler process.
+        ``acquire_next`` tick and at pause, resume, restore and shutdown.
+        This tool reads the JSON file and the runs.db ``scheduler_state``
+        pause row from disk; it never touches the live scheduler process.
 
         Read-only.  Does NOT emit an audit add_memory call.
 
@@ -11564,15 +11595,19 @@ def create_mcp_server(
             project_root: Absolute path to project root.
 
         Returns:
-            Every SchedulerStateSnapshot field. ``snapshot_at`` is
-            null when no orchestrator has written a snapshot yet.
+            Every SchedulerStateSnapshot field plus ``snapshot_age_s``,
+            ``pause_row`` and ``pause_disagreement``. ``is_paused``,
+            ``pause_reason`` and ``pause_class`` are the runs.db row's verdict
+            when that row is readable and disagrees with the snapshot (or the
+            snapshot is unreadable). ``snapshot_at`` is null when no
+            orchestrator has written a snapshot yet.
         """
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
-        snapshot = await asyncio.to_thread(read_scheduler_state, Path(project_root))
-        return snapshot.to_json()
+        served = await asyncio.to_thread(served_scheduler_state, Path(project_root))
+        return served.to_json()
 
     @mcp.tool()
     @mcp_tool_errors()

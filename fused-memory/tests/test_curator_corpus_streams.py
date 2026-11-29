@@ -138,6 +138,21 @@ class _ModuleReadFailsBackend(SqliteTaskBackend):
         raise RuntimeError('task tree read unavailable')
 
 
+_ASSEMBLY_DEFECT = "'int' object has no attribute 'isdecimal'"
+
+
+class _RowThatBreaksAssembly(dict):
+    """A task row whose every field read raises, as a defect in corpus assembly would."""
+
+    def get(self, *args: Any, **kwargs: Any) -> Any:
+        raise AttributeError(_ASSEMBLY_DEFECT)
+
+
+class _AnchorRowBreaksAssemblyBackend(SqliteTaskBackend):
+    async def get_task(self, task_id: str, project_root: str, tag: str | None = None) -> dict:
+        return _RowThatBreaksAssembly(id=str(task_id))
+
+
 class _DependencyReadFailsBackend(SqliteTaskBackend):
     async def get_dependency_edges(self, *args: Any, **kwargs: Any) -> Any:
         raise RuntimeError('dependency edges unavailable')
@@ -703,6 +718,23 @@ async def test_a_candidate_whose_every_stream_failed_is_corpus_failed(tmp_path):
     assert decision.action == 'defer'
     assert decision.defer_reason == DeferReason.CORPUS_FAILED
     assert decision.to_log_fields()['unavailable_streams'] == ['module', 'embedding']
+    for error in (prepared.corpus_error, decision.defer_error or ''):
+        assert 'RuntimeError: task tree read unavailable' in error
+        assert 'ResponseHandlingException' in error
+
+
+@pytest.mark.asyncio
+async def test_a_defect_outside_the_stream_reads_keeps_its_exception_class(tmp_path):
+    async with _open_stack(tmp_path / 'project', _AnchorRowBreaksAssemblyBackend) as stack:
+        prepared = await stack.curator.prepare_candidate(
+            CandidateTask(title='t', spawned_from='7'), 'p', stack.root,
+        )
+        [decision] = await stack.curator.curate_prepared([prepared], 'p', stack.root)
+
+    assert prepared.corpus_error is not None
+    assert prepared.corpus_error.startswith(f'AttributeError: {_ASSEMBLY_DEFECT}')
+    assert decision.defer_reason == DeferReason.CORPUS_FAILED
+    assert decision.defer_error == prepared.corpus_error
 
 
 @pytest.mark.asyncio
@@ -742,6 +774,7 @@ async def test_the_ticket_of_an_all_streams_failed_candidate_parks_awaiting_cura
     }
     assert row is not None
     assert row['defer_reason'] == DeferReason.CORPUS_FAILED.value
+    assert 'RuntimeError: task tree read unavailable' in row['last_defer_error']
     assert stored == {}
 
 

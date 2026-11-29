@@ -402,6 +402,10 @@ class LaptopHost:
             self._log('rev_parse', None, argv)
             done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
             return done.returncode, done.stdout, done.stderr
+        if 'for-each-ref' in argv:
+            self._log('tag_list', None, argv)
+            done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+            return done.returncode, done.stdout, done.stderr
         if 'push' in argv:
             label, request_id = _push_label(argv)
             self._log(label, request_id, argv)
@@ -421,7 +425,7 @@ class LaptopHost:
             return self.pgrep_rc, '', ''
         if 'reap-gates' in remote_cmd:
             self._log('reap', None, argv)
-            return 0, '', ''
+            return 0, '{"gate_root": true, "age_secs": 0}', ''
         if 'cancel-verify' in remote_cmd:
             return await self._cancel(argv, _orchestrator_args(remote_cmd))
         self._log('unscripted', None, argv)

@@ -143,6 +143,16 @@ class EventType(StrEnum):
     # orchestrator/src/orchestrator/merge_lane/gates.py::declaration_coverage
     # (no rename arm).  Reading the series: docs/landed-scope-diff.md.
     landed_scope_diff = 'landed_scope_diff'
+    # A task's declared scope against what its merge landed, from
+    # orchestrator/src/orchestrator/declared_scope_outcome.py.  One row per
+    # done-time reconcile of a MEASURED merge diff, beside landed_scope_diff.
+    # data: {band, files_at_stamp, files_post_plan, files_landed, lines_total,
+    # lines_nontest}.  band/files_at_stamp: metadata.declared_scope, null when
+    # unstamped or unparseable (never 'undeclared').  files_post_plan: the
+    # metadata.files count this reconcile overwrites, null when the backend
+    # read failed.  lines_*: added+deleted lines of merge_sha^1..merge_sha,
+    # null (never 0) when git fails.  Reader: θ.
+    declared_scope_outcome = 'declared_scope_outcome'
     merge_attempt = 'merge_attempt'
     # The merge worker's POST-rebase verify verdict (task_id-keyed).  data:
     # {runner, merge_sha, passed, duration_ms, attempt, depth, speculative}
@@ -437,6 +447,10 @@ class EventType(StrEnum):
     # in-worktree path is None-safe (correctness fix still applies; only the
     # event is dispatch-local, mirroring merge_flake_suppressed).
     trivial_pass_escalated = 'trivial_pass_escalated'
+    # Task 5411: the merge gate a post-merge verify took, narrow or full, and what it ran
+    # (docs/narrow-merge-gate.md). task_id-keyed; data carries {resolution, miss_reason,
+    # miss_path, changed_paths, commands (None on the full gate), passed, base_sha, merge_sha}.
+    merge_gate_resolution = 'merge_gate_resolution'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -450,10 +464,13 @@ class EventType(StrEnum):
     #
     # runner_synced: emitted when the remote was brought current with the
     # dispatcher — a gate checkout built for the deployed sha (right after
-    # runner_stale, kind='gate_checkout'), or the project checkout's main ref
-    # mirror-forced after a non-fast-forward (kind='project_main_mirror').  data
-    # carries {runner, kind, from_head, to_head, forced}; forced is True only on
-    # the project-main mirror arm.
+    # runner_stale, kind='gate_checkout'), the project checkout's main ref
+    # mirror-forced after a non-fast-forward (kind='project_main_mirror'), or
+    # the project checkout's tags force-mirrored after a plain tag push was
+    # refused twice, the retry ruling out a ref-lock race between roles
+    # (kind='project_tag_mirror'; from_head/to_head null, a tag set has no
+    # single head).  data carries {runner, kind, from_head, to_head, forced};
+    # forced is True on both project mirror arms and False on gate_checkout.
     runner_stale = 'runner_stale'
     runner_synced = 'runner_synced'
     # Task 6565 (design D1): the process's deployed sha is flagged — HEAD moved

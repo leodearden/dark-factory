@@ -50,7 +50,7 @@ Both forms behave identically. When both are set, `--config` wins. If neither is
    type_check_command: "pyright"        # or "cargo check", "tsc --noEmit", etc.
    ```
 
-3. **Add concurrency / model overrides if needed.** The package defaults at `orchestrator/src/orchestrator/defaults.yaml` cover most cases. Override anything project-specific (e.g. `max_concurrent_tasks`, `lock_depth`, per-role models). See the three existing configs as worked examples.
+3. **Add concurrency / model overrides if needed.** The package defaults at `orchestrator/src/orchestrator/defaults.yaml` cover most cases. Override anything project-specific (e.g. `max_concurrent_tasks`, `lock_depth`, per-role models). See the three existing configs as worked examples. Before you write or plan around a key, confirm that it is one, and find its reload tier, with `uv run --project /home/leo/src/dark-factory/orchestrator orchestrator describe-config-key <path>` (exit 1 means no such key).
 
 4. **Task state lives in fused-memory's SQLite** at `<project_root>/.taskmaster/tasks/tasks.db`, created on first write. There is no on-disk `tasks.json` to seed — submit the first task via the MCP `submit_task` tool.
 

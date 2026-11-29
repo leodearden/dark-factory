@@ -53,7 +53,7 @@ function loadBurndownBands() {
 }
 
 const { api: bands, window: loadedWindow } = loadBurndownBands();
-const { burndownStacks, burndownLegend, parityBannerState, burndownDatum, forecastText } = bands;
+const { burndownStacks, burndownLegend, parityBannerState, burndownDatum, forecastText, heldReading } = bands;
 const { projectBurndownBlock } = bands;
 const { BURNDOWN_ENDPOINT } = bands;
 const { MEMBERS, TONES, SERIES_KEYS } = loadedWindow.DF_TASK_VOCAB;
@@ -65,6 +65,7 @@ const EXPECTED_FUNCTION_NAMES = [
   'parityBannerState',
   'burndownDatum',
   'forecastText',
+  'heldReading',
   'projectBurndownBlock',
 ];
 const EXPECTED_EXPORT_NAMES = [...EXPECTED_FUNCTION_NAMES, 'BURNDOWN_ENDPOINT'];
@@ -398,6 +399,23 @@ test("burndownDatum: a receipt that cannot age a Datum is no receipt — servedD
 test('forecastText: one number when the two forecasts agree, a range when they do not', () => {
   assert.equal(forecastText({ forecast_low: 12, forecast_high: 12 }), '12d');
   assert.equal(forecastText({ forecast_low: 10, forecast_high: 14 }), '10–14d');
+});
+
+// ---------------------------------------------------------------------------
+// heldReading — the project tile's reading of the follow-up held count
+// ---------------------------------------------------------------------------
+
+test('heldReading: a count reads as N held, zero included', () => {
+  assert.equal(heldReading({ counts: { held: 3 } }), '3 held');
+  assert.equal(heldReading({ counts: { held: 0 } }), '0 held');
+});
+
+test('heldReading: a null count reads as no holder minted', () => {
+  assert.equal(heldReading({ counts: { held: null } }), 'no holder minted');
+});
+
+test('heldReading: counts lacking held is a server contract break, and throws naming the key', () => {
+  assert.throws(() => heldReading({ counts: { pending: 2 } }), /held/);
 });
 
 // ---------------------------------------------------------------------------

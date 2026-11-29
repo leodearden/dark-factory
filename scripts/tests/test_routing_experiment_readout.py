@@ -10,6 +10,7 @@ import dataclasses
 import hashlib
 import json
 import random
+import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -236,14 +237,44 @@ def test_main_with_an_unreadable_unit_exits_nothing_read_naming_the_failure(caps
         ['--days', '0'],
         ['--until', '2026-11-20T00:00:00'],
         ['--until', 'yesterday'],
+        ['--since', '2026-11-10T00:00:00'],
+        ['--since', '2026-11-10T00:00:00+00:00', '--days', '3'],
+        ['--since', '2026-11-20T00:00:00+00:00', '--until', '2026-11-20T00:00:00+00:00'],
+        ['--key', 'candidate_key'],
     ],
-    ids=['buckets-below-two', 'zero-days', 'until-without-offset', 'until-unparseable'],
+    ids=[
+        'buckets-below-two', 'zero-days', 'until-without-offset', 'until-unparseable',
+        'since-without-offset', 'since-with-days', 'since-not-before-until',
+        'live-candidate-key-column-refused',
+    ],
 )
 def test_invalid_arguments_are_usage_errors(bad_arguments):
     with pytest.raises(SystemExit) as raised:
         readout.main(['--salt', 's', *bad_arguments], environ={}, unit_environment=_unit_naming_no_roots)
 
     assert raised.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ('start', 'end'),
+    [('2026-11-20T00:00:00+00:00', '2026-11-10T00:00:00+00:00'), (UNTIL, UNTIL)],
+    ids=['start-after-end', 'empty'],
+)
+def test_a_window_whose_start_is_not_before_its_end_is_refused_naming_both_bounds(start, end):
+    message = f'window start {start} is not before its end {end}'
+
+    with pytest.raises(ValueError, match=f'^{re.escape(message)}$'):
+        readout.Window(datetime.fromisoformat(start), datetime.fromisoformat(end))
+
+
+def test_main_names_both_bounds_of_a_since_not_before_its_until(capsys):
+    with pytest.raises(SystemExit):
+        readout.main(
+            ['--salt', 's', '--since', UNTIL, '--until', UNTIL],
+            environ={}, unit_environment=_unit_naming_no_roots,
+        )
+
+    assert f'window start {UNTIL} is not before its end {UNTIL}' in capsys.readouterr().err
 
 
 # --- ledger load -----------------------------------------------------------
@@ -459,22 +490,68 @@ def _rule_line(text):
     return line
 
 
-def test_candidate_key_buckets_by_the_stored_key_and_counts_tasks_without_one(fleet_root):
-    root = fleet_root(
+@pytest.fixture
+def arm_keyed_root(fleet_root):
+    """One stamped task whose live candidate_key has drifted, and three tasks without a stamp."""
+    return fleet_root(
         'proj-a',
         [
-            TaskSpec(1, candidate_key='ck-1'),
-            TaskSpec(2, candidate_key=None),
-            TaskSpec(3, in_tasks_db=False),
+            TaskSpec(1, metadata={'x_routing_exp2_arm_key': 'ak-1'}, candidate_key='ck-drifted'),
+            TaskSpec(2, candidate_key='ck-2'),
+            TaskSpec(3, metadata={'x_routing_exp2_arm_key': 7}),
+            TaskSpec(4, in_tasks_db=False),
         ],
     )
 
-    load = _load([root], key=readout.KeyKind.CANDIDATE_KEY)
+
+def test_exp2_arm_key_buckets_by_the_create_time_stamp_not_the_live_candidate_key_column(
+    arm_keyed_root,
+):
+    assert split_bucket(SALT, 'ck-drifted', 2) != split_bucket(SALT, 'ak-1', 2)
+
+    load = _load([arm_keyed_root], key=readout.KeyKind.EXP2_ARM_KEY)
 
     (record,) = load.records
-    assert (record.task_id, record.key) == ('1', 'ck-1')
-    assert record.bucket == split_bucket(SALT, 'ck-1', 2)
-    assert load.exclusions == {'no candidate_key': 2}
+    assert (record.task_id, record.key) == ('1', 'ak-1')
+    assert record.bucket == split_bucket(SALT, 'ak-1', 2)
+    assert load.exclusions == {'no x_routing_exp2_arm_key': 3}
+
+
+def test_main_under_the_exp2_arm_key_names_the_key_and_its_exclusions(arm_keyed_root, capsys):
+    assert _run_main([arm_keyed_root], '--key', 'x_routing_exp2_arm_key') == readout.EXIT_OK
+
+    rule = _rule_line(capsys.readouterr().out)
+    assert 'key x_routing_exp2_arm_key' in rule
+    assert 'excluded 3 no x_routing_exp2_arm_key' in rule
+
+
+def test_the_arm_key_producer_is_counted_under_the_task_id_key(arm_keyed_root, capsys):
+    load = _load([arm_keyed_root])
+
+    assert _by_task(load)['1'].exp2_arm_key == 'ak-1'
+    assert load.evidence.arm_keyed_tasks == 1
+
+    assert _run_main([arm_keyed_root]) == readout.EXIT_OK
+    assert 'tasks carrying x_routing_exp2_arm_key: 1' in _producers_line(capsys.readouterr().out)
+
+
+def test_exp2_arm_key_with_no_stamped_task_in_the_window_is_unproven_and_prints_no_table(
+    fleet_root, capsys,
+):
+    root = fleet_root('proj-a', [TaskSpec(1), TaskSpec(2, candidate_key='ck-2')])
+
+    assert _run_main([root], '--key', 'x_routing_exp2_arm_key') == readout.EXIT_UNPROVEN
+
+    out, err = capsys.readouterr()
+    assert 'x_routing_exp2_arm_key' in err
+    assert 'no producer row' in err
+    assert 'tasks carrying x_routing_exp2_arm_key: no producer row in window' in (
+        _producers_line(out)
+    )
+    assert not any('mean0' in line for line in out.splitlines())
+
+    assert _run_main([root]) == readout.EXIT_OK
+    assert any('mean0' in line for line in capsys.readouterr().out.splitlines())
 
 
 def test_records_carry_their_project_so_one_task_id_in_two_projects_is_two_records(
@@ -568,6 +645,27 @@ def test_an_until_with_a_non_utc_offset_reads_the_same_window_as_its_utc_spellin
     assert _out('2026-11-20T02:00:00+02:00') == utc
 
 
+def test_since_reads_the_half_open_window_from_since_to_until(fleet_root, capsys):
+    root = fleet_root(
+        'proj-a',
+        [
+            TaskSpec(1, results=(ResultRow('done', _at(5)),)),
+            TaskSpec(2, results=(ResultRow('done', _at(12)),)),
+            TaskSpec(3, results=(ResultRow('done', _at(19)),)),
+        ],
+    )
+
+    def _out(since):
+        argv = ['--roots', str(root), '--salt', SALT, '--since', since, '--until', UNTIL]
+        assert readout.main(argv, environ={}, unit_environment=_unit_must_not_be_read) == 0
+        return capsys.readouterr().out
+
+    utc = _out('2026-11-10T00:00:00+00:00')
+    assert 'window [2026-11-10T00:00:00+00:00, 2026-11-20T00:00:00+00:00)' in _rule_line(utc)
+    assert 'population = the 2 tasks' in _rule_line(utc)
+    assert _out('2026-11-10T02:00:00+02:00') == utc
+
+
 def test_main_over_only_unreadable_roots_exits_nothing_read(unreadable_roots, capsys):
     assert _run_main(unreadable_roots) == readout.EXIT_NOTHING_READ
     assert 'no runs.db was readable' in capsys.readouterr().err
@@ -586,6 +684,7 @@ _BASE_RECORD = readout.TaskRecord(
     large_plan_rule_fired=False,
     complexity=None,
     curator_complexity_hint=None,
+    exp2_arm_key=None,
     final_outcome='done',
     blocked_or_escalated=False,
     max_review_cycles=0,

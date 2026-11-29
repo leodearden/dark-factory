@@ -69,6 +69,8 @@ __all__ = [
     'ReasonCodeClass',
     'build_auto_canonical',
     'evaluate_auto_predicate',
+    'is_incumbent',
+    'shared_category',
 ]
 
 
@@ -380,7 +382,7 @@ def _content(record: object) -> str:
     return content if isinstance(content, str) else ''
 
 
-def _is_incumbent(record: object, topic: str) -> bool:
+def is_incumbent(record: object, topic: str) -> bool:
     """Is *record* the canonical THIS topic already has?
 
     One home for the definition, because three rules turn on it: the incumbent
@@ -415,7 +417,7 @@ def _member_categories(
         record = members.get(member_id)
         if record is None or isinstance(record, _Unreadable):
             continue
-        if _is_incumbent(record, proposal.topic):
+        if is_incumbent(record, proposal.topic):
             continue
         category = _metadata(record).get('category')
         if isinstance(category, str):
@@ -440,6 +442,14 @@ def _sole_category(categorised: Sequence[tuple[str, str]]) -> str | None:
     """
     distinct = {category for _, category in categorised}
     return next(iter(distinct)) if len(distinct) == 1 else None
+
+
+def shared_category(
+    proposal: AutoProposal,
+    members: Mapping[str, Mapping[str, Any] | None | _Unreadable],
+) -> str | None:
+    """The one category *proposal*'s readable non-incumbent members share, or ``None``."""
+    return _sole_category(_member_categories(proposal, members))
 
 
 def _slug_jaccard(left: str, right: str) -> float:
@@ -578,7 +588,7 @@ def _member_hazards(
         topic = metadata.get('topic')
         foreign_topic = topic is not None and topic != proposal.topic
 
-        # The conjunct is `not _is_incumbent`, NOT `foreign_topic`: a record
+        # The conjunct is `not is_incumbent`, NOT `foreign_topic`: a record
         # stamped `canonical: True` with NO topic key trips neither, and would
         # otherwise be retained as an ordinary member for the executor to fold
         # or re-stamp. `memory_metadata.validate_memory_metadata` does not
@@ -588,7 +598,7 @@ def _member_hazards(
         # incumbent stays exempt, so this code and the canonical-level codes
         # remain disjoint. `member_different_topic` is an `elif` because this
         # detail already names the foreign topic: one fact, one code.
-        if is_canonical(metadata) and not _is_incumbent(record, proposal.topic):
+        if is_canonical(metadata) and not is_incumbent(record, proposal.topic):
             reasons.append(
                 AutoReason(
                     code=AutoReasonCode.member_already_canonical,
@@ -615,7 +625,7 @@ def _member_hazards(
                 ),
             )
 
-        if not _is_incumbent(record, proposal.topic):
+        if not is_incumbent(record, proposal.topic):
             present = sorted(key for key in CORRECTION_METADATA_KEYS if key in metadata)
             if present:
                 reasons.append(
@@ -708,12 +718,12 @@ def _canonical_hazards(
 
     # ONE home for "who is this topic's incumbent", computed before the count
     # chain because that chain now reads it too. The per-member loop below
-    # iterates this tuple rather than re-deriving `_is_incumbent`, so the three
+    # iterates this tuple rather than re-deriving `is_incumbent`, so the three
     # rules keyed on the incumbent cannot drift apart (SPOT).
     incumbents = tuple(
         member_id
         for member_id in proposal.member_ids
-        if _is_incumbent(members.get(member_id), proposal.topic)
+        if is_incumbent(members.get(member_id), proposal.topic)
     )
 
     if canonical_count is None:
@@ -785,7 +795,7 @@ def _canonical_hazards(
 
     # Only an incumbent of THIS topic contradicts THIS topic's count. A member
     # that is the canonical of a DIFFERENT topic is `member_already_canonical`
-    # (`_member_hazards`), and the two codes stay disjoint — `_is_incumbent`'s
+    # (`_member_hazards`), and the two codes stay disjoint — `is_incumbent`'s
     # docstring draws that same line.
     for member_id in incumbents:
         record = members.get(member_id)
@@ -1020,7 +1030,7 @@ def evaluate_auto_predicate(
     retain_ids: list[str] = []
     stripped_ids: list[str] = []
     for member_id in proposal.member_ids:
-        if _is_incumbent(members.get(member_id), proposal.topic):
+        if is_incumbent(members.get(member_id), proposal.topic):
             stripped_ids.append(member_id)
             reasons.append(
                 AutoReason(

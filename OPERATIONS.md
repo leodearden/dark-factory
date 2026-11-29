@@ -341,6 +341,28 @@ pass as well as on the poll tick.
   unextended before it expires, and how long after a fix task was filed a
   still-red test counts as unlanded.
 
+**A run that hangs.** Every detect and confirm run is bounded by
+`git.offline_lane_run_timeout_secs` (28800, 8 h; hot-reloadable like the knobs
+above, read when each run starts). A run past it has its whole process group
+killed, and so does every other process group still at work under the run's
+working directory: a child that started its own session (as
+`verify-cache-audit`'s per-module pytest runs do) escapes the group kill, so
+the lane finds it by path. A group killed that way gets one WARNING naming
+its processes. The journal then carries one WARNING:
+`offline-lane: <command> <phase> run head=<head> timed out after <N>s; its process group was killed`.
+If a group outlives its SIGKILL, an ERROR names each pgid and its
+`reap_process_groups` outcome, and the WARNING ends `not every process it
+left could be killed` instead. A child that started its own session and works
+outside the run's directory is not found.
+Its run block in `record.json` says `ended_by: timeout`, and the pass outcome
+is unconfirmable with reason `detect_timed_out` or `confirm_timed_out`
+(`orchestrator/src/orchestrator/offline_lane_confirm.py::UnconfirmableReason`),
+so a held hang counts against the command's `::unconfirmable` pseudo-test, never
+against the tests its partial output named. That holds even when the cut-off
+shell exits 0, as one that traps SIGTERM can: the pass reads a cut-off
+detection as red, whatever its exit code. The next command in the pass
+still runs.
+
 **Escalations.** The lane files them as role `orchestrator-offline-lane`,
 level 1, against a per-command sentinel task id `__offline_lane__<command-slug>`
 (look them up with `mcp__escalation__get_task_escalations`). Category
@@ -2152,17 +2174,21 @@ this is the order to run them in. `<host>` is the host's name in the roster.
 1. **Write its roster entry** in `~/.config/orchestrator/verify-hosts.yaml`
    (or the file `ORCH_VERIFY_HOSTS_FILE` names), shaped like
    `config/verify-hosts.example.yaml`. Add the ssh alias first: the scripts
-   reach the host only through it.
+   reach the host only through it. A project's hosts have one home, so before
+   the entry names a project under `projects:`, remove that project's inline
+   `verify_runners` block and any `ORCH_VERIFY_RUNNERS` entry. In the other
+   order every load of its config fails and names both: its orchestrator's
+   start, restart and reload, and the pre-commit hook in each of its
+   checkouts. Removing the inline list first costs at most a restart that
+   verifies locally.
 2. **Provision:** `scripts/deploy/provision_verify_host.sh <host>`. Run it
    with `--dry-run` first to see each step and the parameters it resolved
    without touching the host. A full run ends with the checker and returns
    its exit code.
 3. **Check:** `scripts/deploy/check_verify_host.py <host>` on its own, at any
    later time; `--json` for a record.
-4. **Wire the runner list.** Until task α2 lands, add the host to the
-   project's `verify_runners` block, or to `ORCH_VERIFY_RUNNERS` in the
-   orchestrator unit's environment to keep its name out of a tracked file.
-   Either is restart-tier.
+4. **Restart the project's orchestrator.** The roster entry is its runner
+   list, and the roster is restart-tier.
 5. **Preflight** with `orchestrator verify-host-preflight --runner <host>`
    once task β has landed: it runs the project's full gate on the host
    through the production dispatch path.
@@ -2250,6 +2276,52 @@ shows the reading that triggered it.
 unit: the commit each unit's verify wire path was imported from, read from
 its fleet heartbeat. Units at different commits build different gate
 directories; they never share or overwrite one.
+
+### The remote gate reaper and its `gate_reaper_stale` L1 (task 8520)
+
+The merge lane's reprobe sweep launches
+`orchestrator/src/orchestrator/remote_gate/reap-gates.sh` over ssh on each
+in-pool remote, at most hourly
+(`orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine._reap_idle_gates`);
+a benched host is skipped. No systemd timer or cron runs it on the host, and
+none should be installed: the dispatcher sends the script text inline, and the
+host keeps no copy of it.
+
+The rule: a sha dir idle more than 7 days by mtime, measured to the minute, is
+reaped; every ensure refreshes that mtime. A reaped sha's `.build-<sha>.lock`
+is unlinked with it, under that lock, by the protocol whose one home is the
+`reap-gates.sh` header. `.trash-*` older than a day is removed too. A run that
+completes touches `<gate_checkouts_path>/.last-reap` as its last step. To check
+it on leo-laptop:
+
+```bash
+ssh leo-laptop stat -c %y /home/leo/src/dark-factory-gate/.last-reap
+```
+
+Each launch first reads that stamp in the same ssh round trip
+(`orchestrator/src/orchestrator/remote_gate/reap-stamp.sh`), so each reading
+judges the run the previous launch started
+(`orchestrator/src/orchestrator/merge_lane/gate_reaper_watch.py::GateReaperWatch`).
+After two consecutive launches whose previous run never completed, it files one
+L1: category `gate_reaper_stale`, sentinel `__gate_reaper_stale__<host>`. The
+L1 resolves itself at the next completed run. A reply the host gave but that
+does not parse counts as a launch with no completed run, so a probe that keeps
+failing raises the same L1; its detail carries the parse error and ssh's
+stderr, since ssh exits with the launch's status rather than the probe's. A
+launch that failed to reach the host neither counts nor resets the streak (an
+unreachable host has its own `verify_host_unreachable` alarm), and the first
+reading after an orchestrator restart is not judged. A failure of the
+escalation queue itself is logged and retried at the next launch; it never
+stops another host's reaper launch.
+
+To see why a run fails, run the script in the foreground, from a dark-factory
+checkout, with the `bash -s <` recipe the L1's detail gives:
+
+```bash
+ssh leo-laptop env GATE_ROOT=/home/leo/src/dark-factory-gate bash -s < orchestrator/src/orchestrator/remote_gate/reap-gates.sh
+```
+
+Never delete sha dirs or lock files by hand.
 
 ### Remote task verifies (`verify_task_*`, task 6670)
 
@@ -2604,6 +2676,39 @@ adding to it.
 
 ---
 
+## 5b. Warm-lane script resolution
+
+Each warm-lane wrapper in `GitOps` runs the project's `scripts/<name>` if it
+exists, else dark-factory's `orchestrator/scripts/warm-lane/<name>`. The
+order, and the WARNING when neither exists, are described in
+`orchestrator/scripts/warm-lane/README.md` "Resolution order"; the design is
+PRD `plans/warm-lane-infra-repatriation-prd.md` D3.
+
+`git.warm_lane_df_preferred_scripts` reverses the order per script, so a
+project can run dark-factory's copy without deleting its own. It accepts
+`warm-lane-disk-guard.sh` (both the hard and the soft guard),
+`warm-lane-audit.sh`, `warm-lane-gc.sh`, `warm-lane-degenerate-ref-check.sh`
+and `thin-warm-lane.sh`; any other name fails config load. Default `[]`.
+
+```yaml
+git:
+  warm_lane_df_preferred_scripts: [warm-lane-gc.sh]
+```
+
+- **Confirm it.** Every invocation logs the resolved copy at INFO. Grep the
+  orchestrator journal for `resolved warm-lane-gc.sh -> ... (dark-factory)`.
+  If dark-factory's copy is absent, the project copy runs and the line reads
+  `(project)`.
+- **Revert it.** Delete the line and call `mcp__escalation__reload_config`.
+  The knob is green tier: check that `applied` names
+  `git.warm_lane_df_preferred_scripts`. The next wrapper invocation resolves
+  project-first again; a script already running is unaffected.
+- **The systemd sweep is not governed by this knob.** Repointing reify's
+  `reify-warm-lane-gc.service` at dark-factory's sweep (PRD leaf η) also needs
+  `REIFY_WARM_LANE_GC_SEED_SCRIPT` in the unit's environment.
+
+---
+
 ## 6. Config reload vs restart
 
 `mcp__escalation__reload_config` hot-applies an edited
@@ -2611,6 +2716,46 @@ adding to it.
 process — no restart, no dropped in-flight agents or verify suites. It
 takes no arguments: it always re-reads that process's own
 `ORCH_CONFIG_PATH`, never another project's.
+
+### Is it a key, and which tier?
+
+Before you plan around a config name, ask the schema whether it is a key:
+
+```bash
+uv run --project orchestrator orchestrator describe-config-key <dotted.path>
+```
+
+`<dotted.path>` is the key's YAML path, e.g. `git.spare_warm_lanes`. Matching
+is exact, as YAML loading is: `case_sensitive=False` applies only to `ORCH_*`
+env overrides. So a spelling that differs only in case is not a key (a YAML
+file that sets it has it ignored, or rejected in an `extra='forbid'` section),
+and the output names the declared spelling. The command reads the
+`OrchestratorConfig` schema and no config file, so it gives the same answer
+from any project's session. It exits
+**0** for a key or section and prints the type, accepted values, a deprecation
+flag, the description, and the reload tier: `green`, `restart`, or `mixed` for
+a section whose keys differ (describe a child key for its own tier). The tier
+comes from `orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS`, the
+allowlist `reload_config` applies. It exits **1** when the path is not a key,
+and says what a config file setting it would get: silently ignored, rejected
+by validation (sections declared `extra='forbid'`, such as `verify_cache`), or
+data inside a field's value (e.g. `verify_env.FOO`). Up to four hints follow:
+
+- **keys are case-sensitive; declared as** — the name differs from a declared
+  path only in case, e.g. `VERIFY_HOST_POLICY` → `verify_host_policy`.
+- **accepted as a VALUE of** — the name is one of a field's allowed values.
+  Worked example (task 5973, refiling reify #7931): a session planned around
+  a `prefer_local` key that does not exist. `prefer_local` is a value of
+  `verify_host_policy`, and the lookup says so.
+- **a key of that name exists at** — the same leaf name under another parent,
+  as with the 2026-07-22 top-level `spare_warm_lanes`, whose home is
+  `git.spare_warm_lanes`.
+- **nearest existing key** — the longest prefix that resolves, for a typo under
+  a real section (`git.bogus` → `git`).
+
+`check-config` ([§6a](#6a-unknown-config-key-census)) lints a whole file
+after it is written. `describe-config-key` answers for one name before you
+write it.
 
 **Green tier (hot-reloadable):**
 
@@ -2664,6 +2809,9 @@ takes no arguments: it always re-reads that process's own
 - `git.merge_park_lock_grace_seconds` (the `advance_main` index-lock
   stand-off budget — re-read per advance, see
   [§"Merge-halt semantics"](#merge-halt-semantics-wip_conflict--unmerged_state))
+- `git.warm_lane_df_preferred_scripts` (warm-lane scripts that resolve
+  dark-factory's copy first — read per wrapper invocation, see
+  [§5b](#5b-warm-lane-script-resolution))
 - The `git.offline_lane_*` leaf tunables
 - `config_key_census.*` (the unknown-key census escape hatch — see
   [§6a](#6a-unknown-config-key-census); green-tier on purpose, so a
@@ -4769,6 +4917,7 @@ critical path — so a cold cache degrades to the previous behaviour exactly.
 | `git commit` finishing a merge (one stopped on another file) is refused by the ratchet commit gate for a baseline raise over its 3-way bound, and `--write-baseline --authorize-raise` then prints `no measure rose; nothing recorded` | The staged baseline holds more than merging both parents can (`scripts/merge_lane_ratchet.py::_both_moved_bound`; two raises of one measure compose, so the ratchet-baseline merge driver's own `ours + theirs - base` passes), and the excess is the merge's own raise; but the file on disk already holds that value, so the write gate sees nothing rising | `git checkout HEAD -- orchestrator/tests/merge_lane_ratchet_baseline.json` (ours; `--ours` does nothing once the driver resolved the file), then `python scripts/merge_lane_metrics.py --write-baseline orchestrator/tests/merge_lane_ratchet_baseline.json --authorize-raise <task-id> --reason "<why>"`: it measures from ours, records the merge's own entry file, and the commit passes. The gate's refusal prints the same recipe |
 | `scripts/setup-host.sh` §11 prints a `Network exposure:` FAIL, or `python3 scripts/check_network_exposure.py` exits 1 | Read the kind on each tagged line. `[exposed]`: a listener is bound to a wildcard address. That is `fused-memory.socket`'s `ListenStream` (`scripts/fused-memory.socket.template`), fused-memory's `server.host`, which binds `:8003` itself (`fused-memory/config/config.yaml`), or a compose `ports` entry without a `127.0.0.1:` prefix (`fused-memory/docker/docker-compose.yml`). `[not-listening]`: the named owner is down, or bound somewhere other than `127.0.0.1`. `[timed-out]`: an off-loopback connect was neither accepted nor refused, typically because a DROP rule hides whatever listens there; a timeout counts as a failure. `[unverified]`: an off-loopback connect failed with the errno the line names, so that address was not checked. `[source-error]`: `systemctl`, `ip` or the `docker container ls` query could not be read, usually because there is no user bus for `systemctl --user`, no `ip` binary, or no reachable docker daemon; every port it could still find was probed, and when the docker query failed, the port it asked about stays a `[not-listening]` failure. `[no-container]` is informational and never the cause of exit 1: an optional compose service has no container on this host, so nothing is expected on its port yet ([§8 Network exposure check](#network-exposure-check)) | Bind the named owner to `127.0.0.1` in its committed home and restart it. A socket's `ListenStream` change needs the stop-then-start in [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts); for fused-memory that is `scripts/restart-fused-memory.sh --rebind-socket`. `plans/mcp-network-exposure-prd.md` tracks the loopback flip of today's known wildcard binds. Start a not-listening owner. For an unverified address, read the errno (a link going down, say) and rerun once the link has settled. For a source error, run the check as the login user with `XDG_RUNTIME_DIR` set; for the docker query, also check that this user can run `docker ps`. How to run the check: [§8 Network exposure check](#network-exposure-check) |
 | A `recon_missing_index` escalation appears on the reconciliation queue (port 8103, `task_id` `graph:<group_id>`) | A registered graph lacks indices in the expected set, typically because a provisioning statement failed or the graph was born after the last restart and its first-write provisioning did not complete. `index_health.missing` names the specs | Read the `Index provisioning statement failed on graph` (or `did not complete`) journal line for that graph in `journalctl --user -u fused-memory`, fix what it names, then restart fused-memory (`scripts/restart-fused-memory.sh`, with operator sign-off): startup provisioning creates only what is missing. That restart is how the escalation's `ensure_indices(group_id=...)` suggestion is carried out, since no tool exposes it. The next reconciliation cycle re-checks it. See [§8 FalkorDB index provisioning](#falkordb-index-provisioning-expected-set-drift-the-bm25-canary-the-composite-trap) |
+| A `recon_cycle_stalled` escalation appears on the reconciliation queue (port 8103, `task_id` `recon-<run8>`) | A reconciliation full cycle stopped advancing (no stage transition and no stage-CLI transcript write for longer than `reconciliation.cycle_progress_stall_threshold_seconds`) while `/alive` and `/health` stay green: a half-wedge. The detail names `project_id`, `run_id`, `stage`, `stage_run_id` and `last_progress_at` | First record whether the run is still in flight: from the checkout root, `curl -s --max-time 5 http://127.0.0.1:8002/health | python3 scripts/recon_busy_check.py` prints `busy` with one `recon_busy_cycle` line per run, or `idle`. Then read the journal (`journalctl --user -u fused-memory`) around `last_progress_at` for that `run_id`. A `cycle_progress_alarm: a check is still running` WARNING there means the alarm's own worker thread is blocked on transcript or queue I/O. No tool on this host shows the stuck coroutine's await chain: `py-spy dump --pid <pid>` shows thread stacks only, which helps when a worker thread is blocked, not when a coroutine awaits forever. Do not send SIGUSR1 for a stack dump: in fused-memory it starts a harness drain (`fused-memory/src/fused_memory/server/main.py::_register_drain_signal_handler`), which changes the state you are diagnosing. Do not restart without a diagnosis: a restart destroys the in-flight cycle and the evidence. The alarm never resolves its own record; `/recon-escalation-watcher` closes it once the run has advanced or ended. See `fused-memory/src/fused_memory/reconciliation/cycle_progress_alarm.py::CycleProgressAlarm` |
 | A `durable_write_dead_letter` escalation appears (`esc-durable-write-dead-letter-N`, agent_role `fused-memory/dead-letter-guard`) | A durably-queued memory write exhausted its attempts and was **permanently abandoned** — `add_episode`, `add_memory`'s Graphiti leg, or a derived `mem0_classify_and_add` fact. The caller was already told it succeeded: the record's `reported_to_caller=` line says exactly what it was told (`add_episode` returned `status='queued'`; `add_memory` returned `stores_queued` containing graphiti), or says plainly that no synchronous claim was made — an `add_memory_graphiti` death carrying that neutral line came from `replay_from_store`, the operation's second producer, which has no caller and mints no `write_op_id`, so there is nobody to warn. One record folds every death sharing `(project_id, operation, error class)` — deliberately keyed on the error CLASS, not its message, because the esc-3561-3 errors carried a different uuid per write — so `dedupe_count` is the VOLUME, not the record count: 28 lost writes page once | Read **`post_execute` first**; it decides the remedy and the two are opposites. `True` means the backend write LANDED and only the post-write callback kept failing (`durable_queue.py::POST_EXECUTE_DEAD_PREFIX`), so a blind replay **duplicates** it — check `backend_ops` joined on `write_op_id`, never on `backend_ops.operation`, which is the literal `'add_episode'` for both the add_episode and add_memory_graphiti paths, before acting. `False` means the write never landed: `replay_dead_letters` is the safe default once the cause is fixed, `delete_dead_letters` only when the item is known unrecoverable. The escalation is self-sufficient for triage by design — corroborating PULL surfaces exist but are not substitutes: `dead_by_operation` on `get_queue_stats` / `memory_service.py::MemoryService.get_status`, and `reconciliation/queue_health.py::summarize_graphiti_queue_health`'s aggregate `dead_count`, both read the LIVE `write_queue` table and go to zero once `delete_dead_letters` sweeps the rows (that sweep had already erased 26 of the 28 rows in esc-3561-3). `dead_by_operation` is also GROUP-scoped, so a `project_id`-scoped call covers that project's Graphiti group only: a dead `mem0_classify_and_add` for the same project appears under group `mem0_<project_id>` or in the unscoped call, and `{}` from the scoped probe does not contradict the alarm. Anyone holding a `write_op_id` can read the durable per-write record via `write_journal.py::WriteJournal.get_write_op` (`terminal_status`/`terminal_error`, task 3582) |
 | A reviewer verdict carried `note_dispositions` that were not applied: the info note is still pending after the review, or was later closed by the router or promoted instead of carrying the reviewer's class | One of four mechanisms. (i) The workflow rejected the entry: `orchestrator/src/orchestrator/escalation_router.py::reviewer_note_refusal` admits only a pending, router-owned info L0 of the reviewed task that is agent-filed, not mechanical, and not already held on a curator ticket, so an unknown id, another task's record, a non-info or eval-lane record, a harness or mechanical notice, or a router-disabled config is refused; a refusal logs the WARNING `info-l0-router: rejected the reviewer disposition` with the reason and emits `info_l0_dispositioned` with class `rejected_disposition`. (ii) `work` never closes a note, by design: it stamps the reviewer mark (triaged_by `reviewer-comprehensive/workflow`) and the exit router converts the note. (iii) The verdict was lost or errored, so nothing was applied: `TaskWorkflow._salvageable_verdict_payload` drops a malformed payload whole, and an ERROR verdict carries no dispositions (`orchestrator/src/orchestrator/review_payload.py::normalize_review`). (iv) Applying raised, which logs an exception and emits class `router-error` | Read the task's `info_l0_dispositioned` events (`class`, `reason`) and the journal WARNING to see which case applied. Nothing needs repairing, and a pending note must not be hand-closed: the exit finalizer, or the orphan reaper or startup amnesty, routes it, which is the designed backstop (`plans/info-l0-disposition-router-prd.md` boundary row 17). A `convert_to_task` L1 under `harness-info-l0-router` with reason `router_error` means the router already dismissed the note (`orchestrator/src/orchestrator/escalation_router.py::_promote` dismisses before it files the L1), so act on that L1, not the note. If the journal shows the ERROR `could not file its fallback L1`, the note is dismissed and its text survives only in that log line. A recurring (i) for the reviewer's own notes points at a briefing/eligibility mismatch; file it against `reviewer_notes` / `reviewer_note_refusal` |
 | A `legibility census commit did not land`, `legibility census refused by its landing gate` or `legibility trickle codebook commit failed` escalation, or one that repeats nightly | The target's pre-commit hook or the census landing gate refused a machine-written legibility write, which was quarantined and rolled back | [§12 Unlanded legibility writes and the quarantine](#unlanded-legibility-writes-and-the-quarantine) |
@@ -6791,12 +6940,49 @@ an off-cadence run would spend a Fable budget nobody scheduled.
 scripts/install-return-brief-timer.sh
 ```
 
-**Adding a project.** The brief scans every project root that
-`_task_db_scan.discover_project_roots` returns, plus every queue the decision
-registry has recorded. For a project the registry has never seen (e.g.
-know-live), set `DASHBOARD_KNOWN_PROJECT_ROOTS` (comma-separated) in the
-unit's environment. It replaces the default root rather than adding to it,
-so list dark-factory too.
+**Which projects sections 2–5 list.** Every measured project that is active.
+A project is active when its orchestrator unit is running, or when anything
+landed or was escalated in the window. The render finds a root's unit from
+the unit files in `--units-dir` (default `~/.config/systemd/user`, read
+through `scripts/orchestrator_projects.py`) and reads its state with
+`systemctl --user show`. A signal the render cannot read keeps the project
+listed, so an unreadable store never hides one. A paused project keeps its
+rows, each flagged `scheduler paused: <reason>` from its runs.db
+`scheduler_state`. One line closing the page, `Inactive projects (not in
+sections 2–5): ...`, names every other project with its root and reason.
+Section 3, "Landed", counts landings on main per
+`shared/src/shared/quality_series/landings.py::landings` (merge commits and
+fast-forwards, each train member counted), not orchestrator runs that
+finished done. Beside that count it states the unit's state and the window's
+new escalations. So the render runs one `git rev-list` per measured root and
+one `systemctl --user show` per orchestrator unit naming one. It makes no
+network call.
+
+**The preparer trial line.** The header carries one trial line per measured
+project, of the form `<project>: 14-day agreement a/b (r%) over n=N prepared
+(...); lifetime agreement ...; resolution_turns ... in the window`.
+Agreement counts Leo choosing the prepared recommendation, read from the
+`x_prepared` and `x_agreed` markers (`skills/escalation-watcher/SKILL.md`,
+"Sitting markers"). The 14-day figure covers records resolved in the
+trailing 14 days, whatever `--window-days` is
+(`scripts/sitting/fleet_state.py::TRIAL_WINDOW_DAYS`). Lifetime covers every
+resolved record the project's queues still hold, in the root tier and the
+archive. It therefore reaches back only as far as
+`escalation/src/escalation/archive.py::prune_archive` keeps archive subdirs.
+`resolution_turns` stays on the page window. The trial's exit criterion reads
+its agreement from this line (`skills/escalation-watcher/SKILL.md`, "Trial
+and kill criteria").
+
+**Adding a project.** The brief measures every project root that holds a
+queue the night scanned: each configured root's own queues, plus every queue
+the decision registry has recorded. So a project appears once the registry
+has seen it. The configured list is what
+`_task_db_scan.discover_project_roots` returns. Set
+`DASHBOARD_KNOWN_PROJECT_ROOTS` (comma-separated) in the unit's environment
+only for a project the registry has never seen and whose root holds no
+queue. The header names those roots on its `configured roots holding no
+scanned queue` line. The variable replaces the default root rather than
+adding to it, so list dark-factory too.
 
 **The apply half is agent work, not timer work.** Leo's answers are applied
 by a watcher session, following `skills/escalation-watcher/SKILL.md`,

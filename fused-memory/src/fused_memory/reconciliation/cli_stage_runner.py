@@ -7,6 +7,7 @@ import logging
 import shutil
 import time
 from dataclasses import InitVar, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
@@ -725,6 +726,33 @@ def run_config_dir_path(data_dir: Path, run_id: str) -> Path:
     created — would resurrect the very directory it is acting on.
     """
     return recon_config_base_dir(data_dir) / f'{CONFIG_DIR_PREFIX}{run_id}'
+
+
+def newest_transcript_write(data_dir: Path, run_id: str) -> datetime | None:
+    """Newest session-transcript write under *run_id*'s per-run config dir.
+
+    The max mtime of ``projects/**/*.jsonl`` under ``run_config_dir_path``,
+    as a UTC datetime, or ``None`` when there is none. Derives the path
+    without constructing a ``TaskConfigDir`` (which would mkdir), and never
+    raises: an ``OSError`` mid-walk, such as a transcript archived away
+    between the glob and its stat, is logged at DEBUG and skipped.
+
+    Blocking filesystem I/O: coroutine callers run it under
+    ``asyncio.to_thread``.
+    """
+    newest: float | None = None
+    try:
+        for path in run_config_dir_path(data_dir, run_id).glob('projects/**/*.jsonl'):
+            try:
+                mtime = path.stat().st_mtime
+            except OSError as exc:
+                logger.debug('transcript stat skipped for %s: %s', path, exc)
+                continue
+            newest = mtime if newest is None else max(newest, mtime)
+    except OSError as exc:
+        logger.debug('transcript walk failed for run %s: %s', run_id, exc)
+        return None
+    return None if newest is None else datetime.fromtimestamp(newest, UTC)
 
 
 def recon_transcript_archive_key(run_id: str) -> str:

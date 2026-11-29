@@ -1,5 +1,6 @@
-"""The INV-3 dead-base ledger: merge commits that will never reach main, what killed
-each, and where a verdict built on one was voided.
+"""The INV-3 dead-base ledger: merge commits that break a chain built on them, because
+their content will never reach main as built, what killed each, and where a verdict
+built on one was voided.
 
 Rationale: ``plans/merge-verdict-integrity-prd.md`` §1 INV-3 for the ledger,
 ``plans/merge-lane-policy-prd.md`` D10 for the killer provenance.
@@ -59,11 +60,12 @@ class DeadBaseKiller:
 
 
 class DeadBaseLedger:
-    """A bounded FIFO of dead commits, each mapped to its first killer.
+    """A bounded FIFO of dead commits, each mapped to its first killer, and of the dead commits since released.
 
-    Past *cap* the oldest commit is evicted. A re-record of a present commit
-    keeps its first killer and its FIFO position: first death is the
-    provenance. Blank SHAs are ignored and every SHA is whitespace-stripped.
+    Past *cap* the oldest commit of each is evicted. A re-record of a present
+    commit keeps its first killer and its FIFO position: first death is the
+    provenance, and a release keeps it too. Blank SHAs are ignored and every
+    SHA is whitespace-stripped.
     """
 
     def __init__(self, *, cap: int) -> None:
@@ -71,17 +73,39 @@ class DeadBaseLedger:
             raise ValueError(f'DeadBaseLedger cap must be >= 1, got cap={cap}')
         self._cap = cap
         self._killers: dict[str, DeadBaseKiller] = {}
+        self._released: dict[str, DeadBaseKiller] = {}
 
     def record(self, sha: str, killer: DeadBaseKiller) -> None:
         key = sha.strip()
         if not key or key in self._killers:
             return
-        self._killers[key] = killer
-        while len(self._killers) > self._cap:
-            del self._killers[next(iter(self._killers))]
+        _put_bounded(self._killers, key, killer, self._cap)
+
+    def release_landed_modulo_docs(self, *shas: str) -> None:
+        """Release each dead commit of *shas*: its content landed on main through a rebase that differs only by a docs-class main delta.
+
+        A PASS built on such a commit stays adoptable (task 6661): the
+        successor's own CAS rebase re-gates that docs-class delta. Nothing
+        re-checks a FAIL, which the delta may have cured, so a released commit
+        stays known (:meth:`landed_modulo_docs`) and a red built on it is still
+        voided. Blank, unknown and already-released SHAs are no-ops, and every
+        SHA is stripped.
+        """
+        for sha in shas:
+            key = sha.strip()
+            killer = self._killers.pop(key, None)
+            if killer is not None:
+                _put_bounded(self._released, key, killer, self._cap)
+
+    def landed_modulo_docs(self, sha: str) -> bool:
+        """Whether *sha* was released by :meth:`release_landed_modulo_docs` and is not dead again."""
+        key = sha.strip()
+        return key in self._released and key not in self._killers
 
     def killer_of(self, sha: str) -> DeadBaseKiller | None:
-        return self._killers.get(sha.strip())
+        """The first killer of *sha*, dead or released; None when the ledger has never held it or evicted it."""
+        key = sha.strip()
+        return self._killers.get(key, self._released.get(key))
 
     def __contains__(self, sha: object) -> bool:
         return isinstance(sha, str) and sha.strip() in self._killers
@@ -94,3 +118,10 @@ class DeadBaseLedger:
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._killers)
+
+
+def _put_bounded(entries: dict[str, DeadBaseKiller], key: str, killer: DeadBaseKiller, cap: int) -> None:
+    """Add *key* to the FIFO *entries*, evicting the oldest past *cap*."""
+    entries[key] = killer
+    while len(entries) > cap:
+        del entries[next(iter(entries))]

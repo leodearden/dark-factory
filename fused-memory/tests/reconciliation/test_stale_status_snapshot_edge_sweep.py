@@ -44,7 +44,7 @@ from fused_memory.backends.graphiti_client import (
     INCOMPLETE_STRUCTURAL_KINDS,
     IncompleteEnumerationError,
 )
-from fused_memory.reconciliation import task_filter
+from fused_memory.reconciliation import recon_prose_grammar
 from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
     _MAX_SUPERSEDE_WRITES_PER_CYCLE,
     STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY,
@@ -164,17 +164,17 @@ class TestBuildSupersedeFact:
         """
         out = build_supersede_fact(2848, status, datetime(2026, 8, 21, tzinfo=UTC))
 
-        assert not task_filter.is_mixed_temporal_framing(out), (
+        assert not recon_prose_grammar.is_mixed_temporal_framing(out), (
             f'{out!r} co-mentions a prior-state and a resulting-state marker'
         )
-        assert task_filter.find_conflicting_task_status_ids(out) == set(), (
+        assert recon_prose_grammar.find_conflicting_task_status_ids(out) == set(), (
             f'{out!r} frames a task as both non-terminal and terminal'
         )
-        assert not task_filter.frames_live_task_status_as_current_fact(out), (
+        assert not recon_prose_grammar.frames_live_task_status_as_current_fact(out), (
             f'{out!r} frames a live task-table field as a standing fact rather than a '
             f'timestamped point-in-time check'
         )
-        assert not task_filter.is_count_snapshot(out), (
+        assert not recon_prose_grammar.is_count_snapshot(out), (
             f'{out!r} reads as a count snapshot'
         )
 
@@ -199,7 +199,7 @@ class TestBuildSupersedeFact:
         forbidden = 'Task 2848 was blocked and is now pending'
 
         assert extract_snapshot_edge_task_ids(forbidden) == {2848}
-        assert task_filter.is_mixed_temporal_framing(forbidden)
+        assert recon_prose_grammar.is_mixed_temporal_framing(forbidden)
 
     def test_prior_state_negation_is_extractor_safe_but_still_not_the_template(self):
         """'Task 2848 is no longer blocked' passes every EXECUTABLE check and is
@@ -232,10 +232,10 @@ class TestBuildSupersedeFact:
         # assertions are the point of the test: they pin that the prior-state
         # prohibition has no executable backing, so a future author does not
         # go looking for the guard that supposedly caught it.
-        assert not task_filter.is_mixed_temporal_framing(prior_state)
-        assert task_filter.find_conflicting_task_status_ids(prior_state) == set()
-        assert not task_filter.frames_live_task_status_as_current_fact(prior_state)
-        assert not task_filter.is_count_snapshot(prior_state)
+        assert not recon_prose_grammar.is_mixed_temporal_framing(prior_state)
+        assert recon_prose_grammar.find_conflicting_task_status_ids(prior_state) == set()
+        assert not recon_prose_grammar.frames_live_task_status_as_current_fact(prior_state)
+        assert not recon_prose_grammar.is_count_snapshot(prior_state)
 
 # --------------------------------------------------------------------------- #
 # flatten_dedup_edges

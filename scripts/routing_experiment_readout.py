@@ -4,19 +4,28 @@
 Contract: plans/routing-experiment-substrate-prd.md §"The readout (β)". Strictly
 read-only: every store is opened with a ``mode=ro`` URI.
 
-Exit codes:
+Exit codes of the metric readout (and of --aa):
   0  report printed
   1  --aa: a headline metric's |observed arm difference| exceeds its null p99
   2  usage error (argparse)
   3  nothing was read: no root resolved, or no root's runs.db was readable
   4  unproven: an --expect-rule id is absent from the window, --subset has no
-     plan-shape producer row, or an --aa headline metric has too few eligible
-     tasks in an arm
+     plan-shape producer row, --key x_routing_exp2_arm_key finds no stamped
+     task, or an --aa headline metric has too few eligible tasks in an arm
+
+--throughput is a separate mode with its own options (``--throughput --help``):
+landed-per-dollar by arm over a first-dispatch cohort, computed by
+routing_throughput.py. It prints three ruled tables and ends with one JSON
+line. Its exit codes:
+  0  report printed
+  2  usage error (argparse)
+  3  COMPLIANCE FAILURE: a treated task was dispatched at the control effort
+  4  unproven: no routing_decision carries --rule-prefix, so since is unknown
+  5  a runs.db, its landing datum or main's git history could not be read
 """
 from __future__ import annotations
 
 import argparse
-import itertools
 import json
 import math
 import os
@@ -38,16 +47,35 @@ from typing import Protocol, TypeVar
 
 import _checkout as _checkout
 from _task_db_scan import UNREADABLE_STORE_ERRORS, decode_metadata
-from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, known_project_roots, runs_db, tasks_db
+from routing_throughput import (
+    BLOCKED_OUTCOMES,
+    ThroughputOptions,
+    ThroughputUnavailable,
+    Unavailable,
+    summary_record,
+    throughput_report,
+)
+from routing_throughput import render_text as render_throughput_text
+from shared.project_layout import (
+    KNOWN_PROJECT_ROOTS_ENV,
+    default_project_root,
+    known_project_roots,
+    runs_db,
+    tasks_db,
+)
+from shared.routing_exp2_metadata import ARM_KEY_METADATA_KEY, COMPLEXITY_HINT_METADATA_KEY
 from shared.routing_split import split_bucket
 from shared.sqlite_readonly import connect_readonly
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
+from split_resampling import null_cuts, permuted_arms
 from systemd_unit_environment import SystemdUnanswered, UnitNotLoaded, inspect_unit
 
 EXIT_OK = 0  # report printed
 EXIT_AA_SKEWED = 1  # --aa: a headline metric's |diff| exceeds its null p99
 EXIT_NOTHING_READ = 3  # no root resolved, or no runs.db readable
 EXIT_UNPROVEN = 4  # a producer or eligibility precondition of the claim is unmet
+EXIT_COMPLIANCE_FAILURE = 3  # --throughput: a treated task dispatched at the control effort
+EXIT_UNREADABLE = 5  # --throughput: a runs.db, landing datum or git history unreadable
 
 DEFAULT_SEED = 20261103  # seat N's prototype seed
 DEFAULT_RESAMPLES = 4000  # the PRD's A/A null size
@@ -88,7 +116,7 @@ class KeyKind(Enum):
     """The stable key a task's arm is computed from."""
 
     TASK_ID = 'task_id'
-    CANDIDATE_KEY = 'candidate_key'
+    EXP2_ARM_KEY = ARM_KEY_METADATA_KEY
 
 
 class Subset(Enum):
@@ -102,6 +130,12 @@ class Window:
 
     start: datetime
     end: datetime
+
+    def __post_init__(self) -> None:
+        if not self.start < self.end:
+            raise ValueError(
+                f'window start {self.start.isoformat()} is not before its end {self.end.isoformat()}'
+            )
 
     @classmethod
     def trailing(cls, end: datetime, days: int) -> Window:
@@ -166,10 +200,8 @@ def read_fused_memory_unit_environment() -> UnitRead:
 # plus experiment 1's large-plan-modules-4 (plans/routing-experiment-substrate-prd.md
 # §"Experiment 1"). Matched by membership, never by prefix.
 LARGE_PLAN_RULE_IDS = frozenset({'large-plan-steps', 'large-plan-modules', 'large-plan-modules-4'})
-BLOCKED_OUTCOMES = frozenset({'blocked', 'escalated'})
 LANDED_OUTCOME = 'done'
 IMPLEMENTER_ROLE = 'implementer'
-CURATOR_HINT_KEY = 'x_curator_complexity_hint'
 _MS_PER_MINUTE = 60_000
 
 _ROUTING_DECISION = 'routing_decision'
@@ -177,8 +209,6 @@ _WORKFLOW_VERIFY = 'workflow_verify'
 _MERGE_VERIFY = 'merge_verify'
 _REVIEW_COMPLETED = 'review_completed'
 _READ_EVENT_TYPES = (_ROUTING_DECISION, _WORKFLOW_VERIFY, _MERGE_VERIFY, _REVIEW_COMPLETED)
-
-NO_CANDIDATE_KEY = 'no candidate_key'
 
 
 @dataclass(frozen=True)
@@ -195,6 +225,7 @@ class TaskRecord:
     large_plan_rule_fired: bool
     complexity: str | None
     curator_complexity_hint: str | None
+    exp2_arm_key: str | None
     final_outcome: str
     blocked_or_escalated: bool
     max_review_cycles: int
@@ -212,6 +243,7 @@ class ProducerEvidence:
     rule_id_counts: dict[str, int] = field(default_factory=dict)
     plan_shape_decisions: int = 0
     hinted_tasks: int = 0
+    arm_keyed_tasks: int = 0
     unmeasured_verify_rows: int = 0
 
     @classmethod
@@ -224,6 +256,7 @@ class ProducerEvidence:
             dict(sorted(rule_ids.items())),
             sum(part.plan_shape_decisions for part in parts),
             sum(part.hinted_tasks for part in parts),
+            sum(part.arm_keyed_tasks for part in parts),
             sum(part.unmeasured_verify_rows for part in parts),
         )
 
@@ -282,15 +315,6 @@ class _Event:
     event_type: str
     role: str | None
     data: dict
-
-
-@dataclass(frozen=True)
-class _TaskRow:
-    metadata: dict
-    candidate_key: str | None
-
-
-_NO_TASK_ROW = _TaskRow({}, None)
 
 
 @dataclass(frozen=True)
@@ -354,13 +378,10 @@ def _events(conn: sqlite3.Connection, window: Window) -> dict[str, list[_Event]]
     return events
 
 
-def _task_rows(path: Path) -> dict[str, _TaskRow]:
+def _task_metadata(path: Path) -> dict[str, dict]:
     with closing(connect_ro(path)) as conn:
-        rows = conn.execute("SELECT id, metadata, candidate_key FROM tasks WHERE tag = 'master'")
-        return {
-            str(task_id): _TaskRow(decode_metadata(metadata), candidate_key)
-            for task_id, metadata, candidate_key in rows
-        }
+        rows = conn.execute("SELECT id, metadata FROM tasks WHERE tag = 'master'")
+        return {str(task_id): decode_metadata(metadata) for task_id, metadata in rows}
 
 
 def _store_problem(store: str, exc: Exception) -> str:
@@ -414,8 +435,14 @@ def _plan_shape(decisions: Sequence[_Event]) -> tuple[int | None, int | None]:
     return None, None
 
 
+def _exp2_arm_key(metadata: Mapping[str, object]) -> str | None:
+    """The create-time candidate_key the curator stamped: experiment 2's arm was drawn from it."""
+    return _text(metadata.get(ARM_KEY_METADATA_KEY))
+
+
 def _record(
-    project: str, task_id: str, key: str, bucket: int, ledger: _TaskLedger, task_row: _TaskRow,
+    project: str, task_id: str, key: str, bucket: int, ledger: _TaskLedger,
+    metadata: Mapping[str, object],
 ) -> TaskRecord:
     decisions = ledger.decisions()
     plan_steps, plan_modules = _plan_shape(decisions)
@@ -433,8 +460,9 @@ def _record(
         large_plan_rule_fired=any(
             _text(decision.data.get('rule_id')) in LARGE_PLAN_RULE_IDS for decision in decisions
         ),
-        complexity=_text(task_row.metadata.get('complexity')),
-        curator_complexity_hint=_text(task_row.metadata.get(CURATOR_HINT_KEY)),
+        complexity=_text(metadata.get('complexity')),
+        curator_complexity_hint=_text(metadata.get(COMPLEXITY_HINT_METADATA_KEY)),
+        exp2_arm_key=_exp2_arm_key(metadata),
         final_outcome=ledger.results[-1].outcome,
         blocked_or_escalated=any(result.outcome in BLOCKED_OUTCOMES for result in ledger.results),
         max_review_cycles=max(result.review_cycles for result in ledger.results),
@@ -465,6 +493,7 @@ def _evidence(
         rule_id_counts=dict(sorted(rule_ids.items())),
         plan_shape_decisions=sum(1 for decision in decisions if _carries_plan_shape(decision)),
         hinted_tasks=sum(1 for record in records if record.curator_complexity_hint is not None),
+        arm_keyed_tasks=sum(1 for record in records if record.exp2_arm_key is not None),
         unmeasured_verify_rows=sum(
             1 for event in every_event
             if event.event_type == _WORKFLOW_VERIFY and _measured_nothing(event.data, 'duration_ms')
@@ -472,9 +501,9 @@ def _evidence(
     )
 
 
-def _read_task_rows(root: Path) -> tuple[dict[str, _TaskRow], str | None]:
+def _read_task_metadata(root: Path) -> tuple[dict[str, dict], str | None]:
     try:
-        return _task_rows(tasks_db(root)), None
+        return _task_metadata(tasks_db(root)), None
     except UNREADABLE_STORE_ERRORS as exc:
         return {}, _store_problem('tasks.db', exc)
 
@@ -496,16 +525,21 @@ def _read_runs_db(
     return ledgers, events
 
 
-def _split_key(task_id: str, task_row: _TaskRow, kind: KeyKind) -> str | None:
+def _split_key(task_id: str, metadata: Mapping[str, object], kind: KeyKind) -> str | None:
+    """The key *kind* names, never the live tasks.candidate_key column, which drifts.
+
+    fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.update_task
+    recomputes that column from the current title and metadata.files on every write.
+    """
     if kind is KeyKind.TASK_ID:
         return task_id
-    return task_row.candidate_key
+    return _exp2_arm_key(metadata)
 
 
 def _keyed_records(
     project: str,
     ledgers: Mapping[str, _TaskLedger],
-    task_rows: Mapping[str, _TaskRow],
+    task_metadata: Mapping[str, Mapping[str, object]],
     salt: str,
     buckets: int,
     kind: KeyKind,
@@ -513,13 +547,13 @@ def _keyed_records(
     records: list[TaskRecord] = []
     exclusions: Counter[str] = Counter()
     for task_id, ledger in ledgers.items():
-        task_row = task_rows.get(task_id, _NO_TASK_ROW)
-        key = _split_key(task_id, task_row, kind)
+        metadata = task_metadata.get(task_id, {})
+        key = _split_key(task_id, metadata, kind)
         if key is None:
-            exclusions[NO_CANDIDATE_KEY] += 1
+            exclusions[f'no {kind.value}'] += 1
             continue
         bucket = split_bucket(salt, key, buckets)
-        records.append(_record(project, task_id, key, bucket, ledger, task_row))
+        records.append(_record(project, task_id, key, bucket, ledger, metadata))
     return tuple(records), dict(exclusions)
 
 
@@ -538,8 +572,8 @@ def load_project(
         ledgers, events = _read_runs_db(runs_path, window)
     except UNREADABLE_STORE_ERRORS as exc:
         return _skipped(root, project, _store_problem('runs.db', exc))
-    task_rows, tasks_db_problem = _read_task_rows(root)
-    records, exclusions = _keyed_records(project, ledgers, task_rows, salt, buckets, key)
+    task_metadata, tasks_db_problem = _read_task_metadata(root)
+    records, exclusions = _keyed_records(project, ledgers, task_metadata, salt, buckets, key)
     return FleetLoad(
         records,
         (RootStatus(root, project, tasks_db_problem=tasks_db_problem),),
@@ -605,6 +639,11 @@ def select_subset(load: FleetLoad, subset: Subset) -> tuple[tuple[TaskRecord, ..
 def subset_unproven(subset: Subset, evidence: ProducerEvidence) -> bool:
     """A plan-shape subset with no plan-shape producer row cannot be formed at all."""
     return subset is not Subset.ALL and not evidence.plan_shape_decisions
+
+
+def key_unproven(key: KeyKind, evidence: ProducerEvidence) -> bool:
+    """Experiment 2's arm key with no task carrying its stamp has no population at all."""
+    return key is KeyKind.EXP2_ARM_KEY and not evidence.arm_keyed_tasks
 
 
 MIN_ELIGIBLE_PER_ARM = 20  # seat N's prototype floor: below it an arm gets no null
@@ -807,22 +846,16 @@ def _null_diffs(
 ) -> dict[tuple[int, int], list[float]]:
     """Signed differences per (arm, metric index) under random relabelling of the pooled tasks.
 
-    Each resample draws one random ordering of all but the last arm's worth of
-    tasks; every metric reads that same draw, sliced into consecutive arms of
-    the observed sizes, with the last arm as its complement. That is a
-    permutation of the observed labels at half a shuffle's cost. A resample in
-    which an arm has no eligible task is skipped for that metric.
+    Every metric reads the same split_resampling.permuted_arms draw, with the
+    last arm as its complement. A resample in which an arm has no eligible task
+    is skipped for that metric.
     """
     diffs: dict[tuple[int, int], list[float]] = {pair: [] for pair in testable}
     if not testable:
         return diffs
-    population = range(sum(sizes))
-    bounds = list(itertools.accumulate(sizes[:-1], initial=0))
     indices = sorted({index for _, index in testable})
     totals = {index: columns[index].totals() for index in indices}
-    for _ in range(resamples):
-        order = rng.sample(population, bounds[-1])
-        drawn_arms = [order[low:high] for low, high in itertools.pairwise(bounds)]
+    for drawn_arms in permuted_arms(sizes, resamples, rng):
         sums = {
             index: _resampled_arm_sums(columns[index], totals[index], drawn_arms)
             for index in indices
@@ -837,8 +870,8 @@ def _null_diffs(
 def _null_band(diffs: Sequence[float]) -> NullBand | None:
     if len(diffs) < 2:
         return None
-    cuts = statistics.quantiles([abs(diff) for diff in diffs], n=100, method='inclusive')
-    return NullBand(p95=cuts[94], p99=cuts[98], mde=_MDE_Z * statistics.stdev(diffs))
+    p95, p99 = null_cuts([abs(diff) for diff in diffs])
+    return NullBand(p95=p95, p99=p99, mde=_MDE_Z * statistics.stdev(diffs))
 
 
 def _metric_row(
@@ -937,7 +970,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument('--salt', required=True, help="the experiment's split salt")
     parser.add_argument('--buckets', type=_bucket_count, default=2)
-    parser.add_argument('--days', type=_positive_int, default=30)
+    window_start = parser.add_mutually_exclusive_group()
+    window_start.add_argument('--days', type=_positive_int, default=30)
+    window_start.add_argument(
+        '--since',
+        type=_utc_instant,
+        default=None,
+        help='window start, ISO-8601 with a UTC offset: the window is [--since, --until); '
+        'not with --days',
+    )
     parser.add_argument(
         '--until',
         type=_utc_instant,
@@ -947,6 +988,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--key', type=KeyKind, choices=list(KeyKind), default=KeyKind.TASK_ID,
         metavar=_choices_metavar(KeyKind),
+        help=f'what the arm is computed from: {KeyKind.TASK_ID.value} = the task id '
+        f'(experiment 1); {KeyKind.EXP2_ARM_KEY.value} = the create-time candidate_key the '
+        'curator stamped on a declarable task (experiment 2; tasks without it are excluded)',
     )
     parser.add_argument(
         '--subset', type=Subset, choices=list(Subset), default=Subset.ALL,
@@ -962,7 +1006,103 @@ def _parser() -> argparse.ArgumentParser:
         help='a routing rule id that must appear in the window (repeatable)',
     )
     parser.add_argument('--json', action='store_true')
+    parser.add_argument(
+        '--throughput', action='store_true',
+        help='the landed-per-dollar mode, with its own options: see --throughput --help',
+    )
     return parser
+
+
+def _mode_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--throughput', action='store_true')
+    return parser
+
+
+THROUGHPUT_RESAMPLES = 10000
+
+
+def _interval_level(text: str) -> float:
+    level = float(text)
+    if not 0 < level < 1:
+        raise argparse.ArgumentTypeError(f'lies strictly between 0 and 1, got {level}')
+    return level
+
+
+def _names(text: str) -> tuple[str, ...]:
+    return tuple(name.strip() for name in text.split(',') if name.strip())
+
+
+def _root_list(text: str) -> tuple[Path, ...]:
+    roots = _distinct(_roots_listed(text))
+    if not roots:
+        raise argparse.ArgumentTypeError(f'names no root: {text!r}')
+    return roots
+
+
+def _throughput_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog='routing_experiment_readout.py --throughput',
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument('--salt', required=True, help="the experiment's split salt")
+    parser.add_argument(
+        '--rule-prefix', required=True,
+        help='the prefix of every treated routing rule id; its first dispatch dates since',
+    )
+    parser.add_argument('--buckets', type=_bucket_count, default=2)
+    parser.add_argument('--treated-bucket', type=int, default=1)
+    parser.add_argument(
+        '--roles', type=_names, default=('implementer', 'debugger'),
+        help='comma-separated roles whose first dispatch admits a task (default implementer,debugger)',
+    )
+    parser.add_argument('--treated-effort', default='high')
+    parser.add_argument('--control-effort', default='xhigh')
+    parser.add_argument(
+        '--since', type=_utc_instant, default=None,
+        help='cohort start, ISO-8601 with a UTC offset (default: the first prefixed dispatch)',
+    )
+    parser.add_argument(
+        '--cohort-days', type=_positive_int, default=None,
+        help='cohort length in days (default: the cohort runs to --read-at)',
+    )
+    parser.add_argument(
+        '--read-at', type=_utc_instant, default=None,
+        help='nothing at or after it counts, ISO-8601 with a UTC offset (default: now)',
+    )
+    parser.add_argument(
+        '--roots', type=_root_list, default=None,
+        help='comma-separated project roots (default: the dark-factory main checkout only)',
+    )
+    parser.add_argument('--interval-level', type=_interval_level, default=0.90)
+    parser.add_argument('--seed', type=int, default=DEFAULT_SEED)
+    parser.add_argument('--resamples', type=_positive_int, default=THROUGHPUT_RESAMPLES)
+    return parser
+
+
+def throughput_options(argv: Sequence[str]) -> ThroughputOptions:
+    """The --throughput mode's options from *argv* (without --throughput); a bad value exits 2."""
+    parser = _throughput_parser()
+    args = parser.parse_args(argv)
+    try:
+        return ThroughputOptions(
+            salt=args.salt,
+            buckets=args.buckets,
+            treated_bucket=args.treated_bucket,
+            roles=args.roles,
+            rule_prefix=args.rule_prefix,
+            treated_effort=args.treated_effort,
+            control_effort=args.control_effort,
+            since=args.since,
+            cohort_days=args.cohort_days,
+            read_at=args.read_at or datetime.now(UTC),
+            roots=args.roots or (default_project_root(),),
+            interval_level=args.interval_level,
+            seed=args.seed,
+            resamples=args.resamples,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 @dataclass(frozen=True)
@@ -1051,7 +1191,8 @@ def _producers_line(evidence: ProducerEvidence) -> str:
     return 'producers: ' + '; '.join([
         f'routing_decision rule ids: {rule_ids or NO_PRODUCER_ROW}',
         f'implementer decisions carrying plan shape: {_produced(evidence.plan_shape_decisions)}',
-        f'tasks carrying {CURATOR_HINT_KEY}: {_produced(evidence.hinted_tasks)}',
+        f'tasks carrying {COMPLEXITY_HINT_METADATA_KEY}: {_produced(evidence.hinted_tasks)}',
+        f'tasks carrying {ARM_KEY_METADATA_KEY}: {_produced(evidence.arm_keyed_tasks)}',
         'workflow_verify rows with null duration_ms (added as 0 minutes): '
         f'{evidence.unmeasured_verify_rows}',
     ])
@@ -1163,10 +1304,32 @@ def _warn(message: str) -> None:
     print(f'routing_experiment_readout: {message}', file=sys.stderr)
 
 
+def table_unproven(settings: Settings, evidence: ProducerEvidence) -> bool:
+    """No table can be computed: the subset or the key needs a producer that wrote nothing."""
+    return subset_unproven(settings.subset, evidence) or key_unproven(settings.key, evidence)
+
+
+def table_unproven_reasons(settings: Settings, evidence: ProducerEvidence) -> list[str]:
+    """Why no table can be computed: each producer the subset or key needs that wrote nothing."""
+    reasons = []
+    if subset_unproven(settings.subset, evidence):
+        reasons.append(
+            f'--subset {settings.subset.value} needs plan_steps/plan_modules on implementer '
+            f'routing_decision events, and they have {NO_PRODUCER_ROW}; no table computed'
+        )
+    if key_unproven(settings.key, evidence):
+        reasons.append(
+            f'--key {settings.key.value} needs metadata.{ARM_KEY_METADATA_KEY}, which the '
+            f'curator stamps on declarable creates, and it has {NO_PRODUCER_ROW}; '
+            'no table computed'
+        )
+    return reasons
+
+
 def build_report(settings: Settings, source: RootSource, load: FleetLoad) -> Report:
-    """The report over *load*: no comparison when the subset cannot be formed."""
+    """The report over *load*: no comparison when the subset or the key cannot be formed."""
     tasks, exclusions = select_subset(load, settings.subset)
-    comparisons = () if subset_unproven(settings.subset, load.evidence) else compare_arms(
+    comparisons = () if table_unproven(settings, load.evidence) else compare_arms(
         tasks, METRICS, settings.buckets, settings.resamples, random.Random(settings.seed)
     )
     verdict = aa_verdict(comparisons) if settings.aa and comparisons else None
@@ -1177,16 +1340,13 @@ def build_report(settings: Settings, source: RootSource, load: FleetLoad) -> Rep
 
 def unproven_reasons(settings: Settings, evidence: ProducerEvidence) -> list[str]:
     """Each producer precondition of the report's claims that the window does not meet."""
-    reasons = [
-        f'no routing_decision in the window carries rule id {rule_id!r}'
-        for rule_id in settings.expect_rules if rule_id not in evidence.rule_id_counts
+    return [
+        *(
+            f'no routing_decision in the window carries rule id {rule_id!r}'
+            for rule_id in settings.expect_rules if rule_id not in evidence.rule_id_counts
+        ),
+        *table_unproven_reasons(settings, evidence),
     ]
-    if subset_unproven(settings.subset, evidence):
-        reasons.append(
-            f'--subset {settings.subset.value} needs plan_steps/plan_modules on implementer '
-            f'routing_decision events, and they have {NO_PRODUCER_ROW}; no table computed'
-        )
-    return reasons
 
 
 def _exit_status(verdict: AAVerdict | None, unproven: bool) -> int:
@@ -1205,7 +1365,7 @@ def _warn_unread_stores(statuses: Iterable[RootStatus]) -> None:
         elif status.tasks_db_problem is not None:
             _warn(
                 f'{status.root}: {status.tasks_db_problem}; complexity, curator hint and '
-                'candidate_key read as absent'
+                f'{ARM_KEY_METADATA_KEY} read as absent'
             )
 
 
@@ -1221,9 +1381,16 @@ def _no_roots_message(selection: RootSelection) -> str:
     )
 
 
+def _window(args: argparse.Namespace) -> Window:
+    end = args.until or datetime.now(UTC)
+    if args.since is not None:
+        return Window(args.since, end)
+    return Window.trailing(end, args.days)
+
+
 def _settings(args: argparse.Namespace) -> Settings:
     return Settings(
-        window=Window.trailing(args.until or datetime.now(UTC), args.days),
+        window=_window(args),
         salt=args.salt,
         buckets=args.buckets,
         key=args.key,
@@ -1235,18 +1402,44 @@ def _settings(args: argparse.Namespace) -> Settings:
     )
 
 
+_UNAVAILABLE_EXIT = {
+    Unavailable.NO_TREATED_DISPATCH: EXIT_UNPROVEN,
+    Unavailable.STORE_UNREADABLE: EXIT_UNREADABLE,
+    Unavailable.HISTORY_UNREADABLE: EXIT_UNREADABLE,
+}
+
+
+def _throughput_main(argv: Sequence[str]) -> int:
+    options = throughput_options(argv)
+    try:
+        report = throughput_report(options)
+    except ThroughputUnavailable as exc:
+        _warn(str(exc))
+        return _UNAVAILABLE_EXIT[exc.kind]
+    sys.stdout.write(render_throughput_text(report))
+    sys.stdout.write(json.dumps(summary_record(report)) + '\n')
+    return EXIT_COMPLIANCE_FAILURE if report.compliance.failures else EXIT_OK
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     environ: Mapping[str, str] = os.environ,
     unit_environment: Callable[[], UnitRead] = read_fused_memory_unit_environment,
 ) -> int:
-    args = _parser().parse_args(argv)
+    mode, rest = _mode_parser().parse_known_args(argv)
+    if mode.throughput:
+        return _throughput_main(rest)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    try:
+        settings = _settings(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     selection = resolve_roots(args.roots, environ, unit_environment)
     if not selection.roots:
         _warn(_no_roots_message(selection))
         return EXIT_NOTHING_READ
-    settings = _settings(args)
     load = load_fleet(selection.roots, settings.window, settings.salt, settings.buckets, settings.key)
     _warn_unread_stores(load.roots)
     if not any(status.read for status in load.roots):

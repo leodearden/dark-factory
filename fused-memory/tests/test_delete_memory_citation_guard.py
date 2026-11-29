@@ -51,6 +51,19 @@ PROJECT_ROOT = '/tmp/root'
 KNOWN_PROJECTS = {'dark_factory': PROJECT_ROOT}
 
 
+def _awaits_naming(mock: AsyncMock, memory_id: str) -> list[Any]:
+    """The awaits of *mock* that name *memory_id*, however the id was passed.
+
+    To tombstone a delete (task 4861), the tool also reads the DOOMED id once
+    just before it and probes the replacement once after it. So the gate's own
+    reads and probes are counted by id rather than in total.
+    """
+    return [
+        call for call in mock.await_args_list
+        if memory_id in (*call.args, *call.kwargs.values())
+    ]
+
+
 def _parse_result(result):
     """Parse a FastMCP call_tool result (list of TextContent) into a dict."""
     if isinstance(result, list):
@@ -86,8 +99,13 @@ def _make_service(
 
     ``memory_exists`` is the target-existence probe the tool asks before any
     citation pass; *missing* names the ids it answers False for.
+
+    ``recon_ledger`` is ``None``: no tombstone store is wired, so a confirmed
+    delete writes no tombstone. Tombstoning is pinned in
+    tests/server/test_delete_memory_tombstone.py.
     """
     svc = AsyncMock()
+    svc.recon_ledger = None
     svc.delete_memory = AsyncMock(
         return_value={'status': 'deleted', 'store': 'mem0', 'id': DOOMED},
     )
@@ -1117,20 +1135,49 @@ class TestReplacementMustResolveAndDiffer:
         assert result['status'] == 'deleted'
         service.delete_memory.assert_awaited_once()
         interceptor.update_task.assert_awaited_once()
-        service.get_memory_by_id.assert_awaited_once_with('dark_factory', SURVIVOR)
+        assert [call.args for call in _awaits_naming(service.get_memory_by_id, SURVIVOR)] == [
+            ('dark_factory', SURVIVOR)
+        ]
 
     @pytest.mark.asyncio
-    async def test_no_live_citers_pays_for_no_existence_read(self):
-        """(e) The checks sit AFTER the no-live-citers early-out, so an ordinary
-        uncited delete takes no extra store read."""
-        service = _make_service()
+    async def test_the_gate_reads_no_replacement_without_live_citers(self):
+        """(e) The gate's replacement checks sit AFTER the no-live-citers
+        early-out, so the gate reads nothing for the replacement. The only
+        probe of it is the tombstone's post-delete ``memory_exists``
+        (server/delete_tombstone.py::tombstone_confirmed_delete)."""
+        service = _make_service(missing=(HALLUCINATED,))
         interceptor = _make_interceptor([_task('1101', 'pending', {'cited': SURVIVOR})])
         mcp_server = self._server(service, interceptor)
+        order: list[tuple[str, str]] = []
+        read_point = service.get_memory_by_id.side_effect
+        probe_existence = service.memory_exists.side_effect
+
+        async def _record_read(project_id, memory_id):
+            order.append(('get_memory_by_id', memory_id))
+            return await read_point(project_id, memory_id)
+
+        async def _record_probe(memory_id, *, store, project_id):
+            order.append(('memory_exists', memory_id))
+            return await probe_existence(memory_id, store=store, project_id=project_id)
+
+        async def _record_delete(**kwargs):
+            order.append(('delete_memory', kwargs['memory_id']))
+            return {'status': 'deleted', 'store': 'mem0', 'id': DOOMED}
+
+        service.get_memory_by_id = AsyncMock(side_effect=_record_read)
+        service.memory_exists = AsyncMock(side_effect=_record_probe)
+        service.delete_memory = AsyncMock(side_effect=_record_delete)
 
         result = await _call_delete(mcp_server, replacement_memory_id=HALLUCINATED)
 
         assert result['status'] == 'deleted'
-        service.get_memory_by_id.assert_not_awaited()
+        assert ('get_memory_by_id', HALLUCINATED) not in order
+        assert [entry for entry in order if entry[1] == HALLUCINATED] == [
+            ('memory_exists', HALLUCINATED)
+        ]
+        assert order.index(('memory_exists', HALLUCINATED)) > order.index(
+            ('delete_memory', DOOMED)
+        )
 
     @pytest.mark.asyncio
     async def test_inactive_gate_pays_for_no_existence_read(self, interceptor):
@@ -1573,7 +1620,7 @@ class TestCascadeCitationRepointPass:
         )
 
         assert result['status'] == 'deleted'
-        assert mock_service.get_memory_by_id.await_count == 1
+        assert len(_awaits_naming(mock_service.get_memory_by_id, SURVIVOR)) == 1
         # The repoint pass's citation scan is NOT memoized and must not become
         # so: it is the fail-closed guarantee, and a task can begin citing a
         # doomed id at any moment. One batched pre-flight read, then one live
@@ -2350,7 +2397,7 @@ class TestMissingTargetIsRefusedBeforeAnyCitationPass:
         result = await _call_delete(mcp_server, replacement_memory_id=SURVIVOR)
 
         assert result['status'] == 'deleted'
-        service.memory_exists.assert_awaited_once()
+        assert len(_awaits_naming(service.memory_exists, DOOMED)) == 1
         interceptor.update_task.assert_awaited_once()
         service.delete_memory.assert_awaited_once()
 

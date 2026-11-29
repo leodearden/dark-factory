@@ -37,6 +37,11 @@ from fused_memory.models.reconciliation import (
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.reconciliation.recon_prose_grammar import (
+    extract_batch_plan_task_ids,
+    is_batch_plan_framing,
+    is_proposed_resolution_framing,
+)
 from fused_memory.reconciliation.reconciler_escalation import (
     INSTALLED_ESCALATION_QUEUE_FACTORY,
     EscalationQueueFactory,
@@ -49,12 +54,7 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
 from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
     sweep_stale_status_snapshot_edges_for_task,
 )
-from fused_memory.reconciliation.task_filter import (
-    ACTIVE_TASK_STATUSES,
-    extract_batch_plan_task_ids,
-    is_batch_plan_framing,
-    is_proposed_resolution_framing,
-)
+from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.reconciliation.verify import CodebaseVerifier
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.orchestrator_detector import is_orchestrator_live_for

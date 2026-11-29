@@ -21,6 +21,10 @@ Contract (PRD Sec Contract) — derived per-invocation from the worktree path:
      every sandboxed role write access to every other tool cache there
   9. ``~/.claude/fleet/`` (alpha1 FINAL-WRITABLE-LIST — see
      ``plans/os-sandbox-claude-home-writer-audit.md``)
+  9b. the main checkout's markup-guard journal dir (task 12150), where the
+      plan-tools and verdict-tools markup fact journal lands. It is the only
+      grant under the main checkout's ``data/``; ``data/escalations`` is not
+      granted (``plans/toolcall-markup-containment-prd.md`` D14)
   10-11. ``/tmp/``, ``/dev/``
   12-13. conditional: ``<project_root>/.git/`` plus the narrowest grant per
          declared docs path (a directory grant only inside a top-level docs
@@ -44,6 +48,8 @@ import hashlib
 import logging
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+from shared.project_layout import markup_guard_journal_dir
 
 from orchestrator.agents.docs_scope import docs_only_paths, is_in_docs_tree
 from orchestrator.artifacts import TaskArtifacts
@@ -70,6 +76,7 @@ class WriteSet:
     uv_cache: Path
     tree_sitter_cache: Path
     claude_fleet: Path
+    markup_guard_journal: Path
     tmp: Path
     dev: Path
     docs_main_git: Path | None = None
@@ -104,6 +111,7 @@ class WriteSet:
             self.uv_cache,
             self.tree_sitter_cache,
             self.claude_fleet,
+            self.markup_guard_journal,
             self.tmp,
             self.dev,
         ]
@@ -257,6 +265,7 @@ def _derive_write_set(
         # parent, which would grant every other tool cache living there.
         tree_sitter_cache=(home / '.cache' / 'tree-sitter').resolve(),
         claude_fleet=(home / '.claude' / 'fleet').resolve(),
+        markup_guard_journal=markup_guard_journal_dir(main_git.parent).resolve(),
         tmp=Path('/tmp'),
         dev=Path('/dev'),
         docs_main_git=docs_main_git,
@@ -361,8 +370,9 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     extra only if it is an existing file or dir (sandbox.py), and landlock
     ``_add_path`` skips any other path (landlock_exec.py). Both merely warn and
     drop the grant. The agent cannot create these dirs from inside either,
-    because their parents ``~/.claude`` and ``~/.cache`` are read-only under
-    both backends. So the orchestrator materializes them OUTSIDE the sandbox,
+    because their parents ``~/.claude``, ``~/.cache`` and the main checkout's
+    ``data/`` (for ``markup_guard_journal``) are read-only under both
+    backends. So the orchestrator materializes them OUTSIDE the sandbox,
     once, before dispatch. Kept SEPARATE from the pure derivation but
     co-located with the single-source ``WriteSet`` (PRD D11).
 
@@ -378,7 +388,9 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     owns the operator-facing warning and the ``task_id`` triage context.
     """
     failed: list[Path] = []
-    for path in (write_set.claude_fleet, write_set.tree_sitter_cache):
+    for path in (
+        write_set.claude_fleet, write_set.tree_sitter_cache, write_set.markup_guard_journal,
+    ):
         try:
             path.mkdir(parents=True, exist_ok=True)
         except OSError:

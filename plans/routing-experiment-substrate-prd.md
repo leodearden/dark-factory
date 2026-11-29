@@ -72,7 +72,8 @@ imbalance table on an unchanged window and exits non-zero when the split is skew
   turn cap is 160, so arm 1 would change the affected subset's turns from 120 to 160, and its yaml
   will carry the effort experiment's own splits, task 10581); its yaml keeps the pre-experiment
   table. Reify restates the rule list and its scheduler is halted (2026-11-02 ruling). The
-  treated population is the five client/greenfield projects, about 2,000 implementer-reaching
+  treated population is four client/greenfield projects (solar-challenge-platform, scoping-intake,
+  solar-challenge, stream-touch) (Leo, 2026-11-28, esc-11934-1: know-live dropped, idle 30 days), about 2,000 implementer-reaching
   tasks per month between them, so roughly 500 per arm per fortnight; the affected subset (plans
   with exactly 3 modules and fewer than 12 steps) is unknown until α records `plan_modules`,
   which is why the sample target is set on the affected subset and the gate is dated at 28 days
@@ -151,7 +152,12 @@ activating"), so once γ lands, any unit that restarts (the fleet redeploy, a wa
 runs the split rules before δ fires. That contaminates both δ's trailing A/A window and the flip
 time η anchors on. So δ runs as soon as γ lands, and the A/A window's end and the arm start are
 taken from γ's landing on main (or, per unit, its first `large-plan-modules-4`
-`routing_decision`), never from δ's reload time.
+`routing_decision`), never from δ's reload time. `scripts/routing_experiment_arm.sh` takes γ's
+landing as the commit time of the earliest first-parent commit on main from which the rules file
+has carried every experiment rule id and the experiment's split salt: it ends the `--aa` window
+there (`--until`) and records that time as `treatment_from`, beside `armed_at`, in
+`data/orchestrator/routing_experiments.jsonl`, and η reads experiment 1 with the readout's
+`--since <treatment_from>`.
 
 ### Experiment 2: the curator hint (ε)
 
@@ -165,9 +171,15 @@ non-empty files list, and the submitter did not set `complexity` itself (a filer
 declaration always wins). The arm key is NOT the task id, which does not exist until the store
 inserts the row: it is the candidate key,
 `fused_memory.middleware.candidate_key.compute_candidate_key(title, files)` over the FINAL
-(post-rewrite) title and files, which the store persists in `tasks.candidate_key`, so the readout
-recomputes the arm from the stored column: `split_bucket("routing-exp-2", candidate_key, 2) == 1`.
-A task whose key is uncomputable (empty title) records the hint only. The workflow's existing
+(post-rewrite) title and files. The create path stamps that key on every declarable task, on both
+arms, as `metadata.x_routing_exp2_arm_key`, and the readout recomputes the arm from the stamp
+(`--key x_routing_exp2_arm_key`): `split_bucket("routing-exp-2", x_routing_exp2_arm_key, 2) == 1`.
+It never reads `tasks.candidate_key`:
+`fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.update_task`
+recomputes that column whenever title or metadata is written, so it drifts once `metadata.files`
+is rewritten after create. A task without the stamp is outside experiment 2's affected subset (the
+arm changes nothing for it) and is excluded from the read. A task whose key is uncomputable
+(empty title) records the hint only. The workflow's existing
 hard-blocker veto and 16% architect fallback remain the safety net; nothing else in the fast path
 changes. Readout: per arm, share declared simple, simple-path share, fallback-to-architect share,
 done rate, cost, blocked-or-escalated, with the untreated arm's hint as the counterfactual.
@@ -208,11 +220,15 @@ that already name the fast path (`skills/prd/references/decompose-mode.md`, `ski
 6. **The curator applies the declaration on the treated arm; it never routes.** The declaration
    is the existing contract with its existing fallback; a filer's explicit `complexity` wins; the
    untreated arm keeps the hint as a label so the readout has a counterfactual. The arm key is
-   the stored `candidate_key`, because the task id does not exist when the decision is applied
-   (verified: `compute_candidate_key` hashes normalised title+files and the store persists it).
+   the create-time `candidate_key` stamped in `metadata.x_routing_exp2_arm_key`, because the task
+   id does not exist when the decision is applied (verified: `compute_candidate_key` hashes
+   normalised title+files), and the live `tasks.candidate_key` column drifts on later metadata
+   writes. Decision 1 still holds: the stamp is the KEY, not the arm, and `split_bucket` is the
+   arm's only home.
 7. **Pre-registration lives in the task texts (γ, η), not only in the PRD**, so the gate's
    escalation text carries the stop rule the ruling is made against.
-8. **Treated population for experiment 1 is the five client/greenfield projects**; dark-factory
+8. **Treated population for experiment 1 is four client/greenfield projects**: solar-challenge-platform,
+   scoping-intake, solar-challenge and stream-touch (Leo, 2026-11-28, esc-11934-1: know-live dropped, idle 30 days). Dark-factory
    and reify are both left out (amendment 2026-11-17, task 8375).
 9. **Out of scope and deliberately so:** any architect model or effort change, the model
    registry, fable on the ladder, a tier change for any role other than the implementer and
@@ -246,8 +262,8 @@ def split_bucket(salt: str, task_id: str, buckets: int) -> int:
 
 Invariants: `buckets >= 2`; `0 <= result < buckets`; `task_id` is the task's id as a string
 exactly as `RouteInputs.task_id` carries it (digits, no project prefix) for experiment 1, and the
-16-char `candidate_key` for experiment 2 (the second argument is any stable string key; the
-caller names which); the same (salt, key) always yields the same bucket; changing the salt
+create-time `candidate_key` the curator stamped in `metadata.x_routing_exp2_arm_key` for
+experiment 2 (the second argument is any stable string key; the caller names which); the same (salt, key) always yields the same bucket; changing the salt
 re-shuffles arms. Error semantics: `buckets < 2`
 raises `ValueError` at the call site, and `SplitMatch` validation makes that unreachable from
 config.

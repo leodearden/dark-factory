@@ -117,6 +117,7 @@ from orchestrator.merge_lane.gates import (
     _reverify_rebased_tree,
     _run_unscoped_typechecks,
 )
+from orchestrator.merge_lane.git_read import second_parents
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.intake import (
@@ -195,6 +196,7 @@ from orchestrator.merge_lane.speculation_controller import (
     SpeculationController,
     fresh_dequeue_offer,
 )
+from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.tip_relation import (
     TipRelation,
     classify_tip_relation,
@@ -268,6 +270,7 @@ from orchestrator.merge_lane.verify_failure_outcome import (
 from orchestrator.merge_verify_facts import (
     ChainDepthReason,
 )
+from orchestrator.narrow_gate_delta import train_exclusions
 from orchestrator.scheduler import StaleEvidenceRejection
 from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.task_status import WORKFLOW_PRESERVE_STATUSES
@@ -967,6 +970,41 @@ def _train_cancel_refusal(
     return None
 
 
+def _split_coalesce_exclusions(
+    candidates: Sequence[MergeRequest],
+    reason_of: Callable[[MergeRequest], str | None],
+    exclusions: list[dict[str, str]],
+) -> list[MergeRequest]:
+    """The *candidates* *reason_of* leaves eligible; each excluded one is logged and appended to *exclusions*."""
+    eligible: list[MergeRequest] = []
+    for candidate in candidates:
+        reason = reason_of(candidate)
+        if not reason:
+            eligible.append(candidate)
+            continue
+        exclusions.append({'request_id': candidate.request_id, 'reason': reason})
+        logger.info(
+            'Coalesce exclusion: request_id=%s task_id=%s branch=%s reason=%s',
+            candidate.request_id, candidate.task_id, candidate.branch.bare_id, reason,
+        )
+    return eligible
+
+
+def _coalesce_suppressed(eligible: Sequence[MergeRequest], exclusions: list[dict[str, str]]) -> bool:
+    """Log a near-train the *exclusions* cut below two members, auditable without an event; always False.
+
+    The pass starts from at least two candidates, so only an exclusion can leave fewer.
+    """
+    logger.info(
+        'Coalesce near-train suppressed: exclusion gate left only %d '
+        'eligible candidate(s) (need ≥2); tasks will merge solo. '
+        'exclusions=%r',
+        len(eligible),
+        exclusions,
+    )
+    return False
+
+
 _MERGE_CANCEL_RETIRE_REASON = 'merge_cancel_retire'
 """Reason string for the C1 worktree removal driven by ``merge_cancel``
 retirement (task ε) — distinguishes a cancel-retirement reap from the C3
@@ -1223,6 +1261,11 @@ _COALESCE_RISKY_TERMINAL_STATES: frozenset[str] = frozenset({'blocked', 'error'}
 # Exclusion reason for a waiting single no TaskWorkflow awaits (task 4953):
 # nothing would park it merge-deferred, so a train holding it could never land.
 COALESCE_EXCLUDED_NO_AWAITING_WORKFLOW = 'no_awaiting_workflow'
+
+# Exclusion reason for a waiting single the narrow merge gate would verify
+# narrowly (task 5411, docs/narrow-merge-gate.md): a train would make it pay the
+# full gate it was routed away from.
+COALESCE_EXCLUDED_NARROW_MERGE_GATE = 'narrow_merge_gate'
 
 # How long a per-task marker (task 5352's one-strike derail, task 11047's
 # un-chained mark) is remembered: a generous outer bound on a task's merge-queue
@@ -2088,6 +2131,7 @@ async def build_chain(
             links.append((req.task_id, res.merge_commit))
             link_request_ids.append(req.request_id)
             tip = res.merge_commit
+        link_tips = await second_parents(git_ops, [commit for _, commit in links])
     except BaseException as exc:
         # A cancellation mid-build must not strand a pool lane in ASSIGNED
         # (mirrors merge_to_main's except BaseException cleanup).
@@ -2142,6 +2186,7 @@ async def build_chain(
         links=links, tip=tip,
         truncated_at=truncated_at, truncated_reason=truncated_reason,
         lane=lane, lane_warm=warm, link_request_ids=tuple(link_request_ids),
+        link_tips=link_tips,
     )
 
 
@@ -6191,6 +6236,7 @@ class SpeculativeMergeWorker:
                 verify_base_divergence=lambda item, main: (
                     self._verify_base_divergence_at_dispatch(item, main)
                 ),
+                live_trees=lambda: self._live_tested_trees(),
             ),
             chain_planning=ChainPlanning(
                 probe_placement=lambda item: self._probe_verify_placement(item),
@@ -6889,7 +6935,10 @@ class SpeculativeMergeWorker:
         STILL-LIVE pipeline items.  We enforce that by the base link only: the
         chain is DEAD iff ``item.base_sha`` is a known-dead commit (recorded in
         :attr:`_dead_base_commits`) AND is not current main.  Returns that dead
-        ``base_sha`` when broken, else None.
+        ``base_sha`` when broken, else None.  A commit superseded by a rebase
+        that landed through a docs-class gate is released from the ledger, so
+        a chain on it is intact here (task 6661); a red verdict on it is still
+        voided at adoption, by :meth:`_adoption_void_link`.
 
         DEPTH-AGNOSTIC by construction: a LIVE deep base — a still-in-flight
         predecessor's merge_commit — is NOT in the dead set, so a deep
@@ -6912,6 +6961,24 @@ class SpeculativeMergeWorker:
         if base in self._dead_base_commits:
             return base
         return None
+
+    def _adoption_void_link(
+        self, item: SpeculativeItem, vr: InflightVerifyResult | None, main_sha: str,
+    ) -> str | None:
+        """The base link whose verdict is voided at adoption, else None (INV-3).
+
+        :meth:`_chain_dead_link` for every verdict.  A red one is voided on a
+        base released modulo docs too (task 6661): a PASS there is re-checked
+        over that docs-class delta by the successor's own CAS-rebase gate, but
+        nothing re-checks a FAIL, which the delta may have cured, so a red is
+        re-merged exactly as it was before the release.
+        """
+        dead = self._chain_dead_link(item, main_sha)
+        red = isinstance(item, RealMergeItem) and vr is not None and vr.outcome is not None
+        if dead is not None or not red:
+            return dead
+        base = (item.base_sha or '').strip()
+        return base if self._dead_base_commits.landed_modulo_docs(base) else None
 
     def _frozen_base_chain(self) -> Iterator[tuple[RealMergeItem, str | None]]:
         """Walk the frozen prefix's real merges as (item, predecessor_commit), oldest first.
@@ -6946,10 +7013,7 @@ class SpeculativeMergeWorker:
         breaks: list[str] = []
         dead = self._chain_dead_link(item, main_sha)
         if dead is not None:
-            breaks.append(
-                f'INV-3 chain broken at {rid}: base {dead!r} is a recorded dead '
-                f'commit, so its verdict will be voided at adoption'
-            )
+            breaks.append(self._dead_link_break(rid, dead))
         base = item.base_sha.strip() if item.base_sha else ''
         if predecessor is not None and base != predecessor:
             anchor = item.remerge_base
@@ -6962,6 +7026,25 @@ class SpeculativeMergeWorker:
                 f'expected base {predecessor!r} but item has {base!r}{annotation}'
             )
         return breaks
+
+    def _dead_link_break(self, rid: str, dead: str) -> str:
+        """The INV-3 report for *rid* built on the dead commit *dead*.
+
+        A commit a gate rebase superseded is released if that rebase lands
+        through a docs-class gate (task 6661), and then only a red verdict on
+        it is voided, so the report says so rather than predicting a void.
+        """
+        report = (
+            f'INV-3 chain broken at {rid}: base {dead!r} is a recorded dead '
+            f'commit, so its verdict will be voided at adoption'
+        )
+        killer = self._dead_base_commits.killer_of(dead)
+        if killer is None or killer.site is not DeadBaseSite.GATE_REBASED:
+            return report
+        return (
+            f'{report} unless task {killer.task_id} lands its rebase through a '
+            f'docs-class gate, which releases the base for a passing verdict (task 6661)'
+        )
 
     def check_frozen_prefix_invariant(self, main_sha: str) -> list[str]:
         """Return frozen-prefix violations as human-readable strings (empty = healthy) (ε=1890).
@@ -8661,6 +8744,10 @@ class SpeculativeMergeWorker:
           verify_base — the dispatch-time base facts ({main_sha, merge_base_sha},
             VerifyBaseFacts) the entry's verify classifies against; None until
             its verify resolves them.
+          tree — the in-flight entry's TestedTree wire form ({base_commit,
+            root_commit, members: [{request_id, task_id, merge_commit, tip,
+            own}]}); None elsewhere and until published
+            (plans/merge-pool-batches-prd.md §6.1).
         State values: queued, merging, awaiting_host, awaiting_verify,
           dispatching, verifying, passthrough, gate_reverify, finalizing.
           A request still waiting for the merger whose outcome is already
@@ -8696,6 +8783,7 @@ class SpeculativeMergeWorker:
                 'verify_started_at': None,
                 'verify_age_secs': None,
                 'verify_base': None,
+                'tree': None,
             }
 
         def _infl_entry(infl: InflightEntry, position: int) -> dict:
@@ -8720,6 +8808,7 @@ class SpeculativeMergeWorker:
                 dataclasses.asdict(infl.verify_base)
                 if infl.verify_base is not None else None
             )
+            e['tree'] = infl.tree.to_wire() if infl.tree is not None else None
             return e
 
         # Pre-scan container membership (task 2435 kappa-b) — computed BEFORE
@@ -10708,36 +10797,26 @@ class SpeculativeMergeWorker:
         # signature (keyed on the structural waiting set) so risk signals —
         # which are monotonic within a process — only re-evaluate when the
         # structural set changes, avoiding per-tick event-store reads.
-        eligible: list[MergeRequest] = []
         exclusions: list[dict[str, str]] = []
-        for _c in candidates:
-            _reason = self._coalesce_exclusion_reason(_c)
-            if _reason:
-                exclusions.append({'request_id': _c.request_id, 'reason': _reason})
-                logger.info(
-                    'Coalesce exclusion: request_id=%s task_id=%s branch=%s reason=%s',
-                    _c.request_id, _c.task_id, _c.branch.bare_id, _reason,
-                )
-            else:
-                eligible.append(_c)
-        candidates = eligible
+        candidates = _split_coalesce_exclusions(candidates, self._coalesce_exclusion_reason, exclusions)
         if len(candidates) < 2:
-            # The exclusion gate reduced eligible candidates below the 2-member
-            # minimum needed to form a train.  Log so the decision is auditable
-            # even though no event is emitted (a train_coalesced event only fires
-            # when a train actually forms).  The excluded tasks will merge solo.
-            if exclusions:
-                logger.info(
-                    'Coalesce near-train suppressed: exclusion gate left only %d '
-                    'eligible candidate(s) (need ≥2); tasks will merge solo. '
-                    'exclusions=%r',
-                    len(candidates),
-                    exclusions,
-                )
-            return False
+            return _coalesce_suppressed(candidates, exclusions)
 
+        # The narrow-gate signal reads git, so it runs while _coalescing_ids
+        # guards the eligible set, and drops its items before any anchor is chosen.
         self._coalescing_ids = frozenset(c.request_id for c in candidates)
         try:
+            narrow = await train_exclusions(
+                orch_config.narrow_merge_gate, self._git_ops.project_root, self._git_ops.config.main_branch,
+                {c.task_id: c.branch.full_name for c in candidates},
+            )
+            narrow_reasons = dict.fromkeys(narrow, COALESCE_EXCLUDED_NARROW_MERGE_GATE)
+            candidates = _split_coalesce_exclusions(
+                candidates, lambda c: narrow_reasons.get(c.task_id), exclusions,
+            )
+            if len(candidates) < 2:
+                return _coalesce_suppressed(candidates, exclusions)
+            self._coalescing_ids = frozenset(c.request_id for c in candidates)
             return await self._stack_coalesce_train(candidates, exclusions, orch_config)
         finally:
             self._coalescing_ids = frozenset()
@@ -10767,7 +10846,6 @@ class SpeculativeMergeWorker:
         ranges_by_id: dict[str, dict] = {
             tid: r for tid, r in zip(all_ids, range_results, strict=True)
         }
-
         selected = select_train_members(
             anchor.task_id, other_ids, ranges_by_id,
             orch_config.merge_train_max_members,
@@ -14590,7 +14668,7 @@ class SpeculativeMergeWorker:
             # next dispatch-time re-check (enforcement point (a)).
             _void_main = await self._main_sha_or_empty('INV-3 adoption check')
             _dead_link = (
-                self._chain_dead_link(item, _void_main) if _void_main else None
+                self._adoption_void_link(item, vr, _void_main) if _void_main else None
             )
             if _dead_link is not None:
                 _n_failed_val = False  # voided ≠ failed → no false cascade
@@ -14888,7 +14966,9 @@ class SpeculativeMergeWorker:
                 base_sha=await self._git_ops.get_main_sha(),
                 remerge_base=None,
             )
-            candidate = candidate.reanchored(item, candidate.sha)
+            candidate = candidate.reanchored(
+                item, candidate.sha, docs_superseded=candidate.docs_superseded,
+            )
             logger.info(
                 f'Task {req.task_id}: CAS failed (attempt {total}/'
                 f'{self.MAX_CAS_RETRIES}), retrying'
@@ -14898,8 +14978,10 @@ class SpeculativeMergeWorker:
     async def _land_advanced_candidate(
         self, entry: InflightEntry, candidate: LandingCandidate, advanced_sha: str | None,
     ) -> None:
-        """Finish a *candidate* the CAS has just put on main: resolve its request,
-        run the post-landing hooks, then land the rest of its chain in order."""
+        """Finish a *candidate* the CAS has just put on main: release the commits it
+        superseded through docs-class gates, resolve its request, run the
+        post-landing hooks, then land the rest of its chain in order."""
+        self._dead_base_commits.release_landed_modulo_docs(*candidate.docs_superseded)
         item = candidate.item
         req = item.request
         merge_wt = candidate.merge_wt
@@ -15015,6 +15097,14 @@ class SpeculativeMergeWorker:
         Otherwise the rebased tree's gate re-verify is launched and parked on
         ``entry.gate``, and this returns False with no await after the park,
         so the caller sees the gate the moment this returns.
+
+        The pre-rebase commit is recorded dead before the gate runs. If the
+        gate clears it as ``GateClearance.docs_delta``, the commit is released
+        again once the rebased head has actually landed
+        (:meth:`_land_advanced_candidate`, task 6661), never before: a head
+        that never lands must not let a successor carry its commits to main.
+        A successor's PASS on a released commit is adopted; its FAIL is still
+        voided (:meth:`_adoption_void_link`).
         """
         item = candidate.item
         req = item.request
@@ -15060,7 +15150,7 @@ class SpeculativeMergeWorker:
                     # worktrees while this gate runs, and a disk-pressure prune
                     # must spare them.
                     keep_worktrees=self._owned_merge_worktrees,
-                    run_post_merge_verify=self._verify_dispatch.gate_history_leg,
+                    run_post_merge_verify=self._verify_dispatch.gate_inline_verify,
                     event_store=self._event_store,
                     dispatch_reverify=True,
                 ),
@@ -15132,7 +15222,13 @@ class SpeculativeMergeWorker:
             req.request_id, ItemLifecycleState.GATE_REVERIFY,
             ItemLifecycleState.FINALIZING, live_obj=entry,
         )
-        return candidate.reanchored(item, gate.rebased_sha)
+        # Task 6661: only a docs-class supersession keeps a chain on the old commit
+        # intact; any other clearance breaks it, so its successors keep INV-3's void.
+        docs_superseded = (
+            (*candidate.docs_superseded, candidate.sha)
+            if cleared is GateClearance.docs_delta else ()
+        )
+        return candidate.reanchored(item, gate.rebased_sha, docs_superseded=docs_superseded)
 
     def _note_rebased_head_cleared(self, item: RealMergeItem) -> None:
         """A gate-rebased head's verify passed: record the clearance it advances on.
@@ -15437,6 +15533,10 @@ class SpeculativeMergeWorker:
         rebased_heads = {e.gate.rebased_sha for e in frozen if e.gate is not None}
         rebased_heads |= rebased_head_commits(frozen)
         return stacked_on, rebased_heads
+
+    def _live_tested_trees(self) -> tuple[TestedTree, ...]:
+        """The published tested trees of the frozen prefix, a dispatch's possible bases."""
+        return tuple(e.tree for e in self._frozen_inflight_entries() if e.tree is not None)
 
     async def dispatch_parked_rebased_head(
         self,

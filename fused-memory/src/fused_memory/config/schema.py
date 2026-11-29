@@ -23,6 +23,7 @@ from fused_memory.config.overlay import (
     load_overlay,
     merge_overlay,
 )
+from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
 
 # The ONE topic-slug namespace (task 3198, PRD D4). Imported from the
@@ -312,6 +313,30 @@ class LLMProvidersConfig(BaseModel):
     anthropic: AnthropicProviderConfig | None = None
 
 
+class ExtractionRouteConfig(BaseModel):
+    """One category's graphiti extraction route: the model, effort, endpoint and key it rides."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    model: str = Field(description='Model the routed extract_nodes/extract_edges calls are sent to.')
+    reasoning_effort: Literal['low', 'medium', 'high'] = Field(
+        description='reasoning.effort sent on every routed call, with no temperature.',
+    )
+    api_url: str | None = Field(
+        default=None,
+        description=(
+            'Base URL of the route; it is built only when this is the plan proxy the plan-route gate '
+            'gates and both api_url and api_key are set (graphiti_client.py::build_llm_client).'
+        ),
+    )
+    api_key: str | None = Field(default=None, description='Bearer key for api_url; blank is unset.')
+
+    @field_validator('api_url', 'api_key')
+    @classmethod
+    def _blank_is_unset(cls, value: str | None) -> str | None:
+        return blank_means_inherit(value)
+
+
 class LLMConfig(BaseModel):
     """LLM configuration — shared by both backends."""
 
@@ -344,6 +369,14 @@ class LLMConfig(BaseModel):
     # restart-tier — absent from config/reload.py's RELOADABLE_FIELDS).
     max_tokens: int = Field(default=4096)
     providers: LLMProvidersConfig = Field(default_factory=LLMProvidersConfig)
+    extraction_routes: dict[str, ExtractionRouteConfig] = Field(
+        default_factory=dict,
+        description=(
+            'Keyed by a graphiti-routed MemoryCategory value, validated where consumed '
+            '(graphiti_client.py::build_llm_client): schema.py cannot import fused_memory.models '
+            'without an import cycle.'
+        ),
+    )
 
     # Which graphiti-core LLM client to construct on the `provider='openai'`
     # branch (it does NOT affect the anthropic branch).
@@ -420,6 +453,15 @@ class EmbedderConfig(BaseModel):
     model: str = Field(default='text-embedding-3-small')
     dimensions: int = Field(default=1536)
     providers: EmbedderProvidersConfig = Field(default_factory=EmbedderProvidersConfig)
+    request_attempts: RequestAttemptsConfig = Field(
+        default_factory=RequestAttemptsConfig,
+        description=(
+            'Per-attempt deadline and attempt count of every embedder client. '
+            'FusedMemoryConfig rejects a schedule whose stalled ceiling reaches '
+            'queue.backend_write_timeout_seconds. Read at client construction, '
+            'so a change needs a restart.'
+        ),
+    )
 
 
 # --- Graphiti backend ---
@@ -587,6 +629,7 @@ class QueueConfig(BaseModel):
         'ConnectionResetError',
         'ServerDisconnectedError',
         'OperationalError',
+        'APITimeoutError',
     ])
     write_timeout_seconds: float = Field(default=120.0)
     backend_read_timeout_seconds: float = Field(default=30.0)
@@ -1930,6 +1973,20 @@ class ReconciliationConfig(BaseModel):
             'assistant turn; past it, shared\'s startup-wedge watchdog kills it. '
             'Distinct from stage_timeout_seconds (the whole-stage bound). '
             'Basis: plans/recon-stage-startup-wedge-rca-2026-09-27.md.'
+        ),
+    )
+    cycle_progress_stall_threshold_seconds: float = Field(
+        default=3000.0,
+        gt=0,
+        description=(
+            'How long (s) an in-flight full cycle may go without PROGRESS (a '
+            'stage transition, or a write to the executing stage CLI\'s '
+            'transcript) before the cycle-progress alarm files one '
+            'recon_cycle_stalled escalation. Not total elapsed time. Must '
+            'exceed stage_startup_grace_secs plus the 1800s stage cap-wait '
+            'bound plus the 600s stage pre-spawn allowance; that floor is enforced by '
+            'reconciliation/cycle_progress_alarm.py::minimum_stall_threshold_seconds. '
+            'Restart-required.'
         ),
     )
     @model_validator(mode='after')
@@ -3687,26 +3744,15 @@ class ConsolidationAutoConfig(BaseModel):
             "supervised dry-run posture. Green-tier hot-reloadable."
         ),
     )
-    max_gate_filings_per_cycle: int = Field(
-        default=3,
-        ge=0,
-        description=(
-            'Most human gates filed in one cycle for refused clusters. Without '
-            'it a systematically-refusing predicate would file a gate per '
-            'cluster per cycle and bury the human sitting it is meant to '
-            'serve. 0 is a legal off switch (refusals are still recorded, no '
-            'gate is filed). Green-tier hot-reloadable.'
-        ),
-    )
     backlog_multiplier: int = Field(
         default=5,
         ge=1,
         description=(
-            'Proposals above (max_auto_per_cycle + max_gate_filings_per_cycle) '
-            'x this trip the backlog regime: the cycle executes and files '
-            'nothing and emits ONE aggregate escalation, so a flooding proposer '
-            'costs one human-visible record per cycle rather than a gate per '
-            'cluster. Applied by '
+            'Proposals above max_adjudications_per_cycle x this trip the '
+            'backlog regime: the cycle adjudicates and executes nothing and '
+            'emits ONE aggregate escalation, so a flooding proposer costs one '
+            'human-visible record per cycle rather than one per cluster. '
+            'Applied by '
             'reconciliation/consolidation_flood_control.py::rank_and_cap. '
             'Green-tier hot-reloadable.'
         ),
@@ -4159,6 +4205,15 @@ class FusedMemoryConfig(BaseSettings):
                 f'({self.queue.backend_write_timeout_seconds}): otherwise a slow Cypher '
                 'call fails on a socket error instead of its named budget.'
             )
+        return self
+
+    @model_validator(mode='after')
+    def _validate_embedder_attempts_fit_write_budget(self) -> 'FusedMemoryConfig':
+        self.embedder.request_attempts.check_fits_within(
+            self.queue.backend_write_timeout_seconds,
+            owner='embedder.request_attempts',
+            budget_name='queue.backend_write_timeout_seconds',
+        )
         return self
 
     model_config = SettingsConfigDict(

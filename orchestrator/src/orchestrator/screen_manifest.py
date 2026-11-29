@@ -47,10 +47,22 @@ class _ManifestFault(ValueError):
 
 def load_screen_manifest(path: Path, registered_modules: Collection[str]) -> ScreenManifest:
     try:
-        doc: object = yaml.safe_load(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as exc:
         return _whole_document_error(str(path), f'unreadable screen manifest: {exc}')
-    return parse_screen_manifest(doc, registered_modules, source=str(path))
+    return parse_screen_manifest_text(text, registered_modules, source=str(path))
+
+
+def parse_screen_manifest_text(
+    text: str | None, registered_modules: Collection[str], *, source: str,
+) -> ScreenManifest:
+    if text is None:
+        return _whole_document_error(source, 'unreadable screen manifest: not found or not readable')
+    try:
+        doc: object = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        return _whole_document_error(source, f'unreadable screen manifest: {exc}')
+    return parse_screen_manifest(doc, registered_modules, source=source)
 
 
 def parse_screen_manifest(

@@ -67,7 +67,7 @@ Usage
 
   # Override root / caps.
   python3 scripts/gc_agent_transcripts.py --root /path/to/archive \
-      --max-age-days 90 --max-task-dirs 50000
+      --max-age-days 90 --max-task-dirs 100000
 
   # Deterministic age reference clock (tests / reproducible runs).
   python3 scripts/gc_agent_transcripts.py --now 1000000000
@@ -121,7 +121,16 @@ SECONDS_PER_DAY = 86_400
 # see the module docstring for why the GC does not import OrchestratorConfig.
 # Mirrors RetentionConfig().max_age_days / .max_task_dirs.
 DEFAULT_MAX_AGE_DAYS = 90
-DEFAULT_MAX_TASK_DIRS = 50000
+DEFAULT_MAX_TASK_DIRS = 100000
+
+# The live archive's peak daily rate that DEFAULT_MAX_TASK_DIRS was derived
+# from: the raw-max statistic of observed_daily_rate, the same clock the live
+# guard reads. Measured 2026-11-25 by offline-lane pass 20261125T230534-1e3e47:
+# 6,632 task dirs over 132 days (130 complete), mean 50.8/day. Upward-only:
+# day buckets shrink as dirs migrate to their newest-session day, so never
+# lower this to follow a smaller re-measurement. The tests derive their
+# reference peak from it, so a re-derivation updates it here.
+MEASURED_PEAK_PER_DAY = 187
 
 # Headroom multiplier on the plain (max_age_days x observed peak daily rate)
 # projection, so max_task_dirs is a DERIVED bound and the AGE cap is the only
@@ -130,18 +139,15 @@ DEFAULT_MAX_TASK_DIRS = 50000
 # cap because it prunes OLDEST-FIRST and therefore truncates the 90-day window
 # from the forensic end whenever it binds.
 #
-# MEASURED on this host 2026-08-19 via observed_daily_rate(scan_task_dirs(...)):
-# ~1,036 task dirs over a 33-day span, 31 complete interior days, peak ~90/day
-# (a re-measurement the same day read 89/day — the archive is live and the
-# sample moves), mean ~32.9/day. The PRD measured a 71/day peak on 2026-08-04,
-# so the peak rose ~27% in 15 days: the cap has to re-derive, not sit still.
-#
-# At factor 3 the requirement is ceil(90 days x 90/day x 3) = 24,300, which the
-# 50,000 cap clears with ~2.06x margin, and the derived-bound test trips at
-# ~185 dirs/day — roughly double today's peak. Low enough that ordinary
-# burstiness cannot flap the guard, high enough that it is a live tripwire
-# rather than a formality. Must be >= 1: below 1 the cap would be sized UNDER
-# the plain 90-day projection and quietly re-admit the truncation.
+# With required(peak) = ceil(DEFAULT_MAX_AGE_DAYS x peak x this factor)
+# (:func:`required_max_task_dirs`), DEFAULT_MAX_TASK_DIRS is chosen inside
+# [required(MEASURED_PEAK_PER_DAY), required(2 x MEASURED_PEAK_PER_DAY)): it
+# holds a full age window at the recorded peak, and a doubling of throughput
+# trips the live guard, so the cap re-derives rather than sits still. The
+# factor is low enough that ordinary burstiness cannot flap the guard, high
+# enough that it is a live tripwire rather than a formality. Must be >= 1:
+# below 1 the cap would be sized UNDER the plain max_age_days projection and
+# quietly re-admit the truncation.
 RETENTION_SAFETY_FACTOR = 3
 
 # Smallest number of COMPLETE interior day buckets :func:`observed_daily_rate`

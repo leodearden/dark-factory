@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from _cockpit_queue_settle import await_queue_settled, resize_terminal_and_settle
 from _cockpit_session_records import make_record
 from _cockpit_tree_snapshot import snapshot_tree
 from orchestrator import decision_registry as dr
@@ -57,6 +58,17 @@ def _count_ui_config_writes(monkeypatch) -> list[str | None]:
         _real(cfg, root)
 
     monkeypatch.setattr(app_module, 'save_ui_config', _counting)
+    return recorded
+
+
+def _record_notifications(app: CockpitApp, monkeypatch) -> list[tuple[str, str]]:
+    """Replace *app*'s public App.notify with a recorder of (message, severity), newest last."""
+    recorded: list[tuple[str, str]] = []
+
+    def _recording(message, *, severity='information', **_kwargs):
+        recorded.append((str(message), severity))
+
+    monkeypatch.setattr(app, 'notify', _recording)
     return recorded
 
 
@@ -1260,6 +1272,7 @@ class TestDecisionQueueRender:
             await pilot.pause()
 
             queue = app.query_one(DecisionQueue)
+            await await_queue_settled(queue)
 
             # park the operator on the second row, so a yanked cursor would show
             assert queue.select_key('decision:dec-low')
@@ -1267,8 +1280,7 @@ class TestDecisionQueueRender:
             _, wide_age, _, wide_question = queue.get_row('decision:dec-low')
             assert len(wide_question) == 172
 
-            await pilot.resize_terminal(100, 40)
-            await pilot.pause()
+            await resize_terminal_and_settle(pilot, queue, 100, 40)
 
             _, narrow_age, _, narrow_question = queue.get_row('decision:dec-low')
 
@@ -1284,8 +1296,7 @@ class TestDecisionQueueRender:
             assert queue.highlighted_key() == 'decision:dec-low'
             assert narrow_age == wide_age
 
-            await pilot.resize_terminal(200, 40)
-            await pilot.pause()
+            await resize_terminal_and_settle(pilot, queue, 200, 40)
 
             _, rewide_age, _, rewide_question = queue.get_row('decision:dec-low')
 
@@ -1333,6 +1344,7 @@ class TestDecisionQueueRender:
             await pilot.pause()
 
             queue = app.query_one(DecisionQueue)
+            await await_queue_settled(queue)
 
             # one row in 20 lines: no scrollbar, so the question gets all 172
             assert queue.scrollable_content_region.width == 200
@@ -1341,7 +1353,7 @@ class TestDecisionQueueRender:
             for index in range(1, 60):
                 write(index)
             app.refresh_registry()
-            await pilot.pause()
+            await await_queue_settled(queue)
 
             # 60 rows in 20 lines: the scrollbar showed up, and was paid for
             assert queue.row_count == 60
@@ -1381,12 +1393,12 @@ class TestDecisionQueueRender:
             await pilot.pause()
 
             queue = app.query_one(DecisionQueue)
+            await await_queue_settled(queue)
             queue.scroll_to(y=10, animate=False)
             await pilot.pause()
             assert queue.scroll_y == 10
 
-            await pilot.resize_terminal(200, 15)
-            await pilot.pause()
+            await resize_terminal_and_settle(pilot, queue, 200, 15)
 
             # the bound did not move, so no reflow ran and the scroll survived
             assert queue.scrollable_content_region.width == 198
@@ -1661,6 +1673,78 @@ class TestEnterFocus:
             assert backend.focus_calls == [
                 DisplayTarget(kind='wm', wm_title='escalation-watcher df')
             ]
+
+    @staticmethod
+    def _write_awaiting_wm_session(root):
+        session = make_record(
+            session_slug='awaiting-focus',
+            status=session_records.Status.AWAITING_INPUT,
+            display=session_records.Display(kind='wm', wm_title='awaiting-focus title'),
+            question=session_records.Question(text='Ready?', asked_at='2026-07-07T00:00:00+00:00'),
+        )
+        session_records.write_record(session, root=root)
+
+    @pytest.mark.timeout(10)
+    async def test_a_failed_focus_is_reported_to_the_operator(self, tmp_path, monkeypatch):
+        from cockpit.backends import FakeBackend, FocusResult
+
+        self._write_awaiting_wm_session(tmp_path)
+        backend = FakeBackend(focus_result=FocusResult(ok=False, note='window not found'))
+        app = CockpitApp(fleet_root=tmp_path, backend=backend, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            assert len(backend.focus_calls) == 1
+            assert len(notifications) == 1
+            message, severity = notifications[0]
+            assert severity == 'warning'
+            assert 'window not found' in message
+
+    @pytest.mark.timeout(10)
+    async def test_a_successful_focus_posts_no_toast(self, tmp_path, monkeypatch):
+        from cockpit.backends import FakeBackend
+
+        self._write_awaiting_wm_session(tmp_path)
+        backend = FakeBackend()
+        app = CockpitApp(fleet_root=tmp_path, backend=backend, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            assert len(backend.focus_calls) == 1
+            assert notifications == []
+
+    @pytest.mark.timeout(10)
+    async def test_enter_on_an_unrouted_kind_reports_no_backend_through_the_real_router(
+        self, tmp_path, monkeypatch
+    ):
+        """No injected backend: the app's own routing answers an unknown kind, never a wm fallback."""
+        session = make_record(
+            session_slug='awaiting-weird',
+            status=session_records.Status.AWAITING_INPUT,
+            display=session_records.Display(kind='weird', wm_title='awaiting-weird title'),
+            question=session_records.Question(text='Ready?', asked_at='2026-07-07T00:00:00+00:00'),
+        )
+        session_records.write_record(session, root=tmp_path)
+        app = CockpitApp(fleet_root=tmp_path, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            [(message, severity)] = notifications
+            assert severity == 'warning'
+            assert 'no focus backend' in message
+            assert 'weird' in message
 
 
 class TestBoostReordersAndPersists:
@@ -2635,6 +2719,36 @@ class TestSessionTableEnterFocus:
 
             assert backend.focus_calls == []
 
+    @pytest.mark.timeout(10)
+    async def test_a_failed_focus_is_reported_to_the_operator(self, tmp_path, monkeypatch):
+        from cockpit.backends import FakeBackend, FocusResult
+        from cockpit.panes.session_table import SessionTable
+
+        session = make_record(
+            session_slug='session-gone',
+            status=session_records.Status.RUNNING,
+            display=session_records.Display(kind='wm', wm_title='session-gone title'),
+        )
+        session_records.write_record(session, root=tmp_path)
+
+        backend = FakeBackend(focus_result=FocusResult(ok=False, note='window not found'))
+        app = CockpitApp(fleet_root=tmp_path, backend=backend, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            table = app.query_one(SessionTable)
+            table.focus()
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            assert len(backend.focus_calls) == 1
+            assert len(notifications) == 1
+            message, severity = notifications[0]
+            assert severity == 'warning'
+            assert 'window not found' in message
+
 
 class TestRefreshWriteDiscipline:
     @pytest.mark.timeout(10)
@@ -3122,6 +3236,7 @@ class TestDecisionQueueDetail:
             queue = app.query_one(DecisionQueue)
             table = app.query_one(SessionTable)
             detail = app.query_one(DetailPane)
+            await await_queue_settled(queue)
 
             # claim the pane for the QUEUE first, from a row that is not row 0
             assert queue.select_key('decision:dec-low')
@@ -3137,8 +3252,7 @@ class TestDecisionQueueDetail:
 
             wide_question = queue.get_row('decision:dec-low')[3]
 
-            await pilot.resize_terminal(100, 40)
-            await pilot.pause()
+            await resize_terminal_and_settle(pilot, queue, 100, 40)
 
             # the pane stayed where the operator put it
             assert 'BBB parked session question?' in detail.rendered_text

@@ -39,6 +39,7 @@ from shared.testing import make_gate_mock
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
@@ -2853,6 +2854,19 @@ class TestPromptCarriesTaskContext:
         assert str(tmp_path / '.task' / 'reviews') not in prompt, prompt
 
     @pytest.mark.asyncio
+    async def test_prompt_says_which_task_state_is_not_under_the_task_dir(self, tmp_path):
+        """All nine census sightings of fk-a6083fb7ed86 were unblock-auto
+        investigators reading `<worktree>/.task/metadata.json`, which no lane
+        link exposes. The note must point at where this investigator reads
+        that state, since its prompt does not carry it."""
+        prompt = await _capture_investigation_prompt(tmp_path, _TaskDocScheduler())
+
+        assert UNLINKED_TASK_STATE_GUIDANCE in prompt, prompt
+        start = prompt.index(UNLINKED_TASK_STATE_GUIDANCE)
+        paragraph = prompt[start:].split('\n\n', 1)[0]
+        assert 'mcp__fused-memory__get_task' in paragraph, paragraph
+
+    @pytest.mark.asyncio
     async def test_prompt_names_the_reviews_directory_its_caller_chose(self, tmp_path):
         """The dispatching workflow decides which root holds its reviews (an
         eval-mode worktree keeps them in its lane root), so its choice wins."""
@@ -3367,6 +3381,25 @@ class TestInvestigationPermissionEnvelope:
             if not any(_bash_rule_matches(rule, command) for rule in kwargs['disallowed_tools'])
         ]
         assert not undenied, f'file-writing git forms the envelope does not deny: {undenied}'
+
+
+class TestEnvelopeAdmitsTheBlockDiagnosisReads:
+    """After task 8704 the investigator still had these reads denied under
+    dontAsk (task 12149). It needs them to answer "is this commit on main?"
+    for an unattributable already-done block, and "does main's tree hold this
+    path?" for a post-merge verify failure."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('command', [
+        'git merge-base --is-ancestor 2d4d70982ac3 main',
+        'git ls-tree -r --name-only main -- fused-memory/tests/test_plan_cap_alarm.py',
+    ])
+    async def test_the_envelope_admits_the_read(self, tmp_path, command):
+        kwargs = await _capture_investigation_call(tmp_path, _TaskDocScheduler())
+
+        assert _admitted(command, kwargs), (
+            f'the envelope denies {command!r}; allowed_tools={kwargs["allowed_tools"]}'
+        )
 
 
 @pytest.fixture

@@ -534,11 +534,25 @@ unknown key, a duplicated key or an empty document rather than reading fewer
 hosts. Anchors and merge keys (`<<: *anchor`) work as in plain YAML, so hosts
 can share a project block and override single keys.
 
-**Today only the two scripts read it.** Until task α2 lands, the orchestrator
-still takes its runner list from the inline `verify_runners` block or from
-`ORCH_VERIFY_RUNNERS` in its environment, which ranks above the yaml (see
-"What stays on the workstation" below). Keep that list and the roster in step
-by hand until then.
+**The orchestrator reads it at start.** Each orchestrator takes its own
+project's hosts, keyed on `fused_memory.project_id`, as its runner list
+(`orchestrator/src/orchestrator/config.py::load_config`):
+
+- An absent file means no roster hosts.
+- A roster that cannot be located, because none of `ORCH_VERIFY_HOSTS_FILE`,
+  `XDG_CONFIG_HOME` and `HOME` is set, fails the load.
+- A file that fails to parse fails the start. At a reload, it fails the reload
+  and the live config is kept.
+- A roster edit is restart-tier until task γ: a reload reports it as
+  `verify_runners` under `restart_required`.
+- A project's hosts have one home. If the project also has an inline
+  `verify_runners` block or a non-empty `ORCH_VERIFY_RUNNERS`, the load fails
+  and names both. `ORCH_VERIFY_RUNNERS='[]'` declares no inline runners, and it
+  shadows a yaml block. An `ORCH_VERIFY_RUNNERS` stopgap for a project the
+  roster already names must be removed before an orchestrator that reads the
+  roster (task 11734) is deployed, or its next start fails.
+- Runner names must be unique, and none may be `local`, the local slot's name.
+- `task_slots` and `trust` are read but have no effect until tasks γ and δ.
 
 ### What lives on the remote host
 
@@ -580,6 +594,14 @@ by hand until then.
   branch. The **load-bearing** push — the actual commit under verification —
   goes to a separate, namespaced ref instead, `refs/merge-verify/<request-id>`,
   which is never checked out and so needs no such configuration.
+  Before that push, every remote verify (merge and task alike) also mirrors
+  the project checkout's local tags (`refs/tags/*:refs/tags/*`) to the
+  runner's `git_remote` (`verify_runner.py::RemoteRunner._mirror_tags`), so a
+  test that gates on a release tag sees the same tag set on both hosts. A
+  remote tag pointing elsewhere is force-mirrored and announced with a
+  `runner_synced` event of kind `project_tag_mirror`; a host that refuses the
+  tags is benched rather than verifying with a lagging tag set. Tags that
+  exist only on the remote are left in place, not pruned.
 - **The orchestrator wrapper**, at `/usr/local/bin/orchestrator`
   (`VERIFY_HOST_WRAPPER_PATH` moves it), needed because a non-interactive
   `ssh host cmd` does not source `~/.bashrc`/`~/.profile`, so a bare
@@ -587,7 +609,9 @@ by hand until then.
   tracked template `scripts/deploy/verify-host-wrapper.template.sh`, never
   hand-written: it exports the dispatcher's own tool PATH
   (`verify_runner.py::REMOTE_TOOL_PATH_PRELUDE`) and the host's
-  `wrapper_env` defaults, logs a START and an EXIT line, and runs the
+  `wrapper_env` defaults, logs a START and an EXIT line (to
+  `~/.local/state/orchestrator/wrapper.log`, rolled to `wrapper.log.1` once it
+  passes 4 MiB, so it stays bounded), and runs the
   Dark-Factory checkout's venv entry point.
   **The shim contract (task 6565).** The run line is
   `"${ORCH_GATE_BIN:-<df_checkout_path>/.venv/bin/orchestrator}" "$@"`.
@@ -901,13 +925,15 @@ alone.
 The runner list the orchestrator dispatches to lives on the **dispatching**
 workstation, never on the remote host. The remote's per-host yaml (above) has
 no knowledge of the pool it belongs to; the workstation is what decides which
-hosts participate. Until task α2 lands, that list is the `verify_runners:`
-block in the dispatching project's own `dark-factory-orchestrator.yaml`, or
-`ORCH_VERIFY_RUNNERS` in the orchestrator's environment (the same entries as
-JSON). The environment ranks above the yaml
+hosts participate. That list is the project's entries in the roster file
+(above). A project with no roster entry can declare it inline instead: either
+the `verify_runners:` block in the dispatching project's own
+`dark-factory-orchestrator.yaml`, or `ORCH_VERIFY_RUNNERS` in the
+orchestrator's environment (the same entries as JSON). It cannot use both a
+roster entry and an inline list. The environment ranks above the yaml
 (`config.py::OrchestratorConfig.settings_customise_sources`), and keeps a
-private host name out of a tracked file. Each entry carries the values of one
-host's project entry in the roster.
+private host name out of a tracked file. Each inline entry carries the values
+of one host's project entry in the roster.
 
 Entry shape (`VerifyRunnerConfig`):
 
@@ -999,8 +1025,9 @@ Before a project flips its policy:
   do.** A process that cannot resolve its deployed commit offers no remote
   host to task verifies, and every one runs locally.
 - **Task-verify scopes share the project's systemd drop-in.** The scope name
-  is `df-verify-<tag>-<uuid>.scope`, and `verify.py::_scope_tag_for` derives
-  `<tag>` from the project root, not the verify role. So a
+  is `df-verify-<tag>-<uuid>.scope`, and
+  `shared/src/shared/verify_scope_tag.py::scope_tag_for` derives `<tag>` from
+  the project root, not the verify role. So a
   `df-verify-<tag>-.scope.d/` memory drop-in written for the project's merge
   verifies caps its task-verify scopes as well. Size it for both lanes
   running at once.

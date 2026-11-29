@@ -205,6 +205,15 @@ INFO_L0_MECHANICAL_ROLES: frozenset[str] = frozenset({
 
 DONE_STEP_COMMIT_ORPHAN_CLASS = 'done-step-commit-orphan'
 
+# The structured identities of the two harness-filed infra_issue classes whose
+# remedy is the subject task's content landing (task 3587). Each is set by
+# exactly one filing site in orchestrator/src/orchestrator/workflow.py:
+# TaskWorkflow._escalate_unreconciled_done_step and
+# TaskWorkflow._escalate_scope_invariant_violation. Matching on them, never on
+# summary prose, is what lets the moot judge recognise the class.
+DONE_STEP_COMMIT_SUGGESTED_ACTION = 'verify_wip_reconciliation'
+SCOPE_DIVERGENCE_SUGGESTED_ACTION = 'reconcile_lock_scope'
+
 # The bare role in-process harness code files under (workflow, merge worker,
 # exit contract); sentinel-prefixed roles are the rest of the harness namespace.
 HARNESS_ROLE = 'orchestrator'
@@ -233,7 +242,7 @@ def is_done_step_commit_orphan(esc: Escalation) -> bool:
     return (
         esc.agent_role == HARNESS_ROLE
         and esc.category == 'infra_issue'
-        and esc.suggested_action == 'verify_wip_reconciliation'
+        and esc.suggested_action == DONE_STEP_COMMIT_SUGGESTED_ACTION
     )
 
 

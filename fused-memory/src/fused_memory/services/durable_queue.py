@@ -33,6 +33,7 @@ from shared.async_sqlite_base import (
     connect_daemon,
 )
 from shared.sqlite_column_migration import add_column_if_missing
+from shared.write_queue_statuses import CLAIMABLE
 
 from fused_memory.services.queued_writes import (
     QueueCallback,
@@ -93,12 +94,18 @@ _DELETE_DEAD_BATCH_SIZE = 500
 # the extended budget. Nothing makes such a write terminal before its budget
 # runs out. Task 3586's payload-identity rule did until task 6369 removed it:
 # after task 3561 no producer's payload carried the uuid its write creates.
+#
+# 'APITimeoutError' (task 10241): an embedder stall now surfaces as the openai
+# SDK's APITimeoutError once its bounded attempts run out, rather than as
+# await_within's TimeoutError. Its MRO matches no other name here, so this
+# entry is what keeps that stall class's extended budget.
 DEFAULT_TRANSIENT_ERROR_NAMES = frozenset({
     'TimeoutError',
     'ConnectionError',
     'ConnectionResetError',
     'ServerDisconnectedError',
     'OperationalError',
+    'APITimeoutError',
 })
 
 # -- Schema ------------------------------------------------------------------
@@ -274,10 +281,7 @@ POST_EXECUTE_DEAD_PREFIX = (
     'post-execute failure (the backend write LANDED; do not blind-replay): '
 )
 
-#: The rows the queue still owes a write: a worker claims each once its
-#: ``next_retry_at`` is due.
-CLAIMABLE_STATUSES: tuple[str, ...] = ('pending', 'retry', 'parked')
-_CLAIMABLE_SQL = 'status IN ({})'.format(', '.join(f"'{s}'" for s in CLAIMABLE_STATUSES))
+_CLAIMABLE_SQL = 'status IN ({})'.format(', '.join(f"'{s}'" for s in CLAIMABLE))
 
 @dataclass(frozen=True)
 class _AttemptBudget:

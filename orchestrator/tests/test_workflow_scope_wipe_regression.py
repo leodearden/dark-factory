@@ -21,10 +21,12 @@ from unittest.mock import MagicMock
 import pytest
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeScheduler
+from escalation.classify import SCOPE_DIVERGENCE_SUGGESTED_ACTION
 from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.escalation_moot import MootClass, moot_class
 from orchestrator.module_charter import derive_modules
 from orchestrator.workflow import TaskWorkflow
 
@@ -186,6 +188,8 @@ async def test_wiped_record_no_longer_trips_merge_entry_tripwire(tmp_path: Path)
 
     (esc,) = queue.get_by_task(_TASK_ID)
     assert 'plan.files/metadata.files divergence detected' in esc.summary
+    assert esc.suggested_action == SCOPE_DIVERGENCE_SUGGESTED_ACTION
+    assert moot_class(esc, frozenset()) is MootClass.LANDING_KEYED
 
 
 @pytest.mark.asyncio

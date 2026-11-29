@@ -1,0 +1,48 @@
+{
+  "schema": "review-all-prd-return/1",
+  "run_id": "review-all-fixture-20261019",
+  "stream": "S3",
+  "pass": "author",
+  "session": {
+    "kind": "spawn",
+    "title": "prd:fixture S3"
+  },
+  "prd_path": "plans/review-all-fixture-s3-prd.md",
+  "manifest_path": "plans/review-all-fixture-s3-prd.capability-manifest.md",
+  "sidecar_path": "plans/review-all-fixture-s3-prd.capability-manifest.yaml",
+  "commits": [],
+  "open_questions": [
+    {
+      "id": "Q1",
+      "question": "Delete the gamma shim now, once its last importer moves, or keep it as a re-export?",
+      "options": [
+        "delete it now",
+        "delete it once its last importer moves",
+        "keep it as a re-export"
+      ],
+      "recommendation": "delete it once its last importer moves, because the one importer left would break",
+      "needs_human": true,
+      "source": "author"
+    },
+    {
+      "id": "Q2",
+      "question": "Does alpha or beta own seam contract C1, which gamma reads?",
+      "options": [
+        "alpha owns C1",
+        "beta owns C1"
+      ],
+      "recommendation": "alpha owns C1",
+      "needs_human": false,
+      "lead_rulable": false,
+      "source": "author"
+    }
+  ],
+  "rulings_in_session": [],
+  "seam_dependencies": [],
+  "xrefs": [],
+  "lead_actions": [],
+  "notes": "Spawned session; the gamma shim has one importer left and two questions for the sitting.",
+  "touches": [
+    "src/fixture/gamma.py"
+  ]
+}

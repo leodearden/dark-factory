@@ -26,7 +26,8 @@ pytestmark = [
 ]
 
 WALK = REPO_ROOT / 'scripts' / 'check_review_all_program_fixture.py'
-EXPECTED = ('B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14', 'B16')
+EXPECTED = ('B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14', 'B16',
+            'B17')
 MIRRORED_PROGRAM_DIR = PROGRAM_DIR.relative_to(REPO_ROOT)
 IMPORT_ANCHOR = 'from __future__ import annotations\n'
 SCENARIO_LINE = re.compile(r'^(B\d+) (ok|FAIL) ')

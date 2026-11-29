@@ -23,7 +23,7 @@ const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum } 
 // The Datum readers. Module scope, no fallback, bound under datum.js's own
 // names — see the CANONICAL note in datum.js's header.
 const { plainDatum, derivedDatum, servedDatum, datumView } = window.DF_DATUM;
-const { burndownStacks, burndownLegend, parityBannerState, burndownDatum, forecastText, projectBurndownBlock } = window.DF_BURNDOWN_BANDS;
+const { burndownStacks, burndownLegend, parityBannerState, burndownDatum, forecastText, heldReading, projectBurndownBlock } = window.DF_BURNDOWN_BANDS;
 const { reconRunCounts, reconSuccessPct, reconStatusTone } = window.DF_RECON_STATUS;
 // Every OrchTab count is a named reading over the served census — task_snapshot.js.
 const { projectCensus, censusOver, projectRows, viewRows, terminalSelectingProjects, createTerminalWindowHooks, censusSegments, censusHistory, terminalOfTotal, CENSUS_VIEWS: TASK_CENSUS_VIEWS, CENSUS_TILES: TASK_CENSUS_TILES } = window.DF_TASK_SNAPSHOT;
@@ -413,7 +413,7 @@ function OrchTab({ projectFilter, search }) {
                   <div>
                     <div style={{ fontSize: 11, color: 'var(--fg-3)', marginBottom: 4 }}>Started · {o.started}</div>
                     <div style={{ fontSize: 11, color: 'var(--fg-3)', marginBottom: 4 }}>Updated · {window.DF_SHELL.timeago(o.last_update)}</div>
-                    <div style={{ fontSize: 11, color: 'var(--fg-3)', marginBottom: 4 }}>Completed / day · {windowLabel(windowEcho(DF.__receipt, EP.burndown))}</div>
+                    <div style={{ fontSize: 11, color: 'var(--fg-3)', marginBottom: 4 }}>Closed / day (any path: gates, recon and bulk closes included) · {windowLabel(windowEcho(DF.__receipt, EP.burndown))}</div>
                     <div style={{ height: 50 }}><SP values={DF.BURNDOWN_BY_PROJECT[o.project]?.completed_per_day?.values || []} color={CP.accent} /></div>
                   </div>
                 </div>
@@ -1205,7 +1205,7 @@ function BurnTab({ projectFilter, displayWindow }) {
             deltaDir={pendingNow < pendingThen ? 'down' : 'up'}
             history={b.pending} sparkColor={CP.warn} />
         <ST label="Forecast clear" datum={burndownDatum(DF, b, 'forecast')} format={forecastText}
-            hint="7d vs lifetime velocity" history={b.pending} sparkColor={CP.ok} />
+            hint="backlog drain at the 7d vs lifetime close rate, not landings" history={b.pending} sparkColor={CP.ok} />
       </div>
 
       <div className="col-span-12" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -1240,7 +1240,7 @@ function BurnTab({ projectFilter, displayWindow }) {
           <div className="panel-head"><span className="title">Per project · summary</span></div>
           <div className="panel-body flush">
             <table className="tbl">
-              <thead><tr><th>Project</th><th className="num">Completed</th><th className="num">Running</th><th className="num">Blocked</th><th className="num">Pending</th><th>Trend</th></tr></thead>
+              <thead><tr><th>Project</th><th className="num">Completed</th><th className="num">Running</th><th className="num">Blocked</th><th className="num">Pending</th><th className="num">Held</th><th>Trend</th></tr></thead>
               <tbody>
                 {projects.map(p => {
                   const pb = projectBurndownBlock(DF, p.id);
@@ -1253,6 +1253,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                       <td className="num" style={{ color: CP.accent }}><DatumReading datum={pbLatest} format={r => r.counts.in_progress} /></td>
                       <td className="num" style={{ color: CP.bad }}><DatumReading datum={pbLatest} format={r => r.counts.blocked} /></td>
                       <td className="num" style={{ color: CP.warn }}><DatumReading datum={pbLatest} format={r => r.counts.pending} /></td>
+                      <td className="num" style={{ color: CP.info }}><DatumReading datum={pbLatest} format={heldReading} /></td>
                       <td style={{ width: 200 }}><div style={{ height: 22 }}><SP values={deriveVelocitySeries(pb.done, pb.labels, smoothSecs)} color={CP.accent} /></div></td>
                     </tr>
                   );
@@ -1274,6 +1275,7 @@ function BurnTab({ projectFilter, displayWindow }) {
             <Pip datum={pbLatest} format={r => r.counts.in_progress} color={CP.accent} label="running" />
             {last('blocked') > 0 && <Pip datum={pbLatest} format={r => r.counts.blocked} color={CP.bad} label="blocked" />}
             <Pip datum={pbLatest} format={r => r.counts.pending} color={CP.warn} label="pending" />
+            <Pip datum={pbLatest} format={heldReading} color={CP.info} />
             <span style={{ color: 'var(--fg-3)' }}>· <DatumReading datum={pbLatest} format={r => `${r.velocity.toFixed(1)}/day`} /></span>
           </>
         );
@@ -1304,7 +1306,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                   <div className="panel-head"><span className="title">Velocity</span></div>
                   <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                      <div><div className="mono" style={{ fontSize: 22, color: CP.ok }}><DatumReading datum={pbLatest} format={r => r.velocity.toFixed(1)} /></div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>completed/day</div></div>
+                      <div><div className="mono" style={{ fontSize: 22, color: CP.ok }}><DatumReading datum={pbLatest} format={r => r.velocity.toFixed(1)} /></div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>closed/day (any path)</div></div>
                       <div><div className="mono" style={{ fontSize: 22, color: CP.warn }}><DatumReading datum={pbLatest} format={r => r.counts.pending} /></div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>pending now</div></div>
                     </div>
                     <div>

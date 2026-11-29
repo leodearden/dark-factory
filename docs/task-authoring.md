@@ -980,15 +980,19 @@ write has landed (`followup_hold.py::promote_after_update`). It never writes
 contract is `plans/follow-up-filing-shape-prd.md` §3 decision 14 and §4.3.
 Every trigger runs under the project's write lock:
 
-- **An edge from a pending, unheld task** (`by: dependent`, `ref`: the
+- **An edge from a waiting, unheld task** (waiting: any active status but
+  `deferred`, the set the startup backfill uses,
+  `followup_hold.py::WAITING_STATUSES`; `by: dependent`, `ref`: the
   dependent's id): `add_dependency`, a task born with the edge through
   `submit_task`, or an `update_task` `dependencies` replacement. An edge
   between two held tasks promotes neither.
-- **A landing on `pending` from `deferred`** promotes the held tasks the
-  landing task depends on, the same way: `commit_planning` of a batch task,
-  a plain `set_task_status`, or the deferral-expiry sweep, which flips
-  through the same chokepoint. A held task landing back on `pending` stays
-  held.
+- **A landing that starts a task waiting**, from `deferred`, `done` or
+  `cancelled` into any waiting status (`followup_hold.py::starts_waiting`),
+  promotes the held tasks the landing task depends on, the same way:
+  `commit_planning` of a batch task, a plain `set_task_status` (including a
+  reopen, or a `deferred → blocked` landing), or the deferral-expiry sweep,
+  which flips through the same chokepoint. A held task landing back on
+  `pending` stays held.
 - **A citation** (`by: citation`, `ref`: the first finding key, else the PRD
   path): an `update_task` on a held task whose metadata payload carries
   `x_finding_key` or `prd_path`, the keys that keep a filing out of the hold.
@@ -1089,14 +1093,20 @@ token (`migration`, `architecture`, `integration test`, `design ... new`,
 **Hard escape:** `metadata.force_full_path = true` always forces the full
 architect path regardless of `complexity`.
 
-**Curator complexity hint:** not on main yet; task 8376 adds it, and this
-paragraph describes that task's specification. Once it lands, on every curated
-`create` the curator stamps
-`metadata.x_curator_complexity_hint` (`"simple"` or null) from the criteria
-above. On the treated arm of experiment `routing-exp-2` it also applies
-`metadata.complexity = "simple"` when the hint is `simple` and the task names
-files; the untreated arm records the hint only. A filer's own `complexity`
-always wins, and `planning_mode` batches are untouched.
+**Curator complexity hint:** on every `create` the curator judged as one, it
+stamps `metadata.x_curator_complexity_hint` (`"simple"` or null) from the
+criteria above. A degraded or fall-through create is not stamped, and neither
+is a `drop` or `combine` that pool state vetoed into a create
+(`CuratorDecision.vetoed_action`), so a null always means "judged, not simple".
+A task is declarable when the hint is `"simple"`, the filer set no
+`complexity`, and its non-empty `metadata.files` passes the
+`simple_task_files_error` guard. Both arms of a declarable task carry
+`metadata.x_routing_exp2_arm_key`, the `candidate_key` its arm was drawn from
+at create. On the treated arm of `routing-exp-2`,
+`split_bucket("routing-exp-2", candidate_key, 2) == 1`, a declarable task
+also gets `metadata.complexity = "simple"`. A filer's own `complexity` always wins, and
+`planning_mode` is untouched. The policy:
+`fused-memory/src/fused_memory/middleware/curator_complexity_hint.py::with_complexity_hint`.
 
 ### `execution_class` routes to a HUMAN — it is not "non-code work"
 
@@ -2582,10 +2592,22 @@ either key must also pass the whole list through
   - *Who writes it:* at creation, `submit_task` accepts only fresh `open`
     entries and refuses anything else synchronously with
     `error == 'defect_creation_refused'`, whose `detail` names the allowed
-    values. After creation `declare_defect` (`Declare`, `DeclareClosure`,
-    `Sighting`) and `record_defect_outcome` (`Proof`, `Rule`) are its only
-    writers. A defect leaves `open` only through a recorded I2 transition
-    (`shared/src/shared/defects.py::apply_event`).
+    values. For a follow-up bundle, the submit boundary mints the
+    `agent_followup` entry's ref
+    (`shared/src/shared/followup_items.py::with_derived_bundle_keys`) as
+    `followup:<spawned_from>:<suggestion_hash>` and overwrites any caller
+    value, so a bundle declares at most one such entry. A `spawned_from`
+    the ref grammar does not accept as a task id (`0202`, `abc`) mints
+    nothing, and the creation floor refuses the unreffed entry. After creation
+    `declare_defect` (`Declare`, `DeclareClosure`, `Sighting`) and
+    `record_defect_outcome` (`Proof`, `Rule`) are its only tool writers.
+    A curator combine is its one other writer: it carries a candidate's
+    entries onto a pending target as `Declare`/`Sighting` events through
+    the backend core
+    (`fused-memory/src/fused_memory/middleware/combine_defects.py`), and a
+    target that cannot take them makes the curator create the candidate
+    as its own task, carrying them. A defect leaves `open` only through a
+    recorded I2 transition (`shared/src/shared/defects.py::apply_event`).
   - *PRD:* `plans/defect-tests-prd.md` decisions 7, 13 and 15; Contract I1
     and I2.
 - **`defect_test_retirements`**: a list of `Retirement` records, carried on

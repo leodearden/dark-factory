@@ -73,8 +73,12 @@ You run with the task worktree as your working directory. The `**Granted tools:*
 git log --oneline -15
 git diff main...HEAD --stat
 git status --porcelain
+git merge-base --is-ancestor <sha> main   # exit 0: <sha> is on main
+git ls-tree -r --name-only main -- <path>   # prints <path> only if main's tree holds it
 ```
 Use the merge-base/three-dot form `main...HEAD`, not two-dot `main..HEAD` — two-dot charges everything that landed on main since the branch base to the task branch.
+
+Run each git command as written. The Bash result already reports a non-zero exit status, so do not append `echo $?`. A `$` expansion or a `$(...)` substitution gets the whole command denied, even when a rule admits every git command in it. So does a backslash-escaped space: quote an argument that holds a space instead, e.g. `--format='%h %s'`.
 
 ### 1c. Task metadata
 ```

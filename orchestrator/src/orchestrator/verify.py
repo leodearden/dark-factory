@@ -49,8 +49,16 @@ from shared.psi import cpu_some10_or_none, read_psi_sample
 from shared.python_env import without_python_env_selection
 from shared.secret_env import without_account_pool
 from shared.verify_admission import acquire_task_slot, is_gated_role, nice_prefix
+from shared.verify_scope_tag import scope_tag_for, verify_scope_unit_name
 
-from orchestrator import remote_gate, verify_evidence, verify_fallback_floor, verify_plan
+from orchestrator import (
+    narrow_gate_delta,
+    narrow_gate_plan,
+    remote_gate,
+    verify_evidence,
+    verify_fallback_floor,
+    verify_plan,
+)
 from orchestrator.cargo_scope import discover_workspace_crates, files_to_crates
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 
@@ -61,6 +69,15 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 # flake_ledger depends only on shared.sqlite_sync_base, so there is no cycle.
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
+from orchestrator.narrow_gate_class import (
+    ChangedPath,
+    GateClassification,
+    GateMiss,
+    MergeGateResolution,
+    MissReason,
+    classify_docs_change,
+)
+from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
@@ -129,6 +146,12 @@ from orchestrator.verify_cmd import (
     with_defect_plugin,
     with_junitxml,
     with_pytest_timeout,
+)
+from orchestrator.verify_command_resources import (
+    CommandCapture,
+    CommandResources,
+    allocate_command_capture,
+    watch_relocations,
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log
 
@@ -3250,6 +3273,12 @@ def _build_summary_payload(
     read with ``.get`` like ``segments``, so a hand-built remote run reads
     None: not recorded.
 
+    ``resources`` (task 6355) is the command's C4 record, which the budget
+    census reads. ``None`` there means the leg was segmented (each executed
+    segment carries its own record), or the run was hand-built by the remote
+    path, which carries no record until PRD leaf 5 brings it back; ``.get``
+    serves those hand-built runs.
+
     A NEGATIVE rc is not a quiet outcome — it is asyncio reporting that the
     process was terminated by signal ``-rc`` and never got to exit at all, so
     it is the LOUDEST possible outcome and sorts above every non-negative rc
@@ -3288,6 +3317,7 @@ def _build_summary_payload(
                 'load': r.get('load'),
                 'slot_wait_secs': r.get('slot_wait_secs'),
                 'carried_over': r.get('carried_over'),
+                'resources': r.get('resources'),
             }
             for r in active_runs
         ],
@@ -4431,6 +4461,167 @@ def _merge_config_only_diff_forces_full_gate(
     )
 
 
+async def narrow_merge_gate_decision(
+    worktree: Path,
+    config: OrchestratorConfig,
+    *,
+    base_sha: str,
+    merge_sha: str,
+) -> NarrowGateDecision:
+    """THE merge-role narrow resolution for the merge *merge_sha* onto *base_sha*, checked out at *worktree*.
+
+    The docs or comments gate when the real tree delta qualifies and its evidence is on disk;
+    otherwise the full gate, with the miss that sent it there (docs/narrow-merge-gate.md). The
+    2838 globs and reify's verify-pipeline-guard still force the full gate, through the helpers
+    above. Never raises: a fault degrades to the full gate rather than stalling the merge lane.
+    """
+    if not config.narrow_merge_gate.enabled:
+        return NarrowGateDecision.full(GateMiss(MissReason.DISABLED))
+    try:
+        return await _narrow_merge_gate_decision_body(worktree, config, base_sha, merge_sha)
+    except Exception:
+        logger.warning('narrow_merge_gate_decision: unexpected error for %s; full gate', worktree, exc_info=True)
+        return NarrowGateDecision.full(GateMiss(MissReason.DECISION_FAULT))
+
+
+async def _narrow_merge_gate_decision_body(
+    worktree: Path, config: OrchestratorConfig, base_sha: str, merge_sha: str,
+) -> NarrowGateDecision:
+    if await narrow_gate_delta.read_head(worktree) != merge_sha:
+        return NarrowGateDecision.full(GateMiss(MissReason.EVIDENCE_ABSENT))
+    delta = await narrow_gate_delta.read_tree_delta(worktree, base_sha, merge_sha)
+    if delta is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
+
+    async def classify() -> GateClassification:
+        return await narrow_gate_delta.classify_tree_delta(
+            worktree, base_sha, merge_sha, config.narrow_merge_gate.docs_paths,
+        )
+
+    return await _narrow_gate_decision_over_delta(worktree, config, merge_sha, delta, classify)
+
+
+async def rebase_docs_gate_decision(
+    worktree: Path,
+    config: OrchestratorConfig,
+    *,
+    verified_merge_sha: str,
+    rebased_from: str,
+    rebased_onto: str,
+    merge_sha: str,
+) -> NarrowGateDecision:
+    """The docs gate for the rebased tree *merge_sha* at *worktree*, when its only difference from the verified tree is docs-class.
+
+    DOCS only when both the intervening main delta (*rebased_from*..*rebased_onto*) and the
+    realized delta (*verified_merge_sha*..*merge_sha*) are class A and the narrow gate's evidence
+    checks hold; otherwise the full gate with the miss (docs/narrow-merge-gate.md, task 6661).
+    Off, reading no git, unless both ``narrow_merge_gate.enabled`` and ``reverify_docs_delta`` are
+    set. Never raises: a fault degrades to the full gate.
+    """
+    gate = config.narrow_merge_gate
+    if not (gate.enabled and gate.reverify_docs_delta):
+        return NarrowGateDecision.full(GateMiss(MissReason.DISABLED))
+    try:
+        return await _rebase_docs_gate_decision_body(
+            worktree, config, verified_merge_sha, rebased_from, rebased_onto, merge_sha,
+        )
+    except Exception:
+        logger.warning('rebase_docs_gate_decision: unexpected error for %s; full gate', worktree, exc_info=True)
+        return NarrowGateDecision.full(GateMiss(MissReason.DECISION_FAULT))
+
+
+async def _rebase_docs_gate_decision_body(
+    worktree: Path, config: OrchestratorConfig,
+    verified_merge_sha: str, rebased_from: str, rebased_onto: str, merge_sha: str,
+) -> NarrowGateDecision:
+    if await narrow_gate_delta.read_head(worktree) != merge_sha:
+        return NarrowGateDecision.full(GateMiss(MissReason.EVIDENCE_ABSENT))
+    intervening = await narrow_gate_delta.read_tree_delta(worktree, rebased_from, rebased_onto)
+    realized = await narrow_gate_delta.read_tree_delta(worktree, verified_merge_sha, merge_sha)
+    if intervening is None or realized is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
+    intervening_paths = {change.path for change in intervening}
+    delta = (*intervening, *(change for change in realized if change.path not in intervening_paths))
+    # Pure and cheap, so it runs before the evidence scan: most moves of main are code, and miss here.
+    classification = _classify_docs_deltas((intervening, realized), config.narrow_merge_gate.docs_paths)
+    if classification.miss is not None:
+        return NarrowGateDecision.full(classification.miss, tuple(change.path for change in delta))
+
+    async def classified() -> GateClassification:
+        return classification
+
+    return await _narrow_gate_decision_over_delta(worktree, config, merge_sha, delta, classified)
+
+
+def _classify_docs_deltas(deltas: Sequence[Sequence[ChangedPath]], docs_paths: Sequence[str]) -> GateClassification:
+    """DOCS when ``classify_docs_change`` admits every one of *deltas*; otherwise the first one's miss."""
+    for delta in deltas:
+        classification = classify_docs_change(delta, docs_paths)
+        if classification.miss is not None:
+            return classification
+    return GateClassification(MergeGateResolution.DOCS)
+
+
+async def _narrow_gate_decision_over_delta(
+    worktree: Path,
+    config: OrchestratorConfig,
+    merge_sha: str,
+    delta: Sequence[ChangedPath],
+    classify: Callable[[], Awaitable[GateClassification]],
+) -> NarrowGateDecision:
+    """The narrow decision for *delta* landing as *merge_sha*: evidence first, then *classify*, then the command set."""
+    tree_paths = await narrow_gate_delta.list_tree_paths(worktree, merge_sha)
+    if tree_paths is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
+    changed = tuple(change.path for change in delta)
+    if not delta:
+        return NarrowGateDecision.full(GateMiss(MissReason.EMPTY_DELTA))
+    modules = list(config.module_configs_or_empty.values())
+    lister = narrow_gate_plan.module_test_lister(tree_paths, [mc.prefix for mc in modules])
+    miss = await _narrow_gate_evidence_miss(worktree, config, delta, [t for mc in modules for t in lister(mc.prefix)])
+    if miss is not None:
+        return NarrowGateDecision.full(miss, changed)
+    classification = await classify()
+    if classification.miss is not None:
+        return NarrowGateDecision.full(classification.miss, changed)
+    # The guard-family scan reads and parses thousands of test files: keep it off the event loop (INV-8).
+    plan = await asyncio.to_thread(
+        narrow_gate_plan.narrow_gate_plan,
+        classification.resolution, changed, modules,
+        list_pkg_tests=lister, worktree_reader=_worktree_reader(worktree, cache={}),
+    )
+    if plan is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.EMPTY_COMMAND_SET), changed)
+    return NarrowGateDecision(classification, plan, changed)
+
+
+async def _narrow_gate_evidence_miss(
+    worktree: Path,
+    config: OrchestratorConfig,
+    delta: Sequence[ChangedPath],
+    module_tests: Sequence[str],
+) -> GateMiss | None:
+    """The miss when *worktree*'s disk cannot vouch for the delta, or a full-gate backstop fires.
+
+    Every present changed path and every registered module's test file must be on disk: a
+    clobbered worktree (incident 83336a32) would otherwise shrink what the narrow gate runs.
+    """
+    present = [change.path for change in delta if change.status != 'D']
+    absent = await asyncio.to_thread(_first_absent_file, worktree, (*present, *sorted(module_tests)))
+    if absent is not None:
+        return GateMiss(MissReason.EVIDENCE_ABSENT, absent)
+    if _merge_config_only_diff_forces_full_gate(config, [change.path for change in delta]):
+        return GateMiss(MissReason.FORCED_FULL_GATE)
+    if await _verify_pipeline_guard_requires_full_gate(worktree, present):
+        return GateMiss(MissReason.FORCED_FULL_GATE)
+    return None
+
+
+def _first_absent_file(worktree: Path, paths: Sequence[str]) -> str | None:
+    """The first of *paths* that is not a file under *worktree*; thousands of stats, so callers run it off the event loop (INV-8)."""
+    return next((path for path in paths if not (worktree / path).is_file()), None)
+
+
 def _single_subproject_prefix(files: list[str], worktree: Path | None) -> str | None:
     """Return the sole top-level subproject directory shared by *files*, else ``None``.
 
@@ -4997,6 +5188,9 @@ class CheckRun:
     # True when verify's scope launcher refused to start this leg's command
     # (task 7339). LAST field, as above, and kept out of ``to_dict``.
     scope_launch_refused: bool = False
+    # C4 (task 6355): shape and states at verify_command_resources.py::CommandResources.
+    # None when no single command ran (skipped, or segmented: see segments[].resources).
+    resources: 'CommandResources | None' = None
 
     def __post_init__(self) -> None:
         if self.carried_over and self.cmd is None:
@@ -5023,9 +5217,9 @@ class CheckRun:
     def to_dict(self) -> dict:
         """Serialise to the runs-dict schema consumed by ``_persist_attempt_logs``/
         ``_build_summary_payload``/``archive_verify_logs``
-        (all take ``list[dict]``) — the exact 12-key shape (label/cmd/rc/output/
+        (all take ``list[dict]``) — the exact 13-key shape (label/cmd/rc/output/
         timed_out/started_at/duration_secs/segments/load/slot_wait_secs/admission/
-        carried_over), 7 of which were previously hand-built inline in
+        carried_over/resources), 7 of which were previously hand-built inline in
         ``run_verification``.
 
         ``started_at`` is normalised via ``or ''``: a skipped check's
@@ -5051,6 +5245,12 @@ class CheckRun:
 
         ``carried_over`` (task 5624) is emitted unconditionally as well: True
         marks a leg whose timing belongs to the attempt's first pass.
+
+        ``resources`` (task 6355) is emitted unconditionally: absent means the
+        run predates the C4 record, ``None`` means no single command ran
+        (skipped, or segmented: each segment's record is in ``segments``). A
+        summary also reads ``None`` for a remote run, which builds no CheckRun
+        (``_build_summary_payload``).
         """
         return {
             'label': self.label,
@@ -5065,6 +5265,7 @@ class CheckRun:
             'slot_wait_secs': self.slot_wait_secs,
             'admission': None if self.admission is None else self.admission.to_dict(),
             'carried_over': self.carried_over,
+            'resources': None if self.resources is None else self.resources.to_dict(),
         }
 
 
@@ -5201,7 +5402,7 @@ class VerifyResult:
     contention: dict | None = None
     # Machine-readable record of the VerifyPlan (verify_plan.py, PRD task γ)
     # that drove this verification attempt: VerifyPlan.to_dict() — {'runs':
-    # [...], 'needs_pipeline_guard_check': bool}. Deliberately a plain
+    # [...], 'needs_pipeline_guard_check': bool, 'screen_notes': [...]}. Deliberately a plain
     # JSON-native dict (NOT a nested VerifyPlan dataclass), mirroring
     # `contention` immediately above, so the generic codec
     # (result_to_dict=asdict / result_from_dict=VerifyResult(**d)) round-trips
@@ -5366,6 +5567,8 @@ class VerifyResult:
     cache_record: CacheRecord | None = remote_gate.off_wire_field(default=None, compare=False)
     # The runner's report of its units for the dispatcher's recorder, on the wire (task 9123).
     cache_report: CacheReport | None = field(default=None, compare=False)
+    # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
+    narrow_gate: MergeGateResolution | None = None
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
@@ -5381,6 +5584,29 @@ class VerifyResult:
         if self.units is not None:
             self.units = verify_evidence.units_from_wire(self.units)
         self.cache_mode = CacheMode(self.cache_mode)
+        if self.narrow_gate is not None:
+            self.narrow_gate = MergeGateResolution(self.narrow_gate)
+            if not self.narrow_gate.is_narrow:
+                raise ValueError(
+                    f'VerifyResult.narrow_gate must be None or a narrow resolution, got {self.narrow_gate.value!r}',
+                )
+
+    @property
+    def ran_narrow_gate(self) -> bool:
+        """Whether this verdict ran only a narrow gate's command set (docs/narrow-merge-gate.md)."""
+        return self.narrow_gate is not None and self.narrow_gate.is_narrow
+
+    @property
+    def is_whole_tree_evidence(self) -> bool:
+        """Whether this verdict ran a gate over the whole tree: not a trivial pass, nor a narrow gate's."""
+        return not self.trivial and not self.ran_narrow_gate
+
+    @property
+    def partial_evidence_label(self) -> str | None:
+        """What this verdict ran short of the whole tree, its narrow gate or 'trivial'; None for whole-tree evidence."""
+        if self.is_whole_tree_evidence:
+            return None
+        return self.narrow_gate.value if self.narrow_gate is not None else 'trivial'
 
     @property
     def plan_hash(self) -> str | None:
@@ -5484,48 +5710,15 @@ class VerifyResult:
         return '\n\n'.join(sections) if sections else self.summary
 
 
-def _scope_tag_for(project_root: Path) -> str:
-    """Derive a deterministic, systemd-name-safe per-project scope tag.
-
-    All ``orchestrator-*.service`` units (reify, dark-factory, know-live, …)
-    run the SAME orchestrator package under ONE shared ``systemctl --user``
-    session, so ``df-verify-*.scope`` is a single per-user namespace shared
-    across projects.  Embedding this tag in the verify-scope unit name
-    (``df-verify-{tag}-{uuid}.scope``) lets each orchestrator's startup sweep
-    reap ONLY its own leftovers — a bare-glob sweep would reap a sibling
-    project's LIVE in-flight verify scope during a rolling fleet restart.
-
-    The tag is ``{basename-slug}-{path-hash}``:
-
-    - the ``project_root`` basename, lowercased and sanitized to ``[a-z0-9-]``
-      (operator-legible), bounded in length to keep the total unit name within
-      systemd's limit; and
-    - the first 8 hex chars of ``sha1(str(resolved_path))`` so two projects
-      that share a basename but live at different absolute paths still get
-      distinct tags (collision-resistant disambiguation).
-
-    Pure and deterministic: the same ``project_root`` always yields the same
-    tag, so a fresh boot reaps its dead predecessor's same-tagged scopes.
-    """
-    resolved = Path(project_root).resolve()
-    slug = re.sub(r'[^a-z0-9-]+', '-', resolved.name.lower()).strip('-')
-    # Bound the slug so the whole df-verify-{slug}-{hash}-{uuid}.scope name
-    # stays well within systemd's unit-name length limit.
-    slug = slug[:32] or 'proj'
-    digest = hashlib.sha1(str(resolved).encode()).hexdigest()[:8]
-    return f'{slug}-{digest}'
-
-
 def _verify_scope_name(scope_tag: str) -> str:
-    """Build a per-project, uuid-unique transient verify-scope unit name.
+    """A uuid-unique transient verify-scope unit name for *scope_tag*.
 
-    Shape: ``df-verify-{scope_tag}-{uuid}.scope``.  The ``df-verify-`` prefix
-    is preserved (existing prefix matchers are unaffected); ``scope_tag`` (see
-    ``_scope_tag_for``) confines the leftover-scope startup sweep to THIS
-    project; the 12-hex uuid segment keeps concurrent verifies from colliding
-    on a unit name.
+    The 12-hex instance keeps concurrent verifies from colliding on a unit
+    name. The ``df-verify-<tag>-<instance>.scope`` shape and the per-project
+    tag rule have one home, ``shared/src/shared/verify_scope_tag.py``, so the
+    load recorder parses exactly what this builds.
     """
-    return f'df-verify-{scope_tag}-{uuid.uuid4().hex[:12]}.scope'
+    return verify_scope_unit_name(scope_tag, uuid.uuid4().hex[:12])
 
 
 async def _kill_cgroup_scope(unit: str) -> None:
@@ -5591,8 +5784,9 @@ async def reap_leftover_verify_scopes(project_root: Path) -> list[str]:
     Cross-project safety: every ``orchestrator-*.service`` unit shares ONE
     per-user ``systemctl --user`` session, so ``df-verify-*.scope`` is a single
     shared namespace.  The enumeration is TAG-SCOPED to
-    ``df-verify-{tag}-*.scope`` (see ``_scope_tag_for``) AND the returned names
-    are DEFENSIVELY re-filtered to the same ``df-verify-{tag}-…\\.scope`` shape,
+    ``df-verify-{tag}-*.scope`` (``shared.verify_scope_tag.scope_tag_for``) AND
+    the returned names are DEFENSIVELY re-filtered to the same
+    ``df-verify-{tag}-…\\.scope`` shape,
     so a sibling project's LIVE in-flight verify scope can never be reaped even
     if the ``systemctl`` glob were to over-return.  systemd guarantees one
     incarnation per unit, and this runs before this incarnation's first
@@ -5604,7 +5798,7 @@ async def reap_leftover_verify_scopes(project_root: Path) -> list[str]:
     """
     if shutil.which('systemctl') is None or shutil.which('systemd-run') is None:
         return []
-    tag = _scope_tag_for(project_root)
+    tag = scope_tag_for(project_root)
     pattern = f'df-verify-{tag}-*.scope'
     listing = ''
     with contextlib.suppress(Exception):
@@ -6468,6 +6662,7 @@ async def _reap_command_subtree(
     proc: asyncio.subprocess.Process | None,
     pgid: int | None,
     scope_unit: str | None,
+    capture: CommandCapture | None = None,
 ) -> None:
     """Kill a spawned verify command's whole subtree: its launch scope and every
     scope its session moved into
@@ -6478,6 +6673,9 @@ async def _reap_command_subtree(
     costs the kills: a failure finds nothing, and a cancellation during it
     still kills the launch scope and the process group before propagating.
 
+    A *capture* reads the live launch scope's counters just before the kills,
+    naming the scopes discovery found.
+
     A no-op when the spawn never returned a process: either it failed before
     any scope existed, or it was interrupted and asyncio's spawn cleanup
     already killed the child."""
@@ -6487,6 +6685,9 @@ async def _reap_command_subtree(
     try:
         relocated = await _discover_relocated_scopes(proc, scope_unit)
     finally:
+        if capture is not None:
+            with contextlib.suppress(Exception):
+                capture.read_before_kill(relocated)
         launched = [] if scope_unit is None else [scope_unit]
         for unit in [*launched, *sorted(relocated)]:
             await _kill_cgroup_scope(unit)
@@ -6532,6 +6733,23 @@ def _exited_outcome(
     return rc, output, False
 
 
+def _launch_scope_unit(use_cgroup_scope: bool, scope_tag: str | None) -> str | None:
+    """The scope unit ``_run_cmd`` launches its command in; ``None`` runs it unscoped.
+
+    The tag is refused whether or not ``systemd-run`` is on PATH, so a missing
+    or malformed tag never hides behind a host without it.
+    """
+    if not use_cgroup_scope:
+        return None
+    if scope_tag is None:
+        raise ValueError(
+            'use_cgroup_scope=True needs a scope_tag '
+            '(shared/src/shared/verify_scope_tag.py::scope_tag_for)'
+        )
+    unit = _verify_scope_name(scope_tag)
+    return unit if shutil.which('systemd-run') is not None else None
+
+
 async def _run_cmd(
     cmd: str,
     cwd: Path,
@@ -6540,23 +6758,29 @@ async def _run_cmd(
     log_path: 'Path | None' = None,
     *,
     use_cgroup_scope: bool = False,
-    scope_tag: str = '',
+    scope_tag: str | None = None,
     slice_name: str | None = None,
     cpu_weight: int | None = None,
     memory_properties: tuple[str, ...] = (),
     clock_stop: ClockStopConfig | None = None,
     defect_plugin: bool = False,
+    capture: CommandCapture | None = None,
 ) -> tuple[int, str, bool]:
     """Run a shell command, return (returncode, combined output, timed_out).
 
     The triple is a ``ScopeLaunchRefused`` when the scope launcher exited
     without ever starting the command (``scope_launch_handshake.py``).
 
+    A scoped command with a *capture* records its C4 resources
+    (``orchestrator/src/orchestrator/verify_command_resources.py``).
+
     When *env* is non-None, it is merged on top of ``os.environ`` and passed
     to the subprocess so callers can inject build accelerators like
     ``RUSTC_WRAPPER=sccache`` without mutating the parent process's env.
 
-    When *use_cgroup_scope* is True and ``systemd-run`` is available, the
+    When *use_cgroup_scope* is True, *scope_tag*
+    (``shared/src/shared/verify_scope_tag.py::scope_tag_for``) is required and
+    checked before anything spawns. If ``systemd-run`` is available, the
     command is launched inside a transient systemd ``--user --scope`` (its own
     cgroup) so any abnormal exit after the spawn (a timeout, a cancel, or
     another exception such as a log-write ``OSError``) reaps the WHOLE subtree
@@ -6608,6 +6832,7 @@ async def _run_cmd(
     so that python children (pytest, ruff, pyright via uv) flush their stdout
     per-line — necessary for the partial-log invariant under heavy buffering.
     """
+    scope_unit = _launch_scope_unit(use_cgroup_scope, scope_tag)
     # PYTHONUNBUFFERED is the cheap-but-decisive lever: without it pytest's
     # progress dots stay in stdio buffers and never reach our streaming loop,
     # so a hanging subprocess produces an opaque ``Command timed out after …``
@@ -6650,10 +6875,8 @@ async def _run_cmd(
 
     proc = None
     pgid: int | None = None
-    scope_unit: str | None = None
     handshake: ScopeLaunchHandshake | None = None
-    if use_cgroup_scope and shutil.which('systemd-run') is not None:
-        scope_unit = _verify_scope_name(scope_tag)
+    watcher: asyncio.Task[None] | None = None
     # Populated by the clock-stop loop, via _clock_stop_reason evaluated AT
     # THE STOP (task 3806), before raising TimeoutError — so the except
     # handler can emit a message with the real elapsed wall time and, when
@@ -6671,10 +6894,13 @@ async def _run_cmd(
             # forwarding stdio to our pipe; --collect auto-removes the scope when
             # it exits (no unit leak on the normal-completion path).
             handshake = ScopeLaunchHandshake()
+            if capture is not None:
+                capture.launched(scope_unit)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *_scope_launch_argv(scope_unit, slice_name, cpu_weight, memory_properties),
-                    '/bin/bash', '-c', handshake.payload(cmd),
+                    '/bin/bash', '-c',
+                    handshake.payload(cmd if capture is None else capture.wrap(cmd)),
                     cwd=str(cwd),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
@@ -6684,6 +6910,10 @@ async def _run_cmd(
                 )
             finally:
                 handshake.release_writer()
+            if capture is not None:
+                watcher = asyncio.create_task(
+                    watch_relocations(proc, launched_in=scope_unit, capture=capture)
+                )
         else:
             proc = await asyncio.create_subprocess_shell(
                 cmd,
@@ -6858,7 +7088,7 @@ async def _run_cmd(
         rc = proc.returncode if proc.returncode is not None else 1
         return _exited_outcome(rc, buf.decode(errors='replace'), handshake)
     except TimeoutError:
-        await _reap_command_subtree(proc, pgid, scope_unit)
+        await _reap_command_subtree(proc, pgid, scope_unit, capture)
         if _cs_timeout_msg:
             # Clock-stop path: include actual wall time and which deadline
             # fired so infra_timeout incidents are distinguishable in the
@@ -6867,14 +7097,17 @@ async def _run_cmd(
             return 1, f'Command clock-stop timed out ({_cs_timeout_msg[-1]}): {cmd}', True
         return 1, f'Command timed out after {timeout}s: {cmd}', True
     except asyncio.CancelledError:
-        await _reap_command_subtree(proc, pgid, scope_unit)
+        await _reap_command_subtree(proc, pgid, scope_unit, capture)
         raise
     except Exception as e:
-        await _reap_command_subtree(proc, pgid, scope_unit)
+        await _reap_command_subtree(proc, pgid, scope_unit, capture)
         return 1, f'Command failed: {e}', False
     finally:
         if handshake is not None:
             handshake.close()
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.wait({watcher})
 
 
 _CHAIN_BUDGET_EXHAUSTED = 'chain wall-clock budget exhausted before this segment started'
@@ -8008,6 +8241,23 @@ async def run_verification(
             infix = ''
         return verify_dir / f'attempt-{current_attempt}{infix}.{label}.log'
 
+    def _command_resources(
+        capture: CommandCapture, *, label: LegSlot, segment: str | None, started_at: str,
+    ) -> CommandResources:
+        """One command's C4 record, stamped with this verify's identity."""
+        return capture.record(
+            project=config.fused_memory.project_id,
+            role=role,
+            task_id=task_id,
+            attempt=attempt_id,
+            module=module_prefix,
+            leg=label.value,
+            segment=segment,
+            plan_id=None if admission_request is None else admission_request.plan_id,
+            started_at=started_at,
+            ended_at=datetime.now(UTC).isoformat(),
+        )
+
     async def _run_leg_command(
         leg_cmd: str,
         *,
@@ -8154,7 +8404,7 @@ async def run_verification(
             _scope_kw: _ScopeKw = (
                 {
                     'use_cgroup_scope': True,
-                    'scope_tag': _scope_tag_for(config.project_root),
+                    'scope_tag': scope_tag_for(config.project_root),
                     'slice_name': project_slice_name(config.fused_memory.project_id),
                     'cpu_weight': _resolve_scope_cpu_weight(config, role),
                     'memory_properties': config.verify_cgroup_memory.systemd_properties(),
@@ -8221,9 +8471,11 @@ async def run_verification(
                     len(chain_segments),
                 )
             if chain_segments is not None:
-                # Each segment's own xdist facts (task 5671), keyed by label and
-                # attached to its segment dict once _run_segmented returns.
+                # Each segment's own xdist facts (task 5671) and C4 record (task
+                # 6355), keyed by label and attached to its segment dict once
+                # _run_segmented returns.
                 segment_xdist: dict[str, dict] = {}
+                segment_resources: dict[str, dict] = {}
 
                 async def _run_one_segment(
                     segment_cmd: str,
@@ -8292,18 +8544,26 @@ async def run_verification(
                             governed = (
                                 f'{shlex.join(seg_prefix)} /bin/bash -c {shlex.quote(governed)}'
                             )
-                    return await _run_cmd(
-                        governed,
-                        segment_cwd,
-                        segment_timeout,
-                        env=leg_env or None,
-                        log_path=_stream_log_path(
-                            f'{label}.{segment_label}', current_attempt,
-                        ),
-                        **_scope_kw,
-                        **_clock_kw,
-                        **segment_plugin_kw,
-                    )
+                    segment_started_at = datetime.now(UTC).isoformat()
+                    async with allocate_command_capture() as capture:
+                        segment_outcome = await _run_cmd(
+                            governed,
+                            segment_cwd,
+                            segment_timeout,
+                            env=leg_env or None,
+                            log_path=_stream_log_path(
+                                f'{label}.{segment_label}', current_attempt,
+                            ),
+                            **_scope_kw,
+                            **_clock_kw,
+                            **segment_plugin_kw,
+                            capture=capture,
+                        )
+                        segment_resources[segment_label] = _command_resources(
+                            capture, label=label, segment=segment_label,
+                            started_at=segment_started_at,
+                        ).to_dict()
+                    return segment_outcome
 
                 rc, out, timed_out_flag, segment_dicts = await _run_segmented(
                     chain_segments,
@@ -8316,24 +8576,34 @@ async def run_verification(
                 )
                 # A not_run segment was never rendered, so it ran with nothing.
                 segment_dicts = [
-                    {**seg, 'xdist': segment_xdist.get(seg['label'])}
+                    {
+                        **seg,
+                        'xdist': segment_xdist.get(seg['label']),
+                        'resources': segment_resources.get(seg['label']),
+                    }
                     for seg in segment_dicts
                 ]
                 scope_launch_refused = _segments_red_only_from_scope_launch_refusal(
                     segment_dicts,
                 )
+                resources = None
             else:
                 segment_dicts = None
-                outcome = await _run_cmd(
-                    cmd,
-                    worktree,
-                    timeout,
-                    env=leg_env or None,
-                    log_path=_stream_log_path(label, current_attempt),
-                    **_scope_kw,
-                    **_clock_kw,
-                    **_plugin_kw,
-                )
+                async with allocate_command_capture() as capture:
+                    outcome = await _run_cmd(
+                        cmd,
+                        worktree,
+                        timeout,
+                        env=leg_env or None,
+                        log_path=_stream_log_path(label, current_attempt),
+                        **_scope_kw,
+                        **_clock_kw,
+                        **_plugin_kw,
+                        capture=capture,
+                    )
+                    resources = _command_resources(
+                        capture, label=label, segment=None, started_at=started_at,
+                    )
                 rc, out, timed_out_flag = outcome
                 scope_launch_refused = isinstance(outcome, ScopeLaunchRefused)
             # Both branches converge here, still INSIDE the slot and one
@@ -8455,6 +8725,7 @@ async def run_verification(
                 rc=rc, timed_out=timed_out_flag,
             ),
             scope_launch_refused=scope_launch_refused,
+            resources=resources,
         )
 
     async def _run_or_skip_timed(
@@ -9768,6 +10039,31 @@ def _settled_against(replay: ReplayPlan, result: VerifyResult) -> VerifyResult:
     return replace(result, units=units, cache_record=record, cache_mode=mode)
 
 
+async def _run_narrow_gate(
+    decision: NarrowGateDecision | None,
+    registry: list[ModuleConfig],
+    execute: Callable[[verify_plan.VerifyPlan, list[ModuleConfig]], Awaitable[VerifyResult]],
+    persist: Callable[[dict], None],
+) -> VerifyResult | None:
+    """The verdict of *decision*'s narrow plan over *registry*; None when the full gate must run instead.
+
+    A full decision carries no plan. A plan the registry would run no command of is refused too:
+    a merge verdict never vouches for a tree nothing ran on (INV-1).
+    """
+    if decision is None or decision.plan is None:
+        return None
+    scoped = _executed_module_configs_from_plan(registry, decision.plan)
+    commands = sum(cmd is not None for mc in scoped for cmd in (mc.test_command, mc.lint_command, mc.type_check_command))
+    if not commands:
+        logger.warning('Verification mode: %s has no registered command to run; full gate', decision.resolution)
+        return None
+    logger.info('Verification mode: %s (%d command(s))', decision.resolution, commands)
+    plan_dict = decision.plan.to_dict()
+    persist(plan_dict)
+    result = await execute(decision.plan, scoped)
+    return replace(result, plan=plan_dict, narrow_gate=decision.resolution)
+
+
 async def run_scoped_verification(
     worktree: Path,
     config: OrchestratorConfig,
@@ -9784,8 +10080,11 @@ async def run_scoped_verification(
     event_store: 'EventStore | None' = None,
     admission_plan: AdmissionPlan | None = None,
     verify_cache: CacheAccess | None = None,
+    narrow_gate: NarrowGateDecision | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
+
+    A narrow *narrow_gate* at role ``'merge'`` runs exactly its plan instead (docs/narrow-merge-gate.md).
 
     *verify_cache* joins the verify-result cache: dispatcher-side callers pass
     the harness's one ``CacheAccess.on_dispatcher``, keyed on its deployed sha;
@@ -9846,6 +10145,7 @@ async def run_scoped_verification(
         event_store=event_store,
         admission_plan=admission_plan,
         verify_cache=verify_cache,
+        narrow_gate=narrow_gate,
     )
     return await _recorded_admission_plan(config, event_store, admission_plan, scoped_verify)
 
@@ -9866,6 +10166,7 @@ async def _run_scoped_verification_body(
     event_store: 'EventStore | None',
     admission_plan: AdmissionPlan | None,
     verify_cache: CacheAccess | None,
+    narrow_gate: NarrowGateDecision | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
@@ -10011,19 +10312,43 @@ async def _run_scoped_verification_body(
         # their work. The artifact widening and both planner sites below read
         # this one on-disk set.
         existing_files = [f for f in task_files or () if (worktree / f).exists()]
+        # Shared structural-content cache (task γ amendment): threaded into
+        # every worktree_reader below, so a touched file or the screen
+        # manifest is read from disk at most once per attempt instead of once
+        # per (module, observability) consumer.
+        _content_cache: dict[str, str | None] = {}
+        narrowed = await _run_narrow_gate(
+            narrow_gate if role == 'merge' else None,
+            list(config.module_configs_or_empty.values()),
+            lambda plan, scoped: _execute(plan, scoped, _verify_planned(plan)),
+            lambda plan_dict: _persist_verify_plan(
+                plan_dict, worktree, attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
+            ),
+        )
+        if narrowed is not None:
+            return narrowed
+        screen: verify_plan.TaskScreen | None = None
         if task_files:
-            # Task 5296: a touched behavioural artifact (a skills/ script, an
-            # agent-prompt SKILL.md, the root yaml) runs the registered
-            # modules whose tests consume it, even when the task owns none.
-            # Idempotent: the remote task leg already receives the widened
-            # set from task_verify_dispatch.py::TaskVerifyDispatcher._scope_of.
-            widened_modules = verify_plan.with_artifact_consumer_modules(
-                config, module_configs, existing_files, role,
+            # Tasks 5296 and 7920: the task-role module set is widened by the
+            # registered modules the plan demands, the consumers of a touched
+            # behavioural artifact and the modules holding runnable merge
+            # screen ids (verify_plan.py::with_demanded_modules). Idempotent:
+            # the remote task leg already receives the widened set from
+            # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of. The
+            # screen is evaluated once per attempt, on a worker thread, and
+            # shared with derive_verify_plan below (verify_plan.py::task_screen).
+            screen = await asyncio.to_thread(
+                verify_plan.task_screen, config, module_configs, existing_files, role,
+                _worktree_reader(worktree, cache=_content_cache),
+            )
+            widened_modules = verify_plan.with_demanded_modules(
+                config, module_configs, existing_files, role, screen,
             )
             added = [mc.prefix for mc in widened_modules[len(module_configs):]]
             if added:
                 logger.info(
-                    'Verification scope: adding %d behavioural-artifact consumer module(s): %s',
+                    'Verification scope: adding %d module(s) the plan demands '
+                    '(behavioural-artifact consumers, merge screen): %s',
                     len(added), ', '.join(added),
                 )
             module_configs = widened_modules
@@ -10068,11 +10393,6 @@ async def _run_scoped_verification_body(
                 )
             # Apply file-level scoping within each subproject when task_files given
             if task_files:
-                # Shared structural-content cache (task γ amendment): threaded
-                # into derive_verify_plan's worktree_reader below, so a
-                # touched file is read from disk at most once per attempt
-                # instead of once per (module, observability) consumer.
-                _content_cache: dict[str, str | None] = {}
                 # Plan-authoritative execution (task κ,
                 # verify-scope-inversion-prd.md): derive_verify_plan is the
                 # SOLE decision tree for module scope now — classify_file
@@ -10087,6 +10407,7 @@ async def _run_scoped_verification_body(
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_pkg_tests=_worktree_pkg_test_lister(worktree),
+                    screen=screen,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)
                 scoped_prefixes = {mc.prefix for mc in scoped}
