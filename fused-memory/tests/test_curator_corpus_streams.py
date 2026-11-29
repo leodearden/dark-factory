@@ -20,6 +20,7 @@ import subprocess
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -36,7 +37,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import DEDUPE_SKIPPED_KEY, DeferReason
 from fused_memory.middleware.curator_types import (
     EMBEDDING_INPUT_MAX_BYTES,
     CandidateTask,
@@ -942,6 +943,54 @@ async def test_a_candidate_whose_module_stream_answered_does_not_report_every_st
     assert prepared.withheld is not None
     assert prepared.withheld.every_stream_refused is False
     assert decision.every_stream_refused is False
+
+
+async def _submitted_and_created(
+    stack: CorpusStack, interceptor: TaskInterceptor, **submission: Any,
+) -> dict[str, Any]:
+    """Submit through *interceptor*, wait for the ticket to resolve CREATED, and return the stored task."""
+    submitted = await interceptor.submit_task(stack.root, **submission)
+    answer = await asyncio.wait_for(
+        interceptor.resolve_ticket(
+            submitted['ticket'], stack.root, timeout_seconds=_RESOLVE_DEADLINE_SECONDS,
+        ),
+        timeout=_RESOLVE_DEADLINE_SECONDS + 5,
+    )
+    assert answer['status'] == TicketStatus.CREATED
+    return await stack.backend.get_task(str(answer['task_id']), stack.root)
+
+
+@pytest.mark.asyncio
+async def test_a_fileless_submission_whose_embedding_is_refused_is_created_marked_dedupe_skipped(
+    tmp_path,
+):
+    async with (
+        _creating_over_a_refusing_embedder(tmp_path) as stack,
+        _interceptor_over(stack, tmp_path) as (interceptor, _store),
+    ):
+        created = await _submitted_and_created(
+            stack, interceptor, title='Sweep transcript secrets', description='d',
+        )
+
+    marker = created['metadata'][DEDUPE_SKIPPED_KEY]
+    assert marker['reason'] == 'corpus-refused: embedding'
+    assert datetime.fromisoformat(marker['at']).utcoffset() == timedelta(0)
+
+
+@pytest.mark.asyncio
+async def test_a_submission_whose_module_stream_answered_is_created_unmarked_when_its_embedding_is_refused(
+    tmp_path,
+):
+    async with (
+        _creating_over_a_refusing_embedder(tmp_path) as stack,
+        _interceptor_over(stack, tmp_path) as (interceptor, _store),
+    ):
+        await stack.seed_module_task()
+        created = await _submitted_and_created(
+            stack, interceptor, title='Fix the slate runner', metadata={'files': [_CANDIDATE_FILE]},
+        )
+
+    assert DEDUPE_SKIPPED_KEY not in created['metadata']
 
 
 @pytest.mark.asyncio
