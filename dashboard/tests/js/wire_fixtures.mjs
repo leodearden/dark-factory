@@ -113,9 +113,15 @@ export function burndownBlock(vocab, sampleCount, { alarm, cap, peak, breachCoun
 // fields, with its label row sent as label_spans over an aggregate block of
 // `unionSampleCount` labels. Both rows end at WIRE_AS_OF, so the project's
 // `sampleCount` labels are the union's newest ones: one span over its tail.
-export function burndownProjectBlock(vocab, sampleCount, unionSampleCount, verdict) {
-  const { labels, ...block } = burndownBlock(vocab, sampleCount, verdict);
-  return { ...block, label_spans: [[unionSampleCount - labels.length, unionSampleCount]] };
+// `held` is the follow-up held count, served only as latest.value.counts.held
+// (null: no holder minted); the aggregate block carries none.
+export function burndownProjectBlock(vocab, sampleCount, unionSampleCount, verdict, { held = null } = {}) {
+  const { labels, latest, ...block } = burndownBlock(vocab, sampleCount, verdict);
+  return {
+    ...block,
+    latest: { ...latest, value: { ...latest.value, counts: { ...latest.value.counts, held } } },
+    label_spans: [[unionSampleCount - labels.length, unionSampleCount]],
+  };
 }
 
 // One open escalation, as data/escalation_analytics.py::_lifespan_block lists
