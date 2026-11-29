@@ -218,7 +218,11 @@ from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
 )
-from fused_memory.server.task_facts_reply import task_facts_field
+from fused_memory.server.task_facts_reply import (
+    entity_reply_results,
+    node_result,
+    task_facts_field,
+)
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
 from fused_memory.server.write_triage import (
@@ -5510,6 +5514,9 @@ def create_mcp_server(
                 of relevance-ranked edges being dropped)
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
+
+        The reply also carries search's top-level 'task_facts' field (see search)
+        for the tasks the nodes and their edges are about or mention.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -5539,7 +5546,10 @@ def create_mcp_server(
                     'edges': len(result.get('edges', [])),
                 },
             )
-            return result
+            return {**result, 'task_facts': await task_facts_field(
+                entity_reply_results(result), project_id=project_id,
+                reader=_task_facts_reader, known_projects=_kp,
+            )}
         except Exception as e:
             await _log_read(
                 operation='get_entity',
@@ -5578,6 +5588,9 @@ def create_mcp_server(
         gone by read time); any other prefix returns get_memory_by_id's miss
         report, ambiguity refusal or ``resolver_unavailable`` shape instead of
         a NodeNotFoundError.
+
+        A found node's reply also carries search's top-level 'task_facts' field
+        (see search) for the task the node is about or mentions.
 
         Args:
             entity_uuid: UUID of the Entity node to look up, or a prefix of one
@@ -5627,9 +5640,13 @@ def create_mcp_server(
                     'has_summary': bool(result.get('summary')),
                 },
             )
+            task_facts = await task_facts_field(
+                [node_result(result)], project_id=project_id,
+                reader=_task_facts_reader, known_projects=_kp,
+            )
             if resolved_from_prefix is not None:
-                return {**result, 'resolved_from_prefix': resolved_from_prefix}
-            return result
+                return {**result, 'resolved_from_prefix': resolved_from_prefix, 'task_facts': task_facts}
+            return {**result, 'task_facts': task_facts}
         except NodeNotFoundError as e:
             # Expected diagnostic outcome, not a backend failure — this tool
             # exists specifically to confirm whether a node exists. Log it

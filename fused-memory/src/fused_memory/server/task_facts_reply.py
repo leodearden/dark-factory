@@ -16,11 +16,12 @@ from fused_memory.middleware.task_facts import (
     TaskRef,
     read_task_facts,
 )
+from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['task_facts_field']
+__all__ = ['entity_reply_results', 'node_result', 'task_facts_field']
 
 
 async def task_facts_field(
@@ -88,3 +89,28 @@ def _finished(fact: TaskFacts) -> dict[str, str | None] | None:
 
 def _ref(ref: TaskRef) -> str:
     return f'{ref.project_id}:{ref.task_id}'
+
+
+def node_result(node: Mapping[str, Any]) -> MemoryResult:
+    """A looked-up graph node as a result whose entities name the node itself."""
+    name = node.get('name')
+    return MemoryResult(
+        id=str(node.get('uuid') or ''),
+        content=node.get('summary') or '',
+        source_store=SourceStore.graphiti,
+        entities=[name] if isinstance(name, str) and name else [],
+    )
+
+
+def entity_reply_results(reply: Mapping[str, Any]) -> list[MemoryResult]:
+    """get_entity's nodes, then its edges, as results."""
+    return [
+        *(node_result(node) for node in reply.get('nodes', [])),
+        *(
+            MemoryResult(
+                id=str(edge.get('uuid') or ''), content=edge.get('fact') or '',
+                source_store=SourceStore.graphiti,
+            )
+            for edge in reply.get('edges', [])
+        ),
+    ]
