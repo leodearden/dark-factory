@@ -110,6 +110,7 @@ __all__ = [
     'parse_ref',
     'ref_components',
     'ref_shape',
+    'ref_task_id',
     'require_unique_refs',
 ]
 
@@ -338,6 +339,11 @@ def ref_shape(origin: DefectOrigin) -> str:
 def ref_components(origin: DefectOrigin) -> tuple[RefComponentSpec, ...]:
     """The components of *origin*'s ref form, in grammar order."""
     return tuple(RefComponentSpec(c.name, c.description) for c in _REF_GRAMMAR[origin].components)
+
+
+def ref_task_id(text: str) -> int | None:
+    """The task id *text* spells as a ref component, or None when the grammar refuses it."""
+    return int(text) if _POSITIVE_INT.fullmatch(text) else None
 
 
 class MalformedDefectRef(ValueError):

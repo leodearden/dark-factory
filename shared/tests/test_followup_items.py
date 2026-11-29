@@ -541,7 +541,7 @@ class TestBundleDefectRef:
                     DEFECTS_METADATA_KEY: entries}
         assert with_derived_bundle_keys(metadata)[DEFECTS_METADATA_KEY] == entries
 
-    @pytest.mark.parametrize('spawned_from', [None, 'abc', '0'])
+    @pytest.mark.parametrize('spawned_from', [None, 'abc', '0', '0202'])
     def test_a_bundle_without_a_task_parent_leaves_the_entries_as_sent(
         self, spawned_from: object,
     ) -> None:

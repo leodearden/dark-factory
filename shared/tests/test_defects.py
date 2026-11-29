@@ -70,6 +70,7 @@ from shared.defects import (
     parse_ref,
     ref_components,
     ref_shape,
+    ref_task_id,
     require_unique_refs,
 )
 from shared.finding_key import finding_key
@@ -335,6 +336,17 @@ class TestGrammarAccessors:
     def test_component_spec_is_a_hashable_value(self) -> None:
         spec = ref_components(DefectOrigin.EXPLORATORY)[0]
         assert {spec, RefComponentSpec(spec.name, spec.description)} == {spec}
+
+    @pytest.mark.parametrize('text', ['1', '202', '8414'])
+    def test_ref_task_id_reads_a_task_id_the_grammar_accepts(self, text: str) -> None:
+        assert ref_task_id(text) == int(text)
+        assert parse_ref(mint_followup_ref(int(text), 'abc')).components[0] == ('spawned_from', text)
+
+    @pytest.mark.parametrize('text', ['0', '0202', '', ' 7', '7\n', '-3', '+3', 'abc', '٢'])
+    def test_ref_task_id_refuses_what_the_grammar_refuses(self, text: str) -> None:
+        assert ref_task_id(text) is None
+        with pytest.raises(MalformedDefectRef):
+            parse_ref(f'followup:{text}:abc')
 
 
 # --- Leaf records --------------------------------------------------------------

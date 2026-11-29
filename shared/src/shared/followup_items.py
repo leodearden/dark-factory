@@ -17,7 +17,7 @@ from typing import Annotated, Final
 
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, ValidationError
 
-from shared.defects import DEFECTS_METADATA_KEY, DefectOrigin, mint_followup_ref
+from shared.defects import DEFECTS_METADATA_KEY, DefectOrigin, mint_followup_ref, ref_task_id
 from shared.task_metadata import register_metadata_submodel
 
 __all__ = [
@@ -304,7 +304,9 @@ def with_derived_bundle_keys(metadata: Mapping[str, object]) -> dict[str, object
     ``origin_escalation_id``, and the top-level ``escalation_id`` and ``suggestion_hash``, are
     derived from ``spawned_from`` and the items, and any caller value is overwritten. The bundle's
     ``agent_followup`` entry in ``metadata.defects`` gets its ``ref`` from the same derived keys,
-    overwriting any caller value.
+    overwriting any caller value, when ``spawned_from`` is a task id the ref grammar accepts
+    (``shared.defects.ref_task_id``); otherwise the entries are left as sent, for the creation
+    floor to report.
 
     Raises:
         FollowupBundleInvalid: when the bundle breaks a create invariant; ``reason`` names which.
@@ -333,14 +335,8 @@ def with_derived_bundle_keys(metadata: Mapping[str, object]) -> dict[str, object
     return derived
 
 
-def _positive_task_id(parent: str | None) -> int | None:
-    if parent is None or not (parent.isascii() and parent.isdecimal()) or int(parent) < 1:
-        return None
-    return int(parent)
-
-
 def _with_bundle_defect_refs(raw: object, parent: str | None, suggestion_hash: str) -> object:
-    task_id = _positive_task_id(parent)
+    task_id = None if parent is None else ref_task_id(parent)
     if not isinstance(raw, list) or task_id is None:
         return raw
     ref = mint_followup_ref(task_id, suggestion_hash)

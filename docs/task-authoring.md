@@ -2596,7 +2596,9 @@ either key must also pass the whole list through
     `agent_followup` entry's ref
     (`shared/src/shared/followup_items.py::with_derived_bundle_keys`) as
     `followup:<spawned_from>:<suggestion_hash>` and overwrites any caller
-    value, so a bundle declares at most one such entry. After creation
+    value, so a bundle declares at most one such entry. A `spawned_from`
+    the ref grammar does not accept as a task id (`0202`, `abc`) mints
+    nothing, and the creation floor refuses the unreffed entry. After creation
     `declare_defect` (`Declare`, `DeclareClosure`, `Sighting`) and
     `record_defect_outcome` (`Proof`, `Rule`) are its only tool writers.
     A curator combine is its one other writer: it carries a candidate's
