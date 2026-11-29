@@ -23,8 +23,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _landed_merge import LandedMerge, land_branch, numbered_lines
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeScheduler, same_module_siblings
+from shared.declared_scope import derive_declared_scope
 from shared.locking import directory_locks
 
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
@@ -733,6 +735,170 @@ class TestLandedScopeStamp:
         update_task.assert_awaited_once_with(
             '101', {'files': ['src/a.py', 'src/b.py'], 'memory_hints': _HINTS},
         )
+
+
+# ---------------------------------------------------------------------------
+# TestDeclaredScopeOutcomeStamp — declared scope against what landed (8419)
+# ---------------------------------------------------------------------------
+
+_OUTCOME_SRC, _OUTCOME_TEST, _OUTCOME_DOC = 6, 4, 2
+_OUTCOME_STAMP = derive_declared_scope(
+    ['a.py', 'b.py'], 'description', 'details', basis='submit',
+).model_dump()
+
+
+@pytest.fixture
+def landing(tmp_path: Path) -> LandedMerge:
+    return land_branch(tmp_path / 'repo', {
+        'pkg/src/pkg/x.py': numbered_lines(_OUTCOME_SRC, 'src'),
+        'pkg/tests/test_x.py': numbered_lines(_OUTCOME_TEST, 'test'),
+        'docs/x.md': numbered_lines(_OUTCOME_DOC, 'doc'),
+    })
+
+
+def _outcomes(store: EventStore) -> list[dict]:
+    return store.fetch_events_by_type(EventType.declared_scope_outcome)
+
+
+def _only_outcome(store: EventStore) -> dict:
+    rows = _outcomes(store)
+    assert len(rows) == 1, f'expected exactly one declared_scope_outcome row; got {rows!r}'
+    assert rows[0]['task_id'] == '101'
+    return rows[0]['data']
+
+
+def _landed_workflow(
+    tmp_path: Path,
+    landing: LandedMerge,
+    *,
+    backend_metadata: dict | None,
+    event_store: EventStore | None,
+) -> tuple[TaskWorkflow, AsyncMock]:
+    wf, update_task, _, get_merge_commit_diff_files = _make_workflow(
+        project_root=landing.repo,
+        backend_metadata=backend_metadata,
+        event_store=event_store,
+    )
+    wf.plan = {'files': ['pkg/src/pkg/x.py'], 'steps': []}
+    wf._merge_sha = landing.merge_sha
+    get_merge_commit_diff_files.return_value = (list(landing.files), None)
+    return wf, update_task
+
+
+@pytest.mark.asyncio
+class TestDeclaredScopeOutcomeStamp:
+    """The done reconcile of a measured merge diff emits one ``declared_scope_outcome``
+    row beside ``landed_scope_diff``: the stamp, the post-plan files, and what landed.
+    """
+
+    async def test_merged_done_emits_the_six_fields(self, tmp_path: Path, landing: LandedMerge):
+        store = _event_store(tmp_path)
+        recorded = ['pkg/src/pkg/x.py', 'docs/x.md']
+        wf, _ = _landed_workflow(
+            tmp_path, landing,
+            backend_metadata={'files': recorded, 'declared_scope': _OUTCOME_STAMP},
+            event_store=store,
+        )
+
+        await wf._reconcile_metadata_files_for_done()
+
+        assert _only_outcome(store) == {
+            'band': 'narrow',
+            'files_at_stamp': 2,
+            'files_post_plan': len(recorded),
+            'files_landed': len(landing.files),
+            'lines_total': _OUTCOME_SRC + _OUTCOME_TEST + _OUTCOME_DOC,
+            'lines_nontest': _OUTCOME_SRC + _OUTCOME_DOC,
+        }
+
+    async def test_an_unstamped_task_reads_band_and_stamp_count_as_none(
+        self, tmp_path: Path, landing: LandedMerge,
+    ):
+        store = _event_store(tmp_path)
+        wf, _ = _landed_workflow(
+            tmp_path, landing, backend_metadata={'files': ['pkg/src/pkg/x.py']},
+            event_store=store,
+        )
+
+        await wf._reconcile_metadata_files_for_done()
+
+        outcome = _only_outcome(store)
+        assert (outcome['band'], outcome['files_at_stamp']) == (None, None)
+        assert outcome['files_post_plan'] == 1
+
+    @pytest.mark.parametrize(
+        ('merge_sha', 'diff_result', 'override_files'),
+        [
+            pytest.param(None, ([], None), None, id='no-merge-sha'),
+            pytest.param(_MERGE_SHA, ([], OSError('x')), None, id='diff-error'),
+            pytest.param(None, ([], None), ['src/a.py'], id='override-sha-less'),
+            pytest.param(
+                _MERGE_SHA, (['src/z.py'], None), ['src/a.py'], id='override-with-merge-sha',
+            ),
+        ],
+    )
+    async def test_no_outcome_without_a_measured_merge_diff(
+        self,
+        tmp_path: Path,
+        merge_sha: str | None,
+        diff_result: tuple[list[str], Exception | None],
+        override_files: list[str] | None,
+    ):
+        store = _event_store(tmp_path)
+        wf, _, _, get_merge_commit_diff_files = _make_workflow(
+            project_root=tmp_path,
+            backend_metadata={'files': list(_PRIOR_SCOPE), 'declared_scope': _OUTCOME_STAMP},
+            event_store=store,
+        )
+        wf._merge_sha = merge_sha
+        get_merge_commit_diff_files.return_value = diff_result
+
+        await wf._reconcile_metadata_files_for_done(override_files=override_files)
+
+        assert _outcomes(store) == []
+
+    @pytest.mark.parametrize(
+        'failed_read',
+        [
+            pytest.param({'return_value': None}, id='vanished-task'),
+            pytest.param({'side_effect': RuntimeError('backend down')}, id='read-raised'),
+        ],
+    )
+    async def test_an_unreadable_backend_still_emits_with_an_unknown_post_plan_count(
+        self, tmp_path: Path, landing: LandedMerge, failed_read: dict,
+    ):
+        store = _event_store(tmp_path)
+        wf, update_task = _landed_workflow(
+            tmp_path, landing, backend_metadata=None, event_store=store,
+        )
+        wf.scheduler.get_task = AsyncMock(**failed_read)
+        wf.task['metadata'] = {'files': ['stale/in_memory.py'], 'memory_hints': _HINTS}
+
+        await wf._reconcile_metadata_files_for_done()
+
+        outcome = _only_outcome(store)
+        assert outcome['files_post_plan'] is None
+        assert outcome['files_landed'] == len(landing.files)
+        update_task.assert_awaited_once_with(
+            '101', {'files': list(landing.files), 'memory_hints': _HINTS},
+        )
+
+    async def test_without_an_event_store_the_reconcile_reads_the_backend_once(
+        self, tmp_path: Path, landing: LandedMerge,
+    ):
+        backend = {'files': ['pkg/src/pkg/x.py'], 'declared_scope': _OUTCOME_STAMP}
+        wf, update_task = _landed_workflow(
+            tmp_path, landing, backend_metadata=dict(backend), event_store=None,
+        )
+
+        await wf._reconcile_metadata_files_for_done()
+
+        update_task.assert_awaited_once_with(
+            '101', {**backend, 'files': list(landing.files)},
+        )
+        get_task = wf.scheduler.get_task
+        assert isinstance(get_task, AsyncMock)
+        assert get_task.await_count == 1
 
 
 # ---------------------------------------------------------------------------
