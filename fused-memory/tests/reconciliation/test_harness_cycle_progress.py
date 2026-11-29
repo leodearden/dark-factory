@@ -29,7 +29,6 @@ from reconciliation.harness_fixtures import (
 )
 from reconciliation.remediation_pass_fixtures import (
     PROJECT_ID,
-    PROJECT_ROOT,
     finding_citing,
     in_progress_task,
     prepare_remediation_pass,
@@ -104,7 +103,7 @@ async def test_check_cycle_progress_reads_the_journal_transcripts_and_files(tmp_
         tmp_path,
         taskmaster=AsyncMock(),
         config=make_harness_config(judge_enabled=False),
-        known_projects={PROJECT_ID: PROJECT_ROOT},
+        known_projects={PROJECT_ID: str(tmp_path / 'project')},
         active_runs=registry,
         escalation_queue=queue,
     ) as harness:

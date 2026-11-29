@@ -305,11 +305,14 @@ def test_the_config_defaults_clear_the_floor():
 @pytest.mark.asyncio
 async def test_run_forever_survives_a_failed_check_and_cancels_cleanly(caplog):
     calls: list[int] = []
+    checked_after_the_failure = asyncio.Event()
 
     def read_cycles():
         calls.append(len(calls))
         if len(calls) == 1:
             raise RuntimeError('registry read failed')
+        if len(calls) >= 3:
+            checked_after_the_failure.set()
         return ()
 
     alarm = CycleProgressAlarm(
@@ -322,9 +325,7 @@ async def test_run_forever_survives_a_failed_check_and_cancels_cleanly(caplog):
     )
     with caplog.at_level(logging.WARNING):
         task = asyncio.create_task(alarm.run_forever(interval_seconds=0.01))
-        async with asyncio.timeout(5):
-            while len(calls) < 3:
-                await asyncio.sleep(0.01)
+        await checked_after_the_failure.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
