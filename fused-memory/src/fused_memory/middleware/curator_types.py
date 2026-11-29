@@ -284,6 +284,8 @@ class CuratorDecision:
     # The corpus streams whose read failed for this candidate: see
     # PoolWithheld.unavailable_streams.
     unavailable_streams: tuple[str, ...] = ()
+    # See PoolWithheld.every_stream_refused.
+    every_stream_refused: bool = False
     # The curator's fast-path hint for a create (judging the candidate) or a
     # combine (judging the rewrite). Applied to a created task's metadata by
     # fused_memory/middleware/curator_complexity_hint.py.
@@ -306,6 +308,9 @@ class CuratorDecision:
                 f'action={self.action!r} defer_error={self.defer_error!r}'
             )
         _require_pool_streams(self.unavailable_streams, 'CuratorDecision')
+        _require_refusal_census(
+            self.every_stream_refused, self.unavailable_streams, 'CuratorDecision',
+        )
         if self.complexity_hint not in (None, SIMPLE_COMPLEXITY):
             raise ValueError(
                 f'CuratorDecision.complexity_hint must be None or {SIMPLE_COMPLEXITY!r}, '
@@ -371,6 +376,7 @@ class CuratorDecision:
             'cost_usd': self.cost_usd,
             'defer_reason': self.defer_reason,
             'unavailable_streams': list(self.unavailable_streams),
+            'every_stream_refused': self.every_stream_refused,
             'complexity_hint': self.complexity_hint,
             'vetoed_action': self.vetoed_action,
             'defer_error': self.defer_error,
@@ -473,6 +479,11 @@ class PoolWithheld:
     anything: an outage is a fact about the pool whether or not it was also
     truncated.
 
+    ``every_stream_refused`` is True when every stream the assembly attempted
+    refused this candidate's input (``task_curator.py::EmbedderRefusal``), so
+    no stream read the corpus and ``unavailable_streams`` lists exactly the
+    refused streams.
+
     An empty census renders nothing: a pool that fit says nothing about
     fitting, exactly as a complete result surface carries no delta.
     """
@@ -482,8 +493,11 @@ class PoolWithheld:
     lower_bounds: tuple[str, ...] = ()
     unavailable_streams: tuple[str, ...] = ()
 
+    every_stream_refused: bool = False
+
     def __post_init__(self) -> None:
         _require_pool_streams(self.unavailable_streams, 'PoolWithheld')
+        _require_refusal_census(self.every_stream_refused, self.unavailable_streams, 'PoolWithheld')
 
     @property
     def total(self) -> int:
@@ -543,6 +557,17 @@ def _require_pool_streams(names: tuple[str, ...], owner: str) -> None:
         raise ValueError(
             f'{owner}.unavailable_streams names unknown streams {unknown!r}; '
             f'valid streams are {list(POOL_SOURCES)!r}'
+        )
+
+
+def _require_refusal_census(
+    every_stream_refused: bool, unavailable_streams: tuple[str, ...], owner: str,
+) -> None:
+    """Refuse an ``every_stream_refused`` census that names no refused stream."""
+    if every_stream_refused and not unavailable_streams:
+        raise ValueError(
+            f'{owner}.every_stream_refused requires the refused streams in unavailable_streams, '
+            f'got unavailable_streams={unavailable_streams!r}'
         )
 
 

@@ -2457,7 +2457,8 @@ class TaskCurator:
         every stream it attempted failed and some failure was not a refusal of
         this candidate's input, it raises ``_CorpusUnavailableError`` instead,
         since an empty pool would then only look like no overlap, and a retry
-        could change it.
+        could change it. When every failure was such a refusal, it returns the
+        empty pool with ``withheld.every_stream_refused`` set.
         """
         # Resolve lock_depth PER PROJECT, not from a single global scalar:
         # fused-memory serves many projects and each orchestrator resolves its
@@ -2592,6 +2593,7 @@ class TaskCurator:
             },
             lower_bounds=('embedding',) if embedding_window_full else (),
             unavailable_streams=tuple(reads.unavailable),
+            every_stream_refused=reads.every_stream_refused(),
         )
         return pool, pool_sizes, withheld
 
@@ -3433,16 +3435,20 @@ class _StreamReads:
         self.unavailable.append(stream)
         self.errors[stream] = exception_summary(exc)
 
+    def none_answered(self) -> bool:
+        """Whether some stream was attempted and every attempted stream failed."""
+        return bool(self.attempted) and len(self.unavailable) == len(self.attempted)
+
     def is_outage(self) -> bool:
-        """Whether some stream was attempted, every attempted stream failed, and a retry could change that.
+        """Whether no stream answered and a retry could change that.
 
         A retry could change it when at least one failure was not a refusal.
         """
-        return (
-            bool(self.attempted)
-            and len(self.unavailable) == len(self.attempted)
-            and len(self.refused) < len(self.unavailable)
-        )
+        return self.none_answered() and len(self.refused) < len(self.unavailable)
+
+    def every_stream_refused(self) -> bool:
+        """Whether no stream answered because every attempted stream refused this candidate's input."""
+        return self.none_answered() and len(self.refused) == len(self.unavailable)
 
 
 class _CorpusUnavailableError(RuntimeError):
@@ -3455,10 +3461,14 @@ class _CorpusUnavailableError(RuntimeError):
 
 
 def _with_stream_census(decision: CuratorDecision, bundle: PreparedCandidate) -> CuratorDecision:
-    """*decision*, naming the corpus streams that failed for its *bundle*."""
+    """*decision*, naming the corpus streams that failed for its *bundle* and whether all of them refused."""
     if bundle.withheld is None or not bundle.withheld.unavailable_streams:
         return decision
-    return replace(decision, unavailable_streams=bundle.withheld.unavailable_streams)
+    return replace(
+        decision,
+        unavailable_streams=bundle.withheld.unavailable_streams,
+        every_stream_refused=bundle.withheld.every_stream_refused,
+    )
 
 
 def _count_absent(task_ids: Iterable[str], admitted: set[str]) -> int:
