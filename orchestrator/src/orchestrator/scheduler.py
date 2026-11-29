@@ -122,7 +122,7 @@ from orchestrator.early_start_selection import (
 )
 from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore, SeedSource
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.first_eligible_seed import first_dispatch_reader, seed_stamps
+from orchestrator.first_eligible_seed import first_dispatches, seed_stamps
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.hold_history import HoldHistory
 from orchestrator.id_tie_break import id_tie_break
@@ -9899,18 +9899,19 @@ class Scheduler:
         """Start-up step: seed the first-eligible table once per project, before the first tick.
 
         The planning rules live in first_eligible_seed.py
-        (plans/priority-at-later-gates-prd.md §6.2).  Raises when the active
-        task read fails, leaving the project unseeded for the next start.
+        (plans/priority-at-later-gates-prd.md §6.2).  A raise, from the task
+        read or the store, leaves the project unseeded.  Ticks of that run
+        still stamp, and the next start's seed moves those stamps earlier
+        where older evidence exists
+        (eligibility_clock.py::EligibilityClock.seed).
         """
         if self._eligibility.first_eligible_seeded:
             return
         tasks = await self.get_tasks(statuses=ACTIVE_TASK_STATUSES, distinguish_failure=True)
         if tasks is None:
             raise RuntimeError('first_eligible seed: the active task read failed; nothing seeded')
-        stamps = await asyncio.to_thread(
-            seed_stamps, self._eligibility.anchors(), tasks,
-            first_dispatch_reader(self.event_store),
-        )
+        dispatches = await asyncio.to_thread(first_dispatches, self.event_store)
+        stamps = seed_stamps(self._eligibility.anchors(), tasks, dispatches)
         counts = self._eligibility.seed(stamps, now=self._wall_now())
         logger.info(
             'first_eligible seed for %s: wrote %d row(s): eligibility_anchor=%d '
