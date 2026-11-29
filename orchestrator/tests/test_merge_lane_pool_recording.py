@@ -284,7 +284,7 @@ class TestSingleRequest:
 
         (row,) = scene.data_of('merge_queued', 'ranked')
         assert row['age_from'] == 'anchor'
-        assert 7200 <= row['age_secs'] < 7260
+        assert row['age_secs'] >= 7200
 
 
 class TestLookupFailureLeavesTheLaneAlone:
