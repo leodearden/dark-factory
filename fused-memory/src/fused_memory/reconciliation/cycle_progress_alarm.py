@@ -24,7 +24,7 @@ from escalation.dedupe import (
     compute_content_fingerprint,
     submit_or_dedupe_off_loop,
 )
-from escalation.models import Escalation, EvidenceEntry
+from escalation.models import STATUS_ACCEPTED_UNPERSISTED, Escalation, EvidenceEntry
 
 from fused_memory.reconciliation import RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
 from fused_memory.reconciliation.active_runs import CycleProgress
@@ -98,12 +98,33 @@ def _evidence(stall: CycleStall) -> list[EvidenceEntry]:
     }]
 
 
-async def file_cycle_stall(queue, stall: CycleStall) -> bool:
-    """Put *stall* on the recon queue; True when a record now carries it.
+def _escalation(queue, stall: CycleStall) -> Escalation:
+    subject = _subject(stall)
+    return Escalation(
+        id=queue.make_id(subject),
+        task_id=subject,
+        agent_role=_AGENT_ROLE,
+        severity='blocking',
+        category=CYCLE_STALLED_CATEGORY,
+        summary=_summary(stall),
+        detail=_detail(stall),
+        suggested_action=_SUGGESTED_ACTION,
+        level=1,
+        evidence=_evidence(stall),
+        dedupe_fingerprint=compute_content_fingerprint(
+            CYCLE_STALLED_CATEGORY, 'cycle_stalled', [_episode_key(stall)],
+        ),
+    )
 
-    Minted and folded both count as delivered. Never raises: a missing
-    queue or any failure is a WARNING and False, the not-delivered signal
-    the alarm's sentinel keys on.
+
+async def file_cycle_stall(queue, stall: CycleStall) -> bool:
+    """Put *stall* on the recon queue and report whether it is on record.
+
+    True when the queue confirms a record carries the stall: a minted record
+    re-read on disk, or a fold into its pending parent. An accepted write the
+    queue could not read back (accepted_unpersisted), a missing queue, or any
+    failure is a WARNING and False, the not-delivered signal the alarm's
+    sentinel keys on.
     """
     if queue is None:
         logger.warning(
@@ -112,29 +133,24 @@ async def file_cycle_stall(queue, stall: CycleStall) -> bool:
         )
         return False
     try:
-        subject = _subject(stall)
-        esc = Escalation(
-            id=queue.make_id(subject),
-            task_id=subject,
-            agent_role=_AGENT_ROLE,
-            severity='blocking',
-            category=CYCLE_STALLED_CATEGORY,
-            summary=_summary(stall),
-            detail=_detail(stall),
-            suggested_action=_SUGGESTED_ACTION,
-            level=1,
-            evidence=_evidence(stall),
-            dedupe_fingerprint=compute_content_fingerprint(
-                CYCLE_STALLED_CATEGORY, 'cycle_stalled', [_episode_key(stall)],
-            ),
-        )
-        await submit_or_dedupe_off_loop(
-            queue, esc, DedupeConfig.for_content_fingerprint(CYCLE_STALLED_CATEGORY),
+        outcome = await submit_or_dedupe_off_loop(
+            queue,
+            _escalation(queue, stall),
+            DedupeConfig.for_content_fingerprint(CYCLE_STALLED_CATEGORY),
         )
     except Exception as exc:
         logger.warning(
             'cycle_progress_alarm: failed to file stall of run %s (project %s): %s',
             stall.run_id, stall.project_id, exc,
+        )
+        return False
+    if outcome.get('status') == STATUS_ACCEPTED_UNPERSISTED:
+        logger.warning(
+            'cycle_progress_alarm: stall of run %s (project %s) was accepted as %s '
+            'but not confirmed on disk (persist_check=%s); it stays unclaimed so '
+            'the next check files again',
+            stall.run_id, stall.project_id, outcome.get('id'),
+            outcome.get('persist_check'),
         )
         return False
     logger.warning(
