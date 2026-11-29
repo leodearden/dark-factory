@@ -41,6 +41,7 @@ if (module / 'grandchild').exists():
 if (module / 'progress').exists():
     sys.stdout.write((module / 'progress').read_text())
     sys.stdout.flush()
+    (module / 'progress.flushed').touch()
 if (module / 'sleep').exists():
     time.sleep(float((module / 'sleep').read_text()))
 if (module / 'signal').exists():
@@ -191,6 +192,13 @@ def _tail_under(report: str, module: str) -> list[str]:
     return list(itertools.takewhile(lambda line: line.startswith(_QUOTED), after))
 
 
+def _timed_out_cause(tree: _Tree, module: str) -> str:
+    """The quoted verify.py::_run_cmd message for *module*'s test command timing out on its budget."""
+    config = tree.config()
+    mc = config.module_configs_or_empty[module]
+    return f'{_QUOTED}Command timed out after {audit_run.module_timeout(config, mc)}s: {mc.test_command}'
+
+
 def _logged(report: str, module: str) -> Path:
     """The log path *report*'s end line for *module* names."""
     line = next(line for line in report.splitlines() if line.startswith(f'# {module}:'))
@@ -264,6 +272,7 @@ class TestRunAudit:
         grandchild = int((alpha / 'grandchild.pid').read_text())
         await poll_responsive(lambda: not pid_running(grandchild), label=f'grandchild {grandchild} to be reaped')
 
+    @pytest.mark.timing(reason='the module verify timeout expiring is the behaviour under test')
     async def test_a_timed_out_modules_output_so_far_is_quoted_into_the_report(self, tree, capsys, tmp_path):
         alpha = tree.module('alpha', output=_GREEN, rc=0, verify_command_timeout_secs=5)
         (alpha / 'progress').write_text('..F. [ 40%]\nFAILED tests/t.py::hung - echoed\n== 1 failed in 1.0s ==\n')
@@ -271,22 +280,23 @@ class TestRunAudit:
 
         _, report = await _audit(tree, capsys)
 
-        lines = report.splitlines()
-        header = lines.index(_no_verdict_header('alpha'))
-        assert lines[header + 1:header + 4] == [
-            '#   | ..F. [ 40%]', '#   | FAILED tests/t.py:hung - echoed', '#   | == 1 failed in 1.0s ==',
+        assert (alpha / 'progress.flushed').exists(), f'the fake session was starved of its 5s budget:\n{report}'
+        assert _tail_under(report, 'alpha') == [
+            f'{_QUOTED}..F. [ 40%]', f'{_QUOTED}FAILED tests/t.py:hung - echoed', f'{_QUOTED}== 1 failed in 1.0s ==',
+            _timed_out_cause(tree, 'alpha'),
         ], report
         record = await _lane_record(tmp_path, report)
         assert [failure.node for failure in record.failures] == ['alpha::tests/t.py::hung'], report
         assert record.session_complete is False
 
+    @pytest.mark.timing(reason='the module verify timeout expiring is the behaviour under test')
     async def test_a_timed_out_module_that_printed_nothing_quotes_why_it_ended(self, tree, capsys):
         alpha = tree.module('alpha', output=_GREEN, rc=0, verify_command_timeout_secs=5)
         (alpha / 'sleep').write_text('60')
 
         _, report = await _audit(tree, capsys)
 
-        assert any(line.startswith('#   | Command timed out after') for line in report.splitlines()), report
+        assert _tail_under(report, 'alpha') == [_timed_out_cause(tree, 'alpha')], report
 
     async def test_a_no_verdict_modules_quote_is_the_last_lines_of_its_output(self, tree, capsys):
         output = ''.join(f'line {n}\n' for n in range(audit_run.TAIL_MAX_LINES + 5))
@@ -297,6 +307,13 @@ class TestRunAudit:
         assert _tail_under(report, 'alpha') == [
             f'{_QUOTED}line {n}' for n in range(5, audit_run.TAIL_MAX_LINES + 5)
         ], report
+
+    async def test_a_long_tail_line_is_cut_and_counts_what_it_hid(self, tree, capsys):
+        tree.module('alpha', output='x' * (audit_run.TAIL_LINE_MAX_CHARS + 7) + '\n', rc=2)
+
+        _, report = await _audit(tree, capsys)
+
+        assert _tail_under(report, 'alpha') == [f'{_QUOTED}{"x" * audit_run.TAIL_LINE_MAX_CHARS}... 7 more chars'], report
 
     async def test_a_module_that_reached_a_verdict_quotes_no_output_tail(self, tree, capsys):
         tree.module('alpha', output=_ALPHA_RED, rc=1)
@@ -498,6 +515,12 @@ class TestRenderReport:
         lines = audit_run.render_report([run], 1.0)
 
         assert run.completed
+        assert not [line for line in lines if line.startswith(_QUOTED)], lines
+
+    def test_a_no_verdict_run_with_no_tail_renders_no_tail_header(self):
+        lines = audit_run.render_report([_run('alpha', 1, audit_run.ModuleEnd.TIMEOUT)], 1.0)
+
+        assert _no_verdict_header('alpha') not in lines, lines
         assert not [line for line in lines if line.startswith(_QUOTED)], lines
 
     def test_a_long_section_is_cut_and_points_at_the_log(self):
