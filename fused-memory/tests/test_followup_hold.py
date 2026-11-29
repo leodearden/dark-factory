@@ -25,6 +25,7 @@ from fused_memory.middleware.followup_hold import (
     PromotionDeferral,
     carry_hold_record,
     citation_ref,
+    external_dependencies,
     held_by,
     hold_at_create,
     hold_scope,
@@ -532,3 +533,37 @@ def test_an_update_that_would_drop_or_rewrite_the_hold_record_carries_it(
 ], ids=['merge-without-it', 'replace-echoing-it', 'json-stored', 'never-held', 'no-metadata'])
 def test_an_update_that_leaves_the_hold_record_carries_nothing(stored: Any, payload: dict[str, Any], replace: bool) -> None:
     assert carry_hold_record(stored, payload, replace=replace) is None
+
+
+@pytest.mark.parametrize('metadata', [
+    {'external_deps': ['reify:12', 'reify:13', 'dark-factory:7']},
+    json.dumps({'external_deps': ['reify:12', 'reify:13', 'dark-factory:7']}),
+], ids=['dict', 'json-string'])
+def test_external_dependencies_group_the_cited_ids_by_normalised_project(metadata: Any) -> None:
+    assert external_dependencies({'id': 3, 'metadata': metadata}) == {
+        'reify': frozenset({12, 13}),
+        'dark_factory': frozenset({7}),
+    }
+
+
+@pytest.mark.parametrize('entry', [
+    'reify12', 'reify:12:3', 'reify:twelve', 'reify:', ':12', 12, None, ['reify:12'],
+], ids=['no-colon', 'three-parts', 'non-numeric-id', 'no-id', 'no-project', 'int', 'none', 'list'])
+def test_external_dependencies_ignore_a_malformed_entry(entry: Any) -> None:
+    row = {'id': 3, 'metadata': {'external_deps': [entry, 'reify:12']}}
+
+    assert external_dependencies(row) == {'reify': frozenset({12})}
+
+
+@pytest.mark.parametrize('row', [
+    {'id': 3},
+    {'id': 3, 'metadata': None},
+    {'id': 3, 'metadata': {'files': ['a.py']}},
+    {'id': 3, 'metadata': {'external_deps': 'reify:12'}},
+    {'id': 3, 'metadata': {'external_deps': None}},
+    {'id': 3, 'metadata': {'external_deps': []}},
+    {'id': 3, 'metadata': '{not json'},
+    {'id': 3, 'metadata': 7},
+], ids=['no-metadata', 'none', 'no-external-deps', 'not-a-list', 'null', 'empty', 'unreadable', 'not-an-object'])
+def test_external_dependencies_are_empty_without_a_readable_list(row: dict[str, Any]) -> None:
+    assert external_dependencies(row) == {}
