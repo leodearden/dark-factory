@@ -52,8 +52,9 @@ session:
   with no admissible seat ends the run at once.
 - ``--timeout-secs`` bounds the whole run, failovers and the cooldowns
   between them included.
-- The leased token lives in the run's config dir and is removed on every exit
-  that reaches ``run``'s ``finally`` (a SIGKILL leaves it).
+- The seat's token reaches the CLI only as ``CLAUDE_CODE_OAUTH_TOKEN``; the
+  run's config dir under ``data/sitting/config/`` holds the session transcript
+  and no credential.
 - An empty pool skips the night (exit 1): the host login is never a fallback.
 
 The runner builds the child's env as ``shared.secret_env.agent_subprocess_env``
