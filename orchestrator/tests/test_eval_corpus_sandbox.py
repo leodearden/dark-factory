@@ -249,6 +249,7 @@ def test_a_fixture_project_env_that_would_outrank_the_candidates_env_is_refused(
         build_eval_orch_config(candidate, _corpus_task(reify), _base(tmp_path))
 
 
+@pytest.mark.usefixtures('code_default_config')
 def test_a_fixture_of_the_base_project_keeps_the_bases_role_env_overrides(tmp_path: Path) -> None:
     base = _base(tmp_path)
 
