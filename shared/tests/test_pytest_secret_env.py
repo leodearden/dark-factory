@@ -12,10 +12,14 @@ import subprocess
 import sys
 
 import pytest
+from df_pytest_isolation import LEAK_TOKEN_ENV, PYTEST_SESSION_TOKEN_ENV
+
+from shared.secret_env import is_secret_env_name
 
 PLANTED_SECRET = 'SECRET_SCRUB_PROBE_API_KEY'
 PLANTED_POOL_TOKEN = 'CLAUDE_OAUTH_TOKEN_SCRUBPROBE'
 PLANTED_NON_SECRET = 'SECRET_SCRUB_PROBE_URL'
+ISOLATION_GUARD_MARKERS = (PYTEST_SESSION_TOKEN_ENV, LEAK_TOKEN_ENV)
 
 
 @pytest.fixture(scope='module')
@@ -61,3 +65,19 @@ def test_a_non_secret_variable_survives(planted_env):
 def test_a_secret_the_test_sets_itself_is_visible(planted_env, monkeypatch):
     monkeypatch.setenv(PLANTED_SECRET, 'synthetic')
     assert os.environ[PLANTED_SECRET] == 'synthetic'
+
+
+@pytest.mark.parametrize('marker', ISOLATION_GUARD_MARKERS)
+def test_an_isolation_guard_marker_is_not_secret_shaped(marker):
+    assert not is_secret_env_name(marker), (
+        f'{marker} is secret-shaped, so scrub_secret_env deletes it inside every '
+        'test and blinds the df_pytest_isolation guard that stamps it'
+    )
+
+
+@pytest.mark.parametrize('marker', ISOLATION_GUARD_MARKERS)
+def test_an_isolation_guard_marker_is_present_inside_a_test(marker):
+    assert os.environ.get(marker), (
+        f'{marker} is missing inside a test although its df_pytest_isolation '
+        'guard stamps it before any test runs; scrub_secret_env is the likely remover'
+    )
