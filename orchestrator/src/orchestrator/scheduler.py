@@ -163,6 +163,7 @@ from orchestrator.recovery_emission import (
     veto_signature,
 )
 from orchestrator.recovery_pins import records_pin_blocked_recovery
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler_priority_lookup import LookupPins, last_written_tiers
 from orchestrator.scheduler_reads import (
@@ -783,6 +784,7 @@ class RequeueRecord:
     run_id: str
     cost_usd: float
     timestamp: float
+    requeue_cause: RequeueCause
 
 
 @dataclass(frozen=True)
@@ -9818,6 +9820,7 @@ class Scheduler:
         cost_usd: float,
         counts_against_cap: bool = True,
         api_error_status: int | None = None,
+        requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED,
     ) -> int:
         """Append a requeue record and return the new *genuine* cumulative count.
 
@@ -9860,6 +9863,10 @@ class Scheduler:
         (0 for a transient OR non-counting requeue on a fresh task).
         Backward-compatible: ``counts_against_cap`` defaults True, so every
         existing caller is unchanged.
+
+        *requeue_cause* (task 6771) is the producer's structured cause, kept on
+        the record in all three routes; ``trigger_retry_cap_exhausted`` reads
+        the last record's onto the escalation's ``retry_cap_trip``.
         """
         history = self._requeue_history.setdefault(task_id, [])
         overall_attempt = len(history) + 1
@@ -9885,6 +9892,7 @@ class Scheduler:
                 run_id=run_id,
                 cost_usd=cost_usd,
                 timestamp=time.time(),
+                requeue_cause=requeue_cause,
             )
         )
         return self._requeue_counts.get(task_id, 0)
@@ -9967,6 +9975,8 @@ class Scheduler:
         cap = cap if cap is not None else self.config.requeue_cap
         n_attempts = len(history)
         last_reason = history[-1].reason if history else 'unknown'
+        # The requeue that crossed the ceiling (a non-counting one never can).
+        last_cause = history[-1].requeue_cause if history else RequeueCause.UNCLASSIFIED
         # Per-bucket breakdown for human-readable reports/escalations so the
         # triaging engineer sees which ceiling fired and how many of each kind
         # accumulated (avoids the misleading "10 iterations (cap=10)" when only
@@ -10035,13 +10045,14 @@ class Scheduler:
                     'requeue_count': n_attempts,
                     'cap': cap,
                     'last_reason': last_reason[:200],
+                    'requeue_cause': last_cause.value,
                     'report_path': str(report_path) if report_path else '',
                 },
             )
 
         if escalation_queue is not None:
             try:
-                from escalation.models import Escalation
+                from escalation.models import Escalation, RetryCapTripFacts
                 summary = (
                     f'Retry cap hit: {n_attempts} REQUEUED iterations '
                     f'({n_genuine} genuine/{n_transient} transient, cap={cap}); '
@@ -10067,6 +10078,11 @@ class Scheduler:
                     detail='\n'.join(detail_lines),
                     suggested_action='investigate_and_retry',
                     level=1,
+                    retry_cap_trip=RetryCapTripFacts(
+                        requeue_cause=last_cause.value,
+                        cap=cap,
+                        requeue_count=n_attempts,
+                    ),
                 )
                 escalation_queue.submit(esc)
             except Exception:
