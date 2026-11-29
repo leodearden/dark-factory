@@ -1418,26 +1418,31 @@ class TestRequeueClauseCauses:
         ]
         assert not missing, f'warm-lane rows with no requeue_cause: {missing}'
 
-    def test_restack_conflict_names_its_cause(self):
-        from orchestrator.branch_stack import RestackConflict
-        from orchestrator.requeue_cause import RequeueCause
-        from orchestrator.workflow_types import _lookup_disposition
+    @staticmethod
+    def _restack_conflict_cause():
+        from orchestrator.branch_stack import RestackOutcome, RestackResult, restack_failure
+        from orchestrator.workflow_types import classify_failure
 
-        disp = _lookup_disposition(RestackConflict)
-        assert disp is not None
-        assert disp.requeue_cause is RequeueCause.RESTACK_CONFLICT
+        conflict = RestackResult(
+            outcome=RestackOutcome.CONFLICT, branch='task/D', worktree=Path('/wt/D'),
+            onto='b' * 40, upstream='a' * 40, old_tip='c' * 40, old_base='a' * 40,
+            conflicted_paths=('src/d.py',),
+        )
+        return classify_failure(restack_failure(conflict)).requeue_cause
+
+    def test_restack_conflict_names_its_cause(self):
+        from orchestrator.requeue_cause import RequeueCause
+
+        assert self._restack_conflict_cause() is RequeueCause.RESTACK_CONFLICT
 
     def test_concrete_classes_map_to_pairwise_distinct_causes(self):
-        from orchestrator.branch_stack import RestackConflict
-        from orchestrator.workflow_types import _lookup_disposition, classify_failure
+        from orchestrator.workflow_types import classify_failure
 
         causes = [
             classify_failure(t('x')).requeue_cause
             for t in self._warm_lane_requeue_subclasses()
         ]
-        restack = _lookup_disposition(RestackConflict)
-        assert restack is not None
-        causes.append(restack.requeue_cause)
+        causes.append(self._restack_conflict_cause())
         assert len(set(causes)) == len(causes), causes
 
     @pytest.mark.parametrize(('exc_name', 'cause_name'), [
