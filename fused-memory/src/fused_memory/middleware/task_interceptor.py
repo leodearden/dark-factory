@@ -583,6 +583,10 @@ _CREATE_FALLTHROUGH_LABELS: dict[str, str] = {
     'route_deterministic': 'route_deterministic',
 }
 
+# The dedupe_skipped label of a create judged over a pool no corpus stream read
+# because every attempted stream refused the candidate's input.
+_CORPUS_REFUSED_LABEL = 'corpus-refused'
+
 
 class CuratorUnavailableCause(StrEnum):
     DISABLED = 'disabled'
@@ -636,13 +640,18 @@ def _dedupe_skipped_reason(
 
     Marked: a create no :meth:`CuratorDecision.is_usable_create_verdict`
     stands behind, and one whose curator produced no decision or could not be
-    had (construction failed, interceptor closed). Not marked: a curator
+    had (construction failed, interceptor closed). Also marked: a create judged
+    over a pool that no corpus stream read because every attempted stream
+    refused the candidate's input; task 6322's sweep re-dedupes it, and it is
+    absent from the corpus for the same refusal. Not marked: a curator
     disabled by config.
     """
     if curator_unavailable is not None and curator_unavailable.cause is CuratorUnavailableCause.DISABLED:
         return None
     if decision is None or not decision.is_usable_create_verdict():
         return ': '.join(_create_labels(decision, curator_unavailable=curator_unavailable))
+    if decision.every_stream_refused:
+        return ': '.join([_CORPUS_REFUSED_LABEL, ', '.join(decision.unavailable_streams)])
     return None
 
 
