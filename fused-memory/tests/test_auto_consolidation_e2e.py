@@ -1,11 +1,13 @@
-"""Auto-consolidation end to end: the integration gate (task 5243, PRD task eta).
+"""Auto-consolidation end to end: the integration gate (tasks 5243 and 10608).
 
-One test per row of the boundary-test sketch in
-``plans/memory-auto-consolidation-prd.md`` §5 (B1-B3, B5-B7 and B9-B13); the
-table itself lives there and is not restated here. B4 and B8 asserted a filed
-curator gate, which the executor no longer files:
-``plans/consolidation-adjudicator-prd.md`` §5 replaces them with A2, A3 and
-A16.
+One test per row of two boundary-test sketches; the tables live in the PRDs
+and are not restated here:
+
+- ``plans/memory-auto-consolidation-prd.md`` §5: ``test_b<N>_...`` for B1-B3,
+  B5-B7 and B9-B13. B4 and B8 asserted a filed curator gate, which the
+  executor no longer files; A2, A3 and A16 replace them.
+- ``plans/consolidation-adjudicator-prd.md`` §5: ``test_a<N>_...`` for A1-A21,
+  the adjudicated executor.
 
 The rows drive the REAL path rather than the executor alone. A
 ``MemoryConsolidator`` runs its full-cycle ``run()``; the stubbed Stage-1 LLM
@@ -49,7 +51,12 @@ from _auto_consolidation_fakes import (
     new_id,
     propose,
 )
-from _auto_consolidation_wiring import scripted_wiring, seed_passed_calibration, settings_for
+from _auto_consolidation_wiring import (
+    requests_of,
+    scripted_wiring,
+    seed_passed_calibration,
+    settings_for,
+)
 from _fastmcp_tool_result import tool_result_dict
 from _fused_memory_tool_surface import (
     FUSED_MEMORY_TOOL_PREFIX,
@@ -70,8 +77,10 @@ from fused_memory.config.schema import (
 )
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.reconciliation.consolidation_adjudicator_calibration import CalibrationRecord
 from fused_memory.reconciliation.consolidation_auto import AutoOutcome, build_auto_canonical
 from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
+from fused_memory.reconciliation.consolidation_auto_attempts import read_attempts
 from fused_memory.reconciliation.consolidation_auto_executor import (
     BACKLOG_CATEGORY,
     REFUSED_CATEGORY,
@@ -82,6 +91,8 @@ from fused_memory.reconciliation.consolidation_proposal import (
     PROPOSER_AGENT_ID,
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     ProposalOutcome,
+    adjudicator_calibration_key,
+    members_key,
     outcome_from_record,
 )
 from fused_memory.reconciliation.event_buffer import EventBuffer
@@ -159,11 +170,13 @@ class World:
         *,
         emit: Sequence[Emission] = (),
         active_tasks: Sequence[dict[str, Any]] = (),
+        now: datetime | None = None,
     ) -> CycleResult:
         """One full Stage-1 cycle whose LLM turn emits *emit*, over *active_tasks*.
 
         The stage's executor binding, whichever it is (INV-10's no-op twin
-        included), is called with this world's adjudicator.
+        included), is called with this world's adjudicator and the clock *now*
+        (None: the executor's own).
         """
         self.stage.filtered_task_tree = filter_task_tree({'tasks': list(active_tasks)})
         emissions: list[dict[str, Any]] = []
@@ -177,7 +190,9 @@ class World:
             )
 
         executor = functools.partial(
-            memory_consolidator_module.run_auto_consolidation, adjudicator=self.adjudicator,
+            memory_consolidator_module.run_auto_consolidation,
+            adjudicator=self.adjudicator,
+            now=now,
         )
         with (
             patch.object(BaseStage, 'run', new=llm_turn),
@@ -226,6 +241,28 @@ class World:
         return [
             esc for esc in self.queue.get_pending() if category is None or esc.category == category
         ]
+
+    def findings(self, finding: str) -> list[Escalation]:
+        """The pending executor records whose summary names *finding*."""
+        return [esc for esc in self.pending(REFUSED_CATEGORY) if finding in esc.summary]
+
+    def requests(self) -> list[dict[str, Any]]:
+        """Every request this world's adjudicator has answered, calibration runs included."""
+        return requests_of(self.adjudicator)
+
+    async def calibration(self) -> CalibrationRecord:
+        """The calibration row of this world's adjudicator identity, which must exist."""
+        row = await self.ledger.get_by_identity(
+            **adjudicator_calibration_key(self.adjudicator.identity),
+        )
+        assert row is not None, f'no calibration row for {self.adjudicator.identity[:12]}'
+        return CalibrationRecord.from_ledger_record(row)
+
+    async def attempt_count(self, member_ids: Sequence[str]) -> int | None:
+        """The live adjudication attempts of *member_ids* as the corpus holds them; None if none."""
+        key = members_key(member_ids, {m: self.fake.records.get(m) for m in member_ids})
+        attempts = await read_attempts(self.ledger, self.project_id, key, now=datetime.now(UTC))
+        return None if attempts is None else attempts.count
 
     async def cycle_summary_stats(self, run_id: str) -> dict[str, Any]:
         """The stats Stage 1's cycle-summary ledger row recorded for *run_id*."""
@@ -381,6 +418,15 @@ async def ledger(tmp_path):
     store = ReconLedgerStore(tmp_path / 'ledger.db')
     await store.initialize()
     await seed_passed_calibration(store, settings_for(enabled_config()), now=datetime.now(UTC))
+    yield store
+    await store.close()
+
+
+@pytest_asyncio.fixture
+async def uncalibrated_ledger(tmp_path):
+    """The ledger with no calibration row, so a world's first cycle calibrates inline."""
+    store = ReconLedgerStore(tmp_path / 'ledger.db')
+    await store.initialize()
     yield store
     await store.close()
 
