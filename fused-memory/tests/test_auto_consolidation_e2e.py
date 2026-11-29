@@ -30,18 +30,28 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import functools
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-from _adjudicator_doubles import Answer, connection_error, reply_json, verdict_reply
+from _adjudicator_doubles import (
+    Answer,
+    EvalAnswerKey,
+    ScriptedResponses,
+    connection_error,
+    keep_all_reply,
+    reply_json,
+    sdk_timeout,
+    verdict_reply,
+)
 from _auto_consolidation_fakes import (
     CATEGORY,
     PROJECT_ID,
@@ -53,6 +63,7 @@ from _auto_consolidation_fakes import (
     propose,
 )
 from _auto_consolidation_wiring import (
+    answer_eval_cases,
     keep_shown_reply,
     requests_of,
     scripted_wiring,
@@ -82,7 +93,16 @@ from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.reconciliation.consolidation_adjudicator import Decision
-from fused_memory.reconciliation.consolidation_adjudicator_calibration import CalibrationRecord
+from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
+    EVAL_SET_PATH,
+    STALL_BACKOFF,
+    TRANSPORT_ATTEMPTS,
+    BoundName,
+    CalibrationRecord,
+    CalibrationState,
+    case_exclusion,
+    load_eval_set,
+)
 from fused_memory.reconciliation.consolidation_auto import AutoOutcome, build_auto_canonical
 from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
 from fused_memory.reconciliation.consolidation_auto_attempts import read_attempts
@@ -115,6 +135,9 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
 from fused_memory.reconciliation.task_filter import filter_task_tree
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
+
+if TYPE_CHECKING:
+    from openai.types.responses import ResponseFormatTextConfigParam
 
 TOPIC = 'e2e-topic-alpha'
 RATIONALE = 'These records state the same rule in different words.'
@@ -1286,3 +1309,185 @@ async def test_a19_a_member_deleted_after_the_call_is_refused_on_re_read(world):
     assert world.fake.canonical_ids() == []
     for member in members[1:]:
         assert 'topic' not in world.fake.metadata_of(member)
+
+
+class FirstCallObserver(ScriptedResponses):
+    """Reads the calibration row's state when the first call arrives, then answers as scripted."""
+
+    def __init__(self, answer: Answer, *, ledger: ReconLedgerStore, identity: str):
+        super().__init__(answer)
+        self._ledger = ledger
+        self._identity = identity
+        self._observed = False
+        self.state_at_first_call: str | None = None
+
+    async def __call__(
+        self,
+        *,
+        model: str,
+        instructions: str,
+        user_content: str,
+        text_format: ResponseFormatTextConfigParam,
+        max_output_tokens: int,
+        timeout: float,
+        reasoning_effort: str | None,
+    ) -> ResponsesReply:
+        if not self._observed:
+            self._observed = True
+            row = await self._ledger.get_by_identity(**adjudicator_calibration_key(self._identity))
+            self.state_at_first_call = None if row is None else row.state
+        return await super().__call__(
+            model=model,
+            instructions=instructions,
+            user_content=user_content,
+            text_format=text_format,
+            max_output_tokens=max_output_tokens,
+            timeout=timeout,
+            reasoning_effort=reasoning_effort,
+        )
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a13_calibration_passes_then_the_next_cycle_executes(tmp_path, uncalibrated_ledger):
+    world = build_world(tmp_path, uncalibrated_ledger)
+    observer = FirstCallObserver(
+        answer_eval_cases(EvalAnswerKey(load_eval_set())),
+        ledger=uncalibrated_ledger,
+        identity=world.adjudicator.identity,
+    )
+    world.adjudicator = dataclasses.replace(world.adjudicator, model_call=observer)
+    writes = world.mem0_writes()
+
+    first = await world.cycle('run-a13-1', emit=[Emission(TOPIC, world.fake.seed_many(3))])
+
+    assert observer.state_at_first_call == 'running'
+    calibration = await world.calibration()
+    assert (calibration.state, calibration.attempt) == (CalibrationState.PASS, 1)
+    assert first.report.stats['auto_consolidation_calibration'] == 'pass'
+    assert first.report.stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_calibrating'
+    assert (await world.row(TOPIC, 'run-a13-1')).state == 'proposed'
+    assert world.mem0_writes() == writes
+
+    await world.cycle('run-a13-2')
+
+    assert (await world.row(TOPIC, 'run-a13-1')).state == 'addressed'
+    canonical = _only(world.fake.canonical_ids(), 'canonical')
+    stamp = world.fake.metadata_of(canonical)['x_auto_consolidated']
+    assert stamp['adjudicator_identity'] == world.adjudicator.identity
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a14_calibration_fails_twice_and_the_executor_stays_off(
+    tmp_path, uncalibrated_ledger,
+):
+    world = build_world(tmp_path, uncalibrated_ledger)
+    world.adjudicator = scripted_wiring(
+        answer_eval_cases(EvalAnswerKey(load_eval_set(), answer=keep_all_reply)),
+        config=world.fake.config.consolidation_auto,
+    )
+    writes = world.mem0_writes()
+
+    first = await world.cycle('run-a14-1', emit=[Emission(TOPIC, world.fake.seed_many(3))])
+
+    assert (await world.calibration()).state is CalibrationState.FAIL_FIRST_RUN
+    assert first.report.stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_calibrating'
+
+    await world.cycle('run-a14-2')
+
+    calibration = await world.calibration()
+    assert calibration.state is CalibrationState.FAIL
+    assert BoundName.contaminated_false_keep in calibration.failed_bounds
+    finding = _only(world.findings('adjudicator_calibration_failed'), 'calibration record')
+    assert finding.severity == 'blocking'
+    assert BoundName.contaminated_false_keep.value in finding.detail
+    calls = len(world.requests())
+
+    third = await world.cycle('run-a14-3')
+
+    assert len(world.requests()) == calls, 'a third calibration run started'
+    assert third.report.stats['auto_consolidation_skipped_unavailable'] == (
+        'adjudicator_calibration_failed'
+    )
+    assert third.report.stats['auto_consolidation_mode'] == 'uncalibrated'
+    assert _only(world.findings('adjudicator_calibration_failed')).dedupe_count == 0
+    assert (await world.row(TOPIC, 'run-a14-1')).state == 'proposed'
+    assert world.mem0_writes() == writes
+
+
+#: Eval cases timed out on every transport attempt of three runs: more than MAX_UNANSWERED.
+UNANSWERED_CASES = 10
+TIMED_OUT_RUNS = 3
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a15_inconclusive_calibration_stalls_after_three_runs_then_restarts(
+    tmp_path, uncalibrated_ledger,
+):
+    world = build_world(tmp_path, uncalibrated_ledger)
+    cases = load_eval_set()
+    settings = world.adjudicator.settings
+    adjudicated_ids = [case.case_id for case in cases if case_exclusion(case, settings) is None]
+    timeouts = [sdk_timeout()] * (TRANSPORT_ATTEMPTS * TIMED_OUT_RUNS)
+    key = EvalAnswerKey(
+        cases, deviations={cid: timeouts for cid in adjudicated_ids[:UNANSWERED_CASES]},
+    )
+    world.adjudicator = scripted_wiring(
+        answer_eval_cases(key), config=world.fake.config.consolidation_auto,
+    )
+    base = datetime.now(UTC)
+
+    for attempt in (1, 2):
+        await world.cycle(f'run-a15-{attempt}', now=base)
+
+        calibration = await world.calibration()
+        assert (calibration.state, calibration.attempt) == (CalibrationState.INCONCLUSIVE, attempt)
+        assert calibration.figures is None, 'an inconclusive run carries no verdict'
+
+    await world.cycle('run-a15-3', now=base)
+
+    assert (await world.calibration()).state is CalibrationState.STALLED
+    stalled = _only(world.findings('adjudicator_calibration_stalled'), 'stall record')
+    assert stalled.severity == 'blocking'
+    calls = len(world.requests())
+
+    await world.cycle('run-a15-4', now=base + STALL_BACKOFF / 2)
+
+    assert len(world.requests()) == calls, 'a run started inside the stall backoff'
+
+    await world.cycle('run-a15-5', now=base + STALL_BACKOFF)
+
+    calibration = await world.calibration()
+    assert calibration.attempt == 4
+    assert len(world.requests()) > calls
+    assert calibration.state is CalibrationState.PASS
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a21_eval_set_tampered_skips_the_executor_and_files_one_blocking_record(
+    tmp_path, uncalibrated_ledger,
+):
+    world = build_world(tmp_path, uncalibrated_ledger)
+    tampered = tmp_path / 'eval.jsonl'
+    tampered.write_bytes(EVAL_SET_PATH.read_bytes() + b'\n')
+    world.adjudicator = scripted_wiring(
+        config=world.fake.config.consolidation_auto, eval_set_path=tampered,
+    )
+    writes = world.mem0_writes()
+
+    result = await world.cycle('run-a21', emit=[Emission(TOPIC, world.fake.seed_many(3))])
+
+    assert world.requests() == []
+    assert await world.ledger.get_by_identity(
+        **adjudicator_calibration_key(world.adjudicator.identity),
+    ) is None, 'the identity was scored'
+    stats = result.report.stats
+    assert stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_eval_set_invalid'
+    assert stats['auto_consolidation_mode'] == 'uncalibrated'
+    assert _only(world.findings('adjudicator_eval_set_invalid')).severity == 'blocking'
+    assert (await world.row(TOPIC, 'run-a21')).state == 'proposed'
+    assert world.mem0_writes() == writes
+    assert world.tasks.calls == []
