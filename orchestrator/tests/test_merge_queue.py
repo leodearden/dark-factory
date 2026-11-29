@@ -23075,15 +23075,15 @@ class TestEntryPhaseDuringFinalize:
 
 
 # ===========================================================================
-# Step-10: RED — merge-queue wiring of refresh_warm_base
+# Merge-lane wiring of GitOps.promote_warm_base_if_due (task 6696)
 # ===========================================================================
 
 
 @pytest.mark.asyncio
 class TestRefreshWarmBaseWiring:
-    """SpeculativeMergeWorker wires refresh_warm_base at the post-advance seam.
-
-    Tests fail against the current impl (no call site in merge_queue.py).
+    """SpeculativeMergeWorker offers each landing's lane and own build to
+    GitOps.promote_warm_base_if_due at the post-advance seam; GitOps decides
+    whether the offer promotes.
     """
 
     async def test_warm_path_offers_its_own_build_for_promotion(
@@ -23173,25 +23173,24 @@ class TestRefreshWarmBaseWiring:
         assert [built for _lane, built in offers] == [pre_rebase]
         assert pre_rebase != outcome.merge_sha
 
-    async def test_cold_path_skips_refresh_warm_base(
+    async def test_cold_path_offers_its_ephemeral_lane_for_promotion(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
-        """When verify ran in an ephemeral _merge-<uuid> worktree (knob off),
-        refresh_warm_base must NOT be called.
-
-        Cold path: persistent_merge_worktree=False (default config)
-        → merge_wt.name == '_merge-<uuid>' (NOT '_merge-verify')
-        → refresh_warm_base is skipped.
-
-        Regression guard: fails if the call site omits the merge_wt.name gate.
+        """A merge verified in an ephemeral _merge-<uuid> worktree (knob off)
+        offers that lane, never _merge-verify. GitOps refuses an ephemeral
+        lane: test_warm_base_coherence.py::TestPromoteWarmBaseIfDue::
+        test_an_ephemeral_merge_lane_is_never_promoted.
         """
         wt = await _make_branch_with_file(git_ops, 'rwb-cold', 'rwb_c.py', 'y = 2\n')
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
 
-        # Spy on refresh_warm_base — must NOT be called on the cold path
-        refresh_spy = AsyncMock(return_value=False)
-        git_ops.refresh_warm_base = refresh_spy  # type: ignore[method-assign]
+        offers: list[tuple[Path, str | None]] = []
+
+        async def _record_offer(lane: Path, built_commit: str | None) -> None:
+            offers.append((lane, built_commit))
+
+        git_ops.promote_warm_base_if_due = _record_offer  # type: ignore[method-assign]
 
         worker_task = asyncio.create_task(worker.run())
         try:
@@ -23204,10 +23203,10 @@ class TestRefreshWarmBaseWiring:
                 await worker_task
 
         assert outcome.status == 'done', f'Expected done; got {outcome}'
-        assert refresh_spy.await_count == 0, (
-            f'refresh_warm_base must NOT be called on the cold/ephemeral path; '
-            f'got {refresh_spy.await_count} calls'
-        )
+        assert [built for _lane, built in offers] == [outcome.merge_sha]
+        [(lane, _built)] = offers
+        assert lane.name.startswith('_merge-')
+        assert lane.name != '_merge-verify'
 
 
 # ---------------------------------------------------------------------------
