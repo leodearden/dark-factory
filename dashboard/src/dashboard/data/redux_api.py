@@ -1010,6 +1010,13 @@ def shape_performance(
 # parity verdict alone (``data/burndown.py::compute_parity_alarm``).
 _BURNDOWN_KEYS = tuple(census.SERIES_KEYS.values())
 
+# Read for a per-project block's newest counts only (task 8419). Never summed:
+# _carry_last_sum turns a None into a hole, so an aggregate held would read
+# "no holder minted" fleet-wide whenever one project lacks a holder. Never sent
+# as a series: no client reads one, and per-row values would cost the 90-day
+# payload about 160 KB (dashboard/src/dashboard/payload_budgets.json).
+_PROJECT_LATEST_ONLY_KEYS = ('held',)
+
 
 _COMPLETION_FIELDS = ('completed', 'velocity', 'window_days')
 
@@ -1046,7 +1053,8 @@ def shape_burndown(
     so no series overwrites another.  Both blocks carry
     one series per census member, two served Datums — ``latest`` and
     ``forecast`` — and a parity block.  Per-project blocks also carry
-    ``completed_per_day``.
+    ``completed_per_day``, and the nullable follow-up ``held`` count as
+    ``latest.value.counts.held`` alone, where null means no holder minted.
 
     Provenance.  ``latest.value`` is ``{counts, completed, velocity,
     window_days}``: ``counts`` holds every series key's value at the block's
@@ -1165,8 +1173,9 @@ def _project_block(
     """
     labels = list(series.get('labels') or [])
     columns = {key: list(series.get(key) or []) for key in _BURNDOWN_KEYS}
+    latest_only = {key: list(series.get(key) or []) for key in _PROJECT_LATEST_ONLY_KEYS}
     latest = {
-        'counts': _counts_at_newest(labels, columns),
+        'counts': _counts_at_newest(labels, {**columns, **latest_only}),
         **{field: completion[field] for field in _COMPLETION_FIELDS},
     }
     return {
