@@ -183,7 +183,7 @@ _MIRROR_IDENTITIES = [
 ]
 
 
-@pytest.mark.defect('followup:4861:sweep-guard-mcp-mirror')
+@pytest.mark.defect('followup:4861:c877d93508a48788')
 @pytest.mark.parametrize(('kind', 'record_type'), _MIRROR_IDENTITIES)
 @pytest.mark.asyncio
 async def test_agent_mcp_delete_of_a_protected_mirror_keeps_the_flag(kind, record_type):
@@ -210,7 +210,6 @@ async def test_agent_mcp_delete_of_a_protected_mirror_keeps_the_flag(kind, recor
     assert swept[_SWEPT_A]['classification'] == 'benign'
 
 
-@pytest.mark.defect('followup:4861:sweep-guard-mcp-mirror')
 @pytest.mark.parametrize(('kind', 'record_type'), [
     pytest.param(None, None, id='no-identity'),
     pytest.param('observation', None, id='ordinary-kind'),
@@ -232,7 +231,6 @@ async def test_agent_mcp_delete_of_an_ordinary_record_still_clears(kind, record_
     assert result == [], f'an ordinary agent delete must clear the flag; got {result!r}'
 
 
-@pytest.mark.defect('followup:4861:sweep-guard-mcp-mirror')
 @pytest.mark.parametrize('deleter', [
     d for d in MEM0_TOMBSTONE_DELETERS if d != MCP_DELETE_MEMORY_DELETER
 ])

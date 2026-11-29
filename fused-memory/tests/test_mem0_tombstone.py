@@ -1008,7 +1008,7 @@ class TestSweepDeletionGuardReadsRealTombstones:
             'classification': 'undocumented_deleter',
         }]
 
-    @pytest.mark.defect('followup:4861:sweep-guard-mcp-mirror')
+    @pytest.mark.defect('followup:4861:c877d93508a48788')
     @pytest.mark.asyncio
     async def test_agent_mcp_delete_of_a_mirror_keeps_the_flag_through_the_real_ledger(
         self, tmp_path, mock_config,
