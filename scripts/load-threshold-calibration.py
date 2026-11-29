@@ -119,7 +119,8 @@ _PRESSURE_UNIT = '% of wall time stalled (PSI avg10)'
 
 # A "full" line (every runnable task stalled at once) sits an order of
 # magnitude below "some", so the shared 10-80 ladder would evaluate no
-# candidate at or below the shipped io_full_avg10 default of 8.0.
+# candidate at or below the shipped io_full threshold
+# (orchestrator/src/orchestrator/config.py::PsiAdmissionConfig.io_full_avg10).
 _FULL_STALL_LADDER = (1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 15.0, 20.0)
 
 # This script's own fact about each gate arm: the thresholds to evaluate it at,

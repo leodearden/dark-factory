@@ -1933,8 +1933,9 @@ def test_the_real_defaults_shell_answers_on_this_host():
 
     assert degradations == [], degradations
     assert defaults is not None
-    # The three leaves PRD §6.2 writes that are already the shipped default —
-    # the comparison detail (D) exists to make.
+    # Leaves MAIN's model carries on both sides of task 11899's merge
+    # (io_some_avg10 keeps its field, now defaulting to None), so this holds
+    # whichever code MAIN is on.
     assert {'mem_some_avg10', 'mem_full_avg10', 'io_some_avg10'} <= set(defaults)
 
 
