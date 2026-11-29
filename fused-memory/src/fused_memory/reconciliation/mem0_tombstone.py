@@ -29,6 +29,10 @@ checking each one:
   neither, and does not need to: it trims a pool it enumerated by
   construction, so it is never at risk of matching a record belonging to
   someone else. Its only mentions of these names are comments.
+  :func:`is_protected_mirror_record` is also read, as a classifier rather
+  than a deletion choke point, by ``reconciliation.sweep_deletion_guard``,
+  which keeps a Stage-1 anchor-deletion flag when an ``mcp_delete_memory``
+  tombstone's victim is a protected mirror.
 - The pool-membership predicate (:func:`is_foreign_kind_record`, task 6241)
   is consumed at three points: the in-cycle ``_sweep_stale_mem0_pool`` (for
   the callers that opt in with ``pool_kind``),
