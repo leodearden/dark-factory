@@ -5782,7 +5782,8 @@ def create_mcp_server(
                 Forwarding citations to a record the same call destroys
                 reports success while every citation still addresses a
                 destroyed entry. Copy the value from the search/consolidation
-                result rather than reconstructing it.
+                result rather than reconstructing it. Once it resolves after
+                the delete, it becomes the tombstone's ``absorbed_by``.
             cascade: Delete this record's CHILDREN too (default False).
                 ``store='mem0'`` only — ``metadata.parent_id`` is a Mem0
                 payload key, so a graphiti edge has no children and the
@@ -6056,6 +6057,7 @@ def create_mcp_server(
                 **await tombstone_confirmed_delete(
                     memory_service, project_id, victim, result,
                     agent_id=agent_id, causation_id=causation_id,
+                    replacement_memory_id=replacement_memory_id,
                 ),
             }
         return result

@@ -22,6 +22,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from fused_memory.models.enums import SourceStore
+from fused_memory.reconciliation.citation_verifier import is_concrete_memory_id
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,
     victim_from_record,
@@ -52,6 +54,33 @@ async def read_delete_victim(memory_service, project_id: str, memory_id: str) ->
     return victim_from_record(memory_id, record)
 
 
+async def _verified_survivor(
+    memory_service, project_id: str, replacement_memory_id: str | None
+) -> str | None:
+    """*replacement_memory_id* when it is a concrete id that still resolves, else None.
+
+    Probed AFTER the delete, which also rejects a replacement this same call
+    destroyed. The citation gate cannot be relied on here: it reads the
+    replacement only when live task citers exist.
+    """
+    if replacement_memory_id is None or not is_concrete_memory_id(replacement_memory_id):
+        return None
+    try:
+        exists = await memory_service.memory_exists(
+            replacement_memory_id, store=SourceStore.mem0, project_id=project_id
+        )
+    except Exception:
+        logger.warning(
+            'delete_memory: could not verify replacement %s after the delete; '
+            'its tombstones will not name it as the absorber',
+            replacement_memory_id,
+            exc_info=True,
+            extra={'project_id': project_id, 'memory_id': replacement_memory_id},
+        )
+        return None
+    return replacement_memory_id if exists is True else None
+
+
 async def tombstone_confirmed_delete(
     memory_service,
     project_id: str,
@@ -60,6 +89,7 @@ async def tombstone_confirmed_delete(
     *,
     agent_id: str | None,
     causation_id: str,
+    replacement_memory_id: str | None,
 ) -> dict[str, Any]:
     """Tombstone every record a confirmed delete destroyed; return envelope keys.
 
@@ -69,6 +99,11 @@ async def tombstone_confirmed_delete(
     returned ``tombstones_written`` / ``tombstones_expected`` pair tells the
     caller whether the audit trail landed. The writer is fail-safe, so its 0 is
     not proof of success, and an MCP caller cannot read the server log.
+
+    *replacement_memory_id* becomes every row's ``absorbed_by`` only once
+    :func:`_verified_survivor` confirms it. A supplied replacement that is not
+    stamped is reported back as ``tombstone_replacement_unverified`` rather
+    than dropped in silence.
     """
     if not isinstance(result, dict) or result.get('status') != 'deleted':
         return {}
@@ -76,6 +111,7 @@ async def tombstone_confirmed_delete(
         victim_from_record(child_id, None)
         for child_id in result.get('cascaded_child_ids') or []
     ] + [victim]
+    absorbed_by = await _verified_survivor(memory_service, project_id, replacement_memory_id)
     written = 0
     try:
         written = await record_mem0_deletion_tombstones(
@@ -85,7 +121,7 @@ async def tombstone_confirmed_delete(
             deleter=MCP_DELETE_MEMORY_DELETER,
             deleting_run_id=causation_id,
             deleting_agent_id=agent_id,
-            absorbed_by=None,
+            absorbed_by=absorbed_by,
         )
     except Exception:
         logger.warning(
@@ -103,4 +139,10 @@ async def tombstone_confirmed_delete(
             len(victims),
             extra={'project_id': project_id, 'run_id': causation_id},
         )
-    return {'tombstones_written': written, 'tombstones_expected': len(victims)}
+    envelope: dict[str, Any] = {
+        'tombstones_written': written,
+        'tombstones_expected': len(victims),
+    }
+    if replacement_memory_id is not None and absorbed_by is None:
+        envelope['tombstone_replacement_unverified'] = replacement_memory_id
+    return envelope
