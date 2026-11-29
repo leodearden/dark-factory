@@ -70,8 +70,11 @@ import verify_command_invariants as vci
 from module_budget_family import min_budget
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.module_charter import derive_modules
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from orchestrator import verify, verify_cmd, verify_plan
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -122,16 +125,11 @@ _VACUOUS_PASS = (
 )
 
 
-# The two extraPaths entries the declared type gate depends on, and the flat
-# modules that stop resolving without them. Measured, not assumed: at the
-# commit before task 3456 added these entries, the then-declared
-# `npx pyright scripts/` reported exactly 9 reportMissingImports naming these
-# five modules. That npx spelling is kept because it names the command that was
-# ACTUALLY RUN for this measurement; task 4358 later switched the declaration to
-# `uv run --project shared pyright scripts/`, which resolves the same root
-# [tool.pyright] table, so the measurement carries over unchanged.
-_REQUIRED_EXTRA_PATHS = ('scripts', 'scripts/legibility')
-_UNRESOLVED_WITHOUT = ('census', 'codebook', 'coder', 'digest', 'inventory')
+# The extraPaths entry the root-run type gates depend on, and flat names that
+# stop resolving without it: measured at task 6645 (pyright 1.1.408) by deleting
+# the entry, when `pyright tests/scripts/` reported both as reportMissingImports.
+_REQUIRED_EXTRA_PATHS = ('scripts',)
+_UNRESOLVED_WITHOUT = ('legibility', 'source_measures')
 
 
 def _load_root_pyright_config() -> dict[str, Any]:
@@ -1047,57 +1045,30 @@ def test_scripts_diff_is_lint_gated(
 
 
 def test_root_pyright_extrapaths_resolves_scripts_imports() -> None:
-    """The ROOT ``[tool.pyright] extraPaths`` must carry scripts/ and scripts/legibility.
+    """The ROOT ``[tool.pyright] extraPaths`` must carry scripts/.
 
-    A PRECONDITION for the type gate, not a general pyright-config preference,
-    which is why it lives beside the gate it protects rather than in its own
-    file. The declared ``type_check_command`` is
-    ``uv run --project shared pyright scripts/`` (task 4358; it was
-    ``npx pyright scripts/`` when this test was written): it carries no
-    ``--directory``, so it runs from the repo root either way and resolves
-    against the ROOT ``[tool.pyright]`` table — NOT against any per-package
-    pyproject.toml, and NOT against ``shared/``'s, since ``--project shared``
-    selects only the environment pyright is resolved from.
+    The declared ``type_check_command`` of this module
+    (``uv run --project shared pyright scripts/``, task 4358) and of the
+    ``tests/scripts`` module next door
+    (``uv run --project shared pyright tests/scripts/``, task 3842) carry no
+    ``--directory``, so both run from the repo root and resolve against the ROOT
+    ``[tool.pyright]`` table — not a per-package pyproject.toml, and not
+    ``shared/``'s, since ``--project shared`` selects only the environment
+    pyright is resolved from.
 
-    ``scripts/tests/conftest.py`` inserts BOTH ``scripts/`` and
-    ``scripts/legibility/`` onto sys.path at runtime, so the test modules
-    import flat names (``import census``, ``import digest``) that only resolve
-    for pyright if the same two directories are on extraPaths. Measured at the
-    commit before these entries were added, with the command declared AT THAT
-    TIME (``npx pyright scripts/`` — named as run, not retro-fitted to the
-    current uv spelling): exactly 9 reportMissingImports naming
-    census/codebook/coder/digest/inventory. The gate would then be RED for
-    reasons unrelated to any diff —
-    an unresolved import is not a finding about the change under review, and a
-    permanently-red gate gets suppressed or ignored, which is how a gate dies.
-
-    Both entries are needed and neither implies the other: ``scripts`` alone
-    makes ``scripts/legibility/`` importable only as a namespace package
-    (``import legibility``), not its contents as bare top-level names — a
-    distinction ``scripts/tests/conftest.py`` records about itself, and the
-    reason it performs two separate sys.path insertions.
-
-    TWO module gates depend on these entries, not one. The ``tests/scripts``
-    module config next door declares its own
-    ``uv run --project shared pyright tests/scripts/`` (task 3842), which also
-    runs from the repo root against this same root table, and five
-    of its modules import flat ``scripts/`` names. Those imports used to carry
-    ``# pyright: ignore[reportMissingImports]``; task 3456 dropped the pragmas
-    precisely BECAUSE the extraPaths entries made them resolve, so the masking
-    is gone and the dependency is now live. RE-MEASURED at the branch tip by
-    deleting both entries and re-running each command — under the npx-fronted
-    declarations both configs carried at that time, which changes which pyright
-    BINARY ran but not which config table it read: ``pyright scripts/`` ->
-    23 errors, 9 of them reportMissingImports; ``pyright tests/scripts/`` -> 8
-    errors, ALL reportMissingImports, naming migrate_metadata_modules_to_files,
-    drain_check, audit_wiped_metadata_files, repair_wiped_metadata_files,
-    reviewer_redundancy_diagnostic and trial_module_tagger_haiku. Removing an
-    entry is therefore a two-gate outage; this test failing alone would
-    under-report it.
+    The ``scripts`` entry resolves the flat names the conftests put on sys.path
+    at runtime (``import source_measures``, ``from legibility import census``).
+    Measured at task 6645 (pyright 1.1.408) by deleting it:
+    ``pyright tests/scripts/`` reported those names as reportMissingImports,
+    while ``pyright scripts/`` stayed clean. Task 3456 dropped the
+    ``# pyright: ignore[reportMissingImports]`` pragmas in ``tests/scripts``
+    because this entry made them resolve, so restoring the entry, not the
+    pragmas, is the fix. ``scripts/legibility/`` stays absent so a bare sibling
+    name is reportMissingImports (scripts/tests/test_legibility_import_spelling.py).
 
     MEMBERSHIP, never list equality or a length pin: adding a future entry is
     a legitimate change, not a regression, and an equality assertion would
-    reject it with a message accusing the author of removing these two.
+    reject it with a message accusing the author of removing this one.
     """
     pyright_config = _load_root_pyright_config()
     extra_paths = pyright_config.get('extraPaths', [])
@@ -1106,30 +1077,15 @@ def test_root_pyright_extrapaths_resolves_scripts_imports() -> None:
         assert required in extra_paths, (
             f'{required!r} missing from ROOT [tool.pyright] extraPaths = '
             f'{extra_paths!r} in {REPO_ROOT / "pyproject.toml"} (task 3456). '
-            f'The declared type gate for the {MODULE_PREFIX} module runs '
-            f'`uv run --project shared pyright {MODULE_PREFIX}/` FROM THE REPO '
-            f'ROOT (no --directory), so it resolves '
-            f'against this root table. Without both '
-            f'{list(_REQUIRED_EXTRA_PATHS)!r} entries, pyright cannot resolve '
-            f'the flat modules {list(_UNRESOLVED_WITHOUT)!r} that '
-            f'{MODULE_PREFIX}/tests/conftest.py puts on sys.path at runtime — '
-            f'measured as exactly 9 reportMissingImports before task 3456 added '
-            f'them. The gate then reports RED for reasons unrelated to any '
-            f'diff, which is how a gate gets suppressed and dies. Note '
-            f'{_REQUIRED_EXTRA_PATHS[0]!r} alone is NOT sufficient: it makes '
-            f'{_REQUIRED_EXTRA_PATHS[1]!r} importable only as a namespace '
-            f'package, not its contents as bare top-level names. '
-            f'BLAST RADIUS IS TWO GATES, NOT ONE: the {SIBLING_PREFIX} module '
-            f'config declares its own '
-            f'`uv run --project shared pyright {SIBLING_PREFIX}/`, which '
-            f'also runs from the repo root against this same table, and task '
-            f'3456 dropped the `# pyright: ignore[reportMissingImports]` '
-            f'pragmas that were masking its five modules\' flat '
-            f'{MODULE_PREFIX}/ imports. Re-measured at the branch tip with '
-            f'both entries deleted: `pyright {MODULE_PREFIX}/` -> 23 errors '
-            f'(9 reportMissingImports), `pyright {SIBLING_PREFIX}/` -> 8 '
-            f'errors, ALL reportMissingImports. Restoring these entries is the '
-            f'fix for BOTH; re-adding pragmas to {SIBLING_PREFIX} is not'
+            f'The declared type gates of the {MODULE_PREFIX} and {SIBLING_PREFIX} '
+            f'modules run `uv run --project shared pyright <dir>/` FROM THE REPO '
+            f'ROOT (no --directory), so they resolve against this root table. '
+            f'Without the entry, `pyright {SIBLING_PREFIX}/` cannot resolve flat '
+            f'{MODULE_PREFIX}/ names such as {list(_UNRESOLVED_WITHOUT)!r} '
+            f'(measured at task 6645) and reports RED for reasons unrelated to any '
+            f'diff, which is how a gate gets suppressed and dies. Restoring the '
+            f'entry is the fix; re-adding `# pyright: ignore[reportMissingImports]` '
+            f'pragmas to {SIBLING_PREFIX} is not'
         )
 
 
@@ -1842,22 +1798,17 @@ def test_root_fleet_chain_and_scripts_module_agree_on_the_scripts_suites(
         )
 
 
-# The scripts module's own measured wall-clock. Task 3458 ran two fresh,
-# independent, sequential runs of the verbatim union test_command at this
-# branch's base commit 37f761f5a4 (360.47s and 293.32s wall) and combined
-# them with the four runs of the byte-identical command already recorded in
-# scripts/orchestrator.yaml's MEASURED GREEN / COST DELTA blocks (444.17s,
-# 565.37s wall; 310.33s pytest-only; 914.61s pytest / 930.59s wall). The
-# floor below is set against the WORST wall-clock across ALL SIX of those
-# (930.59s, the "amendment-pass verification" run) — never the mean: that
-# same block records a ~3x spread (310.33s -> 914.61s) for a BYTE-IDENTICAL
-# command on a BYTE-IDENTICAL tree, which is this oversubscribed host's LOAD
-# at measurement time, not suite variance. Neither of task 3458's own two
-# fresh runs came anywhere near this worst figure, which is itself evidence
-# for sizing against the max rather than any single run: the worst case is
-# real but not the common case, so a mean or a fresh-only measurement would
-# both have under-sized the floor.
-MEASURED_SUITE_WORST_SECS = 930.59
+# The WORST GREEN test command on record for this leg in the verify archive.
+# Since task 11825 it is a scoped task-role leg over scripts/tests/ files, not
+# the verbatim union test_command. It is the right sizing input all the same,
+# because the family floor sizes against the leg's longest green test command
+# of any role and any command (scripts/timeout_headroom_selfcheck.py module
+# docstring, LEG BUDGET): the per-command budget must outlast whatever the leg
+# actually runs. Every run behind this figure, the earlier figures it replaced,
+# and the sizing rule are recorded ONCE, in the PER-MODULE VERIFY BUDGET block
+# above verify_command_timeout_secs in scripts/orchestrator.yaml. Read them
+# there rather than copying them here.
+MEASURED_SUITE_WORST_SECS = 1219.3075953563675
 # DERIVED from MEASURED_SUITE_WORST_SECS, not hand-set, so the two cannot
 # silently diverge — that exact pair has already rotted once, in the sibling
 # guard tests/scripts/test_tests_scripts_module_config.py, which left a
@@ -1887,9 +1838,6 @@ MEASURED_SUITE_WORST_SECS = 930.59
 # module's worst-run figure above stays this module's own, and the sibling's
 # stays the sibling's.
 #
-# ~2x the worst observed run, rounded DOWN to the nearest 100s:
-# 2 * 930.59 -> 1861.18 -> 1800.
-#
 # CORRECTED IN PLACE (task 4320): this line used to INLINE that expression as
 # `(int(2 * MEASURED_SUITE_WORST_SECS) // 100) * 100`, which was the third
 # spelling of one derivation across this family — the other two being a
@@ -1900,7 +1848,7 @@ MEASURED_SUITE_WORST_SECS = 930.59
 # evaluates this expression in a namespace holding only `min_budget` and
 # `MEASURED_SUITE_WORST_SECS` and NO __builtins__, so re-inlining it here would
 # raise NameError on `int` and fail there — even though it would still compute
-# 1800 today.
+# the same floor today.
 MIN_MODULE_BUDGET_SECS = min_budget(MEASURED_SUITE_WORST_SECS)
 
 
@@ -1916,23 +1864,28 @@ def test_scripts_module_carries_its_own_measured_verify_budget(
     assertion-for-assertion (task 3350's shape, applied here by task 3458).
     Two sides are bounded:
 
-    - Below (b): at least 1800s, ~2x the worst of six measured runs of the
-      verbatim union test_command (930.59s — see MEASURED_SUITE_WORST_SECS
-      above). An achievable floor derived from measurement, not a guess.
-    - Above (c): strictly below the repo-root ceiling (3600s): a real
-      narrowing, not a relabelling.
+    - Below (b): at least ``MIN_MODULE_BUDGET_SECS``, which is
+      ``min_budget(MEASURED_SUITE_WORST_SECS)``: ~2x the leg's worst green
+      test command on record, floored to the nearest 100s. An achievable
+      floor derived from measurement, not a guess. It is one of two gated
+      floors, and the binding floor is the larger of the two; the other, the
+      family floor, is gated in ``tests/scripts/test_module_verify_budgets.py::
+      test_every_leg_running_the_family_outlasts_its_ceiling``.
+    - Above (c): strictly below the repo-root ceiling
+      (``dark-factory-orchestrator.yaml::verify_command_timeout_secs``): a
+      real narrowing, not a relabelling.
 
     SCOPE, stated honestly rather than copied from the sibling: this is a
     floor-REGRESSION guard, not a suite-growth detector. Nothing here
     re-measures anything, and if the suite doubles tomorrow the frozen
-    constant still passes. The narrowing this buys is also modest, unlike
-    the sibling's "surfaces a hang in minutes": 3600s -> 2400s means a hang
-    surfaces in ~40 minutes instead of ~60, because an observed HONEST GREEN
-    run of this suite has measured 930.59s, and nothing tighter than ~2.6x
-    that is declarable without manufacturing infra_timeout on the green path
-    under load — the same failure this task exists to prevent, one level
-    down. The duplicate-run cost that inflates the measured figure
-    (tests/scripts/ collected twice per full verify) is task 3383's
+    constant still passes. The narrowing this buys under the repo-root
+    ceiling is also modest, unlike the sibling's "surfaces a hang in
+    minutes", because an honest green run of this leg has measured
+    ``MEASURED_SUITE_WORST_SECS``, and nothing much tighter than the gated
+    floors on that figure is declarable without manufacturing infra_timeout
+    on the green path under load — the same failure this task exists to
+    prevent, one level down. The duplicate-run cost that inflates the
+    measured figure (tests/scripts/ collected twice per full verify) is task 3383's
     dedupe-by-command guard in verify.run_full_verification, not something a
     yaml budget can fix.
 
@@ -1955,9 +1908,10 @@ def test_scripts_module_carries_its_own_measured_verify_budget(
     assert mc.verify_command_timeout_secs >= MIN_MODULE_BUDGET_SECS, (
         f'{MODULE_PREFIX} verify_command_timeout_secs='
         f'{mc.verify_command_timeout_secs} is below the {MIN_MODULE_BUDGET_SECS}s '
-        f'floor (task 3458). The suite has measured up to '
-        f'{MEASURED_SUITE_WORST_SECS}s across six independent runs (see '
-        'scripts/orchestrator.yaml\'s MEASURED GREEN / COST DELTA blocks); a '
+        f'floor (task 3458). That floor is min_budget(MEASURED_SUITE_WORST_SECS='
+        f'{MEASURED_SUITE_WORST_SECS}), the leg\'s worst green test command on '
+        'record (see scripts/orchestrator.yaml\'s PER-MODULE VERIFY BUDGET '
+        'block for every run behind it); a '
         'budget under the floor would manufacture infra_timeout on the honest '
         'green path — the exact defect this task exists to remove, '
         'reintroduced one level down'
@@ -2028,9 +1982,10 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
     ``verify_cold_command_timeout_secs`` UNSET on this module (no build step
     to budget for). Per ``verify._resolve_verify_timeout``'s documented
     cascade, an unset module cold knob falls through to
-    ``config.verify_cold_command_timeout_secs`` (the repo-root 5400s) — NOT
-    to the new warm value — and ``is_merge_verify=True`` wins first with
-    ``config.merge_verify_cold_command_timeout_secs`` (7200s, shipped by the
+    ``config.verify_cold_command_timeout_secs`` (the repo-root
+    ``dark-factory-orchestrator.yaml::verify_cold_command_timeout_secs``) —
+    NOT to the new warm value — and ``is_merge_verify=True`` wins first with
+    ``config.merge_verify_cold_command_timeout_secs`` (shipped by the
     package-bundled ``orchestrator/src/orchestrator/defaults.yaml`` and not
     overridden by the root yaml).
 
@@ -2079,7 +2034,7 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
     # NOT redundant with (b) above: nothing before this line bounds root_cold
     # against the module's own warm budget, so this independently catches the
     # root cold ceiling ever being configured down to (or below)
-    # verify_command_timeout_secs — a real, if currently slack (5400 vs 2400),
+    # verify_command_timeout_secs — a real, if currently slack,
     # cross-file misconfiguration nothing else in this file checks for. (It
     # would follow from the warm-budget test's (c) — module warm < root warm
     # — only if root_cold >= root_warm is also assumed, which is true on this

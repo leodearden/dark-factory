@@ -21,24 +21,17 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from shared.proc_group import pid_running
+from df_pytest_isolation import wait_pids_exited
 
 from orchestrator.verify import _run_cmd
 
 _DEV_FULL = Path('/dev/full')
+# A tag of the shape shared.verify_scope_tag builds; _run_cmd refuses any other.
+_SCOPE_TAG = 't6595-00006595'
 _LEAKER = (
     'sleep 60 >/dev/null 2>&1 & echo $! > child.pid; '
     'echo $$ > leader.pid; echo go; wait'
 )
-
-
-async def _wait_all_dead(pids: list[int], timeout: float = 10.0) -> bool:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while any(pid_running(pid) for pid in pids):
-        if asyncio.get_running_loop().time() >= deadline:
-            return False
-        await asyncio.sleep(0.05)
-    return True
 
 
 def _leaker_pids(cwd: Path) -> tuple[int, int]:
@@ -48,7 +41,8 @@ def _leaker_pids(cwd: Path) -> tuple[int, int]:
 
 
 def _kill_leftovers(leader: int, child: int) -> None:
-    if pid_running(leader) or pid_running(child):
+    survivors = wait_pids_exited({leader, child}, timeout=0)
+    if survivors:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(leader, signal.SIGKILL)
 
@@ -106,8 +100,11 @@ async def test_log_flush_failure_reaps_process_group(tmp_path: Path):
     leader, child = _leaker_pids(tmp_path)
     try:
         _assert_command_failed(rc, out, timed_out)
-        assert await _wait_all_dead([leader, child]), (
-            f'leader {leader} / child {child} outlived _run_cmd'
+        survivors = await asyncio.to_thread(
+            wait_pids_exited, {leader, child}, timeout=10.0,
+        )
+        assert survivors == {}, (
+            f'leader {leader} / child {child} outlived _run_cmd: {survivors}'
         )
     finally:
         _kill_leftovers(leader, child)
@@ -120,21 +117,24 @@ async def test_log_flush_failure_under_cgroup_scope_kills_scope_then_group(
 ):
     rc, out, timed_out = await _run_cmd(
         _LEAKER, tmp_path, timeout=30.0, log_path=_DEV_FULL,
-        use_cgroup_scope=True, scope_tag='t6595',
+        use_cgroup_scope=True, scope_tag=_SCOPE_TAG,
     )
     leader, child = _leaker_pids(tmp_path)
     try:
         _assert_command_failed(rc, out, timed_out)
         unit = fake_scope_tools.unit.read_text().strip()
-        assert unit.startswith('df-verify-t6595-'), unit
+        assert unit.startswith(f'df-verify-{_SCOPE_TAG}-'), unit
         assert unit.endswith('.scope'), unit
         assert fake_scope_tools.systemctl.exists(), 'no systemctl call recorded'
         assert fake_scope_tools.systemctl.read_text().splitlines() == [
             f'--user kill --signal=SIGKILL {unit}',
             f'--user stop {unit}',
         ]
-        assert await _wait_all_dead([leader, child]), (
-            f'leader {leader} / child {child} outlived _run_cmd'
+        survivors = await asyncio.to_thread(
+            wait_pids_exited, {leader, child}, timeout=10.0,
+        )
+        assert survivors == {}, (
+            f'leader {leader} / child {child} outlived _run_cmd: {survivors}'
         )
     finally:
         _kill_leftovers(leader, child)
@@ -147,7 +147,7 @@ async def test_clean_exit_under_cgroup_scope_runs_no_teardown(
 ):
     rc, _, _ = await _run_cmd(
         'echo ok', tmp_path, timeout=30.0, log_path=tmp_path / 'ok.log',
-        use_cgroup_scope=True,
+        use_cgroup_scope=True, scope_tag=_SCOPE_TAG,
     )
     assert rc == 0
     assert fake_scope_tools.unit.exists(), 'the scope launch path was not taken'
@@ -168,6 +168,7 @@ async def test_spawn_failure_under_cgroup_scope_runs_no_teardown(
 ):
     rc, out, timed_out = await _run_cmd(
         'true', tmp_path / 'absent', timeout=5.0, use_cgroup_scope=True,
+        scope_tag=_SCOPE_TAG,
     )
     _assert_command_failed(rc, out, timed_out)
     assert not fake_scope_tools.unit.exists(), 'systemd-run ran despite the spawn failing'

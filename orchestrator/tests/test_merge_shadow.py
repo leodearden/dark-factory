@@ -15,17 +15,72 @@ mirroring task β's test_merge_gates.py:
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
+
+
+@pytest.mark.asyncio
+class TestColdShadowRowsAreLocalByRule:
+    """Both cold-shadow legs run on a local-only pool, so their merge_verify
+    rows report ``local_only_rule`` and no base relation (task 8523)."""
+
+    @staticmethod
+    def _req(repo: Path) -> MagicMock:
+        req = MagicMock()
+        req.task_id = 'task-8523-shadow'
+        req.task_files = None
+        req.module_configs = []
+        req.config = OrchestratorConfig(project_root=repo)
+        return req
+
+    @staticmethod
+    def _dispatch_facts(event_store: MagicMock) -> list[tuple]:
+        from orchestrator.event_store import EventType
+
+        return [
+            (call.kwargs['data']['runner_reason'], call.kwargs['data']['base_relation'])
+            for call in event_store.emit.call_args_list
+            if call.args[0] == EventType.merge_verify
+        ]
+
+    async def test_per_test_cold_shadow_row(
+        self, shadow_git_ops: GitOps, shadow_git_repo: Path,
+    ) -> None:
+        from _merge_lane_fakes import FakeVerifier
+
+        from orchestrator.merge_lane.shadow import _run_cold_shadow_verify
+
+        head = await _shadow_head_sha(shadow_git_ops.project_root)
+        event_store = MagicMock()
+        await _run_cold_shadow_verify(
+            shadow_git_ops, self._req(shadow_git_repo), head, event_store,
+            verifier=FakeVerifier(),
+        )
+        assert self._dispatch_facts(event_store) == [('local_only_rule', None)]
+
+    async def test_suite_cold_shadow_row(
+        self, shadow_git_ops: GitOps, shadow_git_repo: Path,
+    ) -> None:
+        from _merge_lane_fakes import FakeVerifier
+
+        from orchestrator.merge_lane.shadow import _run_cold_shadow_verify_suite
+
+        head = await _shadow_head_sha(shadow_git_ops.project_root)
+        event_store = MagicMock()
+        await _run_cold_shadow_verify_suite(
+            shadow_git_ops, self._req(shadow_git_repo), head, event_store,
+            verifier=FakeVerifier(),
+        )
+        assert self._dispatch_facts(event_store) == [('local_only_rule', None)]
 
 
 def test_merge_shadow_exports_moved_public_symbols() -> None:
@@ -1253,15 +1308,6 @@ def test_build_warm_shadow_results_empty_parse_returned_unchanged() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _setup_shadow_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 async def _shadow_head_sha(repo: Path) -> str:
     rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
     assert rc == 0
@@ -1270,10 +1316,7 @@ async def _shadow_head_sha(repo: Path) -> str:
 
 @pytest.fixture
 def shadow_git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_shadow_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture

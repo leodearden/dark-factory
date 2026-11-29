@@ -15,8 +15,8 @@ so the sleeper faithfully reproduces the exact cargo/rustc session-escape the
 watchdog/cancel tree-kill machinery must handle, with zero reify toolchain
 dependency.
 
-Fakes/helpers are reused from the sibling test_cli.py harness (established
-cross-test-module import pattern -- see test_concurrent_verify_boundary.py) and
+Fakes/helpers are reused from orchestrator/tests/_verify_merge_cli_fixtures.py
+(the shared verify-merge CLI scaffolding) and
 from orchestrator.verify_cancel (the SAME /proc walkers the production
 watchdog/cancel kill paths use) -- single source of truth, zero divergent
 ad-hoc process-tree parsing.
@@ -46,8 +46,9 @@ import subprocess
 import textwrap
 import uuid
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock
 
 import _verify_boundary_ceilings
@@ -75,46 +76,41 @@ from _verify_boundary_harness import (
     git_push_succeeds,
     kill_holder_tree,
     loopback_ssh_run,
+    read_proc_state,
     sleeper_spec,
     snapshot_pre_kill_tree,
     spawn_ssh_heartbeat_dispatcher,
     spawn_verify_merge,
     stderr_tail,
     sweep_tagged,
-    tagged_pids,
     verify_merge_argv,
     wait_for_marker,
     wait_for_marker_stable,
     wait_for_pgid_file,
+    wait_pid_tagged,
     wait_pids_exited,
     wait_subtree_live,
     worktree_base_for,
     write_verify_config,
 )
+from _verify_host_drive import (
+    drive_runner_unavailable,
+    git_ops_mock_for_verify,
+    merge_request_for_verify,
+    probe_free_orch_config,
+)
+from _verify_merge_cli_fixtures import _setup_verify_repo
 from click.testing import CliRunner
 from escalation.queue import EscalationQueue
-from test_cli import _setup_verify_repo  # noqa: F401 -- reused cross-module
-from test_merge_queue_multihost_wiring import (
-    _drive_runner_unavailable as _mq_drive_runner_unavailable,
-)
-from test_merge_queue_multihost_wiring import (  # noqa: F401 -- reused cross-module
-    _make_config as _mq_make_config,
-)
-from test_merge_queue_multihost_wiring import (
-    _make_git_ops_mock as _mq_make_git_ops_mock,
-)
-from test_merge_queue_multihost_wiring import (
-    _make_merge_request as _mq_make_merge_request,
-)
+from shared.proc_group import StatFields
 
-import orchestrator.cli as cli_module
+import orchestrator.cli_config as cli_config
 from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig
-from orchestrator.merge_lane.worker import (
-    _run_post_merge_verify,
-    _verify_worktree_contention_sentinel,
-)
-from orchestrator.verify_cancel import (  # noqa: F401 -- reused by row tests
+from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+from orchestrator.merge_lane.verify_failure_outcome import _verify_worktree_contention_sentinel
+from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
+from orchestrator.verify_cancel import (
     WatchdogTrigger,
     lane_lock_path,
     pgid_file,
@@ -155,8 +151,8 @@ from orchestrator.verify_runner import (
 # this guard into a whole-tree scanner; a new module that drives the harness
 # must be added to it.  Self-parsing AST guards are an established idiom in
 # this suite (test_marker_registration_drift.py,
-# test_git_repo_isolation_guard.py, test_lock_release_single_writer_guard.py,
-# test_event_loop_antipattern_guard.py) and cost nothing at runtime -- pure
+# test_git_repo_isolation_guard.py, test_lock_release_single_writer_guard.py)
+# and cost nothing at runtime -- pure
 # parse, no subprocess, no timing.
 #
 # Both sweeps live here, beside the rows, because their sibling
@@ -187,15 +183,14 @@ def _swept_test_functions() -> Iterator[tuple[str, ast.FunctionDef | ast.AsyncFu
 
 #: The helpers whose ``timeout`` default now resolves to
 #: :func:`row_discovery_ceiling_secs`, i.e. can spend up to
-#: ROW_DISCOVERY_CEILING_MAX_SECS each.
-_SCALED_DISCOVERY_HELPERS: frozenset[str] = frozenset(
-    {'wait_for_pgid_file', 'wait_subtree_live'}
-)
-
-#: The seams that TOGETHER mean "this call never touches real /proc" -- see
-#: :func:`_scaled_discovery_call_count`.  BOTH are required: either one alone
-#: leaves the other half of the poll tick reading real /proc.
-_DISCOVERY_SEAM_KWARGS: frozenset[str] = frozenset({'_probe_children', '_ppid_map'})
+#: ROW_DISCOVERY_CEILING_MAX_SECS each, mapped to that helper's OWN seams
+#: that TOGETHER mean "this call never touches real /proc" -- see
+#: :func:`_scaled_discovery_call_count`.  None: the helper has no such seams.
+_SCALED_DISCOVERY_HELPERS: Mapping[str, frozenset[str] | None] = MappingProxyType({
+    'wait_for_pgid_file': None,
+    'wait_pid_tagged': frozenset({'_tagged_pids'}),
+    'wait_subtree_live': frozenset({'_probe_children', '_ppid_map'}),
+})
 
 #: Last-resort stand-in for the pytest-timeout budget an unmarked test
 #: inherits, used ONLY when pytest-timeout did not configure this run at all
@@ -265,8 +260,9 @@ def _scaled_discovery_call_count(func_node) -> int:
     ``row_discovery_ceiling_secs()``.  An explicit unscaled value (e.g.
     ``timeout=30.0``) does not count -- it cannot exceed what it names.
 
-    A call passing the FULL private seam set (``_probe_children`` AND
-    ``_ppid_map``) is EXEMPT, and that rule is load-bearing: a fully
+    A call passing its OWN helper's FULL private seam set (for
+    wait_subtree_live, ``_probe_children`` AND ``_ppid_map``) is EXEMPT, and
+    that rule is load-bearing: a fully
     seam-injected call never touches real /proc and returns in microseconds at
     ``interval=0``.  Without it the three deterministic wait_subtree_live
     tests in test_verify_boundary_harness.py would each be told to carry a
@@ -293,8 +289,9 @@ def _scaled_discovery_call_count(func_node) -> int:
             and node.func.id in _SCALED_DISCOVERY_HELPERS
         ):
             continue
+        seams = _SCALED_DISCOVERY_HELPERS[node.func.id]
         # Superset, not intersection: the FULL seam set must be injected.
-        if {kw.arg for kw in node.keywords} >= _DISCOVERY_SEAM_KWARGS:
+        if seams is not None and {kw.arg for kw in node.keywords} >= seams:
             continue
         timeout_arg = next(
             (kw.value for kw in node.keywords if kw.arg == 'timeout'), None
@@ -516,6 +513,40 @@ def test_timeout_mark_budget_names_the_offence_of_each_banned_mark():
     assert budget == 120.0
     assert offence is not None
     assert 'LITERAL' in offence
+
+
+def test_scaled_discovery_call_count_bills_a_tag_wait():
+    """wait_pid_tagged is a load-scaled discovery wait, so the sweep bills it."""
+    (func,) = ast.parse(textwrap.dedent('''
+        def test_waits(pid, tag):
+            wait_pid_tagged(pid, tag)
+            wait_pid_tagged(pid, tag, timeout=row_discovery_ceiling_secs())
+            wait_pid_tagged(pid, tag, timeout=5.0)
+    ''')).body
+
+    assert _scaled_discovery_call_count(func) == 2, (
+        'a load-scaled tag wait the discovery-budget sweep does not bill can be '
+        'truncated by pytest-timeout instead of failing with its own assertion'
+    )
+
+
+@pytest.mark.parametrize(
+    ('call', 'billed'),
+    [
+        ('wait_pid_tagged(pid, tag, _tagged_pids=fake)', 0),
+        ('wait_subtree_live(pid, _probe_children=fake, _ppid_map=fake)', 0),
+        ('wait_subtree_live(pid, _ppid_map=fake)', 1),
+        ('wait_subtree_live(pid, _tagged_pids=fake)', 1),
+        ('wait_for_pgid_file(path, _probe_children=fake, _ppid_map=fake)', 1),
+    ],
+)
+def test_scaled_discovery_call_count_exempts_a_call_only_by_its_own_helpers_full_seam_set(
+    call, billed
+):
+    """A seam exempts only the helper that takes it, and only all of its seams together."""
+    (func,) = ast.parse(f'def test_wait(pid, tag, path, fake):\n    {call}\n').body
+
+    assert _scaled_discovery_call_count(func) == billed
 
 
 #: Anti-vacuity floor for the sweep below: an AST matcher that silently stops
@@ -905,6 +936,42 @@ def test_untorn_down_holders_flags_only_holders_never_passed_to_kill_holder_tree
     )
 
 
+def _untagged_build_diagnosis(state: StatFields | None) -> str:
+    """Why a build never matched its holder's tag, judged from its last /proc *state*.
+
+    tagged_pids skips a vanished pid and reads a zombie's environ as empty, so
+    a build that exited misses every probe just as a live untagged one does.
+    """
+    if state is None:
+        return 'the build has no /proc entry: it exited, a harness or leader failure'
+    if state.terminated:
+        return (
+            f'the build is a zombie (state {state.state}): it exited, a harness or '
+            f'leader failure'
+        )
+    return (
+        f'the build is alive (state {state.state}, ppid {state.ppid}) yet untagged: '
+        f'verify.py::_target_subprocess_env dropped the tag, so kill_holder_tree '
+        f'cannot sweep an orphaned build'
+    )
+
+
+@pytest.mark.parametrize(
+    ('state', 'exited'),
+    [
+        (None, True),
+        (StatFields(comm='sleep', state='Z', ppid=1, pgrp=4242), True),
+        (StatFields(comm='sleep', state='S', ppid=1, pgrp=4242), False),
+    ],
+)
+def test_untagged_build_diagnosis_blames_the_scrub_only_for_a_live_build(state, exited):
+    """A build that exited is a harness failure, never reported as a scrub regression."""
+    diagnosis = _untagged_build_diagnosis(state)
+
+    assert ('it exited' in diagnosis) is exited
+    assert ('_target_subprocess_env' in diagnosis) is not exited
+
+
 @pytest.mark.timeout(ROW_PER_TEST_TIMEOUT_SECS)
 def test_spawned_verify_merge_build_carries_the_holder_tag(tmp_path):
     """The real CLI's session-escaped build inherits its holder's tag.
@@ -931,10 +998,10 @@ def test_spawned_verify_merge_build_carries_the_holder_tag(tmp_path):
             f'(verify.py::_run_cmd start_new_session), or this test is not '
             f'exercising the escape the sweep exists for'
         )
-        assert build_pid in tagged_pids(holder.tag), (
+        assert wait_pid_tagged(build_pid, holder.tag, timeout=row_discovery_ceiling_secs()), (
             f'the build pid={build_pid} spawned by holder pid={holder.pid} '
-            f'does not carry {HOLDER_TAG_ENV}={holder.tag} -- the target-env '
-            f'scrub dropped it, so kill_holder_tree cannot sweep an orphaned build'
+            f'never carried {HOLDER_TAG_ENV}={holder.tag} within the discovery '
+            f'ceiling; {_untagged_build_diagnosis(read_proc_state(build_pid))}'
         )
     finally:
         kill_holder_tree(holder, timeout=ROW5_HOLDER_TEARDOWN_CEILING_SECS)
@@ -974,7 +1041,7 @@ def test_normal_warm_path_reuses_fixed_worktree_twice_no_escalation(tmp_path, mo
       failure sentinels like FLOCK_CONTENTION_CATEGORY), contention is None --
       structurally unchanged by the live heartbeat;
     * is_flock_contention_failure(result) is False for both -- the REAL beta
-      discriminant predicate that gates _run_post_merge_verify's escalation
+      discriminant predicate that gates run_post_merge_verify's escalation
       branch (task 2307 beta) never fires on this happy path, so nothing
       downstream would file a born-at-L2 escalation.  (A CLI-only harness
       has no merge_queue in the loop to observe an EscalationQueue directly
@@ -1041,13 +1108,14 @@ def test_normal_warm_path_reuses_fixed_worktree_twice_no_escalation(tmp_path, mo
         )
         assert is_flock_contention_failure(result) is False, (
             f'run {n}: real beta discriminant fired on a happy-path result -- '
-            f'_run_post_merge_verify would wrongly escalate: {result!r}'
+            f'run_post_merge_verify would wrongly escalate: {result!r}'
         )
 
 
 # ---------------------------------------------------------------------------
 # Task 2309 step-5/6 -- SS9 Row 4: cancel-verify under a LIVE watchdog (B2
-# coexistence).  Extends test_cli.py:1656's real e2e cancel pattern with a
+# coexistence).  Extends the real e2e cancel pattern of
+# test_cli_verify_merge.py::test_verify_merge_cancel_end_to_end with a
 # live HeartbeatWriter so the stdin watchdog stays armed throughout but never
 # self-fires, proving an explicit cancel-verify tree-kills cleanly anyway.
 # ---------------------------------------------------------------------------
@@ -1063,7 +1131,7 @@ def test_cancel_verify_tree_kills_under_live_watchdog(tmp_path, monkeypatch):
     for the whole test but never times out or self-fires.  Waits for the
     build to publish its session pgid (:func:`sleeper_spec`'s
     *build_pgid_file*), then cancels via ``cancel-verify --request-id``
-    through :class:`CliRunner` (the same in-process pattern as test_cli.py's
+    through :class:`CliRunner` (the same in-process pattern as test_cli_verify_merge.py's
     ``test_verify_merge_cancel_end_to_end``).
 
     Asserts:
@@ -1097,7 +1165,7 @@ def test_cancel_verify_tree_kills_under_live_watchdog(tmp_path, monkeypatch):
         build = wait_for_pgid_file(build_pgf, proc=child, timeout=row_discovery_ceiling_secs())
         tree = snapshot_pre_kill_tree(leader, build)
 
-        monkeypatch.setattr(cli_module, 'load_config', lambda _path: config_obj)
+        monkeypatch.setattr(cli_config, 'load_config', lambda _path: config_obj)
         result = CliRunner().invoke(main, [
             'cancel-verify', '--request-id', REQUEST_ID, '--config', str(cfg_file),
         ])
@@ -1425,6 +1493,13 @@ LOOPBACK_SSH_HOST: str = 'loopback-verify-host'
 STARVED_HEARTBEAT_INTERVAL_SECS: float = 3600.0
 
 
+#: CLI startup, then one watchdog window plus load headroom: a wedge detector
+#: that costs nothing on the success path.
+STARVATION_DISPATCH_CEILING_SECS: float = (
+    ROW_DISCOVERY_CEILING_MAX_SECS + ROW_TREE_KILL_CEILING_SECS
+)
+
+
 @pytest.mark.timeout(ROW_PER_TEST_TIMEOUT_SECS)
 def test_starvation_trigger_survives_real_remote_dispatch_and_replayed_worker_warning(
     tmp_path, monkeypatch, caplog
@@ -1445,9 +1520,6 @@ def test_starvation_trigger_survives_real_remote_dispatch_and_replayed_worker_wa
     repo, head_sha = _setup_verify_repo(tmp_path)
     cfg_file = write_verify_config(tmp_path / 'config.yaml', repo, persistent_merge_worktree=False)
     tag = uuid.uuid4().hex
-    # CLI startup, then one watchdog window plus load headroom: a wedge
-    # detector that costs nothing on the success path.
-    dispatch_ceiling = row_discovery_ceiling_secs() + ROW_TREE_KILL_CEILING_SECS
 
     with monkeypatch.context() as env:
         apply_dispatcher_env(env)
@@ -1467,11 +1539,12 @@ def test_starvation_trigger_survives_real_remote_dispatch_and_replayed_worker_wa
         try:
             with pytest.raises(RunnerUnavailable) as excinfo:
                 asyncio.run(asyncio.wait_for(
-                    runner.run_merge_verify(head_sha, sleeper_spec(300.0)), dispatch_ceiling,
+                    runner.run_merge_verify(head_sha, sleeper_spec(300.0)),
+                    STARVATION_DISPATCH_CEILING_SECS,
                 ))
         except TimeoutError:
             pytest.fail(
-                f'the remote dispatch did not end within {dispatch_ceiling}s: the starved '
+                f'the remote dispatch did not end within {STARVATION_DISPATCH_CEILING_SECS}s: the starved '
                 f'leader\'s watchdog never fired, so its self-kill could not be attributed'
             )
         finally:
@@ -1488,7 +1561,7 @@ def test_starvation_trigger_survives_real_remote_dispatch_and_replayed_worker_wa
 
     consumer_dir = tmp_path / 'consumer'
     consumer_dir.mkdir()
-    _, records = asyncio.run(_mq_drive_runner_unavailable(consumer_dir, caplog, reason))
+    _, records = asyncio.run(drive_runner_unavailable(consumer_dir, caplog, reason))
     assert len(records) == 1, [record.message for record in records]
     assert 'exited 1' in records[0].message, records[0].message
     assert_watchdog_fire_trigger(
@@ -1504,7 +1577,7 @@ def test_starvation_trigger_survives_real_remote_dispatch_and_replayed_worker_wa
 # verify-merge #1 holds .merge_verify.lock mid-build; a real verify-merge #2
 # on the SAME worktree_base reports the FLOCK_CONTENTION_CATEGORY
 # discriminant on stdout WITHOUT ever touching the tree; #2's parsed stdout
-# is then fed through the REAL merge_queue consumer (_run_post_merge_verify +
+# is then fed through the REAL merge_queue consumer (run_post_merge_verify +
 # a real EscalationQueue), asserting a born-at-L2 escalation is filed and the
 # MergeOutcome is 'blocked'.
 # ---------------------------------------------------------------------------
@@ -1534,7 +1607,7 @@ def test_flock_contention_full_two_way_seam_blocks_and_escalates(tmp_path):
     ``acquire_host_verify_worktree`` is ever called on contention).
 
     Consumer side: parses #2's stdout via ``result_from_json`` and feeds it
-    through the REAL ``_run_post_merge_verify`` (a stub runner returning that
+    through the REAL ``run_post_merge_verify`` (a stub runner returning that
     exact parsed result -- the established pattern from
     ``TestRunPostMergeVerifyFlockContention`` in
     ``test_merge_queue_multihost_wiring.py``) with a REAL
@@ -1648,7 +1721,7 @@ def test_flock_contention_full_two_way_seam_blocks_and_escalates(tmp_path):
         kill_holder_tree(holder, timeout=ROW5_HOLDER_TEARDOWN_CEILING_SECS)
 
     # --- Consumer side: feed #2's real discriminant through the real beta
-    # consumer (_run_post_merge_verify) with a real EscalationQueue. ---
+    # consumer (run_post_merge_verify) with a real EscalationQueue. ---
 
     stub_runner = MagicMock()
     stub_runner.is_local = False
@@ -1657,16 +1730,17 @@ def test_flock_contention_full_two_way_seam_blocks_and_escalates(tmp_path):
     eq = EscalationQueue(tmp_path / 'escalations')
 
     async def _drive_consumer():
-        config = _mq_make_config()
-        req = _mq_make_merge_request(config, task_files=['src/foo.py'], worktree=tmp_path)
-        git_ops = _mq_make_git_ops_mock()
-        return await _run_post_merge_verify(
+        config = probe_free_orch_config()
+        req = merge_request_for_verify(config, task_files=['src/foo.py'], worktree=tmp_path)
+        git_ops = git_ops_mock_for_verify()
+        return await run_post_merge_verify(
             git_ops, req, tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
             merge_sha=head_sha,
             runner=stub_runner,
             escalation_queue=eq,
+            verifier=PRODUCTION_VERIFIER,
         )
 
     outcome = asyncio.run(_drive_consumer())
@@ -1691,7 +1765,7 @@ def test_flock_contention_full_two_way_seam_blocks_and_escalates(tmp_path):
 # Task 2830 step-4 -- the SS9 Signal at the real subprocess seam: a live
 # knob-ON verify-merge HOLDS the shared <lane_dir>.lock mid-build, so a
 # non-blocking flock probe on it from this process is DENIED.  Stronger
-# evidence than the mock-based step-1 pin (test_cli.py
+# evidence than the mock-based step-1 pin (test_cli_verify_merge.py
 # test_verify_merge_holds_lane_lock_during_warm_run): drives the real CLI
 # span end-to-end and pins the lock PATH the split lane-lock lifetime
 # (esc-2830-1) re-acquires for the build's duration.

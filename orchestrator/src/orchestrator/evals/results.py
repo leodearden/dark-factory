@@ -6,7 +6,7 @@ import copy
 import dataclasses
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -37,6 +37,8 @@ class EvalResult:
     wall_clock_ms: int = 0
     run_id: str = ''
     trial: int = 1
+    timeout_minutes: float | None = None
+    """The wall-clock ceiling the cell ran under; None for a cell persisted before this field."""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -143,9 +145,20 @@ def _role_under_test_from_legacy(metrics: dict[str, Any]) -> dict[str, Any]:
     return {**metrics, 'role_under_test': role}
 
 
+def _cli_cost_untrusted_from_legacy(metrics: dict[str, Any]) -> dict[str, Any]:
+    """A pre-9970 cell's cost-trust flag, stored as 'is_local_model'."""
+    if 'is_local_model' not in metrics:
+        return dict(metrics)
+    normalized = dict(metrics)
+    legacy = normalized.pop('is_local_model')
+    normalized.setdefault('cli_cost_untrusted', legacy)
+    return normalized
+
+
 LEGACY_METRIC_RULES: tuple[Callable[[dict[str, Any]], dict[str, Any]], ...] = (
     _invocation_errors_from_marker,
     _role_under_test_from_legacy,
+    _cli_cost_untrusted_from_legacy,
 )
 
 
@@ -208,16 +221,23 @@ class ResultStore:
             return []
         return sorted(p for p in self.directory.glob(f'*{_SUFFIX}') if p.is_file())
 
-    def paths_matching(self, task_id: str, config_name: str) -> list[Path]:
-        matches = []
+    def _named_cells(self) -> Iterator[tuple[Path, CellName]]:
         for path in self.cell_paths():
             try:
                 name = CellName.from_path(path)
             except ValueError:
                 continue
-            if (name.task_id, name.config_name) == (task_id, config_name):
-                matches.append(path)
-        return matches
+            yield path, name
+
+    def paths_for_task(self, task_id: str) -> list[Path]:
+        return [path for path, name in self._named_cells() if name.task_id == task_id]
+
+    def paths_matching(self, task_id: str, config_name: str) -> list[Path]:
+        return [
+            path
+            for path, name in self._named_cells()
+            if (name.task_id, name.config_name) == (task_id, config_name)
+        ]
 
     def exists(self, task_id: str, config_name: str) -> bool:
         return bool(self.paths_matching(task_id, config_name))

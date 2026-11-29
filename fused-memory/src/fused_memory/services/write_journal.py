@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 import aiosqlite
 from shared.async_sqlite_base import (
@@ -38,17 +39,25 @@ from shared.sqlite_column_migration import add_column_if_missing
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
 from fused_memory.services.read_rollup import (
     COUNT_READ_SQL,
+    NON_PER_ROW_OPERATION_READ_PREDICATE,
+    PER_ROW_OPERATION_READ_PREDICATE,
     READ_OP_COUNTS_SCHEMA_SQL,
     keeps_read_row,
 )
 
 logger = logging.getLogger(__name__)
 
-#: The clock ``prune_write_ops`` measures its wall-clock deadline against, named
-#: at module scope so a test can substitute one without reaching into the stdlib
+#: The clock the batched prunes (``prune_write_ops``, ``prune_backend_ops``)
+#: measure their wall-clock deadline against, named at module scope so a test
+#: can substitute one without reaching into the stdlib
 #: ``time`` module globally. Monotonic, so a clock adjustment mid-sweep cannot
 #: turn a 30 s budget into an unbounded one.
 _monotonic = time.monotonic
+
+
+def prune_deadline(max_seconds: float) -> float:
+    """The instant *max_seconds* from now on the clock every batched prune checks its deadline against."""
+    return _monotonic() + max_seconds
 
 SCHEMA_SQL = """
 -- The read rollup table read_op_counts (task 5405) is created beside these; its DDL lives in services/read_rollup.py.
@@ -206,6 +215,8 @@ CREATE INDEX IF NOT EXISTS idx_wo_operation ON write_ops(operation);
 -- prune_write_ops bounds the rows, and services/journal_growth_alarm.py watches the file.
 CREATE INDEX IF NOT EXISTS idx_wo_created ON write_ops(created_at);
 
+-- backend_ops: aged out by WriteJournal.prune_backend_ops at
+-- WriteJournalConfig.write_retention_days, since each row is the Layer-2 half of a write.
 CREATE TABLE IF NOT EXISTS backend_ops (
     id TEXT PRIMARY KEY,
     write_op_id TEXT,
@@ -228,7 +239,8 @@ CREATE INDEX IF NOT EXISTS idx_bo_created ON backend_ops(created_at);
 -- terminal completed/failed rows are aged out by WriteJournal.prune_mem0_intents
 -- (run at startup after recovery); 'dead' rows are preserved for manual replay.
 -- 'retrying' rows (task 7397: a transient provider failure, re-issued at
--- next_attempt_at) keep resolved_at NULL and so are never pruned.
+-- next_attempt_at) keep resolved_at NULL and so are never pruned. A re-issue
+-- calls the Mem0Backend method write_method names (task 7401).
 CREATE TABLE IF NOT EXISTS mem0_intents (
     id TEXT PRIMARY KEY,
     write_op_id TEXT,
@@ -245,7 +257,8 @@ CREATE TABLE IF NOT EXISTS mem0_intents (
     created_at TEXT NOT NULL,
     resolved_at TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at TEXT
+    next_attempt_at TEXT,
+    write_method TEXT NOT NULL DEFAULT 'add'
 );
 CREATE INDEX IF NOT EXISTS idx_mi_status ON mem0_intents(status);
 CREATE INDEX IF NOT EXISTS idx_mi_write_op ON mem0_intents(write_op_id);
@@ -278,10 +291,8 @@ CREATE TABLE IF NOT EXISTS idempotent_ops (
 -- returns the OLDEST page and takes an `after_seq` cursor over the sqlite rowid,
 -- which is the only total insertion order here — one episode's findings are
 -- written in ONE batched commit and deliberately share a single `created_at`.
--- RETENTION is NOT yet wired: the startup sweep that runs prune_mem0_intents /
--- prune_idempotent_ops / prune_write_ops lives in server/main.py, outside task
--- 4984's locks, so growth is watched rather than bounded for now (the write path
--- is the ~0.2%-of-edges finding path, so the rate is low, not zero).
+-- RETENTION: rows are aged out by WriteJournal.prune_referent_findings at
+-- WriteJournalConfig.referent_findings_retention_days.
 --
 -- No ALTER migration: initialize() runs executescript(SCHEMA_SQL) unconditionally
 -- and this DDL is IF NOT EXISTS, so a fresh AND an existing database both pick
@@ -304,10 +315,42 @@ CREATE INDEX IF NOT EXISTS idx_rf_group_time ON referent_findings(group_id, crea
 """
 
 
-def _prune_batch_sql(horizon_rows: str) -> str:
+KIND_TIME_INDEX = 'idx_wo_kind_time'
+
+#: The read horizon's partial index. ``WriteJournal._migrate`` creates it, not
+#: ``SCHEMA_SQL``, because its WHERE needs the ``kind`` column.
+READ_HORIZON_INDEX = 'idx_wo_read_horizon_time'
+READ_HORIZON_INDEX_SQL = (
+    f'CREATE INDEX {READ_HORIZON_INDEX} ON write_ops(created_at) '
+    f'WHERE {NON_PER_ROW_OPERATION_READ_PREDICATE}'
+)
+
+
+async def _ensure_read_horizon_index(db: aiosqlite.Connection) -> None:
+    """Build ``READ_HORIZON_INDEX`` exactly as ``READ_HORIZON_INDEX_SQL``: its WHERE
+    must equal the read horizon's predicate, or INDEXED BY has no query solution."""
+    rows = list(await db.execute_fetchall(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        (READ_HORIZON_INDEX,),
+    ))
+    if rows:
+        built_sql = rows[0][0]
+        if built_sql == READ_HORIZON_INDEX_SQL:
+            return
+        logger.warning(
+            'Migration: rebuilding %s, built as %r instead of %r',
+            READ_HORIZON_INDEX, built_sql, READ_HORIZON_INDEX_SQL,
+        )
+        await db.execute(f'DROP INDEX {READ_HORIZON_INDEX}')
+    started = _monotonic()
+    await db.execute(READ_HORIZON_INDEX_SQL)
+    logger.info('Migration: built %s in %.1f s', READ_HORIZON_INDEX, _monotonic() - started)
+
+
+def _prune_batch_sql(horizon_rows: str, index: str) -> str:
     return (
         'DELETE FROM write_ops WHERE id IN ('
-        'SELECT id FROM write_ops INDEXED BY idx_wo_kind_time '
+        f'SELECT id FROM write_ops INDEXED BY {index} '
         f'WHERE {horizon_rows} AND created_at >= ? AND created_at < ? '
         'ORDER BY created_at LIMIT ?) RETURNING created_at'
     )
@@ -316,13 +359,32 @@ def _prune_batch_sql(horizon_rows: str) -> str:
 #: One batch of ``WriteJournal.prune_write_ops`` per retention horizon, in the
 #: order it drains them: delete the oldest ``LIMIT`` rows of the horizon created
 #: in ``[resume_from, cutoff)`` and return their ``created_at``. Parameters:
-#: ``(resume_from, cutoff, limit)``. Each range-seeks idx_wo_kind_time, and
-#: INDEXED BY pins it, so a missing index errors instead of scanning.
+#: ``(resume_from, cutoff, limit)``. Each range-seeks the index its INDEXED BY
+#: names, so a missing index errors instead of scanning. The read horizon's
+#: partial index holds only that horizon's rows.
 WRITE_OPS_PRUNE_BATCH_SQL: Mapping[str, str] = MappingProxyType({
-    'read': _prune_batch_sql("kind = 'read' AND operation <> 'search'"),
-    'search': _prune_batch_sql("kind = 'read' AND operation = 'search'"),
-    'write': _prune_batch_sql("kind = 'write'"),
+    'read': _prune_batch_sql(NON_PER_ROW_OPERATION_READ_PREDICATE, READ_HORIZON_INDEX),
+    'search': _prune_batch_sql(PER_ROW_OPERATION_READ_PREDICATE, KIND_TIME_INDEX),
+    'write': _prune_batch_sql("kind = 'write'", KIND_TIME_INDEX),
 })
+
+#: One batch of ``WriteJournal.prune_backend_ops``. It takes the same
+#: ``(resume_from, cutoff, limit)`` parameters and returns ``created_at`` like
+#: ``WRITE_OPS_PRUNE_BATCH_SQL``; INDEXED BY pins idx_bo_created.
+BACKEND_OPS_PRUNE_BATCH_SQL = (
+    'DELETE FROM backend_ops WHERE id IN ('
+    'SELECT id FROM backend_ops INDEXED BY idx_bo_created '
+    'WHERE created_at >= ? AND created_at < ? '
+    'ORDER BY created_at LIMIT ?) RETURNING created_at'
+)
+
+
+class _PruneStop(StrEnum):
+    """Why a batched prune stopped before showing its horizon drained; the value is the log wording."""
+
+    ROW_BUDGET = 'row budget'
+    DEADLINE = 'deadline'
+
 
 #: Parameters: ``(since_iso_timestamp, limit)``.
 OPERATOR_TELEMETRY_QUERY = """
@@ -350,17 +412,25 @@ LIMIT ?
 
 
 def _backend_result_summary(
-    result_summary: dict | str | None, llm_tokens: LlmTokenUsage | None
+    result_summary: dict | str | None,
+    llm_tokens: LlmTokenUsage | None,
+    llm_tokens_by_model: Mapping[str, LlmTokenUsage] | None = None,
 ) -> dict | str | None:
     """The persisted ``result_summary``: nested under ``result`` beside the
-    ``tokens`` block ``OPERATOR_TELEMETRY_QUERY`` reads, when tokens were measured."""
+    ``tokens`` block ``OPERATOR_TELEMETRY_QUERY`` reads, when tokens were measured.
+    A non-empty per-model split rides in that block as ``by_model``."""
     if llm_tokens is None:
         return result_summary
     if not isinstance(llm_tokens, LlmTokenUsage):
         raise TypeError(
             f'llm_tokens must be an LlmTokenUsage or None, got {type(llm_tokens).__name__}'
         )
-    return {'result': result_summary, 'tokens': llm_tokens.as_journal_dict()}
+    tokens: dict[str, Any] = llm_tokens.as_journal_dict()
+    if llm_tokens_by_model:
+        tokens['by_model'] = {
+            model: usage.as_journal_dict() for model, usage in llm_tokens_by_model.items()
+        }
+    return {'result': result_summary, 'tokens': tokens}
 
 
 @dataclass(frozen=True)
@@ -422,8 +492,41 @@ class Mem0IntentStatus(StrEnum):
     DEAD = 'dead'
 
 
+class Mem0WriteMethod(StrEnum):
+    """Which ``Mem0Backend`` method an intent's write goes through, so a re-issue calls the same one."""
+
+    ADD = 'add'
+    ADD_SYSTEM_RECORD = 'add_system_record'
+
+
 def _schedule_timestamp(moment: datetime) -> str:
     return moment.isoformat(timespec='microseconds')
+
+
+def decode_mem0_intent_metadata(intent: Mapping[str, Any]) -> dict[str, Any]:
+    """The metadata a ``mem0_intents`` row journaled: the one decoder of that column."""
+    return json.loads(intent.get('metadata') or '{}')
+
+
+def decode_mem0_intent_write_method(intent: Mapping[str, Any]) -> Mem0WriteMethod:
+    """The method a ``mem0_intents`` row writes through: the one decoder of that column.
+
+    Raises ``ValueError`` naming an unknown or missing value.
+    """
+    return Mem0WriteMethod(intent.get('write_method'))
+
+
+@dataclass(frozen=True)
+class Mem0RetryBacklog:
+    """One project's ``retrying`` Mem0 intents, as ``WriteJournal.get_mem0_retry_backlog`` reads them."""
+
+    project_id: str | None
+    count: int
+    oldest_created_at: datetime
+    max_attempts: int
+
+    def age(self, now: datetime) -> timedelta:
+        return now - self.oldest_created_at
 
 
 class WriteJournal:
@@ -554,13 +657,19 @@ class WriteJournal:
             if await add_column_if_missing(db, 'mem0_intents', 'next_attempt_at', 'TEXT'):
                 logger.info('Migration: added next_attempt_at column to mem0_intents')
 
+            if await add_column_if_missing(
+                db, 'mem0_intents', 'write_method', "TEXT NOT NULL DEFAULT 'add'"
+            ):
+                logger.info('Migration: added write_method column to mem0_intents')
+
             # Indexes on new columns (safe after migration ensures columns exist)
             await db.execute(
-                'CREATE INDEX IF NOT EXISTS idx_wo_kind_time ON write_ops(kind, created_at)'
+                f'CREATE INDEX IF NOT EXISTS {KIND_TIME_INDEX} ON write_ops(kind, created_at)'
             )
             await db.execute(
                 'CREATE INDEX IF NOT EXISTS idx_wo_agent_time ON write_ops(agent_id, created_at)'
             )
+            await _ensure_read_horizon_index(db)
 
     async def log_write_op(
         self,
@@ -663,10 +772,11 @@ class WriteJournal:
         error: str | None = None,
         duration_ms: float | None = None,
         llm_tokens: LlmTokenUsage | None = None,
+        llm_tokens_by_model: Mapping[str, LlmTokenUsage] | None = None,
     ) -> None:
         """Log a Layer 2 backend dispatch. Fire-and-forget — never raises."""
         try:
-            summary = _backend_result_summary(result_summary, llm_tokens)
+            summary = _backend_result_summary(result_summary, llm_tokens, llm_tokens_by_model)
             async with self._require_access().write() as db:
                 await db.execute(
                     """INSERT INTO backend_ops
@@ -771,8 +881,8 @@ class WriteJournal:
         """The OLDEST *limit* findings, in insertion order, ``payload`` decoded.
 
         OLDEST-FIRST AND TRUNCATED AT *limit* — say it plainly, because the
-        table has no prune path and no status column to mark a row handled (it
-        is a diagnosis log, not a work queue). A consumer of a table longer
+        table has no status column to mark a row handled (it is a diagnosis
+        log, not a work queue). A consumer of a table longer
         than one page that does not carry *after_seq* forward therefore re-reads
         the same oldest page forever and never reaches a newer diagnosis. Pass
         the ``seq`` of the last row handled to get the next page.
@@ -780,9 +890,9 @@ class WriteJournal:
         ``seq`` is the row's sqlite ``rowid``: assigned at INSERT, so it is the
         ONE key that totally orders these rows the way they were written —
         including inside a batched commit, where every row deliberately shares
-        one ``created_at``. It is also gap-tolerant as a cursor: a future
-        retention sweep deleting the oldest rows cannot renumber the newer ones
-        under a reader mid-page.
+        one ``created_at``. It is also gap-tolerant as a cursor, which matters
+        because the oldest rows ARE aged out (:meth:`prune_referent_findings`):
+        deleting them cannot renumber the newer ones under a reader mid-page.
 
         Unlike :meth:`log_referent_findings` this one MAY raise: it is an
         operator/replay read, not a hot write path, and an unreadable journal is
@@ -804,6 +914,32 @@ class WriteJournal:
             params,
         )
         return [{**dict(row), 'payload': json.loads(row['payload'])} for row in rows]
+
+    async def prune_referent_findings(self, *, older_than_days: float) -> int:
+        """Age out ``referent_findings`` rows older than ``older_than_days``.
+
+        Same fire-and-forget contract as :meth:`prune_idempotent_ops`. One
+        unbounded DELETE is safe because the table is tiny. The predicate scans,
+        since ``idx_rf_group_time`` leads with ``group_id``; an index is
+        deliberately not added, per the index note beside it in ``SCHEMA_SQL``.
+        """
+        try:
+            cutoff = (datetime.now(UTC) - timedelta(days=older_than_days)).isoformat()
+            async with self._require_access().write() as db:
+                cursor = await db.execute(
+                    'DELETE FROM referent_findings WHERE created_at < ?', (cutoff,),
+                )
+                deleted = max(cursor.rowcount, 0)
+            if deleted:
+                logger.info(
+                    'Pruned %d referent_findings rows older than %s days',
+                    deleted,
+                    older_than_days,
+                )
+            return deleted
+        except Exception as e:
+            logger.error(f'Failed to prune referent_findings: {e}')
+            return 0
 
     def journal_drop_stats(self) -> dict:
         """Return ``{'dropped_total': int, 'by_operation': dict}`` — rows LOST.
@@ -947,7 +1083,7 @@ class WriteJournal:
                 f'Failed to record idempotent_ops for {client_op_id}: {e}'
             )
 
-    async def prune_idempotent_ops(self, *, older_than_days: float = 7.0) -> int:
+    async def prune_idempotent_ops(self, *, older_than_days: float) -> int:
         """Age out old ``idempotent_ops`` rows past a retention window.
 
         One row accrues per mutating task write (update_task / set_task_status /
@@ -957,7 +1093,8 @@ class WriteJournal:
         (seconds to minutes; a higher-level retry at most hours), so an
         aggressive TTL is safe: rows whose ``created_at`` is older than
         ``older_than_days`` are deleted and the count returned. Intended to run
-        at startup alongside ``prune_mem0_intents``.
+        at startup alongside ``prune_mem0_intents``. The horizon's home is
+        ``config/schema.py::WriteJournalConfig.idempotent_ops_retention_days``.
 
         Fire-and-forget — logs loudly on failure but never raises, so a prune
         hiccup cannot crash startup (mirrors ``prune_mem0_intents``).
@@ -1000,6 +1137,7 @@ class WriteJournal:
         content: str,
         metadata: dict | None = None,
         payload_digest: str | None,
+        write_method: Mem0WriteMethod,
     ) -> None:
         """Write-ahead a Mem0 write intent.
 
@@ -1019,8 +1157,8 @@ class WriteJournal:
                     """INSERT INTO mem0_intents
                        (id, write_op_id, causation_id, project_id, agent_id,
                         session_id, category, payload_digest, content, metadata,
-                        status, reason, created_at, resolved_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)""",
+                        write_method, status, reason, created_at, resolved_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)""",
                     (
                         intent_id,
                         write_op_id,
@@ -1032,6 +1170,7 @@ class WriteJournal:
                         payload_digest,
                         content,
                         json.dumps(metadata) if metadata else '{}',
+                        write_method.value,
                         datetime.now(UTC).isoformat(),
                     ),
                 )
@@ -1114,6 +1253,27 @@ class WriteJournal:
             (Mem0IntentStatus.RETRYING, _schedule_timestamp(now), limit),
         )
         return [dict(row) for row in rows]
+
+    async def get_mem0_retry_backlog(self) -> list[Mem0RetryBacklog]:
+        """Summarise the ``retrying`` intents per project, ordered by project.
+
+        Raises on a read error: the caller chooses the fallback.
+        """
+        rows = await self._require_access().read_all(
+            'SELECT project_id, COUNT(*), MIN(created_at), MAX(attempts) '
+            'FROM mem0_intents WHERE status = ? '
+            'GROUP BY project_id ORDER BY project_id',
+            (Mem0IntentStatus.RETRYING,),
+        )
+        return [
+            Mem0RetryBacklog(
+                project_id=row[0],
+                count=row[1],
+                oldest_created_at=datetime.fromisoformat(row[2]),
+                max_attempts=row[3],
+            )
+            for row in rows
+        ]
 
     async def count_mem0_intents_by_status(self, *, since: datetime) -> dict[str, int]:
         """Count intents created at or after ``since``, keyed by status in sorted order.
@@ -1229,7 +1389,7 @@ class WriteJournal:
     async def prune_mem0_intents(
         self,
         *,
-        older_than_days: float = 30.0,
+        older_than_days: float,
         statuses: tuple[str, ...] = ('completed', 'failed'),
     ) -> int:
         """Age out terminal ``mem0_intents`` past a retention window.
@@ -1241,7 +1401,8 @@ class WriteJournal:
         ``resolved_at`` is older than ``older_than_days``, returning the count
         deleted. Intended to run once at startup (after
         ``MemoryService.recover_mem0_intents``) or from a periodic
-        maintenance task.
+        maintenance task. The horizon's home is
+        ``config/schema.py::WriteJournalConfig.mem0_intents_retention_days``.
 
         ``dead`` is deliberately EXCLUDED from the default ``statuses``: a
         dead-lettered intent carries the full content needed for manual replay
@@ -1321,8 +1482,9 @@ class WriteJournal:
         'read' horizon governs less than it did: see the ``write_journal`` block
         of ``fused-memory/config/config.yaml``.
 
-        BATCHED AND DOUBLY BOUNDED, unlike this file's two sibling prunes, whose
-        tables are small enough for a single unbounded DELETE. This one runs
+        BATCHED AND DOUBLY BOUNDED, like ``prune_backend_ops``, which shares
+        this drain (``_drain_horizon``), and unlike this file's other prunes,
+        whose tables are small enough for a single unbounded DELETE. This one runs
         against a table measured at 35,428,715 rows / 16 GB, and the
         ``idx_wo_created`` note in ``SCHEMA_SQL`` above measures 47 s merely to
         build one index on a copy of it, against ``STARTUP_GRACE_SECS = 120`` in
@@ -1342,18 +1504,12 @@ class WriteJournal:
         warmth and on six index b-trees per delete. The deadline is checked
         BETWEEN batches, never mid-batch.
 
-        EACH HORIZON RESUMES WHERE ITS LAST BATCH STOPPED. ``operation`` is not
-        in idx_wo_kind_time, so the read horizon tests ``operation <> 'search'``
-        with a table-row lookup per index entry, and its range holds every kept
-        search row older than the oldest expired read. A batch started from the
-        bottom walks all of them before deleting anything: measured 2026-10-12 on
-        the live journal, 430,040 rows took 9.4 s cold and 0.4-0.6 s warm in one
-        statement the deadline cannot interrupt, against 2 ms from a resume
-        point. ``_pruned_below`` keeps, per horizon, the ``created_at`` below
-        which every matching row is already deleted. It stays true because every
-        ``write_ops`` writer stamps ``created_at`` with the current time, so no
-        row lands behind it. It lives as long as the process, so only the first
-        batch after a start pays the walk, and that runs before READY.
+        EACH HORIZON RESUMES WHERE ITS LAST BATCH STOPPED. The read horizon
+        seeks its own partial index (``READ_HORIZON_INDEX``), so no batch visits a
+        kept search row. ``_pruned_below`` still bounds every batch below: it
+        keeps, per horizon, the ``created_at`` below which every matching row is
+        already deleted. It stays true because every ``write_ops`` writer stamps
+        ``created_at`` with the current time, so no row lands behind it.
 
         WHAT NET PROGRESS REQUIRES, stated so the claim is checkable rather than
         hopeful: rows removed per day (passes per day x rows per pass) must
@@ -1384,14 +1540,14 @@ class WriteJournal:
             'write': write_older_than_days,
         }
         try:
-            deadline = _monotonic() + max_seconds
+            deadline = prune_deadline(max_seconds)
             total = 0
             by_horizon: dict[str, int] = {}
-            halted = ''
+            halted: _PruneStop | None = None
             backlog: list[str] = []
 
             for label, batch_sql in WRITE_OPS_PRUNE_BATCH_SQL.items():
-                if halted:
+                if halted is not None:
                     # Never attempted under this run's bounds — unknown, so
                     # reported as a backlog rather than assumed drained.
                     backlog.append(label)
@@ -1399,32 +1555,14 @@ class WriteJournal:
                 cutoff = (
                     datetime.now(UTC) - timedelta(days=older_than_days[label])
                 ).isoformat()
-                while True:
-                    limit = min(batch_size, max_rows - total)
-                    if limit <= 0:
-                        halted = 'row budget'
-                        backlog.append(label)
-                        break
-                    resume_from = self._pruned_below.get(label, '')
-                    async with self._require_access().write() as db:
-                        deleted = list(await db.execute_fetchall(
-                            batch_sql, (resume_from, cutoff, limit)
-                        ))
-                    removed = len(deleted)
-                    total += removed
-                    by_horizon[label] = by_horizon.get(label, 0) + removed
-                    if removed < limit:
-                        self._pruned_below[label] = cutoff
-                        break  # a short batch means this horizon is drained
-                    self._pruned_below[label] = max(row[0] for row in deleted)
-                    if total >= max_rows:
-                        halted = 'row budget'
-                        backlog.append(label)
-                        break
-                    if _monotonic() >= deadline:
-                        halted = 'deadline'
-                        backlog.append(label)
-                        break
+                removed, halted = await self._drain_horizon(
+                    label, batch_sql, cutoff,
+                    batch_size=batch_size, max_rows=max_rows - total, deadline=deadline,
+                )
+                total += removed
+                by_horizon[label] = removed
+                if halted is not None:
+                    backlog.append(label)
 
             if total:
                 logger.info(
@@ -1435,7 +1573,7 @@ class WriteJournal:
                     search_older_than_days, by_horizon.get('search', 0),
                     write_older_than_days, by_horizon.get('write', 0),
                 )
-            if halted:
+            if halted is not None:
                 # The achieved rate is the ONLY thing that says whether the
                 # passes keep up on this disk; see the net-progress rule above.
                 elapsed = max(_monotonic() - (deadline - max_seconds), 1e-9)
@@ -1450,3 +1588,94 @@ class WriteJournal:
         except Exception as e:
             logger.error(f'Failed to prune write_ops: {e}')
             return 0
+
+    async def prune_backend_ops(
+        self,
+        *,
+        older_than_days: float,
+        batch_size: int,
+        max_rows: int,
+        deadline: float,
+    ) -> int:
+        """Age out ``backend_ops`` rows older than ``older_than_days``.
+
+        Pass the WRITE horizon: every row is the Layer-2 half of a write, and
+        its readers (``recover_mem0_intents``, dead-letter triage,
+        ``telemetry_query``, :meth:`get_ops_by_causation`) read it as part of
+        that audit trail, so it must not expire before its ``write_ops`` row.
+
+        Batched and bounded through the same drain as :meth:`prune_write_ops`,
+        whose docstring measures why, with the same fire-and-forget contract.
+        *deadline* is an instant from :func:`prune_deadline`, so a caller can
+        share one deadline across prunes. Its resume cursor is correct because
+        :meth:`log_backend_op`, the only INSERT, stamps ``created_at`` with the
+        current time.
+        """
+        try:
+            if max_rows <= 0:
+                logger.warning(
+                    'backend_ops prune not attempted: its row budget was already spent '
+                    '(max_rows=%d), so rows past the %s-day horizon, if any, wait for '
+                    'a later startup.',
+                    max_rows, older_than_days,
+                )
+                return 0
+            started = _monotonic()
+            cutoff = (datetime.now(UTC) - timedelta(days=older_than_days)).isoformat()
+            removed, stop = await self._drain_horizon(
+                'backend_ops', BACKEND_OPS_PRUNE_BATCH_SQL, cutoff,
+                batch_size=batch_size, max_rows=max_rows, deadline=deadline,
+            )
+            if removed:
+                logger.info(
+                    'Pruned %d backend_ops rows older than %s days; frees pages for '
+                    'reuse, does not shrink the file',
+                    removed, older_than_days,
+                )
+            if stop is not None:
+                logger.warning(
+                    'backend_ops prune stopped early on the %s after %d rows in %.1fs '
+                    '(horizon %s days); any remainder drains on later startups.',
+                    stop, removed, _monotonic() - started, older_than_days,
+                )
+            return removed
+        except Exception as e:
+            logger.error(f'Failed to prune backend_ops: {e}')
+            return 0
+
+    async def _drain_horizon(
+        self,
+        label: str,
+        batch_sql: str,
+        cutoff: str,
+        *,
+        batch_size: int,
+        max_rows: int,
+        deadline: float,
+    ) -> tuple[int, _PruneStop | None]:
+        """Delete rows of *label* created before *cutoff*, one ``write()`` per batch.
+
+        Resumes from ``_pruned_below[label]`` and returns the rows removed with
+        the bound that stopped it, or None once a short batch shows the horizon
+        drained. *label* and *batch_sql* are this module's constants, never
+        caller input.
+        """
+        removed = 0
+        while True:
+            limit = min(batch_size, max_rows - removed)
+            if limit <= 0:
+                return removed, _PruneStop.ROW_BUDGET
+            resume_from = self._pruned_below.get(label, '')
+            async with self._require_access().write() as db:
+                deleted = list(await db.execute_fetchall(
+                    batch_sql, (resume_from, cutoff, limit)
+                ))
+            removed += len(deleted)
+            if len(deleted) < limit:
+                self._pruned_below[label] = cutoff
+                return removed, None
+            self._pruned_below[label] = max(row[0] for row in deleted)
+            if removed >= max_rows:
+                return removed, _PruneStop.ROW_BUDGET
+            if _monotonic() >= deadline:
+                return removed, _PruneStop.DEADLINE

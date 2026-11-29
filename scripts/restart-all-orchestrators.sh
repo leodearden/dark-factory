@@ -102,10 +102,9 @@ set -euo pipefail
 #   ORCH_FLEET_DIR                       fleet-common heartbeat dir
 #                                         (default: /home/leo/src/dark-factory/data/fleet)
 #   ORCH_RESTART_FORCE_FIRE_AFTER_SECS    busy-grace before a forced restart
-#                                         (default: 600 = 10m; temporarily
-#                                         lowered from 4500 = 75m on
-#                                         2026-08-26 -- see the note at its
-#                                         assignment below)
+#                                         (default: 600 = 10m, permanent for
+#                                         the legacy merge-idle gate -- see the
+#                                         note at its assignment below)
 #   ORCH_DRAIN_FRESH_WINDOW_SECS          heartbeat freshness window
 #                                         (default: 120 = 2x run-loop tick)
 #   ORCH_DRAIN_POLL_INTERVAL_SECS         re-check interval while deferring
@@ -135,6 +134,10 @@ set -euo pipefail
 #                                         counted from sweep start (default:
 #                                         10300, derived at its assignment
 #                                         below)
+#   ORCH_RESTART_MONOTONIC_CLOCK          file whose first field is seconds on a
+#                                         monotonic clock; every deadline in
+#                                         this script is measured on it
+#                                         (default: /proc/uptime)
 
 FIELDS="MainPID,ActiveState,ActiveEnterTimestamp,ActiveEnterTimestampMonotonic"
 VERIFY_TIMEOUT="${RESTART_VERIFY_TIMEOUT:-30}"
@@ -159,8 +162,8 @@ VERIFY_TIMEOUT="${RESTART_VERIFY_TIMEOUT:-30}"
 #      transient unit with no runtime timeout -- so the extra grace only DELAYS
 #      a genuine FAILED verdict; it never manufactures a new kill/timeout.
 #   2. This same chokepoint's --drain gate already tolerates
-#      ORCH_RESTART_FORCE_FIRE_AFTER_SECS (default 600s = 10m since
-#      2026-08-26; 4500s = 75m before that) of deferral PER busy unit, so the
+#      ORCH_RESTART_FORCE_FIRE_AFTER_SECS (default 600s = 10m; 4500s = 75m
+#      until 2026-08-26) of deferral PER busy unit, so the
 #      caller already budgets for a multiple of the added ~120s/unit for the
 #      (rarer) dead-unit case. Point 1 is what actually makes this safe: the
 #      callers are detached with no runtime timeout, so the added grace only
@@ -175,6 +178,7 @@ VERIFY_TIMEOUT="${RESTART_VERIFY_TIMEOUT:-30}"
 # its full grace, reintroducing the exact false-FAILED escalation this fixes.
 VERIFY_GRACE="${RESTART_VERIFY_GRACE_SECS:-120}"
 SELF_UNIT="${SELF_UNIT:-orchestrator-dark-factory.service}"
+MONOTONIC_CLOCK_FILE="${ORCH_RESTART_MONOTONIC_CLOCK:-/proc/uptime}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
@@ -232,29 +236,22 @@ LEASE_FILE="${ORCH_FLEET_LEASE:-$REPO_DIR/data/orchestrator/fleet_redeploy_lease
 # Stamped once by lease_acquire and preserved by every later rewrite, so the
 # readers' age bound measures the SWEEP, not its most recent unit transition.
 LEASE_STARTED_TS=""
-# TEMPORARY MITIGATION 2026-08-26 (was 4500 = 75m; revert to 4500 once the
-# tasks below land). A permanently-busy unit burns this ENTIRE grace on EVERY
-# sweep, and dark-factory is restarted LAST (SELF_UNIT), so the grace sets how
-# long the fleet-deploy clock stays unstamped -- and the clock is the ONLY
-# coordination state between the two redeploy tiers (it is stamped just once,
-# on the verified-fresh exit-0 path below). Measured 2026-08-24/25:
-# orchestrator-my-solar-challenge.service has heartbeat merge_idle:false with a
-# merge-queue head queued 33.8 days, so all four --drain sweeps deferred the
-# full 75m, stretching each sweep to ~81m. In that window the merge-landed
-# coordinator (and, via a TOCTOU on the same clock, this backstop's own next
-# tick) legitimately passed their 8h min-interval checks and redeployed the
-# fleet a SECOND time -- three dark_factory runs of 1.26h/0.92h/1.33h that
-# together spent $146.39 and landed zero tasks.
-# 600s shrinks a sweep to ~15m, which shrinks that collision window; it does
-# NOT reduce the restart COUNT. Since task 5371 this grace is only the LEGACY
-# gate (pre-5371 units, refused requests); a merge verify in flight is awaited
-# under the two-stage drain above, not killed at 600s. The real fixes are the head-start reference
-# point and an in-flight lease (see the filed tasks); revert this then.
-# TRADE-OFF: a genuinely mid-merge unit now gets 10m, not 75m, before it is
+# Busy grace of the LEGACY merge-idle gate: 600s = 10m is the settled, permanent
+# value (it was 4500 = 75m until 2026-08-26). Since task 5371 it governs only
+# pre-5371 units and units whose drain request is refused or unwritable, which
+# are deferred while merge-busy and force-restarted once it elapses. A unit that
+# has acknowledged its drain request and reports a merge verify in flight
+# (verdict verifying) is awaited under the two-stage drain above, never
+# force-restarted at this grace. The collision that motivated shrinking it (a
+# permanently-busy unit stretching every sweep and letting a second redeploy
+# fire) is history: the backstop head start (task 4754) and the in-flight fleet
+# lease (task 4755) are live. The value is load-bearing for the
+# DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS derivation below, which counts this 600s:
+# raising it requires re-deriving that ceiling in the same commit, or a sweep
+# can overrun the 14400s fleet lease.
+# TRADE-OFF: a genuinely mid-merge legacy-gate unit gets 10m before it is
 # force-restarted. I9 keeps that crash-safe (recover_pending_merges), but a
-# long verify (reify) can lose more work. Today reify's and dark-factory's
-# heartbeats both read STALE, so they get only DRAIN_UNKNOWN_GRACE_SECS
-# anyway and this changes nothing for them.
+# long verify can lose more work.
 FORCE_FIRE_AFTER_SECS="${ORCH_RESTART_FORCE_FIRE_AFTER_SECS:-600}"
 DRAIN_FRESH_WINDOW_SECS="${ORCH_DRAIN_FRESH_WINDOW_SECS:-120}"
 DRAIN_POLL_INTERVAL_SECS="${ORCH_DRAIN_POLL_INTERVAL_SECS:-30}"
@@ -459,6 +456,23 @@ trap 'exit 130' INT
 # restart that the other tiers must not stack on top of.
 lease_acquire
 
+monotonic_secs() {
+    # MONOTONIC_CLOCK_FILE's first field, truncated to whole seconds. A last
+    # line with no newline still reads; a reading that is not a decimal count
+    # bash arithmetic reads as such (unreadable, empty, non-numeric, or with a
+    # leading zero, which it reads as octal) is refused. A wait has no deadline
+    # without its clock, so every caller ends the sweep on a refusal:
+    # `now="$(monotonic_secs)" || exit 1`.
+    local reading=""
+    read -r reading _ < "$MONOTONIC_CLOCK_FILE" || true
+    reading="${reading%%.*}"
+    if [[ ! "$reading" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        echo "ERROR: cannot read a seconds count from monotonic clock ${MONOTONIC_CLOCK_FILE}" >&2
+        return 1
+    fi
+    printf '%s\n' "$reading"
+}
+
 read_field() {
     # $1 = `systemctl show` output blob, $2 = field name
     printf '%s\n' "$1" | grep "^$2=" | cut -d= -f2-
@@ -472,7 +486,7 @@ get_state() {
 restart_and_verify() {
     # $1 = unit name.  Returns 0 on verified-fresh restart, 1 otherwise.
     local unit="$1"
-    local baseline baseline_pid baseline_mono state pid active mono deadline
+    local baseline baseline_pid baseline_mono state pid active mono deadline now
     baseline="$(get_state "$unit")"
     baseline_pid="$(read_field "$baseline" MainPID)"
     baseline_mono="$(read_field "$baseline" ActiveEnterTimestampMonotonic)"
@@ -481,8 +495,9 @@ restart_and_verify() {
     systemctl --user restart "$unit"
 
     echo -n "Verifying fresh start for ${unit}..."
-    deadline=$((SECONDS + VERIFY_TIMEOUT))
-    while [[ $SECONDS -lt $deadline ]]; do
+    now="$(monotonic_secs)" || exit 1
+    deadline=$(( now + VERIFY_TIMEOUT ))
+    while [[ $now -lt $deadline ]]; do
         state="$(get_state "$unit")"
         pid="$(read_field "$state" MainPID)"
         active="$(read_field "$state" ActiveState)"
@@ -496,6 +511,7 @@ restart_and_verify() {
             return 0
         fi
         sleep 1
+        now="$(monotonic_secs)" || exit 1
     done
 
     # Grace re-probe (task 2961): VERIFY_TIMEOUT expired without seeing a
@@ -506,8 +522,8 @@ restart_and_verify() {
     # that verifies fresh moments later. Re-probe on the same cadence for up
     # to VERIFY_GRACE more seconds before giving up for real.
     echo -n " not yet fresh after ${VERIFY_TIMEOUT}s, re-probing for up to ${VERIFY_GRACE}s more..."
-    deadline=$((SECONDS + VERIFY_GRACE))
-    while [[ $SECONDS -lt $deadline ]]; do
+    deadline=$(( now + VERIFY_GRACE ))
+    while [[ $now -lt $deadline ]]; do
         state="$(get_state "$unit")"
         pid="$(read_field "$state" MainPID)"
         active="$(read_field "$state" ActiveState)"
@@ -517,6 +533,7 @@ restart_and_verify() {
             return 0
         fi
         sleep 1
+        now="$(monotonic_secs)" || exit 1
     done
     echo " FAILED"
     return 1
@@ -612,12 +629,12 @@ drain_await_fresh() {
         return 1
     fi
     local unit="$1"
-    local grace_start elapsed_grace
+    local grace_start now
     _DRAIN_VERDICT="$(drain_check_verdict "$unit")"
-    grace_start=$SECONDS
+    grace_start="$(monotonic_secs)" || exit 1
     while [[ "$_DRAIN_VERDICT" == "stale" || "$_DRAIN_VERDICT" == "absent" ]]; do
-        elapsed_grace=$((SECONDS - grace_start))
-        if [[ $elapsed_grace -ge $DRAIN_UNKNOWN_GRACE_SECS ]]; then
+        now="$(monotonic_secs)" || exit 1
+        if [[ $(( now - grace_start )) -ge $DRAIN_UNKNOWN_GRACE_SECS ]]; then
             break
         fi
         sleep "$DRAIN_POLL_INTERVAL_SECS"
@@ -653,14 +670,16 @@ _drain_validate_verdict() {
 }
 
 drain_sweep_ceiling_spent() {
-    [[ $((SECONDS - DRAIN_SWEEP_STARTED_AT)) -ge $DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS ]]
+    # $1 = a monotonic_secs reading.
+    [[ $(( $1 - DRAIN_SWEEP_STARTED_AT )) -ge $DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS ]]
 }
 
 drain_sweep_ceiling_announce() {
-    # $1 = the unit the sweep is on when it first finds the ceiling spent.
+    # $1 = the unit the sweep is on when it first finds the ceiling spent,
+    # $2 = the monotonic_secs reading it found it spent at.
     if [[ $DRAIN_SWEEP_CEILING_ANNOUNCED -eq 0 ]]; then
         DRAIN_SWEEP_CEILING_ANNOUNCED=1
-        echo "sweep-wide drain verify-wait ceiling of ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s spent after $((SECONDS - DRAIN_SWEEP_STARTED_AT))s, at ${1}; this and later units are force-restarted at their first acknowledged poll"
+        echo "sweep-wide drain verify-wait ceiling of ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s spent after $(( $2 - DRAIN_SWEEP_STARTED_AT ))s, at ${1}; this and later units are force-restarted at their first acknowledged poll"
     fi
 }
 
@@ -702,9 +721,10 @@ drain_gate() {
     # drain_await_fresh handling as the top-level stale/absent case.  A line is
     # printed only when the waiting verdict changes.
     local unit="$1"
-    local verdict announced="" busy_start="" requested_at
-    if drain_sweep_ceiling_spent; then
-        drain_sweep_ceiling_announce "$unit"
+    local verdict announced="" busy_start="" requested_at now
+    now="$(monotonic_secs)" || exit 1
+    if drain_sweep_ceiling_spent "$now"; then
+        drain_sweep_ceiling_announce "$unit" "$now"
     fi
     # A request that cannot be written leaves the unit on the merge-idle gate
     # (no requested_ts recorded) -- loudly, never by aborting a fleet redeploy
@@ -714,11 +734,12 @@ drain_gate() {
     else
         echo "WARNING: could not write a drain request for ${unit} under ${FLEET_DIR}; using the merge-idle gate for it" >&2
     fi
-    requested_at=$SECONDS
+    requested_at="$(monotonic_secs)" || exit 1
     drain_await_fresh "$unit"
     verdict="$_DRAIN_VERDICT"
     while true; do
         _drain_validate_verdict "$unit" "$verdict"
+        now="$(monotonic_secs)" || exit 1
         case "$verdict" in
             refused)
                 echo "drain request not honoured by ${unit}; falling back to the merge-idle gate"
@@ -743,20 +764,20 @@ drain_gate() {
                 ;;
             busy)
                 if [[ -z "$busy_start" ]]; then
-                    busy_start=$SECONDS
+                    busy_start="$now"
                 fi
                 if [[ "$announced" != "busy" ]]; then
                     echo "deferring restart of ${unit}: mid-merge (grace $((FORCE_FIRE_AFTER_SECS / 60))m)"
                     announced="busy"
                 fi
-                if [[ $((SECONDS - busy_start)) -ge $FORCE_FIRE_AFTER_SECS ]]; then
+                if [[ $(( now - busy_start )) -ge $FORCE_FIRE_AFTER_SECS ]]; then
                     echo "force-restarting ${unit}: mid-merge grace of ${FORCE_FIRE_AFTER_SECS}s exceeded"
                     return 0
                 fi
                 ;;
             verifying)
-                if drain_sweep_ceiling_spent; then
-                    drain_sweep_ceiling_announce "$unit"
+                if drain_sweep_ceiling_spent "$now"; then
+                    drain_sweep_ceiling_announce "$unit" "$now"
                     echo "force-restarting ${unit}: sweep-wide drain verify-wait ceiling spent"
                     return 0
                 fi
@@ -764,7 +785,7 @@ drain_gate() {
                     echo "awaiting in-flight merge verify on ${unit}"
                     announced="verifying"
                 fi
-                if [[ $((SECONDS - requested_at)) -ge $DRAIN_VERIFY_MAX_WAIT_SECS ]]; then
+                if [[ $(( now - requested_at )) -ge $DRAIN_VERIFY_MAX_WAIT_SECS ]]; then
                     echo "force-restarting ${unit}: drain verify-wait cap of ${DRAIN_VERIFY_MAX_WAIT_SECS}s exceeded"
                     return 0
                 fi
@@ -814,9 +835,9 @@ stamp_fleet_deploy_clock() {
     tmp_file="$(mktemp "$clock_dir/.last_redeploy_orchestrator.XXXXXX")"
     # printf cannot escape JSON, so an env value carrying a quote, a
     # backslash or a newline could otherwise emit a syntactically broken
-    # clock file -- and _read_clock_epoch fails OPEN on a corrupt body, which
-    # would disarm the very min-interval cap this stamp exists to arm. A
-    # uuid4().hex passes through untouched.
+    # clock file -- and scripts/_watchdog_state.py::read_clock_epoch fails
+    # OPEN on a corrupt body, which would disarm the very min-interval cap
+    # this stamp exists to arm. A uuid4().hex passes through untouched.
     raw_token="${DF_PYTEST_SESSION_TOKEN:-}"
     session_token="$(printf '%s' "$raw_token" | tr -cd '[:alnum:]_-')"
     # Sanitising must never MANUFACTURE the empty token. Empty is not a
@@ -859,7 +880,9 @@ fi
 
 echo "Restarting ${#ordered_units[@]} orchestrator unit(s): ${ordered_units[*]}"
 
-DRAIN_SWEEP_STARTED_AT=$SECONDS
+# The sweep's first clock read, so a clock monotonic_secs refuses ends the
+# sweep before any unit is gated or restarted.
+DRAIN_SWEEP_STARTED_AT="$(monotonic_secs)" || exit 1
 failures=()
 for unit in "${ordered_units[@]}"; do
     # Before the gate, not after it: a unit deferred for its whole busy grace

@@ -19,16 +19,21 @@ circuit breaker trips at call_count==3 instead of 4.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import fixed_prompt
+from shared.cli_invoke import CRASH_RECOVERY_RESUME_PROMPT, PROGRESS_TIMEOUT_RESUME_PROMPT
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import OrchestratorConfig
+from orchestrator.agents.roles import IMPLEMENTER
+from orchestrator.artifacts import AgentSession, TaskArtifacts
+from orchestrator.config import OrchestratorConfig, SessionResumeConfig
+from orchestrator.harness import Harness
+from orchestrator.routing import RoutingDecision
 from orchestrator.workflow import ZERO_OUTPUT_HANG_REASON, TaskWorkflow, WorkflowOutcome
 
 # ---------------------------------------------------------------------------
@@ -43,6 +48,7 @@ def _make_workflow(
     max_execute_iterations: int = 10,
     max_consecutive_zero_output_timeouts: int = 2,
     max_progress_resume_iterations: int = 20,
+    resume_session_id: dict | None = None,
 ) -> TaskWorkflow:
     """Minimal TaskWorkflow harness for resume-on-progress tests.
 
@@ -71,13 +77,16 @@ def _make_workflow(
     config.recycle_config_dir_on_zero_output = False
     config.judge_after_each_iteration = False
     config.inter_iteration_rebase = False
+    config.backends.implementer = 'claude'
     # These tests pass a plain tmp_path as cwd (not a real linked worktree) and
     # do not assert on sandbox wiring; disable the sandbox block so _invoke does
     # not call compute_write_set(cwd) on a non-worktree path (task 2905 α3).
     config.sandbox.enabled = False
 
     scheduler = MagicMock()
+    scheduler.update_task = AsyncMock(return_value=True)
     git_ops = MagicMock()
+    git_ops.has_uncommitted_work = AsyncMock(return_value=False)
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -86,6 +95,7 @@ def _make_workflow(
         scheduler=scheduler,
         briefing=MagicMock(),
         mcp=MagicMock(),
+        resume_session_id=resume_session_id,
     )
     worktree = tmp_path / 'wt'
     worktree.mkdir(parents=True, exist_ok=True)
@@ -141,11 +151,9 @@ def _success_agent_result() -> AgentResult:
     )
 
 
-def _stub_iteration_helpers(wf: TaskWorkflow, invoke_result: AgentResult) -> AsyncMock:
-    """Stub per-iteration helpers so _execute_iterations runs without real I/O.
-
-    Returns the mocked _invoke AsyncMock so callers can configure side effects.
-    """
+def _stub_iteration_scaffolding(wf: TaskWorkflow) -> None:
+    """Stub the per-iteration helpers around _invoke so _execute_iterations runs
+    without real I/O, leaving _invoke itself real."""
     wf.artifacts.get_pending_steps = MagicMock(  # type: ignore[method-assign]
         return_value=[{'id': 'step-1'}],
     )
@@ -159,13 +167,19 @@ def _stub_iteration_helpers(wf: TaskWorkflow, invoke_result: AgentResult) -> Asy
     wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))  # type: ignore[method-assign]
     wf.artifacts.append_iteration_log = MagicMock()  # type: ignore[method-assign]
     wf.artifacts.stamp_plan_provenance = MagicMock()  # type: ignore[method-assign]
-
-    mock_invoke = AsyncMock(return_value=invoke_result)
-    wf._invoke = mock_invoke  # type: ignore[method-assign]
     wf._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
     wf._get_head_commit = AsyncMock(return_value='abc123')  # type: ignore[method-assign]
     wf.briefing.build_implementer_prompt = AsyncMock(return_value='test-prompt')
 
+
+def _stub_iteration_helpers(wf: TaskWorkflow, invoke_result: AgentResult) -> AsyncMock:
+    """Stub per-iteration helpers so _execute_iterations runs without real I/O.
+
+    Returns the mocked _invoke AsyncMock so callers can configure side effects.
+    """
+    _stub_iteration_scaffolding(wf)
+    mock_invoke = AsyncMock(return_value=invoke_result)
+    wf._invoke = mock_invoke  # type: ignore[method-assign]
     return mock_invoke
 
 
@@ -602,3 +616,262 @@ class TestInvokeResumesConsumesFields:
             f'Expected resume_session_id=None (fresh session), '
             f'got {call_kwargs.get("resume_session_id")!r}'
         )
+
+
+# ---------------------------------------------------------------------------
+# Task 3985: what the resumed agent is TOLD about why it was resumed
+# ---------------------------------------------------------------------------
+
+
+async def _invoke_recording(wf: TaskWorkflow, tmp_path: Path, prompt_text: str) -> dict:
+    """Run the real ``_invoke`` and return the kwargs the agent received.
+
+    Patches only the ``invoke_fn`` seam (``orchestrator.workflow.invoke_agent``),
+    so the real ``invoke_with_cap_retry`` (usage_gate None: single invocation)
+    decides the prompt that reaches the agent.
+    """
+    seen: dict = {}
+
+    async def fake(**kwargs):
+        seen.update(kwargs)
+        return AgentResult(success=True, output='ok', turns=1)
+
+    with (
+        patch('orchestrator.workflow.invoke_agent', new=fake),
+        patch.object(wf, '_build_agent_env', return_value=None),
+    ):
+        await wf._invoke(IMPLEMENTER, fixed_prompt(prompt_text), tmp_path)
+    return seen
+
+
+async def _arm_progress_timeout_resume(wf: TaskWorkflow) -> None:
+    """Drive the real γ branch so it arms a resume of 'killed-sid'."""
+    _stub_iteration_helpers(wf, _progress_timeout_agent_result())
+    wf._last_invoke_session_id = 'killed-sid'
+    await wf._execute_iterations()
+    del wf._invoke
+
+
+@pytest.mark.asyncio
+class TestProgressTimeoutResumePrompt:
+    """A γ resume follows a watchdog kill, not an orchestrator restart, so the
+    agent must receive PROGRESS_TIMEOUT_RESUME_PROMPT; a crash-recovery resume
+    keeps CRASH_RECOVERY_RESUME_PROMPT.
+    """
+
+    async def test_progress_timeout_resume_delivers_progress_timeout_prompt(
+        self, tmp_path: Path,
+    ):
+        wf = _make_workflow(tmp_path=tmp_path, max_execute_iterations=1)
+        await _arm_progress_timeout_resume(wf)
+
+        seen = await _invoke_recording(wf, tmp_path, 'real-task-prompt')
+
+        assert seen['resume_session_id'] == 'killed-sid'
+        assert seen['prompt'] == PROGRESS_TIMEOUT_RESUME_PROMPT
+
+    async def test_dispatch_after_progress_timeout_resume_is_fresh_with_real_prompt(
+        self, tmp_path: Path,
+    ):
+        wf = _make_workflow(tmp_path=tmp_path, max_execute_iterations=1)
+        await _arm_progress_timeout_resume(wf)
+        await _invoke_recording(wf, tmp_path, 'real-task-prompt')
+
+        seen2 = await _invoke_recording(wf, tmp_path, 'real-task-prompt')
+
+        assert seen2.get('resume_session_id') is None
+        assert seen2['prompt'] == 'real-task-prompt'
+
+    async def test_crash_recovery_resume_still_delivers_crash_recovery_prompt(
+        self, tmp_path: Path,
+    ):
+        wf = _make_workflow(
+            tmp_path=tmp_path,
+            resume_session_id={'session_id': 'crash-sid', 'role': 'implementer'},
+        )
+
+        seen = await _invoke_recording(wf, tmp_path, 'real-task-prompt')
+
+        assert seen['resume_session_id'] == 'crash-sid'
+        assert seen['prompt'] == CRASH_RECOVERY_RESUME_PROMPT
+
+
+@pytest.mark.asyncio
+class TestProgressTimeoutOnANonResumingBackend:
+    """A progress kill on an implementer backend the resume lifecycle cannot continue.
+
+    MiMo reports its answered steps as transcript_turns, so its wall-clock kill is a
+    progress timeout, but no MiMo session survives for _invoke to resume. Such a
+    kill re-dispatches fresh through the counter-resetting branch.
+    """
+
+    async def test_a_progress_kill_arms_no_resume(self, tmp_path: Path):
+        wf = _make_workflow(tmp_path=tmp_path, max_execute_iterations=1)
+        wf.config.backends.implementer = 'mimo'
+        _stub_iteration_helpers(wf, _progress_timeout_agent_result())
+        wf._last_invoke_session_id = 'killed-sid'
+
+        outcome = await wf._execute_iterations()
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert wf.metrics.progress_resume_total == 0
+        assert wf._pending_resume_session_id is None
+        assert wf._pending_resume_role is None
+
+    async def test_a_progress_kill_still_resets_the_wedge_counter(self, tmp_path: Path):
+        wf = _make_workflow(
+            tmp_path=tmp_path,
+            max_execute_iterations=10,
+            max_consecutive_zero_output_timeouts=2,
+        )
+        wf.config.backends.implementer = 'mimo'
+        mock_invoke = _stub_iteration_helpers(wf, _zero_output_agent_result())
+        mock_invoke.side_effect = [
+            _zero_output_agent_result(),
+            _progress_timeout_agent_result(),
+            _zero_output_agent_result(),
+            _zero_output_agent_result(),
+            *(_zero_output_agent_result() for _ in range(6)),
+        ]
+
+        outcome = await wf._execute_iterations()
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert mock_invoke.call_count == 4
+
+
+# ---------------------------------------------------------------------------
+# Task 4072: a progress-resume carries the cumulative resume_count forward
+# ---------------------------------------------------------------------------
+
+_ROUTE = RoutingDecision(
+    model='opus', effort='high', budget_usd=10.0, max_turns=100,
+    source_layer='config', rule_id=None,
+)
+
+Snapshot = tuple[AgentSession | None, str | None]
+
+
+async def _drive_real_invokes(
+    wf: TaskWorkflow, results: list[AgentResult | BaseException],
+) -> tuple[WorkflowOutcome, list[Snapshot]]:
+    """Run _execute_iterations over the REAL _invoke, one result per invocation.
+
+    Each invocation's sidecar is read mid-flight, beside the resume_session_id
+    it was dispatched with: _invoke's finally clears the sidecar once the
+    invocation completes. Routing is pinned to a concrete decision so the
+    failed-result path compares a float budget, not a MagicMock.
+    """
+    _stub_iteration_scaffolding(wf)
+    artifacts = wf.artifacts
+    assert artifacts is not None
+    pending = iter(results)
+    snapshots: list[Snapshot] = []
+
+    async def fake_invoke_with_cap_retry(**kwargs):
+        snapshots.append(
+            (artifacts.read_agent_session(), kwargs.get('resume_session_id')),
+        )
+        outcome = next(pending)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    with (
+        patch('orchestrator.workflow.invoke_with_cap_retry', new=fake_invoke_with_cap_retry),
+        patch('orchestrator.workflow.resolve_route', return_value=_ROUTE),
+        patch.object(wf, '_build_agent_env', return_value=None),
+    ):
+        outcome = await wf._execute_iterations()
+    return outcome, snapshots
+
+
+def _resume_ineligibility(harness: Harness, session: AgentSession) -> frozenset[str]:
+    """The one place this file names the harness eligibility predicate.
+
+    ``config_dir=None`` with ``archive_available=True`` leaves the per-task cap
+    as the only reason a fresh sidecar can be refused.
+    """
+    return harness._session_resume_reasons(
+        session.to_dict(), None, archive_available=True,
+    )
+
+
+@pytest.mark.asyncio
+class TestProgressResumeCarriesResumeCount:
+    """Every adopted --resume adds one to the sidecar resume_count, whether a
+    crash recovery or an in-process progress-resume armed it, so the count the
+    harness caps at max_resumes_per_task never regresses mid-run.
+    """
+
+    @pytest.mark.parametrize(
+        ('resume_session_id', 'expected_counts'),
+        [
+            (
+                {'session_id': 'prior-sess', 'role': 'implementer', 'resume_count': 1},
+                [2, 3, 4],
+            ),
+            (None, [0, 1, 2]),
+        ],
+        ids=['after-crash-resume', 'from-fresh-start'],
+    )
+    async def test_progress_resumes_keep_raising_the_sidecar_count(
+        self,
+        tmp_path: Path,
+        resume_session_id: dict | None,
+        expected_counts: list[int],
+    ):
+        wf = _make_workflow(
+            tmp_path=tmp_path,
+            max_execute_iterations=100,
+            max_progress_resume_iterations=3,
+            resume_session_id=resume_session_id,
+        )
+
+        outcome, snapshots = await _drive_real_invokes(
+            wf, [_progress_timeout_agent_result() for _ in range(3)],
+        )
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        sessions = [session for session, _ in snapshots if session is not None]
+        assert len(sessions) == len(snapshots)
+        assert [session.resume_count for session in sessions] == expected_counts
+        session_ids = {session.session_id for session in sessions}
+        assert len(session_ids) == 1
+        (session_id,) = session_ids
+        if resume_session_id is not None:
+            assert session_id == 'prior-sess'
+        first_resume = 'prior-sess' if resume_session_id is not None else None
+        assert [resumed for _, resumed in snapshots] == [
+            first_resume, session_id, session_id,
+        ]
+
+    async def test_cap_trips_on_count_accumulated_across_crash_and_progress_resume(
+        self, tmp_path: Path, mock_orch_config,
+    ):
+        wf = _make_workflow(
+            tmp_path=tmp_path,
+            max_execute_iterations=100,
+            max_progress_resume_iterations=20,
+            resume_session_id={
+                'session_id': 'prior-sess', 'role': 'implementer', 'resume_count': 1,
+            },
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await _drive_real_invokes(
+                wf, [_progress_timeout_agent_result(), asyncio.CancelledError()],
+            )
+
+        assert wf.artifacts is not None
+        preserved = wf.artifacts.read_agent_session()
+        assert preserved is not None
+        assert preserved.resume_count == 3
+
+        with patch('orchestrator.harness.McpLifecycle'), \
+             patch('orchestrator.harness.Scheduler'), \
+             patch('orchestrator.harness.BriefingAssembler'):
+            harness = Harness(mock_orch_config)
+        harness.config.session_resume = SessionResumeConfig(max_resumes_per_task=3)
+
+        assert _resume_ineligibility(harness, preserved) == frozenset({'capped'})

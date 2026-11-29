@@ -6,8 +6,11 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 _CONFLICTING_CONTENT = (
     '...still-pending Task 4802 stale. Task 4802 had already landed as '
@@ -19,7 +22,7 @@ _PROJECT_ID = 'dark_factory'
 
 # (task 3403) The same conflicting framing, but with a dotted technical token —
 # a config filename — between the ref and its status marker. Byte-identical to
-# the unit fixture in test_task_filter.py, keeping the unit and gate layers in
+# the unit fixture in test_recon_prose_grammar.py, keeping the unit and gate layers in
 # lockstep. Before the clause-splitter widening every dot ended a clause, so
 # this shattered into '...Task 4802 (tracked in dark-factory-orchestrator' +
 # 'yaml) is still pending', divorcing the ref from 'still pending': the

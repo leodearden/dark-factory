@@ -25,6 +25,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
@@ -113,7 +114,7 @@ class TestMergeVerifyLeaseContextManager:
         yield-without-a-lease path that let a 1--2h verify run fully exposed
         to a concurrent reseed/thin/gc clobber.
         """
-        from orchestrator.git_ops import MergeVerifyLeaseContended  # noqa: PLC0415
+        from orchestrator.git_ops import MergeVerifyLeaseContended
 
         git_ops = _git_ops(tmp_path)
         # Simulate acquire_merge_verify_flock's bounded-wait TIMEOUT (-> None).
@@ -143,9 +144,9 @@ class TestMergeVerifyLeaseContextManager:
         orchestrator; we prove off-thread execution by asserting the acquire
         ran on a DIFFERENT thread than the event-loop thread.
         """
-        import threading  # noqa: PLC0415
+        import threading
 
-        from orchestrator.git_ops import MergeVerifyLeaseContended  # noqa: PLC0415
+        from orchestrator.git_ops import MergeVerifyLeaseContended
 
         git_ops = _git_ops(tmp_path)
         main_thread_id = threading.get_ident()
@@ -175,15 +176,6 @@ class TestMergeVerifyLeaseContextManager:
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 async def _get_merge_commit(git_ops: GitOps, branch_name: str, filename: str) -> str:
     """Create a feature branch, commit a file, merge to main, return merge_commit."""
     wt_info = await git_ops.create_worktree(branch_name)
@@ -197,9 +189,7 @@ async def _get_merge_commit(git_ops: GitOps, branch_name: str, filename: str) ->
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """A real temporary git repository with an initial commit (step-13+)."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
+    repo = seed_repo(tmp_path / 'repo')
     return repo
 
 
@@ -225,7 +215,7 @@ class TestResetPersistentMergeWorktreeLeaseGuard:
     async def test_foreign_live_holder_refuses_reset(
         self, real_git_ops: GitOps, monkeypatch: pytest.MonkeyPatch,
     ):
-        from orchestrator.git_ops import MergeVerifyLeaseHeld  # noqa: PLC0415
+        from orchestrator.git_ops import MergeVerifyLeaseHeld
 
         merge_commit_a = await _get_merge_commit(real_git_ops, 'lease-a1', 'a1.py')
         await real_git_ops.reset_persistent_merge_worktree(merge_commit_a)
@@ -405,7 +395,7 @@ class TestMergeVerifyLeaseHoldsLaneLock:
         flock) on the SAME <lane_dir>.lock, rather than letting it proceed
         and clobber the tree underneath the verify.
         """
-        from orchestrator import git_ops as git_ops_mod  # noqa: PLC0415
+        from orchestrator import git_ops as git_ops_mod
 
         merge_commit = await _get_merge_commit(real_git_ops, 'lease-lock-1', 'll1.py')
         warm_path = await real_git_ops.reset_persistent_merge_worktree(merge_commit)
@@ -463,7 +453,7 @@ class TestResetHoldsLaneLock:
     async def test_reset_blocks_until_lane_lock_released(
         self, real_git_ops: GitOps, monkeypatch: pytest.MonkeyPatch,
     ):
-        from orchestrator import git_ops as git_ops_mod  # noqa: PLC0415
+        from orchestrator import git_ops as git_ops_mod
 
         # Comfortably longer than the ~0.3s external hold below, but far
         # short of the real 30s default so a regression that never
@@ -549,12 +539,12 @@ class TestResetHoldsLaneLock:
         longer exercise foreign contention at all, and this test would be
         quietly asserting something other than what it says.
         """
-        from test_lane_lock_leak_guard import (  # noqa: PLC0415
+        from test_lane_lock_leak_guard import (
             foreign_lane_lock_holder,
         )
 
-        from orchestrator import git_ops as git_ops_mod  # noqa: PLC0415
-        from orchestrator.git_ops import MergeVerifyLeaseContended  # noqa: PLC0415
+        from orchestrator import git_ops as git_ops_mod
+        from orchestrator.git_ops import MergeVerifyLeaseContended
 
         # Small enough the test doesn't wait the real 30s default, but long
         # enough it can't be satisfied by anything other than a genuine
@@ -863,7 +853,7 @@ class TestEphemeralLaneLeaseLeavesGlobalRendezvousUntouched:
         foreign holder's rendezvous on the refusal path, and nothing else in
         this suite would fail.
         """
-        from orchestrator.git_ops import MergeVerifyLeaseContended  # noqa: PLC0415
+        from orchestrator.git_ops import MergeVerifyLeaseContended
 
         git_ops = _git_ops(tmp_path)
         ephemeral_wt = git_ops.worktree_base / '_merge-98c756bc'

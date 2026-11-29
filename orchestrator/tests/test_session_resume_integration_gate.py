@@ -34,6 +34,7 @@ the invoke-driver's ``TaskArtifacts(cwd)`` uses the legacy ``.task`` root that
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -47,6 +48,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _code_default_hatch import require_code_default_config
+from _git_fixtures import LIB_FUNCTION_SEED, RepoSeed, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.cli_invoke import transcript_exists
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
@@ -66,7 +68,9 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneLifecycle
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
+from orchestrator.quarantine_provenance import NOT_RELOCATED
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.slot_lease import SlotLease
 from orchestrator.warm_lane_pool import WarmLanePool
 from orchestrator.workflow import TaskWorkflow
 
@@ -95,6 +99,11 @@ def harness(tmp_path: Path, mock_orch_config):
     h.scheduler.get_task = AsyncMock(return_value={})
     # None status → transient/None → fall through to restore (never terminal-release).
     h.scheduler.get_status = AsyncMock(return_value=None)
+    # These tests model a task still in-progress at crash time, which the
+    # sidecar reaper must keep (plans/session-resume-eligibility-seam-prd.md D7's second conjunct).
+    h.scheduler.get_statuses = AsyncMock(
+        side_effect=lambda ids=None: ({i: 'in-progress' for i in (ids or [])}, None),
+    )
     h.scheduler._dispatched = set()
     # is_deterministic is a sync @staticmethod predicate at the top of _run_slot.
     h.scheduler.is_deterministic = MagicMock(return_value=False)
@@ -103,7 +112,7 @@ def harness(tmp_path: Path, mock_orch_config):
     # Mount-presence guard: mark storage present so recovery does not defer.
     h.git_ops.mark_pool_storage_present()
     h.git_ops.cleanup_worktree = AsyncMock()
-    h.git_ops.quarantine_worktree = AsyncMock(return_value=None)
+    h.git_ops.quarantine_worktree = AsyncMock(return_value=NOT_RELOCATED)
     # Rebind lane lifecycle onto the reassigned worktree_base (W11 delta).
     h.git_ops._lane_lifecycle = LaneLifecycle(
         h.git_ops.worktree_base, quarantine_worktree=h.git_ops.quarantine_worktree,
@@ -268,11 +277,12 @@ def _setup_warm_lane_session(
 ) -> Path:
     """Lay down an on-disk warm lane (or cold worktree) mid-invocation.
 
-    Writes ``<dir>/.task/plan.json`` (stamped w/ the real task_id + partial
-    progress, when ``with_plan``), a v1/v2 ``agent_session.json`` sidecar (when
-    ``with_sidecar``), and — when ``with_transcript`` — the corroborating
-    transcript under ``<dir>/.task/claude-config-<sid>/...``. Returns the
-    lane/worktree dir.
+    Writes what a dispatch of *task_id* into the dir leaves: the lane root's
+    ``metadata.json`` naming the task, and ``plan.json`` in the task root
+    (stamped w/ the real task_id + partial progress, when ``with_plan``). Also
+    a v1/v2 ``<dir>/.task/agent_session.json`` sidecar (when ``with_sidecar``),
+    and — when ``with_transcript`` — the corroborating transcript under
+    ``<dir>/.task/claude-config-<sid>/...``. Returns the lane/worktree dir.
 
     ``with_sidecar=False`` models the POST-COMPLETION on-disk state (B10): the
     plan survives but α's ``_invoke`` ``finally`` already cleared the sidecar,
@@ -300,8 +310,12 @@ def _setup_warm_lane_session(
         wt = base / task_id
     task_dir = wt / '.task'
     task_dir.mkdir(parents=True, exist_ok=True)
+    dispatch = TaskArtifacts.for_task(wt, task_id)
+    dispatch.lane_root.mkdir(parents=True, exist_ok=True)
+    dispatch.artifact_path('metadata.json').write_text(json.dumps({'task_id': task_id}))
     if with_plan:
-        (task_dir / 'plan.json').write_text(
+        dispatch.task_root.mkdir(parents=True, exist_ok=True)
+        dispatch.artifact_path('plan.json').write_text(
             json.dumps(_make_plan(steps_done, steps_total, task_id))
         )
     if with_sidecar:
@@ -373,7 +387,7 @@ async def _dispatch_capture(
             total_cost_usd=0.0, total_duration_ms=0, agent_invocations=0,
         )
         MockWorkflow.return_value = mock_wf
-        await harness._run_slot(assignment, sem)
+        await harness._run_slot(assignment, SlotLease(assignment.task_id, harness.scheduler, sem))
         kwargs = MockWorkflow.call_args.kwargs
     return _DispatchCapture(
         resume_session_id=kwargs['resume_session_id'],
@@ -417,6 +431,11 @@ def _seed_lane_record(
     )
 
 
+_WIP_LANE_BASE_SEED = RepoSeed(
+    files=(('work.py', 'def f():\n    return 0\n'),), message='Initial commit',
+)
+
+
 async def _make_real_git_lane(
     harness: Harness,
     task_id: str,
@@ -436,8 +455,8 @@ async def _make_real_git_lane(
     post-recovery ``git rev-parse HEAD`` proves the exact WIP sha survives the
     recovery pass — not merely that ``cleanup_worktree`` was skipped.
 
-    Layout: ``git init -b main`` + user config + an initial commit + a WIP
-    commit. The WIP sha is captured BEFORE the on-disk ``.task`` artifacts are
+    Layout: an initial commit from ``seed_repo`` with ``_WIP_LANE_BASE_SEED``,
+    followed by a WIP commit. The WIP sha is captured BEFORE the on-disk ``.task`` artifacts are
     laid down, so ``HEAD`` is the WIP commit and the (untracked) ``.task`` dir
     is merely present on disk for recovery to read. The stamped
     ``.task/plan.json`` (partial progress — ≥1 done step, so recovery
@@ -447,15 +466,8 @@ async def _make_real_git_lane(
     trivially satisfied.
     """
     _attach_pool(harness)
-    lane = harness.git_ops.worktree_base / '_lane-0'
-    lane.mkdir(parents=True, exist_ok=True)
     # Real git repo: an initial commit, then a WIP commit whose sha survives.
-    await _run(['git', 'init', '-b', 'main'], cwd=lane)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=lane)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=lane)
-    (lane / 'work.py').write_text('def f():\n    return 0\n')
-    await _run(['git', 'add', '-A'], cwd=lane)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=lane)
+    lane = seed_repo(harness.git_ops.worktree_base / '_lane-0', _WIP_LANE_BASE_SEED)
     (lane / 'work.py').write_text('def f():\n    return 1  # WIP mid-implementer\n')
     await _run(['git', 'add', '-A'], cwd=lane)
     await _run(['git', 'commit', '-m', 'WIP: mid-implementer'], cwd=lane)
@@ -615,15 +627,6 @@ def _seed_archived_transcript(
     return p
 
 
-async def _init_resume_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'lib.py').write_text('def greet(name): return name\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 def _config(git_repo: Path, **overrides) -> OrchestratorConfig:
     """A hermetic OrchestratorConfig rooted at *git_repo* (transcript-archive
     disabled so _invoke's finally hook is a no-op)."""
@@ -690,6 +693,7 @@ async def _drive_resumed_invoke(
     result_kwargs: dict | None = None,
     drop_config_dir: bool = False,
     resume_outcome_sink=None,
+    restore_fault: OSError | None = None,
 ) -> _InvokeCapture:
     """Feed *recovered_session* as ``resume_session_id`` into a REAL
     ``TaskWorkflow`` and drive ``_invoke(role, 'p', cwd)`` with
@@ -709,13 +713,15 @@ async def _drive_resumed_invoke(
     ``drop_config_dir`` clears ``workflow._config_dir`` after construction,
     driving the arm site's third scoping arm: with no concrete directory there
     is nowhere correct to glob, so the corroboration must NOT veto.
+    ``restore_fault`` is raised from ``shutil.copyfile`` during the ``_invoke``
+    drive only. That puts it inside ``restore_archived_transcript`` past every
+    early return, and never in this helper's own ``seed_repo``, which copies its
+    template through ``shutil``.
     """
     require_code_default_config()
     caplog.set_level(logging.INFO)
     sid = (recovered_session or {}).get('session_id', 'x')
-    repo = tmp_path / f'resume-repo-{slug or sid}'
-    repo.mkdir()
-    await _init_resume_repo(repo)
+    repo = seed_repo(tmp_path / f'resume-repo-{slug or sid}', LIB_FUNCTION_SEED)
     git_ops = GitOps(
         GitConfig(
             main_branch='main', branch_prefix='task/', remote='origin',
@@ -744,7 +750,10 @@ async def _drive_resumed_invoke(
         snapshot['sidecar'] = workflow.artifacts.read_agent_session()
         return AgentResult(success=True, output='', **(result_kwargs or {}))
 
-    with patch(
+    fault = contextlib.nullcontext() if restore_fault is None else patch(
+        'shared.transcript_archive.shutil.copyfile', side_effect=restore_fault,
+    )
+    with fault, patch(
         'orchestrator.workflow.invoke_with_cap_retry',
         new_callable=AsyncMock, side_effect=_side_effect,
     ) as mock_iwcr:
@@ -1086,14 +1095,11 @@ async def test_b1r_an_internal_restore_fault_is_a_fault_not_a_miss(
     recovered = harness._recovered_sessions[task_id]
     store = _RecordingEventStore()
 
-    with patch(
-        'shared.transcript_archive.shutil.copyfile',
-        side_effect=OSError(errno.ENOSPC, 'No space left on device'),
-    ):
-        cap = await _drive_resumed_invoke(
-            tmp_path, recovered, IMPLEMENTER, caplog, task_id=task_id,
-            seed_archive=True, event_store=store,
-        )
+    cap = await _drive_resumed_invoke(
+        tmp_path, recovered, IMPLEMENTER, caplog, task_id=task_id,
+        seed_archive=True, event_store=store,
+        restore_fault=OSError(errno.ENOSPC, 'No space left on device'),
+    )
 
     # (a) still a FRESH dispatch: a broken restore costs context, never a
     # dispatch, and the doomed session id is consumed so it cannot be retried
@@ -2109,12 +2115,12 @@ async def test_b11_v1_sidecar_adopts_via_plan_and_rewrites_v2(
     harness: Harness, tmp_path: Path, caplog,
 ):
     """B11 — a PRE-DEPLOY v1 sidecar (no ``task_id`` / ``schema_version``) on a
-    plan-bearing lane is still adopted (keyed via plan.json's task_id), and the
+    plan-bearing lane is still adopted (keyed via the lane metadata's task id), and the
     resumed invocation REWRITES it as v2 while preserving the prior session_id.
 
     Two-way (consumer + producer):
       CONSUMER (β): the v1 sidecar carries no ``task_id`` of its own, so β keys
-        the adoption off plan.json's task_id — the stored recovered dict is the
+        the adoption off the lane metadata's task id — the stored recovered dict is the
         RAW v1 payload (session_id preserved, still NO ``task_id`` key).
       PRODUCER (α): feeding that adopted v1 dict back in as ``resume_session_id``
         drives a REAL ``_invoke`` that resumes the SAME session_id (not a fresh
@@ -2125,7 +2131,7 @@ async def test_b11_v1_sidecar_adopts_via_plan_and_rewrites_v2(
     """
     task_id, session_id = '51', 'uuid-b11-v1compat'
 
-    # ── CONSUMER (β): v1 sidecar adopted, keyed via plan.json's task_id ──
+    # ── CONSUMER (β): v1 sidecar adopted, keyed via the lane metadata's task id ──
     _setup_warm_lane_session(
         harness, task_id, session_id, role='implementer', sidecar_version=1,
     )
@@ -2232,14 +2238,11 @@ async def test_epsilon_internal_restore_fault_is_reported_with_its_archive(
     rec = await _recover(harness, task_id)
     sink, store = _RecordingSink(), _RecordingEventStore()
 
-    with patch(
-        'shared.transcript_archive.shutil.copyfile',
-        side_effect=OSError(errno.ENOSPC, 'No space left on device'),
-    ):
-        cap = await _drive_resumed_invoke(
-            tmp_path, rec.session, IMPLEMENTER, caplog, task_id=task_id,
-            seed_archive=True, event_store=store, resume_outcome_sink=sink,
-        )
+    cap = await _drive_resumed_invoke(
+        tmp_path, rec.session, IMPLEMENTER, caplog, task_id=task_id,
+        seed_archive=True, event_store=store, resume_outcome_sink=sink,
+        restore_fault=OSError(errno.ENOSPC, 'No space left on device'),
+    )
 
     # Still a FRESH dispatch — instrumentation costs no dispatch.
     assert cap.kwargs['resume_session_id'] is None
@@ -2457,15 +2460,12 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
     stable, emits = [], []
     for label, sink in (('with', _RecordingSink()), ('without', None)):
         store = _RecordingEventStore()
-        with patch(
-            'shared.transcript_archive.shutil.copyfile',
-            side_effect=OSError(errno.ENOSPC, 'No space left on device'),
-        ):
-            cap = await _drive_resumed_invoke(
-                tmp_path, dict(rec.session or {}), IMPLEMENTER, caplog,
-                task_id=task_id, seed_archive=True, event_store=store,
-                resume_outcome_sink=sink, slug=f'nosink-{label}',
-            )
+        cap = await _drive_resumed_invoke(
+            tmp_path, dict(rec.session or {}), IMPLEMENTER, caplog,
+            task_id=task_id, seed_archive=True, event_store=store,
+            resume_outcome_sink=sink, slug=f'nosink-{label}',
+            restore_fault=OSError(errno.ENOSPC, 'No space left on device'),
+        )
         stable.append(_stable(cap, tmp_path / f'resume-repo-nosink-{label}'))
         emits.append(store.emits)
 
@@ -2518,15 +2518,12 @@ async def _drive_failing_restore(
     task's own stated arm (a) and the fault class that is the majority of what
     really happens.
     """
-    with patch(
-        'shared.transcript_archive.shutil.copyfile',
-        side_effect=OSError(errno.EACCES, 'Permission denied'),
-    ):
-        return await _drive_resumed_invoke(
-            tmp_path, session, IMPLEMENTER, caplog, task_id=task_id,
-            seed_archive=True, resume_outcome_sink=harness,
-            slug=f'eps-e2e-{task_id}',
-        )
+    return await _drive_resumed_invoke(
+        tmp_path, session, IMPLEMENTER, caplog, task_id=task_id,
+        seed_archive=True, resume_outcome_sink=harness,
+        slug=f'eps-e2e-{task_id}',
+        restore_fault=OSError(errno.EACCES, 'Permission denied'),
+    )
 
 
 def _assert_by_design_emit(

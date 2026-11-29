@@ -1,1 +1,7 @@
-{"last_census_at": "2026-10-31", "last_census_run_id": "census-dark_factory-20261031", "last_census_report": "plans/confusion-census-2026-10-31.md", "last_census_as_of_sha": "2cc9ab386a56bb4a08409c605c6e35bae75ee181", "session_watermark": "2026-10-31T00:00:00+00:00", "last_census_done_count": 5332}
+{
+  "last_census_as_of_sha": "3200ad0ea5efa1dc2b84c786a4224496971a7001",
+  "last_census_at": "2026-11-29",
+  "last_census_report": "plans/confusion-census-2026-11-29.md",
+  "last_census_run_id": "census-dark_factory-20261129",
+  "session_watermark": "2026-11-29T00:00:00+00:00"
+}

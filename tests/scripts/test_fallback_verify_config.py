@@ -40,7 +40,10 @@ import pytest
 import verify_command_invariants as vci
 import yaml
 from orchestrator.config import ModuleConfig, _discover_module_configs
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_budget_census_records import ORCHESTRATOR_BUDGET_CENSUS
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 DF_CONFIG_PATH = REPO_ROOT / "dark-factory-orchestrator.yaml"
@@ -671,7 +674,7 @@ POST_CAP_ORCHESTRATOR_GREEN_N = 28
 
 # Measured per-segment wall-clock of the FALLBACK fleet chain, in seconds.
 #
-# PROVENANCE — this table now spans THREE measurement epochs. Do not read it as
+# PROVENANCE — this table spans several measurement epochs. Do not read it as
 # one run.
 #
 #   shared / escalation / fused-memory / tests/scripts — task 3062,
@@ -702,12 +705,17 @@ POST_CAP_ORCHESTRATOR_GREEN_N = 28
 #     `scripts/tests/` together, and `tests/scripts` already has its own row, so
 #     a combined figure would double-count it.
 #
+#   tests/repo_guards — task 5654, 2026-11-13: two back-to-back runs of the
+#     verbatim segment once every moved guard was in (1033 tests), 106.32s and
+#     106.70s wall at loadavg 43.05 -> 49.63; the lower is kept, as for
+#     tests/scripts. Re-measure whenever guards move in or out.
+#
 # KNOWN-STALE ROWS, deliberately not re-measured here. Two 2026-07-31 rows are
 # stale in OPPOSITE directions: `shared` UNDER-states (task 5131 measured +48%
 # collection growth; re-measure ticket tkt_0RTA9W8FEYMNAC7RQ4Y0QR857R) and
 # `escalation` OVER-states (task 5408 moved it to xdist: 49.63s vs 123.29s
 # serial). 5131's own 296.88 is the WORST run of a different command under
-# contention (test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS)
+# contention (then test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS)
 # and does not belong in a table of representative green runs. The sum still
 # reads as a lower bound on the median chain, because the omitted suites'
 # 5408-measured cost (dashboard 95.07 + cockpit 16.78) exceeds escalation's
@@ -748,6 +756,7 @@ MEASURED_FLEET_SEGMENT_SECS = {
     'tests/scripts': 105.0,
     'scripts/tests': 113.0,
     'client-feed': 2.67,
+    'tests/repo_guards': 106.32,
 }
 
 
@@ -792,6 +801,9 @@ MEASURED_FLEET_SEGMENT_PROVENANCE: dict[str, _SegmentProvenance] = {
     'client-feed': _SegmentProvenance(
         '2026-10-15', 3, '6966',
         'standalone local runs recorded in the task 6966 commit message'),
+    'tests/repo_guards': _SegmentProvenance(
+        '2026-11-13', 2, '5654',
+        'standalone local runs recorded beside MEASURED_FLEET_SEGMENT_SECS'),
 }
 
 # The suites the chain runs that have NO figure in MEASURED_FLEET_SEGMENT_SECS:
@@ -843,9 +855,9 @@ def test_orchestrator_fleet_row_derives_from_the_shared_census_record() -> None:
 
     Task 6172. The record lives once, at
     ``tests/scripts/verify_budget_census_records.py::ORCHESTRATOR_BUDGET_CENSUS``,
-    and ``test_module_verify_budgets.py::RULED_BUDGET_CENSUS`` reads the same
-    object. A re-literalised row here would agree with it today and drift from
-    it at the next re-measure.
+    and ``verify_budget_census_records.py::RULED_BUDGET_CENSUS``, which the
+    budget gate reads, holds the same object. A re-literalised row here would
+    agree with it today and drift from it at the next re-measure.
     """
     home = 'tests/scripts/verify_budget_census_records.py::ORCHESTRATOR_BUDGET_CENSUS'
     provenance = MEASURED_FLEET_SEGMENT_PROVENANCE['orchestrator']

@@ -8,7 +8,7 @@ Two-phase model
 **Phase 1 — Scan + report (default, --dry-run)**:
   Enumerate every known project's Graphiti entity nodes and valid edges.
   Detect edges whose ``fact`` text matches the count-snapshot pattern (reused
-  from task_filter.COUNT_SNAPSHOT_RE / is_count_snapshot).  Report the matches
+  from recon_prose_grammar.COUNT_SNAPSHOT_RE / is_count_snapshot).  Report the matches
   in structured JSON + a human-readable summary table.  No writes.
 
 **Phase 2 — Invalidate + audit (--apply)**:
@@ -48,10 +48,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from fused_memory.reconciliation.task_filter import (  # noqa: F401
-    COUNT_SNAPSHOT_RE,
-    is_count_snapshot,
-)
+from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 logger = logging.getLogger('cleanup_count_snapshots')
@@ -683,8 +680,8 @@ async def run(
     generated_at = datetime.now(UTC).isoformat()
 
     if known_projects_map is None:
-        from fused_memory.config.schema import FusedMemoryConfig as _FMC  # noqa: PLC0415
-        from fused_memory.models.scope import build_known_projects_map  # noqa: PLC0415
+        from fused_memory.config.schema import FusedMemoryConfig as _FMC
+        from fused_memory.models.scope import build_known_projects_map
         cfg = _FMC()
         known_projects_map = build_known_projects_map(cfg.taskmaster.project_root if cfg.taskmaster else '')
 
@@ -748,7 +745,7 @@ async def run(
     # aborts BEFORE apply_cleanup -- precisely what the shim's raise does
     # today.  An EMPIRICAL incompleteness only warns, and the scan proceeds on
     # what was fetched with the report saying so.
-    from fused_memory.backends.graphiti_client import (  # noqa: PLC0415
+    from fused_memory.backends.graphiti_client import (
         apply_incompleteness_policy,
     )
 
@@ -908,17 +905,12 @@ def main() -> int:
     args = parser.parse_args()
 
     async def _run_live() -> int:
-        from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-        from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+        from fused_memory.config.schema import FusedMemoryConfig
+        from fused_memory.maintenance._utils import maintenance_service
 
         config = FusedMemoryConfig()
-        memory = MemoryService(config)
-        await memory.initialize()
-        try:
+        async with maintenance_service(config=config) as (_, memory):
             report = await run(args, memory=memory)
-        finally:
-            if hasattr(memory, 'close'):
-                await memory.close()
         return 1 if report.get('aborted') else 0
 
     return asyncio.run(_run_live())

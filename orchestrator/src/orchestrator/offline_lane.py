@@ -68,6 +68,7 @@ from orchestrator.offline_lane_pass import (
     DetectSeam,
     LaneLeg,
     PassOutcomeHook,
+    never_stopping,
     run_pass,
 )
 from orchestrator.offline_lane_records import Leg, RunRecordStore
@@ -118,13 +119,16 @@ class OfflineLaneWorker:
         lock_path: Path to this worker's dedicated lockfile (keyword-only).
         suite_runner, infra_runner, command_runner: Optional detect seams of
             the numeric, infra and generic legs; default to
-            ``orchestrator/src/orchestrator/offline_lane_runs.py``'s.
+            ``orchestrator/src/orchestrator/offline_lane_runs.py``'s, each
+            run bounded by ``git.offline_lane_run_timeout_secs``.
         confirm: Optional confirm seam returning a pass outcome; defaults to
             ``orchestrator/src/orchestrator/offline_lane_confirm.py::confirm``.
         task_client, escalation_queue: The engine's filing and escalation
             seams; without them it files and raises nothing, and logs so.
         pass_outcome_hooks: The section 5.7 hooks each red pass asks.
         now: The clock the run records and the engine share.
+        stopping: True while the lane's host is stopping; a sub-run a signal
+            ended then leaves its pass with no effect.  Defaults to never.
     """
 
     def __init__(
@@ -141,15 +145,23 @@ class OfflineLaneWorker:
         escalation_queue: EscalationQueue | None = None,
         pass_outcome_hooks: Sequence[PassOutcomeHook] = (),
         now: Callable[[], datetime] | None = None,
+        stopping: Callable[[], bool] = never_stopping,
     ) -> None:
         self.git_ops = git_ops
         self.config = config
+        self.stopping = stopping
         self.lock_path = Path(lock_path)
         self._now = now or _utc_now
         self.records = RunRecordStore(config.project_root, clock=self._now)
-        self.suite_runner: SuiteRunner = suite_runner or offline_lane_runs.suite_runner(self.records)
-        self.infra_runner: SuiteRunner = infra_runner or offline_lane_runs.infra_runner(self.records)
-        self.command_runner: CommandRunner = command_runner or offline_lane_runs.command_runner(self.records)
+        self.suite_runner: SuiteRunner = suite_runner or offline_lane_runs.suite_runner(
+            self.records, self._run_timeout_secs,
+        )
+        self.infra_runner: SuiteRunner = infra_runner or offline_lane_runs.infra_runner(
+            self.records, self._run_timeout_secs,
+        )
+        self.command_runner: CommandRunner = command_runner or offline_lane_runs.command_runner(
+            self.records, self._run_timeout_secs,
+        )
         self._confirm: ConfirmSeam = confirm or offline_lane_confirm.confirm
         self._engine = LaneEngine(
             config, git_ops, task_client=task_client, escalation_queue=escalation_queue, now=self._now,
@@ -285,14 +297,14 @@ class OfflineLaneWorker:
         self._last_run_head = head
 
     async def _poll_tick(self) -> None:
-        """The idle poll: the engine's tick, then the backstop for a missed advance, else the due rechecks."""
+        """The idle poll: the backstop for a missed advance, armed before the engine's tick can raise, then the due rechecks."""
         head = await self.git_ops.get_main_sha()
         if not head:
             return
-        result = await self._engine.tick(head=head)
         if head != self._last_run_head:
             self._dirty = True
-        elif result.commands_due and not self._dirty:
+        result = await self._engine.tick(head=head)
+        if result.commands_due and not self._dirty:
             await self._recheck(head, result.commands_due)
 
     async def _recheck(self, head: str, commands: Collection[str]) -> None:
@@ -302,6 +314,9 @@ class OfflineLaneWorker:
             return
         wt = await self.git_ops.reset_persistent_offline_deep_worktree(head)
         await self._run_legs(wt, head, legs)
+
+    def _run_timeout_secs(self) -> float:
+        return self.config.git.offline_lane_run_timeout_secs
 
     def _enabled_legs(self) -> tuple[LaneLeg, ...]:
         git = self.config.git
@@ -331,6 +346,8 @@ class OfflineLaneWorker:
                 store=self.records,
                 engine=self._engine,
                 hooks=self._hooks,
+                run_bound=self._run_timeout_secs,
+                stopping=self.stopping,
             )
 
     # ------------------------------------------------------------------

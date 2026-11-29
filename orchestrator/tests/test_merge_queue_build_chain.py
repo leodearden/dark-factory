@@ -34,10 +34,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Literal
 
 import pytest
+from _interrupt_points import expire_deadline_once
 from _merge_deep_scene import (
     _commit_seed_script,
     _count_spec_lane_acquires,
@@ -51,9 +53,11 @@ from _merge_deep_scene import (
 )
 from _merge_deep_scene import git_repo as git_repo
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _seed_script_stubs import BLOCKING_TARGET_MODE_SEED_SCRIPT, arm_seed_block
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.liveness import release_chain_build_lane
 from orchestrator.merge_lane.types import GroupMergeRequest, QueuedBranch
 from orchestrator.merge_lane.worker import (
@@ -180,6 +184,7 @@ class TestChainResultContract:
         assert res.truncated_reason is None
         assert res.lane is None
         assert res.lane_warm is False
+        assert res.link_tips == ()
 
     def test_depth_is_link_count(self):
         """.depth == len(links) — the value γ will emit as chain_items."""
@@ -252,7 +257,7 @@ class TestMergeBranchIntoWorktree:
         assert (wt / 'disjoint.txt').read_text() == 'edit-101\n'
 
     async def test_merge_subject_is_canonical(self, git_repo: Path):
-        """Subject comes from _merge_subject — find_merge_marker depends on it."""
+        """Subject comes from shared.merge_subject.format_merge_subject — find_merge_marker depends on it."""
         git_ops = _make_git_ops(git_repo)
         await _create_branch_editing(git_repo, 'task/101', 'disjoint.txt', 'edit-101\n')
         main_sha = await _rev_parse(git_repo)
@@ -642,7 +647,7 @@ class TestChainSnapshot:
         config = _make_config(git_repo)
         worker = _make_worker(git_ops)
         reqs = [_make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)]
-        worker._lane_buffers['normal'].extend(reqs)
+        worker._intake.replace_lane('normal', reqs)
 
         snap = worker.chain_snapshot()
 
@@ -658,11 +663,11 @@ class TestChainSnapshot:
         git_ops = _make_git_ops(git_repo)
         config = _make_config(git_repo)
         worker = _make_worker(git_ops)
-        worker._lane_buffers['high'].extend([
+        worker._intake.replace_lane('high', [
             _make_req('201', '201', config, git_repo, lane='high'),
             _make_req('202', '202', config, git_repo, lane='high'),
         ])
-        worker._lane_buffers['normal'].extend([
+        worker._intake.replace_lane('normal', [
             _make_req('101', '101', config, git_repo),
             _make_req('102', '102', config, git_repo),
         ])
@@ -679,8 +684,8 @@ class TestChainSnapshot:
         hi = _make_req('201', '201', config, git_repo, lane='high')
         lo = _make_req('101', '101', config, git_repo)
         # Append the normal-lane item FIRST to prove lane order, not insert order.
-        worker._lane_buffers['normal'].append(lo)
-        worker._lane_buffers['high'].append(hi)
+        worker._intake.buffer_owned_request(lo)
+        worker._intake.buffer_owned_request(hi)
 
         assert [r.task_id for r in worker.chain_snapshot()] == ['201', '101']
 
@@ -690,7 +695,7 @@ class TestChainSnapshot:
         `_note_requeue` re-appends at the deque TAIL while retaining an old
         `merge_first_enqueued_at`, so aging order genuinely diverges from FIFO.
         Sorting by `_aging_key` here would disagree with BOTH order authorities
-        (unfrozen_suffix iterates the deque directly; _pop_next_pickable scans
+        (unfrozen_suffix iterates the deque directly; pop_next_pickable scans
         FIFO and degrades to buf[0] on an empty conflict graph) and would break
         the contiguous-prefix property δ's in-order CAS walk depends on.
         """
@@ -702,7 +707,7 @@ class TestChainSnapshot:
         # Opposite order to the append order: `second` looks OLDER by aging key.
         first.merge_first_enqueued_at = 2000.0
         second.merge_first_enqueued_at = 1000.0
-        worker._lane_buffers['normal'].extend([first, second])
+        worker._intake.replace_lane('normal', [first, second])
 
         assert [r.task_id for r in worker.chain_snapshot()] == ['101', '102']
 
@@ -711,23 +716,23 @@ class TestChainSnapshot:
         git_ops = _make_git_ops(git_repo)
         config = _make_config(git_repo)
         worker = _make_worker(git_ops)
-        worker._lane_buffers['normal'].extend(
+        worker._intake.replace_lane('normal', [
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
-        )
-        before = [list(b) for b in worker._lane_buffers.values()]
+        ])
+        before = [worker._intake.buffered(lane) for lane in MERGE_LANES]
 
         worker.chain_snapshot()
 
-        assert [list(b) for b in worker._lane_buffers.values()] == before
+        assert [worker._intake.buffered(lane) for lane in MERGE_LANES] == before
 
     async def test_fires_no_lifecycle_transition(self, git_repo: Path):
-        """Contrast with _pop_next_pickable, which fires LANE_BUFFERED→MERGING."""
+        """Contrast with pop_next_pickable, which fires LANE_BUFFERED→MERGING."""
         git_ops = _make_git_ops(git_repo)
         config = _make_config(git_repo)
         worker = _make_worker(git_ops)
-        worker._lane_buffers['normal'].extend(
+        worker._intake.replace_lane('normal', [
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102)
-        )
+        ])
         before = _registry_states(worker)
 
         worker.chain_snapshot()
@@ -739,9 +744,9 @@ class TestChainSnapshot:
         git_ops = _make_git_ops(git_repo)
         config = _make_config(git_repo)
         worker = _make_worker(git_ops)
-        worker._lane_buffers['normal'].extend(
+        worker._intake.replace_lane('normal', [
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102)
-        )
+        ])
 
         assert worker.chain_snapshot() == worker.chain_snapshot()
 
@@ -754,7 +759,7 @@ class TestChainSnapshot:
     async def test_halted_lanes_are_excluded(self, git_repo: Path):
         """A halted lane's items are not dispatchable, so they cannot chain.
 
-        Matches _pop_next_pickable's is_lane_halted skip.  This is the one
+        Matches pop_next_pickable's is_lane_halted skip.  This is the one
         deliberate divergence from unfrozen_suffix(), which reports the whole
         buffer region regardless of halt state — chaining an item the pipeline
         cannot land would build an unlandable tip.
@@ -762,10 +767,10 @@ class TestChainSnapshot:
         git_ops = _make_git_ops(git_repo)
         config = _make_config(git_repo)
         worker = _make_worker(git_ops)
-        worker._lane_buffers['high'].append(
+        worker._intake.buffer_owned_request(
             _make_req('201', '201', config, git_repo, lane='high'),
         )
-        worker._lane_buffers['normal'].append(_make_req('101', '101', config, git_repo))
+        worker._intake.buffer_owned_request(_make_req('101', '101', config, git_repo))
         worker.halt_lane('high', 'test halt')
         assert worker.is_lane_halted('high')
 
@@ -794,7 +799,7 @@ class TestChainSnapshotIsSync:
         """An empty-buffer call returns () outside any event loop.
 
         Same contract as frozen_prefix / unfrozen_suffix / frozen_prefix_tip /
-        _pop_next_pickable, so chain_snapshot stays callable from snapshot().
+        pop_next_pickable, so chain_snapshot stays callable from snapshot().
         """
         import asyncio as _asyncio
 
@@ -1098,6 +1103,43 @@ class TestBuildChainClean:
         assert res.truncated_reason is None
         await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
 
+    async def test_each_link_records_the_branch_tip_it_merged(self, git_repo: Path):
+        """link_tips is parallel to links: each link's branch tip, its merge's ^2."""
+        from orchestrator.merge_lane.liveness import release_chain_build_lane
+        from orchestrator.merge_lane.worker import build_chain
+
+        git_ops = _make_git_ops(git_repo)
+        config = _make_config(git_repo)
+        await self._three_disjoint_branches(git_repo)
+        head = await _rev_parse(git_repo)
+        snap = tuple(
+            _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
+        )
+
+        res = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+
+        assert isinstance(res.link_tips, tuple)
+        assert len(res.link_tips) == len(res.links)
+        for (task_id, merge_commit), tip in zip(res.links, res.link_tips, strict=True):
+            assert tip == await _rev_parse(git_repo, f'task/{task_id}')
+            assert tip == await _rev_parse(git_repo, f'{merge_commit}^2')
+        await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
+
+    async def test_a_link_tip_read_of_a_commit_with_no_second_parent_keeps_gits_reason(
+        self, git_repo: Path,
+    ):
+        """The tip read raises GitReadFailed, which build_chain's lane-releasing except takes."""
+        from orchestrator.merge_lane.git_read import GitReadFailed, second_parents
+
+        git_ops = _make_git_ops(git_repo)
+        not_a_merge = await _rev_parse(git_repo)
+
+        with pytest.raises(GitReadFailed) as caught:
+            await second_parents(git_ops, (not_a_merge,))
+
+        assert f'{not_a_merge}^2' in caught.value.command
+        assert caught.value.stderr.strip()
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # step-15: RED — build_chain truncation semantics + purity (decision #4)
@@ -1284,9 +1326,9 @@ class TestBuildChainTruncation:
         emitted = _spy_merge_attempt_events(monkeypatch)
         await self._conflicting_trio(git_repo)
         head = await _rev_parse(git_repo)
-        worker._lane_buffers['normal'].extend(
+        worker._intake.replace_lane('normal', [
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
-        )
+        ])
 
         res = await build_chain(
             git_ops, worker.chain_snapshot(), head, cap=6, target_depth=3,
@@ -1307,10 +1349,10 @@ class TestBuildChainTruncation:
         noted = _spy_note_conflict_detected(monkeypatch)
         await self._conflicting_trio(git_repo)
         head = await _rev_parse(git_repo)
-        worker._lane_buffers['normal'].extend(
+        worker._intake.replace_lane('normal', [
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
-        )
-        buffers_before = {k: list(v) for k, v in worker._lane_buffers.items()}
+        ])
+        buffers_before = {lane: worker._intake.buffered(lane) for lane in MERGE_LANES}
         lifecycle_before = _registry_states(worker)
 
         res = await build_chain(
@@ -1319,7 +1361,7 @@ class TestBuildChainTruncation:
 
         assert res.truncated_at == '102'
         # Object identity AND order, not just equality.
-        after = {k: list(v) for k, v in worker._lane_buffers.items()}
+        after = {lane: worker._intake.buffered(lane) for lane in MERGE_LANES}
         assert after.keys() == buffers_before.keys()
         for lane_name, items in buffers_before.items():
             assert len(after[lane_name]) == len(items)
@@ -1925,4 +1967,168 @@ class TestBuildChainLaneBase:
         assert res.truncated_reason is None
         assert res.lane is not None
         assert await _rev_parse(res.lane, f'{res.links[0][1]}^1') == head
+        await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# task 7721: an interrupted build names its phase; a finished one times both
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _merge_lane_messages(caplog: pytest.LogCaptureFixture, prefix: str) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+class TestBuildChainPhaseVisibility:
+    """Which phase a deadline cut short, and what each phase of a build cost.
+
+    ``_deep_chain_placement``'s timeout surfaces as a bare ``TimeoutError``
+    one frame up, which cannot see whether the lane acquisition (seed) or
+    the merge loop was running, so ``build_chain`` says so itself.
+    """
+
+    async def _two_link_scene(self, git_repo: Path) -> tuple[GitOps, tuple, str]:
+        git_ops = _make_git_ops(git_repo)
+        config = _make_config(git_repo)
+        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
+        await _create_branch_editing(git_repo, 'task/102', 'b.txt', 'edit-102\n')
+        snap = (
+            _make_req('101', '101', config, git_repo),
+            _make_req('102', '102', config, git_repo),
+        )
+        return git_ops, snap, await _rev_parse(git_repo)
+
+    async def test_summary_line_times_the_acquire_and_merge_phases(
+        self, git_repo: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
+        git_ops, snap, head = await self._two_link_scene(git_repo)
+
+        res = await build_chain(git_ops, snap, head, cap=2, target_depth=2)
+
+        assert res.depth == 2
+        [summary] = _merge_lane_messages(caplog, 'build_chain: depth=')
+        timings = re.search(r'elapsed_ms=(\d+) acquire_ms=(\d+) merge_ms=(\d+)', summary)
+        assert timings, summary
+        elapsed, acquire, merge = map(int, timings.groups())
+        assert acquire + merge <= elapsed
+        await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
+
+    async def test_deadline_during_acquisition_frees_the_lane_and_names_the_phase(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        await _commit_seed_script(
+            git_repo, BLOCKING_TARGET_MODE_SEED_SCRIPT, 'blocking seed-warm-lane.sh',
+        )
+        git_ops, snap, head = await self._two_link_scene(git_repo)
+        git_ops.warm_lane_base_target_path.mkdir(parents=True)
+        (git_ops.warm_lane_base_target_path / 'generation').write_text('1')
+        block = arm_seed_block(monkeypatch, tmp_path / 'seed-block')
+        caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
+
+        with pytest.raises(TimeoutError):
+            await expire_deadline_once(
+                build_chain(git_ops, snap, head, cap=2, target_depth=2),
+                block.wait_started(),
+            )
+
+        assert _all_pool_lanes_free(git_ops), 'a deadline in the seed stranded the lane'
+        [interrupted] = _merge_lane_messages(caplog, 'build_chain: interrupted')
+        assert 'during acquire phase' in interrupted
+        assert 'CancelledError' in interrupted, (
+            'asyncio.timeout converts the cancel at its own boundary, one frame up'
+        )
+
+        block.disarm()
+        res = await build_chain(git_ops, snap, head, cap=2, target_depth=2)
+        assert res.depth == 2
+        assert res.lane == git_ops.worktree_base / '_spec-0'
+        assert res.lane_warm is True
+        await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
+
+    async def test_deadline_during_the_merge_loop_frees_the_lane_and_names_the_phase(
+        self, git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        git_ops, snap, head = await self._two_link_scene(git_repo)
+        real = git_ops.merge_branch_into_worktree
+        second_merge = asyncio.Event()
+
+        async def _stall_the_second(worktree: Path, branch: str):
+            if branch == '102':
+                second_merge.set()
+                await asyncio.sleep(60)
+            return await real(worktree, branch)
+
+        monkeypatch.setattr(git_ops, 'merge_branch_into_worktree', _stall_the_second)
+        caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
+
+        with pytest.raises(TimeoutError):
+            await expire_deadline_once(
+                build_chain(git_ops, snap, head, cap=2, target_depth=2),
+                second_merge.wait(),
+            )
+
+        assert _all_pool_lanes_free(git_ops)
+        [interrupted] = _merge_lane_messages(caplog, 'build_chain: interrupted')
+        assert 'during merge phase' in interrupted
+        assert 'built=1' in interrupted
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+class TestBuildChainLaneLocality:
+    """Where the chain is built follows where its tip will be verified (task 7721).
+
+    A remote host never reads the local lane's ``target/``, so a remote verify
+    builds in a plain ephemeral ``_merge-*`` and pays for no pooled lane or
+    seed, as the ordinary remote path takes no local lane at all.
+    """
+
+    async def _one_link_scene(
+        self, git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> tuple[GitOps, tuple, str, list[str]]:
+        git_ops = _make_git_ops(git_repo, size=1)
+        config = _make_config(git_repo)
+        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
+        snap = (_make_req('101', '101', config, git_repo),)
+        head = await _rev_parse(git_repo)
+        return git_ops, snap, head, _count_spec_lane_acquires(git_ops, monkeypatch)
+
+    async def test_a_remote_verify_builds_in_an_ephemeral_worktree(
+        self, git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        git_ops, snap, head, acquires = await self._one_link_scene(git_repo, monkeypatch)
+
+        res = await build_chain(
+            git_ops, snap, head, cap=1, target_depth=1, verify_is_local=False,
+        )
+
+        assert [t for t, _ in res.links] == ['101']
+        assert res.lane is not None and res.lane.name.startswith('_merge-')
+        assert res.lane_warm is False
+        assert acquires == [], 'a remote verify claims no _spec- lane'
+        assert not (res.lane / 'scripts' / 'seed-warm-lane.sh.argv').exists(), (
+            'the seed ran for a lane no remote verify reads'
+        )
+        assert _all_pool_lanes_free(git_ops)
+        await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
+        assert not res.lane.exists()
+
+    async def test_a_local_verify_builds_in_the_warm_spec_lane(
+        self, git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        git_ops, snap, head, acquires = await self._one_link_scene(git_repo, monkeypatch)
+
+        res = await build_chain(
+            git_ops, snap, head, cap=1, target_depth=1, verify_is_local=True,
+        )
+
+        assert [t for t, _ in res.links] == ['101']
+        assert res.lane == git_ops.worktree_base / '_spec-0'
+        assert res.lane_warm is True
+        assert acquires == [head]
         await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)

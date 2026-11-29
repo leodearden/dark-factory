@@ -40,7 +40,7 @@ from orchestrator.offline_lane_runs import (
 from orchestrator.verify import (
     FailureKind,
     PytestFailure,
-    _serial_pytest_str,
+    _serial_confirm_pytest_str,
     _with_junitxml_str,
     _with_pytest_timeout_str,
     node_ids_of,
@@ -72,12 +72,24 @@ class ConfirmMode(StrEnum):
 class UnconfirmableReason(StrEnum):
     NO_DETECT_RECORD = 'no_detect_record'
     DETECT_SIGNAL_ENDED = 'detect_signal_ended'
+    DETECT_TIMED_OUT = 'detect_timed_out'
     DETECT_RED_NAMED_NO_TEST = 'detect_red_named_no_test'
     ID_FAILED_ROUND_TRIP = 'id_failed_round_trip'
     CONFIRM_SIGNAL_ENDED = 'confirm_signal_ended'
+    CONFIRM_TIMED_OUT = 'confirm_timed_out'
     CONFIRM_EXITED_NONZERO_NAMING_NO_TEST = 'confirm_exited_nonzero_naming_no_test'
     NUMERIC_EXIT = 'numeric_exit'
     USAGE_TEXT = 'usage_text'
+
+
+_UNFINISHED_DETECT: Mapping[str, UnconfirmableReason] = {
+    EndedBy.SIGNAL: UnconfirmableReason.DETECT_SIGNAL_ENDED,
+    EndedBy.TIMEOUT: UnconfirmableReason.DETECT_TIMED_OUT,
+}
+_UNFINISHED_CONFIRM: Mapping[str, UnconfirmableReason] = {
+    EndedBy.SIGNAL: UnconfirmableReason.CONFIRM_SIGNAL_ENDED,
+    EndedBy.TIMEOUT: UnconfirmableReason.CONFIRM_TIMED_OUT,
+}
 
 
 @dataclass(frozen=True)
@@ -105,6 +117,12 @@ class Outage:
 
 
 PassOutcome = Outage | Confirmed | Unconfirmable
+
+
+def _unfinished(record: RunRecord, reasons: Mapping[str, UnconfirmableReason]) -> Unconfirmable | None:
+    """Why *record* is no evidence at all, when its run was cut off rather than ending on its own."""
+    reason = reasons.get(record.ended_by)
+    return None if reason is None else Unconfirmable(reason, str(record.returncode))
 
 
 def outcome_to_json(outcome: PassOutcome) -> dict[str, Any]:
@@ -195,7 +213,7 @@ def serial_confirm_command(
 ) -> str:
     """The narrowed confirm of *ids*: serial, with a per-test timeout, writing junit to *junit_path*."""
     narrowed = _narrowed(cmd, ids)
-    serial = _serial_pytest_str(narrowed, invocation_dir=invocation_dir) or narrowed
+    serial = _serial_confirm_pytest_str(narrowed, invocation_dir=invocation_dir) or narrowed
     timed = _with_pytest_timeout_str(serial, CONFIRM_TEST_TIMEOUT_SECS) or serial
     return _with_junitxml_str(timed, str(junit_path)) or timed
 
@@ -311,8 +329,9 @@ def partition(
 
 
 def _compared(mode: ConfirmMode, detect: RunRecord, rerun: RunRecord) -> Confirmed | Unconfirmable:
-    if rerun.ended_by == EndedBy.SIGNAL:
-        return Unconfirmable(UnconfirmableReason.CONFIRM_SIGNAL_ENDED, str(rerun.returncode))
+    unfinished = _unfinished(rerun, _UNFINISHED_CONFIRM)
+    if unfinished is not None:
+        return unfinished
     if rerun.returncode != 0 and not rerun.failures:
         return Unconfirmable(
             UnconfirmableReason.CONFIRM_EXITED_NONZERO_NAMING_NO_TEST, str(rerun.returncode),
@@ -339,7 +358,7 @@ async def _confirm_generic(
         command = serial_confirm_command(cmd, ids, invocation_dir=run_cwd, junit_path=junit_path)
     else:
         junit_path = None
-        command = _serial_pytest_str(cmd.command, invocation_dir=run_cwd) or cmd.command
+        command = _serial_confirm_pytest_str(cmd.command, invocation_dir=run_cwd) or cmd.command
     launched = await runner(
         [*nice_prefix('background'), 'sh', '-c', command],
         cwd=run_cwd,
@@ -367,8 +386,9 @@ async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed |
         junit_path=None,
     )
     record = launched.record
-    if record.ended_by == EndedBy.SIGNAL:
-        return Unconfirmable(UnconfirmableReason.CONFIRM_SIGNAL_ENDED, str(record.returncode))
+    unfinished = _unfinished(record, _UNFINISHED_CONFIRM)
+    if unfinished is not None:
+        return unfinished
     marker = _usage_marker(launched.text)
     if marker is not None:
         return Unconfirmable(UnconfirmableReason.USAGE_TEXT, marker)
@@ -397,8 +417,9 @@ async def confirm(
     """Confirm a red pass of *target* whose detection left *detect*, running one confirm through *runner*."""
     if detect is None:
         return Unconfirmable(UnconfirmableReason.NO_DETECT_RECORD, '')
-    if detect.ended_by == EndedBy.SIGNAL:
-        return Unconfirmable(UnconfirmableReason.DETECT_SIGNAL_ENDED, str(detect.returncode))
+    unfinished = _unfinished(detect, _UNFINISHED_DETECT)
+    if unfinished is not None:
+        return unfinished
     if target.leg is not Leg.NUMERIC and not detect.failures:
         return Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, str(detect.returncode))
     if target.command is not None:

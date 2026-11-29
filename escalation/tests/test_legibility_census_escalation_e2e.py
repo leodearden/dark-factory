@@ -21,6 +21,7 @@ import logging
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -34,19 +35,24 @@ import pytest
 # once this module has been imported (sys.path edits are process-global and
 # outlive collection of this file).
 #
-# `scripts/` provides the `legibility` PACKAGE. `scripts/legibility/` is needed
-# only for a flat sibling name a transitively imported module still uses
-# (census -> coder -> `import codebook`). The `shared` stub installed by
+# `scripts/` provides the `legibility` PACKAGE. The `shared` stub installed by
 # conftest.py is compatible: its `__path__` points at the real
 # `shared/src/shared`.
 if (_SCRIPTS_DIR := str(Path(__file__).resolve().parents[2] / 'scripts')) not in sys.path:
     sys.path.append(_SCRIPTS_DIR)
-if (_LEGIBILITY_DIR := str(Path(_SCRIPTS_DIR) / 'legibility')) not in sys.path:
-    sys.path.append(_LEGIBILITY_DIR)
 
 # The package form keeps ONE `legibility.alarm` module object, the one that
 # holds `own_endpoint`'s grant.
-from legibility import alarm, census, check_transcript_persistence, check_trickle_health, nightly
+from legibility import (
+    alarm,
+    census,
+    census_run,
+    check_transcript_persistence,
+    check_trickle_health,
+    config,
+    nightly,
+)
+from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 
 # WHY `with alarm.own_endpoint():` AROUND EVERY REAL POST BELOW.
 #
@@ -60,6 +66,19 @@ from legibility import alarm, census, check_transcript_persistence, check_trickl
 
 _RAISED_MESSAGE = 'codebook merge produced an invalid codebook'
 _PROJECT_ID = 'e2e_census_project'
+_SESSION_SWEEP_PREFIX = CONFIG_DIR_PREFIX + 'legibility-session-'
+
+
+@pytest.fixture(autouse=True)
+def private_tempdir(tmp_path, monkeypatch):
+    """The legibility entrypoints these tests drive resolve their dead-PID
+    sweeps and scratch config dirs under `tempfile.gettempdir()`. This points
+    that at a private dir, so no test here scans or deletes from the host /tmp
+    (task 11283)."""
+    root = tmp_path / 'tempdir'
+    root.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(root))
+    return root
 
 
 def _write_legibility_yaml(project_root, *, escalation_port):
@@ -109,7 +128,7 @@ def _live_config_path(tmp_path, port):
 
 def _live_cfg(tmp_path, port):
     """A LegibilityConfig pointed at *port*."""
-    return census.config.load_config(_live_config_path(tmp_path, port))
+    return config.load_config(_live_config_path(tmp_path, port))
 
 
 def _the_one_escalation(queue):
@@ -169,7 +188,7 @@ def test_an_alarm_to_a_down_server_reports_not_landed_without_raising(tmp_path, 
 
 
 def test_census_hard_failure_lands_a_retrievable_escalation(
-    tmp_path, serve_escalation_mcp, monkeypatch,
+    tmp_path, serve_escalation_mcp, monkeypatch, private_tempdir, plant_dead_pid_dir,
 ):
     """A forced census failure exits 1 and leaves its fail-loud boundary's
     alarm in a real queue, retrievable by id."""
@@ -180,7 +199,9 @@ def test_census_hard_failure_lands_a_retrievable_escalation(
     def _raising_run_census(**kwargs):
         raise RuntimeError(_RAISED_MESSAGE)
 
-    monkeypatch.setattr(census, 'run_census', _raising_run_census)
+    monkeypatch.setattr(census_run, 'run_census', _raising_run_census)
+    ghost = plant_dead_pid_dir(private_tempdir, _SESSION_SWEEP_PREFIX)
+    reset_sweep_once_state(_SESSION_SWEEP_PREFIX)
 
     with alarm.own_endpoint():
         exit_code = census.main(['--project-root', str(project_root), '--force'])
@@ -192,6 +213,12 @@ def test_census_hard_failure_lands_a_retrievable_escalation(
         f'legibility census run failed ({_PROJECT_ID}): RuntimeError: {_RAISED_MESSAGE}'
     )
     assert _RAISED_MESSAGE in fetched.detail
+    assert not ghost.exists(), (
+        f'{ghost.name} survived in the private tempdir: either the dead-PID sweep '
+        f'of the census session runner ran outside it (over the host /tmp), or '
+        f'_SESSION_SWEEP_PREFIX no longer matches the prefix that '
+        f'scripts/legibility/session_runner.py sweeps'
+    )
 
 
 def test_nightly_crash_lands_a_retrievable_escalation(tmp_path, serve_escalation_mcp):
@@ -231,7 +258,7 @@ def test_trickle_health_finding_lands_a_retrievable_escalation(tmp_path, serve_e
     _base_url, port, queue = serve_escalation_mcp(tmp_path / 'queue')
     cfg = _live_cfg(tmp_path, port)
     result = check_trickle_health.HealthResult(
-        exit_code=1,
+        exit_code=check_trickle_health.EXIT_DEGRADED,
         progress_ok=False,
         liveness_ok=True,
         progress_output='last run FAILED',

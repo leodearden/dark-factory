@@ -1,0 +1,37 @@
+{
+  "summary": "One point from the first round is still waiting for you. It is about how often the fixture walk runs.",
+  "points": [
+    {
+      "id": "W-1",
+      "higher_stakes": false,
+      "title": "Should the fixture walk run on every merge?",
+      "the_issue": "The choice: run the fixture walk on every merge or once a night. It takes four minutes today.",
+      "why_it_matters": "A nightly run finds a broken script a day late.",
+      "status_check": "The walk took four minutes at main today.",
+      "premise_changed": false,
+      "options": [
+        {
+          "name": "Run it on every merge",
+          "what_it_means": "The merge gate runs the walk.",
+          "effect_on_the_issue": "Fully.",
+          "other_consequences": [
+            "Each merge takes four minutes longer."
+          ],
+          "cost_and_risk": "Merge-queue time, measured at four minutes."
+        },
+        {
+          "name": "Run it nightly",
+          "what_it_means": "A timer runs the walk once a night.",
+          "effect_on_the_issue": "Partly. A break is found the next morning.",
+          "other_consequences": [
+            "Nobody watches the nightly result today."
+          ],
+          "cost_and_risk": "Low."
+        }
+      ],
+      "recommended_letter": "A",
+      "why_recommended": "Four minutes per merge is cheaper than a day of broken scripts.",
+      "if_you_disagree": "Run it nightly if the merge queue is already the bottleneck."
+    }
+  ]
+}

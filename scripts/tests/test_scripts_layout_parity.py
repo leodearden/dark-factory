@@ -14,14 +14,19 @@ from types import ModuleType
 
 import census_tagger_debris
 import merge_lane_throughput
+import orchestrator_projects
+import pytest
 import suite_census_evidence
 import sweep_toolcall_markup
 import task_event_timeline
-from orchestrator.session_registry import normalize_escalations_dir
+from orchestrator.decision_registry import normalize_escalations_dir
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import fleet_state, inventory
 from suite_census_fixtures import flake_db, git_tree
 
 from shared import project_layout
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 
@@ -40,7 +45,11 @@ def test_fleet_state_measures_landings_and_spend_from_the_layouts_runs_db(tmp_pa
     root.mkdir()
     now = datetime(2026, 10, 1, tzinfo=UTC)
 
-    states = fleet_state.measure_projects([root], {}, window=fleet_state.Window.trailing(now, days=1), now=now)
+    units = fleet_state.OrchestratorUnits(
+        scan=orchestrator_projects.UnitScan(roots={}, problems=()), active_state=lambda _unit: 'inactive')
+
+    states = fleet_state.measure_projects([root], {}, window=fleet_state.Window.trailing(now, days=1), now=now,
+                                          units=units)
 
     (state,) = states.values()
     assert state.landed.source == state.spend.source == str(project_layout.runs_db(root))

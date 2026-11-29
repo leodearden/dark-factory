@@ -23,7 +23,7 @@ from typing import Any, NamedTuple, Protocol, TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'shared' / 'src'))
 
-from shared import mcp_post, task_statuses
+from shared import mcp_post, mcp_unknown_arguments, task_statuses
 
 CHECKOUT_ROOT = Path(__file__).resolve().parents[4]
 
@@ -780,6 +780,44 @@ class BatchFiles(NamedTuple):
 
 
 @dataclass(frozen=True)
+class SittingFiles:
+    """One sitting round's files: its writer seats' briefs and sections, the carried-over points,
+    the rendered document and its answer key."""
+
+    root: Path
+
+    @property
+    def carried(self) -> Path:
+        return self.root / 'carried.json'
+
+    @property
+    def document(self) -> Path:
+        return self.root / 'sitting.md'
+
+    @property
+    def answer_key(self) -> Path:
+        return self.root / 'answer-key.json'
+
+    def section(self, stream: str) -> Path:
+        return self.root / 'sections' / f'{_segment(stream, "stream")}.json'
+
+    def sections_present(self) -> Mapping[str, Path]:
+        """Each section file the round holds, by the stream its name gives, in name order."""
+        return types.MappingProxyType({
+            path.stem: path for path in sorted((self.root / 'sections').glob('*.json'))
+        })
+
+    def brief(self, stream: str) -> Path:
+        return self.root / 'briefs' / f'{_segment(stream, "stream")}.md'
+
+
+def _positive(number: int, what: str) -> int:
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise StateError(f'{what} {number!r} is not a positive integer')
+    return number
+
+
+@dataclass(frozen=True)
 class Home:
     """The run's working state home and every file and directory of its layout."""
 
@@ -830,6 +868,15 @@ class Home:
     ) -> Path:
         suffix = '' if checkpoint is None else f'.checkpoint-{checkpoint}'
         return self.root / 'handbacks' / f'{_pass_stem(stream, pass_, item)}{suffix}.md'
+
+    @property
+    def triage(self) -> Path:
+        return self.root / 'triage.json'
+
+    def sitting(self, wave: int, round_: int = 1) -> SittingFiles:
+        return SittingFiles(
+            self.root / 'sittings' / f'wave-{_positive(wave, "wave")}' / f'round-{_positive(round_, "round")}'
+        )
 
     def batch_files(self, number: int) -> BatchFiles:
         actions = self.root / 'actions'
@@ -1084,14 +1131,9 @@ def read_rulings(home: Home) -> tuple[Mapping[str, Any], ...]:
 
 MCP_CLIENT_NAME = 'review-all-program'
 _TASK_NOT_FOUND = 'TaskNotFoundError'
-def _undeclared_argument(argument: str) -> re.Pattern[str]:
-    """FastMCP's refusal of an argument its tool does not declare: pydantic's extra_forbidden."""
-    return re.compile(rf'^{re.escape(argument)}\n\s+Extra inputs are not permitted', re.MULTILINE)
-
-
-_CAPABILITY_REFUSALS: Mapping[str, re.Pattern[str]] = types.MappingProxyType({
-    'include_rows': _undeclared_argument('include_rows'),
-})
+#: Arguments the reader sends to probe for a server capability; a server that
+#: refuses one as undeclared lacks the capability (INV-11).
+_CAPABILITY_ARGUMENTS: frozenset[str] = frozenset({'include_rows'})
 FIND_PAGE_LIMIT = 100
 
 
@@ -1221,9 +1263,11 @@ def _raise_for_failure(tool: str, reply: Mapping[str, Any], sent_args: Mapping[s
     if failure is None:
         return
     text, error_type = failure
-    for argument, refusal in _CAPABILITY_REFUSALS.items():
-        if argument in sent_args and refusal.search(text):
-            raise StoreReaderUnsupported(argument, f'{tool} does not declare the argument: {text}')
+    refused = mcp_unknown_arguments.refused_arguments(text)
+    if refused and refused <= _CAPABILITY_ARGUMENTS & set(sent_args):
+        raise StoreReaderUnsupported(
+            ', '.join(sorted(refused)), f'{tool} does not declare the argument: {text}',
+        )
     raise _ToolRefused(tool, text, error_type)
 
 

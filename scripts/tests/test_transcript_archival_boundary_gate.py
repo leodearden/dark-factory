@@ -47,6 +47,9 @@ import pytest
 from legibility import config as legibility_config
 from legibility import inventory, sampling
 from shared.transcript_archive import archive_task_transcripts
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 # scripts/tests/../../ = the repo root, where docs/legibility/legibility.yaml
 # (the SHIPPED config E5 reads its roots/prefixes from) lives.
@@ -469,7 +472,7 @@ class TestE8RetentionGcPrunesByCap:
 
     def test_default_caps_are_a_no_op(self, tmp_path, caplog, capsys):
         """(b) DEFAULT CAPS — the same real archive under the shipped defaults
-        (90 days / 50000 dirs) is untouched: nothing removed, nothing even
+        (90 days / 100000 dirs) is untouched: nothing removed, nothing even
         classified as prunable, and not one prune line emitted."""
         archive_root, archived = _archive_five_real_task_dirs(tmp_path)
         caplog.set_level(logging.INFO, logger='gc_agent_transcripts')
@@ -489,7 +492,7 @@ class TestE8RetentionGcPrunesByCap:
             'max_task_dirs': gct.DEFAULT_MAX_TASK_DIRS,
         }
         assert gct.DEFAULT_MAX_AGE_DAYS == 90
-        assert gct.DEFAULT_MAX_TASK_DIRS == 50000
+        assert gct.DEFAULT_MAX_TASK_DIRS == 100000
         assert report['scanned'] == 5
         assert report['kept'] == 5
         assert report['pruned'] == 0

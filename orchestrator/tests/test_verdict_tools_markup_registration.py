@@ -35,59 +35,32 @@ from typing import Any
 
 import pytest
 from _git_checkouts import main_checkout_with_lane
+from _markup_corpus import corpus_specimen, load_corpus
 from _markup_helpers import LT, closer, type_alternatives
+from _markup_sink_rig import (
+    QUEUE_LOSS_SHAPES,
+    LossRecorder,
+    RecordingQueue,
+    seed_plan,
+)
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from shared.defects import IssueKind
 from shared.mcp_markup_middleware import (
+    MARKUP_STORM_ERROR_TYPE,
     MARKUP_UNRECOVERED_PARAM_ERROR_TYPE,
+    MARKUP_UNREPAIRABLE_ERROR_TYPE,
     MarkupGuardMiddleware,
     RepairPolicy,
 )
 from shared.project_layout import escalation_queue_dir
-from shared.toolcall_markup import MARKUP_OVERRIDE_KEY
+from shared.toolcall_markup import MARKUP_OVERRIDE_KEY, repair
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, markup_sink, verdict_tools
 from orchestrator.mcp.verdict_tools import _SINGLETON_ROLE_TOOLS, create_server
-
-# ---------------------------------------------------------------------------
-# The committed corpus.
-# ---------------------------------------------------------------------------
-#
-# Read with a small module-local loader rather than by importing
-# ``shared/tests/toolcall_markup_corpus_extract``: the orchestrator package
-# cannot import another package's test tree. The format is one JSON object per
-# line, which is the whole of what that helper does for a reader.
-
-CORPUS_PATH = (
-    Path(__file__).resolve().parents[2]
-    / 'shared'
-    / 'tests'
-    / 'fixtures'
-    / 'toolcall_markup_corpus.jsonl'
-)
-
-
-def load_corpus() -> list[dict[str, Any]]:
-    records = []
-    with CORPUS_PATH.open(encoding='utf-8') as handle:
-        for line in handle:
-            line = line.strip()
-            if line:
-                records.append(json.loads(line))
-    assert records, f'the committed corpus at {CORPUS_PATH} is empty'
-    return records
-
-
-def specimen(tool_use_id: str) -> dict[str, Any]:
-    """The committed corpus record with this ``tool_use_id``."""
-    for record in load_corpus():
-        if record.get('tool_use_id') == tool_use_id:
-            return record
-    raise AssertionError(f'specimen {tool_use_id!r} is missing from {CORPUS_PATH}')
-
 
 #: Recovers the REQUIRED list-typed ``issues`` — PRD boundary row B14's shape.
 #: The parameter is absent from the wire entirely, so the call works only
@@ -175,28 +148,29 @@ def rooted_at(root: Path | None) -> Callable[[Path], Path | None]:
     return lambda worktree: root
 
 
+def on_the_current_issue_contract(record: dict[str, Any]) -> dict[str, Any]:
+    """*record* with a ``kind`` added to every issue its leak absorbed.
+
+    Every specimen predates the issue contract's required ``kind`` (task 7048),
+    so replayed as recorded its repaired call is refused at intake rather than
+    landing. The recovered ``issues`` text is a verbatim slice of the value
+    (``shared.toolcall_markup`` invariant D5), so it is re-encoded with a kind
+    in place and the leak's markup stays exactly as recorded.
+    """
+    repaired = repair(
+        record['value'], record['param'], record['schema_params'], record['supplied'],
+    )
+    assert repaired is not None, record['tool_use_id']
+    recorded = repaired.recovered.get('issues')
+    if recorded is None:
+        return record
+    issues = [{**issue, 'kind': IssueKind.DEFECT.value} for issue in json.loads(recorded)]
+    return {**record, 'value': record['value'].replace(recorded, json.dumps(issues), 1)}
+
+
 # ---------------------------------------------------------------------------
 # The B14 signal: a REQUIRED list-typed parameter, absorbed and restored.
 # ---------------------------------------------------------------------------
-
-
-def seed_plan(artifacts: TaskArtifacts) -> None:
-    """Write the plan a verdict is ABOUT — which is what attribution reads.
-
-    ``verdict_tools._markup_subject_task_id`` reads ``plan.json``'s own
-    ``task_id``, NOT ``metadata.json``'s, and in the fleet there always is one
-    by the time a verdict is submitted: the verdict is about that plan's diff.
-    The ``artifacts`` fixture writes only metadata (``TaskArtifacts.init``), so
-    a row that wants the real attribution answer rather than
-    ``markup_sink.resolve_subject``'s worktree-name fallback seeds it here.
-    """
-    artifacts.write_plan({
-        'task_id': 'test-1',
-        'title': 'Test task',
-        'analysis': 'A test',
-        'prerequisites': [],
-        'steps': [],
-    })
 
 
 async def repaired_call(
@@ -212,7 +186,7 @@ async def repaired_call(
     recovery rows below, and the durable-journal rows, which want the one
     outcome that never touches the escalation channel (task 4917).
     """
-    record = specimen(ISSUES_SPECIMEN)
+    record = on_the_current_issue_contract(corpus_specimen(ISSUES_SPECIMEN))
     assert record['expected_outcome'] == 'repaired'
     assert record['expected_recovered'] == ['issues']
     # `issues` is ABSENT from the wire — the caller supplied only these
@@ -398,9 +372,11 @@ FILLERS: dict[str, Any] = {
 
 
 def replay_args(record: dict[str, Any]) -> dict[str, Any]:
-    """The argument map this specimen really arrived with, damage included."""
+    """The argument map this specimen really arrived with, damage included,
+    its absorbed issues brought onto the current issue contract.
+    """
     args = {name: FILLERS[name] for name in record['supplied']}
-    args[record['param']] = record['value']
+    args[record['param']] = on_the_current_issue_contract(record)['value']
     return args
 
 
@@ -482,7 +458,7 @@ UNREPAIRABLE_SPECIMEN = 'toolu_012YjuXbKZAMwNAo9WR4Pvjx'
 
 def unrepairable_value() -> str:
     """The ``UNREPAIRABLE_SPECIMEN`` payload, its outcome asserted rather than assumed."""
-    record = specimen(UNREPAIRABLE_SPECIMEN)
+    record = corpus_specimen(UNREPAIRABLE_SPECIMEN)
     assert record['expected_outcome'] == 'unrepairable'
     assert record['expected_recovered'] == []
     return record['value']
@@ -641,7 +617,7 @@ class TestUnrepairableResidueIsPreserved:
         assert payload['escalation_id'] is None
         assert 'nothing was preserved' in payload['hint'].lower()
         assert 'preserved verbatim' not in payload['hint']
-        assert sorted(artifacts.root.glob('markup_residue-*')) == []
+        assert sorted(artifacts.lane_root.glob('markup_residue-*')) == []
 
     @pytest.mark.asyncio
     async def test_the_hint_tells_the_truth_when_nothing_could_be_written(
@@ -696,7 +672,7 @@ class TestUnrepairableResidueIsPreserved:
         catch that disagreement. What happens when the queue cannot be reached
         at all is the business of the (f, floor) row above.
         """
-        seed_plan(artifacts)
+        seed_plan(artifacts, 'test-1')
 
         await refused_call(artifacts, resolve_project_root=rooted_at(tmp_path))
 
@@ -876,7 +852,7 @@ class TestTheDeliberateQuotingOverrideOnThisServer:
 
     @staticmethod
     def _envelope_path(artifacts: TaskArtifacts) -> Path:
-        return artifacts.root / 'verdicts' / f'{REVIEWER_ROLE}.json'
+        return artifacts.artifact_path('verdicts') / f'{REVIEWER_ROLE}.json'
 
     @pytest.mark.asyncio
     async def test_the_quoted_summary_lands_verbatim(self, artifacts: TaskArtifacts):
@@ -1006,7 +982,7 @@ class TestTheWidenedRepairVocabularyStaysContained:
         """Over the whole document: the envelope nests the payload."""
         await self._submit(artifacts)
 
-        text = (artifacts.root / 'verdicts' / f'{REVIEWER_ROLE}.json').read_text('utf-8')
+        text = (artifacts.artifact_path('verdicts') / f'{REVIEWER_ROLE}.json').read_text('utf-8')
         assert 'metadata' not in text
         assert 'swallowed tail' not in text
 
@@ -1111,39 +1087,12 @@ class TestTheWidenedRepairVocabularyStaysContained:
         assert result.data['status'] == 'ok'
         assert result.meta is not None
         assert result.meta['markup_repair']['unrecovered_residue_id'] is None
-        assert sorted(artifacts.root.glob('markup_residue-*')) == []
+        assert sorted(artifacts.lane_root.glob('markup_residue-*')) == []
 
 
 # ---------------------------------------------------------------------------
 # The residue channel is the SHARED one (task 3690 review follow-up)
 # ---------------------------------------------------------------------------
-
-
-class _RefusingQueue:
-    """A queue that opens, but whose ``submit`` fails as a full disk would."""
-
-    def make_id(self, anchor: str) -> str:
-        return f'esc-{anchor}-1'
-
-    def submit(self, esc: Any) -> str:
-        raise OSError('No space left on device')
-
-
-class _RecordingQueue:
-    """A queue that takes every record and keeps it for the row to read."""
-
-    def __init__(self) -> None:
-        self.submitted: list[Any] = []
-
-    def make_id(self, anchor: str) -> str:
-        return f'esc-{anchor}-1'
-
-    def get_by_task(self, anchor: str, status: str = '') -> list[Any]:
-        return []
-
-    def submit(self, esc: Any) -> str:
-        self.submitted.append(esc)
-        return esc.id
 
 
 #: A record kind today's middleware does not emit. There is, by construction,
@@ -1152,16 +1101,17 @@ class _RecordingQueue:
 UNKNOWN_KIND = 'mcp_markup_some_future_kind'
 
 
-async def file_an_unknown_kind(root: Path) -> _RecordingQueue:
+async def file_an_unknown_kind(root: Path) -> RecordingQueue:
     """Send one ``UNKNOWN_KIND`` record straight at a verdict-tools sink and
     return the queue it filed into."""
-    queue = _RecordingQueue()
+    queue = RecordingQueue()
     sink = markup_sink.make_escalation_sink(
         worktree=root,
         spec=verdict_tools.MARKUP_SINK_SPEC,
         subject_task_id=lambda: '6083',
         resolve_root=lambda worktree: root,
         open_channel=lambda project_root: (Escalation, queue),
+        loss_sink=LossRecorder(),
     )
     await sink({
         'error_type': UNKNOWN_KIND,
@@ -1256,7 +1206,7 @@ class TestVerdictToolsResidueChannelIsShared:
         """The channel is the queue."""
         from orchestrator.mcp import markup_sink, verdict_tools
 
-        queue = _RecordingQueue()
+        queue = RecordingQueue()
         submitted = queue.submitted
 
         from escalation.models import Escalation
@@ -1267,9 +1217,10 @@ class TestVerdictToolsResidueChannelIsShared:
             subject_task_id=lambda: '3690',
             resolve_root=lambda worktree: tmp_path,
             open_channel=lambda root: (Escalation, queue),
+            loss_sink=LossRecorder(),
         )
         record = {
-            'error_type': markup_sink.MARKUP_RESIDUE_ERROR_TYPE,
+            'error_type': MARKUP_UNREPAIRABLE_ERROR_TYPE,
             'tool': 'submit_review_verdict',
             'field': 'issues',
             'category': 'mcp_markup_residue',
@@ -1329,42 +1280,30 @@ class TestVerdictToolsResidueChannelIsShared:
         assert 'THE ONLY SURVIVING COPY' in filed.detail
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ('resolve_root', 'open_channel'),
-        [
-            pytest.param(
-                lambda worktree: None, lambda root: None, id='root-unresolved',
-            ),
-            pytest.param(
-                lambda worktree: worktree, lambda root: None, id='queue-unopened',
-            ),
-            pytest.param(
-                lambda worktree: worktree,
-                lambda root: (Escalation, _RefusingQueue()),
-                id='submit-raised',
-            ),
-        ],
-    )
+    @pytest.mark.parametrize(('resolve_root', 'open_channel', 'cause'), QUEUE_LOSS_SHAPES)
     async def test_a_payload_the_queue_cannot_take_is_reported_lost_once(
-        self, tmp_path, caplog, resolve_root, open_channel,
+        self, tmp_path, caplog, resolve_root, open_channel, cause,
     ):
         """Queue or nothing, and the nothing is LOUD.
 
         Exactly one ERROR line per lost payload whichever step failed, so a
         loss is countable, and it names the leak and the size of what was lost.
+        The loss record's own contract is ``test_markup_sink_losses.py``'s.
         """
         raw = 'THE ONLY SURVIVING COPY'
+        losses = LossRecorder()
         sink = markup_sink.make_escalation_sink(
             worktree=tmp_path,
             spec=verdict_tools.MARKUP_SINK_SPEC,
             subject_task_id=lambda: '3690',
             resolve_root=resolve_root,
             open_channel=open_channel,
+            loss_sink=losses,
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
             locator = await sink({
-                'error_type': markup_sink.MARKUP_RESIDUE_ERROR_TYPE,
+                'error_type': MARKUP_UNREPAIRABLE_ERROR_TYPE,
                 'tool': 'submit_review_verdict',
                 'field': 'issues',
                 'raw_value': raw,
@@ -1379,6 +1318,7 @@ class TestVerdictToolsResidueChannelIsShared:
         assert len(errors) == 1, errors
         assert 'submit_review_verdict.issues' in errors[0]
         assert str(len(raw)) in errors[0]
+        assert [loss['cause'] for loss in losses.records] == [cause.value]
 
     @pytest.mark.asyncio
     async def test_a_lost_burst_alarm_is_reported_in_its_own_terms(
@@ -1392,11 +1332,12 @@ class TestVerdictToolsResidueChannelIsShared:
             subject_task_id=lambda: '3690',
             resolve_root=lambda worktree: None,
             open_channel=lambda root: None,
+            loss_sink=LossRecorder(),
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
             locator = await sink({
-                'error_type': markup_sink.MARKUP_STORM_ERROR_TYPE,
+                'error_type': MARKUP_STORM_ERROR_TYPE,
                 'count': 7,
                 'threshold': 5,
                 'window_seconds': 3600,
@@ -1429,6 +1370,7 @@ class TestVerdictToolsResidueChannelIsShared:
             subject_task_id=lambda: '3690',
             resolve_root=lambda worktree: None,
             open_channel=lambda root: None,
+            loss_sink=LossRecorder(),
         )
         assert await sink({'error_type': 'mcp_markup_unrepairable'}) is None
 
@@ -1464,7 +1406,7 @@ class TestTheVerdictFactReachesADurableJournal:
         self, artifacts: TaskArtifacts, tmp_path: Path
     ):
         """(a) THE user-observable signal, on the measured leak shape."""
-        seed_plan(artifacts)
+        seed_plan(artifacts, 'test-1')
 
         await repaired_call(artifacts, resolve_project_root=rooted_at(tmp_path))
 
@@ -1511,7 +1453,7 @@ class TestTheVerdictFactReachesADurableJournal:
         / window_seconds / outcome / project, and ``project`` is structurally
         None on this boundary. WHICH caller leaked is a per-event fact.
         """
-        seed_plan(artifacts)
+        seed_plan(artifacts, 'test-1')
 
         for _ in range(3):
             await repaired_call(artifacts, resolve_project_root=rooted_at(tmp_path))
@@ -1561,7 +1503,7 @@ class TestCreateServerTakesAProjectRootResolver:
         """The unrepairable outcome is the one where both channels fire, so it
         is where a residue record and its journal line must meet."""
         main_checkout = tmp_path / 'main'
-        seed_plan(artifacts)
+        seed_plan(artifacts, 'test-1')
 
         payload = await refused_call(
             artifacts, resolve_project_root=rooted_at(main_checkout),
@@ -1590,8 +1532,8 @@ class TestCreateServerTakesAProjectRootResolver:
             artifacts, REVIEWER_ROLE, resolve_project_root=recording_resolver,
         )
         assert asked == []
-        seed_plan(artifacts)
-        record = specimen(ISSUES_SPECIMEN)
+        seed_plan(artifacts, 'test-1')
+        record = on_the_current_issue_contract(corpus_specimen(ISSUES_SPECIMEN))
 
         async with Client(server) as client:
             await client.call_tool('submit_review_verdict', {
@@ -1614,7 +1556,7 @@ class TestCreateServerTakesAProjectRootResolver:
         checkout, lane = main_checkout_with_lane(tmp_path)
         lane_artifacts = TaskArtifacts(lane)
         lane_artifacts.init('test-1', 'Test task', 'A test')
-        seed_plan(lane_artifacts)
+        seed_plan(lane_artifacts, 'test-1')
 
         await repaired_call(lane_artifacts)
 
@@ -1680,7 +1622,7 @@ class TestTheStormRecordNamesTheJournal:
         merely better-worded. So this one FOLLOWS it: pull the path the record
         names out of its own body, open that exact file, and read the line.
         """
-        seed_plan(artifacts)
+        seed_plan(artifacts, 'test-1')
 
         await repaired_call(artifacts, resolve_project_root=rooted_at(tmp_path))
 

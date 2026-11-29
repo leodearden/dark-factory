@@ -3,8 +3,9 @@
 Task 5408. Four of the nine discovered module configs ran their pytest leg
 single-process at the merge role while ``orchestrator`` and ``fused-memory``
 had carried ``-n auto --dist loadgroup`` in their own addopts for some time.
-Task 5408 brought four onto that same footing and task 5470 brought in a fifth,
-``tests/scripts``. This guard pins those five, and pins the exclusions that
+Task 5408 brought four onto that same footing, task 5470 brought in a fifth,
+``tests/scripts``, and task 11846 a sixth, ``client-feed``. This guard pins
+those six, and pins the exclusions that
 were left serial DELIBERATELY, so a later reader cannot tell a ruled-out module
 from a forgotten one.
 
@@ -48,8 +49,11 @@ import pytest
 # insertion this directory relies on under --import-mode=importlib.
 import verify_command_invariants as vci
 from orchestrator.config import ModuleConfig
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from orchestrator import verify_cmd
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -62,7 +66,7 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 # flags. `scripts` and `tests/scripts` are absent on purpose and are covered
 # separately (PARALLEL_TEST_COMMAND_LEGS): neither has a pyproject.toml of its
 # own, so their flags live on their test_command instead.
-PARALLEL_ADDOPTS_MEMBERS = ('dashboard', 'escalation', 'cockpit')
+PARALLEL_ADDOPTS_MEMBERS = ('dashboard', 'escalation', 'cockpit', 'client-feed')
 
 # The spelling every parallel module shares, copied from
 # `fused-memory/pyproject.toml::[tool.pytest.ini_options]` so all of them read
@@ -116,7 +120,7 @@ def _declared_addopts(member: str) -> str:
 def _addopts(member: str) -> str:
     """*member*'s addopts, asserted PRESENT.
 
-    The asserting entry point, for the three members this file pins by name. A
+    The asserting entry point, for the members PARALLEL_ADDOPTS_MEMBERS names. A
     missing addopts key there is the defect, not an absence to tolerate.
     """
     addopts = _declared_addopts(member)
@@ -202,13 +206,12 @@ def test_parallel_member_addopts_declare_xdist_with_loadgroup(member: str) -> No
 def test_parallel_member_addopts_do_not_copy_max_worker_restart(member: str) -> None:
     """No parallelised member copies ``--max-worker-restart`` across.
 
-    The flag is required exactly where ``timeout_method = "thread"`` is set —
-    orchestrator and fused-memory — and that invariant, with its
-    executable reproduction, lives in ``test_xdist_worker_restart_policy.py``.
-    Copying it here would look like completing the family, but these members
-    run ``timeout_method = "signal"``: a timeout raises inside the test and the
-    worker survives, so the case the flag exists for does not arise from their
-    cap, and task 5408 declined to widen it to them without a measured need.
+    orchestrator and fused-memory run ``timeout_method = "signal"`` and keep the
+    flag, for the reason recorded at
+    ``test_xdist_worker_restart_policy.py::RESTART_DISABLED_CONFIGS``, which
+    pins it beside its executable reproduction. Copying it here would look like
+    completing the family, but these members have not been given it: task 5408
+    found no measured need, and declined to widen it without one.
     """
     offenders = [
         token
@@ -217,12 +220,11 @@ def test_parallel_member_addopts_do_not_copy_max_worker_restart(member: str) -> 
     ]
     assert not offenders, (
         f"{member}/pyproject.toml's addopts declares {offenders!r} (task 5408). "
-        'That flag is required only where timeout_method = "thread" is set '
-        '(orchestrator, fused-memory — see '
-        'test_xdist_worker_restart_policy.py). This member runs '
-        'timeout_method = "signal", where a timeout raises inside the test and '
-        'the worker survives, so the case the flag exists for does not arise '
-        'from its cap. Do not widen it here without a measured need'
+        'orchestrator and fused-memory run timeout_method = "signal" and keep '
+        'that flag, for the reason recorded at '
+        'test_xdist_worker_restart_policy.py::RESTART_DISABLED_CONFIGS. This '
+        'member has not been given it, because no measured need was found. Do '
+        'not widen it here without one'
     )
 
 

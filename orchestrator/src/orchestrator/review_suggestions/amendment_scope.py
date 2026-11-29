@@ -13,7 +13,7 @@ Sibling of :mod:`orchestrator.review_suggestions.dedup`.  Pure functions —
 no git invocation, no workflow state.  A location's file part is read by
 :mod:`orchestrator.review_suggestions.location`.  The range-membership check
 reuses the closed-interval overlap idea from
-``workflow._line_ranges_stackable`` (``s1 <= e2 and s2 <= e1``).
+``merge_lane/train_selection.py::line_ranges_stackable`` (``s1 <= e2 and s2 <= e1``).
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ def _line_in_ranges(
     ``[start, end]`` widened by ``context_lines`` on each side iff
     ``start - context_lines <= line <= end + context_lines`` — the same
     ``s1 <= e2 and s2 <= e1`` intersection test used by
-    ``workflow._line_ranges_stackable``.
+    ``merge_lane/train_selection.py::line_ranges_stackable``.
     """
     return any(
         start - context_lines <= line <= end + context_lines

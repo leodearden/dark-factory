@@ -67,6 +67,14 @@ import pytest
 from _orch_helpers import _init_harness_state_for_test, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.task_read import TaskFound
+from test_deterministic_runner import _make_assignment
+from test_gate_escalation_fields import (
+    FIXED_NOW,
+    _chain_scheduler,
+    _completion_gate,
+    _human_gate_task,
+)
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.deploy_state import DeployPhase
@@ -673,8 +681,27 @@ class TestRecoverStrandedDeterministicGate:
         assert task['description'] in esc.detail
         assert esc.options == metadata['gate_options']
         assert esc.task_id == tid
+        assert esc.pin_declared_by == []
         # (b) RE-FILE-NEVER-FLIP: the task is already blocked — no status change.
         h.scheduler.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_refiled_curator_gate_carries_the_runner_pin(self, tmp_path: Path) -> None:
+        """Task 3346: the strand re-file pins a curator gate exactly as the runner does."""
+        h = _make_recon_harness()
+        h.event_store = MagicMock()
+        h.scheduler.set_task_status = AsyncMock()
+        queue = EscalationQueue(tmp_path)
+        h._escalation_queue = queue
+        tid = 'task-2954'
+        task, metadata = self._gate_task(tid)
+        metadata['human_curator_gate'] = True
+
+        await h._recover_stranded_deterministic_gate(tid, task, metadata)
+
+        (esc,) = queue.get_by_task(tid, status='pending')
+        assert esc.pin_declared_by == [f'task-{tid}-human-curator-gate']
+        assert 'human_curator_adjudicated_at' in esc.pin_declared_reason
 
     @pytest.mark.asyncio
     async def test_emits_escalation_created_event(self, tmp_path: Path) -> None:
@@ -710,6 +737,79 @@ class TestRecoverStrandedDeterministicGate:
 
         h.event_store.emit.assert_not_called()
         h.scheduler.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_human_gate_refiles_review_due_with_the_original_fire_time(
+        self, tmp_path: Path,
+    ) -> None:
+        """PRD completion-driven-triggers C4: a recovered human gate files the
+        same review_due the runner would have, fired at its stamp."""
+        stamp = '2026-10-05T00:00:00+00:00'
+        task = _human_gate_task()
+        task['metadata']['gate_escalated_at'] = stamp
+        completion_gate = _completion_gate()
+        h = _make_recon_harness()
+        h.event_store = MagicMock()
+        h.scheduler = _chain_scheduler(task, {'41': TaskFound(completion_gate)})
+        queue = EscalationQueue(tmp_path)
+        h._escalation_queue = queue
+
+        await h._recover_stranded_deterministic_gate('42', task, task['metadata'])
+
+        pending = queue.get_by_task('42', status='pending')
+        assert len(pending) == 1
+        esc = pending[0]
+        assert esc.category == 'review_due'
+        assert esc.level == 2
+        assert esc.review_due is not None
+        assert esc.review_due['verdict'] == completion_gate['metadata']['predicate_verdict']
+        assert esc.review_due['launched_from'] == esc.id
+        assert esc.review_due['fired_at'] == stamp
+        assert h.event_store.emit.call_args.kwargs['data']['category'] == 'review_due'
+        h.scheduler.set_task_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_recovered_human_gate_matches_the_runner_filing_apart_from_ids(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator.deterministic_runner import DeterministicRunner
+
+        reads = {'41': TaskFound(_completion_gate())}
+        task = _human_gate_task()
+        queue_a = EscalationQueue(tmp_path / 'a')
+        scheduler = _chain_scheduler(task, reads)
+        runner = DeterministicRunner(
+            scheduler=scheduler, escalation_queue=queue_a, clock=lambda: FIXED_NOW,
+        )
+        await runner.run(_make_assignment(task))
+        stamped = [
+            call.args[1]['gate_escalated_at']
+            for call in scheduler.update_task.await_args_list
+            if 'gate_escalated_at' in call.args[1]
+        ]
+        assert len(stamped) == 1
+
+        stranded = _human_gate_task()
+        stranded['metadata']['gate_escalated_at'] = stamped[0]
+        h = _make_recon_harness()
+        h.event_store = MagicMock()
+        h.scheduler = _chain_scheduler(stranded, reads)
+        queue_b = EscalationQueue(tmp_path / 'b')
+        h._escalation_queue = queue_b
+        await h._recover_stranded_deterministic_gate('42', stranded, stranded['metadata'])
+
+        def without_ids(esc: Escalation) -> dict:
+            record = esc.to_dict()
+            for key in ('id', 'timestamp', 'filing_claimant_run_id'):
+                record.pop(key)
+            assert record['review_due']['launched_from'] == esc.id
+            record['review_due'] = {**record['review_due'], 'launched_from': '<own id>'}
+            return record
+
+        (filed,) = queue_a.get_by_task('42', status='pending')
+        (recovered,) = queue_b.get_by_task('42', status='pending')
+        assert filed.category == 'review_due'
+        assert without_ids(recovered) == without_ids(filed)
 
 
 # ---------------------------------------------------------------------------
@@ -1163,7 +1263,7 @@ class TestRunDeterministicReconSweep:
             category='milestone_gate', summary='Human gate 5330', level=2,
         )
         queue.submit(existing)
-        queue.resolve(existing.id, 'human approved the gate', resolved_by='human')
+        queue.resolve(existing.id, 'human approved the gate', resolved_by='human', resolution_class='actionable')
         # Sanity: nothing pending, but the archive holds the resolved record.
         assert queue.get_by_task(tid, status='pending') == []
         assert len(queue.get_by_task(tid, agent_role='orchestrator-deterministic')) == 1
@@ -1857,7 +1957,7 @@ def _streak_recon_harness(tmp_path: Path) -> tuple[Harness, _FakeClock]:
     # Sources B and C are orthogonal to the release half; keep them inert so a
     # test failure here can only mean the release misbehaved.
     h.scheduler.get_task = AsyncMock(return_value=None)
-    h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    h.config.escalation_revalidation_enabled = False
     h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
     return h, clock
 
@@ -2471,7 +2571,7 @@ class TestRecoveredThisPassBookkeepingIsPreserved:
         h._escalation_queue.get_pending = MagicMock(return_value=list(rows))  # type: ignore[union-attr]
         spy = AsyncMock(return_value=None)
         h._revalidate_open_deterministic_escalation = spy  # type: ignore[method-assign]
-        h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        h.config.escalation_revalidation_enabled = False
         return spy
 
     async def test_a_dedup_skipped_task_is_still_revalidated_by_source_b(

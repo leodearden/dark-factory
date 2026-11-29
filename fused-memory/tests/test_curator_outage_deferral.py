@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _curator_helpers import (
     agent_result,
-    empty_corpus,
     escalator_double,
     make_config,
     pool_with_ids,
@@ -52,6 +51,13 @@ def _max_turns() -> AgentResult:
     )
 
 
+def _failed_call(*, output: str) -> AgentResult:
+    return AgentResult(
+        success=False, output=output, subtype='',
+        timed_out=False, turns=1, cost_usd=0.01, duration_ms=2_000,
+    )
+
+
 def _combine_into_42() -> AgentResult:
     return agent_result({
         'action': 'combine',
@@ -64,10 +70,10 @@ def _combine_into_42() -> AgentResult:
 async def _curate(
     curator: TaskCurator, bundle: PreparedCandidate, project_id: str = 'p',
 ) -> CuratorDecision:
-    return await asyncio.wait_for(
-        curator.curate(bundle.candidate, project_id, '/x', prepared=bundle),
-        DEADLINE_SECS,
+    [decision] = await asyncio.wait_for(
+        curator.curate_prepared([bundle], project_id, '/x'), DEADLINE_SECS,
     )
+    return decision
 
 
 async def _curate_unprepared(curator: TaskCurator, bundle: PreparedCandidate) -> CuratorDecision:
@@ -97,6 +103,9 @@ class TestCurateDefersOnCuratorOutage:
 
         assert first.action == 'defer'
         assert first.defer_reason is DeferReason.CORPUS_FAILED
+        assert first.defer_error is not None
+        assert 'RuntimeError' in first.defer_error
+        assert 'qdrant down' in first.defer_error
         escalator.report_failure.assert_not_awaited()
         assert (second.action, second.target_id) == ('combine', '42')
         invoke.assert_awaited_once()
@@ -112,8 +121,36 @@ class TestCurateDefersOnCuratorOutage:
 
         assert first.action == 'defer'
         assert first.defer_reason is DeferReason.LLM_FAILED
+        assert first.defer_error is not None
+        assert first.defer_error.startswith('CuratorFailureError')
+        assert "subtype='error_max_turns'" in first.defer_error
+        assert "output='partial'" in first.defer_error
         assert escalator.report_failure.await_args_list[0].kwargs['zero_output_timeout'] is False
         assert invoke.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_failure_with_no_subtype_keeps_the_head_of_its_output(self):
+        overloaded = _failed_call(output='API Error: 529 {"type":"overloaded_error"}')
+        curator = _curator(AsyncMock(return_value=overloaded), escalator_double())
+
+        decision = await _curate(curator, prepared('T'))
+
+        assert decision.defer_reason is DeferReason.LLM_FAILED
+        assert decision.defer_error == (
+            'CuratorFailureError: subtype=None timed_out=False '
+            """output='API Error: 529 {"type":"overloaded_error"}'"""
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_key_straddling_the_output_head_is_masked_in_the_deferral_error(self):
+        leaky = _failed_call(output='x' * 190 + ' sk-ant-api03-SECRETSECRETSECRET')
+        curator = _curator(AsyncMock(return_value=leaky), escalator_double())
+
+        decision = await _curate(curator, prepared('T'))
+
+        assert decision.defer_error is not None
+        assert 'output=' in decision.defer_error
+        assert 'sk-ant' not in decision.defer_error
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -129,8 +166,21 @@ class TestCurateDefersOnCuratorOutage:
 
         assert decision.action == 'defer'
         assert decision.defer_reason is DeferReason.LLM_FAILED
+        assert type(error).__name__ in (decision.defer_error or '')
         escalator.report_failure.assert_awaited_once()
         assert 'unexpected-exception' in escalator.report_failure.await_args.kwargs['subtype']
+
+    @pytest.mark.asyncio
+    async def test_a_key_straddling_the_summary_cut_is_masked_in_the_deferral_error(self):
+        straddling = RuntimeError('x' * 110 + ' sk-ant-api03-SECRETSECRETSECRET')
+        curator = _curator(AsyncMock(side_effect=straddling), escalator_double())
+
+        decision = await _curate(curator, prepared('T'))
+
+        assert decision.defer_reason is DeferReason.LLM_FAILED
+        assert decision.defer_error is not None
+        assert decision.defer_error.startswith('RuntimeError: ')
+        assert 'sk-ant' not in decision.defer_error
 
     @pytest.mark.asyncio
     async def test_an_open_breaker_defers_without_calling_the_llm(self):
@@ -142,6 +192,7 @@ class TestCurateDefersOnCuratorOutage:
 
         assert decision.action == 'defer'
         assert decision.defer_reason is DeferReason.ZERO_OUTPUT_BREAKER_OPEN
+        assert decision.defer_error is None
         assert decision.degraded_by_zot is False
         invoke.assert_awaited_once()
 
@@ -195,12 +246,23 @@ class TestCurateDefersOnCuratorOutage:
         escalator.report_consecutive_degraded.assert_awaited_once()
         assert escalator.report_consecutive_degraded.await_args.kwargs['streak'] == 5
 
+    @pytest.mark.asyncio
+    async def test_a_raising_dispatch_defers_curator_raised_with_its_error(self):
+        escalator = escalator_double()
+        escalator.report_failure = AsyncMock(side_effect=RuntimeError('escalation queue corrupt'))
+        curator = _curator(AsyncMock(return_value=_max_turns()), escalator)
+
+        decision = await _curate(curator, prepared('T'))
+
+        assert decision.defer_reason is DeferReason.CURATOR_RAISED
+        assert decision.defer_error == 'RuntimeError: escalation queue corrupt'
+
 
 async def _curate_batch(
     curator: TaskCurator, bundles: list[PreparedCandidate], project_id: str = 'p',
 ) -> list[CuratorDecision]:
     return await asyncio.wait_for(
-        curator.curate_batch_prepared(bundles, project_id, '/x'), DEADLINE_SECS,
+        curator.curate_prepared(bundles, project_id, '/x'), DEADLINE_SECS,
     )
 
 
@@ -278,10 +340,11 @@ class TestBatchDefersOnCuratorOutage:
         invoke = AsyncMock(side_effect=[batch_failed, _max_turns(), _max_turns()])
         curator = _curator(invoke, escalator_double())
 
-        with patch.object(curator, '_build_corpus', side_effect=empty_corpus):
-            decisions = await _curate_batch(curator, [prepared('Alpha'), prepared('Beta')])
+        decisions = await _curate_batch(curator, [prepared('Alpha'), prepared('Beta')])
 
         assert [(d.action, d.defer_reason) for d in decisions] == [
             ('defer', DeferReason.LLM_FAILED), ('defer', DeferReason.LLM_FAILED),
         ]
-        assert invoke.await_count == 3
+        assert [call.kwargs['role'] for call in invoke.await_args_list] == [
+            'task_curator_batch', 'task_curator', 'task_curator',
+        ]

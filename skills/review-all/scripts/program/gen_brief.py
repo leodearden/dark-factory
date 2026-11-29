@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Write one /review-all PRD seat's or session's brief into the run home, built from the run's state alone.
 
-The only writer of the home's ``briefs/``. It reads the home under program.json's
+The only writer of the home's ``briefs/`` and of each sitting round's writer-seat
+briefs (``state.SittingFiles.brief``). It reads the home under program.json's
 lock and regenerates the whole brief on every call, so a brief never rests on
 saved arguments (``plans/review-all-program-tooling-prd.md`` decision 13). It
 prints only paths: the lead never reads a brief (``SKILL.md`` §Lead context budget).
@@ -9,33 +10,33 @@ prints only paths: the lead never reads a brief (``SKILL.md`` §Lead context bud
 from __future__ import annotations
 
 import argparse
-import contextlib
 import enum
 import json
-import os
 import shlex
 import sys
-import tempfile
 import types
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import atomic_write
 import program_doc
 import program_facts
 import questions
 import return_contract
 import run_cli
 import sessions
+import sitting_sections
 import state
+import triage
 from brief_sections import Section
 
 sys.path.insert(0, str(state.CHECKOUT_ROOT / 'orchestrator' / 'src'))
 
-from orchestrator import session_registry
+from orchestrator import session_records
 
 
 class Exit(enum.IntEnum):
@@ -172,14 +173,11 @@ def _run_record(program: state.Program) -> RunRecord:
 
 
 @dataclass(frozen=True)
-class _Seat:
-    """What a brief is built from: the home read, the stream it briefs, and the session that will read it."""
+class _Briefed:
+    """What every brief is built from: the home read and the stream it briefs."""
 
     home: program_facts.HomeRead
     stream: str
-    pass_: state.Pass
-    item: str | None
-    session: state.Session
 
     @property
     def run(self) -> run_cli.Run:
@@ -188,6 +186,15 @@ class _Seat:
     @property
     def view(self) -> state.StreamView:
         return self.run.views[self.stream]
+
+
+@dataclass(frozen=True)
+class _Seat(_Briefed):
+    """A PRD seat's brief: the pass it runs, the item an investigate pass probes, and its session."""
+
+    pass_: state.Pass
+    item: str | None
+    session: state.Session
 
     @property
     def spawned(self) -> bool:
@@ -205,12 +212,12 @@ class _Built:
     store_read: str | None = None
 
 
-def _prd_path(seat: _Seat) -> str:
+def _prd_path(seat: _Briefed) -> str:
     """The stream's recorded PRD path; a placeholder under plans_dir until its author return is applied."""
     return seat.view.prd_path or f'{seat.run.program.plans_dir}/<your PRD file name>'
 
 
-def _other_stream(seat: _Seat) -> str:
+def _other_stream(seat: _Briefed) -> str:
     return next((s for s in seat.run.program.stream_ids if s != seat.stream), seat.stream)
 
 
@@ -226,7 +233,7 @@ def _return_section(seat: _Seat, identity: return_contract.ExampleIdentity) -> t
     return Section.RETURN, return_contract.section_lines(seat.run.home, identity)
 
 
-def _stream_section(seat: _Seat) -> tuple[Section, list[str]]:
+def _stream_section(seat: _Briefed) -> tuple[Section, list[str]]:
     cells = program_doc.stream_cells(seat.run, seat.stream)
     return Section.STREAM, [
         f'{seat.stream} after the ledger\'s amendments, as the program doc\'s Streams table shows it:',
@@ -245,7 +252,7 @@ def _binds(ruling: Mapping[str, Any], view: state.StreamView) -> bool:
             or view.id in answered)
 
 
-def _rulings_section(seat: _Seat) -> tuple[Section, list[str]]:
+def _rulings_section(seat: _Briefed) -> tuple[Section, list[str]]:
     binding = [
         program_doc.decision_line(current)
         for current in program_facts.current_rulings(seat.home.rulings)
@@ -307,7 +314,7 @@ def _finding_lines(key: str, finding: Finding | None) -> list[str]:
     ]
 
 
-def _findings_section(seat: _Seat, record: RunRecord) -> tuple[Section, list[str]]:
+def _findings_section(seat: _Briefed, record: RunRecord) -> tuple[Section, list[str]]:
     return Section.FINDINGS, [
         f'Measured at `{seat.run.program.as_of_sha}`. Re-measure any count a leaf\'s done-criteria '
         'rest on before you cite it.',
@@ -322,10 +329,10 @@ def _sitting_section(seat: _Seat) -> tuple[Section, list[str]]:
     return Section.SITTING, [
         '- Every design-level question becomes an `open_questions` entry with `options` and a '
         '`recommendation`, for the author-pass sitting. Never answer one in the seat.',
-        '- Mark `lead_rulable` true only for naming, file placement and seam ids; the human still '
-        'sees those, as one block.',
+        '- Mark `lead_rulable` true only for naming, file placement and seam ids.',
         '- Mark `needs_human` true when the question reverses a ruling, cancels a live branch or '
         'moves a board figure.',
+        '- Both flags feed the triage, which decides who rules each question.',
         f'- Write the PRD, its capability manifest and its sidecar as `{draft.source}`, and report '
         f'each as `{reported}`.',
         f'- The procedure is {LAUNCHING}.',
@@ -452,12 +459,9 @@ def _pending_item(seat: _Seat) -> questions.RecordedQuestion:
     return recorded[ref]
 
 
-def _draft_path(seat: _Seat) -> str:
+def _draft_path(seat: _Briefed) -> str:
     """Where the stream's draft PRD lives in the home, as ``program_doc.py --sitting`` shows it."""
-    prd_path = seat.view.prd_path
-    if prd_path is None:
-        return f'no PRD is recorded for {seat.stream}'
-    return str(program_doc.draft_copy(seat.run, seat.stream, PurePosixPath(prd_path).name).source)
+    return program_doc.draft_path(seat.run, seat.stream)
 
 
 def _investigate_section(seat: _Seat) -> tuple[Section, list[str]]:
@@ -494,23 +498,23 @@ _BUILDERS: Mapping[state.Pass, Callable[[_Seat], _Built]] = types.MappingProxyTy
 })
 
 
-def _code_spans(outcomes: Sequence[session_registry.ResultOutcome]) -> str:
+def _code_spans(outcomes: Sequence[session_records.ResultOutcome]) -> str:
     return ', '.join(f'`{outcome}`' for outcome in outcomes)
 
 
 def _spawn_section(seat: _Seat) -> tuple[Section, list[str]]:
-    """What a spawned session owes its record, in session_registry's outcome vocabulary."""
-    result = session_registry.RESULT_FILENAME
-    terminal = [o for o in session_registry.RESULT_OUTCOMES if o in session_registry.TERMINAL_RESULT_OUTCOMES]
+    """What a spawned session owes its record, in session_records's outcome vocabulary."""
+    result = session_records.RESULT_FILENAME
+    terminal = [o for o in session_records.RESULT_OUTCOMES if o in session_records.TERMINAL_RESULT_OUTCOMES]
     inbox = seat.run.home.inbox_file(seat.stream, seat.pass_, seat.item)
     return Section.SPAWN, [
         f'- The inbox file `{inbox}` is your return. `{result}` names that path and carries no '
         'copy of it.',
         f'- After each pass, checkpoint `{result}` with outcome '
-        f'`{session_registry.ResultOutcome.IN_PROGRESS}`; its final write carries a terminal '
+        f'`{session_records.ResultOutcome.IN_PROGRESS}`; its final write carries a terminal '
         f'outcome: {_code_spans(terminal)}.',
         f'- On a context or usage limit, write HANDOFF.md beside `{result}` and end with outcome '
-        f'`{session_registry.ResultOutcome.HANDED_OFF}`.',
+        f'`{session_records.ResultOutcome.HANDED_OFF}`.',
         '- Run /reflect before you end.',
         '- End as the launch trailer says.',
     ]
@@ -522,14 +526,17 @@ def _spawn_command(project_root: str, title: str, brief: Path) -> str:
     return f'{SELF_EXIT_ENV}=1 ' + shlex.join(argv)
 
 
-def _title(seat: _Seat) -> str:
+def _title(seat: _Briefed, kind: str) -> str:
     program = seat.run.program
-    item = '' if seat.item is None else f' {seat.item}'
-    return f'# {seat.stream} {seat.pass_}{item} brief — {program.run_id} at {program.as_of_sha}'
+    return f'# {seat.stream} {kind} brief — {program.run_id} at {program.as_of_sha}'
 
 
-def _text(seat: _Seat, sections: _Sections) -> str:
-    lines = [_title(seat), '']
+def _seat_kind(seat: _Seat) -> str:
+    return f'{seat.pass_}' + ('' if seat.item is None else f' {seat.item}')
+
+
+def _text(title: str, sections: _Sections) -> str:
+    lines = [title, '']
     for heading, body in sections:
         lines += [f'## {heading}', '', *body, '']
     return '\n'.join(lines)
@@ -538,7 +545,7 @@ def _text(seat: _Seat, sections: _Sections) -> str:
 def _seat(args: argparse.Namespace) -> _Seat:
     home = program_facts.read_home(args.run)
     stream = home.run.program.stream(args.stream).id
-    pass_ = state.Pass(args.pass_)
+    pass_ = state.Pass(args.kind)
     if args.spawn is None:
         session = state.Session(state.SessionKind.AGENT, SEAT_TITLE)
     else:
@@ -553,32 +560,16 @@ def _spawned_session(seat: _Seat) -> sessions.SpawnedSession:
     )
 
 
-@contextlib.contextmanager
-def _replacing(path: Path, text: str) -> Iterator[None]:
-    """*text* staged beside *path*, which it replaces when the block completes; a block that raises
-    leaves *path* as it was."""
-    path.parent.mkdir(exist_ok=True)
-    handle, staged = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
-    try:
-        with os.fdopen(handle, 'w', encoding='utf-8') as out:
-            out.write(text)
-        os.chmod(staged, 0o644)
-        yield
-        os.replace(staged, path)
-    except BaseException:
-        Path(staged).unlink(missing_ok=True)
-        raise
-
-
-def _write(args: argparse.Namespace) -> Exit:
+def _write_seat(args: argparse.Namespace) -> Exit:
     seat = _seat(args)
     built = _BUILDERS[seat.pass_](seat)
     sections = [*built.sections, *([_spawn_section(seat)] if seat.spawned else [])]
-    text = _text(seat, sections)
+    text = _text(_title(seat, _seat_kind(seat)), sections)
     spawned = _spawned_session(seat) if seat.spawned else None
     home = seat.run.home
     path = home.brief_file(seat.stream, seat.pass_, seat.item)
-    with _replacing(path, text):
+    path.parent.mkdir(exist_ok=True)
+    with atomic_write.replacing(path, text.encode('utf-8')):
         if spawned is not None:
             sessions.add(home, spawned)
     print(f'wrote {path}')
@@ -590,6 +581,133 @@ def _write(args: argparse.Namespace) -> Exit:
     return Exit.WRITTEN
 
 
+SITTING = 'sitting'
+"""The brief kind of a sitting round's writer seat. It is no ``state.Pass``: the seat writes a section,
+not a return block, so it has no return keys, session record or inbox file."""
+BRIEF_KINDS = (*map(str, state.Pass), SITTING)
+SITTING_DOC = 'skills/review-all/references/deliberation.md'
+SITTING_CHECK = Path(__file__).resolve().with_name('sitting_check.py')
+
+
+@dataclass(frozen=True)
+class _Sitting(_Briefed):
+    """A writer seat's brief: the round it writes for, and its wave's sitting scope."""
+
+    round_: int
+    scope: triage.SittingScope
+
+    @property
+    def files(self) -> state.SittingFiles:
+        return self.run.home.sitting(self.scope.wave, self.round_)
+
+    @property
+    def asked(self) -> tuple[questions.RecordedQuestion, ...]:
+        return self.scope.human.get(self.stream, ())
+
+
+def _sitting_seat(args: argparse.Namespace) -> _Sitting:
+    home = program_facts.read_home(args.run)
+    stream = home.run.program.stream(args.stream).id
+    wave = state.waves(home.run.views)[stream]
+    seat = _Sitting(home=home, stream=stream, round_=args.round or 1, scope=triage.read_scope(home, wave))
+    if not seat.asked:
+        raise state.StateError(
+            f'{stream} has no pending question for the human in wave {wave}: none is pending, or the '
+            'triage gives each to the lead'
+        )
+    return seat
+
+
+def _check_command(seat: _Sitting) -> str:
+    return shlex.join([
+        str(SITTING_CHECK), '--run', seat.run.program.run_id, '--wave', str(seat.scope.wave),
+        '--round', str(seat.round_), seat.stream,
+    ])
+
+
+def _sitting_write_section(seat: _Sitting) -> tuple[Section, list[str]]:
+    optional = ', '.join(f'`{name}`' for name in sitting_sections.OPTIONAL_QUESTION_FIELDS
+                         if name != sitting_sections.LEAD_CHANGE_FIELD)
+    return Section.SITTING_WRITE, [
+        f'- You are the writer seat for {seat.stream}: turn its questions for the human, below, into '
+        f'one section of the wave {seat.scope.wave} sitting, round {seat.round_}. Read {SITTING_DOC} '
+        '§The sitting document in full first, then §Preparing a sitting step 3.',
+        f'- The plan draft: `{_draft_path(seat)}`.',
+        f'- Write the section as one JSON object to `{seat.files.section(seat.stream)}`, in the shape of '
+        'the template below (`sitting_sections.py` is its home), and write nothing else.',
+        f'- Optional per question, written only when it applies: {optional}. '
+        f'`{sitting_sections.LEAD_CHANGE_FIELD}` is the lead\'s alone.',
+        f'- Check it with `{_check_command(seat)}`, and fix it until it exits 0.',
+        '- Read the code and the task store read-only. Never edit the plan or the program doc, and never '
+        'commit.',
+    ]
+
+
+def _asked_lines(seat: _Sitting, question: questions.RecordedQuestion) -> list[str]:
+    untriaged = question.ref in seat.scope.untriaged
+    return [
+        '', f'### {question.ref}', '',
+        f'- source: {question.source}',
+        f'- needs_human: {str(question.needs_human).lower()}',
+        *(["- untriaged: no triage row classes it, so it is the human's"] if untriaged else []),
+        f'- question: {question.question}',
+        *(f'- option: {option}' for option in question.options),
+        f'- recommendation: {question.recommendation}',
+    ]
+
+
+def _sitting_questions_section(seat: _Sitting) -> tuple[Section, list[str]]:
+    return Section.SITTING_QUESTIONS, [
+        "The return's open questions the triage gives the human, as the ledger records them: the "
+        'source of truth for the ids, the options in order and the recommendation.',
+        *(line for question in seat.asked for line in _asked_lines(seat, question)),
+    ]
+
+
+def _lead_point_lines(row: triage.TriageRow, question: questions.RecordedQuestion) -> list[str]:
+    settled = '' if row.twin is None else f' of {row.twin}'
+    return [f'- {row.ref} ({row.class_}{settled}): {question.question}', f'  - drafted ruling: {row.ruling}']
+
+
+def _sitting_lead_points_section(seat: _Sitting) -> tuple[Section, list[str]]:
+    rows = [row for row in seat.scope.for_lead if row.ref.stream == seat.stream]
+    if not rows:
+        return Section.SITTING_LEAD_POINTS, [f"No pending point of {seat.stream} is the lead's."]
+    recorded = questions.recorded_questions(seat.run.ledger)
+    return Section.SITTING_LEAD_POINTS, [
+        'The lead rules these and the human never sees them. One that changes running behaviour, or '
+        "reads one of the human's rulings by its intent, becomes one `lead_lines` entry under the "
+        'question it belongs to.',
+        '',
+        *(line for row in rows for line in _lead_point_lines(row, recorded[row.ref])),
+    ]
+
+
+def _sitting_template_section(seat: _Sitting) -> tuple[Section, list[str]]:
+    skeleton = sitting_sections.template(seat.stream, seat.asked)
+    return Section.SITTING_TEMPLATE, ['```json', json.dumps(skeleton, indent=2, ensure_ascii=False), '```']
+
+
+def _write_sitting(args: argparse.Namespace) -> Exit:
+    seat = _sitting_seat(args)
+    record = _run_record(seat.run.program)
+    sections = [
+        _sitting_write_section(seat), _stream_section(seat), _rulings_section(seat),
+        _findings_section(seat, record), _sitting_questions_section(seat),
+        _sitting_lead_points_section(seat), _sitting_template_section(seat),
+    ]
+    kind = f'{SITTING} wave {seat.scope.wave} round {seat.round_}'
+    path = seat.files.brief(seat.stream)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write.write(path, _text(_title(seat, kind), sections).encode('utf-8'))
+    print(f'wrote {path}')
+    return Exit.WRITTEN
+
+
+def _write(args: argparse.Namespace) -> Exit:
+    return _write_sitting(args) if args.kind == SITTING else _write_seat(args)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='gen_brief.py', description=(__doc__ or '').partition('\n')[0],
@@ -597,21 +715,34 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument('--run', required=True, help='the run id whose home the brief is built from')
     parser.add_argument('stream', help='the stream the brief is for')
-    parser.add_argument('pass_', metavar='pass', choices=[str(p) for p in state.Pass])
+    parser.add_argument('kind', metavar='kind', choices=BRIEF_KINDS,
+                        help=f'a seat pass, or {SITTING} for a sitting round\'s writer seat')
     parser.add_argument('--item', metavar='Q', help='the recorded question an investigate pass probes')
     parser.add_argument('--spawn', metavar='TITLE',
                         help='record a spawned session under TITLE and print its spawn command')
+    parser.add_argument('--round', type=int, metavar='K',
+                        help=f'the sitting round a {SITTING} brief writes for (default 1)')
     return parser
 
 
+def _sitting_usage_errors(args: argparse.Namespace) -> list[str]:
+    errors = [f'{flag} does not go with a {SITTING} brief: its writer is an agent seat for one stream'
+              for flag, value in (('--item', args.item), ('--spawn', args.spawn)) if value is not None]
+    if args.round is not None and args.round < 1:
+        errors.append(f'--round {args.round} is not a positive integer')
+    return errors
+
+
 def _usage_errors(args: argparse.Namespace) -> list[str]:
-    investigate = args.pass_ == state.Pass.INVESTIGATE
-    errors = []
+    if args.kind == SITTING:
+        return _sitting_usage_errors(args)
+    investigate = args.kind == state.Pass.INVESTIGATE
+    errors = [] if args.round is None else [f'--round goes only with a {SITTING} brief']
     if args.item is not None and not investigate:
         errors.append('--item goes only with the investigate pass')
     if investigate and args.item is None:
         errors.append('the investigate pass needs --item')
-    if args.spawn is not None and args.pass_ == state.Pass.DECOMPOSE:
+    if args.spawn is not None and args.kind == state.Pass.DECOMPOSE:
         errors.append(f'--spawn goes only with author or investigate: a decompose runs as an agent '
                       f'seat ({LAUNCHING})')
     return errors

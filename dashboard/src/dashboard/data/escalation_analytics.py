@@ -20,77 +20,43 @@ import logging
 import sqlite3
 from bisect import bisect_left
 from collections.abc import Mapping
-from datetime import date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import yaml
-from escalation.classify import classify_resolver_tier, effective_benign
+from escalation.classify import effective_benign, resolver_tier
 from escalation.models import RESOLUTION_CLASSES, Escalation
 
 from dashboard.data.datum import Datum
 from dashboard.data.escalation_corpus import EscalationCorpus, views_over
+from dashboard.data.quality_markers import MarkerKind, load_curated_markers
 from dashboard.data.stats_utils import percentile
 from dashboard.data.utils import parse_utc
 
 logger = logging.getLogger(__name__)
 
-# Module-relative default: dashboard/regime-markers.yaml (the top-level
-# `dashboard/` package dir — three levels up from
-# dashboard/src/dashboard/data/escalation_analytics.py).
-_DEFAULT_REGIME_MARKERS_PATH = Path(__file__).resolve().parents[3] / 'regime-markers.yaml'
-
 
 def load_regime_markers(path: Path | None = None) -> tuple[list[dict], int]:
-    """Load hand-curated regime markers from a committed YAML file.
+    """The curated regime markers as ``{date, label, tasks}``, and the file's rejected-entry count.
 
-    Args:
-        path: Path to the YAML file. Defaults to the committed
-            ``dashboard/regime-markers.yaml``.
-
-    Returns:
-        ``(markers, parse_failures_delta)``. Never raises:
-
-        - Missing file -> ``([], 0)`` (absent is not a failure).
-        - Unparseable YAML or a non-list top level -> ``([], 1)`` + WARNING
-          (row 9 substrate: the endpoint must never 500 on a broken markers
-          file — it degrades to an empty list and counts the failure).
-
-        Each returned marker is normalized to ``{date, label, tasks}``
-        (``tasks`` defaults to ``[]``). ``date`` is coerced to ``str`` when
-        YAML parses an unquoted ``YYYY-MM-DD`` scalar as a ``datetime.date``
-        object — otherwise the payload would fail JSON serialization at the
-        route layer.
+    A delegate of :func:`dashboard.data.quality_markers.load_curated_markers`, the one reader of
+    ``dashboard/regime-markers.yaml`` (``path`` None reads its ``CURATED_MARKERS_PATH``). Only
+    ``kind: regime`` entries are escalation regime markers; the quality markers the same file
+    holds are not. Never raises: a missing file is ``([], 0)``; an unreadable file, or one whose
+    top level is not a list, counts one failure; and each rejected entry counts one while its
+    valid siblings still load (INV-4), so the endpoint degrades instead of answering 500.
+    ``date`` is the marker's UTC day as ``YYYY-MM-DD`` text.
     """
-    p = path if path is not None else _DEFAULT_REGIME_MARKERS_PATH
-    if not p.exists():
-        return [], 0
-
-    try:
-        with p.open() as f:
-            data = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError) as exc:
-        logger.warning('load_regime_markers: failed to read/parse %s: %s', p, exc)
-        return [], 1
-
-    if not isinstance(data, list):
-        logger.warning(
-            'load_regime_markers: %s top level is not a list (got %s)',
-            p, type(data).__name__,
-        )
-        return [], 1
-
-    markers: list[dict] = []
-    for item in data:
-        if not isinstance(item, dict):
-            logger.warning('load_regime_markers: skipping non-mapping entry in %s: %r', p, item)
-            continue
-        raw_date = item.get('date')
-        markers.append({
-            'date': raw_date.isoformat() if isinstance(raw_date, date) else raw_date,
-            'label': item.get('label'),
-            'tasks': item.get('tasks') or [],
-        })
-    return markers, 0
+    curated = load_curated_markers(path)
+    markers = [
+        {
+            'date': marker.at.astimezone(UTC).date().isoformat(),
+            'label': marker.label,
+            'tasks': list(marker.tasks),
+        }
+        for marker in curated.markers
+        if marker.kind is MarkerKind.REGIME
+    ]
+    return markers, curated.parse_failures
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +396,7 @@ def _lifespan_block(
     - ``samples``: one ``[date, tier, level, secs]`` row per terminal-with-
       valid-times record, ``date`` = ``date(resolved_at)`` (matches
       ``flow_daily``'s key so the two reconcile — row 11) and ``tier`` =
-      :func:`~escalation.classify.classify_resolver_tier` of ``resolved_by``.
+      :func:`~escalation.classify.resolver_tier` of the record.
     - ``open_items``: one ``{id, task_id, level, age_secs, breach_6h}`` per
       pending record, ``age_secs`` = ``now - timestamp``,
       ``breach_6h`` = ``age_secs > 6h``, plus ``pins_recovery`` /
@@ -524,7 +490,7 @@ def _lifespan_block(
             continue
 
         secs = (resolved_at - filed_at).total_seconds()
-        tier = classify_resolver_tier(esc.resolved_by)
+        tier = resolver_tier(esc)
         secs_by_level.setdefault(esc.level, []).append(secs)
         samples.append([resolved_at.date().isoformat(), tier, esc.level, secs])
 
@@ -594,7 +560,7 @@ def _workflow_block(records: list[Escalation], runs_db: Path) -> dict:
 
     - ``tier_weekly``: ISO-week (``YYYY-Www``) -> ``{tier: count}``, over
       terminal records with a parseable ``resolved_at``
-      (:func:`~escalation.classify.classify_resolver_tier` of ``resolved_by``).
+      (:func:`~escalation.classify.resolver_tier` of the record).
     - ``action_mix``: ``resolution_action`` counts over EVERY terminal record
       — the population ``origin`` classifies — ``None`` -> ``'unspecified'``
       (visible adoption gap — INV-4).
@@ -638,7 +604,7 @@ def _workflow_block(records: list[Escalation], runs_db: Path) -> dict:
             )
             continue
 
-        tier = classify_resolver_tier(esc.resolved_by)
+        tier = resolver_tier(esc)
         iso = resolved_at.isocalendar()
         week_key = f'{iso.year}-W{iso.week:02d}'
         week_bucket = tier_weekly.setdefault(week_key, {})

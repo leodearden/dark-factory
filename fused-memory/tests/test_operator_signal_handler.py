@@ -9,13 +9,19 @@ flag set by the SIGTERM/SIGINT handler.
 import asyncio
 import os
 import signal
+import socket
+import subprocess
 import sys
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from starlette.applications import Starlette
 
 import fused_memory.server.main as main_mod
+from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
 from fused_memory.server.main import _install_operator_stop_handler, _make_operator_stop_callback
 
 
@@ -146,6 +152,119 @@ class TestInstallOperatorStopHandlerIntegration:
         assert main_mod._operator_stop_received is True
         assert cb_invoked == [True]
 
+    def test_two_sigterms_within_milliseconds_do_not_force_exit(self):
+        s1 = SimpleNamespace(should_exit=False, force_exit=False)
+        s2 = SimpleNamespace(should_exit=False, force_exit=False)
+        stop = _make_operator_stop_callback(s1, s2)
+        invocations = []
+
+        async def _run() -> None:
+            second_received = asyncio.Event()
+
+            def _counting_stop() -> None:
+                stop()
+                invocations.append(True)
+                if len(invocations) == 2:
+                    second_received.set()
+
+            _install_operator_stop_handler(_counting_stop)
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGTERM)
+            # noqa: wall-clock-deadline — hang guard on self-delivered signals  # debt: ticket tkt_0RWXHMRTEJ3RQZ46X2R1VMP7HS
+            await asyncio.wait_for(second_received.wait(), timeout=2.0)
+
+        with asyncio.Runner() as runner:
+            runner.run(_run())
+
+        assert main_mod._operator_stop_received is True
+        assert s1.should_exit is True
+        assert s2.should_exit is True
+        assert s1.force_exit is False
+        assert s2.force_exit is False
+
+
+@pytest.mark.skipif(
+    sys.platform == 'win32',
+    reason='os.kill SIGTERM semantics differ on Windows',
+)
+class TestOneStopSignalStopsBothServersCleanly:
+    """Task 10067: one SIGTERM to a process serving two uvicorn servers is delivered
+    to the operator-stop handler once, and each server's shutdown is logged once,
+    through main.py's own logging. The real signal goes to a child process, never to
+    the pytest worker; the driver serves and tears down through run_server's own
+    _serve_primary_and_recon.
+    """
+
+    _DRIVER = Path(__file__).with_name('_two_server_operator_stop.py')
+
+    def test_one_sigterm_one_delivery_and_two_logged_shutdowns(self, tmp_path):
+        child = subprocess.run(
+            [sys.executable, '-I', str(self._DRIVER)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        lines = child.stderr.splitlines()
+
+        assert child.returncode == 0, child.stderr
+        assert sum('Received SIGTERM — initiating operator shutdown' in line for line in lines) == 1, child.stderr
+        assert not [
+            line for line in lines if 'Repeat stop signal' in line or 'Second stop signal' in line
+        ], child.stderr
+        for shutdown_line in ('Shutting down', 'Application shutdown complete.'):
+            assert sum(line.endswith(f' - uvicorn.error - INFO - {shutdown_line}') for line in lines) == 2, (
+                child.stderr
+            )
+
+
+class _ScriptedServer(EmbeddedUvicornServer):
+    """A server whose serve() runs *serve_behaviour* instead of uvicorn, and which counts its shutdown() calls."""
+
+    def __init__(self, serve_behaviour: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(embedded_uvicorn_config(Starlette()))
+        self._serve_behaviour = serve_behaviour
+        self.shutdown_calls = 0
+
+    async def serve(self, sockets: list[socket.socket] | None = None) -> None:
+        await self._serve_behaviour()
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        self.shutdown_calls += 1
+
+
+async def _returns() -> None:
+    return None
+
+
+async def _serves_until_cancelled() -> None:
+    await asyncio.get_running_loop().create_future()
+
+
+async def _fails_to_bind() -> None:
+    raise OSError('address already in use')
+
+
+class TestServePrimaryAndRecon:
+    """main.py::_serve_primary_and_recon shuts down only a server whose serve() did not return (task 10067)."""
+
+    @pytest.mark.asyncio
+    async def test_a_server_whose_serve_returned_is_not_shut_down_again(self):
+        primary, recon = _ScriptedServer(_returns), _ScriptedServer(_returns)
+
+        await main_mod._serve_primary_and_recon(primary, recon, primary_sockets=None)
+
+        assert (primary.shutdown_calls, recon.shutdown_calls) == (0, 0)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_serve_cancels_the_other_and_both_are_shut_down(self):
+        primary, recon = _ScriptedServer(_fails_to_bind), _ScriptedServer(_serves_until_cancelled)
+
+        with pytest.raises(OSError, match='address already in use'):
+            await main_mod._serve_primary_and_recon(primary, recon, primary_sockets=None)
+
+        assert (primary.shutdown_calls, recon.shutdown_calls) == (1, 1)
+        assert primary.should_exit and recon.should_exit
+
 
 class TestMainExitCode:
     """main() must exit 0 when the operator-stop flag is set, exit 1 otherwise.
@@ -220,30 +339,117 @@ class TestMainExitCode:
         mock_exit.assert_called_once_with(1)
 
 
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 class TestOperatorStopCallbackForceExit:
-    """Survey finding D1 (second gap): the operator-stop callback must escalate
-    on a second signal.  uvicorn's own default signal handler supports a
-    graceful-then-forced escape hatch (1st SIGINT/SIGTERM graceful, 2nd forces
-    exit), but that handler is neutered here (install_signal_handlers = lambda:
-    None) so our own callback must reproduce the escalation — otherwise an
-    operator has no way to force-exit a wedged shutdown.
+    """The first stop signal drains; a repeat inside the window is the same stop
+    delivered twice (task 9493); a later second signal still forces exit, which
+    is uvicorn's deliberate-second-Ctrl-C escape hatch, lost otherwise because
+    EmbeddedUvicornServer disables uvicorn's signal capture.
+
+    The policy tests pass an explicit window, so they pin the behaviour rather
+    than the production value; the ``default`` tests pin that value.
     """
+
+    _WINDOW = 1.0
 
     def _make_fake_server(self) -> SimpleNamespace:
         return SimpleNamespace(should_exit=False, force_exit=False)
 
+    def _stop_callback(self, *servers: SimpleNamespace, clock: _FakeClock):
+        return _make_operator_stop_callback(
+            *servers, clock=clock, repeat_window_secs=self._WINDOW,
+        )
+
+    def _signal_at(self, clock: _FakeClock, cb, *times: float) -> None:
+        for t in times:
+            clock.now = t
+            cb()
+
     def test_first_call_sets_should_exit_but_not_force_exit(self):
         s1, s2 = self._make_fake_server(), self._make_fake_server()
-        cb = _make_operator_stop_callback(s1, s2)
+        clock = _FakeClock()
+        cb = self._stop_callback(s1, s2, clock=clock)
 
-        cb()
+        self._signal_at(clock, cb, 0.0)
 
         assert s1.should_exit is True
         assert s2.should_exit is True
         assert s1.force_exit is False
         assert s2.force_exit is False
 
-    def test_second_call_also_sets_force_exit(self):
+    @pytest.mark.parametrize('repeat_at', [0.005, 0.999])
+    def test_repeat_inside_the_window_still_drains(self, repeat_at):
+        s1, s2 = self._make_fake_server(), self._make_fake_server()
+        clock = _FakeClock()
+        cb = self._stop_callback(s1, s2, clock=clock)
+
+        self._signal_at(clock, cb, 0.0, repeat_at)
+
+        assert s1.should_exit is True
+        assert s2.should_exit is True
+        assert s1.force_exit is False
+        assert s2.force_exit is False
+
+    def test_later_second_signal_forces_exit(self):
+        s1, s2 = self._make_fake_server(), self._make_fake_server()
+        clock = _FakeClock()
+        cb = self._stop_callback(s1, s2, clock=clock)
+
+        self._signal_at(clock, cb, 0.0, 1.5)
+
+        assert s1.should_exit is True
+        assert s2.should_exit is True
+        assert s1.force_exit is True
+        assert s2.force_exit is True
+
+    def test_window_is_measured_from_the_first_signal(self):
+        """Repeats must not postpone force-exit indefinitely."""
+        s1, s2 = self._make_fake_server(), self._make_fake_server()
+        clock = _FakeClock()
+        cb = self._stop_callback(s1, s2, clock=clock)
+
+        self._signal_at(clock, cb, 0.0, 0.6)
+        assert s1.force_exit is False
+        assert s2.force_exit is False
+
+        self._signal_at(clock, cb, 1.2)
+        assert s1.force_exit is True
+        assert s2.force_exit is True
+
+    def test_signal_after_forcing_keeps_force_exit(self):
+        s1, s2 = self._make_fake_server(), self._make_fake_server()
+        clock = _FakeClock()
+        cb = self._stop_callback(s1, s2, clock=clock)
+
+        self._signal_at(clock, cb, 0.0, 1.5, 2.0)
+
+        assert s1.should_exit is True
+        assert s2.should_exit is True
+        assert s1.force_exit is True
+        assert s2.force_exit is True
+
+    def test_default_window_absorbs_the_latest_measured_repeat(self):
+        """The measurement is in fused-memory/tests/test_server_shutdown.py's
+        module docstring."""
+        s1, s2 = self._make_fake_server(), self._make_fake_server()
+        clock = _FakeClock()
+        cb = _make_operator_stop_callback(s1, s2, clock=clock)
+
+        self._signal_at(clock, cb, 0.0, 1.542)
+
+        assert s1.should_exit is True
+        assert s2.should_exit is True
+        assert s1.force_exit is False
+        assert s2.force_exit is False
+
+    def test_default_clock_and_window_do_not_force_on_back_to_back_calls(self):
         s1, s2 = self._make_fake_server(), self._make_fake_server()
         cb = _make_operator_stop_callback(s1, s2)
 
@@ -252,19 +458,5 @@ class TestOperatorStopCallbackForceExit:
 
         assert s1.should_exit is True
         assert s2.should_exit is True
-        assert s1.force_exit is True
-        assert s2.force_exit is True
-
-    def test_third_call_force_exit_remains_true(self):
-        """Idempotent: a 3rd+ signal must not error and must leave force_exit set."""
-        s1, s2 = self._make_fake_server(), self._make_fake_server()
-        cb = _make_operator_stop_callback(s1, s2)
-
-        cb()
-        cb()
-        cb()
-
-        assert s1.should_exit is True
-        assert s2.should_exit is True
-        assert s1.force_exit is True
-        assert s2.force_exit is True
+        assert s1.force_exit is False
+        assert s2.force_exit is False

@@ -6,6 +6,7 @@ const { OrchTab, PerfTab, MemoryTab, ReconTab, MergeTab, CostsTab, BurnTab, Esca
 const { TasksTab } = window.DF_TASKS;
 const { CuratorTab } = window.DF_CURATOR;
 const { SchedulerTab } = window.DF_SCHEDULER;
+const { QualityTab } = window.DF_QUALITY;
 const { staleNoticesForTab, loadingNoticeForTab } = window.DF_ENDPOINT_STALENESS;
 const { TAB_ENDPOINTS: TAB_POLL_PATHS } = window.DF_POLL_SCOPE;
 const { scopePollingToTab } = window.DF_DATA_LOADER;
@@ -16,6 +17,7 @@ const { writeQueue } = window.DF_MEMORY_READINGS;
 const { todaySpend, spendText } = window.DF_SPEND_READINGS;
 const { DEFAULT_WINDOW: CHIP_DEFAULT_WINDOW, TAB_WINDOWS: CHIP_TAB_WINDOWS, windowForTab, windowEcho, highlightedWindow, pendingWindow } = window.DF_WINDOW_CHIP;
 const { tabRenderFailureNotice, chromeRenderFailureNotice, pageRenderFailureNotice } = window.DF_RENDER_FAILURE;
+const { createAssetSkewWatcher, pageAssetBuild, assetSkewGuardStorage, assetSkewNotice } = window.DF_ASSET_SKEW;
 const DD = window.DF_DATA;
 
 // Tweaks helpers are attached directly to window
@@ -77,6 +79,15 @@ function ChromeBoundary({ region, testId, className, children }) {
   );
 }
 
+// One per page: from each poll set's receipts it decides whether this page,
+// the server and the disk are one build, and reloads a stale page itself.
+const assetSkewWatcher = createAssetSkewWatcher({
+  pageBuild: pageAssetBuild(document),
+  storage: assetSkewGuardStorage(),
+  now: () => Date.now(),
+  reload: () => window.location.reload(),
+});
+
 function App() {
   const [tab, setTab] = uS('overview');
   // Cross-tab handoff for the memory-eval escalation links. The SPA has no
@@ -104,10 +115,15 @@ function App() {
     document.documentElement.style.setProperty('--pad', tw.density === 'compact' ? '8px' : tw.density === 'roomy' ? '16px' : '12px');
   }, [tw.density]);
 
-  // Re-render when the data loader refreshes window.DF_DATA.
+  // Re-render when the data loader refreshes window.DF_DATA. The skew watcher
+  // observes here, in the handler and never in render, because it may reload.
   const [, setDataTick] = uS(0);
+  const [assetSkew, setAssetSkew] = uS(null);
   uE(() => {
-    const onRefresh = () => setDataTick(n => n + 1);
+    const onRefresh = () => {
+      setAssetSkew(assetSkewWatcher.observe(DD.__receipt));
+      setDataTick(n => n + 1);
+    };
     window.addEventListener('df-data-refresh', onRefresh);
     return () => window.removeEventListener('df-data-refresh', onRefresh);
   }, []);
@@ -151,6 +167,7 @@ function App() {
     { id: 'burn',     label: 'Burndown' },
     { id: 'esc',      label: 'Escalations' },
     { id: 'esc-analytics', label: 'Analytics' },
+    { id: 'quality',  label: 'Quality' },
   ];
   const tabLabel = tabs.find(t => t.id === tab)?.label || 'Overview';
 
@@ -174,9 +191,7 @@ function App() {
     tasks: <DatumReading datum={tasksCensus} format={inFlightCountReading} />,
     // Runs an operator should go and look at: failures, plus any row whose
     // status recon_status.js does not recognise, so vocabulary drift is
-    // visible from the rail and not only from the tab. 'interrupted' is
-    // excluded — this fleet is restarted routinely, so those rows would sit
-    // the badge permanently nonzero on a healthy system. In-flight runs get
+    // visible from the rail and not only from the tab. In-flight runs get
     // their own tile on the tab rather than inflating this number.
     recon: reconAttentionCount(reconRunCounts(DD.RECON_STATE.runs)),
     merge: <DatumReading datum={inQueueOver(DD, null)} />,
@@ -185,7 +200,7 @@ function App() {
 
   // Per-endpoint staleness for the ACTIVE tab (task 4884, #4791).
   //
-  // ONE render site, not thirteen: the tab -> endpoint mapping lives in
+  // ONE render site, not one per tab: the tab -> endpoint mapping lives in
   // poll_scope.js::TAB_ENDPOINTS, so adding a tab is a one-line edit
   // there, and poll_scope.test.mjs fails loudly if a mapped endpoint
   // stops existing or a tab id goes unmapped. The per-tab toolbar config map
@@ -204,6 +219,8 @@ function App() {
   // endpoints answer: the one loading notice names every path with no receipt yet.
   const staleNotices = staleNoticesForTab({ paths: TAB_POLL_PATHS[tab], stale: DD.__stale || {}, now: Date.now() });
   const loadingNotice = loadingNoticeForTab({ paths: TAB_POLL_PATHS[tab], receipt: DD.__receipt || {}, stale: DD.__stale || {} });
+  const skewNotice = assetSkewNotice(assetSkew);
+  const reloadReachesServerBuild = assetSkew?.reloadReachesServerBuild === true;
 
   function renderTab() {
     switch (tab) {
@@ -220,6 +237,7 @@ function App() {
       case 'burn':     return <BurnTab projectFilter={projects} displayWindow={win} />;
       case 'esc':      return <EscalationsTab projectFilter={projects} focus={escFocus} onFocusConsumed={() => setEscFocus(null)} />;
       case 'esc-analytics': return <EscalationAnalyticsTab projectFilter={projects} />;
+      case 'quality':  return <QualityTab />;
       default: return null;
     }
   }
@@ -240,6 +258,7 @@ function App() {
     burn:      { showAgents: false, search: false },
     esc:       { showAgents: false, search: false },
     'esc-analytics': { showAgents: false, search: false },
+    quality:   { showProjects: false, showAgents: false, search: false },
   }[tab] || {};
   const chip = CHIP_TAB_WINDOWS[tab];
   const chipEcho = chip ? windowEcho(DD.__receipt, chip.endpoint) : null;
@@ -294,6 +313,19 @@ function App() {
               unconditional so the last-good payload refreshOne deliberately
               preserved stays on screen — marked as old, not blanked. Only the
               boundary replaces it, when the tab's own render throws. */}
+          {skewNotice && (
+            <div className="col-span-12"
+                 data-testid="asset-skew-banner"
+                 style={noticeBannerStyle('var(--accent)')}>
+              {skewNotice.text}
+              {skewNotice.offersReload && (
+                <button onClick={() => window.location.reload()}
+                  className="multi" style={{ cursor: 'pointer', marginLeft: 8 }}>
+                  reload
+                </button>
+              )}
+            </div>
+          )}
           {staleNotices.map(notice => (
             <div key={notice.path} className="col-span-12"
                  data-testid="endpoint-stale-banner"
@@ -309,7 +341,7 @@ function App() {
             </div>
           )}
           {/* The keyed .body remounts this boundary per tab, so switching tabs retries. */}
-          <RenderFailureBoundary describe={thrown => tabRenderFailureNotice(tabLabel, thrown)}
+          <RenderFailureBoundary describe={thrown => tabRenderFailureNotice(tabLabel, thrown, reloadReachesServerBuild)}
                                  testId="tab-render-failure-banner"
                                  className="col-span-12"
                                  style={noticeBannerStyle('var(--bad)')}>{renderTab()}</RenderFailureBoundary>

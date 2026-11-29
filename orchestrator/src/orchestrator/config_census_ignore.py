@@ -31,7 +31,7 @@ inventing a second taxonomy is deliberate: two near-identical vocabularies for
 
 WHY THE CITATION REGEX DELIBERATELY DIFFERS FROM ``TASK_REF_RE``
 ----------------------------------------------------------------
-``fused_memory.reconciliation.task_filter.TASK_REF_RE`` is deliberately
+``fused_memory.reconciliation.recon_prose_grammar.TASK_REF_RE`` is deliberately
 PERMISSIVE — it matches ``task N``, ``df N`` and ``#N`` alike, because its job
 is to find ANY reference in free prose.  This module's job is the opposite:
 per PTODO §6.4 the canonical form is ``#NNNN`` STRICTLY, and ``task NNNN`` is
@@ -58,6 +58,7 @@ from typing import Any, NamedTuple
 import yaml
 from shared.project_layout import tasks_db
 from shared.task_statuses import TERMINAL
+from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable, connect_ro
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,7 @@ CENSUS_IGNORE_ENTRY_KEYS = frozenset({'path', 'reason'})
 
 # Canonical citation form (PTODO §6.4): a '#' immediately followed by 1-5
 # digits.  Strict BY DESIGN — see the module docstring on why this must not be
-# unified with task_filter.TASK_REF_RE.
+# unified with recon_prose_grammar.TASK_REF_RE.
 _CANONICAL_CITE_RE = re.compile(r'#(\d{1,5})\b')
 
 
@@ -242,7 +243,7 @@ def audit_census_ignore_specs(
 
     *status_probe* is the injected task-liveness view (``None`` = "cannot
     know"), mirroring the shape of
-    ``fused_memory.reconciliation.task_filter.nonterminal_completion_claim_task_ids``.
+    ``fused_memory.reconciliation.recon_prose_grammar.nonterminal_completion_claim_task_ids``.
     All task-store access flows through it, so every kind is unit-testable with
     a dict-backed fake and no sqlite at all.
 
@@ -352,9 +353,10 @@ def read_task_statuses(project_root: Path | str) -> dict[int, TaskCiteStatus] | 
     leaves a breadcrumb naming the path it looked for, so the degradation is
     visible rather than silent (INV-4).
 
-    Opened strictly read-only via the ``mode=ro`` URI, mirroring
-    ``sandbox_soak._connect_ro`` and ``b3_gate`` — a predicate must never mutate
-    the store it measures.  Deliberately NOT a call into
+    Opens through ``shared/src/shared/tasks_db_readonly.py::connect_ro`` — a
+    predicate must never mutate the store it measures.  An ABSENT store is
+    debug-only; every other refusal leaves a WARN breadcrumb naming the
+    mistake.  Deliberately NOT a call into
     ``sandbox_soak.read_task_status``: that one returns status only (we also
     need ``metadata`` for ``do_not_complete``) and RAISES on a missing store,
     whereas this caller must fail open.
@@ -364,12 +366,19 @@ def read_task_statuses(project_root: Path | str) -> dict[int, TaskCiteStatus] | 
     ``shared/tests/test_silent_fallthrough_gate.py`` exists to ratchet against.
     """
     db = tasks_db(project_root)
-    if not db.exists():
-        logger.debug('census-ignore audit: no task store at %s', db)
-        return None
-
     try:
-        conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+        conn = connect_ro(db)
+    except TaskDbUnreadable as refusal:
+        if refusal.reason is TaskDbProblem.ABSENT:
+            logger.debug('census-ignore audit: no task store at %s', db)
+            return None
+        _warn_once(
+            str(db),
+            'census-ignore audit: %s — citation liveness checks are SKIPPED '
+            'for this config',
+            refusal,
+        )
+        return None
     except sqlite3.Error as exc:
         _warn_once(
             str(db),

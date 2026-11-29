@@ -1,14 +1,17 @@
 """What a verify verdict attests: the identity of the plan it ran and the outcome
-of each unit, as typed values and as event fields."""
+of each unit, as typed values and as event fields, and the ``workflow_verify``
+row that records a branch verdict at its tip or the TipUnresolved reason it has none."""
 
 from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum, StrEnum
+from types import MappingProxyType
 from typing import Any, Protocol
 
+from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_spec_shared import canonical_json
 
 _PROSE_RUN_KEYS = frozenset({'reason'})
@@ -17,16 +20,26 @@ _PROSE_RUN_KEYS = frozenset({'reason'})
 GLOBAL_MODULE = '__global__'
 
 
-class CacheMode(StrEnum):
-    OFF = 'off'
-    LOG = 'log'
-    ON = 'on'
-
-
 class UnitTier(StrEnum):
     TREE = 'tree'
     MODULE = 'module'
     TEST = 'test'
+
+
+class Leg(StrEnum):
+    """One check of a module; the values are ``verify.py::CheckRun`` labels."""
+
+    TEST = 'test'
+    LINT = 'lint'
+    TYPE = 'type'
+
+
+#: The ``ModuleConfig`` field holding each leg's command.
+COMMAND_FIELD_BY_LEG: Mapping[Leg, str] = MappingProxyType({
+    Leg.TEST: 'test_command', Leg.LINT: 'lint_command', Leg.TYPE: 'type_check_command',
+})
+if set(COMMAND_FIELD_BY_LEG) != set(Leg):
+    raise AssertionError(f'a Leg has no command field: {sorted(set(Leg) - set(COMMAND_FIELD_BY_LEG))}')
 
 
 class UnitOutcome(StrEnum):
@@ -37,8 +50,14 @@ class UnitOutcome(StrEnum):
     UNAVAILABLE = 'unavailable'
 
 
+#: The outcomes whose unit verdict is green: every red is RAN_RED.
+GREEN_OUTCOMES = frozenset({
+    UnitOutcome.RAN_GREEN, UnitOutcome.CACHE_HIT, UnitOutcome.WOULD_HIT, UnitOutcome.UNAVAILABLE,
+})
+
+
 class VerifySite(StrEnum):
-    """Which workflow site emitted a ``workflow_verify`` row, and what each reader makes of it.
+    """Which site emitted a ``workflow_verify`` row, and what each reader makes of it.
 
     Pinned by orchestrator/tests/test_workflow_verify_site_readers.py:
 
@@ -50,10 +69,21 @@ class VerifySite(StrEnum):
       post-rebase tip becomes the latest green tip, and a red is skipped.
     - verify_checkpoint.py::green_checkpoint_at_tip: a pre-merge green lets a redispatch
       at that tip skip VERIFY.
+    - A merge_request(verified_green=True) vouch is a green at the tip the server
+      resolved, and every reader counts it.
     """
 
     IMPLEMENT = 'implement'
     PRE_MERGE = 'pre_merge'
+    MCP_MERGE_REQUEST = 'mcp:merge_request'
+
+
+class TipUnresolved(Enum):
+    """Why a ``workflow_verify`` row has no tip."""
+
+    HEAD_UNREADABLE = 'head_unreadable'
+    NOT_CAPTURED = 'not_captured'
+    BRANCH_UNRESOLVED = 'branch_unresolved'
 
 
 def counts_as_branch_verdict(data: Mapping[str, Any]) -> bool:
@@ -63,13 +93,24 @@ def counts_as_branch_verdict(data: Mapping[str, Any]) -> bool:
 
 @dataclass(frozen=True)
 class VerifyUnit:
-    """One verified unit and how its verdict was reached; ``key`` is its cache key, when it has one."""
+    """One verified unit and how its verdict was reached; ``key`` is its cache key, when it has one.
+
+    ran_red is every red. would_hit and unavailable imply the leg ran green.
+    ``evidence_event_id`` is the replayed green (cache_hit), the green a replay
+    would have served (would_hit), or, on ran_red, the green a log-mode replay
+    would have wrongly served.
+    """
 
     unit: str
     tier: UnitTier
     key: str | None
     outcome: UnitOutcome
     evidence_event_id: int | None = None
+    reason: str | None = None
+
+    @property
+    def would_have_leaked(self) -> bool:
+        return self.outcome is UnitOutcome.RAN_RED and self.evidence_event_id is not None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +119,7 @@ class VerifyUnit:
             'key': self.key,
             'outcome': str(self.outcome),
             'evidence_event_id': self.evidence_event_id,
+            'reason': self.reason,
         }
 
     @classmethod
@@ -85,10 +127,31 @@ class VerifyUnit:
         return cls(**{**d, 'tier': UnitTier(d['tier']), 'outcome': UnitOutcome(d['outcome'])})
 
 
+def module_leg_name(module_prefix: str | None, leg: str) -> str:
+    """The unit name of one module leg, e.g. ``module:scripts:type``."""
+    return f'module:{module_prefix or GLOBAL_MODULE}:{leg}'
+
+
+class LegCommands(Protocol):
+    @property
+    def test_command(self) -> str | None: ...
+    @property
+    def lint_command(self) -> str | None: ...
+    @property
+    def type_check_command(self) -> str | None: ...
+
+
+def module_unit_ids(module_prefix: str | None, commands: LegCommands) -> tuple[str, ...]:
+    """The unit of every leg of module *module_prefix* whose command *commands* sets."""
+    return tuple(
+        module_leg_name(module_prefix, leg) for leg, attr in COMMAND_FIELD_BY_LEG.items() if getattr(commands, attr)
+    )
+
+
 def module_leg_unit(module_prefix: str | None, leg: str, rc: int) -> VerifyUnit:
     """The unit for one module leg that ran and exited *rc*."""
     return VerifyUnit(
-        unit=f'module:{module_prefix or GLOBAL_MODULE}:{leg}',
+        unit=module_leg_name(module_prefix, leg),
         tier=UnitTier.MODULE,
         key=None,
         outcome=UnitOutcome.RAN_GREEN if rc == 0 else UnitOutcome.RAN_RED,
@@ -109,11 +172,17 @@ def plan_hash(plan: Mapping[str, Any] | None) -> str | None:
     """
     if plan is None:
         return None
-    runs = [
-        {key: value for key, value in run.items() if key not in _PROSE_RUN_KEYS}
-        for run in plan['runs']
-    ]
+    runs = [_execution_spec(run) for run in plan['runs']]
     return hashlib.sha256(canonical_json(runs).encode()).hexdigest()
+
+
+def run_spec_hash(run: Mapping[str, Any]) -> str:
+    """sha256 of one rendered run minus its prose, by the same deny-list as :func:`plan_hash`."""
+    return hashlib.sha256(canonical_json(_execution_spec(run)).encode()).hexdigest()
+
+
+def _execution_spec(run: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in run.items() if key not in _PROSE_RUN_KEYS}
 
 
 class VerifyEvidence(Protocol):
@@ -133,4 +202,45 @@ def verify_event_fields(result: VerifyEvidence | None) -> dict[str, Any]:
         'plan_hash': plan_hash(result.plan),
         'cache_mode': str(result.cache_mode),
         'units': None if result.units is None else [unit.to_dict() for unit in result.units],
+    }
+
+
+class TimedVerifyEvidence(VerifyEvidence, Protocol):
+    """VerifyEvidence plus the run's own wall time and admission wait, which a workflow_verify row records."""
+
+    @property
+    def duration_secs(self) -> float: ...
+    @property
+    def slot_wait_secs(self) -> float | None: ...
+
+
+def workflow_verify_event_data(
+    passed: bool,
+    *,
+    tip_sha: str | TipUnresolved,
+    base_sha: str | None,
+    branch: str,
+    result: TimedVerifyEvidence | None,
+    site: VerifySite,
+    runner: str,
+) -> dict[str, Any]:
+    """The single constructor of a ``workflow_verify`` row's data, for every emitter."""
+    unresolved = isinstance(tip_sha, TipUnresolved)
+    if not unresolved and not tip_sha:
+        raise ValueError(
+            'a workflow_verify tip_sha is a commit sha or a TipUnresolved reason, never '
+            f'empty: got tip_sha={tip_sha!r} for branch={branch!r} site={site}',
+        )
+    return {
+        'passed': passed,
+        'tip_sha': None if unresolved else tip_sha,
+        'tip_sha_unresolved': unresolved,
+        'tip_sha_unresolved_reason': tip_sha.value if unresolved else None,
+        'base_sha': base_sha,
+        'branch': branch,
+        'duration_ms': None if result is None else round(result.duration_secs * 1000),
+        'slot_wait_secs': None if result is None else result.slot_wait_secs,
+        'site': str(site),
+        'runner': runner,
+        **verify_event_fields(result),
     }

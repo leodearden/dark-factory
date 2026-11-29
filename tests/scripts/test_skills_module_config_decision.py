@@ -135,6 +135,8 @@ import pathlib
 import posixpath
 import shlex
 
+import pytest
+
 # The skills/ ruff probe itself, imported so the DECIDING FACT can be asserted
 # against its RUNTIME target list rather than only against its path. Resolves
 # because tests/scripts/conftest.py puts this directory on sys.path (pytest's
@@ -149,6 +151,9 @@ import test_root_lint_covers_nonmember_py as skills_ruff_probe
 import verify_command_invariants as vci
 from git_listing import git
 from orchestrator.config import _discover_module_configs
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -221,13 +226,15 @@ SKILLS_CONSUMING_TESTS = (
     # both walk the repo with no skills/ prune, feeding
     # test_every_enumeration_site_is_pinned and the citation-drift checks —
     # the single broadest skills/ consumer in the repo (task 4941).
-    "scripts/tests/test_design_invariants_consistency.py",
+    "tests/repo_guards/test_design_invariants_consistency.py",
     # Reads the skills/ docs named in its _GUARDED_DOCS to execute their
     # `entities=` examples against the live entities_gate (tasks 3675, 5555, 5866).
     "fused-memory/tests/test_referent_declaration_examples.py",
     # EXECUTES every merge-marker search in skills/**/*.md against a shadowed
     # fixture history (task 5774).
     "tests/scripts/test_merge_marker_search_snippets.py",
+    # Reads skills/unblock/SKILL.md and skills/unblock-low-risk/SKILL.md to mirror DEFECT_TEST_RULE (task 7047).
+    "tests/scripts/test_defect_rule_mirror.py",
 )
 
 
@@ -446,7 +453,7 @@ def _pytest_segment(cmd: str) -> str | None:
     module to declare ``cargo test`` fail BOTH ratchets in this file with a
     message naming an unrelated module and saying nothing about ``skills/``,
     which invites suppressing the guard instead of fixing anything. That
-    module is not hypothetical policy: ``verify._has_source_files`` already
+    module is not hypothetical policy: ``verify_plan._has_source_files`` already
     keys on ``.py`` AND ``.rs``, and ``tests/scripts/orchestrator.yaml``
     documents a ``config.test_command != 'pytest'`` branch.
 
@@ -798,11 +805,10 @@ def test_every_skills_consuming_test_stays_under_a_gated_directory() -> None:
     is asserted, because an emptied tuple would make the whole test vacuous.
 
     Note what this does NOT claim. These suites run on THEIR OWN diffs and on
-    full verify; they do NOT run on a diff that changes the skills/ artifact
-    they read, because ``verify.run_scoped_verification`` short-circuits on
-    ``_has_source_files`` for a .md/.sh-only diff. That residual gap is
-    recorded in the DECIDED block with its own follow-up ticket; this guard
-    pins only what the decision actually relies on.
+    full verify. A diff touching an artifact listed in
+    ``orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS``
+    also runs its consumers at the task leg (task 5296); other skills/
+    artifacts still do not, and this guard does not pin either.
 
     MEASURED RED at base main ``7c6039327d``, both halves, each against its own
     uncommitted scratch mutation. Renaming one inventory entry to a path that

@@ -20,7 +20,7 @@ from shared.cli_invoke import AgentResult
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import default_price_table
-from orchestrator.evals.measurement import MeasurementStage, Unmeasured, UnmeasuredCause
+from orchestrator.evals.measurement import MeasurementStage, Scored, Unmeasured, UnmeasuredCause
 from orchestrator.evals.reviewer_trial.__main__ import _select_original_corpus, cli
 from orchestrator.evals.reviewer_trial.corpus import (
     CorpusDiff,
@@ -296,27 +296,31 @@ class TestMineDelegates:
             verify_attempts=2, merge_sha=f'sha{task_id}', signal_reason=['outcome:requeued'],
         )
 
-    def test_one_labelled_candidate_is_admitted_and_saved(self, tmp_path: Path) -> None:
+    def test_only_the_labelled_candidate_is_saved_and_each_skip_says_why(self, tmp_path: Path) -> None:
         manifest = CorpusManifest(diffs=[
             CorpusDiff(diff_id='mined_1', language='python', source='mined', diff_text='',
                        description='m1', ground_truth=[], split='test', provenance={'kind': 'mined'}),
         ])
-        labelled, failing = self._candidate('101'), self._candidate('102')
+        labelled, failing, clean = self._candidate('101'), self._candidate('102'), self._candidate('103')
         recovered = [
             RecoveredCandidate(labelled, 'sha101', 'LABELLED_DIFF'),
             RecoveredCandidate(failing, 'sha102', 'FAILING_DIFF'),
+            RecoveredCandidate(clean, 'sha103', 'CLEAN_DIFF'),
         ]
 
         async def propose(diff_text: str, **_kwargs: object):
             if diff_text == 'LABELLED_DIFF':
-                return [_gt('frontier_1')], 0.1
+                return Scored([_gt('frontier_1')], cost_usd=0.1)
+            if diff_text == 'CLEAN_DIFF':
+                return Scored([], cost_usd=0.0)
             raise RuntimeError('frontier call failed')
 
         runs_db = tmp_path / 'runs.db'
         runs_db.touch()
         with (
             patch('orchestrator.evals.reviewer_trial.__main__._load_corpus', return_value=manifest),
-            patch('orchestrator.evals.reviewer_trial.mining.mine_fn_candidates', return_value=[labelled, failing]),
+            patch('orchestrator.evals.reviewer_trial.mining.mine_fn_candidates',
+                  return_value=[labelled, failing, clean]),
             patch('orchestrator.evals.reviewer_trial.mining.mine_escalation_refs', return_value={}),
             patch('orchestrator.evals.reviewer_trial.mining.fetch_task_titles', return_value={}),
             patch('orchestrator.evals.reviewer_trial.mining.recover_candidates', return_value=recovered),
@@ -338,8 +342,11 @@ class TestMineDelegates:
         assert [(e.diff_id, e.frontier_model) for e in saved_log.entries if e.diff_id == 'mined_101'] == [
             ('mined_101', 'opus'),
         ]
-        assert not any(e.diff_id == 'mined_102' for e in saved_log.entries)
-        assert 'Mined 1/2 new diffs' in result.output, result.output
+        assert not any(e.diff_id in ('mined_102', 'mined_103') for e in saved_log.entries)
+        assert 'Mined 1/3 new diffs' in result.output, result.output
+        assert 'mined_102: proposer did not measure (raised' in result.output, result.output
+        assert 'mined_103: no issues proposed' in result.output, result.output
+        assert 'Unmeasured proposals: 1 ' in result.output, result.output
 
 
 class TestRefreshCommand:
@@ -829,3 +836,85 @@ class TestEveryScoreLoopRunsThroughRunAndScore:
         assert {arm['name']: (arm['trials'], arm['mean_f1']) for arm in report['arms']} == {
             name: (2, f1) for name, f1 in f1_by_arm.items()
         }
+
+
+class TestCampaignRound2ArmsAndTurnCap:
+    """`campaign` resolves the round-2 arms by name and runs every trial at one reviewer turn cap."""
+
+    def _invoke(self, tmp_path: Path, *options: str, trials: str = '1'):
+        manifest = CorpusManifest(diffs=[
+            CorpusDiff(diff_id='d1', language='python', source='synthetic',
+                       diff_text='d', description='d1', ground_truth=[_gt('g1')]),
+        ])
+        fake = _FakeRunAndScore()
+        with _scoring_through(fake, manifest):
+            result = CliRunner().invoke(cli, [
+                'campaign', '--results-dir', str(tmp_path / 'camp'), '--trials', trials,
+                '--split', 'all', '--no-pool', *options,
+            ])
+        return result, fake
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_round_2_d2_arms_resolve_with_their_models_and_production_s_90_turns(self, tmp_path: Path) -> None:
+        result, fake = self._invoke(
+            tmp_path, '--arms', 'variant_a_xhigh,variant_fable52_solo,variant_codex_sol62', '--briefing', 'd2',
+        )
+
+        assert result.exit_code == 0, f'{result.output}\n{result.exception!r}'
+        arms = fake.awaits[0].variants
+        assert [arm.name for arm in arms] == [
+            'variant_a_xhigh_d2', 'variant_fable52_solo_d2', 'variant_codex_sol62_d2',
+        ]
+        assert [(r.model, r.backend, r.effort) for arm in arms for r in arm.reviewers] == [
+            ('opus', 'claude', 'xhigh'), ('claude-fable-5-2', 'claude', 'high'), ('gpt-6.2-sol', 'codex', 'high'),
+        ]
+        assert fake.awaits[0].kwargs['max_turns'] == 90
+        assert 'turn cap 90' in result.output
+        assert fake.awaits[0].kwargs['production_budget'] == 12.0
+        assert 'production budget $12.00' in result.output
+
+    def test_max_turns_30_reaches_every_trial(self, tmp_path: Path) -> None:
+        result, fake = self._invoke(
+            tmp_path, '--arms', 'variant_a,variant_a_xhigh', '--max-turns', '30', trials='2',
+        )
+
+        assert result.exit_code == 0, f'{result.output}\n{result.exception!r}'
+        assert [a.kwargs['max_turns'] for a in fake.awaits] == [30, 30]
+        assert 'turn cap 30' in result.output
+
+    def test_production_budget_5_reaches_every_trial(self, tmp_path: Path) -> None:
+        result, fake = self._invoke(
+            tmp_path, '--arms', 'variant_a,variant_a_xhigh', '--max-turns', '30', '--production-budget', '5',
+            trials='2',
+        )
+
+        assert result.exit_code == 0, f'{result.output}\n{result.exception!r}'
+        assert [a.kwargs['production_budget'] for a in fake.awaits] == [5.0, 5.0]
+        assert 'production budget $5.00' in result.output
+
+    def test_a_non_positive_production_budget_is_a_usage_error(self, tmp_path: Path) -> None:
+        result, fake = self._invoke(tmp_path, '--arms', 'variant_a', '--production-budget', '0')
+
+        assert result.exit_code == 2, f'{result.output}\n{result.exception!r}'
+        assert fake.awaits == []
+
+    def test_a_non_positive_max_turns_is_a_usage_error(self, tmp_path: Path) -> None:
+        result, fake = self._invoke(tmp_path, '--arms', 'variant_a', '--max-turns', '0')
+
+        assert result.exit_code == 2, f'{result.output}\n{result.exception!r}'
+        assert fake.awaits == []
+
+    def test_an_unknown_arm_is_a_usage_error_naming_it_and_the_known_arms(self, tmp_path: Path) -> None:
+        result, fake = self._invoke(tmp_path, '--arms', 'variant_a,variant_codex_sol99')
+
+        assert result.exit_code == 2, f'{result.output}\n{result.exception!r}'
+        assert 'variant_codex_sol99' in result.output
+        assert 'variant_codex_sol62' in result.output
+        assert fake.awaits == []
+
+    def test_a_repeated_arm_is_a_usage_error_naming_it(self, tmp_path: Path) -> None:
+        result, fake = self._invoke(tmp_path, '--arms', 'variant_a,variant_a_xhigh,variant_a')
+
+        assert result.exit_code == 2, f'{result.output}\n{result.exception!r}'
+        assert 'each arm runs once; repeated: variant_a' in result.output
+        assert fake.awaits == []
