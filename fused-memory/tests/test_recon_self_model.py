@@ -258,6 +258,8 @@ class TestMem0TombstoneDeleters:
             delete_tombstone.MCP_DELETE_MEMORY_DELETER,
         }
         assert set(m.MEM0_TOMBSTONE_DELETERS) == expected
+        assert m.MCP_DELETE_MEMORY_DELETER == delete_tombstone.MCP_DELETE_MEMORY_DELETER
+        assert m.MCP_DELETE_MEMORY_DELETER in m.MEM0_TOMBSTONE_DELETERS
 
 
 class TestFormatMem0TombstoneDeleters:
@@ -296,9 +298,11 @@ def _sole_swept_id_flag() -> dict:
 
 class TestSweepDeletionGuardBenignSetIsTheDeleterTuple:
     """sweep_deletion_guard's benign-deleter set IS MEM0_TOMBSTONE_DELETERS
-    (task 5271): every documented deleter clears a flag, and a deleter outside
-    the tuple does not.  Imports the guard lazily, per this file's import-light
-    idiom."""
+    (task 5271): every documented deleter clears a flag for an ORDINARY
+    victim, and a deleter outside the tuple does not.  The one exception, an
+    MCP delete of a protected mirror, is pinned in
+    tests/reconciliation/test_sweep_deletion_guard.py.  Imports the guard
+    lazily, per this file's import-light idiom."""
 
     @pytest.mark.parametrize('deleter', m.MEM0_TOMBSTONE_DELETERS)
     @pytest.mark.asyncio

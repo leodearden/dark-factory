@@ -1008,6 +1008,49 @@ class TestSweepDeletionGuardReadsRealTombstones:
             'classification': 'undocumented_deleter',
         }]
 
+    @pytest.mark.defect('followup:4861:sweep-guard-mcp-mirror')
+    @pytest.mark.asyncio
+    async def test_agent_mcp_delete_of_a_mirror_keeps_the_flag_through_the_real_ledger(
+        self, tmp_path, mock_config,
+    ):
+        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.reconciliation.sweep_deletion_guard import (
+            filter_benign_sweep_deletion_flags,
+        )
+        from fused_memory.server import delete_tombstone
+        from fused_memory.services.memory_service import MemoryService
+
+        store = ReconLedgerStore(tmp_path / 'reconciliation.db')
+        await store.initialize()
+        try:
+            service = MemoryService(mock_config)
+            service.set_recon_ledger(store)
+            written = await record_mem0_deletion_tombstones(
+                service,
+                self._PROJECT,
+                [{'id': self._HAND_SWEPT, 'metadata': _VICTIM_METADATA, 'created_at': None}],
+                deleter=delete_tombstone.MCP_DELETE_MEMORY_DELETER,
+                deleting_run_id='run-agent',
+                deleting_agent_id='claude-interactive',
+            )
+            assert written == 1
+
+            flag = self._flag(self._HAND_SWEPT)
+            kept = await filter_benign_sweep_deletion_flags(
+                service,
+                self._PROJECT,
+                [flag],
+                events=[self._deleted(self._HAND_SWEPT)],
+            )
+        finally:
+            await store.close()
+
+        assert kept == [flag], (
+            "an agent's MCP delete of a cycle_summary mirror must keep the flag"
+        )
+        swept = flag['sweep_deletion_provenance']['swept']
+        assert [s['classification'] for s in swept] == ['agent_deleted_protected_record']
+
 
 class TestFindMem0DeletionTombstones:
     """Tombstones reachable from a uuid PREFIX, over the real ledger (task 5323).

@@ -23,6 +23,10 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
+from fused_memory.reconciliation.recon_self_model import (
+    MCP_DELETE_MEMORY_DELETER,
+    MEM0_TOMBSTONE_DELETERS,
+)
 from fused_memory.reconciliation.sweep_deletion_guard import (
     filter_benign_sweep_deletion_flags,
 )
@@ -58,13 +62,19 @@ class _FakeTombstoneReader:
         return self._tombstones.get(memory_id)
 
 
-def _tombstone(deleter: str, deleting_run_id: str = _TRIM_RUN) -> dict[str, Any]:
+def _tombstone(
+    deleter: str,
+    deleting_run_id: str = _TRIM_RUN,
+    *,
+    kind: str | None = 'cycle_summary',
+    record_type: str | None = 'ledger_stamp',
+) -> dict[str, Any]:
     return {
         'deleter': deleter,
         'deleting_run_id': deleting_run_id,
         'deleted_at': '2026-09-20T10:00:00+00:00',
-        'kind': 'cycle_summary',
-        'record_type': 'ledger_stamp',
+        'kind': kind,
+        'record_type': record_type,
     }
 
 
@@ -164,6 +174,81 @@ async def test_undocumented_deleter_keeps_the_flag():
     assert flag['sweep_deletion_provenance']['decision'] == 'kept_unexplained_deletion'
     assert _swept_by_id(flag)[_SWEPT_B]['classification'] == 'undocumented_deleter'
     assert _swept_by_id(flag)[_SWEPT_B]['deleter'] == 'unregistered_manual_sweep'
+
+
+_MIRROR_IDENTITIES = [
+    pytest.param('cycle_summary', 'ledger_stamp', id='kind-and-record_type'),
+    pytest.param('cycle_summary', None, id='kind-only'),
+    pytest.param(None, 'ledger_stamp', id='record_type-only'),
+]
+
+
+@pytest.mark.defect('followup:4861:sweep-guard-mcp-mirror')
+@pytest.mark.parametrize(('kind', 'record_type'), _MIRROR_IDENTITIES)
+@pytest.mark.asyncio
+async def test_agent_mcp_delete_of_a_protected_mirror_keeps_the_flag(kind, record_type):
+    """(3b) An agent's MCP delete of a cycle_summary mirror is attributed, not
+    expected: only Python may delete those mirrors -> KEEP."""
+    tombstones = _incident_tombstones()
+    tombstones[_SWEPT_C] = _tombstone(
+        MCP_DELETE_MEMORY_DELETER, 'run-agent', kind=kind, record_type=record_type,
+    )
+    reader = _FakeTombstoneReader(tombstones)
+    flag = _deletion_flag()
+    events = [_deleted(_SWEPT_A), _deleted(_SWEPT_B), _deleted(_SWEPT_C)]
+
+    result = await filter_benign_sweep_deletion_flags(reader, _PROJECT, [flag], events=events)
+
+    assert result == [flag], (
+        'an agent deleted a protected mirror, so the anchor-deletion flag must '
+        f'be KEPT; got {result!r}'
+    )
+    assert flag['sweep_deletion_provenance']['decision'] == 'kept_unexplained_deletion'
+    swept = _swept_by_id(flag)
+    assert swept[_SWEPT_C]['classification'] == 'agent_deleted_protected_record'
+    assert swept[_SWEPT_C]['deleter'] == 'mcp_delete_memory'
+    assert swept[_SWEPT_A]['classification'] == 'benign'
+
+
+@pytest.mark.defect('followup:4861:sweep-guard-mcp-mirror')
+@pytest.mark.parametrize(('kind', 'record_type'), [
+    pytest.param(None, None, id='no-identity'),
+    pytest.param('observation', None, id='ordinary-kind'),
+])
+@pytest.mark.asyncio
+async def test_agent_mcp_delete_of_an_ordinary_record_still_clears(kind, record_type):
+    """(3c) An agent's MCP delete of a non-mirror record stays benign -> DROP."""
+    reader = _FakeTombstoneReader({
+        memory_id: _tombstone(
+            MCP_DELETE_MEMORY_DELETER, 'run-agent', kind=kind, record_type=record_type,
+        )
+        for memory_id in (_SWEPT_A, _SWEPT_B, _SWEPT_C)
+    })
+
+    result = await filter_benign_sweep_deletion_flags(
+        reader, _PROJECT, [_deletion_flag()], events=[],
+    )
+
+    assert result == [], f'an ordinary agent delete must clear the flag; got {result!r}'
+
+
+@pytest.mark.defect('followup:4861:sweep-guard-mcp-mirror')
+@pytest.mark.parametrize('deleter', [
+    d for d in MEM0_TOMBSTONE_DELETERS if d != MCP_DELETE_MEMORY_DELETER
+])
+@pytest.mark.asyncio
+async def test_validated_deleters_of_a_protected_mirror_stay_benign(deleter):
+    """(3d) Only the unvalidated MCP path is singled out: every other
+    documented deleter of a mirror is still a designed sweep -> DROP."""
+    reader = _FakeTombstoneReader({
+        memory_id: _tombstone(deleter) for memory_id in (_SWEPT_A, _SWEPT_B, _SWEPT_C)
+    })
+
+    result = await filter_benign_sweep_deletion_flags(
+        reader, _PROJECT, [_deletion_flag()], events=[],
+    )
+
+    assert result == [], f'{deleter!r} deletes against a policy; got {result!r}'
 
 
 @pytest.mark.asyncio
