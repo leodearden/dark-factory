@@ -1877,6 +1877,9 @@ class LandingCandidate:
     needs both. ``docs_superseded`` holds the pre-rebase commits this
     candidate superseded through ``GateClearance.docs_delta`` gate clearances
     (task 6661); landing releases them from the INV-3 dead-base ledger.
+    ``own_verify_passed`` says ``merge_wt`` holds a finished build of
+    ``verified_commit`` (see :func:`own_verify_passed`); only then is there a
+    ``built_commit`` to offer the warm base (task 6696).
     """
 
     item: RealMergeItem
@@ -1886,16 +1889,17 @@ class LandingCandidate:
     warm_results: Mapping[str, str]
     verified_commit: str
     docs_superseded: tuple[str, ...] = ()
+    own_verify_passed: bool = False
+
+    @property
+    def built_commit(self) -> str | None:
+        return self.verified_commit if self.own_verify_passed else None
 
     def reanchored(
         self, item: RealMergeItem, sha: str, *, docs_superseded: tuple[str, ...],
     ) -> LandingCandidate:
         """The same verified tree, landing *sha* as the rebuilt *item*, having superseded *docs_superseded*."""
-        return LandingCandidate(
-            item=item, sha=sha, merge_wt=self.merge_wt, spec_warm=self.spec_warm,
-            warm_results=self.warm_results, verified_commit=self.verified_commit,
-            docs_superseded=docs_superseded,
-        )
+        return dataclasses.replace(self, item=item, sha=sha, docs_superseded=docs_superseded)
 
 
 @dataclass(frozen=True)
@@ -2489,6 +2493,16 @@ class InflightVerifyResult:
                 'InflightStatus.RUNNER_UNAVAILABLE (ABANDONED_PREDISPATCH / '
                 f'REQUEUED_PREDISPATCH are InflightEntry-only); got {self.status!r}',
             )
+
+
+def own_verify_passed(vr: InflightVerifyResult | None, *, chain_adopted: bool) -> bool:
+    """Did this entry's own verify pass, leaving its lane a finished build?
+
+    An adopted chain head lands on a green tip's authority while its own
+    verify was cancelled or declined, so its lane may hold a partial build
+    (task 6696 ruling 1 condition (1)).
+    """
+    return vr is not None and vr.outcome is None and not chain_adopted
 
 
 @dataclasses.dataclass(frozen=True)
