@@ -258,8 +258,8 @@ class TestReconcileLaneCheckoutsPerLaneGuard:
 
 
 _REFUSED_STATUSES = [
-    pytest.param({_BARE_ID: 'done'}, id='terminal'),
-    pytest.param({'999': 'pending'}, id='deleted_id'),
+    pytest.param({_BARE_ID: 'done'}, 'terminal (done)', id='terminal'),
+    pytest.param({'999': 'pending'}, 'deleted', id='deleted_id'),
 ]
 
 
@@ -278,7 +278,7 @@ class TestReconcileLaneCheckoutsRefusalEscalation:
     """A refused detach of a deleted or terminal task's lane is handed to a human as one L1."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('statuses', _REFUSED_STATUSES)
+    @pytest.mark.parametrize(('statuses', 'status_phrase'), _REFUSED_STATUSES)
     @pytest.mark.parametrize(
         'make_refused',
         [
@@ -290,6 +290,7 @@ class TestReconcileLaneCheckoutsRefusalEscalation:
         self,
         tmp_path: Path,
         statuses: dict[str, str],
+        status_phrase: str,
         make_refused: Callable[[Path, Path], Awaitable[None]],
     ):
         config, git_ops, lane = await _pool_with_lane(tmp_path)
@@ -309,6 +310,7 @@ class TestReconcileLaneCheckoutsRefusalEscalation:
         )
         text = esc.summary + esc.detail
         assert str(conflicted_lane) in text and _TASK_BRANCH in text
+        assert status_phrase in esc.detail
 
     @pytest.mark.asyncio
     async def test_restarted_sweep_does_not_stack_a_second_l1(self, tmp_path: Path):
