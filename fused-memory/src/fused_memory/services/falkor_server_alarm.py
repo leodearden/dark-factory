@@ -300,6 +300,20 @@ class FalkorServerAlarm:
                 logger.exception('%s: could not file the %s alarm', _LOG_LABEL, alarm.kind.value)
         return alarms
 
+    async def run(self, interval_seconds: float) -> None:
+        """Check every *interval_seconds* until cancelled; a failed check is logged, never fatal."""
+        try:
+            while True:
+                await asyncio.sleep(interval_seconds)
+                try:
+                    await self.check()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception('%s: check failed', _LOG_LABEL)
+        except asyncio.CancelledError:
+            return
+
     async def _read(self) -> _Reading:
         identity, identity_errors = await self._bounded(
             'INFO server identity', self._reads.read_server_identity,
@@ -322,3 +336,19 @@ class FalkorServerAlarm:
             error = f'{label}: {exc!r}'
         logger.warning('%s: could not read FalkorDB %s', _LOG_LABEL, error)
         return None, (error,)
+
+
+def start_falkor_server_alarm(
+    reads: FalkorServerReads, config: FalkorServerAlarmConfig, *, project_root: str | None,
+) -> asyncio.Task[None]:
+    """Start the alarm loop; fused-memory's lifetime is counted from this call."""
+    alarm = FalkorServerAlarm(reads, project_root=project_root, config=config)
+    logger.info(
+        '%s: watching FalkorDB every %gs, alarming after %gs unreadable, filing into '
+        'project_root=%r',
+        _LOG_LABEL, config.check_interval_seconds, config.unreadable_alarm_after_seconds,
+        project_root,
+    )
+    return asyncio.create_task(
+        alarm.run(config.check_interval_seconds), name='falkor_server_alarm',
+    )
