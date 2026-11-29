@@ -17,6 +17,7 @@ import pytest_asyncio
 from escalation.queue import EscalationQueue
 
 import fused_memory.reconciliation.harness as harness_module
+from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageReport
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.cli_stage_runner import run_config_dir_path
@@ -41,7 +42,7 @@ from reconciliation.remediation_pass_fixtures import (
 PARENT_RUN_ID = 'parent-run-id'
 RUN_ID = '0123abcd-4567-89ef-0123-456789abcdef'
 STARTED_AT = '2026-11-24T06:00:00+00:00'
-THRESHOLD = 2700.0
+THRESHOLD = ReconciliationConfig().cycle_progress_stall_threshold_seconds
 
 
 @pytest_asyncio.fixture

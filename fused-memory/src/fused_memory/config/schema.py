@@ -1976,7 +1976,7 @@ class ReconciliationConfig(BaseModel):
         ),
     )
     cycle_progress_stall_threshold_seconds: float = Field(
-        default=2700.0,
+        default=3000.0,
         gt=0,
         description=(
             'How long (s) an in-flight full cycle may go without PROGRESS (a '
@@ -1984,7 +1984,7 @@ class ReconciliationConfig(BaseModel):
             'transcript) before the cycle-progress alarm files one '
             'recon_cycle_stalled escalation. Not total elapsed time. Must '
             'exceed stage_startup_grace_secs plus the 1800s stage cap-wait '
-            'bound; that floor is enforced by '
+            'bound plus the 600s stage pre-spawn allowance; that floor is enforced by '
             'reconciliation/cycle_progress_alarm.py::minimum_stall_threshold_seconds. '
             'Restart-required.'
         ),

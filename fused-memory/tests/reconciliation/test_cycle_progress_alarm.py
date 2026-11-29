@@ -156,7 +156,7 @@ def test_an_unconfirmed_write_reports_not_delivered_and_warns(tmp_path, caplog):
 # CycleProgressAlarm
 # ---------------------------------------------------------------------------
 
-THRESHOLD = 2700.0
+THRESHOLD = 3000.0
 GRACE = 450.0
 STAGE = 'memory_consolidator'
 
@@ -326,11 +326,11 @@ async def test_an_unconfirmed_write_is_refiled_on_the_next_tick(tmp_path):
         assert await rig.alarm.check_once() == []
 
 
-def test_the_threshold_floor_is_startup_grace_plus_the_cap_wait_bound():
-    assert minimum_stall_threshold_seconds(GRACE) == GRACE + 1800.0
+def test_the_threshold_floor_is_pre_spawn_allowance_plus_cap_wait_plus_startup_grace():
+    assert minimum_stall_threshold_seconds(GRACE) == 600.0 + 1800.0 + GRACE
 
 
-@pytest.mark.parametrize('threshold', [2000.0, GRACE + 1800.0])
+@pytest.mark.parametrize('threshold', [2700.0, 600.0 + 1800.0 + GRACE])
 def test_a_threshold_at_or_below_the_floor_is_refused(threshold):
     with pytest.raises(ValueError) as excinfo:
         CycleProgressAlarm(
@@ -342,7 +342,7 @@ def test_a_threshold_at_or_below_the_floor_is_refused(threshold):
             clock=FakeClock(),
         )
     message = str(excinfo.value)
-    for number in (f'{threshold:g}', '2250', '450', '1800'):
+    for number in (f'{threshold:g}', '2850', '600', '1800', '450'):
         assert number in message
 
 

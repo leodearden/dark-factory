@@ -35,6 +35,12 @@ logger = logging.getLogger(__name__)
 
 CHECK_INTERVAL_SECONDS = 60.0
 
+# Stage entry stamps progress before BaseStage.run assembles its payload and
+# spawns the CLI. The longest measured gap from one stage's CLI returning to
+# the next stage's spawn was 553s, over 12,043 completed runs (2026-04-07 to
+# 2026-11-29), and it bounds that assembly from above.
+STAGE_PRE_SPAWN_ALLOWANCE_SECS = 600.0
+
 CYCLE_STALLED_CATEGORY = 'recon_cycle_stalled'
 
 _AGENT_ROLE = 'reconciliation-progress-alarm'
@@ -172,11 +178,15 @@ def file_cycle_stall(queue: EscalationQueue | None, stall: CycleStall) -> bool:
 def minimum_stall_threshold_seconds(stage_startup_grace_secs: float) -> float:
     """The floor a stall threshold must exceed.
 
-    One stage CLI call may legitimately write nothing for its startup grace
-    and then for its whole usage-cap park, so a threshold at or below their
-    sum would alarm on a healthy call.
+    After its entry stamp a healthy stage may legitimately write nothing
+    through its pre-spawn payload assembly, its whole usage-cap park and its
+    CLI startup grace, so a threshold at or below their sum would alarm on it.
     """
-    return stage_startup_grace_secs + RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+    return (
+        STAGE_PRE_SPAWN_ALLOWANCE_SECS
+        + RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+        + stage_startup_grace_secs
+    )
 
 
 def _stall_of(
@@ -252,9 +262,10 @@ class CycleProgressAlarm:
         if threshold_seconds <= floor:
             raise ValueError(
                 f'cycle_progress_stall_threshold_seconds={threshold_seconds:g} must '
-                f'exceed {floor:g}s: stage_startup_grace_secs '
-                f'({stage_startup_grace_secs:g}s) plus the stage cap-wait bound '
-                f'({RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS:g}s)'
+                f'exceed {floor:g}s: the stage pre-spawn allowance '
+                f'({STAGE_PRE_SPAWN_ALLOWANCE_SECS:g}s) plus the stage cap-wait bound '
+                f'({RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS:g}s) plus '
+                f'stage_startup_grace_secs ({stage_startup_grace_secs:g}s)'
             )
         self._read_cycles = read_cycles
         self._read_transcript_write = read_transcript_write
