@@ -145,6 +145,7 @@ __all__ = [
     'is_protected_mirror_record',
     'record_mem0_deletion_tombstone',
     'record_mem0_deletion_tombstones',
+    'victim_from_record',
 ]
 
 # Retention window for tombstone rows. Follows the same rationale already
@@ -317,6 +318,40 @@ def is_foreign_kind_record(metadata, pool_kind: str) -> TypeGuard[dict]:
         return False
     kind = metadata.get('kind')
     return kind is not None and kind != pool_kind
+
+
+def victim_from_record(memory_id: str, record) -> dict:
+    """Return the writers' victim mapping for *memory_id* from a ``get_memory_by_id`` result.
+
+    The mapping is ``{'id', 'metadata', 'created_at'}``, the shape
+    :func:`record_mem0_deletion_tombstones` consumes. Read the record BEFORE
+    the delete: there is no read path to a deleted point id.
+
+    ``created_at`` comes out of the PAYLOAD, never off the record's top level,
+    and the two are not interchangeable. ``get_memory_by_id`` returns
+    ``{'id', 'content', 'metadata'}`` where ``metadata`` is the full raw Qdrant
+    payload, whereas ``get_memories_by_metadata`` returns a flat
+    ``created_at`` because ``scroll_by_metadata`` LIFTS the field and
+    ``get_point_by_id`` does not. Reading a top-level key would record
+    ``None`` and silently drop one of the tombstone's fields. Do not widen
+    ``get_memory_by_id`` to lift the field either: its return contract is
+    depended on elsewhere. The recon sweeps source victims from the scroll,
+    which lifts it, so they do not use this helper.
+
+    Pure and fully defensive, like the predicates above: ``None``, a non-dict
+    record or a non-dict payload yields ``metadata=None``, and a non-str
+    ``created_at`` yields ``None``. The id alone is still the field an auditor
+    queries by.
+    """
+    payload = record.get('metadata') if isinstance(record, dict) else None
+    if not isinstance(payload, dict):
+        payload = None
+    created_at = (payload or {}).get('created_at')
+    return {
+        'id': memory_id,
+        'metadata': payload,
+        'created_at': created_at if isinstance(created_at, str) else None,
+    }
 
 
 def _build_tombstone_record(

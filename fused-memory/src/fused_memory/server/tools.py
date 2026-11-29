@@ -141,6 +141,7 @@ from fused_memory.reconciliation.flag_record_contract import (
 )
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,
+    victim_from_record,
 )
 from fused_memory.reconciliation.recon_prose_grammar import (
     find_conflicting_task_status_ids,
@@ -6650,29 +6651,12 @@ def create_mcp_server(
                     extra={'project_id': project_id, 'run_id': run_id},
                 )
                 victim_record = None
-            # `created_at` comes out of the PAYLOAD, not off the top level, and
-            # the two are not interchangeable: `get_memory_by_id` returns
-            # {'id', 'content', 'metadata'} where metadata is the FULL
-            # unprocessed Qdrant payload, whereas `get_memories_by_metadata`
-            # returns a flat `created_at` because `scroll_by_metadata` LIFTS
-            # the field and `get_point_by_id` does not. Reading a top-level key
-            # here records None and silently drops one of the tombstone's three
-            # fields — in the very change whose purpose is making a dead id
-            # answerable. Do NOT "simplify" this back to a top-level `.get()`,
-            # and do NOT widen `get_memory_by_id` to lift the field: its return
-            # contract is documented verbatim and depended on elsewhere, so
-            # fixing one caller there would put the change in the wrong layer.
-            # The two recon sweeps are unaffected — they source victims from
-            # the scroll, which lifts it.
-            victim_payload = (victim_record or {}).get('metadata')
+            # Where `created_at` lives in this record is the helper's to know:
+            # see `reconciliation/mem0_tombstone.py::victim_from_record`.
             victim_content = (victim_record or {}).get('content')
             if isinstance(victim_content, str) and victim_content:
                 superseded_texts.append(victim_content)
-            victims_by_id[supersede_id] = {
-                'id': supersede_id,
-                'metadata': victim_payload,
-                'created_at': (victim_payload or {}).get('created_at'),
-            }
+            victims_by_id[supersede_id] = victim_from_record(supersede_id, victim_record)
 
             # (5c) RE-HOME THIS SUPERSEDE'S CHILDREN, THEN delete it. The
             # order is not a preference: a child re-pointed AFTER its parent
