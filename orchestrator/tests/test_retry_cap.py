@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import RequeueRecord, Scheduler, is_transient_api_requeue
 
 # --- Fixtures -----------------------------------------------------------------
@@ -595,6 +596,120 @@ class TestTriggerRetryCapExhausted:
         # Escalation summary must reference cap=10
         assert len(queue.submitted) == 1
         assert 'cap=10' in queue.submitted[0].summary
+
+
+class TestRequeueCauseRecorded:
+    """Task 6771: record_requeue keeps the structured requeue cause on the
+    RequeueRecord, and the cap trip carries the LAST record's cause onto the
+    retry_cap_exhausted escalation as RetryCapTripFacts."""
+
+    def _record(
+        self, scheduler: Scheduler, cause: RequeueCause, **kwargs,
+    ) -> int:
+        return scheduler.record_requeue(
+            't1', phase='plan', reason=f'{cause} reason', detail='d',
+            run_id='run-abc', cost_usd=1.0, requeue_cause=cause, **kwargs,
+        )
+
+    def test_records_the_cause(self, scheduler: Scheduler):
+        self._record(scheduler, RequeueCause.WARM_LANE_STEAL_FAILED)
+        assert scheduler.requeue_history('t1')[-1].requeue_cause is (
+            RequeueCause.WARM_LANE_STEAL_FAILED
+        )
+
+    def test_omitted_cause_is_unclassified(self, scheduler: Scheduler):
+        _record_one(scheduler, 't1')
+        assert scheduler.requeue_history('t1')[-1].requeue_cause is (
+            RequeueCause.UNCLASSIFIED
+        )
+
+    def test_recorded_on_all_three_routes(self, scheduler: Scheduler):
+        self._record(
+            scheduler, RequeueCause.WARM_LANE_POOL_EXHAUSTED,
+            counts_against_cap=False,
+        )
+        self._record(
+            scheduler, RequeueCause.PROVIDER_SERVER_ERROR, api_error_status=529,
+        )
+        self._record(scheduler, RequeueCause.MODULE_LOCK_CONFLICT)
+
+        assert scheduler.transient_requeue_count('t1') == 1
+        assert [r.requeue_cause for r in scheduler.requeue_history('t1')] == [
+            RequeueCause.WARM_LANE_POOL_EXHAUSTED,
+            RequeueCause.PROVIDER_SERVER_ERROR,
+            RequeueCause.MODULE_LOCK_CONFLICT,
+        ]
+
+    def _record_storm(self, scheduler: Scheduler) -> None:
+        for cause in (
+            RequeueCause.WARM_LANE_STEAL_FAILED,
+            RequeueCause.WARM_LANE_STEAL_FAILED,
+            RequeueCause.MODULE_LOCK_CONFLICT,
+        ):
+            self._record(scheduler, cause)
+
+    @pytest.mark.asyncio
+    async def test_escalation_carries_the_last_cause(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        from escalation.models import Escalation
+
+        scheduler.set_task_status = AsyncMock()
+        queue = _StubEscalationQueue()
+        self._record_storm(scheduler)
+
+        await scheduler.trigger_retry_cap_exhausted(
+            't1', run_id='run-abc', cost_usd=3.0,
+            escalation_queue=queue, reports_dir=tmp_path / 'reports',
+        )
+
+        [esc] = queue.submitted
+        assert esc.retry_cap_trip == {
+            'requeue_cause': 'module_lock_conflict', 'cap': 3, 'requeue_count': 3,
+        }
+        assert type(esc.retry_cap_trip['requeue_cause']) is str
+        assert Escalation.from_json(esc.to_json()).retry_cap_trip == esc.retry_cap_trip
+
+    @pytest.mark.asyncio
+    async def test_escalation_records_an_explicit_cap(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        scheduler.set_task_status = AsyncMock()
+        queue = _StubEscalationQueue()
+        self._record_storm(scheduler)
+
+        await scheduler.trigger_retry_cap_exhausted(
+            't1', run_id='run-abc', cost_usd=3.0,
+            escalation_queue=queue, reports_dir=tmp_path / 'reports', cap=10,
+        )
+
+        [esc] = queue.submitted
+        assert esc.retry_cap_trip is not None
+        assert esc.retry_cap_trip['cap'] == 10
+
+    @pytest.mark.asyncio
+    async def test_event_carries_the_last_cause(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        scheduler.set_task_status = AsyncMock()
+        emitted: list[tuple] = []
+
+        class _FakeEventStore:
+            def emit(self, event_type, **kwargs) -> None:
+                emitted.append((event_type, kwargs))
+
+        scheduler.event_store = _FakeEventStore()  # type: ignore[assignment]
+        self._record_storm(scheduler)
+
+        await scheduler.trigger_retry_cap_exhausted(
+            't1', run_id='run-abc', cost_usd=3.0,
+            escalation_queue=None, reports_dir=tmp_path / 'reports',
+        )
+
+        [data] = [
+            kw['data'] for (et, kw) in emitted if et == EventType.retry_cap_exhausted
+        ]
+        assert data['requeue_cause'] == 'module_lock_conflict'
 
 
 # --- Harness-level integration -----------------------------------------------
