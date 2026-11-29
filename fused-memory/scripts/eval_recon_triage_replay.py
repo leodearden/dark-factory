@@ -518,9 +518,9 @@ class StageCliAsker:
     """Asks recon one worklist through the real Stage-1 CLI invocation, read-only.
 
     Each ask runs under a fresh session id and its own config dir under
-    *config_base*, so every transcript is kept; the OAuth token the gate
-    writes there is removed once the ask ends, however it ends. *usage_gate*
-    is the gate recon's harness runs its stages under.
+    *config_base*, so every transcript is kept; the dir holds no credential,
+    since the stage authenticates from ``CLAUDE_CODE_OAUTH_TOKEN``.
+    *usage_gate* is the gate recon's harness runs its stages under.
     """
 
     def __init__(
