@@ -29,10 +29,14 @@ switched on; and reify's userspace throttles stop holding reify's tokens back fo
 
 1. `dark-factory-orchestrator.yaml` and reify's `dark-factory-orchestrator.yaml` carry the same
    `psi_admission:` block (§6.2) and `orchestrator check-config` reports zero unknown keys on both.
-   The five idle orchestrators carry no block and are unaffected: every new arm is **off by code
-   default** and only the two heavy projects switch the runqueue arm on.
+   The five idle orchestrators carry no block and are unaffected by the v2 arms: every v2 arm is
+   **off by code default** and only the two heavy projects switch the runqueue arm on.
+   `io_full_avg10` (§6.2 amendment of 2026-11-26) is the exception: it is **on** by code default,
+   so every orchestrator, block-less ones included, now judges I/O by io `full` instead of io
+   `some`.
 2. A `dispatch_deferred` event names the arm that tripped from `{mem_full, runqueue_ratio,
-   own_cpu_some, mem_some, io_some, cpu_some}` and carries the whole sample it was decided on
+   own_cpu_some, mem_some, io_full, io_some, cpu_some}` (`io_full` per the §6.2 amendment of
+   2026-11-26) and carries the whole sample it was decided on
    (host PSI, runqueue ratio, own-slice pressure, which cgroup was read, per-component `read_ok`).
    `cpu_some_avg10` is off by default in both projects: it never fired on this host at its shipped
    85 (0 of 178 dark-factory deferrals in 14d *(session)*) and blips at reify's 70 (86% of its holds
@@ -313,7 +317,10 @@ psi_admission:            # PRD plans/load-throttle-harmonisation-prd.md §6.2 (
 > above `io_some_avg10` in D10, and `io_some_avg10` keeps its field but defaults to `None`.
 > Reify's yaml keeps `io_some_avg10: 40.0` until its sibling task, so until then the
 > calibration drift check (`scripts/load-threshold-calibration.py::compare_blocks`) reports
-> `io_full_avg10` as local-only and `io_some_avg10` as peer-only.
+> `io_full_avg10` as local-only and `io_some_avg10` as peer-only. In that interval, once reify's
+> orchestrator restarts on this code, reify gates on BOTH io arms: its explicit `io_some_avg10`
+> 40 plus the `io_full_avg10` 8 code default. That is strictly tighter than either arm alone,
+> and reify's hold fraction reads accordingly until the sibling task lands.
 
 ### 6.3 Slice naming and `@own-slice`
 
