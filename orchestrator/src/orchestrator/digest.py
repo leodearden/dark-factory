@@ -132,15 +132,39 @@ def update_ewa(
 
 
 @dataclass(frozen=True)
+class CauseShare:
+    """One structured sub-cause's count within its category."""
+
+    cause: str
+    count: int
+
+
+@dataclass(frozen=True)
 class CategoryShare:
-    """One escalation category's count out of the window's total."""
+    """One escalation category's count out of the window's total.
+
+    ``top_cause`` is the category's most frequent structured sub-cause, when
+    any of its records carries one; a partial share renders as ``n/m`` so the
+    annotation never implies a unanimity the window does not show.
+    """
 
     category: str
     count: int
     total: int
+    top_cause: CauseShare | None = None
 
     def __str__(self) -> str:
-        return f'{self.count}/{self.total} {self.category}'
+        head = f'{self.count}/{self.total} {self.category}'
+        if self.top_cause is None:
+            return head
+        if self.top_cause.count == self.count:
+            return f'{head}({self.top_cause.cause})'
+        return f'{head}({self.top_cause.count}/{self.count} {self.top_cause.cause})'
+
+
+def escalation_cause(esc: Escalation) -> str | None:
+    """The structured sub-cause *esc* carries, or None (fail-open on a partial record)."""
+    return (esc.retry_cap_trip or {}).get('requeue_cause') or None
 
 
 @dataclass
@@ -149,6 +173,9 @@ class EscalationStats:
 
     # Mapping of (category, level, status) → count for in-window escalations
     category_level_status_counts: dict[tuple[str, int, str], int] = field(default_factory=dict)
+    # Mapping of (category, structured sub-cause) → count, for in-window
+    # escalations whose record carries a cause (see escalation_cause)
+    category_cause_counts: dict[tuple[str, str], int] = field(default_factory=dict)
     # ISO timestamps of first and last in-window escalations (None if empty)
     first_ts: str | None = None
     last_ts: str | None = None
@@ -158,14 +185,33 @@ class EscalationStats:
     pending_total: int = 0
 
     def dominant_category(self) -> CategoryShare | None:
-        """The most frequent category across every level and status; ties go to the smallest name."""
+        """The most frequent category across every level and status, with its top
+        sub-cause; ties go to the smallest name."""
         per_category: Counter[str] = Counter()
         for (category, _level, _status), count in self.category_level_status_counts.items():
             per_category[category] += count
         if not per_category:
             return None
-        category, count = min(per_category.items(), key=lambda kv: (-kv[1], kv[0]))
-        return CategoryShare(category=category, count=count, total=sum(per_category.values()))
+        category, count = _most_frequent(per_category)
+        return CategoryShare(
+            category=category, count=count, total=sum(per_category.values()),
+            top_cause=self._top_cause(category),
+        )
+
+    def _top_cause(self, category: str) -> CauseShare | None:
+        per_cause = Counter({
+            cause: count
+            for (cause_category, cause), count in self.category_cause_counts.items()
+            if cause_category == category
+        })
+        if not per_cause:
+            return None
+        cause, count = _most_frequent(per_cause)
+        return CauseShare(cause=cause, count=count)
+
+
+def _most_frequent(counts: Counter[str]) -> tuple[str, int]:
+    return min(counts.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
 def aggregate_escalations(
@@ -270,6 +316,12 @@ def aggregate_escalations(
         stats.category_level_status_counts[key] = (
             stats.category_level_status_counts.get(key, 0) + 1
         )
+        cause = escalation_cause(esc)
+        if cause is not None:
+            cause_key = (esc.category, cause)
+            stats.category_cause_counts[cause_key] = (
+                stats.category_cause_counts.get(cause_key, 0) + 1
+            )
 
         # Track first / last timestamps in window (use raw ts for consistency)
         if stats.first_ts is None or esc_ts < stats.first_ts:
