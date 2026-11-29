@@ -5,15 +5,25 @@ promoted only when the base is more than N first-parent commits behind main,
 or at once when a build input (Cargo.lock, the toolchain file, cargo config)
 differs between the base's stamp and the offered build. The only caller is
 ``orchestrator/src/orchestrator/git_ops.py::GitOps::promote_warm_base_if_due``.
+
+:data:`MERGE_VERIFY_BUILT_AT_REF` names the commit whose own passing verify
+last built the persistent merge-verify lane's target, and exists only until
+that lane is next reset. The project's ``refresh-warm-base.sh`` reads it as
+the built-at stamp of the base it promotes.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+import logging
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
 from shared.git_async import run_git
+
+logger = logging.getLogger(__name__)
+
+MERGE_VERIFY_BUILT_AT_REF = 'refs/dark-factory/warm-base/merge-verify-built-at'
 
 
 class PromoteReason(StrEnum):
@@ -103,7 +113,7 @@ async def measure_base_lag(
     count = await run_git(['git', 'rev-list', '--count', '--first-parent', f'{stamp}..{main_ref}'], cwd=repo)
     return BaseLag(
         stamp=stamp,
-        landings_behind=int(count.stdout) if count.ok else None,
+        landings_behind=int(count.stdout) if count.ok and count.stdout.isdigit() else None,
         build_inputs_changed=await _build_inputs_changed(repo, stamp, built_commit, on_change_paths),
     )
 
@@ -119,3 +129,66 @@ async def _build_inputs_changed(
     if diff.returncode == 1:
         return True
     return None
+
+
+async def pin_built_commit(repo: Path, sha: str) -> bool:
+    """Point :data:`MERGE_VERIFY_BUILT_AT_REF` at commit *sha*; anything that is not a commit is refused."""
+    return await _update_ref(repo, MERGE_VERIFY_BUILT_AT_REF, f'{sha}^{{commit}}')
+
+
+async def unpin_built_commit(repo: Path) -> bool:
+    """Delete :data:`MERGE_VERIFY_BUILT_AT_REF`; an absent ref is already unpinned."""
+    return await _update_ref(repo, '-d', MERGE_VERIFY_BUILT_AT_REF)
+
+
+async def _update_ref(repo: Path, *args: str) -> bool:
+    try:
+        result = await run_git(['git', 'update-ref', *args], cwd=repo)
+    except OSError:
+        logger.warning('git update-ref %s failed to spawn in %s', ' '.join(args), repo, exc_info=True)
+        return False
+    return result.ok
+
+
+async def promote_if_due(
+    repo: Path,
+    *,
+    base_target: Path,
+    built_commit: str,
+    main_ref: str,
+    policy: PromotePolicy,
+    refresh: Callable[[], Awaitable[bool]],
+) -> PromoteDecision:
+    """Pin *built_commit*, then run *refresh* only when the base is due for a promote.
+
+    Never raises: a git that cannot answer is an unmeasured lag, which is due.
+    """
+    if not await pin_built_commit(repo, built_commit):
+        logger.warning('warm-base promote: could not pin %s at %s; not promoting', built_commit, MERGE_VERIFY_BUILT_AT_REF)
+        return PromoteDecision(PromoteReason.PIN_FAILED, None)
+    decision = decide_promote(await _measure_from_disk(repo, base_target, built_commit, main_ref, policy), policy)
+    if not decision.due:
+        logger.debug('warm-base promote: not due for %s (%s, lag=%s)', built_commit, decision.reason, decision.lag)
+        return decision
+    refreshed = await refresh()
+    logger.info(
+        'warm-base promote: %s due (%s, lag=%s); refresh %s',
+        built_commit, decision.reason, decision.lag, 'succeeded' if refreshed else 'failed',
+    )
+    return decision
+
+
+async def _measure_from_disk(
+    repo: Path, base_target: Path, built_commit: str, main_ref: str, policy: PromotePolicy,
+) -> BaseLag:
+    stamp = read_base_stamp(base_target)
+    if stamp is None:
+        return BaseLag(stamp=None, landings_behind=None, build_inputs_changed=None)
+    try:
+        return await measure_base_lag(
+            repo, stamp=stamp, built_commit=built_commit,
+            main_ref=main_ref, on_change_paths=policy.on_change_paths,
+        )
+    except OSError:
+        logger.warning('warm-base promote: git could not measure stamp %s in %s', stamp, repo, exc_info=True)
+        return BaseLag(stamp=stamp, landings_behind=None, build_inputs_changed=None)
