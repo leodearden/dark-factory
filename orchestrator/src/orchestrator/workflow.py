@@ -126,6 +126,7 @@ from orchestrator.completion_record import completion_record_metadata
 from orchestrator.config import EscalationConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
 from orchestrator.decision_note import decision_note_fields
+from orchestrator.declared_scope_outcome import declared_scope_outcome
 from orchestrator.defect_records import awaits_a_ruling
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
@@ -2699,10 +2700,9 @@ class TaskWorkflow:
         # the stamp's record of what the write overwrites.
         merged = {**(self.task.get('metadata') or {}), **(backend or {})}
         if landed is not None:
-            self._stamp_landed_scope(
-                landed,
-                recorded=None if backend is None else _declared_files(backend),
-            )
+            recorded = None if backend is None else _declared_files(backend)
+            self._stamp_landed_scope(landed, recorded=recorded)
+            await self._stamp_declared_scope_outcome(landed, merged, recorded)
         persisted = await self._write_metadata_files(merged, files)
         if files is None and persisted:
             logger.warning(
@@ -2769,6 +2769,26 @@ class TaskWorkflow:
                 'plan_files': _scope_basis(plan_declared, landed),
                 'metadata_files': _scope_basis(recorded, landed),
             },
+        )
+
+    async def _stamp_declared_scope_outcome(
+        self, landed: list[str], metadata: Mapping[str, Any], recorded: list[str] | None,
+    ) -> None:
+        """Emit ``declared_scope_outcome``: *metadata*'s declared scope against *landed*."""
+        if self.event_store is None or self._merge_sha is None:
+            return
+        outcome = await declared_scope_outcome(
+            task_id=self.task_id,
+            metadata=metadata,
+            recorded_files=recorded,
+            landed=landed,
+            repo=self.config.project_root,
+            merge_sha=self._merge_sha,
+        )
+        self.event_store.emit(
+            EventType.declared_scope_outcome,
+            task_id=self.task_id,
+            data=outcome.event_data(),
         )
 
     def _enter_phase(self, new_state: WorkflowState) -> None:

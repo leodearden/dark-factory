@@ -143,6 +143,16 @@ class EventType(StrEnum):
     # orchestrator/src/orchestrator/merge_lane/gates.py::declaration_coverage
     # (no rename arm).  Reading the series: docs/landed-scope-diff.md.
     landed_scope_diff = 'landed_scope_diff'
+    # A task's declared scope against what its merge landed, from
+    # orchestrator/src/orchestrator/declared_scope_outcome.py.  One row per
+    # done-time reconcile of a MEASURED merge diff, beside landed_scope_diff.
+    # data: {band, files_at_stamp, files_post_plan, files_landed, lines_total,
+    # lines_nontest}.  band/files_at_stamp: metadata.declared_scope, null when
+    # unstamped or unparseable (never 'undeclared').  files_post_plan: the
+    # metadata.files count this reconcile overwrites, null when the backend
+    # read failed.  lines_*: added+deleted lines of merge_sha^1..merge_sha,
+    # null (never 0) when git fails.  Reader: θ.
+    declared_scope_outcome = 'declared_scope_outcome'
     merge_attempt = 'merge_attempt'
     # The merge worker's POST-rebase verify verdict (task_id-keyed).  data:
     # {runner, merge_sha, passed, duration_ms, attempt, depth, speculative}

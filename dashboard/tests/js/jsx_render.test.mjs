@@ -345,6 +345,64 @@ test('tabs.jsx::BurnTab aggregate summary table draws each project Trend sparkli
   );
 });
 
+// ── The follow-up held count (task 8419): the project tile and the summary table ──
+
+const HELD_PROJECTS = [
+  { id: 'holding', held: 4, reading: '4 held' },
+  { id: 'unminted', held: null, reading: 'no holder minted' },
+];
+
+function seedHeldBurndown(window) {
+  const vocab = window.DF_TASK_VOCAB;
+  const verdict = { alarm: false, cap: 4, peak: 6, breachCount: 0 };
+  seedDashboardData(window, {
+    PROJECTS: HELD_PROJECTS.map(({ id }) => projectRow(id)),
+    BURNDOWN: burndownBlock(vocab, AGGREGATE_SAMPLES, { ...verdict, projects: [] }),
+    BURNDOWN_BY_PROJECT: Object.fromEntries(HELD_PROJECTS.map(({ id, held }) => [
+      id, burndownProjectBlock(vocab, PROJECT_SAMPLES, AGGREGATE_SAMPLES, verdict, { held }),
+    ])),
+    __receipt: receiptsFor(window.DF_DATA_LOADER, ['BURNDOWN', 'PROJECTS']),
+  });
+}
+
+function heldReadingOf(window, id) {
+  return window.DF_BURNDOWN_BANDS.heldReading(window.DF_DATA.BURNDOWN_BY_PROJECT[id].latest.value);
+}
+
+test('tabs.jsx::BurnTab per-project view: each project summary carries heldReading of its own latest value', t => {
+  const harness = openWindow(t);
+  seedHeldBurndown(harness.window);
+  const { container } = harness.mount(harness.window.DF_TABS.BurnTab, BURN_PROPS);
+  BURN_VIEWS.find(({ view }) => view === 'per-project').show(harness.window, container);
+
+  for (const { id, reading } of HELD_PROJECTS) {
+    assert.equal(heldReadingOf(harness.window, id), reading, `the seed for ${id} must read ${reading}`);
+    const head = [...container.querySelectorAll('.proj-head')].find(h => h.querySelector('.name')?.textContent === id);
+    assert.ok(head, `BurnTab rendered no project group for ${id}`);
+    const summary = head.querySelector('.summary')?.textContent ?? '';
+    assert.ok(summary.includes(reading), `the ${id} summary "${summary}" does not carry "${reading}"`);
+  }
+});
+
+test('tabs.jsx::BurnTab aggregate summary table reads heldReading per project in a Held column after Pending', t => {
+  const harness = openWindow(t);
+  seedHeldBurndown(harness.window);
+  const { container } = harness.mount(harness.window.DF_TABS.BurnTab, BURN_PROPS);
+
+  const table = panelTitled(container, 'Per project · summary').querySelector('table');
+  const headers = [...table.querySelectorAll('thead th')].map(th => th.textContent);
+  const pending = headers.indexOf('Pending');
+  assert.ok(pending >= 0, 'the Per project summary table has no Pending column');
+  assert.equal(headers[pending + 1], 'Held', `the Held column must follow Pending, got headers ${headers.join(', ')}`);
+  for (const { id } of HELD_PROJECTS) {
+    const row = [...table.querySelectorAll('tbody tr')].find(tr => tr.querySelector('td')?.textContent === id);
+    assert.ok(row, `the Per project summary table has no row for ${id}`);
+    const cell = row.querySelectorAll('td')[pending + 1].textContent;
+    const reading = heldReadingOf(harness.window, id);
+    assert.ok(cell.startsWith(reading), `the ${id} Held cell "${cell}" does not read "${reading}"`);
+  }
+});
+
 // ── Decision 3: the PINNING chip (pins_recovery.js::pinningBadgeState) ──
 // pins_recovery is three-state on the wire: true, false, or ABSENT (unknown).
 // Only true draws the chip.

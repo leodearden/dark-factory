@@ -23,7 +23,7 @@ import asyncio
 import contextlib
 import enum
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
@@ -31,7 +31,10 @@ from typing import Any
 
 import aiosqlite
 import httpx
+from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.sqlite_column_migration import add_column_if_missing
+from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_statuses import TaskStatus
 
 from dashboard.config import DashboardConfig
 from dashboard.data.census import SERIES_KEYS, TaskCensus
@@ -127,7 +130,11 @@ CREATE TABLE IF NOT EXISTS snapshots (
     infra_hold           INTEGER,
     in_progress_rows     INTEGER,
     state                TEXT,
-    reason               TEXT
+    reason               TEXT,
+    -- Task 8419: pending tasks held behind the project's follow-up holder.
+    -- NULL means no holder was minted; a row written before 8419 reads NULL
+    -- too (backfill: abandoned), as does a gap row.
+    held                 INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_project_ts ON snapshots(project_id, ts);
 """
@@ -146,6 +153,7 @@ _ADDED_SNAPSHOT_COLUMNS: tuple[tuple[str, str], ...] = (
     ('in_progress_rows', 'INTEGER'),
     ('state', 'TEXT'),
     ('reason', 'TEXT'),
+    ('held', 'INTEGER'),
 )
 
 
@@ -190,6 +198,28 @@ class _Measurement:
     census: TaskCensus
     in_progress_live: int
     in_progress_stranded: int
+    held: int | None
+
+
+def _is_followup_holder(row: Mapping[str, Any]) -> bool:
+    metadata = coerce_task_metadata(row.get('metadata'))
+    return metadata is not None and metadata.get(FOLLOWUP_HOLDER_METADATA_KEY) is not None
+
+
+def _followup_held(rows: Sequence[Mapping[str, Any]]) -> int | None:
+    """The pending *rows* depending on a follow-up holder; None when no row is a holder.
+
+    Pending only, where fused-memory/src/fused_memory/middleware/followup_hold.py::held_count
+    counts every active dependent.
+    """
+    holders = {str(row['id']) for row in rows if _is_followup_holder(row)}
+    if not holders:
+        return None
+    return sum(
+        1 for row in rows
+        if row.get('status') == TaskStatus.PENDING
+        and holders.intersection(str(dep) for dep in row.get('dependencies') or ())
+    )
 
 
 def _measurement(served: TaskSnapshot) -> _Measurement | None:
@@ -202,11 +232,11 @@ def _measurement(served: TaskSnapshot) -> _Measurement | None:
     """
     if served.census.state is not DatumState.FRESH or served.rows.state is not DatumState.FRESH:
         return None
-    census = served.census.value
+    census, rows = served.census.value, served.rows.value
     live, stranded = served.in_progress_live, served.in_progress_stranded
-    if census is None or live is None or stranded is None:
+    if census is None or rows is None or live is None or stranded is None:
         return None
-    return _Measurement(census, live, stranded)
+    return _Measurement(census, live, stranded, _followup_held(rows))
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +275,7 @@ def _value_row(
             # NULL, never 0, when the cap is unknown: a stored 0 would read as
             # a cap of zero and alarm on every row.
             'concurrency_cap': cap,
+            'held': measurement.held,
         }),
     )
 
@@ -526,12 +557,12 @@ async def downsample(
 
 # The per-row keys of a burndown series, in order, beside ``labels``. The first
 # six are the display zones; the split partitions in_progress; concurrency_cap
-# is a per-snapshot scalar (nullable); the last four are task 5591's and read
-# None on any row written before them.
+# is a per-snapshot scalar (nullable); the next four are task 5591's and held
+# is task 8419's, and each reads None on any row written before it.
 _ZONES = ('done', 'cancelled', 'blocked', 'deferred', 'in_progress', 'pending')
 _SPLIT = ('in_progress_live', 'in_progress_stranded')
 _NULLABLE_SERIES_KEYS = (
-    'concurrency_cap', 'review', 'merge_deferred', 'infra_hold', 'in_progress_rows',
+    'concurrency_cap', 'review', 'merge_deferred', 'infra_hold', 'in_progress_rows', 'held',
 )
 _SERIES_KEYS = (*_ZONES, *_SPLIT, *_NULLABLE_SERIES_KEYS)
 
