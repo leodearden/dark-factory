@@ -159,6 +159,12 @@ class TerminalReport:
     # (planning/simple_task); it therefore defaults ``None`` at every
     # construction site today, exactly like every other additive field here.
     api_error_status: int | None = None
+    # Task 6771: the structured cause of a REQUEUED exit, threaded
+    # ``TerminalReport -> TaskReport -> Scheduler.record_requeue ->
+    # RequeueRecord`` and onto the retry_cap_exhausted escalation's
+    # ``retry_cap_trip`` facts.  UNCLASSIFIED on every exit whose producer
+    # stamps none.
+    requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
 
 
 class RequeueKind(enum.Enum):

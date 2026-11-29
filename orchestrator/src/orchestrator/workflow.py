@@ -211,6 +211,7 @@ from orchestrator.plan_descope import (
 )
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import recut_supersession, ruling_to_enforce
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.resume_resolution import (
     CarriedResolution,
     render_carried_resolutions,
@@ -3719,6 +3720,7 @@ class TaskWorkflow:
                 phase=self.machine.state, detail=str(e), category=None,
                 blocked_from_phase=self.machine.state,
                 counts_against_requeue_cap=disp.counts_against_requeue_cap,
+                requeue_cause=disp.requeue_cause or RequeueCause.UNCLASSIFIED,
             )
             return WorkflowOutcome.REQUEUED
 
@@ -5497,6 +5499,7 @@ class TaskWorkflow:
             # mirrors the current (working) phase, preserving the
             # harness's retry-cap block_phase semantics.
             blocked_from_phase=self.machine.state,
+            requeue_cause=RequeueCause.MODULE_LOCK_CONFLICT,
         )
         return WorkflowOutcome.REQUEUED
 
@@ -5570,13 +5573,16 @@ class TaskWorkflow:
         )
         outcome = await self._exit_requeued(
             reason, detail=detail, api_error_status=result.api_error_status,
+            requeue_cause=RequeueCause.PROVIDER_SERVER_ERROR,
         )
         return None if outcome is WorkflowOutcome.DONE else outcome
 
     async def _exit_requeued(
         self, reason: str, *, detail: str, api_error_status: int | None,
+        requeue_cause: RequeueCause,
     ) -> WorkflowOutcome:
-        """Exit the slot REQUEUED with *api_error_status* on the TerminalReport.
+        """Exit the slot REQUEUED with *api_error_status* and *requeue_cause*
+        on the TerminalReport.
 
         Writes ``pending`` first via :meth:`_repend_for_requeue` and returns its
         terminal override verbatim when the row turned out to be terminal. A
@@ -5597,6 +5603,7 @@ class TaskWorkflow:
             # the current (working) phase, same as _requeue_on_lock_conflict.
             blocked_from_phase=self.machine.state,
             api_error_status=api_error_status,
+            requeue_cause=requeue_cause,
         )
         return WorkflowOutcome.REQUEUED
 
@@ -9391,6 +9398,7 @@ class TaskWorkflow:
                     return await self._exit_requeued(
                         triage.reason, detail=triage.detail,
                         api_error_status=triage.api_error_status,
+                        requeue_cause=RequeueCause.REVIEWER_TRANSIENT,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
             await self._apply_review_defect_rulings(reviews, verdict_cycle=review_cycle + 1)
