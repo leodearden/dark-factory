@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from shared import process_identity
@@ -139,6 +139,7 @@ from fused_memory.middleware.followup_hold import (
     remove_holder_edge,
     starts_waiting,
 )
+from fused_memory.middleware.followup_promotion_escalation import file_followup_promotion_failure
 from fused_memory.middleware.live_task_write_guard import (
     FileFindingFn,
     guarded_recon_task_write,
@@ -236,6 +237,8 @@ if TYPE_CHECKING:
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
 
 # The escalation-gate stamp, named once so the writers stay greppably
 # coupled. WRITERS: ``operational_routing_guard.inject_operational_routing``
@@ -2179,12 +2182,13 @@ class TaskInterceptor:
             else:
                 result = dict(await _do_set_task_status_write())
             if interceptor_write_succeeded(result):
-                await self._promote_after_write(
-                    result, 'promote_on_transition',
+                await self._run_promotion(
+                    'promote_on_transition',
                     lambda: self._promote_on_transition(
                         tm, project_root, task_id, before,
                         old_status=old_status, status=status, release_holder=release_holder,
                     ),
+                    project_root=project_root, task_id=task_id, result=result,
                 )
 
         # 4b. False-success propagation guard (task 2649 step-11). The
@@ -2359,24 +2363,35 @@ class TaskInterceptor:
             known_roots=known_roots,
         )
 
-    @staticmethod
-    async def _promote_after_write(
-        result: dict[str, Any],
+    async def _run_promotion(
+        self,
         stage: str,
-        promotion: Callable[[], Awaitable[object]],
+        promotion: Callable[[], Awaitable[_T]],
         *,
+        project_root: str,
+        task_id: str | None,
+        result: dict[str, Any] | None = None,
         warnings_key: str = 'post_write_warnings',
-    ) -> None:
-        """Run a promotion its trigger's landed write set off; its failure is a warning on *result*.
+    ) -> _T | None:
+        """Run a follow-up promotion; a failure is logged, noted on *result* and escalated, never raised.
 
-        The trigger's write has committed, so raising would skip its event and reconciliation for
-        a write that happened. Every trigger repeats safely: a task already promoted is skipped.
+        A trigger's write has committed before its promotion runs, so raising would skip its event
+        and reconciliation for a write that happened. Every trigger repeats safely: a task already
+        promoted is skipped. *task_id* is the task whose trigger this serves, None for the
+        repromote sweep. Returns the promotion's value, None when it failed.
         """
         try:
-            await promotion()
+            return await promotion()
         except Exception as exc:
-            logger.warning('followup promotion (%s) failed after its write landed', stage, exc_info=True)
-            result.setdefault(warnings_key, []).append({'stage': stage, 'error': str(exc)})
+            logger.warning(
+                'followup promotion (%s) failed for task %s in %s', stage, task_id, project_root, exc_info=True,
+            )
+            if result is not None:
+                result.setdefault(warnings_key, []).append({'stage': stage, 'error': str(exc)})
+            await asyncio.to_thread(
+                file_followup_promotion_failure, project_root, stage=stage, task_id=task_id, error=exc,
+            )
+            return None
 
     def hold_emit(self, project_root: str) -> HoldEmit:
         """Journal a hold or promotion event for *project_root*; the emitter every ``followup_hold`` call takes."""
@@ -2424,9 +2439,10 @@ class TaskInterceptor:
         It promotes whatever is still held, so a release that stopped partway can be finished.
         """
         if interceptor_write_succeeded(result) and releases_holder(before, status, release_holder=release_holder):
-            await self._promote_after_write(
-                result, 'release_holder',
+            await self._run_promotion(
+                'release_holder',
                 lambda: release_held(tm, project_root, int(task_id), emit=self.hold_emit(project_root)),
+                project_root=project_root, task_id=task_id, result=result,
             )
         return result
 
@@ -4067,12 +4083,13 @@ class TaskInterceptor:
         carry = await self._carry_combine_defects(tm, project_root, decision.target_id, defect_events)
         if not hold_scope(candidate_metadata, candidate.priority):
             target_id = decision.target_id
-            await self._promote_after_write(
-                combined, 'promote_combined',
+            await self._run_promotion(
+                'promote_combined',
                 lambda: promote(
                     tm, project_root, int(target_id),
                     by=PromotionCause.COMBINE, ref=ticket_id, emit=self.hold_emit(project_root),
                 ),
+                project_root=project_root, task_id=target_id, result=combined,
             )
         await self._advise_text_amendment(
             decision.target_id,
@@ -5300,11 +5317,12 @@ class TaskInterceptor:
                         e,
                     )
             if birth_holder is None and kwargs.get('dependencies'):
-                await self._promote_after_write(
-                    result_dict, 'promote_dependencies',
+                await self._run_promotion(
+                    'promote_dependencies',
                     lambda: promote_dependencies_of(
                         tm, project_root, int(task_id_str), emit=self.hold_emit(project_root),
                     ),
+                    project_root=project_root, task_id=task_id_str, result=result_dict,
                     warnings_key='post_create_warnings',
                 )
 
@@ -6336,9 +6354,10 @@ class TaskInterceptor:
                 # direct interceptor callers (task C2).
                 return e.to_error_dict()
             if interceptor_write_succeeded(result):
-                await self._promote_after_write(
-                    result, 'promote_after_update',
+                await self._run_promotion(
+                    'promote_after_update',
                     lambda: promote_after_update(tm, project_root, promotion, emit=self.hold_emit(project_root)),
+                    project_root=project_root, task_id=task_id, result=result,
                 )
             # Under the lock, before audit-trail rotation: confirms THIS write, not a rewrite.
             if is_recon_stage_write and interceptor_write_succeeded(result):
@@ -6610,11 +6629,12 @@ class TaskInterceptor:
                     )
                 )
                 if interceptor_write_succeeded(result):
-                    await self._promote_after_write(
-                        result, 'promote_dependencies',
+                    await self._run_promotion(
+                        'promote_dependencies',
                         lambda: promote_dependencies_of(
                             tm, project_root, int(task_id), emit=self.hold_emit(project_root),
                         ),
+                        project_root=project_root, task_id=task_id, result=result,
                     )
         except DependencyCycle as e:
             return e.to_error_dict()
