@@ -737,6 +737,96 @@ class TestTheReversePointer:
         )
 
 
+class TestTheDeletingAgent:
+    """`deleting_agent_id` — WHO issued the delete (task 4861).
+
+    `deleter` is a closed vocabulary of delete-PATH tags (enumerated by
+    `recon_self_model.MEM0_TOMBSTONE_DELETERS`), so an agent-issued delete
+    records its issuing agent in a separate top-level field rather than in
+    `deleter`. Like `absorbed_by`, it is not part of the victim identity
+    projection: it describes the deletion, not the victim.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_issuing_agent_is_recorded_beside_every_existing_field(self):
+        memory_service, ledger = _svc_with_ledger()
+
+        await record_mem0_deletion_tombstone(
+            memory_service,
+            'dark_factory',
+            'mem-victim-uuid',
+            victim_metadata=_VICTIM_METADATA,
+            victim_created_at='2026-07-28T00:00:00+00:00',
+            deleter='consolidate_memories',
+            deleting_run_id='run-deleter',
+            deleting_agent_id='recon-stage-memory_consolidator',
+            absorbed_by='canonical-uuid',
+            now=_NOW,
+        )
+
+        payload = json.loads(ledger.upsert.await_args.args[0].payload_json)
+        assert payload['deleting_agent_id'] == 'recon-stage-memory_consolidator'
+        assert payload['deleter'] == 'consolidate_memories'
+        assert payload['deleting_run_id'] == 'run-deleter'
+        assert payload['absorbed_by'] == 'canonical-uuid'
+        assert payload['created_at'] == '2026-07-28T00:00:00+00:00'
+        assert {key: payload[key] for key in ('kind', 'record_type', 'source', 'recon_pool', 'run_id')} == {
+            'kind': 'cycle_summary',
+            'record_type': 'ledger_stamp',
+            'source': 'cycle_summary_mirror',
+            'recon_pool': 'stage1_cycle_summary',
+            'run_id': 'run-victim',
+        }
+
+    @pytest.mark.asyncio
+    async def test_absent_is_written_as_an_explicit_none(self):
+        """PRESENT-with-None, the same posture `absorbed_by` takes: only
+        presence distinguishes "no agent recorded" (a Python sweep) from a
+        tombstone written before the field existed."""
+        memory_service, ledger = _svc_with_ledger()
+
+        await record_mem0_deletion_tombstone(
+            memory_service,
+            'dark_factory',
+            'mem-victim-uuid',
+            victim_metadata=_VICTIM_METADATA,
+            victim_created_at='2026-07-28T00:00:00+00:00',
+            deleter='stage1_cycle_summary_trim',
+            deleting_run_id='run-deleter',
+            now=_NOW,
+        )
+
+        payload = json.loads(ledger.upsert.await_args.args[0].payload_json)
+        assert 'deleting_agent_id' in payload
+        assert payload['deleting_agent_id'] is None
+
+    @pytest.mark.asyncio
+    async def test_the_batch_form_stamps_every_victim_with_the_same_agent(self):
+        memory_service, ledger = _svc_with_ledger()
+        victims = [
+            {
+                'id': f'victim-{i}',
+                'metadata': _VICTIM_METADATA,
+                'created_at': '2026-07-28T00:00:00+00:00',
+            }
+            for i in range(3)
+        ]
+
+        written = await record_mem0_deletion_tombstones(
+            memory_service,
+            'dark_factory',
+            victims,
+            deleter='mcp_delete_memory',
+            deleting_run_id='run-deleter',
+            deleting_agent_id='claude-interactive',
+            now=_NOW,
+        )
+
+        assert written == 3
+        payloads = [json.loads(r.payload_json) for r in ledger.upsert_many.await_args.args[0]]
+        assert [p['deleting_agent_id'] for p in payloads] == ['claude-interactive'] * 3
+
+
 class TestSweepDeletionGuardReadsRealTombstones:
     """The sweep-deletion guard against the REAL tombstone substrate (task 5271).
 
