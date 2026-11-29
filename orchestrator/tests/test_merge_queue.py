@@ -18573,6 +18573,7 @@ class TestSMWGenerationChain:
             return_value=AdvanceOutcome('advanced', advanced_sha='merge-commit-smw')
         )
         git_ops.cleanup_merge_worktree = AsyncMock()
+        git_ops.promote_warm_base_if_due = AsyncMock(return_value=None)
 
         worker = SpeculativeMergeWorker(git_ops, queue)
 

@@ -249,6 +249,7 @@ from orchestrator.merge_lane.types import (
     fell_to_main,
     item_merge_wt,
     lease_activity,
+    own_verify_passed,
 )
 from orchestrator.merge_lane.verify_base_detector import (
     alarm_verify_base_divergence,
@@ -13838,7 +13839,7 @@ class SpeculativeMergeWorker:
         merge_queue.py extraction bar asks for a straight factoring or none at
         all, and this is not one: the head path owns a CAS RETRY LOOP, an
         ephemeral/warm ``merge_wt`` to dispose, ``_maybe_schedule_shadow_compare``,
-        ``_maybe_run_drift_check``, ``refresh_warm_base``, a
+        ``_maybe_run_drift_check``, ``promote_warm_base_if_due``, a
         ``_GenerationChainContext`` and a ``started_monotonic`` — none of which
         a link has (it has no ``RealMergeItem`` at all, only a queued
         ``MergeRequest`` and a SHA).  Unifying them would need a flag argument
@@ -14823,6 +14824,7 @@ class SpeculativeMergeWorker:
                 item=item, sha=merge_commit, merge_wt=merge_wt,
                 spec_warm=_vr_spec_warm, warm_results=_warm_results,
                 verified_commit=merge_commit,
+                own_verify_passed=own_verify_passed(vr, chain_adopted=entry.chain_adopted),
             ))
             return advanced
 
@@ -15062,17 +15064,8 @@ class SpeculativeMergeWorker:
                 self, self._git_ops, req, merge_commit,
                 verifier=self._verifier,
             )
-            # D10 promote-provenance: advance the rolling warm base
-            # from the _merge-verify lane's target (the just-landed
-            # commit's warm build).  Gated on the warm worktree name
-            # so the refresh only fires when the verify ran in the
-            # persistent _merge-verify lane (knob on, safety-valve
-            # not due) — i.e. the source is the post-CAS confirmed
-            # head.  On the cold/ephemeral round the base stays at
-            # H-1 (benign-degrading, never blocks dispatch).
-            # refresh_warm_base is best-effort and never raises.
-            if merge_wt.name == PERSISTENT_MERGE_WORKTREE_NAME:
-                await self._git_ops.refresh_warm_base()
+            # Which landings promote, and when: orchestrator/warm_base_promote.py.
+            await self._git_ops.promote_warm_base_if_due(merge_wt, candidate.built_commit)
         # ── task 3186 (PRD δ): THE IN-ORDER CAS WALK ────────────
         # Chain item #1 (this entry) is now on main; I2..Ik follow,
         # in order, on the SAME tip verdict's authority.  Placed

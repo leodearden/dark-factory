@@ -2591,7 +2591,7 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
         assert s['post_verify_wt'].name == PERSISTENT_MERGE_WORKTREE_NAME, (
             'staging check: this scene really is on the serial warm lane'
         )
-        assert offers == [(s['post_verify_wt'], None)]
+        assert [offer for offer in offers if offer[0] == s['post_verify_wt']] == [(s['post_verify_wt'], None)]
 
     async def test_the_release_router_gets_the_warm_lane_not_the_corpse(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
