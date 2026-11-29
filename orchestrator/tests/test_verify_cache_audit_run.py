@@ -266,7 +266,7 @@ class TestRunAudit:
             '#   | ..F. [ 40%]', '#   | FAILED tests/t.py:hung - echoed', '#   | == 1 failed in 1.0s ==',
         ], report
         record = await _lane_record(tmp_path, report)
-        assert record.failures == ()
+        assert [failure.node for failure in record.failures] == ['alpha::tests/t.py::hung'], report
         assert record.session_complete is False
 
     async def test_a_timed_out_module_that_printed_nothing_quotes_why_it_ended(self, tree, capsys):

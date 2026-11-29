@@ -35,6 +35,9 @@ PYTEST_TESTS_FAILED = 1
 #: How much of one failure's pytest section the report quotes; the rest stays in the module's log.
 SECTION_MAX_LINES = 60
 
+#: How much of the end of a no-verdict module's output the report quotes; the rest stays in its log.
+TAIL_MAX_LINES = 40
+
 _NODE_SEPARATOR = '::'
 _QUOTE = '#   | '
 
@@ -76,6 +79,7 @@ class ModuleRun:
     failures: tuple[PytestFailure, ...]
     log_path: Path
     sections: Mapping[PytestFailure, str] = field(default_factory=dict)
+    output_tail: tuple[str, ...] = ()
 
     @property
     def completed(self) -> bool:
@@ -130,9 +134,10 @@ async def run_module(tree: Path, mc: ModuleConfig, env: dict[str, str], timeout:
     if not mc.test_command:
         raise ValueError(f'module {mc.prefix!r} declares no test_command')
     log_path = log_dir / f'{mc.prefix.replace("/", "--")}.log'
-    returncode, _, timed_out = await _run_cmd(mc.test_command, tree, timeout, env=env, log_path=log_path)
-    failures, sections = await asyncio.to_thread(_parse_log, log_path)
-    return ModuleRun(mc.prefix, returncode, _module_end(returncode, timed_out), failures, log_path, sections)
+    returncode, message, timed_out = await _run_cmd(mc.test_command, tree, timeout, env=env, log_path=log_path)
+    failures, sections, tail = await asyncio.to_thread(_parse_log, log_path, message)
+    ended = _module_end(returncode, timed_out)
+    return ModuleRun(mc.prefix, returncode, ended, failures, log_path, sections, tail)
 
 
 def _module_end(returncode: int, timed_out: bool) -> ModuleEnd:
@@ -141,19 +146,29 @@ def _module_end(returncode: int, timed_out: bool) -> ModuleEnd:
     return ModuleEnd.SIGNAL if classify_exit(returncode) is EndedBy.SIGNAL else ModuleEnd.EXIT
 
 
-def _parse_log(log_path: Path) -> tuple[tuple[PytestFailure, ...], dict[PytestFailure, str]]:
+def _parse_log(
+    log_path: Path, message: str,
+) -> tuple[tuple[PytestFailure, ...], dict[PytestFailure, str], tuple[str, ...]]:
+    """The failures, their sections and the output tail of *log_path*, whose tail is *message* if it holds nothing.
+
+    *message* is verify.py::_run_cmd's second slot, the only cause of a run that timed out
+    silently or never wrote its log.
+    """
     output = log_path.read_bytes().decode(errors='replace') if log_path.exists() else ''
     failures = parse_pytest_failures(output)
-    return failures, failure_sections(output, failures)
+    tail = (output or message).rstrip('\n').splitlines()[-TAIL_MAX_LINES:]
+    return failures, failure_sections(output, failures), tuple(tail)
 
 
 def render_report(runs: Sequence[ModuleRun], elapsed: float) -> list[str]:
-    """The report's lines: each failure module-qualified, their quoted sections, each module's end, then a pytest-shaped summary.
+    """The report's lines: each failure module-qualified, their quoted sections, the quoted end of each
+    no-verdict module's output, each module's end, then a pytest-shaped summary.
 
     The summary line is the lane's proof of a complete session, so it is printed only when every module completed.
     """
     lines = [_failure_line(run.module, failure) for run in runs for failure in run.failures]
     lines += [line for run in runs for failure in run.failures for line in _section_lines(run, failure)]
+    lines += [line for run in runs for line in _tail_lines(run)]
     lines += [f'# {run.module}: rc={run.returncode} ended={run.ended} log={run.log_path}' for run in runs]
     if runs and all(run.completed for run in runs):
         kinds = [failure.kind for run in runs for failure in run.failures]
@@ -180,6 +195,16 @@ def _section_lines(run: ModuleRun, failure: PytestFailure) -> list[str]:
         f'# {failure.kind} {AuditNode(run.module, failure.node_id)}:',
         *(f'{_QUOTE}{_unlinked(line)}' for line in shown),
         *([f'{_QUOTE}... {hidden} more lines in {run.log_path}'] if hidden else []),
+    ]
+
+
+def _tail_lines(run: ModuleRun) -> list[str]:
+    """The end of *run*'s output if it reached no verdict, quoted so its cause outlives the tree."""
+    if run.completed or not run.output_tail:
+        return []
+    return [
+        f'# {run.module} reached no verdict; its output ended:',
+        *(f'{_QUOTE}{_unlinked(line)}' for line in run.output_tail),
     ]
 
 
