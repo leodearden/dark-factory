@@ -612,6 +612,22 @@ check ran in. Single normative statement of the rule:
   run failed or the queue is overflowing. This is **infrastructure**: tell the
   human with full detail, leave pending, do NOT attempt automated fixes. Also
   file a DecisionRecord via `write-decision`.
+- **`recon_cycle_stalled`** (blocking, L1) — a full cycle made no progress for
+  longer than `reconciliation.cycle_progress_stall_threshold_seconds`, while
+  the process stayed responsive. Progress means a stage transition or a write
+  to the executing stage CLI's transcript. Filed by
+  `fused-memory/src/fused_memory/reconciliation/cycle_progress_alarm.py::CycleProgressAlarm`
+  under task id `recon-<run8>`. The detail names `project_id`, `run_id`,
+  `stage`, `stage_run_id`, `last_progress_at` and the stall age.
+  - **verify-fixed** when `/health` `recon_busy` no longer lists the `run_id`,
+    or the run's journal row is no longer `running`:
+    `resolve_issue(..., action='resume', resolution="Verified fixed: <check>
+    in <context>")`, naming the check and the context it ran in.
+  - Otherwise it is **infrastructure**: tell the human with full detail, leave
+    it pending, and file a DecisionRecord via `write-decision`.
+  - **NEVER restart fused-memory to clear it.** Diagnose, don't guess: a
+    restart destroys the in-flight cycle the record exists to diagnose.
+  - A later stall of the same run, after it advanced, is a new record by design.
 - **`infra_issue`** (blocking) — DB/MCP/service problems. **Priority 1 — system
   stability:** tell the human immediately, leave pending, do not auto-fix. Also
   file a DecisionRecord via `write-decision`.
