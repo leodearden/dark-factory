@@ -430,6 +430,15 @@ dispositions, not just the top-level `reloaded` flag. Full tier lists and
 workflow: **`OPERATIONS.md` §"Config reload vs restart"** and
 `plans/config-hot-reload-prd.md`.
 
+Confirm that a name IS an orchestrator config key before you plan around
+it: its tier, how an edit lands, what depends on it.
+
+- **Config key**: `uv run --project orchestrator orchestrator describe-config-key <dotted.path>`
+Exit 0 prints the key's type, accepted values and reload tier. Exit 1 means no
+such key, and the output names any field that takes the name as a value or
+holds a key of that name under another parent. A name in a PRD, or in a
+field's value, is not a key until this says it is. Detail: `OPERATIONS.md` §6.
+
 ## Orchestrator Fleet Redeploy
 
 Three deliberately orthogonal restart mechanisms act on the fleet:
