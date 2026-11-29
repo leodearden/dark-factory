@@ -290,16 +290,18 @@ class EligibilityClock:
         self._seeded_at = seeded_at
 
     def observe(self, task_ids: Iterable[str], now: datetime) -> None:
-        """Stamp *now* for every candidate missing either stamp."""
+        """A missing watchdog anchor is stamped at *now*; a missing first-eligible
+        stamp is taken from the task's held anchor, else *now*; so a
+        first-eligible stamp is never later than the anchor."""
         new = {
-            tid: now for tid in task_ids
+            tid: self._anchors.get(tid, now) for tid in task_ids
             if tid not in self._anchors or tid not in self._first_eligible
         }
         if not new:
             return
-        for tid in new:
-            self._anchors.setdefault(tid, now)
-            self._first_eligible.setdefault(tid, now)
+        for tid, at in new.items():
+            self._anchors.setdefault(tid, at)
+            self._first_eligible.setdefault(tid, at)
         if self._store is None:
             return
         try:
