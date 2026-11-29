@@ -51,6 +51,19 @@ PROJECT_ROOT = '/tmp/root'
 KNOWN_PROJECTS = {'dark_factory': PROJECT_ROOT}
 
 
+def _reads_of(get_memory_by_id: AsyncMock, memory_id: str) -> list[Any]:
+    """The point reads of *memory_id*, however the id was passed.
+
+    The tool also reads the DOOMED id once, just before the delete, to build
+    its tombstone (task 4861), so the gate's reads of a replacement are
+    counted by id rather than by total.
+    """
+    return [
+        call for call in get_memory_by_id.await_args_list
+        if memory_id in (*call.args, *call.kwargs.values())
+    ]
+
+
 def _parse_result(result):
     """Parse a FastMCP call_tool result (list of TextContent) into a dict."""
     if isinstance(result, list):
@@ -1117,7 +1130,9 @@ class TestReplacementMustResolveAndDiffer:
         assert result['status'] == 'deleted'
         service.delete_memory.assert_awaited_once()
         interceptor.update_task.assert_awaited_once()
-        service.get_memory_by_id.assert_awaited_once_with('dark_factory', SURVIVOR)
+        assert [call.args for call in _reads_of(service.get_memory_by_id, SURVIVOR)] == [
+            ('dark_factory', SURVIVOR)
+        ]
 
     @pytest.mark.asyncio
     async def test_no_live_citers_pays_for_no_existence_read(self):
@@ -1130,7 +1145,7 @@ class TestReplacementMustResolveAndDiffer:
         result = await _call_delete(mcp_server, replacement_memory_id=HALLUCINATED)
 
         assert result['status'] == 'deleted'
-        service.get_memory_by_id.assert_not_awaited()
+        assert _reads_of(service.get_memory_by_id, HALLUCINATED) == []
 
     @pytest.mark.asyncio
     async def test_inactive_gate_pays_for_no_existence_read(self, interceptor):
@@ -1573,7 +1588,7 @@ class TestCascadeCitationRepointPass:
         )
 
         assert result['status'] == 'deleted'
-        assert mock_service.get_memory_by_id.await_count == 1
+        assert len(_reads_of(mock_service.get_memory_by_id, SURVIVOR)) == 1
         # The repoint pass's citation scan is NOT memoized and must not become
         # so: it is the fail-closed guarantee, and a task can begin citing a
         # doomed id at any moment. One batched pre-flight read, then one live

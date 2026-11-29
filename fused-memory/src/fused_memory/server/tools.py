@@ -162,6 +162,10 @@ from fused_memory.server.consolidation import (
     validate_consolidate_args,
     validate_proposal_args,
 )
+from fused_memory.server.delete_tombstone import (
+    read_delete_victim,
+    tombstone_confirmed_delete,
+)
 from fused_memory.server.entities_gate import entities_gate
 from fused_memory.server.entity_mint_authz import (
     resolve_entity_mint_authorization,
@@ -5808,6 +5812,11 @@ def create_mcp_server(
         repoints anything, so a delete refused for having children has not
         rewritten any task's metadata either — nothing happened, in both
         senses.
+
+        A confirmed ``store='mem0'`` delete leaves a deletion tombstone for
+        every record it destroyed, cascaded children included, readable from
+        ``get_memory_by_id`` on the dead id; the result reports
+        ``tombstones_written`` and ``tombstones_expected``.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -6024,6 +6033,11 @@ def create_mcp_server(
                     'hint': ' '.join(p for p in (rejection.get('hint'), note) if p),
                 }
             return rejection
+        victim = (
+            await read_delete_victim(memory_service, project_id, resolved_id)
+            if store == 'mem0'
+            else None
+        )
         result = await memory_service.delete_memory(
             memory_id=resolved_id,
             store=store,
@@ -6036,6 +6050,14 @@ def create_mcp_server(
         )
         if repoint_stats and isinstance(result, dict):
             result = {**result, **repoint_stats}
+        if victim is not None and isinstance(result, dict):
+            result = {
+                **result,
+                **await tombstone_confirmed_delete(
+                    memory_service, project_id, victim, result,
+                    agent_id=agent_id, causation_id=causation_id,
+                ),
+            }
         return result
 
     @mcp.tool()
