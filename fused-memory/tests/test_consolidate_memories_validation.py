@@ -26,6 +26,7 @@ from fused_memory.models.enums import MemoryCategory
 from fused_memory.server.consolidation import (
     ProposalLimits,
     ProposalShapeCode,
+    claim_problems,
     proposal_shape_codes,
     validate_consolidate_args,
     validate_proposal_args,
@@ -898,3 +899,28 @@ class TestProposalShapeCodes:
         codes = _shape_codes(topic='Not A Slug')
         assert isinstance(codes, tuple)
         assert all(isinstance(c, ProposalShapeCode) for c in codes)
+
+
+
+class TestClaimProblems:
+    """The claim arm, public: the executor's adjudicator claim check binds it."""
+
+    _VALID = 'Stage 1 drains the queue before the watchdog revives a wedged unit.'
+
+    def test_a_valid_claim_has_no_problem(self):
+        assert claim_problems(self._VALID, _TOPIC, _LIMITS) == []
+
+    def test_a_multi_line_claim_is_named(self):
+        problems = claim_problems(self._VALID + '\nand a second line here', _TOPIC, _LIMITS)
+
+        assert any('single line' in problem for problem in problems)
+
+    def test_a_claim_over_the_limit_is_named(self):
+        tight = ProposalLimits(claim_max_chars=20, member_min=2, member_max=20)
+
+        problems = claim_problems(self._VALID, _TOPIC, tight)
+
+        assert any('over the 20 limit' in problem for problem in problems)
+
+    def test_no_topic_is_accepted(self):
+        assert claim_problems(self._VALID, None, _LIMITS) == []

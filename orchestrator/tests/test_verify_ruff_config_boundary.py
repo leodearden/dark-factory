@@ -46,6 +46,8 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import run_verification
 from orchestrator.verify_cmd import split_and_chain_segments
 
+_REAL_RUN_CMD = verify._run_cmd
+
 
 @pytest.fixture(autouse=True)
 def _clear_escape_latch():
@@ -320,6 +322,56 @@ def _escape_records(caplog):
     ]
 
 
+class _SpawnStubAlreadyLive(RuntimeError):
+    """``_stubbed_spawn`` was entered while ``verify._run_cmd`` was already stubbed."""
+
+
+@contextlib.contextmanager
+def _stubbed_spawn(
+    *, lint_rc: int, lint_timed_out: bool = False, lint_marker: str = 'ruff',
+):
+    """Stub ONLY verify's spawn seam for the block; enter it once per batch.
+
+    Every non-lint leg succeeds silently; the leg whose command contains
+    *lint_marker* answers *lint_rc* / *lint_timed_out*.
+    """
+    if verify._run_cmd is not _REAL_RUN_CMD:
+        raise _SpawnStubAlreadyLive(
+            f'verify._run_cmd is already stubbed ({verify._run_cmd!r}): a spawn'
+            ' stub entered per concurrent leg nests, and any exit order but LIFO'
+            ' leaves one installed for the rest of the worker; stub once around'
+            ' the batch with _stubbed_spawn'
+        )
+
+    async def spy_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+        if lint_marker not in cmd:
+            return 0, '', False
+        return (
+            lint_rc,
+            ('E501 line too long\n' if lint_rc else ''),
+            lint_timed_out,
+        )
+
+    with patch('orchestrator.verify._run_cmd', side_effect=spy_run_cmd):
+        yield
+
+
+async def _verify(worktree, tmp_path, *, max_retries: int = 0, **module_overrides: Any):
+    """Run the REAL run_verification once, patching nothing itself."""
+    config = OrchestratorConfig(
+        verify_admission_slots_dir=str(tmp_path / 'slots'),
+        verify_admission_task_slots=1,
+    )
+    return await run_verification(
+        worktree=worktree,
+        config=config,
+        module_config=_module_config(**module_overrides),
+        role='task',
+        attempt_id=None,
+        max_retries=max_retries,
+    )
+
+
 async def _verify_with_stubbed_spawn(
     worktree,
     tmp_path,
@@ -339,29 +391,38 @@ async def _verify_with_stubbed_spawn(
     a PURE timeout failure; *module_overrides* reach ``_module_config`` so a
     test can point the lint leg at a non-ruff linter, and *lint_marker* is the
     substring identifying that leg's command to the stub.
+
+    Sequential use only: concurrent legs share one ``_stubbed_spawn`` around
+    the batch and each await ``_verify``.
     """
-    async def spy_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
-        if lint_marker not in cmd:
-            return 0, '', False
-        return (
-            lint_rc,
-            ('E501 line too long\n' if lint_rc else ''),
-            lint_timed_out,
+    with _stubbed_spawn(
+        lint_rc=lint_rc, lint_timed_out=lint_timed_out, lint_marker=lint_marker,
+    ):
+        return await _verify(
+            worktree, tmp_path, max_retries=max_retries, **module_overrides,
         )
 
-    config = OrchestratorConfig(
-        verify_admission_slots_dir=str(tmp_path / 'slots'),
-        verify_admission_task_slots=1,
-    )
-    with patch('orchestrator.verify._run_cmd', side_effect=spy_run_cmd):
-        return await run_verification(
-            worktree=worktree,
-            config=config,
-            module_config=_module_config(**module_overrides),
-            role='task',
-            attempt_id=None,
-            max_retries=max_retries,
-        )
+
+class TestSpawnStubHelper:
+    """The module's spawn stub refuses to nest over a live one (task 12093)."""
+
+    @pytest.mark.asyncio
+    async def test_a_spawn_stub_is_refused_while_another_is_live(self, tmp_path):
+        """Per-leg spawn stubs nest when legs run concurrently, and any exit
+        order but LIFO leaves one installed for the rest of the worker.
+
+        The refusal comes at stub entry, so the worktree is never read.
+        """
+        with (
+            patch(
+                'orchestrator.verify._run_cmd',
+                side_effect=AssertionError('the live stub must not be reached'),
+            ),
+            pytest.raises(_SpawnStubAlreadyLive),
+        ):
+            await _verify_with_stubbed_spawn(tmp_path, tmp_path, lint_rc=0)
+
+        assert verify._run_cmd is _REAL_RUN_CMD
 
 
 class TestEscapeIsReportedLoudly:
@@ -940,19 +1001,20 @@ class TestLatchDedupesUnderCONCURRENTLintLegs:
         _parent, worktree, _target = geometry
         _write_project(worktree, 'wtproj', declares_ruff=False)
 
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.verify'):
+        with (
+            caplog.at_level(logging.DEBUG, logger='orchestrator.verify'),
+            _stubbed_spawn(lint_rc=0),
+        ):
             # The production shape verbatim: gather, not sequential awaits.
             await asyncio.gather(*(
-                _verify_with_stubbed_spawn(
-                    worktree, tmp_path, lint_rc=0, prefix=f'mod{i}',
-                )
-                for i in range(4)
+                _verify(worktree, tmp_path, prefix=f'mod{i}') for i in range(4)
             ))
 
         assert len(probe_spy) == 1, (
             f'concurrent lint legs each spawned a probe: {probe_spy}'
         )
         assert len(_escape_records(caplog)) == 1
+        assert verify._run_cmd is _REAL_RUN_CMD
 
     @pytest.mark.asyncio
     async def test_concurrent_unmeasurable_probes_still_plateau_at_the_cap(

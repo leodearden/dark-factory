@@ -40,6 +40,7 @@ class ReviewerFailureKind(enum.StrEnum):
     NO_VERDICT = 'no_verdict'
     AGENT_FAILURE = 'agent_failure'
     EXCEPTION = 'exception'
+    MISATTRIBUTED = 'misattributed'
     UNCLASSIFIED = 'unclassified'
 
 
@@ -74,6 +75,11 @@ _POLICY: Mapping[ReviewerFailureKind, _KindPolicy] = MappingProxyType({
     ),
     ReviewerFailureKind.EXCEPTION: _KindPolicy(
         'reviewer invocation raised', requeue_eligible=False, retry_in_phase=True,
+    ),
+    ReviewerFailureKind.MISATTRIBUTED: _KindPolicy(
+        'verdict cites no file the change under review touches (suspected cross-task misattribution)',
+        requeue_eligible=False,
+        retry_in_phase=False,
     ),
     ReviewerFailureKind.UNCLASSIFIED: _KindPolicy(
         'unclassified reviewer error', requeue_eligible=False, retry_in_phase=True,

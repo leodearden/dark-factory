@@ -27,6 +27,8 @@ GIT_FILE_WRITING_FLAGS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     'status': (),
     'rev-parse': (),
     'ls-files': (),
+    'merge-base': (),
+    'ls-tree': (),
 })
 
 

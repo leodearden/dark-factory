@@ -13,7 +13,7 @@ The emitter is NOT monkeypatched. Every server registers `dark_factory` at
 queue through its own API.
 
 The content says "has been applied": `applied` is outside
-`task_filter.PRESENT_TENSE_COMPLETION_RE`, so the recon-only 2824 gate cannot
+`recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE`, so the recon-only 2824 gate cannot
 fire on it and a recon-stage agent_id observes THIS gate in isolation.
 """
 

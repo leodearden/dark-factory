@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ from escalation import archive
 from escalation.amendments import (
     MAX_AMENDMENT_DETAIL_CHARS,
     MAX_AMENDMENT_LINE_CHARS,
+    RepeatScope,
     append_amendment_capped,
     elide,
     has_framing,
@@ -50,6 +51,7 @@ from escalation.declared_pins import normalise_declarers
 from escalation.models import (
     PERSIST_CHECK_ABSENT,
     PERSIST_CHECK_UNREADABLE,
+    RESOLUTION_CLASS_REQUIRED_CODE,
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
@@ -58,6 +60,7 @@ from escalation.models import (
     max_severity,
     note_to_file_class_conflict,
     recut_action_conflict,
+    resolution_class_missing,
 )
 
 logger = logging.getLogger(__name__)
@@ -373,18 +376,37 @@ def blank_resolve_outcome() -> ResolveOutcome:
     }
 
 
+class ResolutionClassRequired(ValueError):
+    """A close of a record whose level requires a resolution_class stated none.
+
+    Raised before anything is written; :attr:`code` is the wire code
+    ``escalation/src/escalation/server.py::resolve_issue`` answers with, and the
+    message names the record, its level and the resolver.
+    """
+
+    code = RESOLUTION_CLASS_REQUIRED_CODE
+
+    def __init__(self, reason: str, *, resolved_by: str | None) -> None:
+        super().__init__(f'{reason} (resolved_by={resolved_by!r})')
+
+
 def _stamped_resolution_class(
     escalation: Escalation, resolution_class: str | None, resolved_by: str | None,
 ) -> str | None:
     """The class a terminal write stamps: *resolution_class*, else the resolver default.
 
-    ``ValueError`` with ``models.note_to_file_class_conflict``'s message when
-    *escalation* cannot carry that class.
+    ``ResolutionClassRequired`` when *escalation*'s level requires a class and
+    neither supplies one (``models.resolution_class_missing``); ``ValueError``
+    with ``models.note_to_file_class_conflict``'s message when *escalation*
+    cannot carry that class.
     """
     stamped = (
         resolution_class if resolution_class is not None
         else default_resolution_class_for_resolver(resolved_by)
     )
+    missing = resolution_class_missing(escalation, stamped)
+    if missing is not None:
+        raise ResolutionClassRequired(missing, resolved_by=resolved_by)
     conflict = note_to_file_class_conflict(escalation, stamped)
     if conflict is not None:
         raise ValueError(conflict)
@@ -450,7 +472,7 @@ def _is_late_resolution_worth_capturing(
 
 def _build_late_resolution(
     *, resolution: str, resolved_by: str | None, dismiss: bool,
-    prior_resolution_class: str | None, timestamp: str,
+    prior_resolution_class: str | None, ruled_by_human: bool | None, timestamp: str,
 ) -> tuple[LateResolution, int]:
     """Build one :class:`~escalation.models.LateResolution`, size-bounded.
 
@@ -480,6 +502,7 @@ def _build_late_resolution(
         'resolved_by': resolved_by,
         'dismiss': dismiss,
         'prior_resolution_class': prior_resolution_class,
+        'ruled_by_human': ruled_by_human,
     }
     return entry, lost
 
@@ -744,6 +767,22 @@ def _warn_cross_tier_duplicates(root_paths: list[Path], archive_paths: list[Path
                 f'Escalation {root_copy.stem!r} exists in both queue_dir and archive: '
                 f'{[str(p) for p in esc_paths]}; reconciliation may be needed'
             )
+
+
+def index_pending_l2_parents(records: Iterable[Escalation]) -> dict[str, frozenset[str]]:
+    """Map each member id to the ids of the pending level-2 records listing it.
+
+    The one definition of an L1's parents (task 3587).  A member with two
+    entries is a co-parent shape: resolution cascades only downward, so when
+    one parent closes the other is left pending over dismissed members.
+    """
+    parents: dict[str, set[str]] = {}
+    for record in records:
+        if record.level != 2 or record.status != 'pending':
+            continue
+        for member_id in record.members:
+            parents.setdefault(member_id, set()).add(record.id)
+    return {member_id: frozenset(ids) for member_id, ids in parents.items()}
 
 
 class EscalationQueue:
@@ -1412,6 +1451,18 @@ class EscalationQueue:
             grouped.setdefault(esc.task_id, []).append(esc)
         return grouped
 
+    def pending_l2_parents(self, member_ids: Iterable[str]) -> dict[str, frozenset[str]]:
+        """``index_pending_l2_parents`` over one pending scan, for *member_ids* only.
+
+        A requested id with no pending parent is absent from the result.
+        """
+        index = index_pending_l2_parents(self.get_pending())
+        return {
+            member_id: index[member_id]
+            for member_id in dict.fromkeys(member_ids)
+            if member_id in index
+        }
+
     def resolve(
         self, escalation_id: str, resolution: str, dismiss: bool = False,
         *, resolved_by: str | None = None, resolution_turns: int | None = None,
@@ -1420,6 +1471,7 @@ class EscalationQueue:
         resolution_action: str | None = None,
         recut: bool = False,
         outcome: ResolveOutcome | None = None,
+        ruled_by_human: bool | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1454,7 +1506,19 @@ class EscalationQueue:
         the caller's ``resolved_by`` (see ``escalation.classify.
         default_resolution_class_for_resolver``). A class the record cannot
         carry (``models.note_to_file_class_conflict``) raises ``ValueError``
-        inside the critical section before anything is written.
+        inside the critical section before anything is written. A record whose
+        level requires a class (``models.CLASS_REQUIRED_LEVELS``, level 2) closed
+        with neither an explicit class nor a non-null resolver default raises
+        ``ResolutionClassRequired`` there too, so the refusal writes nothing
+        (INV-1; plans/instruments-honesty-prd.md decision 8).
+
+        ``ruled_by_human`` (plans/instruments-honesty-prd.md decision 9): the
+        caller's assertion that a human ruled on this record, stamped beside
+        ``resolution_class`` on the applied path and forwarded through the
+        member cascade. The already-terminal path never moves the record's
+        flag: a captured late resolution records the assertion on its
+        ``late_resolutions`` entry, and an uncaptured call discards it with
+        its text.
 
         ``outcome`` (task 4495): an optional :class:`ResolveOutcome` dict filled
         in place with what this call DID — whether the resolution was actually
@@ -1570,6 +1634,7 @@ class EscalationQueue:
                         resolved_by=resolved_by,
                         dismiss=dismiss,
                         resolution_class=resolution_class,
+                        ruled_by_human=ruled_by_human,
                     )
                     if captured and outcome is not None:
                         outcome['late_resolution_captured'] = True
@@ -1589,6 +1654,8 @@ class EscalationQueue:
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             esc.resolution_class = stamped_class
+            if ruled_by_human is not None:
+                esc.ruled_by_human = ruled_by_human
             if granted_files is not None:
                 esc.granted_files = granted_files
             if resolution_action is not None:
@@ -1630,6 +1697,7 @@ class EscalationQueue:
                         dismiss=dismiss,
                         resolved_by=member_resolved_by,
                         resolution_class=esc.resolution_class,
+                        ruled_by_human=esc.ruled_by_human,
                     )
                 except Exception as e:
                     logger.warning(
@@ -1642,7 +1710,7 @@ class EscalationQueue:
     def _capture_late_resolution(
         self, escalation_id: str, esc: Escalation, *,
         resolution: str, resolved_by: str | None, dismiss: bool,
-        resolution_class: str | None,
+        resolution_class: str | None, ruled_by_human: bool | None,
     ) -> tuple[bool, str | None]:
         """Preserve one late resolution on an already-terminal *esc*.
 
@@ -1700,6 +1768,7 @@ class EscalationQueue:
             # Preserved so the correction destroys nothing and the
             # original derivation stays auditable.
             prior_resolution_class=prior_class if corrected else None,
+            ruled_by_human=ruled_by_human,
             timestamp=datetime.now(UTC).isoformat(),
         )
         prior_list = list(esc.late_resolutions)
@@ -2487,6 +2556,7 @@ class EscalationQueue:
     def amend(
         self, escalation_id: str, *, root_cause: str = '', summary: str = '',
         detail: str = '', options: list[str] | None = None, agent_role: str = '',
+        repeat_scope: RepeatScope = RepeatScope.RECORD_POSITION,
     ) -> AmendResult:
         """Append one framing :class:`~escalation.models.Amendment` to a pending record.
 
@@ -2514,6 +2584,13 @@ class EscalationQueue:
         only a RECORDED amendment bumps it and rewrites the file.  A repeat of
         what the record already says and an all-empty framing write nothing.
 
+        *repeat_scope* is passed to :func:`append_amendment_capped` and decides
+        what counts as already said.  The default is the record's last
+        position.  A periodic writer re-stating one fact each pass passes
+        ``RepeatScope.ROLE_LATEST``, so its unchanged statement stays a repeat
+        whatever other roles amended in between (task 3587).  The check runs
+        here, under the per-id lock, against the freshly loaded record.
+
         Serialized per-id by ``escalation_id_lock``; the result is computed
         inside it.  See :class:`AmendResult`.
         """
@@ -2537,6 +2614,7 @@ class EscalationQueue:
             recorded, dropped = append_amendment_capped(
                 esc, root_cause=root_cause, summary=summary, evidence=detail,
                 options=options, agent_role=agent_role, caller='amend',
+                repeat_scope=repeat_scope,
             )
             # Framing already passed has_framing above, so nothing recorded
             # can only mean the record already says it.

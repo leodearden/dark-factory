@@ -280,7 +280,7 @@ class TestExtractSnapshotEdgeTaskIds:
         cancelled, the over-selection direction the module docstring
         forbids. Same hazard, and the same copula-only remedy, as task
         2824's transitive-verb caveat on
-        task_filter.PRESENT_TENSE_COMPLETION_RE.
+        recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE.
 
         Note the last case is the false-positive twin of
         test_unblocked_is_not_a_blocked_marker: that test only exercises

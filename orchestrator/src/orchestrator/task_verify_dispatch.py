@@ -43,13 +43,16 @@ from orchestrator.task_verify_spec import (
 )
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_admission_gate import AdmissionPlan
+from orchestrator.verify_cache.remote_view import RemoteCache
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_plan import (
+    NO_SCREEN,
     derive_verify_plan,
     executed_module_prefixes,
-    with_artifact_consumer_modules,
+    task_screen,
+    with_demanded_modules,
 )
 from orchestrator.verify_runner import RunnerUnavailable
 
@@ -322,8 +325,11 @@ class _VerifyCall:
 
 @dataclass(frozen=True)
 class _TaskScope:
-    """*module_configs* is the task's set widened by its behavioural-artifact
-    consumers: the one set eligibility and the remote spec both use."""
+    """*module_configs* is the task's set widened by every module its plan
+    demands (``verify_plan.py::with_demanded_modules``): the one set the
+    remote spec ships. *executed_prefixes* are the modules the task's own
+    diff executes, its merge screen ids aside, so a ``remote_modules`` policy
+    keys on the task's own work rather than on the screen every task runs."""
 
     tip_sha: str
     base_sha: str | None
@@ -358,6 +364,22 @@ class _DecisionDraft:
             red_confirmed_locally=self.red_confirmed_locally,
             remote_wait_secs=self.remote_wait_secs,
         )
+
+
+def _planned_scope(
+    call: _VerifyCall, tip_sha: str, base_sha: str | None, files: tuple[str, ...],
+) -> _TaskScope:
+    """*call*'s module set, widened by one merge screen evaluation, and the prefixes its own diff executes.
+
+    Synchronous worktree reads and parsing, so the dispatcher runs it off the
+    event loop.
+    """
+    existing = [f for f in files if (call.worktree / f).is_file()]
+    reader = _worktree_reader(call.worktree)
+    screen = task_screen(call.config, call.module_configs, existing, 'task', reader)
+    modules = tuple(with_demanded_modules(call.config, call.module_configs, existing, 'task', screen))
+    unscreened = derive_verify_plan(existing, list(modules), call.config, reader, role='task', screen=NO_SCREEN)
+    return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(unscreened))
 
 
 def _worktree_reader(worktree: Path) -> Callable[[str], str | None]:
@@ -683,6 +705,10 @@ class TaskVerifyDispatcher(DispatchRecords):
             remote = verifying = asyncio.ensure_future(runner.run_task_verify(
                 spec, task_id=call.task_id, archive_root=call.archive_root,
                 event_store=call.event_store,
+                verify_cache=RemoteCache.of(
+                    call.verify_cache.registry if call.verify_cache is not None else None,
+                    call.config.verify_cache,
+                ),
             ))
             return await self._remote_verdict(verifying, host, draft)
         finally:
@@ -729,15 +755,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         tip_sha = tip.stdout.strip()
         base_sha = await self._git_ops.merge_base_with_main(tip_sha)
         files = await self._task_files(call, tip_sha, base_sha)
-        existing = [f for f in files if (call.worktree / f).is_file()]
-        modules = tuple(with_artifact_consumer_modules(
-            call.config, call.module_configs, existing, 'task',
-        ))
-        plan = derive_verify_plan(
-            existing, list(modules), call.config,
-            _worktree_reader(call.worktree), role='task',
-        )
-        return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(plan))
+        return await asyncio.to_thread(_planned_scope, call, tip_sha, base_sha, files)
 
     async def _task_files(
         self, call: _VerifyCall, tip_sha: str, base_sha: str | None,

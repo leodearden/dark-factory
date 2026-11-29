@@ -22,14 +22,18 @@ Two defects live here:
 
 This module owns the new coverage for both.  It reuses the real-git fixtures of
 :mod:`test_merge_verify_lease_guard` wholesale (the suite's cross-module-helper
-convention) and adds five shared helpers used by the classes below:
+convention) and adds shared helpers used by the classes below:
 
 * :func:`foreign_lane_lock_holder` — a GENUINELY foreign holder, since
   same-process fds are indistinguishable from the leak at kernel level;
 * :func:`leaked_lane_lock` — the B13 fault staged as an unregistered fd with no
   holder-pgid rendezvous, exactly what an orphaned acquire leaves behind;
-* :func:`wait_until` — a bounded async poll, so orphan-release callbacks settle
-  deterministically instead of behind a fixed sleep;
+* :func:`wait_until` — a bounded WALL-CLOCK poll, used by the stub-based unit
+  cases; a starved process can pass its deadline before the loop runs the
+  callback it waits on, so it is not a settle for an orphan release;
+* :func:`cancel_mid_acquire_and_settle` — the B12 end-to-end staging: cancel an
+  operation mid-acquire, then settle on the acquire it orphaned, which
+  :func:`other_pending_tasks` names, rather than on any clock;
 * :func:`require_lane_lock_holders` — a bounded-retry STRICT read of the kernel
   lock table, so "I could not tell" is never rendered as "nobody holds it";
 * :func:`lane_is_free` — the PRD's B12 signal: unheld AND unattributed to us,
@@ -41,18 +45,25 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import itertools
 import os
 import re
-import signal
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from shared.testing_own_time import (
+    OwnTimeExceeded,
+    Reading,
+    WallLimitExceeded,
+    exited_unreaped,
+    wait_on_own_time,
+)
 
 # Real-git fixtures + helpers reused from the sibling lease-guard module (the
 # suite's established cross-module-helper convention, cf.
@@ -63,7 +74,6 @@ from test_merge_verify_lease_guard import (  # fixtures used by name
     _get_merge_commit,
     _git_config,
     _git_ops,
-    _setup_repo,
     git_repo,
     real_git_ops,
 )
@@ -93,7 +103,6 @@ __all__ = [
     '_get_merge_commit',
     '_git_config',
     '_git_ops',
-    '_setup_repo',
     'foreign_lane_lock_holder',
     'git_repo',
     'lane_is_free',
@@ -107,8 +116,8 @@ __all__ = [
 
 
 #: How long the ``flock(1)`` child holds the lane lock before exiting on its
-#: own.  Long enough that no test races it; the contextmanager terminates the
-#: child on exit regardless, so this is only a leak backstop.
+#: own.  Long enough that no test races it; the contextmanager kills and reaps
+#: the child on exit regardless, so this is only a leak backstop.
 _FOREIGN_HOLDER_HOLD_SECS = 120
 
 #: Bound on how long :func:`foreign_lane_lock_holder` waits for the child to
@@ -151,13 +160,6 @@ _FOREIGN_HOLDER_HOLD_SECS = 120
 #: exhausted.
 _FOREIGN_HOLDER_STARTUP_SECS = 12.0
 
-#: Bound on how long :func:`foreign_lane_lock_holder` waits, on exit, for the
-#: kernel to stop attributing the lock to the child.  Left UNCHANGED at 5.0:
-#: this polls for the DISAPPEARANCE of an attribution after a SIGKILL to an
-#: already-running process group, which is not gated on spawn latency and has
-#: not been observed to flake.
-_FOREIGN_HOLDER_TEARDOWN_SECS = 5.0
-
 #: Bound on how long :func:`wait_for_lane_lock_holder` polls for the kernel
 #: to ATTRIBUTE the lock to a specific pid (as opposed to merely being held
 #: by somebody).  Same FLOOR/CEILING derivation as
@@ -167,12 +169,15 @@ _FOREIGN_HOLDER_TEARDOWN_SECS = 5.0
 #: kernel attribution of the pid, not mere heldness of the lock.
 _FOREIGN_HOLDER_ATTRIBUTION_SECS = 12.0
 
-#: The ``child.wait(timeout=...)`` :func:`foreign_lane_lock_holder`'s
-#: ``_kill_group`` spends reaping the SIGKILLed child.  Unconditional on every
-#: exit path, so it is a term of both ceiling models below — named here rather
-#: than copied into them as a bare ``5.0`` so the fixture and the models cannot
-#: disagree about it (task 3783 review amendment).
-_FOREIGN_HOLDER_KILL_WAIT_SECS = 5.0
+#: Budget of the SIGKILLed holder's OWN time to exit, in
+#: :mod:`shared.testing_own_time`'s sense: time queued for a CPU does not count,
+#: so a starved host never trips it, while a holder stuck in state D does.
+_FOREIGN_HOLDER_REAP_OWN_TIME_SECS = 5.0
+
+#: Wall-clock backstop of that same reap: how long a starved host may keep the
+#: SIGKILLed holder queued for a CPU before teardown fails.  A term of both
+#: ceiling models below, which pin it, so raising it moves both stacks.
+_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS = 10.0
 
 #: The acquire wait a consumer shortens ``_RESET_WARM_LANE_LOCK_WAIT_SECS`` /
 #: ``_MERGE_VERIFY_LEASE_WAIT_SECS`` to before driving a contended raise INSIDE
@@ -184,8 +189,10 @@ _FOREIGN_HOLDER_KILL_WAIT_SECS = 5.0
 #: NOT pinned by a regex scan of the two modules, deliberately: the two
 #: CANCELLATION consumers (``test_cancelled_merge_verify_lease_leaves_the_lane_free``,
 #: ``test_cancelled_reset_leaves_the_lane_free_and_the_tree_untouched``) set
-#: deliberately LONGER waits inside the same ``with`` block so the cancellation
-#: lands mid-acquire, and never reach the contended raise or its settle at all.
+#: deliberately LONGER waits, which :func:`cancel_mid_acquire_and_settle` counts
+#: in polls inside its own ``with`` block, so the cancellation lands mid-acquire;
+#: they never reach the contended raise or its settle at all, and assert
+#: :func:`lane_is_free` once after the orphaned acquire settles.
 #: A scan cannot tell those apart from a raise-driving consumer, so it would be
 #: red on correct code.
 _SHORTENED_ACQUIRE_WAIT_SECS = 1.0
@@ -205,10 +212,20 @@ _CEILING_FRACTION = 0.6
 #: spawn-latency class (_FOREIGN_HOLDER_*_SECS): this retries a procfs read,
 #: which either succeeds within microseconds or is structurally broken (a
 #: deleted lock file, a host with no /proc/locks), so a longer bound only
-#: delays a certain failure rather than buying safety margin.  It must also
-#: stay well inside the 10.0s `wait_until` timeout at both B12 call sites, or
-#: a single poll iteration would consume the whole outer wait.
+#: delays a certain failure rather than buying safety margin.  Both B12 call
+#: sites assert :func:`lane_is_free` once, after the orphaned acquire settles,
+#: so this bound is the whole retry budget of their one read.
 _LANE_LOCK_STRICT_READ_SECS = 2.0
+
+
+def _unreaped_holder_cause(stuck: TimeoutError) -> str:
+    """Why a SIGKILLed foreign holder outlived its reap, as the teardown failure states it."""
+    if isinstance(stuck, WallLimitExceeded):
+        return (
+            'the host is starved: the holder is still queued for a CPU, within '
+            'its own-time budget, so this is host load rather than a broken fixture'
+        )
+    return 'the holder is stuck: it spent its whole own-time budget without exiting'
 
 
 @contextlib.contextmanager
@@ -266,29 +283,39 @@ def foreign_lane_lock_holder(
     the ceiling invariant below computed until it was eliminated by
     threading this value through instead.)
 
-    Teardown kills the child's whole PROCESS GROUP, not just the child.
-    Verified empirically: util-linux ``flock(1)`` FORKS the command rather than
-    exec'ing it, so ``sleep`` inherits the locked fd; ``child.terminate()``
-    alone reaps only the ``flock`` parent and the grandchild keeps the open file
-    description — and therefore the flock — alive, with ``/proc/locks`` still
-    naming the now-dead ``flock`` pid.  Hence ``start_new_session=True`` (the
-    child leads its own group, which also makes it foreign in the strongest
-    sense) plus :func:`os.killpg`, and a bounded poll proving the kernel has
-    actually dropped the attribution.  Without this, every test that RELEASES
-    the foreign holder to hand the lane over would silently be testing a lane
+    ``--no-fork`` makes the yielded child the lock's ONLY holder: ``flock(1)``
+    execs ``sleep`` in place rather than forking it, so no second process
+    shares the locked open file description, and killing and reaping the
+    child frees the lane (pinned by
+    ``test_reaping_the_yielded_foreign_holder_frees_the_lane``).  So teardown
+    proves the release by reaping the child, bounded by the child's own time
+    (:data:`_FOREIGN_HOLDER_REAP_OWN_TIME_SECS`) and, on a host starved for
+    CPUs, by :data:`_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS`; it reads no
+    ``/proc/locks``.
+    ``start_new_session=True`` keeps the holder foreign in the strongest
+    sense.  Without that sole-holder property, every test that RELEASES the
+    foreign holder to hand the lane over would silently be testing a lane
     that is still locked.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     child = subprocess.Popen(
-        ['flock', '-x', str(lock_path), 'sleep', str(_FOREIGN_HOLDER_HOLD_SECS)],
+        ['flock', '--no-fork', '-x', str(lock_path), 'sleep', str(_FOREIGN_HOLDER_HOLD_SECS)],
         start_new_session=True,
     )
 
-    def _kill_group() -> None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(child.pid, signal.SIGKILL)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            child.wait(timeout=_FOREIGN_HOLDER_KILL_WAIT_SECS)
+    def _kill_and_reap() -> TimeoutError | None:
+        child.kill()
+        if child.returncode is None:
+            try:
+                wait_on_own_time(
+                    child.pid, lambda: exited_unreaped(child.pid),
+                    budget=_FOREIGN_HOLDER_REAP_OWN_TIME_SECS,
+                    wall_limit=_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS,
+                )
+            except (OwnTimeExceeded, WallLimitExceeded) as stuck:
+                return stuck
+        child.wait()
+        return None
 
     clean_exit = False
     try:
@@ -299,7 +326,6 @@ def foreign_lane_lock_holder(
                 break  # the child owns it — contention is observable
             release_merge_verify_flock(probe)
             if time.monotonic() >= deadline:
-                _kill_group()
                 pytest.fail(
                     f'flock(1) child never took {lock_path} within '
                     f'{_FOREIGN_HOLDER_STARTUP_SECS}s — the foreign-holder '
@@ -311,7 +337,6 @@ def foreign_lane_lock_holder(
             lock_path, child.pid, timeout=_FOREIGN_HOLDER_ATTRIBUTION_SECS,
         )
         if child.pid not in holders:
-            _kill_group()
             pytest.fail(
                 f'{lock_path} is held, but /proc/locks does not attribute it '
                 f'to flock(1) child {child.pid} within '
@@ -323,23 +348,15 @@ def foreign_lane_lock_holder(
         yield child, holders
         clean_exit = True
     finally:
-        _kill_group()
-        released = False
-        teardown_deadline = time.monotonic() + _FOREIGN_HOLDER_TEARDOWN_SECS
-        while True:
-            if child.pid not in lane_lock_holder_pids(lock_path):
-                released = True
-                break
-            if time.monotonic() >= teardown_deadline:
-                break
-            time.sleep(0.02)
+        stuck = _kill_and_reap()
         # Only report this when the body itself succeeded, so a genuine test
         # failure is never masked by its own cleanup.
-        if clean_exit and not released:
+        if clean_exit and stuck is not None:
             pytest.fail(
-                f'the foreign holder still owns {lock_path} after killing its '
-                f'process group — a test that hands the lane over by releasing '
-                f'it would be asserting against a still-locked lane'
+                f'the foreign holder {child.pid} of {lock_path} was SIGKILLed '
+                f'but has not exited; {_unreaped_holder_cause(stuck)} '
+                f'({stuck}) — a test that hands the lane over by releasing it '
+                f'would be asserting against a still-locked lane'
             )
 
 
@@ -378,9 +395,9 @@ async def wait_until(
 
     Returns ``True`` as soon as *predicate* holds, ``False`` once *timeout*
     elapses — deliberately NOT raising, so a caller can assert on the result
-    with its own message.  Used to settle orphan-release callbacks (which run
-    on the event loop, after the cancelling coroutine has already resumed)
-    without a fixed sleep that would either flake or waste wall clock.
+    with its own message.  *timeout* is host wall clock, so a starved process
+    can see it expire before the loop has run the callback *predicate* waits
+    on; settle an orphaned acquire with :func:`cancel_mid_acquire_and_settle`.
     """
     deadline = time.monotonic() + timeout
     while True:
@@ -389,6 +406,18 @@ async def wait_until(
         if time.monotonic() >= deadline:
             return False
         await asyncio.sleep(interval)
+
+
+def other_pending_tasks(*, excluding: set[asyncio.Task]) -> set[asyncio.Task]:
+    """After a cancelled lane-lock acquire, names the acquire that cancellation left in flight.
+
+    *excluding* is an :func:`asyncio.all_tasks` snapshot taken before the
+    operation started, so a task a fixture or plugin left running is never
+    mistaken for the orphan.
+    """
+    current = asyncio.current_task()
+    pending = {t for t in asyncio.all_tasks() if t is not current and not t.done()}
+    return pending - excluding
 
 
 def wait_for_lane_lock_holder(
@@ -537,7 +566,8 @@ def lane_is_free(
 
     *strict_read_timeout* forwards to :func:`require_lane_lock_holders` and
     defaults to the full transient-absorber bound, which is what both B12 call
-    sites get.  It exists for the tests below that stage a DETERMINISTICALLY
+    sites get: each asserts this once, after its orphaned acquire settles.  It
+    exists for the tests below that stage a DETERMINISTICALLY
     unreadable read — a permanently-unlinked lock file, an injected reader that
     always raises — where the retry is guaranteed to exhaust and the absorber
     budget therefore buys nothing but ~2s of full-suite wall clock per case.
@@ -556,7 +586,7 @@ def lane_is_free(
 
 # ---------------------------------------------------------------------------
 # `wait_for_lane_lock_holder` — the bounded-poll idiom already used above, in
-# the startup and teardown polls of `foreign_lane_lock_holder`, factored out
+# the startup poll of `foreign_lane_lock_holder`, factored out
 # and given a name so the fixture's own attribution gate (step-4) and the
 # flaky test's staging read (step-7) can share ONE settle bound instead of
 # each hand-rolling — or, as the flaky assertion did, omitting — one.
@@ -696,8 +726,8 @@ class TestRequireLaneLockHolders:
     def test_no_cost_on_the_happy_path(self):
         """A readable table on the FIRST read must cost exactly one read.
 
-        `lane_is_free` is called from inside a `wait_until` poll loop at both
-        B12 call sites, so anything this helper spends is paid once per poll.
+        `lane_is_free` is asserted once, after the orphaned acquire settles, at
+        both B12 call sites, and every call pays whatever this helper spends.
         Pinning that the strict read is free in the normal case is what keeps
         the fix from taxing every healthy run.
         """
@@ -1106,9 +1136,9 @@ class TestSettledLaneLockHolderRead:
         (``test_foreign_holder_is_contention_not_a_leak``,
         test_merge_verify_lease_guard.py's reset-lock case, and the new
         ``TestContendedRaiseSurvivesALossyHolderRead`` cases below), so the
-        sum asserted here — 12.0 startup + 12.0 attribution + 5.0 teardown +
-        5.0 kill-wait + 1.0 monkeypatched acquire wait + the settle bound —
-        is their real worst case.
+        sum asserted here — 12.0 startup + 12.0 attribution + 10.0 reap wall
+        limit + 1.0 monkeypatched acquire wait + the settle bound — is their
+        real worst case.
 
         Breaching the ceiling would not merely slow a failure: no test in
         this module or its sibling consumer opts out with
@@ -1134,8 +1164,8 @@ class TestSettledLaneLockHolderRead:
 
         settle = git_ops_mod._LANE_LOCK_HOLDER_SETTLE_SECS
         # Every term is the SAME symbol its owner uses (task 3783 review
-        # amendment): the kill-wait is what `_kill_group` passes to
-        # `child.wait`, and the shortened acquire is what the raise-driving
+        # amendment): the reap wall limit is what `_kill_and_reap` passes to
+        # `wait_on_own_time`, and the shortened acquire is what the raise-driving
         # consumers monkeypatch _RESET_WARM_LANE_LOCK_WAIT_SECS /
         # _MERGE_VERIFY_LEASE_WAIT_SECS to — so a consumer that lengthens
         # either one cannot leave this model silently describing something
@@ -1143,8 +1173,7 @@ class TestSettledLaneLockHolderRead:
         consumer_stack = (
             _FOREIGN_HOLDER_STARTUP_SECS
             + _FOREIGN_HOLDER_ATTRIBUTION_SECS
-            + _FOREIGN_HOLDER_TEARDOWN_SECS
-            + _FOREIGN_HOLDER_KILL_WAIT_SECS
+            + _FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS
             + _SHORTENED_ACQUIRE_WAIT_SECS
             + settle
         )
@@ -1156,8 +1185,7 @@ class TestSettledLaneLockHolderRead:
             f'worst case of {consumer_stack}s '
             f'({_FOREIGN_HOLDER_STARTUP_SECS} startup + '
             f'{_FOREIGN_HOLDER_ATTRIBUTION_SECS} attribution + '
-            f'{_FOREIGN_HOLDER_TEARDOWN_SECS} teardown + '
-            f'{_FOREIGN_HOLDER_KILL_WAIT_SECS} kill-wait + '
+            f'{_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS} reap wall limit + '
             f'{_SHORTENED_ACQUIRE_WAIT_SECS} shortened acquire wait + '
             f'{settle} settle), which exceeds '
             f'{_CEILING_FRACTION:.0%} of '
@@ -1188,9 +1216,9 @@ class TestSettledLaneLockHolderRead:
 # B is the defect in its sharpest form and needs no mocks: os.stat fails so the
 # attribution read yields [], then the probe's O_CREAT mints a FRESH inode and
 # succeeds — so both halves answer about an inode that is NOT the one being
-# held.  Wrapped in `wait_until` at the two B12 call sites, one such poll
-# short-circuits the wait and the leak assertion passes green while the lane is
-# genuinely orphaned.
+# held.  The two B12 call sites assert `lane_is_free` once, after the orphaned
+# acquire settles, so one such read passes the leak assertion green while the
+# lane is genuinely orphaned.
 #
 # C does NOT change today's return value (the probe already catches it), which
 # is exactly why its case below asserts on a RAISE and not on `is False` — see
@@ -1214,8 +1242,8 @@ class TestLaneIsFreeNeverPassesOnAnUnknownRead:
         Measured today: this returns ``True``. ``os.stat`` fails on the
         unlinked path so the attribution read yields ``[]``, and the probe's
         ``O_CREAT`` then mints a fresh inode and acquires it happily. Both
-        halves pass vacuously, and the ``wait_until`` wrapper at the two B12
-        call sites short-circuits green on the first such poll — a leaked lane
+        halves pass vacuously, and the one-shot ``lane_is_free`` assert at the
+        two B12 call sites passes green on such a read — a leaked lane
         reported clean, strictly worse than the red task 3598 removed.
 
         The second assertion — that the lock file is still ABSENT afterwards —
@@ -1368,15 +1396,9 @@ def test_foreign_holder_fixture_survives_a_transient_empty_holder_read(
     ``assert 658016 in []`` observed under 16-worker xdist load — and
     delegates to the real probe on every later call.
 
-    Today, :func:`foreign_lane_lock_holder` never reads
-    ``lane_lock_holder_pids`` before yielding — its startup gate checks a
-    probe *acquire* instead, and its only read of ``lane_lock_holder_pids``
-    is in TEARDOWN, after the child is already dead.  So the injected empty
-    snapshot is consumed by THIS test's own single read below, and the
-    assertion fails exactly as the reported flake did:
-    ``assert <child.pid> in []``.  Once the fixture itself polls for
-    attribution (step-4), it is the one that absorbs the bad read, and this
-    test's single read lands on a settled, real snapshot instead.
+    :func:`foreign_lane_lock_holder`'s attribution gate reads
+    ``lane_lock_holder_pids`` before it yields and absorbs the injected empty
+    read, so this test's single bare read lands on a settled, real snapshot.
     """
     calls: list[Path] = []
     real_reader = lane_lock_holder_pids
@@ -1394,11 +1416,10 @@ def test_foreign_holder_fixture_survives_a_transient_empty_holder_read(
         # Deliberately NOT using _fixture_holders below: this test's whole
         # point is that a single BARE read (not the fixture's own settled
         # snapshot) can legitimately observe the transient empty read.
-        # Captured BEFORE the bare read below adds its own call, and before
-        # the `with` exits and teardown adds more still — otherwise a
+        # Captured BEFORE the bare read below adds its own call — otherwise a
         # post-block count could not tell "the fixture polled" from "the
-        # test's own read plus teardown's poll happened to add up to >1",
-        # which a fixture that never polls at all would also satisfy.
+        # test's own read happened to make it >1", which a fixture that never
+        # polls at all would also satisfy.
         calls_at_yield = len(calls)
         holders = lane_lock_holder_pids(lock_path)  # deliberately a bare single read
         assert child.pid in holders, (
@@ -1425,7 +1446,7 @@ def test_foreign_holder_fixture_fails_loudly_when_attribution_never_settles(
 
     Only the transient-single-bad-read path is pinned above. A regression
     that inverted the gate's ``if child.pid not in holders:`` condition, or
-    that raised without killing the process group first, would let every
+    that failed without killing the holder, would let every
     downstream "the foreign holder" assertion go back to racing
     ``/proc/locks`` while this whole suite stayed green — precisely the
     failure mode task 3598 exists to prevent.
@@ -1433,13 +1454,10 @@ def test_foreign_holder_fixture_fails_loudly_when_attribution_never_settles(
     Patches ``wait_for_lane_lock_holder`` itself — the exact symbol
     ``foreign_lane_lock_holder``'s attribution gate calls by bare name — to a
     fake that always reports "no holders", rather than patching the
-    lower-level ``lane_lock_holder_pids``. The latter would ALSO defeat the
-    fixture's teardown poll (which reads the very same function to confirm
-    the killed child has genuinely released the lock), racing this test's own
-    post-block verification against a real SIGKILL under load — precisely
-    the single-shot-read hazard this task exists to fix. Patching the
-    higher-level poll leaves the teardown poll's real, bounded kernel reads
-    untouched, so the verification below is itself race-free.
+    lower-level ``lane_lock_holder_pids``, so the fake answers only the
+    attribution gate. Teardown reaps the killed child, the lock's sole
+    holder, before the ``with`` exits, so the verification below is itself
+    race-free.
     """
     def _never_attributed(*_args, **_kwargs) -> list[int]:
         return []
@@ -1456,18 +1474,117 @@ def test_foreign_holder_fixture_fails_loudly_when_attribution_never_settles(
             'attribution never settles'
         )
 
-    # The gate's side effect: it must kill the foreign holder's process
-    # group before failing, not merely raise and leave it running. A
+    # The failure must leave the ``with`` only after the fixture has killed
+    # the foreign holder, not leave it running. A
     # genuinely killed child releases the flock, so a fresh probe-acquire
-    # now succeeds; a gate that raised without cleaning up would leave the
+    # now succeeds; a fixture that failed without cleaning up would leave the
     # lock held, and this probe would return None instead.
     probe = acquire_merge_verify_flock(lock_path, 0.0)
     assert probe is not None, (
-        'the gate must kill the foreign-holder process group before '
-        'failing — a broken gate that raised without cleaning up would '
-        'leak the held lane lock past this very test'
+        'the fixture must kill the foreign holder before its '
+        'failure leaves the with block — a fixture that failed without '
+        'cleaning up would leak the held lane lock past this very test'
     )
     release_merge_verify_flock(probe)
+
+
+def test_reaping_the_yielded_foreign_holder_frees_the_lane(tmp_path: Path):
+    """The pid the fixture yields must be the lane lock's ONLY holder."""
+    lock_path = lane_lock_path(tmp_path / 'lane')
+    with foreign_lane_lock_holder(lock_path) as (child, _holders):
+        child.kill()
+        child.wait()
+        probe = acquire_merge_verify_flock(lock_path, 0.0)
+        assert probe is not None, (
+            f'reaping the foreign holder the fixture yields (pid {child.pid}, '
+            f'the pid /proc/locks names) must release {lock_path}: the '
+            f'fixture\'s teardown can prove a release only by reaping its own '
+            f'child, so a second process sharing the locked open file '
+            f'description leaves it guessing at that process\'s exit by wall '
+            f'clock'
+        )
+        release_merge_verify_flock(probe)
+
+
+def _holder_that_never_exits(
+    _pid: int, _done: Callable[[], bool], *, budget: float, wall_limit: float,
+) -> None:
+    """Stands in for ``wait_on_own_time`` reaping a SIGKILLed holder stuck in state D."""
+    raise OwnTimeExceeded(
+        budget=budget,
+        reading=Reading(
+            elapsed=budget + 1.0, on_cpu=0.0, run_delay=0.5, state='D',
+            uncredited=0.0,
+        ),
+    )
+
+
+def _holder_queued_past_the_wall_limit(
+    _pid: int, _done: Callable[[], bool], *, budget: float, wall_limit: float,
+) -> None:
+    """Stands in for ``wait_on_own_time`` reaping a SIGKILLed holder a starved host never schedules."""
+    raise WallLimitExceeded(
+        wall_limit=wall_limit,
+        reading=Reading(
+            elapsed=wall_limit + 1.0, on_cpu=0.0, run_delay=wall_limit, state='R',
+            uncredited=1.0,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ('unreaped_holder', 'cause'),
+    [
+        (_holder_that_never_exits, 'the holder is stuck'),
+        (_holder_queued_past_the_wall_limit, 'the host is starved'),
+    ],
+)
+def test_foreign_holder_teardown_reports_a_holder_that_never_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    unreaped_holder: Callable[..., None], cause: str,
+):
+    """A passing body whose holder outlives its SIGKILL must fail its teardown, naming why."""
+    monkeypatch.setattr(
+        sys.modules[__name__], 'wait_on_own_time', unreaped_holder,
+    )
+    lock_path = lane_lock_path(tmp_path / 'lane')
+    yielded: list[subprocess.Popen] = []
+    with (
+        pytest.raises(pytest.fail.Exception, match='has not exited') as failure,
+        foreign_lane_lock_holder(lock_path) as (child, _holders),
+    ):
+        yielded.append(child)
+    (child,) = yielded
+    child.wait()  # the fake skipped the reap, but the SIGKILL landed
+
+    assert str(child.pid) in str(failure.value), (
+        f'the teardown failure must name the holder it could not reap; '
+        f'got {failure.value}'
+    )
+    assert cause in str(failure.value), (
+        f'the teardown failure must say {cause!r}, so a holder queued behind a '
+        f'starved host never reads as one stuck in the kernel, nor the reverse; '
+        f'got {failure.value}'
+    )
+
+
+def test_foreign_holder_teardown_never_masks_its_body_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """A failing body's own error must propagate, not a teardown report about its holder."""
+    monkeypatch.setattr(
+        sys.modules[__name__], 'wait_on_own_time', _holder_that_never_exits,
+    )
+    lock_path = lane_lock_path(tmp_path / 'lane')
+    yielded: list[subprocess.Popen] = []
+    with (
+        pytest.raises(RuntimeError, match='body failed'),
+        foreign_lane_lock_holder(lock_path) as (child, _holders),
+    ):
+        yielded.append(child)
+        raise RuntimeError('body failed')
+    (child,) = yielded
+    child.wait()
 
 
 # ---------------------------------------------------------------------------
@@ -1695,7 +1812,7 @@ def test_foreign_holder_bounds_clear_measured_spawn_latency():
     Task 3836 review amendment: asserts ``>= 12.0`` exactly, not merely
     ``>= 8.0``. The old ``>= 8.0`` floor, combined with the sibling ceiling
     invariant's constraint that the two bounds sum to at most 26.0 (so their
-    ``+ teardown(5.0) + kill-wait(5.0)`` stays within the 36.0 ceiling),
+    ``+ reap wall limit(10.0)`` stays within the 36.0 ceiling),
     PERMITTED — without pinning — any pair satisfying both ``>= 8.0``
     individually and ``<= 26.0`` jointly: e.g. 8.0/8.0, or an asymmetric
     18.0/8.0, neither of which is the 12.0/12.0 actually chosen. A future
@@ -1731,16 +1848,15 @@ def test_foreign_holder_bounds_stay_clear_of_the_global_pytest_timeout(pytestcon
     ``foreign_lane_lock_holder`` runs its startup poll
     (``_FOREIGN_HOLDER_STARTUP_SECS``) then its attribution poll
     (``_FOREIGN_HOLDER_ATTRIBUTION_SECS``) back-to-back, and on the way out
-    — via ``finally`` — the ``_kill_group`` kill-wait
-    (``child.wait(timeout=5)``) followed by the teardown poll
-    (``_FOREIGN_HOLDER_TEARDOWN_SECS``). All four are entered
+    — via ``finally`` — the ``_kill_and_reap`` reap, bounded on wall clock by
+    ``_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS``. All three are entered
     UNCONDITIONALLY on every use and run in sequence, not in parallel, so
     their SUM is the WORST-CASE wall clock a single use can spend inside the
     helper — not what it typically costs. Each poll returns the instant its
     condition holds (the startup loop ``break``s the moment the probe
     acquire returns ``None``; ``wait_for_lane_lock_holder`` returns the
-    instant the pid appears; ``child.wait`` returns immediately once the
-    SIGKILL it waits on lands), so on the happy path this costs
+    instant the pid appears; the reap returns the instant the SIGKILLed
+    child exits), so on the happy path this costs
     milliseconds, not seconds — the margin asserted below costs nothing in
     practice; it exists for the day the staging is genuinely broken and
     every poll runs out its deadline.
@@ -1800,13 +1916,12 @@ def test_foreign_holder_bounds_stay_clear_of_the_global_pytest_timeout(pytestcon
         pytestconfig, premise='the foreign-holder bounds in this module',
     )
 
-    # The _kill_group kill-wait runs unconditionally on every exit path, in
-    # addition to the three named _FOREIGN_HOLDER_* bounds.
+    # The _kill_and_reap reap runs unconditionally on every exit path, after
+    # the startup and attribution polls.
     unconditional_stack = (
         _FOREIGN_HOLDER_STARTUP_SECS
         + _FOREIGN_HOLDER_ATTRIBUTION_SECS
-        + _FOREIGN_HOLDER_TEARDOWN_SECS
-        + _FOREIGN_HOLDER_KILL_WAIT_SECS
+        + _FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS
     )
     ceiling = _CEILING_FRACTION * global_timeout
     assert unconditional_stack <= ceiling, (
@@ -1814,8 +1929,7 @@ def test_foreign_holder_bounds_stay_clear_of_the_global_pytest_timeout(pytestcon
         f'foreign_lane_lock_holder is {unconditional_stack}s '
         f'({_FOREIGN_HOLDER_STARTUP_SECS} startup + '
         f'{_FOREIGN_HOLDER_ATTRIBUTION_SECS} attribution + '
-        f'{_FOREIGN_HOLDER_TEARDOWN_SECS} teardown + '
-        f'{_FOREIGN_HOLDER_KILL_WAIT_SECS} kill-wait), which '
+        f'{_FOREIGN_HOLDER_REAP_WALL_LIMIT_SECS} reap wall limit), which '
         f'exceeds {_CEILING_FRACTION:.0%} of '
         f'the effective per-test timeout ({global_timeout}s, '
         f'resolved from {pytestconfig.inipath}) — only {ceiling}s of '
@@ -2781,6 +2895,123 @@ class TestContendedRaiseSurvivesALossyHolderRead:
 _SENTINEL_FD = 4242
 
 
+#: How far :func:`_poll_counted_clock` advances per read.  The real acquire reads
+#: its clock once for its deadline and once per failed poll, so a patched wait of
+#: ``_POLL_STEP * N`` is a budget of exactly N polls
+#: (``TestPollCountedClock`` pins that read pattern).
+_POLL_STEP = 0.1
+
+
+def _poll_counted_clock() -> Callable[[], float]:
+    """A ``monotonic`` that advances :data:`_POLL_STEP` per read, i.e. per bounded-wait poll."""
+    reads = itertools.count()
+    return lambda: next(reads) * _POLL_STEP
+
+
+async def cancel_mid_acquire_and_settle(
+    lock_path: Path,
+    start: Callable[[], Coroutine[object, object, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> int | None:
+    """Stage a B12 cancellation and return what the orphaned acquire won.
+
+    *start* begins an operation that takes the lane lock through the real,
+    poll-counted acquire while a foreign process holds it.  It is cancelled
+    mid-acquire, the holder is released, and this returns only after the
+    orphaned acquire's completion has been handled on the loop, so its
+    release callback has already run.
+
+    The zero-orphan branch models only the UNSHIELDED seam (B12 itself): the
+    worker thread's own return is then the last event, nothing will ever
+    release what it won, so this waits for that return and hands the fd back
+    for the caller's ``lane_is_free`` assert to report as esc-5548-5.
+
+    The settle assumes the seam holds its in-flight acquire as an asyncio
+    Task.  A seam that holds it as a plain executor Future, even shielded and
+    releasing correctly, also leaves zero orphan Tasks, but ``returned`` fires
+    before the Future's release callback runs: this then returns early and
+    the caller reports a FALSE esc-5548-5.  Any such change to the seam must
+    re-home this settle onto the product's own release.
+    """
+    from orchestrator import git_ops as git_ops_mod
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    returned = asyncio.Event()
+    won: dict[str, int | None] = {}
+    real = git_ops_mod.acquire_merge_verify_flock
+
+    def _watched(path: Path, wait_secs: float, **kw) -> int | None:
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            fd = real(path, wait_secs, monotonic=_poll_counted_clock(), **kw)
+            won['fd'] = fd
+            return fd
+        finally:
+            loop.call_soon_threadsafe(returned.set)
+
+    monkeypatch.setattr(git_ops_mod, 'acquire_merge_verify_flock', _watched)
+
+    with foreign_lane_lock_holder(lock_path):
+        before = asyncio.all_tasks()
+        task = asyncio.create_task(start())
+        entered_wait = asyncio.ensure_future(entered.wait())
+        done, _ = await asyncio.wait(
+            {task, entered_wait}, return_when=asyncio.FIRST_COMPLETED,
+        )
+        if entered_wait not in done:
+            entered_wait.cancel()
+            raised = None if task.cancelled() else task.exception()
+            pytest.fail(
+                f'the operation finished before ever entering its bounded-wait '
+                f'acquire, so cancelling it would prove nothing about a late '
+                f'win; raised={raised!r}'
+            )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        orphans = other_pending_tasks(excluding=before)
+        assert len(orphans) <= 1, (
+            f'the cancelled operation left more than one task in flight, so '
+            f'there is no single acquire whose late win to settle; '
+            f'pending={orphans!r}'
+        )
+
+    if orphans:
+        await asyncio.gather(*orphans)
+    else:
+        await returned.wait()
+    if 'fd' not in won:
+        pytest.fail(
+            'the orphaned acquire settled without returning — no handover '
+            'happened, so this would prove nothing about a late win'
+        )
+    return won['fd']
+
+
+class TestPollCountedClock:
+    """The B12 end-to-end cases budget their acquire in polls, not seconds."""
+
+    def test_a_wait_of_n_poll_steps_allows_exactly_n_failed_polls(self, tmp_path: Path):
+        lock_path = lane_lock_path(tmp_path / 'lane')
+        sleeps: list[float] = []
+        with leaked_lane_lock(lock_path):
+            fd = acquire_merge_verify_flock(
+                lock_path,
+                _POLL_STEP * 5,
+                monotonic=_poll_counted_clock(),
+                sleep=sleeps.append,
+            )
+
+        assert fd is None, 'the lane was held throughout, so nothing could be won'
+        assert len(sleeps) + 1 == 5, (
+            f'a wait of _POLL_STEP * 5 must allow exactly 5 failed polls: the '
+            f'acquire no longer reads its clock once per poll, so every '
+            f'"_POLL_STEP * N" budget in this module now means something else; '
+            f'polls={len(sleeps) + 1}'
+        )
+
+
 @pytest.mark.asyncio
 class TestCancelledAcquireNeverOrphansTheLaneLock:
     """B12 — the shared acquire seam (`GitOps._acquire_lane_flock_off_thread`).
@@ -2849,31 +3080,53 @@ class TestCancelledAcquireNeverOrphansTheLaneLock:
         The gate is released only AFTER the cancellation has been observed, so
         this is unambiguously the post-cancellation win and not a race the test
         happened to lose.
+
+        Awaiting the orphaned acquire is also a sufficient settle for that
+        release, and the end-to-end cases below settle on exactly this: the
+        release callback is attached to the in-flight acquire at cancellation,
+        before anyone else can await it, so by the time that acquire has settled
+        for a later awaiter its late win has already been released.
         """
         gate = threading.Event()
         obs = self._stub_acquire(monkeypatch, gate, _SENTINEL_FD)
-        lock_path = lane_lock_path(tmp_path / 'lane')
+        running = obs['running']
+        assert isinstance(running, threading.Event)
 
+        before = asyncio.all_tasks()
         task = asyncio.create_task(
-            GitOps._acquire_lane_flock_off_thread(lock_path, 5.0)
+            GitOps._acquire_lane_flock_off_thread(lane_lock_path(tmp_path / 'lane'), 5.0)
         )
-        assert await wait_until(obs['running'].is_set), (  # type: ignore[union-attr]
-            'the acquire never reached the worker thread — cancelling now '
-            'would prove nothing about a late win'
+        entered = asyncio.ensure_future(asyncio.to_thread(running.wait))
+        done, _ = await asyncio.wait(
+            {task, entered}, return_when=asyncio.FIRST_COMPLETED,
         )
+        if entered not in done:
+            running.set()
+            pytest.fail(
+                'the acquire never reached the worker thread — cancelling now '
+                'would prove nothing about a late win'
+            )
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert not obs['released'], (
-            'nothing may be released before the acquire has produced anything'
+        orphans = other_pending_tasks(excluding=before)
+        assert len(orphans) == 1, (
+            f'the cancellation must leave exactly the shielded acquire in '
+            f'flight; pending={orphans!r}'
+        )
+        assert obs['released'] == [], (
+            'nothing may be released while the acquire is still gated'
         )
 
-        gate.set()  # the acquire wins the lock AFTER its awaiter is gone
-        assert await wait_until(lambda: _SENTINEL_FD in obs['released']), (  # type: ignore[operator]
-            f'the late-won fd was ORPHANED: a cancelled acquire dropped a held '
-            f'lane lock (reify esc-5548-5 — held until process exit, found only '
-            f'by hand in /proc/locks); released={obs["released"]!r}'
+        gate.set()
+        await asyncio.gather(*orphans)
+
+        assert obs['released'] == [_SENTINEL_FD], (
+            f'the late-won fd was not released by the time its orphaned acquire '
+            f'settled: either it was ORPHANED (reify esc-5548-5 — held until '
+            f'process exit) or a settle on the acquire races the release; '
+            f'released={obs["released"]!r}'
         )
 
     async def test_cancelled_acquire_that_times_out_releases_nothing(
@@ -3013,58 +3266,25 @@ class TestCancelledAcquireNeverOrphansTheLaneLock:
         """
         from orchestrator import git_ops as git_ops_mod
 
-        # Bounded well above the ~0.1s poll that actually elapses, so the
-        # acquire cannot reach its deadline and return None — which would make
-        # the assertions below vacuously true.
-        monkeypatch.setattr(git_ops_mod, '_MERGE_VERIFY_LEASE_WAIT_SECS', 30.0)
+        # Far more polls than elapse before the handover, so the acquire cannot
+        # reach its deadline and return None — which would make the assertions
+        # below vacuously true.
+        monkeypatch.setattr(git_ops_mod, '_MERGE_VERIFY_LEASE_WAIT_SECS', _POLL_STEP * 300)
 
         git_ops = _git_ops(tmp_path)
         lock_path = lane_lock_path(git_ops.persistent_merge_worktree_path)
-
-        polling = threading.Event()
-        outcome: dict[str, int | None] = {}
-        real_acquire = git_ops_mod.acquire_merge_verify_flock
-
-        def _watched_acquire(*args, **kwargs):
-            polling.set()
-            fd = real_acquire(*args, **kwargs)
-            outcome['fd'] = fd
-            return fd
-
-        monkeypatch.setattr(
-            git_ops_mod, 'acquire_merge_verify_flock', _watched_acquire,
-        )
 
         async def _lease() -> None:
             async with git_ops.merge_verify_lease():
                 pytest.fail('the lease body must never run: the lane is held')
 
-        with foreign_lane_lock_holder(lock_path):
-            task = asyncio.create_task(_lease())
-            assert await wait_until(polling.is_set), (
-                'the lease never entered its bounded-wait acquire'
-            )
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        # The foreign holder is gone: the orphaned worker thread now wins.
-
-        # Ordered BEFORE any probe of our own: a probe fired while the worker is
-        # still polling would take the freed lock itself, report "free", and
-        # pass this test without the orphan ever having won anything.  Waiting
-        # for the worker's own return value removes that race AND proves the
-        # premise — a timed-out (`None`) acquire holds nothing, so everything
-        # below it would be vacuously true.
-        assert await wait_until(lambda: 'fd' in outcome, timeout=10.0), (
-            'the orphaned acquire never returned — the lane handover never '
-            'happened, so this test would prove nothing about a late win'
-        )
-        assert outcome['fd'] is not None, (
+        fd = await cancel_mid_acquire_and_settle(lock_path, _lease, monkeypatch)
+        assert fd is not None, (
             'the acquire hit its bounded-wait deadline instead of winning the '
             'freed lock: nothing was ever held, so there is no orphan to detect'
         )
 
-        assert await wait_until(lambda: lane_is_free(lock_path), timeout=10.0), (
+        assert lane_is_free(lock_path), (
             f'the cancelled lease left the lane lock HELD by this process — '
             f'the exact esc-5548-5 state: every later merge-verify on this lane '
             f'blocks behind an fd no code path can reach, until process exit. '
@@ -3094,26 +3314,23 @@ class TestCancelledResetNeverOrphansTheLaneLock:
     @staticmethod
     def _watch_acquire(
         monkeypatch: pytest.MonkeyPatch,
-    ) -> tuple[threading.Event, dict[str, object]]:
+    ) -> tuple[threading.Event, dict[str, int]]:
         """Observe the REAL bounded-wait acquire without replacing it.
 
         Returns ``(polling, outcome)``: *polling* is set the moment the acquire
-        begins on its worker thread, and *outcome* collects ``fd`` (its return
-        value) and ``thread_id``.  Pass-through, not a stub — the lock handover
-        below has to be a genuine kernel acquisition or it proves nothing.
+        begins, and *outcome* records the ``thread_id`` it began on.
+        Pass-through, not a stub.
         """
         from orchestrator import git_ops as git_ops_mod
 
         polling = threading.Event()
-        outcome: dict[str, object] = {}
+        outcome: dict[str, int] = {}
         real_acquire = git_ops_mod.acquire_merge_verify_flock
 
         def _watched(*args, **kwargs):
             outcome['thread_id'] = threading.get_ident()
             polling.set()
-            fd = real_acquire(*args, **kwargs)
-            outcome['fd'] = fd
-            return fd
+            return real_acquire(*args, **kwargs)
 
         monkeypatch.setattr(
             git_ops_mod, 'acquire_merge_verify_flock', _watched,
@@ -3137,10 +3354,10 @@ class TestCancelledResetNeverOrphansTheLaneLock:
         """
         from orchestrator import git_ops as git_ops_mod
 
-        # Long enough that the acquire is provably STILL POLLING when the
+        # Enough polls that the acquire is provably STILL POLLING when the
         # cancellation lands — the whole point is a win that arrives after its
         # awaiter is gone, not a wait that expires first.
-        monkeypatch.setattr(git_ops_mod, '_RESET_WARM_LANE_LOCK_WAIT_SECS', 10)
+        monkeypatch.setattr(git_ops_mod, '_RESET_WARM_LANE_LOCK_WAIT_SECS', _POLL_STEP * 100)
 
         commit_a = await _get_merge_commit(real_git_ops, 'b12-a', 'b12_a.py')
         await real_git_ops.reset_persistent_merge_worktree(commit_a)  # create-once
@@ -3148,32 +3365,18 @@ class TestCancelledResetNeverOrphansTheLaneLock:
 
         warm_path = real_git_ops.persistent_merge_worktree_path
         lock_path = lane_lock_path(warm_path)
-        polling, outcome = self._watch_acquire(monkeypatch)
 
-        with foreign_lane_lock_holder(lock_path):
-            task = asyncio.create_task(
-                real_git_ops.reset_persistent_merge_worktree(commit_b)
-            )
-            assert await wait_until(polling.is_set), (
-                'the reset never entered its bounded-wait acquire — cancelling '
-                'now would prove nothing about a late win'
-            )
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        # The foreign holder is gone; the orphaned worker thread now wins.
-
-        # Ordered before any probe of ours, which would otherwise take the freed
-        # lock itself and report "free" without the orphan ever winning.
-        assert await wait_until(lambda: 'fd' in outcome, timeout=10.0), (
-            'the orphaned acquire never returned — no handover happened'
+        fd = await cancel_mid_acquire_and_settle(
+            lock_path,
+            lambda: real_git_ops.reset_persistent_merge_worktree(commit_b),
+            monkeypatch,
         )
-        assert outcome['fd'] is not None, (
+        assert fd is not None, (
             'the acquire hit its deadline instead of winning the freed lock: '
             'nothing was held, so there is no orphan to detect here'
         )
 
-        assert await wait_until(lambda: lane_is_free(lock_path), timeout=10.0), (
+        assert lane_is_free(lock_path), (
             f'the cancelled reset left the lane lock HELD by this process — '
             f'esc-5548-5 exactly: every later merge-verify and reset on this '
             f'lane blocks behind an fd no code path can reach, until process '

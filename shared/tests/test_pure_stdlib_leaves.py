@@ -115,12 +115,13 @@ PURE_STDLIB_LEAVES = (
     'task_transitions',
     'tasks_db_readonly',
     'testing_ceiling_anchors',
+    'testing_code_writer_contract',
     'testing_fake_claude',
     'testing_fake_clock',
     'testing_mcp_stub',
     'testing_own_time',
-    'testing_reify_layout',
     'testing_repo_wide_tests',
+    'testing_sockets',
     'testing_streams',
     'testing_timeout_headroom',
     'testing_timeout_markers',
@@ -130,6 +131,7 @@ PURE_STDLIB_LEAVES = (
     'verify_admission',
     'verify_scope_tag',
     'whole_tree_guard_family',
+    'write_queue_statuses',
 )
 
 # Child program: snapshot sys.modules, import argv[1], report the top-level

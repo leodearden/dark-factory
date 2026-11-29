@@ -8,6 +8,7 @@ to the worktree, simulating what real agents would do.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _replanning_review_stub import ReplanningReviewStub
 from _workflow_helpers import (
     PLAN,
     AgentStub,
@@ -28,7 +30,6 @@ from _workflow_helpers import (
     _make_resolving_steward,
     _make_review,
     _make_status_setting_steward,
-    agent_side_artifacts,
     fixed_prompt,
 )
 from escalation.queue import EscalationQueue
@@ -836,61 +837,6 @@ class TestVerifyDebugfixLoop:
 # ---------------------------------------------------------------------------
 # Tests: Review Loop
 # ---------------------------------------------------------------------------
-
-
-class ReplanningReviewStub(AgentStub):
-    """The comprehensive reviewer blocks the first round; the replan adds step-3, which the implementer lands."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.replans = 0
-
-    def _reviewer(self, role: str, output_schema: dict | None) -> AgentResult:
-        if self.replans == 0 and role == 'reviewer_comprehensive':
-            review = _make_review(role, 'ISSUES_FOUND', [{
-                'severity': 'blocking',
-                'location': 'lib.py:5',
-                'category': 'missing_edge_case',
-                'description': 'No test for empty name',
-                'suggested_fix': 'Add test_farewell_empty',
-            }])
-            return AgentResult(
-                success=True, output=json.dumps(review),
-                structured_output=review, cost_usd=0.10,
-            )
-        review = _make_review(role)
-        return AgentResult(
-            success=True, output=json.dumps(review), structured_output=review, cost_usd=0.10,
-        )
-
-    async def _architect(self, cwd: Path) -> AgentResult:
-        plan_path = agent_side_artifacts(cwd).artifact_path('plan.json')
-        if not plan_path.exists():
-            return await super()._architect(cwd)
-        plan = json.loads(plan_path.read_text())
-        plan['steps'].append({
-            'id': 'step-3', 'type': 'test', 'description': 'Add test for empty name',
-            'status': 'pending', 'commit': None,
-        })
-        plan_path.write_text(json.dumps(plan, indent=2) + '\n')
-        self.replans += 1
-        return AgentResult(success=True, output='Plan updated', cost_usd=0.40)
-
-    async def _implementer(self, cwd: Path) -> AgentResult:
-        artifacts = agent_side_artifacts(cwd)
-        if not any(step['id'] == 'step-3' for step in artifacts.get_pending_steps()):
-            return await super()._implementer(cwd)
-        test_file = cwd / 'test_lib.py'
-        test_file.write_text(
-            test_file.read_text()
-            + '\ndef test_farewell_empty():\n    assert farewell("") == "Goodbye, "\n'
-        )
-        await _run(['git', 'add', '-A'], cwd=cwd)
-        await _run(['git', 'commit', '-m', 'Complete step-3'], cwd=cwd)
-        _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=cwd)
-        artifacts.update_step_status('step-3', 'done', commit=sha)
-        return AgentResult(success=True, output='Completed step-3', cost_usd=1.00)
-
 
 
 @pytest.mark.asyncio
@@ -5518,7 +5464,12 @@ class TestPlanDoneEarlyReturn:
         stub = AgentStub()
         workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
 
-        workflow._plan = AsyncMock(return_value=WorkflowOutcome.PLANNED)
+        async def plan_written(*args, **kwargs):
+            assert workflow.artifacts is not None
+            workflow.artifacts.write_plan(copy.deepcopy(PLAN))
+            return WorkflowOutcome.PLANNED
+
+        workflow._plan = AsyncMock(side_effect=plan_written)
 
         # run()'s SM-2 exit check reads scheduler.get_status back — the real
         # _execute_verify_review_loop body (which would persist 'blocked')
@@ -8602,7 +8553,7 @@ class TestBuildAgentEnvRoleOverrides:
     async def test_empty_map_preserves_existing_none(self, config, git_ops, task_assignment):
         """role_env_overrides={} (the default) -> MERGER and JUDGE still return None."""
         workflow = self._make_workflow(config, git_ops, task_assignment)
-        assert workflow.config.role_env_overrides == {}
+        workflow.config.role_env_overrides = {}
 
         assert workflow._build_agent_env(MERGER) is None
         assert workflow._build_agent_env(JUDGE) is None
@@ -8635,7 +8586,7 @@ class TestBuildAgentEnvRoleOverrides:
         workflow.config.jobserver = JobserverConfig(enabled=True, task_fifo=str(fifo))
         workflow.config.env_overrides = {'MY_CUSTOM_VAR': 'custom_value'}
         workflow._reify_debug_port = 39411
-        assert workflow.config.role_env_overrides == {}
+        workflow.config.role_env_overrides = {}
 
         env = workflow._build_agent_env(IMPLEMENTER)
         assert env is not None

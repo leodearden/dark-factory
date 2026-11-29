@@ -2,8 +2,9 @@
 // (tabs.jsx BurnTab, aggregate and per-project views alike): the nine bands of
 // the stacked status-mix chart and the legend that explains them, whether the
 // concurrency-parity banner draws, the reader that stamps the burndown
-// payload's served Datums for the tiles, pips and cells, and the reader that
-// rebuilds a project's own label row from its label_spans.
+// payload's served Datums for the tiles, pips and cells, the reader that
+// rebuilds a project's own label row from its label_spans, and the readings of
+// the Forecast tile and the project tile's follow-up held count.
 //
 // LOAD CONTRACT. It destructures window.DF_DATUM and window.DF_TASK_VOCAB at
 // module scope with no fallback, so index.html loads it after datum.js and
@@ -181,6 +182,19 @@ function forecastText(forecast) {
   return low === high ? `${low}d` : `${low}–${high}d`;
 }
 
+// ── How the project tile reads a served follow-up held count ──
+// latest.counts.held is the pending tasks held behind the project's follow-up
+// holder, null when none was minted (data/redux_api.py::_project_block). A
+// counts object without the key is a server contract break, so it throws, as
+// projectBurndownBlock does for label_spans.
+function heldReading(latest) {
+  const { counts } = latest;
+  if (!('held' in counts)) {
+    throw new Error(`burndown latest counts carry no held key (keys: ${Object.keys(counts).join(', ')})`);
+  }
+  return counts.held === null ? 'no holder minted' : `${counts.held} held`;
+}
+
 // Module-unique export const, never a bare `API` — see the
 // shared-classic-script-scope note in graph_layout.js's header, enforced at
 // runtime by dashboard/tests/js/classic_script_scope.test.mjs. A collision
@@ -192,6 +206,7 @@ const BURNDOWN_BANDS_API = {
   parityBannerState,
   burndownDatum,
   forecastText,
+  heldReading,
   projectBurndownBlock,
   BURNDOWN_ENDPOINT,
 };

@@ -1035,8 +1035,8 @@ metadata records every cited memory id, and keeps it whenever the lookup is inco
 The buffered-event deletion log shows THAT a Mem0 record was deleted, never WHY. Before \
 counting a swept id as a `mem0_evidentiary_anchor_deletion_pattern` occurrence, call \
 `get_memory_by_id` on it. A miss carrying a `tombstone` whose `deleter` is one of \
-{format_mem0_tombstone_deleters()} is a designed recon sweep — expected, not an anomaly — and \
-must not be flagged. Only an id with no tombstone, or with an undocumented deleter, \
+{format_mem0_tombstone_deleters()} is a deliberate, attributed deletion — expected, not an \
+anomaly — and must not be flagged. Only an id with no tombstone, or with an undocumented deleter, \
 supports the flag. Name every swept id's full UUID in the description, and do not bundle \
 unrelated deletions into this flag type. The code gate \
 `sweep_deletion_guard.filter_benign_sweep_deletion_flags` drops a flag when every swept id \

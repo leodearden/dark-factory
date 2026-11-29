@@ -169,10 +169,11 @@ prices:
     input_per_1m: 10.00
     output_per_1m: 50.00
     cached_input_per_1m: 1.00
-  gpt-6.1-sol:
+  gpt-6.2-sol:
     input_per_1m: 2.00
     output_per_1m: 10.00
     cached_input_per_1m: 0.10
+    cache_write_per_1m: 2.50
   gpt-6.1-terra:
     input_per_1m: 1.00
     output_per_1m: 5.00
@@ -288,10 +289,32 @@ routing:
       set:
         model: opus
         max_turns: 120
+    # Experiment 1 of plans/routing-experiment-substrate-prd.md moves the
+    # large-plan-modules threshold from 3 to 4 on arm 1 of split salt
+    # routing-exp-1 (2 buckets); arm 0 keeps today's >=3 rule. An arm-1 plan
+    # with exactly 3 modules and <12 steps falls through to the role's
+    # configured model and max_turns. Revert: delete `split` from both rules
+    # and reload. dark-factory-orchestrator.yaml deliberately keeps the
+    # pre-experiment table (dark-factory is out of experiment 1).
+    - id: large-plan-modules-4
+      match:
+        role: [implementer, debugger]
+        plan_min_modules: 4
+        split:
+          salt: routing-exp-1
+          buckets: 2
+          bucket: 1
+      set:
+        model: opus
+        max_turns: 120
     - id: large-plan-modules
       match:
         role: [implementer, debugger]
         plan_min_modules: 3
+        split:
+          salt: routing-exp-1
+          buckets: 2
+          bucket: 0
       set:
         model: opus
         max_turns: 120
@@ -335,7 +358,9 @@ routing:
     # Listed LAST, deliberately: first-match-wins means a large-plan retry
     # matches large-plan-steps/large-plan-modules FIRST and keeps their opus +
     # max_turns=120 headroom (retry-tier-up sets no max_turns). Placing it
-    # before them would strip that headroom from large-plan retries.
+    # before them would strip that headroom from large-plan retries. On
+    # experiment 1's arm 1 a 3-module, <12-step plan is not a large plan, so
+    # its retry lands here: opus at the role's configured max_turns.
     #
     # Inert at tier 0 (min_routing_tier>=1), so the default-tier resolution is
     # byte-equivalent to pre-mu (invariant 3) -- a fresh dispatch never matches
@@ -640,6 +665,15 @@ git:
   # Safety valve: when >0, every Nth verifying serial attempt runs a
   # from-scratch cold verify in a throwaway ephemeral worktree.  0 = disabled.
   persistent_merge_worktree_safety_valve_every_n: 0
+  # Promote the warm base only when it trails main by more than N first-parent commits (0 = every landing).
+  warm_base_promote_max_landings_behind: 50
+  # Build inputs that promote the warm base at once when changed since its stamp.
+  warm_base_promote_on_change_paths:
+    - "Cargo.lock"
+    - "rust-toolchain.toml"
+    - "rust-toolchain"
+    - ".cargo/config.toml"
+    - ".cargo/config"
   # PRD §10 invariant 6(b) warm-vs-cold SHADOW compare (detective, off serial lane).
   # When true, periodically re-verifies the same just-landed commit COLD and
   # compares TEST-LEVEL against the warm result.  Divergence fires a born-at-L2
@@ -773,9 +807,14 @@ unblock_auto:
 # api.z.ai/api/anthropic, Kimi kimi-for-coding, MiniMax, DeepSeek
 # api.deepseek.com/anthropic). A role NOT listed here receives NO endpoint
 # env from this map — forwarding is opt-in per role, not a global broadcast.
-# In particular the judge is safe by omission: naming it here re-exposes the
-# vLLM ServerDisconnectedError burn (commit 3cd380a079) unless the target
-# endpoint is confirmed to handle the judge's tool-use pattern.
+# In particular, giving the judge ENDPOINT env here (ANTHROPIC_BASE_URL /
+# ANTHROPIC_AUTH_TOKEN) re-exposes the vLLM ServerDisconnectedError burn
+# (commit 3cd380a079) unless the target endpoint is confirmed to handle the
+# judge's tool-use pattern. A judge entry holding only non-routing keys (e.g.
+# CARGO_HOME, npm_config_cache) is safe: the global env_overrides is merged
+# only for implementer/debugger, so a judge entry contributes only its own
+# literal keys (see
+# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._build_agent_env).
 #
 # Restart-only: like the global env_overrides above, this field is NOT in
 # RELOADABLE_FIELDS -- a change here takes effect only on orchestrator

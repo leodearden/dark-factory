@@ -1674,6 +1674,8 @@ class TestTheDeleteArmStampsATombstone:
         assert kwargs['deleting_run_id'] == RUN_ID
         # The REVERSE pointer: where the content went.
         assert kwargs['absorbed_by'] == CANONICAL
+        # WHO issued the delete (task 4861), beside the closed `deleter` tag.
+        assert kwargs['deleting_agent_id'] == AGENT
         assert [v['id'] for v in args[2]] == SUPERSEDES
         for victim in args[2]:
             # Pinned end-to-end against the REAL read shape: `metadata` is the

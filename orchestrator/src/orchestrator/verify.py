@@ -43,13 +43,22 @@ if TYPE_CHECKING:
 
 from shared.asyncio_tasks import gather_unwound
 from shared.cgroup_slice import project_slice_name
+from shared.defect_plugin_location import DEFECT_PLUGIN_DIR
 from shared.proc_group import terminate_process_group
 from shared.psi import cpu_some10_or_none, read_psi_sample
 from shared.python_env import without_python_env_selection
 from shared.secret_env import without_account_pool
 from shared.verify_admission import acquire_task_slot, is_gated_role, nice_prefix
+from shared.verify_scope_tag import scope_tag_for, verify_scope_unit_name
 
-from orchestrator import remote_gate, verify_evidence, verify_fallback_floor, verify_plan
+from orchestrator import (
+    narrow_gate_delta,
+    narrow_gate_plan,
+    remote_gate,
+    verify_evidence,
+    verify_fallback_floor,
+    verify_plan,
+)
 from orchestrator.cargo_scope import discover_workspace_crates, files_to_crates
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 
@@ -60,6 +69,15 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 # flake_ledger depends only on shared.sqlite_sync_base, so there is no cycle.
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
+from orchestrator.narrow_gate_class import (
+    ChangedPath,
+    GateClassification,
+    GateMiss,
+    MergeGateResolution,
+    MissReason,
+    classify_docs_change,
+)
+from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 from orchestrator.tree_removal import remove_tree
@@ -79,8 +97,8 @@ from orchestrator.verify_admission_record import (
 )
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
 from orchestrator.verify_cache.policy import LegResult
-from orchestrator.verify_cache.recorder import CacheRecord, LegRun
-from orchestrator.verify_cache.registry import Entry
+from orchestrator.verify_cache.recorder import CacheRecord, CacheReport, LegRun
+from orchestrator.verify_cache.registry import Candidate, Entry
 from orchestrator.verify_cache.replay import CacheAccess, ReplayPlan, plan_replay
 from orchestrator.verify_categories import (
     ARCHIVE_DENY_LIST as _ARCHIVE_DENY_LIST,  # noqa: F401 — re-exported for external consumers
@@ -115,6 +133,7 @@ from orchestrator.verify_cmd import (
     applied_worker_count,
     apply_pytest_numprocesses,
     cargo_scope,
+    carries_defect_plugin,
     govern_cpu,
     parse_config_command,
     render,
@@ -123,8 +142,15 @@ from orchestrator.verify_cmd import (
     serial_pytest,
     split_and_chain_segments,
     split_chain_tail,
+    with_defect_plugin,
     with_junitxml,
     with_pytest_timeout,
+)
+from orchestrator.verify_command_resources import (
+    CommandCapture,
+    CommandResources,
+    allocate_command_capture,
+    watch_relocations,
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log
 
@@ -1352,6 +1378,20 @@ def parse_pytest_failures(test_output: str) -> tuple[PytestFailure, ...]:
     )
 
 
+def failure_sections(test_output: str, failures: Iterable[PytestFailure]) -> dict[PytestFailure, str]:
+    """Each of *failures*' own FAILURES/ERRORS section body in *test_output*, for those a section singles out.
+
+    A failure whose section is absent, or shares its title with another it cannot be told
+    apart from (see ``parse_pytest_failures``), has no entry.
+    """
+    sections = _section_bodies(test_output)
+    return {
+        failure: body
+        for failure in failures
+        if (body := _section_body_of(sections, failure.node_id, failure.kind)) is not None
+    }
+
+
 def node_ids_of(failures: Iterable[PytestFailure]) -> list[str]:
     """Node ids in order, de-duplicated on ``node_id`` alone."""
     return list(dict.fromkeys(failure.node_id for failure in failures))
@@ -1449,6 +1489,14 @@ def _junit_testcase_id(testcase: ET.Element) -> str:
     return strip_xdist_group_suffix(f'{owner}::{name}' if owner else name)
 
 
+def _junit_dotted_path(path: str) -> str:
+    """A node id's file *path* as a junit classname spells it.
+
+    The path half of ``_pytest/junitxml.py::mangle_test_address``.
+    """
+    return path.replace('/', '.').removesuffix('.py')
+
+
 def _junit_spelling(node_id: str) -> str:
     """*node_id* as :func:`_junit_testcase_id` spells its testcase, when the rootdir is the id's root.
 
@@ -1456,9 +1504,19 @@ def _junit_spelling(node_id: str) -> str:
     """
     path, bracket, params = node_id.partition('[')
     names = path.split('::')
-    names[0] = names[0].replace('/', '.').removesuffix('.py')
+    names[0] = _junit_dotted_path(names[0])
     names[-1] += bracket + params
     return f"{'.'.join(names[:-1])}::{names[-1]}"
+
+
+def _junit_container(node_id: str) -> str:
+    """The junit classname of *node_id* read as a module or class, when the rootdir is the id's root."""
+    path, *names = node_id.partition('[')[0].split('::')
+    return '.'.join([_junit_dotted_path(path), *names])
+
+
+def _junit_classname_under(classname: str, containers: Collection[str]) -> bool:
+    return any(classname == container or classname.startswith(f'{container}.') for container in containers)
 
 
 def _junit_testcase_never_ran(testcase: ET.Element) -> bool:
@@ -1536,15 +1594,55 @@ NodeIdStatus = Literal['pass', 'fail', 'error', 'skipped']
 _NODE_ID_STATUS_PRECEDENCE: tuple[NodeIdStatus, ...] = ('fail', 'error', 'skipped', 'pass')
 
 
-def _junit_testcase_statuses(path: Path) -> dict[str, NodeIdStatus] | None:
-    """``{junit id: status}`` for every testcase of the report at *path*; ``None`` when no report parsed.
+#: Bound on a ``NodeIdResult.detail``: a long traceback keeps its head, where
+#: the assertion message is.
+_NODE_ID_DETAIL_MAX_CHARS = 4000
+
+
+@dataclass(frozen=True)
+class NodeIdResult:
+    """One node id's outcome from ``run_node_id_results``.
+
+    ``detail`` is the junit ``<failure>``/``<error>`` message attribute and
+    text, which carry the assertion message and traceback, bounded by
+    ``_NODE_ID_DETAIL_MAX_CHARS``; ``''`` for a pass, a skip, or an id no
+    testcase reported. It is NOT pytest's captured stdout/stderr:
+    ``junit_logging`` is not enabled.
+    """
+
+    status: NodeIdStatus
+    detail: str = ''
+
+
+def _by_node_id_precedence(result: NodeIdResult) -> int:
+    return _NODE_ID_STATUS_PRECEDENCE.index(result.status)
+
+
+def _junit_outcome_detail(outcome: ET.Element) -> str:
+    parts = (outcome.get('message', ''), (outcome.text or '').strip())
+    return '\n'.join(part for part in parts if part)[:_NODE_ID_DETAIL_MAX_CHARS]
+
+
+def _junit_testcase_result(testcase: ET.Element) -> NodeIdResult:
+    failure = testcase.find('failure')
+    if failure is not None:
+        return NodeIdResult('fail', _junit_outcome_detail(failure))
+    error = testcase.find('error')
+    if error is not None:
+        return NodeIdResult('error', _junit_outcome_detail(error))
+    return NodeIdResult('skipped' if _junit_testcase_never_ran(testcase) else 'pass')
+
+
+def _junit_testcase_results(path: Path) -> dict[str, NodeIdResult] | None:
+    """``{junit id: result}`` for every testcase of the report at *path*; ``None`` when no report parsed.
 
     A ``<failure>`` is ``'fail'``. An ``<error>`` without one, a setup or
     teardown error, is ``'error'``: the test got no verdict. A test that never
     executed is ``'skipped'``; any other testcase ran and passed. Ids use the
     spelling of :func:`_extract_test_ids_from_junit`. pytest writes a test that
     fails and then errors in teardown as two testcases with one id; repeats
-    fold by ``_NODE_ID_STATUS_PRECEDENCE``, so that test stays ``'fail'``.
+    fold by ``_NODE_ID_STATUS_PRECEDENCE``, keeping the winning testcase's
+    detail, so that test stays ``'fail'`` with its failure text.
     """
     try:
         root = ET.parse(path).getroot()
@@ -1552,22 +1650,13 @@ def _junit_testcase_statuses(path: Path) -> dict[str, NodeIdStatus] | None:
         return None
     if root is None:
         return None
-    statuses: dict[str, NodeIdStatus] = {}
+    results: dict[str, NodeIdResult] = {}
     for testcase in root.iter('testcase'):
-        if testcase.find('failure') is not None:
-            status: NodeIdStatus = 'fail'
-        elif testcase.find('error') is not None:
-            status = 'error'
-        elif _junit_testcase_never_ran(testcase):
-            status = 'skipped'
-        else:
-            status = 'pass'
         testcase_id = _junit_testcase_id(testcase)
-        prior = statuses.get(testcase_id)
-        statuses[testcase_id] = status if prior is None else _NODE_ID_STATUS_PRECEDENCE[min(
-            _NODE_ID_STATUS_PRECEDENCE.index(prior), _NODE_ID_STATUS_PRECEDENCE.index(status),
-        )]
-    return statuses
+        result = _junit_testcase_result(testcase)
+        prior = results.get(testcase_id)
+        results[testcase_id] = result if prior is None else min(prior, result, key=_by_node_id_precedence)
+    return results
 
 
 def _extract_failing_test_ids_from_junit(path: Path) -> list[str] | None:
@@ -2645,6 +2734,32 @@ def _with_junitxml_str(cmd: str | None, junit_path: str) -> str | None:
     return render(rewritten)
 
 
+def _with_defect_plugin_str(cmd: str | None) -> str | None:
+    """Inject ``-p _df_defect_plugin`` into a structured ``pytest`` command, via VerifyCmd.
+
+    The string-level parse -> ``with_defect_plugin`` -> identity -> render
+    wrapper, shaped like ``_with_junitxml_str``: an untouched command comes
+    back BYTE-identical. A raw-retained pytest chain is the one suppression
+    logged at INFO (plans/defect-tests-prd.md B22), because that leg loses a
+    named capability. An OPAQUE, non-pytest or already-injected command was
+    never going to gain the plugin here, so it is not logged.
+    """
+    if cmd is None:
+        return None
+    parsed = parse_config_command(cmd)
+    rewritten = with_defect_plugin(parsed)
+    if rewritten is parsed:
+        if parsed.tool is ToolKind.PYTEST and parsed.raw is not None:
+            logger.info(
+                'defect plugin injection suppressed: %s is a raw-retained pytest '
+                'command, so no collection map is written for this leg, and its '
+                'defect proof and keep-check record unsupported',
+                cmd,
+            )
+        return cmd
+    return render(rewritten)
+
+
 def _tool_for_cmd(cmd: str | None) -> ToolKind:
     """Resolve *cmd*'s ``ToolKind`` for ``classify_failure`` dispatch (task δ).
 
@@ -3157,6 +3272,12 @@ def _build_summary_payload(
     read with ``.get`` like ``segments``, so a hand-built remote run reads
     None: not recorded.
 
+    ``resources`` (task 6355) is the command's C4 record, which the budget
+    census reads. ``None`` there means the leg was segmented (each executed
+    segment carries its own record), or the run was hand-built by the remote
+    path, which carries no record until PRD leaf 5 brings it back; ``.get``
+    serves those hand-built runs.
+
     A NEGATIVE rc is not a quiet outcome — it is asyncio reporting that the
     process was terminated by signal ``-rc`` and never got to exit at all, so
     it is the LOUDEST possible outcome and sorts above every non-negative rc
@@ -3195,6 +3316,7 @@ def _build_summary_payload(
                 'load': r.get('load'),
                 'slot_wait_secs': r.get('slot_wait_secs'),
                 'carried_over': r.get('carried_over'),
+                'resources': r.get('resources'),
             }
             for r in active_runs
         ],
@@ -3404,8 +3526,24 @@ class _JunitReportPlan:
         return owned
 
 
+COLLECTION_MAP_SUFFIX = '.tests.json'
+
+
+def collection_map_path(report: Path) -> Path:
+    """The defect-test collection map beside a junit *report*: its full file name plus ``.tests.json``.
+
+    The orchestrator's single home of the map's name, for a live junit
+    (``r.xml.tests.json``) and an archived one
+    (``attempt-1.pkg.junit-<stamp>.xml.gz.tests.json``) alike. The plugin
+    ``shared/src/shared/_pytest_inject/_df_defect_plugin.py`` holds the
+    writer's own copy, because it can import nothing; their agreement is
+    proven end to end in ``orchestrator/tests/test_verify_defect_injection.py``.
+    """
+    return report.with_name(report.name + COLLECTION_MAP_SUFFIX)
+
+
 def _clear_junit_report(junit_path: Path) -> None:
-    """Remove any report left at *junit_path* by an earlier pytest invocation.
+    """Remove any report, and its collection map, left at *junit_path* by an earlier pytest invocation.
 
     Belongs immediately before each test-leg run that injects ``--junitxml``,
     NOT where the path is computed: pytest is invoked 1..N times inside one
@@ -3417,13 +3555,16 @@ def _clear_junit_report(junit_path: Path) -> None:
 
     Siting it at the write also means a leg with no test command clears
     nothing, so a type-only gate cannot delete a report it could never write.
+
+    The sibling collection map goes with it, so a run that writes no map (mode
+    off, or a crash) never leaves a predecessor's map beside a fresh junit, to
+    be archived as this run's.
     """
-    try:
-        junit_path.unlink(missing_ok=True)
-    except OSError as exc:
-        logger.warning(
-            '_clear_junit_report: could not remove %s: %s', junit_path, exc,
-        )
+    for path in (junit_path, collection_map_path(junit_path)):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning('_clear_junit_report: could not remove %s: %s', path, exc)
 
 
 def _write_run_log(
@@ -3661,6 +3802,12 @@ def _archive_junit_report(
     *segment_label* names one segment of a segmented task leg (task 5671),
     whose segments each write their own report; omitted, the name is the
     per-leg one.
+
+    The cost and the attributing kinds both archive the report's collection
+    map the same way: copied uncompressed to ``collection_map_path(dest)``, so
+    a reader holding the archived junit's path (client-feed task 6972, the
+    defect-test consumers) derives the map from it. No map, no copy; a failed
+    copy warns and still returns the archived report.
     """
     dest: Path | None = None
     try:
@@ -3684,7 +3831,18 @@ def _archive_junit_report(
             junit_path, dest, exc_info=True,
         )
         return None
+    _archive_collection_map(collection_map_path(junit_path), collection_map_path(dest))
     return dest
+
+
+def _archive_collection_map(live_map: Path, archived_map: Path) -> None:
+    try:
+        if live_map.is_file():
+            shutil.copyfile(live_map, archived_map)
+    except OSError as exc:  # observability may not fail a verify
+        logger.warning(
+            '_archive_junit_report: could not archive %s → %s: %s', live_map, archived_map, exc,
+        )
 
 
 def _write_json_artifact(path: Path, payload: dict, caller: str) -> 'Path | None':
@@ -4107,7 +4265,7 @@ def _trivial_pass(reason: str) -> 'VerifyResult':
     )
 
 
-def _replay_hint(replayed: Iterable[tuple[str, Entry]]) -> str:
+def _replay_hint(replayed: Iterable[tuple[str, Entry | Candidate]]) -> str:
     """Name each replayed unit's entry and evidence event (I1)."""
     return '; '.join(
         f'replayed {unit_id} from entry {entry.entry_id} (evidence event {entry.evidence_event_id})'
@@ -4115,7 +4273,7 @@ def _replay_hint(replayed: Iterable[tuple[str, Entry]]) -> str:
     )
 
 
-def _cache_hit_result(replay: ReplayPlan, replayed: Iterable[tuple[str, Entry]]) -> 'VerifyResult':
+def _cache_hit_result(replay: ReplayPlan, replayed: Iterable[tuple[str, Entry | Candidate]]) -> 'VerifyResult':
     """The verdict of units that replay recorded greens: a pass that ran nothing, never readable as a run (I1)."""
     return VerifyResult(
         passed=True,
@@ -4300,6 +4458,167 @@ def _merge_config_only_diff_forces_full_gate(
     return any(
         fnmatch.fnmatchcase(f, g) for f in changed_files for g in globs
     )
+
+
+async def narrow_merge_gate_decision(
+    worktree: Path,
+    config: OrchestratorConfig,
+    *,
+    base_sha: str,
+    merge_sha: str,
+) -> NarrowGateDecision:
+    """THE merge-role narrow resolution for the merge *merge_sha* onto *base_sha*, checked out at *worktree*.
+
+    The docs or comments gate when the real tree delta qualifies and its evidence is on disk;
+    otherwise the full gate, with the miss that sent it there (docs/narrow-merge-gate.md). The
+    2838 globs and reify's verify-pipeline-guard still force the full gate, through the helpers
+    above. Never raises: a fault degrades to the full gate rather than stalling the merge lane.
+    """
+    if not config.narrow_merge_gate.enabled:
+        return NarrowGateDecision.full(GateMiss(MissReason.DISABLED))
+    try:
+        return await _narrow_merge_gate_decision_body(worktree, config, base_sha, merge_sha)
+    except Exception:
+        logger.warning('narrow_merge_gate_decision: unexpected error for %s; full gate', worktree, exc_info=True)
+        return NarrowGateDecision.full(GateMiss(MissReason.DECISION_FAULT))
+
+
+async def _narrow_merge_gate_decision_body(
+    worktree: Path, config: OrchestratorConfig, base_sha: str, merge_sha: str,
+) -> NarrowGateDecision:
+    if await narrow_gate_delta.read_head(worktree) != merge_sha:
+        return NarrowGateDecision.full(GateMiss(MissReason.EVIDENCE_ABSENT))
+    delta = await narrow_gate_delta.read_tree_delta(worktree, base_sha, merge_sha)
+    if delta is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
+
+    async def classify() -> GateClassification:
+        return await narrow_gate_delta.classify_tree_delta(
+            worktree, base_sha, merge_sha, config.narrow_merge_gate.docs_paths,
+        )
+
+    return await _narrow_gate_decision_over_delta(worktree, config, merge_sha, delta, classify)
+
+
+async def rebase_docs_gate_decision(
+    worktree: Path,
+    config: OrchestratorConfig,
+    *,
+    verified_merge_sha: str,
+    rebased_from: str,
+    rebased_onto: str,
+    merge_sha: str,
+) -> NarrowGateDecision:
+    """The docs gate for the rebased tree *merge_sha* at *worktree*, when its only difference from the verified tree is docs-class.
+
+    DOCS only when both the intervening main delta (*rebased_from*..*rebased_onto*) and the
+    realized delta (*verified_merge_sha*..*merge_sha*) are class A and the narrow gate's evidence
+    checks hold; otherwise the full gate with the miss (docs/narrow-merge-gate.md, task 6661).
+    Off, reading no git, unless both ``narrow_merge_gate.enabled`` and ``reverify_docs_delta`` are
+    set. Never raises: a fault degrades to the full gate.
+    """
+    gate = config.narrow_merge_gate
+    if not (gate.enabled and gate.reverify_docs_delta):
+        return NarrowGateDecision.full(GateMiss(MissReason.DISABLED))
+    try:
+        return await _rebase_docs_gate_decision_body(
+            worktree, config, verified_merge_sha, rebased_from, rebased_onto, merge_sha,
+        )
+    except Exception:
+        logger.warning('rebase_docs_gate_decision: unexpected error for %s; full gate', worktree, exc_info=True)
+        return NarrowGateDecision.full(GateMiss(MissReason.DECISION_FAULT))
+
+
+async def _rebase_docs_gate_decision_body(
+    worktree: Path, config: OrchestratorConfig,
+    verified_merge_sha: str, rebased_from: str, rebased_onto: str, merge_sha: str,
+) -> NarrowGateDecision:
+    if await narrow_gate_delta.read_head(worktree) != merge_sha:
+        return NarrowGateDecision.full(GateMiss(MissReason.EVIDENCE_ABSENT))
+    intervening = await narrow_gate_delta.read_tree_delta(worktree, rebased_from, rebased_onto)
+    realized = await narrow_gate_delta.read_tree_delta(worktree, verified_merge_sha, merge_sha)
+    if intervening is None or realized is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
+    intervening_paths = {change.path for change in intervening}
+    delta = (*intervening, *(change for change in realized if change.path not in intervening_paths))
+    # Pure and cheap, so it runs before the evidence scan: most moves of main are code, and miss here.
+    classification = _classify_docs_deltas((intervening, realized), config.narrow_merge_gate.docs_paths)
+    if classification.miss is not None:
+        return NarrowGateDecision.full(classification.miss, tuple(change.path for change in delta))
+
+    async def classified() -> GateClassification:
+        return classification
+
+    return await _narrow_gate_decision_over_delta(worktree, config, merge_sha, delta, classified)
+
+
+def _classify_docs_deltas(deltas: Sequence[Sequence[ChangedPath]], docs_paths: Sequence[str]) -> GateClassification:
+    """DOCS when ``classify_docs_change`` admits every one of *deltas*; otherwise the first one's miss."""
+    for delta in deltas:
+        classification = classify_docs_change(delta, docs_paths)
+        if classification.miss is not None:
+            return classification
+    return GateClassification(MergeGateResolution.DOCS)
+
+
+async def _narrow_gate_decision_over_delta(
+    worktree: Path,
+    config: OrchestratorConfig,
+    merge_sha: str,
+    delta: Sequence[ChangedPath],
+    classify: Callable[[], Awaitable[GateClassification]],
+) -> NarrowGateDecision:
+    """The narrow decision for *delta* landing as *merge_sha*: evidence first, then *classify*, then the command set."""
+    tree_paths = await narrow_gate_delta.list_tree_paths(worktree, merge_sha)
+    if tree_paths is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.DELTA_UNREADABLE))
+    changed = tuple(change.path for change in delta)
+    if not delta:
+        return NarrowGateDecision.full(GateMiss(MissReason.EMPTY_DELTA))
+    modules = list(config.module_configs_or_empty.values())
+    lister = narrow_gate_plan.module_test_lister(tree_paths, [mc.prefix for mc in modules])
+    miss = await _narrow_gate_evidence_miss(worktree, config, delta, [t for mc in modules for t in lister(mc.prefix)])
+    if miss is not None:
+        return NarrowGateDecision.full(miss, changed)
+    classification = await classify()
+    if classification.miss is not None:
+        return NarrowGateDecision.full(classification.miss, changed)
+    # The guard-family scan reads and parses thousands of test files: keep it off the event loop (INV-8).
+    plan = await asyncio.to_thread(
+        narrow_gate_plan.narrow_gate_plan,
+        classification.resolution, changed, modules,
+        list_pkg_tests=lister, worktree_reader=_worktree_reader(worktree, cache={}),
+    )
+    if plan is None:
+        return NarrowGateDecision.full(GateMiss(MissReason.EMPTY_COMMAND_SET), changed)
+    return NarrowGateDecision(classification, plan, changed)
+
+
+async def _narrow_gate_evidence_miss(
+    worktree: Path,
+    config: OrchestratorConfig,
+    delta: Sequence[ChangedPath],
+    module_tests: Sequence[str],
+) -> GateMiss | None:
+    """The miss when *worktree*'s disk cannot vouch for the delta, or a full-gate backstop fires.
+
+    Every present changed path and every registered module's test file must be on disk: a
+    clobbered worktree (incident 83336a32) would otherwise shrink what the narrow gate runs.
+    """
+    present = [change.path for change in delta if change.status != 'D']
+    absent = await asyncio.to_thread(_first_absent_file, worktree, (*present, *sorted(module_tests)))
+    if absent is not None:
+        return GateMiss(MissReason.EVIDENCE_ABSENT, absent)
+    if _merge_config_only_diff_forces_full_gate(config, [change.path for change in delta]):
+        return GateMiss(MissReason.FORCED_FULL_GATE)
+    if await _verify_pipeline_guard_requires_full_gate(worktree, present):
+        return GateMiss(MissReason.FORCED_FULL_GATE)
+    return None
+
+
+def _first_absent_file(worktree: Path, paths: Sequence[str]) -> str | None:
+    """The first of *paths* that is not a file under *worktree*; thousands of stats, so callers run it off the event loop (INV-8)."""
+    return next((path for path in paths if not (worktree / path).is_file()), None)
 
 
 def _single_subproject_prefix(files: list[str], worktree: Path | None) -> str | None:
@@ -4868,6 +5187,9 @@ class CheckRun:
     # True when verify's scope launcher refused to start this leg's command
     # (task 7339). LAST field, as above, and kept out of ``to_dict``.
     scope_launch_refused: bool = False
+    # C4 (task 6355): shape and states at verify_command_resources.py::CommandResources.
+    # None when no single command ran (skipped, or segmented: see segments[].resources).
+    resources: 'CommandResources | None' = None
 
     def __post_init__(self) -> None:
         if self.carried_over and self.cmd is None:
@@ -4894,9 +5216,9 @@ class CheckRun:
     def to_dict(self) -> dict:
         """Serialise to the runs-dict schema consumed by ``_persist_attempt_logs``/
         ``_build_summary_payload``/``archive_verify_logs``
-        (all take ``list[dict]``) — the exact 12-key shape (label/cmd/rc/output/
+        (all take ``list[dict]``) — the exact 13-key shape (label/cmd/rc/output/
         timed_out/started_at/duration_secs/segments/load/slot_wait_secs/admission/
-        carried_over), 7 of which were previously hand-built inline in
+        carried_over/resources), 7 of which were previously hand-built inline in
         ``run_verification``.
 
         ``started_at`` is normalised via ``or ''``: a skipped check's
@@ -4922,6 +5244,12 @@ class CheckRun:
 
         ``carried_over`` (task 5624) is emitted unconditionally as well: True
         marks a leg whose timing belongs to the attempt's first pass.
+
+        ``resources`` (task 6355) is emitted unconditionally: absent means the
+        run predates the C4 record, ``None`` means no single command ran
+        (skipped, or segmented: each segment's record is in ``segments``). A
+        summary also reads ``None`` for a remote run, which builds no CheckRun
+        (``_build_summary_payload``).
         """
         return {
             'label': self.label,
@@ -4936,6 +5264,7 @@ class CheckRun:
             'slot_wait_secs': self.slot_wait_secs,
             'admission': None if self.admission is None else self.admission.to_dict(),
             'carried_over': self.carried_over,
+            'resources': None if self.resources is None else self.resources.to_dict(),
         }
 
 
@@ -5072,7 +5401,7 @@ class VerifyResult:
     contention: dict | None = None
     # Machine-readable record of the VerifyPlan (verify_plan.py, PRD task γ)
     # that drove this verification attempt: VerifyPlan.to_dict() — {'runs':
-    # [...], 'needs_pipeline_guard_check': bool}. Deliberately a plain
+    # [...], 'needs_pipeline_guard_check': bool, 'screen_notes': [...]}. Deliberately a plain
     # JSON-native dict (NOT a nested VerifyPlan dataclass), mirroring
     # `contention` immediately above, so the generic codec
     # (result_to_dict=asdict / result_from_dict=VerifyResult(**d)) round-trips
@@ -5235,6 +5564,10 @@ class VerifyResult:
     # Task 5653: what this verdict leaves for the verify-result cache. Off-wire:
     # a runner's record is not shipped, and it never enters equality.
     cache_record: CacheRecord | None = remote_gate.off_wire_field(default=None, compare=False)
+    # The runner's report of its units for the dispatcher's recorder, on the wire (task 9123).
+    cache_report: CacheReport | None = field(default=None, compare=False)
+    # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
+    narrow_gate: MergeGateResolution | None = None
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
@@ -5250,6 +5583,29 @@ class VerifyResult:
         if self.units is not None:
             self.units = verify_evidence.units_from_wire(self.units)
         self.cache_mode = CacheMode(self.cache_mode)
+        if self.narrow_gate is not None:
+            self.narrow_gate = MergeGateResolution(self.narrow_gate)
+            if not self.narrow_gate.is_narrow:
+                raise ValueError(
+                    f'VerifyResult.narrow_gate must be None or a narrow resolution, got {self.narrow_gate.value!r}',
+                )
+
+    @property
+    def ran_narrow_gate(self) -> bool:
+        """Whether this verdict ran only a narrow gate's command set (docs/narrow-merge-gate.md)."""
+        return self.narrow_gate is not None and self.narrow_gate.is_narrow
+
+    @property
+    def is_whole_tree_evidence(self) -> bool:
+        """Whether this verdict ran a gate over the whole tree: not a trivial pass, nor a narrow gate's."""
+        return not self.trivial and not self.ran_narrow_gate
+
+    @property
+    def partial_evidence_label(self) -> str | None:
+        """What this verdict ran short of the whole tree, its narrow gate or 'trivial'; None for whole-tree evidence."""
+        if self.is_whole_tree_evidence:
+            return None
+        return self.narrow_gate.value if self.narrow_gate is not None else 'trivial'
 
     @property
     def plan_hash(self) -> str | None:
@@ -5353,48 +5709,15 @@ class VerifyResult:
         return '\n\n'.join(sections) if sections else self.summary
 
 
-def _scope_tag_for(project_root: Path) -> str:
-    """Derive a deterministic, systemd-name-safe per-project scope tag.
-
-    All ``orchestrator-*.service`` units (reify, dark-factory, know-live, …)
-    run the SAME orchestrator package under ONE shared ``systemctl --user``
-    session, so ``df-verify-*.scope`` is a single per-user namespace shared
-    across projects.  Embedding this tag in the verify-scope unit name
-    (``df-verify-{tag}-{uuid}.scope``) lets each orchestrator's startup sweep
-    reap ONLY its own leftovers — a bare-glob sweep would reap a sibling
-    project's LIVE in-flight verify scope during a rolling fleet restart.
-
-    The tag is ``{basename-slug}-{path-hash}``:
-
-    - the ``project_root`` basename, lowercased and sanitized to ``[a-z0-9-]``
-      (operator-legible), bounded in length to keep the total unit name within
-      systemd's limit; and
-    - the first 8 hex chars of ``sha1(str(resolved_path))`` so two projects
-      that share a basename but live at different absolute paths still get
-      distinct tags (collision-resistant disambiguation).
-
-    Pure and deterministic: the same ``project_root`` always yields the same
-    tag, so a fresh boot reaps its dead predecessor's same-tagged scopes.
-    """
-    resolved = Path(project_root).resolve()
-    slug = re.sub(r'[^a-z0-9-]+', '-', resolved.name.lower()).strip('-')
-    # Bound the slug so the whole df-verify-{slug}-{hash}-{uuid}.scope name
-    # stays well within systemd's unit-name length limit.
-    slug = slug[:32] or 'proj'
-    digest = hashlib.sha1(str(resolved).encode()).hexdigest()[:8]
-    return f'{slug}-{digest}'
-
-
 def _verify_scope_name(scope_tag: str) -> str:
-    """Build a per-project, uuid-unique transient verify-scope unit name.
+    """A uuid-unique transient verify-scope unit name for *scope_tag*.
 
-    Shape: ``df-verify-{scope_tag}-{uuid}.scope``.  The ``df-verify-`` prefix
-    is preserved (existing prefix matchers are unaffected); ``scope_tag`` (see
-    ``_scope_tag_for``) confines the leftover-scope startup sweep to THIS
-    project; the 12-hex uuid segment keeps concurrent verifies from colliding
-    on a unit name.
+    The 12-hex instance keeps concurrent verifies from colliding on a unit
+    name. The ``df-verify-<tag>-<instance>.scope`` shape and the per-project
+    tag rule have one home, ``shared/src/shared/verify_scope_tag.py``, so the
+    load recorder parses exactly what this builds.
     """
-    return f'df-verify-{scope_tag}-{uuid.uuid4().hex[:12]}.scope'
+    return verify_scope_unit_name(scope_tag, uuid.uuid4().hex[:12])
 
 
 async def _kill_cgroup_scope(unit: str) -> None:
@@ -5460,8 +5783,9 @@ async def reap_leftover_verify_scopes(project_root: Path) -> list[str]:
     Cross-project safety: every ``orchestrator-*.service`` unit shares ONE
     per-user ``systemctl --user`` session, so ``df-verify-*.scope`` is a single
     shared namespace.  The enumeration is TAG-SCOPED to
-    ``df-verify-{tag}-*.scope`` (see ``_scope_tag_for``) AND the returned names
-    are DEFENSIVELY re-filtered to the same ``df-verify-{tag}-…\\.scope`` shape,
+    ``df-verify-{tag}-*.scope`` (``shared.verify_scope_tag.scope_tag_for``) AND
+    the returned names are DEFENSIVELY re-filtered to the same
+    ``df-verify-{tag}-…\\.scope`` shape,
     so a sibling project's LIVE in-flight verify scope can never be reaped even
     if the ``systemctl`` glob were to over-return.  systemd guarantees one
     incarnation per unit, and this runs before this incarnation's first
@@ -5473,7 +5797,7 @@ async def reap_leftover_verify_scopes(project_root: Path) -> list[str]:
     """
     if shutil.which('systemctl') is None or shutil.which('systemd-run') is None:
         return []
-    tag = _scope_tag_for(project_root)
+    tag = scope_tag_for(project_root)
     pattern = f'df-verify-{tag}-*.scope'
     listing = ''
     with contextlib.suppress(Exception):
@@ -5537,6 +5861,7 @@ def _target_subprocess_env(
     extra: dict[str, str] | None,
     *,
     worktree: Path | None = None,
+    defect_plugin: bool = False,
 ) -> dict[str, str]:
     """Build the subprocess env for a TARGET project's verify/build/test spawn.
 
@@ -5569,6 +5894,12 @@ def _target_subprocess_env(
     aimed at a pyproject declaring no ``[tool.ruff]`` it silently falls back to
     ruff's built-in defaults — a false green.  See pyproject.toml's
     ``[tool.ruff]`` decision block.)
+
+    When *defect_plugin* is set (a test leg injecting ``-p _df_defect_plugin``),
+    ``DEFECT_PLUGIN_DIR`` is MERGED into ``PYTHONPATH`` after the overlay, never
+    assigned: appended last, once, so a caller's own ``PYTHONPATH`` survives, and
+    the directory holds only the plugin module, so it shadows nothing
+    (plans/defect-tests-prd.md decision 19, B21).
     """
     env = {
         k: v
@@ -5588,7 +5919,18 @@ def _target_subprocess_env(
         env['RUFF_CACHE_DIR'] = str(Path(worktree) / '.ruff_cache')
     if extra:
         env.update(extra)
+    if defect_plugin:
+        env['PYTHONPATH'] = _pythonpath_with_plugin_dir(env.get('PYTHONPATH'))
     return env
+
+
+def _pythonpath_with_plugin_dir(pythonpath: str | None) -> str:
+    plugin_dir = str(DEFECT_PLUGIN_DIR)
+    if not pythonpath:
+        return plugin_dir
+    if plugin_dir in pythonpath.split(os.pathsep):
+        return pythonpath
+    return f'{pythonpath}{os.pathsep}{plugin_dir}'
 
 
 # ``ruff check --show-settings`` prints ``Settings path: "<abs path>"`` as its
@@ -6137,6 +6479,17 @@ class _ClockKw(TypedDict, total=False):
     clock_stop: ClockStopConfig | None
 
 
+class _DefectPluginKw(TypedDict, total=False):
+    """Keyword arguments for the defect-plugin PYTHONPATH merge in ``_run_cmd``."""
+
+    defect_plugin: bool
+
+
+def _defect_plugin_kw(cmd: str) -> _DefectPluginKw:
+    """Ask ``_run_cmd`` for the PYTHONPATH merge exactly when *cmd* carries ``-p _df_defect_plugin``."""
+    return {'defect_plugin': True} if carries_defect_plugin(parse_config_command(cmd)) else {}
+
+
 def _match_clock_marker(line: str, cfg: ClockStopConfig) -> str | None:
     """Return 'stop', 'heartbeat', or 'start' if *line*, after stripping leading
     whitespace, STARTS WITH the respective configured marker string; else None.
@@ -6308,6 +6661,7 @@ async def _reap_command_subtree(
     proc: asyncio.subprocess.Process | None,
     pgid: int | None,
     scope_unit: str | None,
+    capture: CommandCapture | None = None,
 ) -> None:
     """Kill a spawned verify command's whole subtree: its launch scope and every
     scope its session moved into
@@ -6318,6 +6672,9 @@ async def _reap_command_subtree(
     costs the kills: a failure finds nothing, and a cancellation during it
     still kills the launch scope and the process group before propagating.
 
+    A *capture* reads the live launch scope's counters just before the kills,
+    naming the scopes discovery found.
+
     A no-op when the spawn never returned a process: either it failed before
     any scope existed, or it was interrupted and asyncio's spawn cleanup
     already killed the child."""
@@ -6327,6 +6684,9 @@ async def _reap_command_subtree(
     try:
         relocated = await _discover_relocated_scopes(proc, scope_unit)
     finally:
+        if capture is not None:
+            with contextlib.suppress(Exception):
+                capture.read_before_kill(relocated)
         launched = [] if scope_unit is None else [scope_unit]
         for unit in [*launched, *sorted(relocated)]:
             await _kill_cgroup_scope(unit)
@@ -6372,6 +6732,23 @@ def _exited_outcome(
     return rc, output, False
 
 
+def _launch_scope_unit(use_cgroup_scope: bool, scope_tag: str | None) -> str | None:
+    """The scope unit ``_run_cmd`` launches its command in; ``None`` runs it unscoped.
+
+    The tag is refused whether or not ``systemd-run`` is on PATH, so a missing
+    or malformed tag never hides behind a host without it.
+    """
+    if not use_cgroup_scope:
+        return None
+    if scope_tag is None:
+        raise ValueError(
+            'use_cgroup_scope=True needs a scope_tag '
+            '(shared/src/shared/verify_scope_tag.py::scope_tag_for)'
+        )
+    unit = _verify_scope_name(scope_tag)
+    return unit if shutil.which('systemd-run') is not None else None
+
+
 async def _run_cmd(
     cmd: str,
     cwd: Path,
@@ -6380,22 +6757,29 @@ async def _run_cmd(
     log_path: 'Path | None' = None,
     *,
     use_cgroup_scope: bool = False,
-    scope_tag: str = '',
+    scope_tag: str | None = None,
     slice_name: str | None = None,
     cpu_weight: int | None = None,
     memory_properties: tuple[str, ...] = (),
     clock_stop: ClockStopConfig | None = None,
+    defect_plugin: bool = False,
+    capture: CommandCapture | None = None,
 ) -> tuple[int, str, bool]:
     """Run a shell command, return (returncode, combined output, timed_out).
 
     The triple is a ``ScopeLaunchRefused`` when the scope launcher exited
     without ever starting the command (``scope_launch_handshake.py``).
 
+    A scoped command with a *capture* records its C4 resources
+    (``orchestrator/src/orchestrator/verify_command_resources.py``).
+
     When *env* is non-None, it is merged on top of ``os.environ`` and passed
     to the subprocess so callers can inject build accelerators like
     ``RUSTC_WRAPPER=sccache`` without mutating the parent process's env.
 
-    When *use_cgroup_scope* is True and ``systemd-run`` is available, the
+    When *use_cgroup_scope* is True, *scope_tag*
+    (``shared/src/shared/verify_scope_tag.py::scope_tag_for``) is required and
+    checked before anything spawns. If ``systemd-run`` is available, the
     command is launched inside a transient systemd ``--user --scope`` (its own
     cgroup) so any abnormal exit after the spawn (a timeout, a cancel, or
     another exception such as a log-write ``OSError``) reaps the WHOLE subtree
@@ -6447,6 +6831,7 @@ async def _run_cmd(
     so that python children (pytest, ruff, pyright via uv) flush their stdout
     per-line — necessary for the partial-log invariant under heavy buffering.
     """
+    scope_unit = _launch_scope_unit(use_cgroup_scope, scope_tag)
     # PYTHONUNBUFFERED is the cheap-but-decisive lever: without it pytest's
     # progress dots stay in stdio buffers and never reach our streaming loop,
     # so a hanging subprocess produces an opaque ``Command timed out after …``
@@ -6483,14 +6868,14 @@ async def _run_cmd(
     # Pinned by test_verify_ruff_config_boundary.py::
     # test_segmented_chain_anchors_each_segment_at_its_own_cwd — kept on one
     # line so the name greps.
-    subprocess_env: dict[str, str] = _target_subprocess_env(env, worktree=cwd)
+    subprocess_env: dict[str, str] = _target_subprocess_env(
+        env, worktree=cwd, defect_plugin=defect_plugin,
+    )
 
     proc = None
     pgid: int | None = None
-    scope_unit: str | None = None
     handshake: ScopeLaunchHandshake | None = None
-    if use_cgroup_scope and shutil.which('systemd-run') is not None:
-        scope_unit = _verify_scope_name(scope_tag)
+    watcher: asyncio.Task[None] | None = None
     # Populated by the clock-stop loop, via _clock_stop_reason evaluated AT
     # THE STOP (task 3806), before raising TimeoutError — so the except
     # handler can emit a message with the real elapsed wall time and, when
@@ -6508,10 +6893,13 @@ async def _run_cmd(
             # forwarding stdio to our pipe; --collect auto-removes the scope when
             # it exits (no unit leak on the normal-completion path).
             handshake = ScopeLaunchHandshake()
+            if capture is not None:
+                capture.launched(scope_unit)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *_scope_launch_argv(scope_unit, slice_name, cpu_weight, memory_properties),
-                    '/bin/bash', '-c', handshake.payload(cmd),
+                    '/bin/bash', '-c',
+                    handshake.payload(cmd if capture is None else capture.wrap(cmd)),
                     cwd=str(cwd),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
@@ -6521,6 +6909,10 @@ async def _run_cmd(
                 )
             finally:
                 handshake.release_writer()
+            if capture is not None:
+                watcher = asyncio.create_task(
+                    watch_relocations(proc, launched_in=scope_unit, capture=capture)
+                )
         else:
             proc = await asyncio.create_subprocess_shell(
                 cmd,
@@ -6695,7 +7087,7 @@ async def _run_cmd(
         rc = proc.returncode if proc.returncode is not None else 1
         return _exited_outcome(rc, buf.decode(errors='replace'), handshake)
     except TimeoutError:
-        await _reap_command_subtree(proc, pgid, scope_unit)
+        await _reap_command_subtree(proc, pgid, scope_unit, capture)
         if _cs_timeout_msg:
             # Clock-stop path: include actual wall time and which deadline
             # fired so infra_timeout incidents are distinguishable in the
@@ -6704,14 +7096,17 @@ async def _run_cmd(
             return 1, f'Command clock-stop timed out ({_cs_timeout_msg[-1]}): {cmd}', True
         return 1, f'Command timed out after {timeout}s: {cmd}', True
     except asyncio.CancelledError:
-        await _reap_command_subtree(proc, pgid, scope_unit)
+        await _reap_command_subtree(proc, pgid, scope_unit, capture)
         raise
     except Exception as e:
-        await _reap_command_subtree(proc, pgid, scope_unit)
+        await _reap_command_subtree(proc, pgid, scope_unit, capture)
         return 1, f'Command failed: {e}', False
     finally:
         if handshake is not None:
             handshake.close()
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.wait({watcher})
 
 
 _CHAIN_BUDGET_EXHAUSTED = 'chain wall-clock budget exhausted before this segment started'
@@ -7488,7 +7883,7 @@ async def _preprovision_shared_venv(
     *,
     verify_env: dict[str, str],
     timeout: float,
-) -> None:
+) -> bool:
     """Synchronously populate the shared ``.venv`` before the test/lint/type gather.
 
     On a COLD verify worktree the shared ``.venv`` is populated only as a SIDE
@@ -7504,10 +7899,13 @@ async def _preprovision_shared_venv(
     through ``_run_cmd`` so it inherits the ghost-venv isolation scrub from
     ``_target_subprocess_env`` (the TARGET's ``uv`` resolves the TARGET's
     ``.venv``) with no new isolation code.
+
+    Returns False only when this call ran the command and it exited non-zero or
+    timed out; an empty knob, a coalesced or recently-done skip, and rc 0 are True.
     """
     cmd = config.verify_cold_preprovision_command
     if not cmd:
-        return
+        return True
     key = str(worktree.resolve())
     # Fast path: recently provisioned for this worktree — skip without taking the
     # lock (the common case once a worktree's first cold verify has run).  TTL'd
@@ -7515,7 +7913,7 @@ async def _preprovision_shared_venv(
     # skipping on a stale "done" key.
     done_at = _PREPROVISION_DONE.get(key)
     if done_at is not None and time.monotonic() - done_at < _PREPROVISION_DONE_TTL:
-        return
+        return True
     # Get-or-create the per-worktree lock.  Synchronous (no await between the get
     # and the set) → atomic under asyncio, so no separate guard lock is needed.
     lock = _PREPROVISION_LOCKS.get(key)
@@ -7528,7 +7926,7 @@ async def _preprovision_shared_venv(
         # (freshness re-checked against the TTL, as in the fast path).
         done_at = _PREPROVISION_DONE.get(key)
         if done_at is not None and time.monotonic() - done_at < _PREPROVISION_DONE_TTL:
-            return
+            return True
         logger.info('Cold-verify shared-venv pre-provision: running %r in %s', cmd, worktree)
         started = time.monotonic()
         rc, out, _ = await _run_cmd(cmd, worktree, timeout, env=verify_env or None)
@@ -7560,6 +7958,7 @@ async def _preprovision_shared_venv(
         # prune stale entries so the guard stays bounded across many worktrees.
         _PREPROVISION_DONE[key] = time.monotonic()
         _prune_preprovision_guard()
+        return rc == 0
 
 
 async def _provision_main_tip_worktree(
@@ -7567,16 +7966,16 @@ async def _provision_main_tip_worktree(
     config: OrchestratorConfig,
     *,
     role: Literal['merge', 'task', 'background'],
-) -> None:
+) -> bool:
     """Provision a throwaway main-tip worktree the way the merge gate provisions its own.
 
     Goes through ``_preprovision_shared_venv`` (same coalescing and fail-open
     policy), with *role*'s verify env and in the warm timeout tier its verify legs
     use. Such a worktree has no ``.task/``, so ``run_verification``'s ``is_cold``
     gate never provisions it; without this, an environment-only failure on a
-    green main reads as red (task 6917).
+    green main reads as red (task 6917). Returns ``_preprovision_shared_venv``'s result.
     """
-    await _preprovision_shared_venv(
+    return await _preprovision_shared_venv(
         worktree, config,
         verify_env=_resolve_verify_env(config, None, role=role),
         timeout=_resolve_verify_timeout(config, None, is_cold=False),
@@ -7841,6 +8240,23 @@ async def run_verification(
             infix = ''
         return verify_dir / f'attempt-{current_attempt}{infix}.{label}.log'
 
+    def _command_resources(
+        capture: CommandCapture, *, label: LegSlot, segment: str | None, started_at: str,
+    ) -> CommandResources:
+        """One command's C4 record, stamped with this verify's identity."""
+        return capture.record(
+            project=config.fused_memory.project_id,
+            role=role,
+            task_id=task_id,
+            attempt=attempt_id,
+            module=module_prefix,
+            leg=label.value,
+            segment=segment,
+            plan_id=None if admission_request is None else admission_request.plan_id,
+            started_at=started_at,
+            ended_at=datetime.now(UTC).isoformat(),
+        )
+
     async def _run_leg_command(
         leg_cmd: str,
         *,
@@ -7870,6 +8286,12 @@ async def run_verification(
             if segment_chained_test and label is LegSlot.TEST
             else None
         )
+        # Offers each command of this leg the `-p` pair (decision 19). The
+        # PYTHONPATH merge follows from the command the offer produced
+        # (`_defect_plugin_kw`), so a command the mutator leaves alone
+        # (raw-retained, OPAQUE, not pytest) gets neither half.
+        inject_defect_plugin = label is LegSlot.TEST and config.defect_tests.injects_plugin
+        _plugin_kw: _DefectPluginKw = {}
         # junitxml injection (task μ, verify-scope-inversion-prd.md): only
         # the 'test' leg, only when it runs as one command and the junit plan
         # above gave it a path. _with_junitxml_str keeps the
@@ -7890,6 +8312,12 @@ async def run_verification(
             _clear_junit_report(junit.leg_path)
             cmd = _with_junitxml_str(cmd, str(junit.leg_path))
             assert cmd is not None  # None only when the input is None; guarded above
+        # After the junitxml injection and before the `-n` cap and the
+        # governance wrap, for the same opaque-after-governance reason.
+        if inject_defect_plugin and chain_segments is None:
+            cmd = _with_defect_plugin_str(cmd)
+            assert cmd is not None  # None only when the input is None; guarded above
+            _plugin_kw = _defect_plugin_kw(cmd)
         # Admission gate (task 2390 T2): only the pytest ('test') leg is
         # gated by the shared.verify_admission flock semaphore + role nice
         # tier; lint/type ride alongside within the same verify, ungated.
@@ -7975,7 +8403,7 @@ async def run_verification(
             _scope_kw: _ScopeKw = (
                 {
                     'use_cgroup_scope': True,
-                    'scope_tag': _scope_tag_for(config.project_root),
+                    'scope_tag': scope_tag_for(config.project_root),
                     'slice_name': project_slice_name(config.fused_memory.project_id),
                     'cpu_weight': _resolve_scope_cpu_weight(config, role),
                     'memory_properties': config.verify_cgroup_memory.systemd_properties(),
@@ -8042,9 +8470,11 @@ async def run_verification(
                     len(chain_segments),
                 )
             if chain_segments is not None:
-                # Each segment's own xdist facts (task 5671), keyed by label and
-                # attached to its segment dict once _run_segmented returns.
+                # Each segment's own xdist facts (task 5671) and C4 record (task
+                # 6355), keyed by label and attached to its segment dict once
+                # _run_segmented returns.
                 segment_xdist: dict[str, dict] = {}
+                segment_resources: dict[str, dict] = {}
 
                 async def _run_one_segment(
                     segment_cmd: str,
@@ -8089,6 +8519,11 @@ async def run_verification(
                         _clear_junit_report(segment_report)
                         reported = _with_junitxml_str(segment_cmd, str(segment_report))
                         assert reported is not None  # None only for a None input
+                    segment_plugin_kw: _DefectPluginKw = {}
+                    if inject_defect_plugin:
+                        reported = _with_defect_plugin_str(reported)
+                        assert reported is not None  # None only for a None input
+                        segment_plugin_kw = _defect_plugin_kw(reported)
                     capped = reported
                     if pytest_n_capped:
                         capped = _with_pytest_numprocesses_str(
@@ -8108,17 +8543,26 @@ async def run_verification(
                             governed = (
                                 f'{shlex.join(seg_prefix)} /bin/bash -c {shlex.quote(governed)}'
                             )
-                    return await _run_cmd(
-                        governed,
-                        segment_cwd,
-                        segment_timeout,
-                        env=leg_env or None,
-                        log_path=_stream_log_path(
-                            f'{label}.{segment_label}', current_attempt,
-                        ),
-                        **_scope_kw,
-                        **_clock_kw,
-                    )
+                    segment_started_at = datetime.now(UTC).isoformat()
+                    async with allocate_command_capture() as capture:
+                        segment_outcome = await _run_cmd(
+                            governed,
+                            segment_cwd,
+                            segment_timeout,
+                            env=leg_env or None,
+                            log_path=_stream_log_path(
+                                f'{label}.{segment_label}', current_attempt,
+                            ),
+                            **_scope_kw,
+                            **_clock_kw,
+                            **segment_plugin_kw,
+                            capture=capture,
+                        )
+                        segment_resources[segment_label] = _command_resources(
+                            capture, label=label, segment=segment_label,
+                            started_at=segment_started_at,
+                        ).to_dict()
+                    return segment_outcome
 
                 rc, out, timed_out_flag, segment_dicts = await _run_segmented(
                     chain_segments,
@@ -8131,23 +8575,34 @@ async def run_verification(
                 )
                 # A not_run segment was never rendered, so it ran with nothing.
                 segment_dicts = [
-                    {**seg, 'xdist': segment_xdist.get(seg['label'])}
+                    {
+                        **seg,
+                        'xdist': segment_xdist.get(seg['label']),
+                        'resources': segment_resources.get(seg['label']),
+                    }
                     for seg in segment_dicts
                 ]
                 scope_launch_refused = _segments_red_only_from_scope_launch_refusal(
                     segment_dicts,
                 )
+                resources = None
             else:
                 segment_dicts = None
-                outcome = await _run_cmd(
-                    cmd,
-                    worktree,
-                    timeout,
-                    env=leg_env or None,
-                    log_path=_stream_log_path(label, current_attempt),
-                    **_scope_kw,
-                    **_clock_kw,
-                )
+                async with allocate_command_capture() as capture:
+                    outcome = await _run_cmd(
+                        cmd,
+                        worktree,
+                        timeout,
+                        env=leg_env or None,
+                        log_path=_stream_log_path(label, current_attempt),
+                        **_scope_kw,
+                        **_clock_kw,
+                        **_plugin_kw,
+                        capture=capture,
+                    )
+                    resources = _command_resources(
+                        capture, label=label, segment=None, started_at=started_at,
+                    )
                 rc, out, timed_out_flag = outcome
                 scope_launch_refused = isinstance(outcome, ScopeLaunchRefused)
             # Both branches converge here, still INSIDE the slot and one
@@ -8269,6 +8724,7 @@ async def run_verification(
                 rc=rc, timed_out=timed_out_flag,
             ),
             scope_launch_refused=scope_launch_refused,
+            resources=resources,
         )
 
     async def _run_or_skip_timed(
@@ -9580,6 +10036,31 @@ def _settled_against(replay: ReplayPlan, result: VerifyResult) -> VerifyResult:
     return replace(result, units=units, cache_record=record, cache_mode=mode)
 
 
+async def _run_narrow_gate(
+    decision: NarrowGateDecision | None,
+    registry: list[ModuleConfig],
+    execute: Callable[[verify_plan.VerifyPlan, list[ModuleConfig]], Awaitable[VerifyResult]],
+    persist: Callable[[dict], None],
+) -> VerifyResult | None:
+    """The verdict of *decision*'s narrow plan over *registry*; None when the full gate must run instead.
+
+    A full decision carries no plan. A plan the registry would run no command of is refused too:
+    a merge verdict never vouches for a tree nothing ran on (INV-1).
+    """
+    if decision is None or decision.plan is None:
+        return None
+    scoped = _executed_module_configs_from_plan(registry, decision.plan)
+    commands = sum(cmd is not None for mc in scoped for cmd in (mc.test_command, mc.lint_command, mc.type_check_command))
+    if not commands:
+        logger.warning('Verification mode: %s has no registered command to run; full gate', decision.resolution)
+        return None
+    logger.info('Verification mode: %s (%d command(s))', decision.resolution, commands)
+    plan_dict = decision.plan.to_dict()
+    persist(plan_dict)
+    result = await execute(decision.plan, scoped)
+    return replace(result, plan=plan_dict, narrow_gate=decision.resolution)
+
+
 async def run_scoped_verification(
     worktree: Path,
     config: OrchestratorConfig,
@@ -9596,8 +10077,11 @@ async def run_scoped_verification(
     event_store: 'EventStore | None' = None,
     admission_plan: AdmissionPlan | None = None,
     verify_cache: CacheAccess | None = None,
+    narrow_gate: NarrowGateDecision | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
+
+    A narrow *narrow_gate* at role ``'merge'`` runs exactly its plan instead (docs/narrow-merge-gate.md).
 
     *verify_cache* joins the verify-result cache: dispatcher-side callers pass
     the harness's one ``CacheAccess.on_dispatcher``, keyed on its deployed sha;
@@ -9658,6 +10142,7 @@ async def run_scoped_verification(
         event_store=event_store,
         admission_plan=admission_plan,
         verify_cache=verify_cache,
+        narrow_gate=narrow_gate,
     )
     return await _recorded_admission_plan(config, event_store, admission_plan, scoped_verify)
 
@@ -9678,6 +10163,7 @@ async def _run_scoped_verification_body(
     event_store: 'EventStore | None',
     admission_plan: AdmissionPlan | None,
     verify_cache: CacheAccess | None,
+    narrow_gate: NarrowGateDecision | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
@@ -9823,19 +10309,43 @@ async def _run_scoped_verification_body(
         # their work. The artifact widening and both planner sites below read
         # this one on-disk set.
         existing_files = [f for f in task_files or () if (worktree / f).exists()]
+        # Shared structural-content cache (task γ amendment): threaded into
+        # every worktree_reader below, so a touched file or the screen
+        # manifest is read from disk at most once per attempt instead of once
+        # per (module, observability) consumer.
+        _content_cache: dict[str, str | None] = {}
+        narrowed = await _run_narrow_gate(
+            narrow_gate if role == 'merge' else None,
+            list(config.module_configs_or_empty.values()),
+            lambda plan, scoped: _execute(plan, scoped, _verify_planned(plan)),
+            lambda plan_dict: _persist_verify_plan(
+                plan_dict, worktree, attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
+            ),
+        )
+        if narrowed is not None:
+            return narrowed
+        screen: verify_plan.TaskScreen | None = None
         if task_files:
-            # Task 5296: a touched behavioural artifact (a skills/ script, an
-            # agent-prompt SKILL.md, the root yaml) runs the registered
-            # modules whose tests consume it, even when the task owns none.
-            # Idempotent: the remote task leg already receives the widened
-            # set from task_verify_dispatch.py::TaskVerifyDispatcher._scope_of.
-            widened_modules = verify_plan.with_artifact_consumer_modules(
-                config, module_configs, existing_files, role,
+            # Tasks 5296 and 7920: the task-role module set is widened by the
+            # registered modules the plan demands, the consumers of a touched
+            # behavioural artifact and the modules holding runnable merge
+            # screen ids (verify_plan.py::with_demanded_modules). Idempotent:
+            # the remote task leg already receives the widened set from
+            # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of. The
+            # screen is evaluated once per attempt, on a worker thread, and
+            # shared with derive_verify_plan below (verify_plan.py::task_screen).
+            screen = await asyncio.to_thread(
+                verify_plan.task_screen, config, module_configs, existing_files, role,
+                _worktree_reader(worktree, cache=_content_cache),
+            )
+            widened_modules = verify_plan.with_demanded_modules(
+                config, module_configs, existing_files, role, screen,
             )
             added = [mc.prefix for mc in widened_modules[len(module_configs):]]
             if added:
                 logger.info(
-                    'Verification scope: adding %d behavioural-artifact consumer module(s): %s',
+                    'Verification scope: adding %d module(s) the plan demands '
+                    '(behavioural-artifact consumers, merge screen): %s',
                     len(added), ', '.join(added),
                 )
             module_configs = widened_modules
@@ -9880,11 +10390,6 @@ async def _run_scoped_verification_body(
                 )
             # Apply file-level scoping within each subproject when task_files given
             if task_files:
-                # Shared structural-content cache (task γ amendment): threaded
-                # into derive_verify_plan's worktree_reader below, so a
-                # touched file is read from disk at most once per attempt
-                # instead of once per (module, observability) consumer.
-                _content_cache: dict[str, str | None] = {}
                 # Plan-authoritative execution (task κ,
                 # verify-scope-inversion-prd.md): derive_verify_plan is the
                 # SOLE decision tree for module scope now — classify_file
@@ -9899,6 +10404,7 @@ async def _run_scoped_verification_body(
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_pkg_tests=_worktree_pkg_test_lister(worktree),
+                    screen=screen,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)
                 scoped_prefixes = {mc.prefix for mc in scoped}
@@ -11483,32 +11989,36 @@ def _node_id_test_config(
 #: hung test is bounded by it rather than by the verify command timeout.
 _NODE_ID_RUN_TIMEOUT_SECS: int = 300
 
+#: An id no testcase reported: no verdict and no failure text.
+_NODE_ID_UNREPORTED = NodeIdResult('error')
 
-def _node_id_statuses(
+
+def _node_id_results(
     report: Path, prefix: str, qualified_by_id: Mapping[str, str],
-) -> dict[str, NodeIdStatus] | None:
-    """The status of each id the junit *report* records; ``None`` when no report parsed.
+) -> dict[str, NodeIdResult] | None:
+    """The result of each id the junit *report* records; ``None`` when no report parsed.
 
     An id names the testcase spelled from its qualified id with the rootdir at
-    the tree root or at the module dir, and a function id without parameters
-    names every parametrization of it. An id that names no testcase is left out.
+    the tree root or at the module dir; a function id without parameters
+    names every parametrization of it, and a module or class id every
+    testcase under it. An id that names no testcase is left out.
     """
-    testcases = _junit_testcase_statuses(report)
+    testcases = _junit_testcase_results(report)
     if testcases is None:
         return None
-    statuses: dict[str, NodeIdStatus] = {}
+    results: dict[str, NodeIdResult] = {}
     for node_id, qualified in qualified_by_id.items():
-        spellings = {
-            _junit_spelling(qualified),
-            _junit_spelling(qualified.removeprefix(f'{prefix}/')),
-        }
-        named: list[NodeIdStatus] = [
-            status for testcase, status in testcases.items()
+        rooted = (qualified, qualified.removeprefix(f'{prefix}/'))
+        spellings = {_junit_spelling(spelled) for spelled in rooted}
+        containers = {_junit_container(spelled) for spelled in rooted}
+        named = [
+            result for testcase, result in testcases.items()
             if spellings & {testcase, testcase.partition('[')[0]}
+            or _junit_classname_under(testcase.partition('::')[0], containers)
         ]
         if named:
-            statuses[node_id] = min(named, key=_NODE_ID_STATUS_PRECEDENCE.index)
-    return statuses
+            results[node_id] = min(named, key=_by_node_id_precedence)
+    return results
 
 
 async def _node_id_run(
@@ -11517,7 +12027,7 @@ async def _node_id_run(
     module_config: ModuleConfig,
     qualified_by_id: Mapping[str, str],
     report: Path,
-) -> dict[str, NodeIdStatus] | None:
+) -> dict[str, NodeIdResult] | None:
     """One run of *qualified_by_id* into *report*, read back per reported id; ``None`` when no report was read."""
     try:
         await run_verification(
@@ -11534,16 +12044,16 @@ async def _node_id_run(
             list(qualified_by_id), module_config.prefix, exc_info=True,
         )
         return None
-    return _node_id_statuses(report, module_config.prefix, qualified_by_id)
+    return _node_id_results(report, module_config.prefix, qualified_by_id)
 
 
-_NodeIdSubsetRun = Callable[[Sequence[str]], Awaitable[dict[str, NodeIdStatus] | None]]
+_NodeIdSubsetRun = Callable[[Sequence[str]], Awaitable[dict[str, NodeIdResult] | None]]
 
 
 async def _bisect_refused_run(
     run: _NodeIdSubsetRun, refused: Sequence[str],
-) -> dict[str, NodeIdStatus]:
-    """The statuses of the *refused* ids, a run that reported none of them, found by bisection.
+) -> dict[str, NodeIdResult]:
+    """The results of the *refused* ids, a run that reported none of them, found by bisection.
 
     The halves run in turn, and a half that reports nothing is split again.
     When the first half reports, the cause lies in the second, so the second
@@ -11566,7 +12076,7 @@ async def _run_node_id_group(
     module_config: ModuleConfig,
     qualified_by_id: Mapping[str, str],
     report: Path | None,
-) -> dict[str, NodeIdStatus]:
+) -> dict[str, NodeIdResult]:
     """Every id of one module's group, run together into *report*, which is removed afterwards.
 
     A run whose written report records none of its ids is bisected.
@@ -11576,20 +12086,20 @@ async def _run_node_id_group(
             'run_node_ids: no junit report path in %s for module %r — %s each read error',
             tree, module_config.prefix, list(qualified_by_id),
         )
-        return {node_id: 'error' for node_id in qualified_by_id}
+        return {node_id: _NODE_ID_UNREPORTED for node_id in qualified_by_id}
 
-    async def run(node_ids: Sequence[str]) -> dict[str, NodeIdStatus] | None:
+    async def run(node_ids: Sequence[str]) -> dict[str, NodeIdResult] | None:
         subset = {node_id: qualified_by_id[node_id] for node_id in node_ids}
         return await _node_id_run(tree, config, module_config, subset, report)
 
     try:
-        statuses = await run(list(qualified_by_id))
-        if statuses == {}:
-            statuses = await _bisect_refused_run(run, list(qualified_by_id))
+        results = await run(list(qualified_by_id))
+        if results == {}:
+            results = await _bisect_refused_run(run, list(qualified_by_id))
     finally:
         _clear_junit_report(report)
-    reported = statuses or {}
-    return {node_id: reported.get(node_id, 'error') for node_id in qualified_by_id}
+    reported = results or {}
+    return {node_id: reported.get(node_id, _NODE_ID_UNREPORTED) for node_id in qualified_by_id}
 
 
 def _node_ids_by_module(
@@ -11615,19 +12125,33 @@ async def run_node_ids(
     *,
     concurrent_groups: bool = False,
 ) -> Mapping[str, NodeIdStatus]:
-    """Run exactly the pytest node *ids* in *tree*; return each one's status, keyed as given.
+    """Each id's status alone: the projection of :func:`run_node_id_results`, the one node-id runner (INV-5)."""
+    results = await run_node_id_results(
+        tree, config, module_configs, ids, concurrent_groups=concurrent_groups,
+    )
+    return MappingProxyType({node_id: result.status for node_id, result in results.items()})
+
+
+async def run_node_id_results(
+    tree: Path,
+    config: OrchestratorConfig,
+    module_configs: Sequence[ModuleConfig],
+    ids: Collection[str],
+    *,
+    concurrent_groups: bool = False,
+) -> Mapping[str, NodeIdResult]:
+    """Run exactly the pytest node *ids* in *tree*; return each one's result, keyed as given.
 
     ``'pass'`` and ``'fail'`` are verdicts on the test. ``'skipped'`` means it
     never ran, which is not a pass: SKIP is not ALLOW. ``'error'`` means no
-    verdict was obtained: the id maps to no module in *module_configs*, names
-    no test function (a module or class id matches no testcase), was never
-    reported, errored in setup or teardown, or its run raised or wrote no
-    junit report.
+    verdict was obtained: the id maps to no module in *module_configs*,
+    names no testcase, was never reported, errored in setup or teardown, or
+    its run raised or wrote no junit report.
 
-    A function id without its parameters names every parametrization:
-    ``'fail'`` if any failed, else ``'error'`` if any errored, else
-    ``'skipped'`` if any was skipped, else ``'pass'`` (every parametrization
-    passed).
+    A function id without its parameters names every parametrization, and a
+    module or class id every testcase under it: ``'fail'`` if any failed,
+    else ``'error'`` if any errored, else ``'skipped'`` if any was skipped,
+    else ``'pass'`` (every one passed).
 
     Each id is mapped to its module on its own, so one unmappable id errors
     alone. The ids of one module run together, serially, scoped and with a
@@ -11646,25 +12170,30 @@ async def run_node_ids(
 
     *concurrent_groups* runs the module groups at once, each writing its own
     report; the serial default is what an isolation-sensitive caller needs.
+
+    Each result's ``detail`` is its junit failure or error text (see
+    :class:`NodeIdResult`): the assertion message, never captured output.
+    An id that got no testcase, including every unmappable one, has
+    ``detail == ''``.
     """
     mc_by_prefix = {mc.prefix: mc for mc in module_configs}
     qualified_by_prefix = _node_ids_by_module(tree, mc_by_prefix, ids)
     token = uuid.uuid4().hex
 
-    def run_group(prefix: str) -> Awaitable[dict[str, NodeIdStatus]]:
+    def run_group(prefix: str) -> Awaitable[dict[str, NodeIdResult]]:
         return _run_node_id_group(
             tree, config, mc_by_prefix[prefix], qualified_by_prefix[prefix],
             _prepare_junit_report_path(tree, prefix, group=f'node-ids-{token}'),
         )
 
     if concurrent_groups:
-        group_statuses = await gather_unwound(*map(run_group, qualified_by_prefix))
+        group_results = await gather_unwound(*map(run_group, qualified_by_prefix))
     else:
-        group_statuses = [await run_group(prefix) for prefix in qualified_by_prefix]
-    statuses: dict[str, NodeIdStatus] = {}
-    for one_group in group_statuses:
-        statuses.update(one_group)
-    return MappingProxyType({node_id: statuses.get(node_id, 'error') for node_id in ids})
+        group_results = [await run_group(prefix) for prefix in qualified_by_prefix]
+    results: dict[str, NodeIdResult] = {}
+    for one_group in group_results:
+        results.update(one_group)
+    return MappingProxyType({node_id: results.get(node_id, _NODE_ID_UNREPORTED) for node_id in ids})
 
 
 #: Generous per-test timeout (seconds) injected into the main-tip-sweep

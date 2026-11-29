@@ -30,6 +30,7 @@ from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
+from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.merge_verify_facts import ChainDepthReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
@@ -1563,6 +1564,9 @@ class ChainResult:
     build_ms: int | None = None
     link_request_ids: tuple[str, ...] = ()
     """The ``request_id`` of each link, parallel to ``links``."""
+    link_tips: tuple[str, ...] = ()
+    """The branch tip each link merged, the second parent of its merge commit,
+    parallel to ``links`` (PRD ``plans/merge-pool-batches-prd.md`` §6.1)."""
 
     @property
     def depth(self) -> int:
@@ -1664,6 +1668,7 @@ class OutcomeKind(StrEnum):
     cas_retry = 'cas_retry'
     gate_retry = 'gate_retry'
     post_merge_generation_chained = 'post_merge_generation_chained'
+    screen_failed = 'screen_failed'
 
     @property
     def is_terminal(self) -> bool:
@@ -1869,7 +1874,12 @@ class LandingCandidate:
     ``item.base_sha`` is the main the CAS expects, ``sha`` the tree it moves
     main onto, and ``verified_commit`` the merge commit whose verify passed.
     ``merge_wt`` and ``spec_warm`` travel together, as ``_release_or_cleanup``
-    needs both.
+    needs both. ``docs_superseded`` holds the pre-rebase commits this
+    candidate superseded through ``GateClearance.docs_delta`` gate clearances
+    (task 6661); landing releases them from the INV-3 dead-base ledger.
+    ``own_verify_passed`` says ``merge_wt`` holds a finished build of
+    ``verified_commit`` (see :func:`own_verify_passed`); only then is there a
+    ``built_commit`` to offer the warm base (task 6696).
     """
 
     item: RealMergeItem
@@ -1878,13 +1888,18 @@ class LandingCandidate:
     spec_warm: bool
     warm_results: Mapping[str, str]
     verified_commit: str
+    docs_superseded: tuple[str, ...] = ()
+    own_verify_passed: bool = False
 
-    def reanchored(self, item: RealMergeItem, sha: str) -> LandingCandidate:
-        """The same verified tree, landing *sha* as the rebuilt *item*."""
-        return LandingCandidate(
-            item=item, sha=sha, merge_wt=self.merge_wt, spec_warm=self.spec_warm,
-            warm_results=self.warm_results, verified_commit=self.verified_commit,
-        )
+    @property
+    def built_commit(self) -> str | None:
+        return self.verified_commit if self.own_verify_passed else None
+
+    def reanchored(
+        self, item: RealMergeItem, sha: str, *, docs_superseded: tuple[str, ...],
+    ) -> LandingCandidate:
+        """The same verified tree, landing *sha* as the rebuilt *item*, having superseded *docs_superseded*."""
+        return dataclasses.replace(self, item=item, sha=sha, docs_superseded=docs_superseded)
 
 
 @dataclass(frozen=True)
@@ -2092,6 +2107,9 @@ class InflightEntry:
     verify_base_divergence: the :class:`VerifyBaseDivergence` recorded when
                      this entry's verify was dispatched off the frozen tip, or
                      ``None`` (task 5302).
+    tree           : the :class:`TestedTree` this entry verifies, published once
+                     through :meth:`InflightEntrySlot.publish_tree`; ``None`` for
+                     passthroughs and hand-built entries.
     """
 
     item: SpeculativeItem
@@ -2112,6 +2130,7 @@ class InflightEntry:
     gate: PendingGate | None = None
     verify_base_divergence: VerifyBaseDivergence | None = None
     verdict_host: str | None = None
+    tree: TestedTree | None = None
 
     @property
     def pending_task(self) -> asyncio.Task[object] | None:
@@ -2215,6 +2234,25 @@ class InflightEntrySlot:
             )
             return
         self.entry.verify_base = facts
+
+    def publish_tree(self, tree: TestedTree) -> None:
+        """Record the entry's tested tree, once (plans/merge-pool-batches-prd.md §6.1).
+
+        An empty slot warns and returns, as :meth:`publish_verify_base` does.
+        """
+        if self.entry is None:
+            logger.warning(
+                'tested tree %s not published: the entry slot was never filled',
+                tree.to_wire(),
+            )
+            return
+        if self.entry.tree is not None:
+            raise TestedTreeViolation(
+                'published once',
+                'the entry already has a tested tree',
+                f'task={self.entry.item.request.task_id!r}',
+            )
+        self.entry.tree = tree
 
 
 class VerifyInFlightKind(StrEnum):
@@ -2455,6 +2493,16 @@ class InflightVerifyResult:
                 'InflightStatus.RUNNER_UNAVAILABLE (ABANDONED_PREDISPATCH / '
                 f'REQUEUED_PREDISPATCH are InflightEntry-only); got {self.status!r}',
             )
+
+
+def own_verify_passed(vr: InflightVerifyResult | None, *, chain_adopted: bool) -> bool:
+    """Did this entry's own verify pass, leaving its lane a finished build?
+
+    An adopted chain head lands on a green tip's authority while its own
+    verify was cancelled or declined, so its lane may hold a partial build
+    (task 6696 ruling 1 condition (1)).
+    """
+    return vr is not None and vr.outcome is None and not chain_adopted
 
 
 @dataclasses.dataclass(frozen=True)

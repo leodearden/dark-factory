@@ -148,3 +148,13 @@ class TestPartitionSuggestionsByDelta:
         in_delta, out_of_delta = fn([s], DELTA)
         assert in_delta == [s]
         assert out_of_delta == []
+
+    def test_parenthetical_annotation_agrees_with_location_file(self):
+        """(j) ``path (symbol)`` locations partition on ``path``, as location_file reads it."""
+        fn = _partition()
+        file_level = _sugg('src/foo.py (helper)')
+        inside = _sugg('src/foo.py (helper):15')
+        outside = _sugg('src/foo.py (helper):99')
+        in_delta, out_of_delta = fn([file_level, inside, outside], DELTA)
+        assert in_delta == [file_level, inside]
+        assert out_of_delta == [outside]

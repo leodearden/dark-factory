@@ -133,11 +133,14 @@ async def _fake_create_wt(*_a, **_k):
     return Path('/fake/wt'), 'run-mu'
 
 
-async def _fake_collect(_wf, _wt, _task, *, role, replay_frame=None, sandbox_backend):
-    return EvalMetrics(role_under_test=role, replay_frame=replay_frame, sandbox_backend=sandbox_backend)
+async def _fake_collect(_wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind):
+    return EvalMetrics(
+        role_under_test=role, replay_frame=replay_frame,
+        sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind,
+    )
 
 
-async def _raising_collect(_wf, _wt, _task, *, role, replay_frame=None, sandbox_backend):
+async def _raising_collect(_wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind):
     raise RuntimeError('metric collection exploded')
 
 
@@ -196,6 +199,7 @@ async def test_a_cell_whose_metric_collection_raised_still_records_the_backend(
 
     assert result.metrics['sandbox_backend'] == 'landlock'
     assert 'role_under_test' in result.metrics
+    assert result.metrics['endpoint_kind'] == 'native_anthropic'
 
 
 def test_a_cell_recorded_before_the_field_reads_back_as_none() -> None:
@@ -245,6 +249,7 @@ def test_a_fixture_project_env_that_would_outrank_the_candidates_env_is_refused(
         build_eval_orch_config(candidate, _corpus_task(reify), _base(tmp_path))
 
 
+@pytest.mark.usefixtures('code_default_config')
 def test_a_fixture_of_the_base_project_keeps_the_bases_role_env_overrides(tmp_path: Path) -> None:
     base = _base(tmp_path)
 

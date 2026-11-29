@@ -1,0 +1,67 @@
+{
+  "stream": "S3",
+  "plain_title": "Remove the gamma shim",
+  "summary": {
+    "what_it_works_on": "The gamma shim, a module kept so that old gamma imports still resolve.",
+    "problem_today": "The shim duplicates names the gamma module already exports. Every rename has to be made twice.",
+    "what_it_will_change": "The shim is deleted, and its last importer imports gamma directly.",
+    "what_the_human_already_ruled": "You ruled that the gamma cleanup removes the shim.",
+    "size_and_risk": "One task. The risk is an importer nobody found."
+  },
+  "terms": [
+    {
+      "term": "shim",
+      "meaning": "A thin module kept only so that old imports keep working."
+    },
+    {
+      "term": "re-export",
+      "meaning": "A module that imports names and offers them under its own name."
+    }
+  ],
+  "questions": [
+    {
+      "id": "Q1",
+      "title": "When should the gamma shim be deleted?",
+      "the_issue": "The choice: delete the gamma shim now, after its last importer moves, or keep it. One importer is left, and it is in a module another plan is changing.",
+      "why_it_matters": "Deleting the shim too early breaks that importer at start-up.",
+      "status_check": "The last importer was found at main today. The task that moves it has started (task 108).",
+      "premise_changed": true,
+      "options": [
+        {
+          "source_option": "delete it now",
+          "name": "Delete it now",
+          "what_it_means": "The shim is deleted in one task.",
+          "effect_on_the_issue": "Fully, but the last importer breaks.",
+          "other_consequences": [
+            "The plan changing that importer has to fix it in a hurry."
+          ],
+          "cost_and_risk": "High. A start-up failure."
+        },
+        {
+          "source_option": "delete it once its last importer moves",
+          "name": "Delete it after the last importer moves",
+          "what_it_means": "The shim is deleted once the task moving its importer is done.",
+          "effect_on_the_issue": "Fully, a little later.",
+          "other_consequences": [
+            "The deletion waits on one running task."
+          ],
+          "cost_and_risk": "Low."
+        },
+        {
+          "source_option": "keep it as a re-export",
+          "name": "Keep it as a re-export",
+          "what_it_means": "The shim stays and only offers names gamma already exports.",
+          "effect_on_the_issue": "Partly. Renames stay doubled.",
+          "other_consequences": [
+            "Nothing waits."
+          ],
+          "cost_and_risk": "Low now, and a cost on every later rename."
+        }
+      ],
+      "recommended_letter": "B",
+      "why_recommended": "It removes the shim without breaking the one importer left, at the cost of a short wait.",
+      "if_you_disagree": "Keep it as a re-export if the importer will not move this quarter.",
+      "seat_note": "The task moving the importer started this week, so the wait may be shorter than the plan says."
+    }
+  ]
+}

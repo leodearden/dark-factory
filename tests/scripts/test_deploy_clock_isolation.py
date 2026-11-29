@@ -312,7 +312,7 @@ class TestClockStampProvenance:
         tests assert against THESE objects rather than against strings — which
         is what makes those tests drift pins rather than tautologies.
         """
-        assert PYTEST_SESSION_TOKEN_ENV == 'DF_PYTEST_SESSION_TOKEN'
+        assert PYTEST_SESSION_TOKEN_ENV == 'DF_PYTEST_SESSION_ID'
         assert CLOCK_PROVENANCE_SOURCE_KEY == 'source'
         assert CLOCK_PROVENANCE_SESSION_KEY == 'pytest_session'
 
@@ -1240,7 +1240,7 @@ class TestGuardIsLiveInThisRun:
         """The attribution mechanism is ARMED in this very process (task 4823).
 
         The guard is autouse and session-scoped, so by the time any test runs it
-        has already stamped ``$DF_PYTEST_SESSION_TOKEN``. That ambient value is
+        has already stamped ``$DF_PYTEST_SESSION_ID``. That ambient value is
         the whole mechanism: every spawner here builds its child env from
         ``dict(os.environ)``, so descendants — including the ones nobody has
         written yet — are tagged for free, exactly as
@@ -1420,7 +1420,7 @@ def _nested_run(tmp_path: Path, *, scenario: str) -> subprocess.CompletedProcess
 
     No ``env=``: the child inherits this session's environment, which is the
     point.  The nested session's own guard fixture overwrites
-    ``$DF_PYTEST_SESSION_TOKEN`` with a fresh uuid and restores the prior value
+    ``$DF_PYTEST_SESSION_ID`` with a fresh uuid and restores the prior value
     on teardown, so the ``own_token`` scenario genuinely reads the NESTED token
     rather than this one's — which is what makes it a test of attribution rather
     than of inheritance.
@@ -1525,7 +1525,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
     ) -> None:
         """Task 3797, preserved and STRENGTHENED: now proven, not inferred.
 
-        The nested test reads ``$DF_PYTEST_SESSION_TOKEN`` at run time, so the
+        The nested test reads ``$DF_PYTEST_SESSION_ID`` at run time, so the
         stamp carries the NESTED session's own token — the exact signature of a
         test spawning a writer that forgot to redirect its clock. The run must
         still end non-zero even though its only test passed.
