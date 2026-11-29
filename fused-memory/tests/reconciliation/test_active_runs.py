@@ -182,7 +182,7 @@ def test_cycle_progress_is_frozen_and_cleared_on_exit():
     with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
         (progress,) = reg.progress_snapshot()
         with pytest.raises(dataclasses.FrozenInstanceError):
-            progress.stage = "MUTATED"  # type: ignore[misc]
+            progress.__setattr__("stage", "MUTATED")
     assert reg.progress_snapshot() == ()
     with pytest.raises(ValueError), reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
         raise ValueError("boom")
