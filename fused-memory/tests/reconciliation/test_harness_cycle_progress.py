@@ -7,6 +7,8 @@ journal's per-run config dirs and files into the harness's recon queue.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -19,6 +21,7 @@ from fused_memory.models.reconciliation import StageReport
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
 from reconciliation._cycle_progress_fixtures import FakeClock, touch_transcript
+from reconciliation.blocked_calls import wait_until_entered
 from reconciliation.harness_fixtures import (
     make_harness_config,
     make_memory_service,
@@ -121,3 +124,52 @@ async def test_check_cycle_progress_reads_the_journal_transcripts_and_files(tmp_
     assert stall.run_id == RUN_ID
     (record,) = queue.get_pending()
     assert record.category == 'recon_cycle_stalled'
+
+
+class _StallSignallingQueue(EscalationQueue):
+    """A real queue that tells the test's loop once a stall record is written."""
+
+    def __init__(self, queue_dir, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(queue_dir)
+        self._loop = loop
+        self.stall_written = asyncio.Event()
+
+    def submit(self, escalation) -> str:
+        esc_id = super().submit(escalation)
+        if escalation.category == 'recon_cycle_stalled':
+            self._loop.call_soon_threadsafe(self.stall_written.set)
+        return esc_id
+
+
+@pytest.mark.asyncio
+async def test_run_loop_runs_the_alarm_and_stops_it_on_shutdown(tmp_path, monkeypatch):
+    clock = FakeClock()
+    registry = ActiveRunRegistry(clock=clock)
+    queue = _StallSignallingQueue(tmp_path / 'esc', asyncio.get_running_loop())
+    async with open_harness(
+        tmp_path,
+        taskmaster=AsyncMock(),
+        config=make_harness_config(judge_enabled=False),
+        known_projects={PROJECT_ID: str(tmp_path / 'project')},
+        active_runs=registry,
+        escalation_queue=queue,
+    ) as harness:
+        monkeypatch.setattr(harness, '_start_escalation_server', AsyncMock())
+        monkeypatch.setattr(harness, '_stop_escalation_server', AsyncMock())
+        with registry.track(RUN_ID, PROJECT_ID, STARTED_AT) as active:
+            active.stage('memory_consolidator')
+            clock.advance(THRESHOLD + 1)
+            loop_task = asyncio.create_task(harness.run_loop())
+            try:
+                await wait_until_entered(queue.stall_written, loop_task)
+            finally:
+                loop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await loop_task
+
+    (record,) = [e for e in queue.get_pending() if e.category == 'recon_cycle_stalled']
+    assert RUN_ID in record.detail
+    assert not [
+        task for task in asyncio.all_tasks()
+        if task.get_name() == 'recon-cycle-progress-alarm'
+    ]
