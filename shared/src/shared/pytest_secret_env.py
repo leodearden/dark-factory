@@ -3,7 +3,14 @@
 Test fakes dump ``os.environ`` into the pytest basetemp, which
 scripts/transcript_secret_sweep.py sweeps (task 10987), so a real credential
 inherited by the test process ends up on disk. A test that needs a credential
-sets a synthetic one in its own body. A root binds the fixture with
+sets a synthetic one in its own body.
+
+The deletions are recorded on the test's own ``monkeypatch``, so its teardown
+restores them in order after the test's own ``setenv`` calls. The cost is that
+a test calling ``monkeypatch.undo()`` gets the inherited credentials back for
+the rest of its body.
+
+A root binds the fixture with
 ``from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env``
 in its tests/conftest.py. fused-memory/tests must not bind it: its live tests
 skip without a real ``OPENAI_API_KEY``.

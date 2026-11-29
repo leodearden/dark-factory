@@ -2067,6 +2067,13 @@ def wait_pid_gone(pid: int, *, timeout: float = 3.0) -> bool:
 # redirect.
 LEAK_TOKEN_ENV = 'DF_PYTEST_LEAK_TAG'
 
+# Every per-session marker this module's guards stamp into os.environ before any
+# test runs. A guard whose marker a test cannot see is blind, so the secret-env
+# scrub (shared/src/shared/pytest_secret_env.py) must leave each one in place;
+# shared/tests and orchestrator/tests check that over this tuple, which is where
+# a new marker joins.
+ISOLATION_ENV_MARKERS: tuple[str, ...] = (PYTEST_SESSION_TOKEN_ENV, LEAK_TOKEN_ENV)
+
 # The one script whose survivors are worth failing a run over.
 DRAIN_SCRIPT_CMDLINE_MARKER = 'restart-all-orchestrators.sh'
 

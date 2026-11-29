@@ -12,14 +12,13 @@ import subprocess
 import sys
 
 import pytest
-from df_pytest_isolation import LEAK_TOKEN_ENV, PYTEST_SESSION_TOKEN_ENV
+from df_pytest_isolation import ISOLATION_ENV_MARKERS
 
 from shared.secret_env import is_secret_env_name
 
 PLANTED_SECRET = 'SECRET_SCRUB_PROBE_API_KEY'
 PLANTED_POOL_TOKEN = 'CLAUDE_OAUTH_TOKEN_SCRUBPROBE'
 PLANTED_NON_SECRET = 'SECRET_SCRUB_PROBE_URL'
-ISOLATION_GUARD_MARKERS = (PYTEST_SESSION_TOKEN_ENV, LEAK_TOKEN_ENV)
 
 
 @pytest.fixture(scope='module')
@@ -38,7 +37,7 @@ def test_a_secret_named_variable_set_before_the_test_is_absent_inside_it(planted
     assert PLANTED_POOL_TOKEN not in os.environ
 
 
-def test_a_child_spawned_from_the_test_environment_inherits_no_planted_secret(
+def test_a_child_inheriting_the_process_environment_gets_no_planted_secret(
     planted_env, tmp_path
 ):
     env_dump = tmp_path / 'env.json'
@@ -49,7 +48,6 @@ def test_a_child_spawned_from_the_test_environment_inherits_no_planted_secret(
             'import json, os, sys; open(sys.argv[1], "w").write(json.dumps(dict(os.environ)))',
             str(env_dump),
         ],
-        env=dict(os.environ),
         check=True,
     )
     recorded = json.loads(env_dump.read_text())
@@ -67,7 +65,7 @@ def test_a_secret_the_test_sets_itself_is_visible(planted_env, monkeypatch):
     assert os.environ[PLANTED_SECRET] == 'synthetic'
 
 
-@pytest.mark.parametrize('marker', ISOLATION_GUARD_MARKERS)
+@pytest.mark.parametrize('marker', ISOLATION_ENV_MARKERS)
 def test_an_isolation_guard_marker_is_not_secret_shaped(marker):
     assert not is_secret_env_name(marker), (
         f'{marker} is secret-shaped, so scrub_secret_env deletes it inside every '
@@ -75,7 +73,7 @@ def test_an_isolation_guard_marker_is_not_secret_shaped(marker):
     )
 
 
-@pytest.mark.parametrize('marker', ISOLATION_GUARD_MARKERS)
+@pytest.mark.parametrize('marker', ISOLATION_ENV_MARKERS)
 def test_an_isolation_guard_marker_is_present_inside_a_test(marker):
     assert os.environ.get(marker), (
         f'{marker} is missing inside a test although its df_pytest_isolation '
