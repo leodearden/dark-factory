@@ -87,6 +87,7 @@ __all__ = [
     'releases_holder',
     'remove_holder_edge',
     'repromote',
+    'run_repromote_sweep_loop',
     'starts_waiting',
     'unregister_promotion_guard',
     'waits_on_its_dependencies',
@@ -1124,6 +1125,23 @@ async def repromote(
         async with write_lock:
             promoted += await promote(tm, project_root, held_id, by=PromotionCause.CITATION, ref=citation, emit=emit)
     return tuple(promoted)
+
+
+async def run_repromote_sweep_loop(
+    sweep: Callable[[str], Awaitable[object]],
+    project_roots: Sequence[str],
+    *,
+    interval_secs: float,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Sweep every root, then sleep *interval_secs*, until cancelled; one root's failure is logged."""
+    while True:
+        for root in project_roots:
+            try:
+                await sweep(root)
+            except Exception:
+                logger.exception('followup_repromote_sweep_failed: project_root=%s', root)
+        await sleep(interval_secs)
 
 
 async def _active_rows(tm: TaskBackendProtocol, project_root: str) -> list[dict[str, Any]]:

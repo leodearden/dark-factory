@@ -17,17 +17,21 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 from _submit_stack import Stack, TwoProjects
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from _submit_stack import two_projects as two_projects
+from pydantic import ValidationError
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.schema import FollowupHoldConfig, FusedMemoryConfig
 from fused_memory.middleware import followup_promotion_escalation
-from fused_memory.middleware.followup_hold import FollowupHolders, hold_at_create, run_repromote_sweep_loop
+from fused_memory.middleware.followup_hold import (
+    FollowupHolders,
+    hold_at_create,
+    run_repromote_sweep_loop,
+)
 from fused_memory.models.reconciliation import EventType
 from fused_memory.server import main as server_main
 
