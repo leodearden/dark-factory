@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from redis.exceptions import BusyLoadingError
 from shared.project_layout import escalation_queue_dir
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.falkor_server_identity import FalkorServerIdentity
 from fused_memory.backends.falkor_server_settings import FalkorServerSettings
@@ -249,7 +250,7 @@ class TestTheLoadingWindow:
 
 
 class TestAHungRead:
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_hung_read_is_bounded_and_logged(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:

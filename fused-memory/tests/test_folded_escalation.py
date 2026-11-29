@@ -948,6 +948,14 @@ def _journal_growth(ceiling: str) -> Callable[[Any, str], object]:
     return fire
 
 
+def _falkor_server_alarm(kind: str) -> Callable[[Any, str], object]:
+    def fire(module: Any, project_root: str) -> object:
+        alarm = module.FalkorAlarm(module.FalkorAlarmKind[kind], 's', 'd', 'a')
+        return module.file_falkor_alarm(project_root, alarm)
+
+    return fire
+
+
 def _mem0_retry_backlog(module: Any, project_root: str) -> object:
     now = datetime(2026, 11, 3, 12, tzinfo=UTC)
     return module.emit_mem0_retry_backlog_escalation(
@@ -1115,6 +1123,24 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         'mem0_retry_backlog_alarm',
         'fused_memory.services.mem0_retry_backlog_alarm',
         _mem0_retry_backlog,
+        1,
+    ),
+    _Filer(
+        'falkor_server_alarm restart',
+        'fused_memory.services.falkor_server_alarm',
+        _falkor_server_alarm('RESTART'),
+        1,
+    ),
+    _Filer(
+        'falkor_server_alarm settings-shortfall',
+        'fused_memory.services.falkor_server_alarm',
+        _falkor_server_alarm('SETTINGS_SHORTFALL'),
+        1,
+    ),
+    _Filer(
+        'falkor_server_alarm unreadable',
+        'fused_memory.services.falkor_server_alarm',
+        _falkor_server_alarm('UNREADABLE'),
         1,
     ),
     _Filer(
@@ -1461,6 +1487,10 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.services.completion_claim_gate import (
         _ANCHOR_PREFIX as UNVERIFIED_CLAIM_PREFIX,
     )
+    from fused_memory.services.falkor_server_alarm import (
+        ANCHOR_TASK_IDS as FALKOR_ANCHORS,
+    )
+    from fused_memory.services.falkor_server_alarm import FalkorAlarmKind
     from fused_memory.services.journal_growth_alarm import (
         _FILE_SIZE_ANCHOR_TASK_ID as JOURNAL_SIZE_ANCHOR,
     )
@@ -1496,6 +1526,11 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'journal_growth_alarm insert_rate': JOURNAL_RATE_ANCHOR,
         'classification_fallback_alarm': CLASSIFICATION_FALLBACK_ANCHOR,
         'mem0_retry_backlog_alarm': MEM0_RETRY_BACKLOG_ANCHOR,
+        'falkor_server_alarm restart': FALKOR_ANCHORS[FalkorAlarmKind.RESTART],
+        'falkor_server_alarm settings-shortfall': (
+            FALKOR_ANCHORS[FalkorAlarmKind.SETTINGS_SHORTFALL]
+        ),
+        'falkor_server_alarm unreadable': FALKOR_ANCHORS[FalkorAlarmKind.UNREADABLE],
         'billing_exhaustion_alarm': BILLING_EXHAUSTION_ANCHOR,
         'plan_cap_alarm': PLAN_CAP_ANCHOR,
         'followup_promotion_escalation': FOLLOWUP_PROMOTION_ANCHOR,
@@ -1656,6 +1691,9 @@ class TestNoTwoFilersShareAnAnchor:
             'journal_growth_alarm file_size',
             'journal_growth_alarm insert_rate',
             'classification_fallback_alarm',
+            'falkor_server_alarm restart',
+            'falkor_server_alarm settings-shortfall',
+            'falkor_server_alarm unreadable',
             'billing_exhaustion_alarm',
             'plan_cap_alarm',
             'markup_guard storm',
