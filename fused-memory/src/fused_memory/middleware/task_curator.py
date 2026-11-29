@@ -1964,6 +1964,7 @@ class TaskCurator:
             embedder = await self._get_embedder()
             text = embedding_text(
                 candidate.title, candidate.description, candidate.files_to_modify,
+                subject=task_id,
             )
             embedding = await embedder.create(text)
             point = self._corpus_point(
@@ -2287,7 +2288,9 @@ class TaskCurator:
         files = _task_files(task)
         try:
             async with embed_slots:
-                embedding = await embedder.create(embedding_text(title, description, files))
+                embedding = await embedder.create(
+                    embedding_text(title, description, files, subject=task_id),
+                )
         except Exception:
             logger.warning(
                 'task_curator: backfill embed failed for task %s', task_id, exc_info=True,
@@ -2665,7 +2668,10 @@ class TaskCurator:
         """
         collection = await self._ensure_collection(project_id)
         embedder = await self._get_embedder()
-        text = embedding_text(candidate.title, candidate.description, candidate.files_to_modify)
+        text = embedding_text(
+            candidate.title, candidate.description, candidate.files_to_modify,
+            subject=candidate.payload_hash(),
+        )
         embedding = await embedder.create(text)
         client = await self._get_qdrant()
         cap = self._config.curator.pool_embedding_cap
