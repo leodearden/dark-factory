@@ -30,6 +30,7 @@ _LOG_LABEL = 'falkordb_server_alarm'
 #: Absorbs INFO's whole-second uptime and small wall-clock steps.
 _UPTIME_SLACK = timedelta(seconds=10)
 _CRASH_GREP = "docker logs docker-falkordb-1 | grep -a 'crashed by signal'"
+_RUNBOOK = 'OPERATIONS.md "FalkorDB settings and the recreate gate"'
 
 _T = TypeVar('_T')
 
@@ -115,8 +116,50 @@ def _render_restart(
         suggested_action=(
             f'Run `{_CRASH_GREP}` to tell a crash (keep the report that follows the '
             'line) from a manual restart. Then check get_status '
-            'graphiti.server_settings; a shortfall files its own alarm (OPERATIONS.md '
-            '"FalkorDB settings and the recreate gate").'
+            f'graphiti.server_settings; a shortfall files its own alarm ({_RUNBOOK}).'
+        ),
+    )
+
+
+def _render_shortfall(settings: FalkorServerSettings, now: datetime) -> FalkorAlarm:
+    status = settings.to_status()
+    return FalkorAlarm(
+        FalkorAlarmKind.SETTINGS_SHORTFALL,
+        summary=(
+            'FalkorDB server settings fall short of what fused-memory expects: '
+            + '; '.join(settings.shortfalls)
+        ),
+        detail='\n'.join((
+            *(
+                f'{key}={status[key]}'
+                for key in ('graph_timeout_ms', 'expected_graph_timeout_ms', 'appendonly', 'read_errors')
+            ),
+            f'observed_at={_iso(now)}',
+            'fused-memory reads these and never sets them (refuse-and-report); the '
+            'durable settings live in fused-memory/docker/docker-compose.yml.',
+        )),
+        suggested_action=(
+            f'Follow {_RUNBOOK}. fused-memory never sets these settings, and a runtime '
+            'CONFIG SET is only a stop-gap until the next restart.'
+        ),
+    )
+
+
+def _render_unreadable(errors: tuple[str, ...], since: datetime, now: datetime) -> FalkorAlarm:
+    waited = int((now - since).total_seconds())
+    return FalkorAlarm(
+        FalkorAlarmKind.UNREADABLE,
+        summary=f'FalkorDB has been unreadable for {waited}s since {_iso(since)}: {errors[0]}',
+        detail='\n'.join((
+            f'since={_iso(since)}',
+            f'observed_at={_iso(now)}',
+            *(f'read_error={error}' for error in errors),
+        )),
+        suggested_action=(
+            'Check `docker ps -a --filter name=docker-falkordb-1`. If '
+            '`docker exec docker-falkordb-1 redis-cli INFO persistence` shows loading:1, '
+            f'it is still loading its data: wait. Otherwise run `{_CRASH_GREP}` and '
+            f'follow {_RUNBOOK}.'
         ),
     )
 
@@ -137,35 +180,62 @@ def _restart_transition(
     return identity.run_id, _render_restart(identity, now, lifetime)
 
 
+def _shortfall_transition(
+    alarmed: tuple[str, ...], settings: FalkorServerSettings | None, *, now: datetime,
+) -> tuple[tuple[str, ...], FalkorAlarm | None]:
+    """Alarm once per distinct shortfall text; only a fully ok read re-arms it."""
+    if settings is None:
+        return alarmed, None
+    if settings.ok:
+        return (), None
+    shortfalls = settings.shortfalls
+    if not shortfalls or shortfalls == alarmed:
+        return alarmed, None
+    return shortfalls, _render_shortfall(settings, now)
+
+
 def _unreadable_transition(
     since: datetime | None,
     alarmed: bool,
     read_errors: tuple[str, ...],
     *,
     now: datetime,
+    patience: timedelta,
 ) -> tuple[datetime | None, bool, FalkorAlarm | None]:
-    """An episode of read errors starts at its first failure and ends at a clean read."""
+    """An episode of read errors alarms once it outlasts *patience*; a clean read ends it."""
     if not read_errors:
         return None, False, None
-    return since or now, alarmed, None
+    since = since or now
+    if alarmed or now - since < patience:
+        return since, alarmed, None
+    return since, True, _render_unreadable(read_errors, since, now)
 
 
 def _advance(
-    state: _WatchState, reading: _Reading, *, started_at: datetime, now: datetime,
+    state: _WatchState,
+    reading: _Reading,
+    *,
+    started_at: datetime,
+    now: datetime,
+    patience: timedelta,
 ) -> tuple[_WatchState, tuple[FalkorAlarm, ...]]:
     run_id, restart = _restart_transition(
         state.alarmed_run_id, reading.identity, started_at=started_at, now=now,
     )
+    shortfalls, shortfall = _shortfall_transition(
+        state.alarmed_shortfalls, reading.settings, now=now,
+    )
     since, unreadable_alarmed, unreadable = _unreadable_transition(
-        state.unreadable_since, state.unreadable_alarmed, reading.read_errors, now=now,
+        state.unreadable_since, state.unreadable_alarmed, reading.read_errors,
+        now=now, patience=patience,
     )
     next_state = _WatchState(
         alarmed_run_id=run_id,
-        alarmed_shortfalls=state.alarmed_shortfalls,
+        alarmed_shortfalls=shortfalls,
         unreadable_since=since,
         unreadable_alarmed=unreadable_alarmed,
     )
-    return next_state, tuple(a for a in (restart, unreadable) if a is not None)
+    return next_state, tuple(a for a in (restart, shortfall, unreadable) if a is not None)
 
 
 def file_falkor_alarm(project_root: str | None, alarm: FalkorAlarm) -> str | None:
@@ -215,9 +285,13 @@ class FalkorServerAlarm:
     async def check(self) -> tuple[FalkorAlarm, ...]:
         """Read once, alarm on each newly bad condition, and file it. Never raises."""
         reading = await self._read()
+        was_unreadable_alarmed = self._state.unreadable_alarmed
         self._state, alarms = _advance(
             self._state, reading, started_at=self._started_at, now=self._clock(),
+            patience=timedelta(seconds=self._config.unreadable_alarm_after_seconds),
         )
+        if was_unreadable_alarmed and self._state.unreadable_since is None:
+            logger.info('%s: FalkorDB is readable again', _LOG_LABEL)
         for alarm in alarms:
             logger.error('%s: %s', _LOG_LABEL, alarm.summary)
             try:
