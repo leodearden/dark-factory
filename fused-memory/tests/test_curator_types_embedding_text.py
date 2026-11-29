@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+
+import pytest
+
 from fused_memory.middleware.curator_types import (
     EMBEDDING_INPUT_MAX_BYTES,
     clip_for_embedding,
@@ -10,6 +14,7 @@ from fused_memory.middleware.curator_types import (
 
 _TEXT_EMBEDDING_3_WINDOW_TOKENS = 8192
 _OVER_THE_BOUND = 60_000
+_CURATOR_TYPES_LOGGER = 'fused_memory.middleware.curator_types'
 
 
 def _utf8_size(text: str) -> int:
@@ -68,3 +73,53 @@ class TestClipForEmbedding:
         once = clip_for_embedding('€' * _OVER_THE_BOUND)
 
         assert clip_for_embedding(once) == once
+
+
+@pytest.fixture
+def cut_facts(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """The records curator_types logs while a test runs, captured at INFO."""
+    caplog.set_level(logging.INFO, logger=_CURATOR_TYPES_LOGGER)
+    return caplog.records
+
+
+def _from_curator_types(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [record for record in records if record.name == _CURATOR_TYPES_LOGGER]
+
+
+class TestClipForEmbeddingCutFact:
+    """Every cut input leaves one structured census fact; an uncut one leaves none."""
+
+    def test_a_cut_names_its_subject_and_both_byte_counts(self, cut_facts):
+        text = clip_for_embedding('x' * _OVER_THE_BOUND, subject='42')
+
+        [record] = _from_curator_types(cut_facts)
+        assert record.levelno == logging.INFO
+        assert record.subject == '42'
+        assert record.bytes_before == _OVER_THE_BOUND
+        assert record.bytes_kept == EMBEDDING_INPUT_MAX_BYTES
+        assert text == 'x' * EMBEDDING_INPUT_MAX_BYTES
+
+    def test_a_multibyte_cut_counts_bytes_not_characters(self, cut_facts):
+        clip_for_embedding('€' * _OVER_THE_BOUND)
+
+        [record] = _from_curator_types(cut_facts)
+        assert record.bytes_before == 180_000
+        assert record.bytes_kept == 7_998
+        assert record.subject is None
+
+    def test_an_uncut_input_logs_nothing(self, cut_facts):
+        for text in ('Fix the bug', 'x' * EMBEDDING_INPUT_MAX_BYTES, 'a\ud800b'):
+            clip_for_embedding(text, subject='42')
+
+        assert _from_curator_types(cut_facts) == []
+
+    def test_embedding_text_forwards_its_subject_to_the_cut_fact(self, cut_facts):
+        embedding_text('T', 'x' * _OVER_THE_BOUND, [], subject='7')
+
+        [record] = _from_curator_types(cut_facts)
+        assert record.subject == '7'
+
+    def test_an_uncut_embedding_text_logs_nothing(self, cut_facts):
+        embedding_text('T', 'D', ['a.py'], subject='7')
+
+        assert _from_curator_types(cut_facts) == []
