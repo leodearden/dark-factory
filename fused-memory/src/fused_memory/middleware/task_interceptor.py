@@ -2400,9 +2400,13 @@ class TaskInterceptor:
         if swept is None:
             return ()
         for failure in swept.failures:
-            await self._report_promotion_failure(
-                PromotionStage.REPROMOTE_SWEEP, failure.error,
-                project_root=project_root, task_id=None if failure.task_id is None else str(failure.task_id),
+            task_id = None if failure.task_id is None else str(failure.task_id)
+            logger.warning(
+                'followup promotion (%s) failed for task %s in %s',
+                PromotionStage.REPROMOTE_SWEEP, task_id, project_root, exc_info=failure.error,
+            )
+            await self._file_promotion_failure(
+                PromotionStage.REPROMOTE_SWEEP, failure.error, project_root=project_root, task_id=task_id,
             )
         if swept.promoted:
             logger.info('followup repromote sweep promoted %s in %s', list(swept.promoted), project_root)
@@ -2430,17 +2434,17 @@ class TaskInterceptor:
         except Exception as exc:
             if result is not None:
                 result.setdefault(warnings_key, []).append({'stage': stage.value, 'error': str(exc)})
-            await self._report_promotion_failure(stage, exc, project_root=project_root, task_id=task_id)
+            logger.warning(
+                'followup promotion (%s) failed for task %s in %s', stage, task_id, project_root, exc_info=True,
+            )
+            await self._file_promotion_failure(stage, exc, project_root=project_root, task_id=task_id)
             return None
 
     @staticmethod
-    async def _report_promotion_failure(
+    async def _file_promotion_failure(
         stage: PromotionStage, error: Exception, *, project_root: str, task_id: str | None,
     ) -> None:
-        """Log a follow-up promotion that raised, and file it to the project's folded escalation."""
-        logger.warning(
-            'followup promotion (%s) failed for task %s in %s', stage, task_id, project_root, exc_info=error,
-        )
+        """File a follow-up promotion that raised to the project's folded escalation."""
         await asyncio.to_thread(
             file_followup_promotion_failure, project_root, stage=stage, task_id=task_id, error=error,
         )
