@@ -37,7 +37,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -176,6 +176,13 @@ class CycleResult:
     emissions: tuple[dict[str, Any], ...]
 
 
+class Mem0Writes(NamedTuple):
+    updates: int
+    adds: int
+    deletes: int
+    pointer_records: int
+
+
 @dataclass
 class World:
     """One Stage-1 instance over the fake corpus, the real ledger and the real queue.
@@ -301,16 +308,17 @@ class World:
         row = _only([r for r in rows if r.run_id == run_id], 'cycle summary row')
         return json.loads(row.payload_json)['stats']
 
-    def mem0_writes(self) -> tuple[int, int, int]:
-        """Update, add and delete awaits on the corpus.
+    def mem0_writes(self) -> Mem0Writes:
+        """Update, add and delete awaits on the corpus, and the executor's pointer records.
 
-        ``add_system_record`` is left out: every full cycle's cycle-summary
-        mirror writes one, so a cycle that wrote nothing still awaits it.
+        Other system records are left out: every full cycle's cycle-summary
+        mirror writes one, so a cycle that wrote nothing still adds it.
         """
-        return (
-            self.fake.update_memory.await_count,
-            self.fake.add_memory.await_count,
-            self.fake.delete_memory.await_count,
+        return Mem0Writes(
+            updates=self.fake.update_memory.await_count,
+            adds=self.fake.add_memory.await_count,
+            deletes=self.fake.delete_memory.await_count,
+            pointer_records=len(self.system_records('auto_consolidation')),
         )
 
     def corpus_snapshot(self) -> dict[str, dict[str, Any]]:
