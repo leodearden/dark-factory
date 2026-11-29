@@ -27,6 +27,11 @@ from pathlib import Path
 
 import pytest
 from _write_set_helpers import make_write_set
+from shared.project_layout import (
+    escalation_queue_dir,
+    markup_guard_journal_dir,
+    orchestrator_data_dir,
+)
 
 from orchestrator.agents.write_set import (
     WriteSet,
@@ -35,6 +40,7 @@ from orchestrator.agents.write_set import (
     write_set_of,
 )
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.mcp import markup_journal
 
 
 def _git(args: list[str], cwd: Path) -> None:
@@ -154,6 +160,23 @@ class TestComputeWriteSetHappyPath:
         assert ws.tmp == Path('/tmp')
         assert ws.dev == Path('/dev')
 
+    def test_markup_guard_journal_is_the_main_checkouts_journal_dir(
+        self, worktree: Path, main_repo: Path, tmp_home: Path,
+    ):
+        ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
+        assert ws.markup_guard_journal == markup_guard_journal_dir(main_repo).resolve()
+        assert ws.markup_guard_journal == (
+            markup_journal.journal_path(main_repo, 'plan-tools').parent.resolve()
+        )
+
+    def test_no_other_main_checkout_data_dir_is_granted(
+        self, worktree: Path, main_repo: Path, tmp_home: Path,
+    ):
+        paths = compute_write_set(worktree, task_id='2904', home=tmp_home).writable_paths()
+        main = main_repo.resolve()
+        for denied in (main / 'data', orchestrator_data_dir(main), escalation_queue_dir(main)):
+            assert denied not in paths
+
     def test_tree_sitter_grant_covers_no_other_cache_peer(
         self, worktree: Path, tmp_home: Path,
     ):
@@ -177,7 +200,7 @@ class TestComputeWriteSetHappyPath:
         assert tmp_home.resolve() / '.claude' not in paths
         assert (tmp_home.resolve() / '.claude' / 'hooks' / 'state') not in paths
 
-    def test_writable_paths_returns_exactly_the_twelve_named_fields_in_order(
+    def test_writable_paths_returns_exactly_the_thirteen_named_fields_in_order(
         self, worktree: Path, tmp_home: Path,
     ):
         ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
@@ -192,17 +215,19 @@ class TestComputeWriteSetHappyPath:
             ws.uv_cache,
             ws.tree_sitter_cache,
             ws.claude_fleet,
+            ws.markup_guard_journal,
             ws.tmp,
             ws.dev,
         ]
         paths = ws.writable_paths()
         assert paths == expected
-        assert len(paths) == 12
+        assert len(paths) == 13
 
     def test_purity_no_makedirs_side_effect(self, worktree: Path, tmp_home: Path):
         ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
         assert not ws.uv_cache.exists()
         assert not ws.tree_sitter_cache.exists()
+        assert not ws.markup_guard_journal.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -444,31 +469,35 @@ class TestWriteSetDigest:
 class TestEnsureSandboxDirs:
     """Pins ``ensure_sandbox_dirs(write_set) -> list[Path]`` — the SEPARATE,
     explicitly side-effecting helper that materializes every must-pre-exist
-    carve-out OUTSIDE the sandbox before dispatch: ``claude_fleet`` (task 2996)
-    and ``tree_sitter_cache`` (task 3382). It returns the paths it could NOT
-    create; an empty list means every carve-out is present.
+    carve-out OUTSIDE the sandbox before dispatch: ``claude_fleet`` (task 2996),
+    ``tree_sitter_cache`` (task 3382) and ``markup_guard_journal`` (task 12150).
+    It returns the paths it could NOT create; an empty list means every
+    carve-out is present.
 
     ``compute_write_set`` stays PURE (``test_purity_no_makedirs_side_effect``);
     this helper is the one place those carve-outs are created so BOTH backends
     can grant them (neither can bind / add a nonexistent path, and the agent
-    cannot create one from inside, where ~/.claude and ~/.cache are read-only).
+    cannot create one from inside, where ~/.claude, ~/.cache and the main
+    checkout's data/ are read-only).
 
     This class tests the MODULE-LEVEL helper. ``TestInvokeWiresEnsureSandboxDirs``
     in ``test_workflow_sandbox_events.py`` tests it through ``TaskWorkflow._invoke``,
     whose wrapper owns the operator-facing warning.
     """
 
-    def test_creates_both_carve_outs_and_missing_parents_on_a_fresh_home(
+    def test_creates_every_carve_out_and_missing_parents_on_a_fresh_home(
         self, tmp_path: Path,
     ):
         ws = make_write_set(tmp_path)
         home = tmp_path / 'home'
         assert not home.exists()
+        assert not (tmp_path / 'main' / 'data').exists()
 
         assert ensure_sandbox_dirs(ws) == []
 
         assert ws.claude_fleet.is_dir()
         assert ws.tree_sitter_cache.is_dir()
+        assert ws.markup_guard_journal.is_dir()
 
     def test_idempotent_when_dirs_already_exist(self, tmp_path: Path):
         ws = make_write_set(tmp_path)
@@ -478,6 +507,7 @@ class TestEnsureSandboxDirs:
 
         assert ws.claude_fleet.is_dir()
         assert ws.tree_sitter_cache.is_dir()
+        assert ws.markup_guard_journal.is_dir()
 
     def test_returns_failing_path_and_still_creates_the_other(self, tmp_path: Path):
         # A regular FILE cannot be a parent dir, so mkdir(parents=True) raises
@@ -490,6 +520,20 @@ class TestEnsureSandboxDirs:
         assert ensure_sandbox_dirs(ws) == [claude_fleet]
 
         assert not claude_fleet.exists()
+        assert ws.tree_sitter_cache.is_dir()
+
+    def test_a_failing_markup_guard_journal_leaves_the_home_carve_outs_created(
+        self, tmp_path: Path,
+    ):
+        blocker = tmp_path / 'blocker'
+        blocker.write_text('i am a regular file, not a directory\n')
+        markup_guard_journal = blocker / 'markup-guard'
+        ws = make_write_set(tmp_path, markup_guard_journal=markup_guard_journal)
+
+        assert ensure_sandbox_dirs(ws) == [markup_guard_journal]
+
+        assert not markup_guard_journal.exists()
+        assert ws.claude_fleet.is_dir()
         assert ws.tree_sitter_cache.is_dir()
 
 

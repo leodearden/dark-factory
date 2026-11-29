@@ -32,6 +32,7 @@ def make_write_set(root: Path, **overrides: Path | tuple[Path, ...] | None) -> W
         uv_cache=home / '.cache' / 'uv',
         tree_sitter_cache=home / '.cache' / 'tree-sitter',
         claude_fleet=home / '.claude' / 'fleet',
+        markup_guard_journal=root / 'main' / 'data' / 'orchestrator' / 'markup-guard',
         tmp=Path('/tmp'),
         dev=Path('/dev'),
     )
