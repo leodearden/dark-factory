@@ -86,12 +86,14 @@ def _make_assembler(
     taskmaster=None,
     config=None,
     project_root='/test',
+    known_projects=None,
 ):
     return ContextAssembler(
         memory_service=memory_service or AsyncMock(search=AsyncMock(return_value=[])),
         taskmaster=taskmaster,
         config=config or _make_config(),
         project_root=project_root,
+        known_projects={'test-project': project_root} if known_projects is None else known_projects,
     )
 
 
