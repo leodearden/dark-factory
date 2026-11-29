@@ -28,9 +28,9 @@ from pathlib import Path
 import pytest
 from _write_set_helpers import make_write_set
 from shared.project_layout import (
+    agent_transcripts_dir,
     escalation_queue_dir,
     markup_guard_journal_dir,
-    orchestrator_data_dir,
 )
 
 from orchestrator.agents.write_set import (
@@ -40,7 +40,7 @@ from orchestrator.agents.write_set import (
     write_set_of,
 )
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.mcp import markup_journal
+from orchestrator.mcp import markup_journal, markup_sink
 
 
 def _git(args: list[str], cwd: Path) -> None:
@@ -169,13 +169,31 @@ class TestComputeWriteSetHappyPath:
             markup_journal.journal_path(main_repo, 'plan-tools').parent.resolve()
         )
 
+    def test_the_grant_and_the_writer_derive_the_same_main_checkout(
+        self, worktree: Path, tmp_home: Path,
+    ):
+        # The writer finds its root with git rev-parse --git-common-dir; the
+        # write set parses the worktree's .git gitdir line. Two derivations of
+        # one directory, so this pins that they agree.
+        ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
+        writer_root = markup_sink.resolve_project_root(worktree)
+        assert writer_root is not None
+        assert ws.markup_guard_journal == (
+            markup_journal.journal_path(writer_root, 'plan-tools').parent.resolve()
+        )
+
     def test_no_other_main_checkout_data_dir_is_granted(
         self, worktree: Path, main_repo: Path, tmp_home: Path,
     ):
-        paths = compute_write_set(worktree, task_id='2904', home=tmp_home).writable_paths()
+        # The grant is the markup-guard SUBDIR. Widening it to data/, to the
+        # main checkout, or to any other ancestor of a data/ peer makes a
+        # granted path an ancestor of that peer. /tmp and /dev are left out,
+        # as in the tree-sitter test below.
+        ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
         main = main_repo.resolve()
-        for denied in (main / 'data', orchestrator_data_dir(main), escalation_queue_dir(main)):
-            assert denied not in paths
+        granted = [p for p in ws.writable_paths() if p not in (ws.tmp, ws.dev)]
+        for peer in (escalation_queue_dir(main), agent_transcripts_dir(main)):
+            assert [p for p in granted if peer.is_relative_to(p)] == [], peer
 
     def test_tree_sitter_grant_covers_no_other_cache_peer(
         self, worktree: Path, tmp_home: Path,
