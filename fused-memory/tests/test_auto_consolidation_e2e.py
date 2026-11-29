@@ -200,7 +200,20 @@ class World:
     server: FastMCP
     project_id: str
     project_root: str
-    adjudicator: AdjudicatorWiring
+    adjudicator: AdjudicatorWiring = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.adjudicator = scripted_wiring(config=self.fake.config.consolidation_auto)
+
+    def script(self, answer: Answer | None = None, *, eval_set_path: Path = EVAL_SET_PATH) -> None:
+        """Answer the adjudicator's calls from *answer*, calibrating against *eval_set_path*.
+
+        It must precede the first call, which would otherwise go to the default script.
+        """
+        assert self.requests() == [], 'the adjudicator was scripted after its first call'
+        self.adjudicator = scripted_wiring(
+            answer, config=self.fake.config.consolidation_auto, eval_set_path=eval_set_path,
+        )
 
     async def cycle(
         self,
@@ -374,7 +387,6 @@ def build_world(
         server=create_mcp_server(memory),
         project_id=project_id,
         project_root=stage.project_root,
-        adjudicator=scripted_wiring(config=fake.config.consolidation_auto),
     )
 
 
@@ -895,7 +907,7 @@ async def test_a1_clean_pass_mints_a_canonical_carrying_the_identity(world):
 @pytest.mark.asyncio
 async def test_a5_keeping_two_of_three_executes_over_the_two(world):
     members = world.fake.seed_many(3)
-    world.adjudicator = scripted_wiring(keep_first(2), config=world.fake.config.consolidation_auto)
+    world.script(keep_first(2))
 
     result = await world.cycle('run-a5', emit=[Emission(TOPIC, members)])
 
@@ -949,11 +961,10 @@ async def test_a2_bannered_members_kept_are_waived(world):
 async def test_a3_a_bannered_member_excluded_is_left_untagged(world):
     (flagged,) = bannered(world, 1)
     plain = world.fake.seed_many(2)
-    world.adjudicator = scripted_wiring(
+    world.script(
         lambda request: verdict_reply(
             Decision.proceed, [m for m in shown_member_ids(request) if m != flagged],
         ),
-        config=world.fake.config.consolidation_auto,
     )
 
     await world.cycle('run-a3', emit=[Emission(TOPIC, [flagged, *plain])])
@@ -1004,7 +1015,7 @@ async def test_a16_dry_run_records_adjudications_and_writes_nothing(tmp_path, le
 @pytest.mark.asyncio
 async def test_a4_a_subset_rescue_below_the_keep_rule_is_dropped(world):
     members = world.fake.seed_many(6)
-    world.adjudicator = scripted_wiring(keep_first(3), config=world.fake.config.consolidation_auto)
+    world.script(keep_first(3))
     writes = world.mem0_writes()
 
     result = await world.cycle('run-a4', emit=[Emission(TOPIC, members)])
@@ -1074,7 +1085,7 @@ async def test_a11_an_other_topic_member_is_shown_excluded_and_the_drop_lands(wo
     )
     stray = world.fake.seed(topic=OTHER_TOPIC)
     members = world.fake.seed_many(2)
-    world.adjudicator = scripted_wiring(
+    world.script(
         reply_json({
             'decision': 'drop',
             'keep_member_ids': [],
@@ -1082,7 +1093,6 @@ async def test_a11_an_other_topic_member_is_shown_excluded_and_the_drop_lands(wo
             'reason_code': 'same_referent_as_existing_topic',
             'reason': 'scripted: the cluster restates the existing topic',
         }),
-        config=world.fake.config.consolidation_auto,
     )
 
     await world.cycle('run-a11', emit=[Emission(TOPIC, [*members, stray])])
@@ -1183,9 +1193,7 @@ SECOND_CLAIM = 'Reconciliation re-emits an untouched group of duplicates on ever
 @REQUIRES_EXECUTOR
 @pytest.mark.asyncio
 async def test_a10_an_unresolved_verdict_is_reused_under_another_topic_and_claim(world):
-    world.adjudicator = scripted_wiring(
-        verdict_reply(Decision.unresolved), config=world.fake.config.consolidation_auto,
-    )
+    world.script(verdict_reply(Decision.unresolved))
     members = world.fake.seed_many(3)
 
     await world.cycle('run-a10-1', emit=[Emission(TOPIC, members)])
@@ -1213,9 +1221,7 @@ async def test_a10_an_unresolved_verdict_is_reused_under_another_topic_and_claim
 @REQUIRES_EXECUTOR
 @pytest.mark.asyncio
 async def test_a12_adjudicator_down_three_cycles_ends_unresolved_and_reports_unreachable(world):
-    world.adjudicator = scripted_wiring(
-        connection_error(), config=world.fake.config.consolidation_auto,
-    )
+    world.script(connection_error())
     members = world.fake.seed_many(3)
     failed = ('adjudicator_failed',)
     # (row state, attempts counted, calls made, the row's reason codes) after each cycle.
@@ -1301,9 +1307,7 @@ async def test_a19_a_member_deleted_after_the_call_is_refused_on_re_read(world):
         world.fake.records.pop(gone, None)
         return keep_shown_reply(request)
 
-    world.adjudicator = scripted_wiring(
-        delete_then_keep_all, config=world.fake.config.consolidation_auto,
-    )
+    world.script(delete_then_keep_all)
     writes = world.mem0_writes()
 
     await world.cycle('run-a19', emit=[Emission(TOPIC, members)])
@@ -1391,10 +1395,7 @@ async def test_a14_calibration_fails_twice_and_the_executor_stays_off(
     tmp_path, uncalibrated_ledger,
 ):
     world = build_world(tmp_path, uncalibrated_ledger)
-    world.adjudicator = scripted_wiring(
-        answer_eval_cases(EvalAnswerKey(load_eval_set(), answer=keep_all_reply)),
-        config=world.fake.config.consolidation_auto,
-    )
+    world.script(answer_eval_cases(EvalAnswerKey(load_eval_set(), answer=keep_all_reply)))
     writes = world.mem0_writes()
 
     first = await world.cycle('run-a14-1', emit=[Emission(TOPIC, world.fake.seed_many(3))])
@@ -1442,9 +1443,7 @@ async def test_a15_inconclusive_calibration_stalls_after_three_runs_then_restart
     key = EvalAnswerKey(
         cases, deviations={cid: timeouts for cid in adjudicated_ids[:UNANSWERED_CASES]},
     )
-    world.adjudicator = scripted_wiring(
-        answer_eval_cases(key), config=world.fake.config.consolidation_auto,
-    )
+    world.script(answer_eval_cases(key))
     base = datetime.now(UTC)
 
     for attempt in (1, 2):
@@ -1481,9 +1480,7 @@ async def test_a21_eval_set_tampered_skips_the_executor_and_files_one_blocking_r
     world = build_world(tmp_path, uncalibrated_ledger)
     tampered = tmp_path / 'eval.jsonl'
     tampered.write_bytes(EVAL_SET_PATH.read_bytes() + b'\n')
-    world.adjudicator = scripted_wiring(
-        config=world.fake.config.consolidation_auto, eval_set_path=tampered,
-    )
+    world.script(eval_set_path=tampered)
     writes = world.mem0_writes()
 
     result = await world.cycle('run-a21', emit=[Emission(TOPIC, world.fake.seed_many(3))])
