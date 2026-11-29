@@ -174,12 +174,47 @@ class TestContextCompleteAttributionGuard:
         assert mirror['issues'] == issues
 
 
+def _diff_only_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_Fixture, _Spied, MergedInBranch]:
+    f, spied, merged = _setup(tmp_path, ReviewBriefing.DIFF_ONLY, monkeypatch)
+    f.artifacts.update_base_commit(merged.creation_sha)
+    f.wf.git_ops.get_diff_from_base = _make_git_ops(merged.repo).get_diff_from_base
+    return f, spied, merged
+
+
+@pytest.mark.asyncio
+class TestDiffOnlyAttributionGuard:
+    """Under DIFF_ONLY the misattribution guard's basis is the branch's own change too (task 4980)."""
+
+    async def test_findings_on_main_s_merged_in_change_are_misattributed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        f, _, _ = _diff_only_setup(tmp_path, monkeypatch)
+        _review_citing(f, monkeypatch, _blocking_issues_at(['m1.py:1', 'crates/x/src/lib.rs:3']))
+
+        await f.wf._review()
+
+        assert _mirror(f)['failure']['kind'] == 'misattributed'
+
+    async def test_findings_touching_the_branch_s_change_are_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        f, _, _ = _diff_only_setup(tmp_path, monkeypatch)
+        issues = _blocking_issues_at(['a.py:1', 'm1.py:1'])
+        _review_citing(f, monkeypatch, issues)
+
+        await f.wf._review()
+
+        mirror = _mirror(f)
+        assert mirror['verdict'] == 'ISSUES_FOUND'
+        assert mirror['issues'] == issues
+
+
 @pytest.mark.asyncio
 class TestDiffOnlyDispatch:
     async def test_the_incumbent_reviews_the_branch_s_own_change(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        f, spied, merged = _setup(tmp_path, ReviewBriefing.DIFF_ONLY, monkeypatch)
-        f.artifacts.update_base_commit(merged.creation_sha)
-        f.wf.git_ops.get_diff_from_base = _make_git_ops(merged.repo).get_diff_from_base
+        f, spied, _ = _diff_only_setup(tmp_path, monkeypatch)
 
         await f.wf._review()
 

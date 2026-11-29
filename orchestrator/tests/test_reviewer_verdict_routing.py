@@ -1094,17 +1094,6 @@ class TestReviewMisattributionGuard:
         assert _mirror(f)['verdict'] == 'PASS'
         assert aggregation.reviewer_errors == []
 
-    async def test_main_diff_source_is_a_basis_too(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ):
-        """(e) with no stored base, the diff from main is the basis."""
-        f, _ = self._setup(tmp_path, monkeypatch, issues=_blocking_issues_at(_FOREIGN))
-        monkeypatch.setattr(f.artifacts, 'read_base_commit', lambda: None)
-
-        await f.wf._review()
-
-        assert _mirror(f)['failure']['kind'] == 'misattributed'
-
     async def test_a_discarded_verdict_emits_one_structured_fact(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
