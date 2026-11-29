@@ -133,6 +133,25 @@ async def _sole_deferral_data(sample: PsiSample, psi_cfg: PsiAdmissionConfig) ->
     return deferred_events[0][1]['data']
 
 
+async def _dispatches_undeferred(sample: PsiSample, psi_cfg: PsiAdmissionConfig) -> None:
+    """Offer one heavy candidate on *sample*; assert it dispatches, never deferred."""
+    event_store = _RecordingEventStore()
+    scheduler = Scheduler(
+        OrchestratorConfig(max_per_module=1, psi_admission=psi_cfg),
+        event_store=cast(EventStore, event_store),
+    )
+    scheduler.finish_startup()
+    scheduler._read_psi_sample = lambda: sample
+    scheduler._dispatched = {'inflight1'}
+    scheduler.get_tasks = AsyncMock(return_value=[_heavy_task('H')])
+
+    result = await scheduler.acquire_next()
+
+    assert result is not None
+    assert result.task_id == 'H'
+    assert [e for e in event_store.events if e[0] == 'dispatch_deferred'] == []
+
+
 # ---------------------------------------------------------------------------
 # step-1 — Throttle direction (scored loop) + event payload
 # ---------------------------------------------------------------------------
@@ -324,45 +343,19 @@ class TestDispatchAdmissionV2Arms:
 
     async def test_default_config_ignores_host_cpu_runqueue_and_own_pressure(self) -> None:
         """Row 4: the legacy CPU arm and both v2 arms are off by default."""
-        event_store = _RecordingEventStore()
-        scheduler = Scheduler(
-            OrchestratorConfig(max_per_module=1, psi_admission=PsiAdmissionConfig()),
-            event_store=cast(EventStore, event_store),
-        )
-        scheduler.finish_startup()
-        scheduler._read_psi_sample = lambda: _psi(
+        sample = _psi(
             cpu_some10=99.0,
             runqueue_ratio=9.0,
             runqueue_read_ok=True,
             own_cpu_some10=99.0,
             own_read_ok=True,
         )
-        scheduler._dispatched = {'inflight1'}
-        scheduler.get_tasks = AsyncMock(return_value=[_heavy_task('H')])
 
-        result = await scheduler.acquire_next()
-
-        assert result is not None
-        assert result.task_id == 'H'
-        assert [e for e in event_store.events if e[0] == 'dispatch_deferred'] == []
+        await _dispatches_undeferred(sample, PsiAdmissionConfig())
 
     async def test_default_config_ignores_io_some_when_io_full_is_low(self) -> None:
         """Ruling 2026-11-26 (task 11899): io "some" is off by default."""
-        event_store = _RecordingEventStore()
-        scheduler = Scheduler(
-            OrchestratorConfig(max_per_module=1, psi_admission=PsiAdmissionConfig()),
-            event_store=cast(EventStore, event_store),
-        )
-        scheduler.finish_startup()
-        scheduler._read_psi_sample = lambda: _psi(io_some10=99.0, io_full10=1.0)
-        scheduler._dispatched = {'inflight1'}
-        scheduler.get_tasks = AsyncMock(return_value=[_heavy_task('H')])
-
-        result = await scheduler.acquire_next()
-
-        assert result is not None
-        assert result.task_id == 'H'
-        assert [e for e in event_store.events if e[0] == 'dispatch_deferred'] == []
+        await _dispatches_undeferred(_psi(io_some10=99.0, io_full10=1.0), PsiAdmissionConfig())
 
     async def test_runqueue_arm_holds_and_outranks_mem_some(self) -> None:
         """Row 5: a runqueue ratio over its threshold holds."""

@@ -616,10 +616,11 @@ class TestTrippingMetric:
         sample = _healthy_sample(io_full10=9.0)
         assert sample.tripping_metric(_saturation_cfg()) == 'io_full_avg10'
 
-    def test_io_full_outranks_io_some(self):
-        sample = _healthy_sample(io_full10=9.0, io_some10=50.0)
-        cfg = _configured_cfg(io_some_avg10=40.0)
-        assert sample.tripping_metric(cfg) == 'io_full_avg10'
+    def test_the_rank_names_every_arm(self):
+        """The walk below covers every arm only if the rank names them all."""
+        from shared.psi import ARM_FIELDS
+
+        assert set(self.D10_RANK) == ARM_FIELDS
 
     @pytest.mark.parametrize('dropped', range(len(D10_RANK)))
     def test_walks_the_whole_rank_from_the_top(self, dropped):
