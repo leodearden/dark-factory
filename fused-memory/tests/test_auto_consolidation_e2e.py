@@ -95,9 +95,11 @@ from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     AdjudicationRecord,
     ProposalOutcome,
+    ProposalRef,
     adjudicator_calibration_key,
     members_key,
     outcome_from_record,
+    refusal_streak,
 )
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
@@ -1067,4 +1069,109 @@ async def test_a11_an_other_topic_member_is_shown_excluded_and_the_drop_lands(wo
     for member in members:
         assert 'topic' not in world.fake.metadata_of(member)
     assert world.fake.metadata_of(stray)['topic'] == OTHER_TOPIC
+    assert world.queue.get_pending() == []
+
+
+async def topic_streak(world: World, topic: str) -> int:
+    return refusal_streak(
+        await world.ledger.list_by_flag_type(
+            world.project_id, RECORD_KIND_CONSOLIDATION_PROPOSAL, topic,
+        ),
+    )
+
+
+def pending_folds(world: World) -> list[tuple[str, int]]:
+    """Each pending record's id and fold count."""
+    return [(esc.id, esc.dedupe_count) for esc in world.queue.get_pending()]
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a8_mixed_category_refused_twice_then_adjudicated_once_fixed(world):
+    odd = world.fake.seed(category='preferences_and_norms')
+    members = [*world.fake.seed_many(2), odd]
+
+    await world.cycle('run-a8-1', emit=[Emission(TOPIC, members)])
+
+    first_row = await world.row(TOPIC, 'run-a8-1')
+    assert first_row.state == 'refused'
+    first = outcome(first_row)
+    assert first.reason_codes == ('mixed_category',)
+    assert first.reused_from is None
+    assert _only(world.pending(REFUSED_CATEGORY), 'refusal record').severity == 'info'
+    assert await topic_streak(world, TOPIC) == 1
+    assert world.requests() == []
+    folds = pending_folds(world)
+
+    await world.cycle('run-a8-2', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a8-2')
+    assert row.state == 'refused'
+    assert outcome(row).reused_from == ProposalRef(topic=TOPIC, run_id='run-a8-1')
+    assert pending_folds(world) == folds
+    assert await topic_streak(world, TOPIC) == 1
+    assert world.requests() == []
+
+    world.fake.metadata_of(odd)['category'] = CATEGORY
+    await world.cycle('run-a8-3', emit=[Emission(TOPIC, members)])
+
+    assert len(world.requests()) == 1
+    assert (await world.row(TOPIC, 'run-a8-3')).state == 'addressed'
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a9_a_store_with_two_canonicals_is_refused_as_inconsistent(world):
+    world.fake.seed(topic=TOPIC, canonical=True)
+    world.fake.seed(topic=TOPIC, canonical=True)
+
+    await world.cycle('run-a9', emit=[Emission(TOPIC, world.fake.seed_many(3))])
+
+    row = await world.row(TOPIC, 'run-a9')
+    assert row.state == 'refused'
+    assert outcome(row).reason_codes == ('multiple_canonicals',)
+    record = _only(world.queue.get_pending(), 'pending record')
+    assert record.severity == 'blocking'
+    assert 'store_inconsistent' in record.summary
+    canonical_counts = [
+        read for read in world.predicate_reads()
+        if read.kwargs.get('filters') == {'topic': TOPIC, 'canonical': True}
+    ]
+    assert len(canonical_counts) == 2
+    assert world.requests() == []
+    assert world.tasks.calls == []
+
+
+#: A second slug and claim for the same members, sharing no word with TOPIC or VALID_CLAIM.
+SECOND_TOPIC = 'memo-reuse-second-lesson'
+SECOND_CLAIM = 'Reconciliation re-emits an untouched group of duplicates on every pass'
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a10_an_unresolved_verdict_is_reused_under_another_topic_and_claim(world):
+    world.adjudicator = scripted_wiring(
+        verdict_reply(Decision.unresolved), config=world.fake.config.consolidation_auto,
+    )
+    members = world.fake.seed_many(3)
+
+    await world.cycle('run-a10-1', emit=[Emission(TOPIC, members)])
+
+    first = await world.row(TOPIC, 'run-a10-1')
+    assert first.state == 'unresolved'
+    assert adjudicated(outcome(first)).decision == 'unresolved'
+    assert outcome(first).reused_from is None
+
+    result = await world.cycle(
+        'run-a10-2', emit=[Emission(SECOND_TOPIC, members, claim=SECOND_CLAIM)],
+    )
+
+    assert _only(result.emissions, 'emission').get('ok') is True
+    row = await world.row(SECOND_TOPIC, 'run-a10-2')
+    assert row.state == 'unresolved'
+    original = ProposalRef(topic=TOPIC, run_id='run-a10-1')
+    assert outcome(row).reused_from == original
+    assert outcome(row).adjudication_reused_from == original
+    assert len(world.requests()) == 1
+    assert result.report.stats['auto_consolidation_memo_hits'] == 1
     assert world.queue.get_pending() == []
