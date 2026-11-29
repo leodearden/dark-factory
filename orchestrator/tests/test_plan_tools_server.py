@@ -469,7 +469,7 @@ _GIT_ARTIFACTS_SEED = RepoSeed(
 def git_artifacts(tmp_path):
     """TaskArtifacts pointing at a REAL git worktree (task 3651).
 
-    Mirrors ``test_reconcile_done_step_commits.py::_init_repo`` — including the
+    Mirrors ``test_reconcile_done_step_commits.py::_TASK_IGNORING_LIB_SEED`` — including the
     ``.gitignore`` = ``.task/`` line, without which ``git add -A`` would stage
     the artifacts dir into the test's commits. Needed because
     ``_mark_step_done``'s reachability guard shells out to real git; the plain
