@@ -266,7 +266,11 @@ exists, so this command was not run"), even one that opens with an absolute
 `cd`. Neither `cd ..` from a subdirectory of the removed tree nor the anchor
 above gets you out of a scratch worktree: both leave the shell inside it. Do the
 entered work in a subshell, `( cd "$D" && ... )`, or pass the directory
-instead (`git -C`, `uv run --directory`). The full rule's single home is
+instead (`git -C`, `uv run --directory`). Another process can strand the
+shell the same way: a `.worktrees/<id>` task worktree is removed when its task
+merges or is cleaned up, and another session can `git worktree remove` a
+scratch tree. So inspect a checkout you do not own through `git -C` or
+absolute paths rather than `cd`-ing into it. The full rule's single home is
 `orchestrator/src/orchestrator/agents/bash_cwd_guidance.py::DELETED_CWD_GUIDANCE`.
 
 ## Memory Usage
