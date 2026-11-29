@@ -53,7 +53,6 @@ _NOT_YET_MIGRATED = frozenset({
     'test_verify_events_units.py',  # debt: task 11025
     'test_verify_scope_inversion_boundary.py',
     'test_workflow.py',
-    'test_workflow_truthful_commit_stamp.py',
 })
 
 
