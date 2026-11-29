@@ -34,6 +34,7 @@ from escalation.models import (
     IndexHealthState,
     LateResolution,
     ParkStopTripFacts,
+    RetryCapTripFacts,
     ReviewDueState,
     TrainState,
     max_severity,
@@ -741,6 +742,58 @@ class TestEscalationTripFactsFields:
 
         assert restored.ewa_rate_trip is None
         assert restored.park_stop_trip is None
+
+
+_RETRY_CAP_TRIP: RetryCapTripFacts = {
+    'requeue_cause': 'warm_lane_steal_failed',
+    'cap': 3,
+    'requeue_count': 3,
+}
+
+
+class TestRetryCapTripFactsField:
+    """A retry_cap_exhausted escalation carries the cap trip's facts as fields.
+
+    INV-2: the requeue cause that tripped the cap is a structured value, so the
+    EWA storm annotation never scrapes the summary prose for it.
+    """
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-t1-0001',
+            'task_id': 't1',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'retry_cap_exhausted',
+            'summary': 'retry cap exhausted',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_defaults_to_none_and_serialises_as_none(self):
+        esc = self._make_base_esc()
+
+        assert esc.retry_cap_trip is None
+        assert esc.to_dict()['retry_cap_trip'] is None
+
+    def test_round_trips_with_field_types(self):
+        esc = self._make_base_esc(retry_cap_trip=_RETRY_CAP_TRIP)
+
+        restored = Escalation.from_json(esc.to_json())
+
+        assert restored.retry_cap_trip == _RETRY_CAP_TRIP
+        assert restored.retry_cap_trip is not None
+        assert type(restored.retry_cap_trip['cap']) is int
+        assert type(restored.retry_cap_trip['requeue_count']) is int
+        assert type(restored.retry_cap_trip['requeue_cause']) is str
+
+    def test_legacy_json_without_the_key_reads_none(self):
+        legacy = self._make_base_esc().to_dict()
+        del legacy['retry_cap_trip']
+
+        restored = Escalation.from_json(json.dumps(legacy))
+
+        assert restored.retry_cap_trip is None
 
 
 _CANCEL_PARENT = 5869
