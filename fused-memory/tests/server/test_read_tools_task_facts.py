@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,12 +12,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from _fm_helpers import _make_rate_limit_error
-from _out_of_band_task_writes import write_task_out_of_band
+from _task_facts_store import TaskFactsStore, open_task_facts_store
 from mcp.server.fastmcp import FastMCP
 
 from fused_memory.backends.graphiti_client import NodeNotFoundError
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
@@ -29,43 +25,16 @@ PROJECT = 'dark_factory'
 NO_STORE = {'unavailable': 'no task store configured'}
 
 
-@dataclass
-class Store:
-    backend: SqliteTaskBackend
-    root: str
-
-    @property
-    def known_projects(self) -> dict[str, str]:
-        return {PROJECT: self.root}
-
-    def interceptor(self) -> AsyncMock:
-        interceptor = AsyncMock()
-        interceptor.get_task_facts = self.backend.get_task_facts
-        return interceptor
-
-    def server(self, service: Any) -> FastMCP:
-        return create_mcp_server(
-            service, task_interceptor=self.interceptor(), known_projects=self.known_projects,
-        )
-
-    async def add(self, title: str) -> str:
-        return (await self.backend.add_task(project_root=self.root, title=title))['id']
-
-    def merge(self, task_id: str, commit: str) -> None:
-        write_task_out_of_band(
-            self.root, task_id, status='done',
-            metadata=json.dumps({'done_provenance': {'kind': 'merged', 'commit': commit}}),
-        )
-
-
 @pytest_asyncio.fixture
-async def store(tmp_path: Path) -> AsyncIterator[Store]:
-    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
-    await backend.start()
-    try:
-        yield Store(backend, str(tmp_path / 'proj'))
-    finally:
-        await backend.close()
+async def store(tmp_path: Path) -> AsyncIterator[TaskFactsStore]:
+    async with open_task_facts_store(tmp_path, PROJECT) as opened:
+        yield opened
+
+
+def _served(store: TaskFactsStore, service: Any) -> FastMCP:
+    interceptor = AsyncMock()
+    interceptor.get_task_facts = store.backend.get_task_facts
+    return create_mcp_server(service, task_interceptor=interceptor, known_projects=store.known_projects)
 
 
 def _search_service(results: SearchResults) -> AsyncMock:
@@ -87,7 +56,7 @@ def _without_read_at(field: dict[str, Any]) -> dict[str, Any]:
 
 class TestSearch:
     @pytest.mark.asyncio
-    async def test_b1_a_mentioned_task_carries_its_live_status_and_the_result_is_untouched(self, store: Store):
+    async def test_b1_a_mentioned_task_carries_its_live_status_and_the_result_is_untouched(self, store: TaskFactsStore):
         task_id = await store.add('Ship the fix')
         store.merge(task_id, 'abc123def')
         text = f'Task {task_id} remains pending'
@@ -95,7 +64,7 @@ class TestSearch:
             MemoryResult(id='m1', content=text, source_store=SourceStore.mem0, metadata={'x_marker': 'v'}),
         ]))
 
-        reply = await _search(store.server(service))
+        reply = await _search(_served(store, service))
 
         assert reply['task_facts']['tasks'] == [{
             'ref': f'{PROJECT}:{task_id}', 'binding': 'mentioned', 'result_ids': ['m1'],
@@ -116,25 +85,25 @@ class TestSearch:
         assert reply['task_facts'] == NO_STORE
 
     @pytest.mark.asyncio
-    async def test_no_results_give_an_empty_task_list(self, store: Store):
-        reply = await _search(store.server(_search_service(SearchResults([]))))
+    async def test_no_results_give_an_empty_task_list(self, store: TaskFactsStore):
+        reply = await _search(_served(store, _search_service(SearchResults([]))))
 
         assert _without_read_at(reply['task_facts']) == {
             'tasks': [], 'ambiguous': [], 'omitted_tasks': 0, 'results_not_scanned': 0,
         }
 
     @pytest.mark.asyncio
-    async def test_a_degraded_search_still_carries_task_facts(self, store: Store):
+    async def test_a_degraded_search_still_carries_task_facts(self, store: TaskFactsStore):
         service = _search_service(SearchResults([], degraded=True, failed_stores=['mem0']))
 
-        reply = await _search(store.server(service))
+        reply = await _search(_served(store, service))
 
         assert reply['degraded'] is True
         assert reply['task_facts']['tasks'] == []
 
     @pytest.mark.asyncio
-    async def test_a_validation_error_carries_no_task_facts(self, store: Store):
-        reply = await _search(store.server(_search_service(SearchResults([]))), limit=0)
+    async def test_a_validation_error_carries_no_task_facts(self, store: TaskFactsStore):
+        reply = await _search(_served(store, _search_service(SearchResults([]))), limit=0)
 
         assert reply['error_type'] == 'ValidationError'
         assert 'task_facts' not in reply
@@ -161,7 +130,7 @@ async def _get_entity_by_uuid(server: FastMCP, entity_uuid: str) -> dict[str, An
 class TestGetEntity:
     @pytest.mark.asyncio
     async def test_the_node_is_structural_and_an_edge_mention_is_mentioned(
-        self, store: Store, graph_service: MemoryService,
+        self, store: TaskFactsStore, graph_service: MemoryService,
     ):
         node_task = await store.add('Wire the reply')
         edge_task = await store.add('Land the store read')
@@ -174,7 +143,7 @@ class TestGetEntity:
         graph_service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[node])
         graph_service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[edge])
 
-        reply = await _get_entity(store.server(graph_service), f'Task {node_task}')
+        reply = await _get_entity(_served(store, graph_service), f'Task {node_task}')
 
         first, second = reply['task_facts']['tasks']
         assert (first['ref'], first['binding'], first['status']) == (
@@ -188,11 +157,11 @@ class TestGetEntity:
         assert [(e['uuid'], e['fact']) for e in reply['edges']] == [('e1', edge['fact'])]
 
     @pytest.mark.asyncio
-    async def test_a_degraded_lookup_still_carries_task_facts(self, store: Store, graph_service: MemoryService):
+    async def test_a_degraded_lookup_still_carries_task_facts(self, store: TaskFactsStore, graph_service: MemoryService):
         graph_service.graphiti.search_nodes = AsyncMock(return_value=[])
         graph_service.graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
 
-        reply = await _get_entity(store.server(graph_service), 'X')
+        reply = await _get_entity(_served(store, graph_service), 'X')
 
         assert reply['degraded'] is True
         assert reply['task_facts']['tasks'] == []
@@ -210,14 +179,14 @@ class TestGetEntity:
 
 class TestGetEntityByUuid:
     @pytest.mark.asyncio
-    async def test_the_node_is_structural_with_its_live_status(self, store: Store):
+    async def test_the_node_is_structural_with_its_live_status(self, store: TaskFactsStore):
         task_id = await store.add('Wire the reply')
         store.merge(task_id, 'abc123def')
         node = {'uuid': 'n1', 'name': f'Task {task_id}', 'summary': 's'}
         service = MagicMock()
         service.get_entity_by_uuid = AsyncMock(return_value=dict(node))
 
-        reply = await _get_entity_by_uuid(store.server(service), 'n1')
+        reply = await _get_entity_by_uuid(_served(store, service), 'n1')
 
         assert reply['task_facts']['tasks'] == [{
             'ref': f'{PROJECT}:{task_id}', 'binding': 'structural', 'result_ids': ['n1'],
@@ -227,11 +196,11 @@ class TestGetEntityByUuid:
         assert {key: reply[key] for key in node} == node
 
     @pytest.mark.asyncio
-    async def test_a_missing_node_carries_no_task_facts(self, store: Store):
+    async def test_a_missing_node_carries_no_task_facts(self, store: TaskFactsStore):
         service = MagicMock()
         service.get_entity_by_uuid = AsyncMock(side_effect=NodeNotFoundError('Entity node not found: n1'))
 
-        reply = await _get_entity_by_uuid(store.server(service), 'n1')
+        reply = await _get_entity_by_uuid(_served(store, service), 'n1')
 
         assert reply['error_type'] == 'NodeNotFoundError'
         assert 'task_facts' not in reply
@@ -251,14 +220,14 @@ async def _get_episodes(server: FastMCP) -> dict[str, Any]:
 class TestGetEpisodes:
     @pytest.mark.asyncio
     async def test_a_task_an_episode_mentions_carries_its_live_status(
-        self, store: Store, graph_service: MemoryService,
+        self, store: TaskFactsStore, graph_service: MemoryService,
     ):
         task_id = await store.add('Land the store read')
         store.merge(task_id, 'abc123def')
         text = f'Merged after task {task_id} landed'
         graph_service.graphiti.retrieve_episodes = AsyncMock(return_value=[_episode(text)])
 
-        reply = await _get_episodes(store.server(graph_service))
+        reply = await _get_episodes(_served(store, graph_service))
 
         [entry] = reply['task_facts']['tasks']
         assert (entry['ref'], entry['binding'], entry['result_ids'], entry['status']) == (
@@ -277,11 +246,11 @@ class TestGetEpisodes:
 
     @pytest.mark.asyncio
     async def test_an_episode_without_content_does_not_break_the_reply(
-        self, store: Store, graph_service: MemoryService,
+        self, store: TaskFactsStore, graph_service: MemoryService,
     ):
         graph_service.graphiti.retrieve_episodes = AsyncMock(return_value=[_episode(None)])
 
-        reply = await _get_episodes(store.server(graph_service))
+        reply = await _get_episodes(_served(store, graph_service))
 
         assert reply['task_facts']['tasks'] == []
         assert reply['episodes'][0]['content'] is None
