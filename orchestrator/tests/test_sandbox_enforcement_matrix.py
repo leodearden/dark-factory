@@ -1,8 +1,9 @@
 """Real-kernel Landlock enforcement-matrix suite (test_sandbox_enforcement_matrix).
 
-Pins the 23 rows of ``plans/os-sandbox-worktree-containment-prd.md``'s
+Pins the 26 rows of ``plans/os-sandbox-worktree-containment-prd.md``'s
 §Enforcement matrix (task alpha4; D9; INV-1 machine-pin of the §Write-set
-contract; rows 15-23 are task 4627's docs-only main grant) against the REAL
+contract; rows 15-23 are task 4627's docs-only main grant; rows 24-26 are
+task 12150's markup-guard journal grant) against the REAL
 production chain: ``compute_write_set()`` ->
 ``build_landlock_command()`` -> ``landlock_exec.py``, driven on a real
 landlock-capable kernel (skip-gated elsewhere).
@@ -44,7 +45,7 @@ from pathlib import Path
 import pytest
 from _markup_helpers import INVOKE_CLOSER, closer, param_opener
 from _markup_journal_reader import journal_lines
-from shared.project_layout import escalation_queue_dir
+from shared.project_layout import escalation_queue_dir, markup_guard_journal_dir
 
 from orchestrator.agents.landlock import (
     _reset_probe as _landlock_reset_probe,
@@ -176,11 +177,10 @@ def _git(args: list[str], cwd: Path) -> str:
 
 #: A sandboxed agent's plan-tools session, in one child process: the server
 #: production launches (argv[2:]), driven by an in-process client, sent one
-#: record_step_deviation whose ``observed`` (argv[1]) leaked its siblings.
-#: Prints the refusal's error_type.
+#: record_step_deviation whose ``observed`` (argv[1]) carries a leak.
+#: Prints the refusal payload's JSON.
 _PLAN_TOOLS_LEAK_CHILD = '''
 import asyncio
-import json
 import sys
 
 from fastmcp import Client
@@ -197,7 +197,7 @@ async def main():
             {'step_id': 'step-1', 'kind': 'other', 'observed': observed},
             raise_on_error=False,
         )
-    print(json.loads(result.content[0].text)['error_type'])
+    print(result.content[0].text)
 
 
 asyncio.run(main())
@@ -210,6 +210,15 @@ _LEAKED_OBSERVED = (
     + closer('observed') + '\n'
     + param_opener('expected') + 'The step named the scanner module.' + closer('parameter') + '\n'
     + param_opener('action_taken') + 'Edited the census rows.' + closer('parameter') + '\n'
+    + INVOKE_CLOSER
+)
+
+#: ``observed`` closed by its own tag, then swallowing a parameter
+#: record_step_deviation does not declare, so no repair can recover it.
+_UNREPAIRABLE_OBSERVED = (
+    'The census rows live in tests/census, not in the scanner.'
+    + closer('observed') + '\n'
+    + param_opener('severity') + 'high' + closer('parameter') + '\n'
     + INVOKE_CLOSER
 )
 
@@ -296,6 +305,31 @@ def _assert_denied(result: subprocess.CompletedProcess, *, side_effect_verified:
         f'expected a permission-error-class signal in stderr or a '
         f'caller-verified side effect; stderr={result.stderr!r}'
     )
+
+
+def _run_sandboxed_plan_tools_leak(
+    scaffold: _Scaffold, observed: str,
+) -> tuple[dict, subprocess.CompletedProcess]:
+    """Send one leaked record_step_deviation through the plan-tools server
+    production launches for an implementer, inside the sandbox, and return
+    the refusal payload with the run. A plan-tools stdio server is a child of
+    the sandboxed CLI, so it inherits the ruleset."""
+    launch = plan_tools_mcp_server(
+        Path(__file__).resolve().parents[1], scaffold.worktree,
+        python_executable=sys.executable, meta_root=scaffold.task_meta,
+        task_root=scaffold.task_root, granted_tools=('record_step_deviation',),
+        caller_role='implementer',
+    )
+    server_args = launch['args'][launch['args'].index('orchestrator.mcp.plan_tools') + 1:]
+    result = _run_sandboxed(
+        scaffold, [sys.executable, '-c', _PLAN_TOOLS_LEAK_CHILD, observed, *server_args],
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout), result
+
+
+def _journal_identity(line: dict) -> dict:
+    return {key: line.get(key) for key in ('fact', 'tool', 'param', 'outcome')}
 
 
 @pytest.fixture
@@ -666,41 +700,31 @@ class TestSandboxEnforcementMatrix:
         assert result.returncode == 0, result.stderr
         assert target.read_text() == 'X'
 
-    # -- Group 6: main-checkout data/ (task 12150) -------------------------
+    # -- Group 6: main-checkout data/ (rows 24/25/26, task 12150) ----------
 
-    def test_plan_tools_markup_fact_reaches_the_main_checkout_journal(
+    def test_row24_plan_tools_markup_fact_reaches_the_main_checkout_journal(
         self, landlock_matrix_scaffold,
     ):
-        # The defect's reproducing row. A plan-tools stdio server is a child of
-        # the sandboxed CLI, so it inherits the ruleset, and its markup fact
-        # journal lives under the MAIN checkout's data/.
+        # The defect's reproducing row: the markup fact journal lives under
+        # the MAIN checkout's data/, which granted nothing before task 12150.
         scaffold = landlock_matrix_scaffold
-        launch = plan_tools_mcp_server(
-            Path(__file__).resolve().parents[1], scaffold.worktree,
-            python_executable=sys.executable, meta_root=scaffold.task_meta,
-            task_root=scaffold.task_root, granted_tools=('record_step_deviation',),
-            caller_role='implementer',
-        )
-        server_args = launch['args'][launch['args'].index('orchestrator.mcp.plan_tools') + 1:]
-        result = _run_sandboxed(
-            scaffold,
-            [sys.executable, '-c', _PLAN_TOOLS_LEAK_CHILD, _LEAKED_OBSERVED, *server_args],
-        )
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == 'mcp_markup_detected', result.stdout
+        # A fresh host, as in row 08b: _run_sandboxed must pre-create it.
+        assert not markup_guard_journal_dir(scaffold.main).exists()
 
+        payload, result = _run_sandboxed_plan_tools_leak(scaffold, _LEAKED_OBSERVED)
+
+        assert payload['error_type'] == 'mcp_markup_detected', payload
         journal = markup_journal.journal_path(scaffold.main, 'plan-tools')
         assert journal.exists(), f'nothing journalled at {journal}; stderr={result.stderr!r}'
         lines = journal_lines(scaffold.main, 'plan-tools')
-        assert len(lines) == 1, lines
-        assert {key: lines[0].get(key) for key in ('fact', 'tool', 'param', 'outcome')} == {
+        assert [_journal_identity(line) for line in lines] == [{
             'fact': 'markup_detected',
             'tool': 'record_step_deviation',
             'param': 'observed',
             'outcome': 'rejected',
-        }
+        }]
 
-    def test_main_checkout_escalation_queue_stays_denied(self, landlock_matrix_scaffold):
+    def test_row25_main_checkout_escalation_queue_denied(self, landlock_matrix_scaffold):
         # A control: it passes before and after task 12150's journal grant,
         # pinning that the grant is the journal directory only. The queue is
         # the escalation control plane, written only through its server.
@@ -711,6 +735,37 @@ class TestSandboxEnforcementMatrix:
         result = _run_sandboxed(scaffold, ['/bin/sh', '-c', f'printf X > {target}'])
         assert not target.exists()
         _assert_denied(result, side_effect_verified=True)
+
+    def test_row26_unrepairable_leak_journals_the_lost_residue(
+        self, landlock_matrix_scaffold,
+    ):
+        # The residue escalation cannot be filed from inside the sandbox,
+        # because data/escalations is not granted (row 25). The loss is
+        # journalled beside the fact instead of vanishing.
+        scaffold = landlock_matrix_scaffold
+        assert not markup_guard_journal_dir(scaffold.main).exists()
+
+        payload, result = _run_sandboxed_plan_tools_leak(scaffold, _UNREPAIRABLE_OBSERVED)
+
+        assert payload['error_type'] == 'mcp_markup_unrepairable', payload
+        assert payload['escalation_id'] is None, payload
+        lines = journal_lines(scaffold.main, 'plan-tools')
+        assert [_journal_identity(line) for line in lines] == [
+            {
+                'fact': 'markup_detected',
+                'tool': 'record_step_deviation',
+                'param': 'observed',
+                'outcome': 'unrepairable',
+            },
+            {
+                'fact': 'markup_record_lost',
+                'tool': 'record_step_deviation',
+                'param': 'observed',
+                'outcome': 'lost',
+            },
+        ], f'stderr={result.stderr!r}'
+        assert lines[1]['cause'] == 'queue_unopened', lines[1]
+        assert not escalation_queue_dir(scaffold.main).exists()
 
 
 _DOCS_DECLARED = ['docs/existing.md', 'docs/prds/new.md', 'CLAUDE.md']
