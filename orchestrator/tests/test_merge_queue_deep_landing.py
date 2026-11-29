@@ -2409,22 +2409,18 @@ def _spy_release_or_cleanup(
     return calls
 
 
-def _spy_refresh_warm_base(git_ops: GitOps, monkeypatch) -> list:
-    """Record ``refresh_warm_base`` calls; STUBBED, not passthrough.
+def _spy_promote_warm_base_if_due(git_ops: GitOps, monkeypatch) -> list[tuple[Path, str | None]]:
+    """Record ``promote_warm_base_if_due`` offers; STUBBED, not passthrough.
 
-    The real implementation shells out to ``scripts/refresh-warm-base.sh`` in
-    the ``_merge-verify`` lane, which the fixture repo does not carry.  What is
-    under test is whether the D10 promote-provenance gate
-    (``merge_wt.name == PERSISTENT_MERGE_WORKTREE_NAME``) MATCHES for an
-    adopted head at all — not what the script does once it fires.
+    What is under test is which lane and which build a landing offers, not
+    what the promote does with them.
     """
-    calls: list = []
+    calls: list[tuple[Path, str | None]] = []
 
-    async def _recording(landed_commit=None):
-        calls.append(landed_commit)
-        return True
+    async def _recording(lane, built_commit):
+        calls.append((lane, built_commit))
 
-    monkeypatch.setattr(git_ops, 'refresh_warm_base', _recording)
+    monkeypatch.setattr(git_ops, 'promote_warm_base_if_due', _recording)
     return calls
 
 
@@ -2579,30 +2575,23 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
             'loop would raise WorktreeMissing instead of rebasing'
         )
 
-    async def test_the_warm_base_refresh_fires_for_an_adopted_head(
+    async def test_an_adopted_head_offers_no_build_for_promotion(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
     ) -> None:
-        """D10 promote-provenance is gated on the lane NAME, so it must match.
-
-        The gate is ``merge_wt.name == PERSISTENT_MERGE_WORKTREE_NAME``.  Fed
-        the pre-verify ``_merge-<uuid>`` it can never match, so the rolling warm
-        base silently stops advancing after every adopted-head landing — a
-        fail-quiet degradation of the warm-verify provenance chain, invisible
-        because ``refresh_warm_base`` is best-effort and never raises.
+        """An adopted head's own verify never passed, so its lane may hold a
+        partial build: it offers the post-verify lane with no build (task 6696
+        ruling 1 condition (1)), never the pre-verify ``_merge-<uuid>``.
         """
         s = await _adopted_warm_head_scene(
             git_repo, tmp_path, monkeypatch, db_name='delta-warm-refresh.db',
         )
-        refreshed = _spy_refresh_warm_base(s['git_ops'], monkeypatch)
+        offers = _spy_promote_warm_base_if_due(s['git_ops'], monkeypatch)
         await _adopt_and_land(s)
 
         assert s['post_verify_wt'].name == PERSISTENT_MERGE_WORKTREE_NAME, (
             'staging check: this scene really is on the serial warm lane'
         )
-        assert len(refreshed) == 1, (
-            'refresh_warm_base must fire for an adopted head exactly as it '
-            f'does for an ordinary warm-verified land; got {refreshed}'
-        )
+        assert offers == [(s['post_verify_wt'], None)]
 
     async def test_the_release_router_gets_the_warm_lane_not_the_corpse(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
