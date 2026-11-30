@@ -70,6 +70,7 @@ from orchestrator.main_health_fix_owner import (
     build_main_fix_task_arguments,
     ensure_main_fix_owner,
 )
+from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_lane.chain_policy import (
     ChainPolicyState,
     choose_depth,
@@ -4809,6 +4810,7 @@ class SpeculativeMergeWorker:
         self._usage_gate = usage_gate
         self._cost_store = cost_store
         self._background_tasks: set[asyncio.Task] = set()
+        self._main_probe_turns = MainProbeTurns()
         self._dry_run_handles = DryRunInvestigationHandles(
             scheduler=scheduler, mcp=mcp, usage_gate=usage_gate,
             cost_store=cost_store, background_tasks=self._background_tasks,
@@ -6199,6 +6201,7 @@ class SpeculativeMergeWorker:
                 main_health_probe=lambda: MainHealthProbeHandles(
                     background_tasks=self._background_tasks,
                     auto_heal=self._auto_heal_main_health_deferred,
+                    probe_turns=self._main_probe_turns,
                 ),
             ),
             custody=DispatchCustody(
