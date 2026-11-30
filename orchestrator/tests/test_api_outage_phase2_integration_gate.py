@@ -9,9 +9,12 @@ row 6 rests on, and prefixes its messages with it so a failure names what broke.
 
 from __future__ import annotations
 
+from collections import defaultdict
+
 import pytest
 from _api_outage_phase2_harness import Phase2Ledger, run_phase2_outage
 from _api_outage_sim import incident_529_result
+from escalation.models import Escalation
 from shared.cli_invoke import AgentFailureKind, classify_agent_failure
 
 from orchestrator.agents.roles import reviewers_for
@@ -33,6 +36,8 @@ async def test_phase2_outage_rows_6_to_8_and_14_hold_in_one_harness_run(tmp_path
     _assert_row_7(ledger)
     _assert_row_8(ledger)
     _assert_row_14(ledger)
+    _assert_row_6(ledger)
+    _assert_end_of_run(ledger)
 
 
 def _assert_premises(ledger: Phase2Ledger) -> None:
@@ -200,4 +205,96 @@ def _assert_row_14(ledger: Phase2Ledger) -> None:
     assert report.steward_invocations == 0, f'{where}: steward_invocations {report.steward_invocations}'
     assert ledger.steward_factory_calls[tid] == 0, (
         f'{where}: the steward factory was called {ledger.steward_factory_calls[tid]} times'
+    )
+
+
+def _assert_row_6(ledger: Phase2Ledger) -> None:
+    cap = ledger.config.transient_requeue_cap
+    trip_causes = {
+        ledger.cast.planning: RequeueCause.PROVIDER_SERVER_ERROR,
+        ledger.cast.simple: RequeueCause.PROVIDER_SERVER_ERROR,
+        ledger.cast.review: RequeueCause.REVIEWER_TRANSIENT,
+        ledger.cast.debugfix: RequeueCause.PROVIDER_SERVER_ERROR,
+    }
+    assert set(trip_causes) == set(ledger.cast.provider_down), 'row 6: a provider-down member has no expected cause'
+    for tid, cause in trip_causes.items():
+        dispatches = ledger.dispatches_of(tid)
+        assert len(dispatches) == cap, (
+            f'row 6: task {tid} was dispatched {len(dispatches)} times, expected the transient cap {cap}'
+        )
+        for n, record in enumerate(dispatches[:-1], start=1):
+            where = f'row 6: task {tid} dispatch {n}'
+            assert record.report.outcome == WorkflowOutcome.REQUEUED, (
+                f'{where}: outcome {record.report.outcome!r}'
+            )
+            assert record.transient_requeue_count == n, (
+                f'{where}: transient_requeue_count {record.transient_requeue_count}'
+            )
+            cooldown = record.cooldown
+            assert cooldown is not None, f'{where}: no cooldown armed'
+            assert cooldown.transient is True, f'{where}: cooldown not marked transient'
+            assert cooldown.transient_count == n, f'{where}: transient_count {cooldown.transient_count}'
+            assert 'blocked' not in record.status_writes, f'{where}: written blocked: {record.status_writes}'
+            assert record.escalations == (), f'{where}: escalations filed: {record.escalations}'
+
+        last = dispatches[-1]
+        where = f'row 6: task {tid} dispatch {cap}'
+        assert last.status_writes[-1:] == ('blocked',), f'{where}: status writes {last.status_writes}'
+        assert ledger.status_writes[tid][-1] == 'blocked', f'{where}: last write {ledger.status_writes[tid]}'
+        assert ledger.final_status[tid] == 'blocked', f'{where}: final status {ledger.final_status[tid]!r}'
+        assert len(last.escalations) == 1, f'{where}: escalations {last.escalations}'
+        _assert_cap_escalation(last.escalations[0], cause=cause, cap=cap, where=where)
+        assert ledger.escalations_by_task[tid] == last.escalations, (
+            f'{where}: escalations filed after the cap tripped: {ledger.escalations_by_task[tid]}'
+        )
+        assert last.transient_requeue_count == 0, (
+            f'{where}: transient_requeue_count {last.transient_requeue_count} survived the cap trip'
+        )
+        assert ledger.steward_factory_calls[tid] == 0, (
+            f'row 6: task {tid}: the steward factory was called {ledger.steward_factory_calls[tid]} times'
+        )
+
+
+def _assert_cap_escalation(esc: Escalation, *, cause: RequeueCause, cap: int, where: str) -> None:
+    assert esc.category == 'retry_cap_exhausted', f'{where}: category {esc.category!r}'
+    assert esc.level == 1, f'{where}: level {esc.level}'
+    assert f'HTTP 529 x{cap}' in esc.summary, f'{where}: summary does not name the outage: {esc.summary!r}'
+    assert f'0 genuine/{cap} transient, cap={cap}' in esc.summary, (
+        f'{where}: summary does not name n_transient: {esc.summary!r}'
+    )
+    trip = esc.retry_cap_trip
+    assert trip is not None, f'{where}: no retry_cap_trip facts'
+    assert trip['requeue_cause'] == cause.value, f'{where}: retry_cap_trip {trip}'
+    assert trip['requeue_count'] == cap, f'{where}: retry_cap_trip {trip}'
+    assert trip['cap'] == cap, f'{where}: retry_cap_trip {trip}'
+    assert 'Last provider error:' in esc.detail, f'{where}: detail {esc.detail!r}'
+    assert 'overloaded_error' in esc.detail, f'{where}: detail does not carry the provider error: {esc.detail!r}'
+
+
+def _assert_end_of_run(ledger: Phase2Ledger) -> None:
+    end = ledger.end_of_run
+    pending: defaultdict[str, list[Escalation]] = defaultdict(list)
+    for esc in end.pending_escalations:
+        pending[esc.task_id].append(esc)
+    strays = sorted(set(pending) - set(ledger.cast.all_ids))
+    assert not strays, (
+        f'end of run: escalations pending for keys outside the cast {strays}: '
+        f'{[e for key in strays for e in pending[key]]}'
+    )
+    for tid in ledger.cast.provider_down:
+        shapes = [(e.category, e.level) for e in pending[tid]]
+        assert shapes == [('retry_cap_exhausted', 1)], f'end of run: task {tid} pending escalations {shapes}'
+    control = ledger.cast.control
+    control_ids = {e.id for e in pending[control]}
+    filed_ids = {e.id for e in ledger.escalations_by_task[control]}
+    assert control_ids == filed_ids, (
+        f'end of run: control {control} pending {sorted(control_ids)}, filed {sorted(filed_ids)}'
+    )
+    assert 0 in {e.level for e in pending[control]}, f'end of run: control {control} has no pending L0'
+    assert 'retry_cap_exhausted' not in {e.category for e in pending[control]}, (
+        f'end of run: control {control} hit the retry cap'
+    )
+    assert end.paused is False, 'end of run: scheduler paused'
+    assert end.parked_live_count < ledger.config.park_stop_parked_threshold, (
+        f'end of run: parked_live_count {end.parked_live_count} reached the park-stop threshold'
     )
