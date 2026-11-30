@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.scheduler_priority_lookup import (
     PAUSED_PIN_REFRESH_SECS,
     LookupPins,
+    automatic_pins,
     combine_priority,
     last_written_tiers,
     pin_orders,
@@ -23,10 +25,19 @@ def _no_store() -> OverrideStore | None:
     return None
 
 
-def _row(*, pinned: bool, pin_order: int | None = None) -> OverrideRow:
+def _row(
+    *, pinned: bool, pin_order: int | None = None, source: OverrideSource = OverrideSource.OPERATOR,
+) -> OverrideRow:
     return OverrideRow(
         boost_tier=None, pinned=pinned, pin_order=pin_order, reserve_now=False,
-        ttl_until=None, source=OverrideSource.OPERATOR,
+        ttl_until=None, source=source,
+    )
+
+
+def _operator_and_watchdog_pins(store: OverrideStore, project_root: str) -> None:
+    store.set_override(project_root, 'P', pinned=True)
+    store.create_watchdog_pin(
+        project_root, 'W', ttl_until=datetime.now(UTC) + timedelta(days=1),
     )
 
 
@@ -97,8 +108,35 @@ class TestPinOrders:
         assert pin_orders(rows) == {'P': 3, 'Q': 0}
 
 
+class TestAutomaticPins:
+
+    def test_only_pinned_rows_an_automatic_owner_holds_are_automatic(self) -> None:
+        rows = {
+            'P': _row(pinned=True, pin_order=1),
+            'W': _row(pinned=True, pin_order=2, source=OverrideSource.STARVATION_WATCHDOG),
+            'M': _row(pinned=True, pin_order=0, source=OverrideSource.MAIN_HEALTH_FIX),
+            'U': _row(pinned=False, source=OverrideSource.MAIN_HEALTH_FIX),
+            'B': _row(pinned=False),
+        }
+
+        assert automatic_pins(rows) == frozenset({'W', 'M'})
+
+
 class TestCombinePriority:
     """The one function that combines a base tier with pins."""
+
+    def test_an_automatically_pinned_task_says_so(self) -> None:
+        assert combine_priority('W', 'low', {'W': 3}, automatic={'W'}) == TaskPriority(
+            tier=PINNED, pinned=True, base_tier='low', pin_order=3, automatic_pin=True,
+        )
+
+    def test_an_operator_pin_is_not_automatic(self) -> None:
+        assert combine_priority('P', 'low', {'P': 3, 'W': 1}, automatic={'W'}) == TaskPriority(
+            tier=PINNED, pinned=True, base_tier='low', pin_order=3, automatic_pin=False,
+        )
+
+    def test_an_unpinned_task_is_never_automatically_pinned(self) -> None:
+        assert combine_priority('W', 'low', {}, automatic={'W'}).automatic_pin is False
 
     def test_a_task_with_a_pin_reads_pinned_with_its_order(self) -> None:
         assert combine_priority('P', 'low', {'P': 3}) == TaskPriority(
@@ -118,11 +156,17 @@ class TestCombinePriority:
     def test_lookup_pins_answers_as_combine_priority_over_its_pin_map(self, tmp_path: Path) -> None:
         store = OverrideStore(tmp_path / 'overrides.db')
         pins = LookupPins(lambda: store, str(tmp_path), clock=lambda: 0.0)
-        rows = {'P': _row(pinned=True, pin_order=2), 'U': _row(pinned=False)}
+        rows = {
+            'P': _row(pinned=True, pin_order=2),
+            'W': _row(pinned=True, pin_order=3, source=OverrideSource.STARVATION_WATCHDOG),
+            'U': _row(pinned=False),
+        }
         pins.adopt(rows)
 
-        for task_id, base in (('P', 'low'), ('U', 'high'), ('X', None)):
-            assert pins.priority(task_id, base) == combine_priority(task_id, base, pin_orders(rows))
+        for task_id, base in (('P', 'low'), ('W', 'low'), ('U', 'high'), ('X', None)):
+            assert pins.priority(task_id, base) == combine_priority(
+                task_id, base, pin_orders(rows), automatic=automatic_pins(rows),
+            )
 
 
 class TestLookupPins:
@@ -191,3 +235,38 @@ class TestLookupPins:
         now[0] = PAUSED_PIN_REFRESH_SECS
         await pins.refresh_if_due()
         assert (store.reads, pins.priority('P', 'low').pinned) == (2, True)
+
+    def test_a_watchdog_pin_read_at_construction_is_automatic(self, tmp_path: Path) -> None:
+        store = OverrideStore(tmp_path / 'overrides.db')
+        _operator_and_watchdog_pins(store, str(tmp_path))
+
+        pins = LookupPins(lambda: store, str(tmp_path), clock=lambda: 0.0)
+
+        assert (pins.priority('P', 'low').automatic_pin, pins.priority('W', 'low').automatic_pin) == (
+            False, True,
+        )
+
+    def test_an_adopted_watchdog_pin_is_automatic(self, tmp_path: Path) -> None:
+        store = OverrideStore(tmp_path / 'overrides.db')
+        pins = LookupPins(lambda: store, str(tmp_path), clock=lambda: 0.0)
+        _operator_and_watchdog_pins(store, str(tmp_path))
+
+        pins.adopt(store.get_overrides(str(tmp_path)))
+
+        assert (pins.priority('P', 'low').automatic_pin, pins.priority('W', 'low').automatic_pin) == (
+            False, True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_refreshed_watchdog_pin_is_automatic(self, tmp_path: Path) -> None:
+        now = [0.0]
+        store = OverrideStore(tmp_path / 'overrides.db')
+        pins = LookupPins(lambda: store, str(tmp_path), clock=lambda: now[0])
+        _operator_and_watchdog_pins(store, str(tmp_path))
+
+        now[0] = PAUSED_PIN_REFRESH_SECS
+        await pins.refresh_if_due()
+
+        assert (pins.priority('P', 'low').automatic_pin, pins.priority('W', 'low').automatic_pin) == (
+            False, True,
+        )
