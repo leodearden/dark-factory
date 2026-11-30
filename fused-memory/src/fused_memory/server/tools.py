@@ -218,6 +218,12 @@ from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
 )
+from fused_memory.server.task_facts_reply import (
+    entity_task_facts,
+    episode_task_facts,
+    node_task_facts,
+    task_facts_field,
+)
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
 from fused_memory.server.write_triage import (
@@ -4768,6 +4774,20 @@ def create_mcp_server(
             (still PENDING), not this transform's.  No live-corpus recall
             improvement is claimed.  Task 3659 (briefing assembler) is a FUTURE
             consumer, explicitly not a live one.
+
+            LIVE TASK FACTS (plans/live-task-facts-at-recall-prd.md C3).  Every
+            successful reply carries a top-level 'task_facts' field: {'read_at',
+            'tasks': [{'ref' ('project:id'), 'binding' (structural|mentioned),
+            'result_ids', 'lookup' (found|no_such_task|could_not_check), plus
+            'status'/'title'/'waits_on'/'finished' when found and 'reason' when
+            could_not_check}], 'ambiguous', 'omitted_tasks',
+            'results_not_scanned'} for the tasks the search's own hits are
+            about or mention.  Text the grouping adds is not scanned: a parent
+            shown in a child-only match's slot, and amendments that were not
+            themselves hits.  It is {'unavailable': reason} when no task store
+            is configured or the join failed.  Status words inside the memory text
+            are history; 'task_facts' is the live task store.  Nothing is added
+            inside a result.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -4837,6 +4857,9 @@ def create_mcp_server(
                 )
                 grouped_results = [r.model_dump() for r in results]
             response: dict[str, Any] = {'results': grouped_results}
+            response['task_facts'] = await task_facts_field(
+                results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+            )
             # Fault-only loudness: surface degraded/failed_stores only when the
             # search was degraded (a selected store timed out or raised).  Uses
             # getattr so a plain list return (back-compat callers) is harmless.
@@ -5494,6 +5517,9 @@ def create_mcp_server(
                 of relevance-ranked edges being dropped)
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
+
+        The reply also carries search's top-level 'task_facts' field (see search)
+        for the tasks the nodes and their edges are about or mention.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -5523,7 +5549,9 @@ def create_mcp_server(
                     'edges': len(result.get('edges', [])),
                 },
             )
-            return result
+            return {**result, 'task_facts': await entity_task_facts(
+                result, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+            )}
         except Exception as e:
             await _log_read(
                 operation='get_entity',
@@ -5562,6 +5590,9 @@ def create_mcp_server(
         gone by read time); any other prefix returns get_memory_by_id's miss
         report, ambiguity refusal or ``resolver_unavailable`` shape instead of
         a NodeNotFoundError.
+
+        A found node's reply also carries search's top-level 'task_facts' field
+        (see search) for the task the node is about or mentions.
 
         Args:
             entity_uuid: UUID of the Entity node to look up, or a prefix of one
@@ -5611,9 +5642,12 @@ def create_mcp_server(
                     'has_summary': bool(result.get('summary')),
                 },
             )
+            task_facts = await node_task_facts(
+                result, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+            )
             if resolved_from_prefix is not None:
-                return {**result, 'resolved_from_prefix': resolved_from_prefix}
-            return result
+                return {**result, 'resolved_from_prefix': resolved_from_prefix, 'task_facts': task_facts}
+            return {**result, 'task_facts': task_facts}
         except NodeNotFoundError as e:
             # Expected diagnostic outcome, not a backend failure — this tool
             # exists specifically to confirm whether a node exists. Log it
@@ -5659,6 +5693,9 @@ def create_mcp_server(
         timestamp, source type, and content. Useful for reviewing interaction history,
         tracing provenance of extracted facts, or auditing what was ingested.
 
+        The reply also carries search's top-level 'task_facts' field (see search)
+        for the tasks the episodes mention.
+
         Args:
             project_id: Project scope (required)
             last_n: Number of most recent episodes to return (default: 10)
@@ -5688,7 +5725,9 @@ def create_mcp_server(
                 params={'last_n': last_n},
                 result_summary={'count': len(episodes)},
             )
-            return {'episodes': episodes}
+            return {'episodes': episodes, 'task_facts': await episode_task_facts(
+                episodes, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+            )}
         except Exception as e:
             await _log_read(
                 operation='get_episodes',
