@@ -10844,9 +10844,9 @@ async def _run_scoped_verification_body(
 #: the recorder, so the discriminator stays pure.
 FlakeObservationSink = Callable[[FlakeSuppression, str], Awaitable[None]]
 
-#: The role a main-health probe's caller verifies at; every verify the probe
-#: runs is admitted under it.
-MainProbeRole = Literal['merge', 'task']
+#: The verify role of whoever asks for a main-health probe or an isolated
+#: re-run; every verify run on its behalf is admitted under it.
+CallerVerifyRole = Literal['merge', 'task']
 
 
 def _mu_fork_confirmed_red_key(main_sha: str, branch_ids: frozenset[str]) -> tuple[str, str, str]:
@@ -10863,7 +10863,7 @@ async def _wholly_preexisting_after_flake_gate(
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
-    role: MainProbeRole,
+    role: CallerVerifyRole,
 ) -> tuple[bool, str]:
     """The task-mu fork's verdict once every one of *branch_ids* is red in main's baseline.
 
@@ -10946,7 +10946,7 @@ async def verify_failure_is_preexisting_on_main(
     failing_result: VerifyResult,
     git_ops: object,
     *,
-    role: MainProbeRole,
+    role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
 ) -> tuple[bool, str]:
     """Detect whether *failing_result* is inherited from the current main HEAD.
@@ -11801,7 +11801,7 @@ async def _run_isolated_confirm_group_observation(
     module_config: ModuleConfig,
     original: Sequence[PytestFailure] = (),
     *,
-    role: MainProbeRole,
+    role: CallerVerifyRole,
 ) -> _RerunObservation:
     """Run *module_config* (already scoped + forced-serial) up to
     ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` times against *worktree*, preserving WHAT
@@ -12570,7 +12570,7 @@ async def _merge_gate_isolated_rerun(
     scoped_mc: ModuleConfig,
     original: Sequence[PytestFailure],
     *,
-    role: MainProbeRole,
+    role: CallerVerifyRole,
 ) -> _RerunObservation:
     """The merge gate's re-run engine: ONE shot (PRD §5.1), at the *role* the
     gate binds (merge), judged against *original* by ``_classify_rerun_result``.
@@ -12628,7 +12628,7 @@ class _RerunEngine(Protocol):
         original: Sequence[PytestFailure],
         /,
         *,
-        role: MainProbeRole,
+        role: CallerVerifyRole,
     ) -> Awaitable[_RerunObservation]: ...
 
 
@@ -12935,7 +12935,7 @@ async def confirm_isolated_rerun_verdict(
     failing_result: VerifyResult,
     *,
     call_site: FlakeCallSite | str,
-    role: MainProbeRole,
+    role: CallerVerifyRole,
     runner: str = 'local',
     now: datetime | None = None,
 ) -> FlakeSuppression:
@@ -13381,7 +13381,7 @@ async def _main_probe_failure_is_isolated_flake(
     module_configs: 'list[ModuleConfig]',
     main_result: VerifyResult,
     *,
-    role: MainProbeRole,
+    role: CallerVerifyRole,
 ) -> list[str] | None:
     """THIN WRAPPER (confirm gate): did *main_result*'s named failures pass on
     isolated re-run?
