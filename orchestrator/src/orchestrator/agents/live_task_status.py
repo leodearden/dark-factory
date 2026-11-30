@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, TypeVar
+
+from shared.elision import word_boundary_head
+from shared.project_id import normalize_project_id
 
 __all__ = [
     'TASK_FACTS_KEY',
@@ -16,6 +19,7 @@ __all__ = [
     'Lookup',
     'TaskStatusEntry',
     'parse_task_facts',
+    'render_live_task_status',
 ]
 
 TASK_FACTS_KEY = 'task_facts'
@@ -129,15 +133,15 @@ def _parse(value: object) -> LiveTaskFacts | FactsUnavailable:
         read_at=_read_at(value.get('read_at')),
         tasks=tuple(_entry(item, f'tasks[{index}]') for index, item in enumerate(_list(value, 'tasks'))),
         ambiguous=tuple(_text_item(item, f'ambiguous[{index}]') for index, item in enumerate(_list(value, 'ambiguous'))),
-        omitted_tasks=_count(value, 'omitted_tasks'),
-        results_not_scanned=_count(value, 'results_not_scanned'),
+        omitted_tasks=_whole_number(value, 'omitted_tasks'),
+        results_not_scanned=_whole_number(value, 'results_not_scanned'),
     )
 
 
 def _entry(value: object, where: str) -> TaskStatusEntry:
     entry = _mapping(value, where)
     project_id, task_id = _ref(entry.get('ref'), f'{where}.ref')
-    finished_how, finished_commit = _finished(entry.get('finished'), f'{where}.finished')
+    finished_how, finished_commit = _finished_parts(entry.get('finished'), f'{where}.finished')
     return TaskStatusEntry(
         project_id=project_id,
         task_id=task_id,
@@ -162,7 +166,7 @@ def _waits_on(value: object, where: str) -> WaitsOn:
     )
 
 
-def _finished(value: object, where: str) -> tuple[str | None, str | None]:
+def _finished_parts(value: object, where: str) -> tuple[str | None, str | None]:
     if value is None:
         return None, None
     finished = _mapping(value, where)
@@ -233,8 +237,131 @@ def _optional_text(mapping: Mapping[str, Any], key: str, where: str) -> str | No
     return None if value is None else _text_item(value, f'{where}.{key}')
 
 
-def _count(mapping: Mapping[str, Any], key: str) -> int:
+def _whole_number(mapping: Mapping[str, Any], key: str) -> int:
     value = mapping.get(key)
     if not isinstance(value, int) or isinstance(value, bool):
         raise TypeError(f'{key} is not an integer: {value!r}')
     return value
+
+
+TITLE_LIMIT = 60
+"""The most characters of a task's title the block shows, as fused-memory's renderer does."""
+
+_ITEM_JOIN = ' · '
+_MENTIONED_HEADING = 'mentioned in the text only, check the title'
+
+
+def render_live_task_status(
+    facts: LiveTaskFacts | FactsUnavailable, *, project_id: str, own_task_id: str | None,
+) -> str:
+    """The C4 block for *facts*, '' when nothing is left to report.
+
+    The dispatched task *own_task_id* is left out: its own facts are the
+    briefing's subject, not something the recalled memory mentions. Groups,
+    labels and wording match fused-memory's render_task_facts; the shared
+    fixture under shared/tests/fixtures/task_facts/ pins that agreement.
+    """
+    if isinstance(facts, FactsUnavailable):
+        return f'**Live task status** could not be read from the task store: {facts.reason}'
+    project = normalize_project_id(project_id)
+    shown = [entry for entry in facts.tasks if (entry.project_id, entry.task_id) != (project, own_task_id)]
+    lines = [*_group_lines(shown, project), *_trailing_lines(facts)]
+    if not lines:
+        return ''
+    return '\n'.join([_header(facts.read_at), *lines])
+
+
+def _header(read_at: datetime) -> str:
+    return (
+        f'**Live task status** (read from the task store at {read_at.astimezone(UTC):%H:%M}Z; '
+        'status words inside the memory text below are history)'
+    )
+
+
+def _group_lines(entries: Sequence[TaskStatusEntry], project: str) -> Iterator[str]:
+    found = [entry for entry in entries if entry.lookup is Lookup.FOUND]
+    yield from _status_lines([entry for entry in found if entry.binding is Binding.STRUCTURAL], project)
+    yield from _line_if(_MENTIONED_HEADING, [
+        f'{_titled(entry, project)} ({entry.status})' for entry in found if entry.binding is Binding.MENTIONED
+    ])
+    yield from _line_if('no such task', [
+        _label(entry.ref, project) for entry in entries if entry.lookup is Lookup.NO_SUCH_TASK
+    ])
+    yield from _line_if('could not check', [
+        f'{_label(entry.ref, project)} ({entry.reason})'
+        for entry in entries if entry.lookup is Lookup.COULD_NOT_CHECK
+    ])
+
+
+def _status_lines(structural: Sequence[TaskStatusEntry], project: str) -> Iterator[str]:
+    """One line per status, statuses in first-seen order."""
+    by_status: dict[str, list[str]] = {}
+    for entry in structural:
+        by_status.setdefault(str(entry.status), []).append(_found_item(entry, project))
+    for status, items in by_status.items():
+        yield _line(status, items)
+
+
+def _found_item(entry: TaskStatusEntry, project: str) -> str:
+    return _titled(entry, project) + _finished(entry) + _waits(entry, project)
+
+
+def _finished(entry: TaskStatusEntry) -> str:
+    parts: list[str] = []
+    if entry.finished_how:
+        parts.append(entry.finished_how.replace('_', ' '))
+    if entry.finished_commit:
+        parts.append(entry.finished_commit[:10])
+    return f' ({" ".join(parts)})' if parts else ''
+
+
+def _waits(entry: TaskStatusEntry, project: str) -> str:
+    if not entry.waits_on:
+        return ''
+    return ', waits on ' + ', '.join(f'{_label(ref, project)} ({status})' for ref, status in entry.waits_on)
+
+
+def _titled(entry: TaskStatusEntry, project: str) -> str:
+    label = _label(entry.ref, project)
+    if entry.title is None:
+        return label
+    one_line = ' '.join(entry.title.split()).replace('"', "'")
+    return f'{label} "{_fit_title(one_line)}"'
+
+
+def _fit_title(title: str) -> str:
+    """At most TITLE_LIMIT characters ending in '…', cut back to a word where that keeps over half."""
+    if len(title) <= TITLE_LIMIT:
+        return title
+    return word_boundary_head(title, TITLE_LIMIT - 1) + '…'
+
+
+def _label(ref: str, project: str) -> str:
+    """The bare task id for *project*'s own task, else the whole 'project:id' ref."""
+    project_id, _, task_id = ref.partition(':')
+    return task_id if project_id == project else ref
+
+
+def _line_if(heading: str, items: Sequence[str]) -> Iterator[str]:
+    if items:
+        yield _line(heading, items)
+
+
+def _line(heading: str, items: Sequence[str]) -> str:
+    return f'- {heading}: {_ITEM_JOIN.join(items)}'
+
+
+def _trailing_lines(facts: LiveTaskFacts) -> Iterator[str]:
+    if facts.ambiguous:
+        yield f'- ambiguous, not looked up: {", ".join(facts.ambiguous)}'
+    overflow: list[str] = []
+    if facts.omitted_tasks:
+        overflow.append(_counted(facts.omitted_tasks, 'more task', 'more tasks'))
+    if facts.results_not_scanned:
+        overflow.append(_counted(facts.results_not_scanned, 'result not scanned', 'results not scanned'))
+    if overflow:
+        yield f'- not shown: {"; ".join(overflow)}'
+
+
+def _counted(n: int, singular: str, plural: str) -> str:
+    return f'{n} {singular if n == 1 else plural}'
