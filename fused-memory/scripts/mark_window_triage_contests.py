@@ -42,20 +42,34 @@ from shared.project_layout import agent_transcripts_dir
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.maintenance._utils import override_config_path
-from fused_memory.maintenance.link_heal import LinkImage
-from fused_memory.maintenance.link_heal_ledger import RunLockHeld, new_run_id
+from fused_memory.maintenance.link_heal import (
+    LinkImage,
+    StaleField,
+    apply_change,
+    journal_reason,
+    verification_mismatch,
+)
+from fused_memory.maintenance.link_heal_executor import link_heal_agent_id
+from fused_memory.maintenance.link_heal_ledger import (
+    LOCK_FILENAME,
+    RunLock,
+    RunLockHeld,
+    new_run_id,
+)
 from fused_memory.maintenance.link_heal_store import (
     CensusFailed,
     CreatedWindow,
     LinkCensus,
     LinkHealStore,
     LiveRecord,
+    MetadataChange,
     QdrantLinkCensus,
     StoreReadFailed,
     StoreUnreachable,
     ToolCaller,
     server_tool_caller,
 )
+from fused_memory.memory_metadata import TRIAGE_CONTESTED_METADATA_KEY
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
@@ -95,6 +109,17 @@ class AddMemoryAck:
     canonical_id: str | None
     caller_declares_attach: bool
     source: AckSource
+
+    def as_dict(self) -> dict[str, Any]:
+        """The evidence a mark is ledgered with."""
+        return {
+            'routed': self.routed,
+            'canonical_id': self.canonical_id,
+            'caller_declares_attach': self.caller_declares_attach,
+            'path': str(self.source.path),
+            'tool_use_id': self.source.tool_use_id,
+            'timestamp': self.source.timestamp,
+        }
 
 
 AckIndex = Mapping[tuple[str, str], tuple[AddMemoryAck, ...]]
@@ -343,6 +368,41 @@ class MarkState(StrEnum):
     UNDONE = 'undone'
 
 
+#: The one write a mark makes, and the one an undo takes back.
+MARKER_CHANGE = MetadataChange.patch_only({TRIAGE_CONTESTED_METADATA_KEY: True})
+MARK_ACTION = 'mark_triage_contest'
+
+
+@dataclass(frozen=True)
+class PlannedMark:
+    """One marker write: the link keys the child must show before, and after."""
+
+    project_id: str
+    child_id: str
+    pre: LinkImage
+    post: LinkImage
+    child_sha256: str
+    evidence: tuple[Mapping[str, Any], ...]
+
+    @classmethod
+    def of(cls, candidate: Candidate) -> PlannedMark:
+        pre = LinkImage.from_metadata(candidate.record.metadata)
+        return cls(
+            project_id=candidate.project_id,
+            child_id=candidate.record.memory_id,
+            pre=pre,
+            post=apply_change(pre, MARKER_CHANGE),
+            child_sha256=candidate.record.text_sha256,
+            evidence=tuple(one.as_dict() for one in candidate.acks),
+        )
+
+
+@dataclass(frozen=True)
+class MarkOutcome:
+    state: MarkState
+    detail: str | None = None
+
+
 LEDGER_FILENAME = 'link_heal_window_contests.db'
 
 _LEDGER_SCHEMA = f"""
@@ -412,6 +472,103 @@ class WindowContestLedger:
                 'UPDATE runs SET finished_at = ?, counts_json = ? WHERE run_id = ?',
                 (_now_iso(), json.dumps(counts, sort_keys=True), run_id),
             )
+
+    def add_mark(self, run_id: str, mark: PlannedMark) -> int:
+        """Ledger *mark* as not yet attempted, before its write is sent; its row id."""
+        with self._conn:
+            cursor = self._conn.execute(
+                'INSERT INTO marks (run_id, project_id, child_id, ack_json, pre_image_json, '
+                'post_image_json, child_sha256, state, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    run_id, mark.project_id, mark.child_id,
+                    json.dumps(list(mark.evidence), sort_keys=True),
+                    _image_json(mark.pre), _image_json(mark.post), mark.child_sha256,
+                    MarkState.NOT_ATTEMPTED.value, _now_iso(),
+                ),
+            )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def set_mark_state(self, mark_id: int, state: MarkState, detail: str | None) -> None:
+        with self._conn:
+            self._conn.execute(
+                'UPDATE marks SET state = ?, detail = ?, at = ? WHERE id = ?',
+                (state.value, detail, _now_iso(), mark_id),
+            )
+
+
+def _image_json(image: LinkImage) -> str:
+    return json.dumps(image.as_dict(), sort_keys=True)
+
+
+#: The states an apply run's marks end in, in report order.
+APPLY_STATES = (
+    MarkState.APPLIED, MarkState.SKIPPED_STALE, MarkState.FAILED, MarkState.NOT_ATTEMPTED,
+)
+
+
+async def apply_marks(
+    store: LinkHealStore,
+    ledger: WindowContestLedger,
+    run_id: str,
+    candidates: Iterable[Candidate],
+) -> dict[str, int]:
+    """Mark every JUDGE_PROVEN candidate, stopping at the first failed one; the tallies."""
+    planned = [
+        PlannedMark.of(one) for one in candidates if one.provenance is Provenance.JUDGE_PROVEN
+    ]
+    mark_ids = [ledger.add_mark(run_id, mark) for mark in planned]
+    tallies = dict.fromkeys((state.value for state in APPLY_STATES), 0)
+    stopped = False
+    for mark, mark_id in zip(planned, mark_ids, strict=True):
+        outcome = MarkOutcome(MarkState.NOT_ATTEMPTED) if stopped else await _mark(store, run_id, mark)
+        ledger.set_mark_state(mark_id, outcome.state, outcome.detail)
+        tallies[outcome.state.value] += 1
+        stopped = stopped or outcome.state is MarkState.FAILED
+    return tallies
+
+
+async def _mark(store: LinkHealStore, run_id: str, mark: PlannedMark) -> MarkOutcome:
+    stale = await _corroborate(store, mark)
+    if stale is not None:
+        return stale
+    reply = await store.write(
+        mark.project_id,
+        mark.child_id,
+        MARKER_CHANGE,
+        agent_id=link_heal_agent_id(run_id),
+        causation_id=run_id,
+        reason=journal_reason(run_id[:8], MARK_ACTION, mark.pre),
+    )
+    if not reply.landed:
+        return MarkOutcome(MarkState.FAILED, f'{reply.error_type}: {reply.error}')
+    return await _verify(store, mark.project_id, mark.child_id, mark.post, MarkState.APPLIED)
+
+
+async def _corroborate(store: LinkHealStore, mark: PlannedMark) -> MarkOutcome | None:
+    """``None`` when the child still shows the surveyed link and text, else why not."""
+    try:
+        record = await store.read(mark.project_id, mark.child_id)
+    except StoreReadFailed as failure:
+        return MarkOutcome(MarkState.FAILED, failure.error_type)
+    stale = verification_mismatch(mark.pre, record)
+    if stale is None and record is not None and record.text_sha256 != mark.child_sha256:
+        stale = StaleField.CHILD_SHA256
+    return None if stale is None else MarkOutcome(MarkState.SKIPPED_STALE, stale.value)
+
+
+async def _verify(
+    store: LinkHealStore, project_id: str, child_id: str, image: LinkImage, landed: MarkState,
+) -> MarkOutcome:
+    """*landed* when a re-read shows *image*, else a failure naming what it shows instead."""
+    try:
+        record = await store.read(project_id, child_id)
+    except StoreReadFailed as failure:
+        return MarkOutcome(MarkState.FAILED, f'verify read: {failure.error_type}')
+    mismatch = verification_mismatch(image, record)
+    if mismatch is not None:
+        return MarkOutcome(MarkState.FAILED, f'verify: {mismatch.value}')
+    return MarkOutcome(landed)
 
 
 #: The author time of the write-triage flip commit (task 3169), earlier than its
@@ -504,6 +661,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--until', metavar='ISO_DATETIME',
         help='children created before then, with a UTC offset (default: now)',
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        '--apply', action='store_true', help='mark the judge-proven children (default: dry run)',
     )
     return parser
 
@@ -624,15 +785,35 @@ async def _dry_run(
     return Outcome(document, _survey_exit_code(surveys))
 
 
+async def _apply(
+    request: Request, store: LinkHealStore, census: LinkCensus, ledger_dir: Path,
+) -> Outcome:
+    acks, surveys = await _surveyed(request, store, census)
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    with RunLock(ledger_dir / LOCK_FILENAME):
+        ledger = WindowContestLedger(ledger_dir / LEDGER_FILENAME)
+        try:
+            run_id = ledger.start_run(RunMode.APPLY, window=request.window)
+            candidates = [one for project in surveys for one in project.candidates]
+            tallies = await apply_marks(store, ledger, run_id, candidates)
+            ledger.finish_run(run_id, {one.project_id: one.counts() for one in surveys})
+        finally:
+            ledger.close()
+    document = {**survey_document(run_id, RunMode.APPLY, request, acks, surveys), 'marks': tallies}
+    failed = tallies[MarkState.FAILED.value] or tallies[MarkState.NOT_ATTEMPTED.value]
+    return Outcome(document, EXIT_FAILED if failed else _survey_exit_code(surveys))
+
+
 async def _run_command(
     args: argparse.Namespace, config: FusedMemoryConfig, env: BackfillEnv,
 ) -> Outcome:
     request = build_request(args, config, env)
+    command = _apply if args.apply else _dry_run
     async with (
         env.tool_caller_for(request.server_url) as tool_caller,
         env.census_for(config) as census,
     ):
-        return await _dry_run(request, LinkHealStore(tool_caller), census, env.ledger_dir_for(config))
+        return await command(request, LinkHealStore(tool_caller), census, env.ledger_dir_for(config))
 
 
 async def run(argv: Sequence[str], env: BackfillEnv) -> int:
