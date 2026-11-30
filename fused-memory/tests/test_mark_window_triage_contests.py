@@ -248,13 +248,15 @@ class TestAddMemoryAckIndex:
 OTHER_PARENT = 'cccccccc-0000-4000-8000-000000000002'
 
 
-def contested_record(*, parent: str = CANONICAL, **meta: Any) -> LiveRecord:
-    """A live contested child of *parent*, carrying *meta* too."""
+def contested_record(
+    *, parent: str = CANONICAL, extra: Mapping[str, Any] | None = None,
+) -> LiveRecord:
+    """A live contested child of *parent*, carrying *extra* metadata too."""
     return LiveRecord(
         memory_id=CHILD_A,
         text='the contesting note',
         metadata={
-            PARENT_ID_KEY: parent, 'kind': AMENDMENT_KIND, CONTESTED_METADATA_KEY: True, **meta,
+            PARENT_ID_KEY: parent, 'kind': AMENDMENT_KIND, CONTESTED_METADATA_KEY: True, **(extra or {}),
         },
     )
 
@@ -290,7 +292,7 @@ class TestWindowContestProvenance:
         assert mod.classify_window_contest(contested_record(), acks) is mod.Provenance.JUDGE_PROVEN
 
     def test_a_child_carrying_the_marker_is_already_marked(self):
-        record = contested_record(**{TRIAGE_CONTESTED_METADATA_KEY: True})
+        record = contested_record(extra={TRIAGE_CONTESTED_METADATA_KEY: True})
 
         assert mod.classify_window_contest(record, [archived_ack()]) is mod.Provenance.ALREADY_MARKED
 
@@ -332,7 +334,7 @@ class TestWindowContestProvenance:
                 id='acks-disagree-on-routed',
             ),
             pytest.param(
-                contested_record(**{TRIAGE_CONTESTED_METADATA_KEY: 'true'}),
+                contested_record(extra={TRIAGE_CONTESTED_METADATA_KEY: 'true'}),
                 [archived_ack()],
                 id='marker-not-exactly-true',
             ),
