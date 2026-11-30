@@ -708,9 +708,10 @@ class TestShutdownDrainsMainHealthProbeTask:
             await asyncio.Event().wait()
 
         async def _run() -> asyncio.Task:
+            background = worker._background_tasks
             task = asyncio.create_task(_never_done(), name='main-health-probe-42')
-            worker._background_tasks.add(task)
-            task.add_done_callback(worker._background_tasks.discard)
+            background.add(task)
+            task.add_done_callback(background.discard)
             await worker.stop()
             return task
 
@@ -720,6 +721,41 @@ class TestShutdownDrainsMainHealthProbeTask:
             'worker._background_tasks must be cancelled by the worker '
             'shutdown drain'
         )
+
+    def test_stop_starts_no_queued_main_health_probe(self, tmp_path: Path) -> None:
+        """The drain cancels every probe before awaiting any, so a queued
+        probe is never handed the turn a cancelled holder gives up (task 5139)."""
+        git_ops = _make_git_ops(tmp_path)
+        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
+        turns = MainProbeTurns()
+        entered: list[str] = []
+
+        def _parked_probe(task_id: str):
+            async def probe() -> None:
+                entered.append(task_id)
+                await asyncio.Event().wait()
+            return probe
+
+        async def _run() -> list[asyncio.Task]:
+            background = worker._background_tasks
+            tasks = []
+            for task_id in ('holder', 'queued-1', 'queued-2', 'queued-3'):
+                task = asyncio.create_task(
+                    turns.run(_parked_probe(task_id), limit=lambda: 1, label=task_id),
+                    name=f'main-health-probe-{task_id}',
+                )
+                background.add(task)
+                task.add_done_callback(background.discard)
+                tasks.append(task)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert entered == ['holder']
+            await worker.stop()
+            return tasks
+
+        tasks = asyncio.run(_run())
+        assert entered == ['holder'], 'stop() must start no queued probe'
+        assert all(task.cancelled() for task in tasks)
 
 
 # ---------------------------------------------------------------------------

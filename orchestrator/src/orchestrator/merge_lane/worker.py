@@ -10226,11 +10226,14 @@ class SpeculativeMergeWorker:
         # _drift_check_tasks drain immediately above and
         # workflow.TaskWorkflow's own background_tasks cleanup. Take a
         # snapshot before iterating: the done-callback mutates the set.
-        for _bt in list(self._background_tasks):
-            if not _bt.done():
-                _bt.cancel()
-                with contextlib.suppress(BaseException):
-                    await _bt
+        # Cancel every one before awaiting any: a cancelled deferred
+        # main-health probe hands its turn on as it unwinds
+        # (main_probe_turns.py::MainProbeTurns), so a one-at-a-time drain would
+        # start the next queued probe before reaching it (task 5139).
+        background = [_bt for _bt in self._background_tasks if not _bt.done()]
+        for _bt in background:
+            _bt.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
 
     # ------------------------------------------------------------------
     # Event helpers
