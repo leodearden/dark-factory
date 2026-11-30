@@ -7,9 +7,14 @@ produce from it.
   `plans/live-task-facts-at-recall-prd.md` C3, as
   `fused-memory/src/fused_memory/server/task_facts_reply.py::task_facts_field`
   serialises it.
-- `groups` is the agreed C4 grouping: each rendered line's heading, then the
-  leading label token of each of its items, in rendered order. Titles are not
-  part of it; cutting a title is each renderer's own formatting.
+- `groups` is the agreed C4 grouping: each rendered line's heading, then each
+  of its items in rendered order, exactly as rendered except for its quoted
+  title. So an item carries its label and everything the line says about it:
+  the finish on a status line, the status on the mentioned line, each
+  waited-on task with its status, the reason a task could not be checked.
+  Items are split on ` · `, except on the ambiguous line, whose numbers are
+  joined by `, `. Titles are not part of it; cutting a title is each
+  renderer's own formatting.
 - `project_id` is the project the block is rendered for, so its own tasks are
   labelled by their bare id.
 

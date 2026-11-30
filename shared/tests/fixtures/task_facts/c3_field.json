@@ -20,7 +20,10 @@
         "lookup": "found",
         "status": "pending",
         "title": "Render the live task status block",
-        "waits_on": [{"ref": "dark_factory:3057", "status": "pending"}],
+        "waits_on": [
+          {"ref": "dark_factory:3057", "status": "pending"},
+          {"ref": "reify:12", "status": "in-progress"}
+        ],
         "finished": null
       },
       {
@@ -70,16 +73,17 @@
         "reason": "task store read failed: OSError: gone"
       }
     ],
-    "ambiguous": ["3674"],
+    "ambiguous": ["3674", "3675"],
     "omitted_tasks": 0,
-    "results_not_scanned": 0
+    "results_not_scanned": 2
   },
   "groups": [
-    ["done", ["3651", "4725"]],
-    ["pending", ["9261"]],
-    ["mentioned in the text only, check the title", ["3127"]],
+    ["done", ["3651 (merged 8ca12d33a1)", "4725 (found on main)"]],
+    ["pending", ["9261, waits on 3057 (pending), reify:12 (in-progress)"]],
+    ["mentioned in the text only, check the title", ["3127 (done)"]],
     ["no such task", ["77", "78"]],
-    ["could not check", ["reify:132", "79"]],
-    ["ambiguous, not looked up", ["3674"]]
+    ["could not check", ["reify:132 (project not registered)", "79 (task store read failed: OSError: gone)"]],
+    ["ambiguous, not looked up", ["3674", "3675"]],
+    ["not shown", ["2 results not scanned"]]
   ]
 }

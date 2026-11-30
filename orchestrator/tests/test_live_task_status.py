@@ -366,14 +366,19 @@ class TestRenderLiveTaskStatus:
 _FIXTURE = Path(__file__).resolve().parents[2] / 'shared' / 'tests' / 'fixtures' / 'task_facts' / 'c3_field.json'
 
 
+_QUOTED_TITLE = re.compile(r' "[^"]*"')
+_AMBIGUOUS_HEADING = 'ambiguous, not looked up'
+
+
 def _groups(rendered: str) -> list[list[Any]]:
-    """Each '- heading: items' line as [heading, [the leading label of each item]]."""
+    """Each '- heading: items' line as [heading, [each item as rendered, less its quoted title]]."""
     groups: list[list[Any]] = []
     for line in rendered.splitlines():
         if not line.startswith('- '):
             continue
         heading, _, items = line.removeprefix('- ').partition(': ')
-        groups.append([heading, [re.split(r'[\s,]', item, maxsplit=1)[0] for item in items.split(' · ')]])
+        separator = ', ' if heading == _AMBIGUOUS_HEADING else ' · '
+        groups.append([heading, [_QUOTED_TITLE.sub('', item) for item in items.split(separator)]])
     return groups
 
 
