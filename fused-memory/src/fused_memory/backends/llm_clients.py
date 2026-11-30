@@ -27,6 +27,7 @@ from openai.types.shared import ReasoningEffort
 from openai.types.shared_params import Reasoning
 from pydantic import BaseModel
 
+from fused_memory.config.schema import RoutedPromptName
 from fused_memory.models.enums import MemoryCategory
 
 # Prefixed to the inlined schema. Phrased as an instruction rather than a bare
@@ -311,7 +312,7 @@ class PromptRoute:
     """One category's route: the client its named prompts ride."""
 
     client: LLMClient
-    prompt_names: frozenset[str]
+    prompt_names: frozenset[RoutedPromptName]
 
     def __post_init__(self) -> None:
         if not self.prompt_names:
