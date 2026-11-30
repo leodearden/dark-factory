@@ -553,24 +553,15 @@ class TestRunCmdClockStop:
         the 1.5s stopped span is excluded.
         Expected: rc==0, timed_out is False.
         """
-        from unittest.mock import AsyncMock, patch
-
-        from orchestrator.verify import _run_cmd
-
-        loop = asyncio.get_running_loop()
-        proc = _ScriptedProcess([
+        script = [
             (0.0, b'@@REIFY_CLOCK_STOP@@ reason=test\n'),
             *((0.3 * i, f'@@REIFY_CLOCK_HEARTBEAT@@ waited={i}\n'.encode()) for i in range(1, 6)),
             (1.5, b'@@REIFY_CLOCK_START@@ waited=1.5\n'),
-        ])
-        cfg = _make_clock_stop_cfg(heartbeat_idle_max=2.0)
-        started = loop.time()
-        with patch('asyncio.create_subprocess_shell', AsyncMock(return_value=proc)):
-            rc, out, timed_out = await _run_cmd(
-                _SCRIPTED_CMD, tmp_path, timeout=1.0, log_path=tmp_path / 'verify.log',
-                clock_stop=cfg,
-            )
-        elapsed = loop.time() - started
+        ]
+        rc, out, timed_out, elapsed = await _run_scripted(
+            script, tmp_path, timeout=1.0, log_path=tmp_path / 'verify.log',
+            clock_stop=_make_clock_stop_cfg(heartbeat_idle_max=2.0),
+        )
         assert rc == 0, f'Expected rc==0; got rc={rc}, out={out!r}'
         assert timed_out is False, f'Expected timed_out=False; got timed_out={timed_out}'
         assert elapsed > 1.0, (
@@ -588,23 +579,15 @@ class TestRunCmdClockStop:
         silent until 5.0.
         Expected: timed_out is True, killed at 0.5 on the loop clock.
         """
-        from unittest.mock import AsyncMock, patch
-
-        from orchestrator.verify import _run_cmd
-
-        loop = asyncio.get_running_loop()
-        proc = _ScriptedProcess([
+        script = [
             (0.0, b'@@REIFY_CLOCK_STOP@@ reason=pressure\n'),
             (5.0, b'silent until now\n'),
-        ])
-        cfg = _make_clock_stop_cfg(heartbeat_idle_max=0.5)
-        started = loop.time()
-        with patch('asyncio.create_subprocess_shell', AsyncMock(return_value=proc)):
-            rc, out, timed_out = await _run_cmd(
-                _SCRIPTED_CMD, tmp_path, timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS,
-                log_path=tmp_path / 'verify.log', clock_stop=cfg,
-            )
-        elapsed = loop.time() - started
+        ]
+        rc, out, timed_out, elapsed = await _run_scripted(
+            script, tmp_path, timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS,
+            log_path=tmp_path / 'verify.log',
+            clock_stop=_make_clock_stop_cfg(heartbeat_idle_max=0.5),
+        )
         assert timed_out is True, (
             f'Expected timed_out=True; got timed_out={timed_out}, rc={rc}, out={out!r}'
         )
@@ -757,6 +740,24 @@ class _ScriptedProcess:
         return bytes(out), None
 
 
+async def _run_scripted(
+    script: list[tuple[float, bytes]], tmp_path: Path, **run_cmd_kwargs,
+) -> tuple[int, str, bool, float]:
+    """Run orchestrator/src/orchestrator/verify.py::_run_cmd against a
+    _ScriptedProcess playing *script*, and return its (rc, out, timed_out)
+    plus how long the run took on the loop clock."""
+    from unittest.mock import AsyncMock, patch
+
+    from orchestrator.verify import _run_cmd
+
+    loop = asyncio.get_running_loop()
+    proc = _ScriptedProcess(script)
+    started = loop.time()
+    with patch('asyncio.create_subprocess_shell', AsyncMock(return_value=proc)):
+        rc, out, timed_out = await _run_cmd(_SCRIPTED_CMD, tmp_path, **run_cmd_kwargs)
+    return rc, out, timed_out, loop.time() - started
+
+
 _TICKS_PAST_A_1S_BUDGET = [(0.4, b'tick\n'), (0.8, b'tick\n'), (1.2, b'tick\n')]
 
 
@@ -813,18 +814,9 @@ class TestRunCmdBudgetOnLoopClock:
     async def test_a_command_outliving_its_budget_times_out_at_the_budget_on_the_loop_clock(
         self, tmp_path: Path, arming_kwargs, timeout_message,
     ):
-        from unittest.mock import AsyncMock, patch
-
-        from orchestrator.verify import _run_cmd
-
-        loop = asyncio.get_running_loop()
-        proc = _ScriptedProcess(_TICKS_PAST_A_1S_BUDGET)
-        started = loop.time()
-        with patch('asyncio.create_subprocess_shell', AsyncMock(return_value=proc)):
-            rc, out, timed_out = await _run_cmd(
-                _SCRIPTED_CMD, tmp_path, timeout=1.0, **arming_kwargs(tmp_path),
-            )
-        elapsed = loop.time() - started
+        rc, out, timed_out, elapsed = await _run_scripted(
+            _TICKS_PAST_A_1S_BUDGET, tmp_path, timeout=1.0, **arming_kwargs(tmp_path),
+        )
         assert timed_out is True, (
             f'Expected timed_out=True; got timed_out={timed_out}, rc={rc}, '
             f'out={out!r}, loop elapsed={elapsed}'
