@@ -186,3 +186,35 @@ async def test_a_medium_followup_of_a_held_parent_promotes_it_by_dependent(
     promotion = (await stack.metadata(held_parent))[FOLLOWUP_HOLD_METADATA_KEY]['promoted']
     assert (promotion['by'], promotion['ref']) == ('dependent', child), promotion
     assert await _edges(stack, child) == {held_parent}
+
+
+async def _file_planned(stack: Stack, title: str, metadata: dict[str, Any]) -> str:
+    return await stack.file_planned(
+        title=title, description=f'{title}: a planning-mode follow-up.', priority='medium', metadata=metadata,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_planned_followup_of_an_unfinished_parent_depends_on_it_before_and_after_commit(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    parent = await _parent(stack)
+
+    child = await _file_planned(stack, 'PRD leaf: name the retry budget', _followup(parent))
+
+    assert (await stack.row(child))['status'] == 'deferred'
+    assert await _edges(stack, child) == {parent}
+    committed = await stack.call('set_task_status', id=child, status='pending')
+    assert 'error' not in committed, committed
+    assert await _edges(stack, child) == {parent}
+
+
+@pytest.mark.asyncio
+async def test_a_planned_followup_of_a_done_parent_is_born_with_no_dependencies(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    parent = await _parent(stack, 'done')
+
+    child = await _file_planned(stack, 'PRD leaf: name the retry budget', _followup(parent))
+
+    assert await _edges(stack, child) == set()
