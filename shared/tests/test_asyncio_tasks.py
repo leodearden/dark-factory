@@ -714,7 +714,7 @@ class TestAwaitAllThroughCancels:
         await asyncio.sleep(0)
 
         first.set_result(1)
-        await asyncio.sleep(0)
+        await _yield_to_the_loop(3)
         assert not waiter.done()
         second.set_result(2)
 
