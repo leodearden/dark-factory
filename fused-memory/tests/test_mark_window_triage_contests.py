@@ -462,6 +462,12 @@ class Backfill:
         out = capsys.readouterr().out
         return code, (json.loads(out) if out.strip() else None)
 
+    async def undo(self, capsys, run_ref: str) -> tuple[int, dict[str, Any] | None]:
+        """``--undo RUN`` as an operator types it: no survey arguments."""
+        code = await mod.run(['--undo', run_ref], self.env())
+        out = capsys.readouterr().out
+        return code, (json.loads(out) if out.strip() else None)
+
     def writes(self) -> list[dict[str, Any]]:
         return [arguments for tool, arguments in self.calls if tool == WRITE_TOOL]
 
@@ -722,3 +728,92 @@ class TestApply:
             [CHILDREN.judge_df, CHILDREN.marked_df],
         )
         assert report['projects'][REIFY]['children']['already_marked'] == [CHILDREN.judge_reify]
+
+
+def link_keys(backfill: Backfill, project: str, child: str) -> dict[str, Any]:
+    payload = backfill.harness.mem0.payload(project, child)
+    return {key: payload.get(key) for key in (PARENT_ID_KEY, 'kind', CONTESTED_METADATA_KEY)}
+
+
+async def applied_run(backfill: Backfill, capsys) -> str:
+    code, report = await backfill.run(capsys, '--apply')
+    assert code == mod.EXIT_OK
+    assert report is not None
+    backfill.calls.clear()
+    return report['run_id']
+
+
+@pytest.mark.asyncio
+class TestUndo:
+    @pytest.mark.parametrize('ref_length', [None, 8], ids=['full-run-id', 'run8'])
+    async def test_undo_takes_back_every_applied_mark(self, backfill, capsys, ref_length):
+        apply_run = await applied_run(backfill, capsys)
+        links = {key: link_keys(backfill, *key) for key in JUDGE_PROVEN}
+
+        code, report = await backfill.undo(capsys, apply_run[:ref_length])
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert report['undo_of'] == apply_run
+        assert report['marks']['applied'] == len(JUDGE_PROVEN)
+        writes = backfill.writes()
+        assert sorted((w['project_id'], w['memory_id']) for w in writes) == sorted(JUDGE_PROVEN)
+        for arguments in writes:
+            assert arguments['metadata_delete_keys'] == [TRIAGE_CONTESTED_METADATA_KEY]
+            assert 'metadata_patch' not in arguments
+            assert arguments['agent_id'] == link_heal_agent_id(report['run_id'])
+        for key in JUDGE_PROVEN:
+            assert TRIAGE_CONTESTED_METADATA_KEY not in backfill.harness.mem0.payload(*key)
+            assert link_keys(backfill, *key) == links[key]
+        apply_marks = [m for m in backfill.ledger_rows('marks') if m['run_id'] == apply_run]
+        assert {m['state'] for m in apply_marks} == {'undone'}
+        undo_runs = [run for run in backfill.ledger_rows('runs') if run['mode'] == 'undo']
+        assert [(run['run_id'], run['undo_of']) for run in undo_runs] == [
+            (report['run_id'], apply_run),
+        ]
+
+    async def test_a_marker_already_gone_is_skipped_stale(self, backfill, capsys):
+        apply_run = await applied_run(backfill, capsys)
+        backfill.harness.mem0.payload(DF, CHILDREN.judge_df).pop(TRIAGE_CONTESTED_METADATA_KEY)
+
+        code, report = await backfill.undo(capsys, apply_run)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert written_children(backfill) == [CHILDREN.judge_reify]
+        undo_marks = {
+            m['child_id']: (m['state'], m['detail'])
+            for m in backfill.ledger_rows('marks')
+            if m['run_id'] == report['run_id']
+        }
+        assert undo_marks[CHILDREN.judge_df] == ('skipped_stale', TRIAGE_CONTESTED_METADATA_KEY)
+        assert undo_marks[CHILDREN.judge_reify][0] == 'applied'
+        assert report['marks']['skipped_stale'] == 1
+
+    async def test_a_second_undo_of_the_same_run_is_refused(self, backfill, capsys):
+        apply_run = await applied_run(backfill, capsys)
+        await backfill.undo(capsys, apply_run)
+        backfill.calls.clear()
+
+        code, report = await backfill.undo(capsys, apply_run)
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
+
+    async def test_an_undo_of_a_dry_run_is_refused(self, backfill, capsys):
+        _code, dry = await backfill.run(capsys)
+        assert dry is not None
+        backfill.calls.clear()
+
+        code, report = await backfill.undo(capsys, dry['run_id'])
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
+
+    async def test_an_undo_of_an_unknown_run_is_refused(self, backfill, capsys):
+        await applied_run(backfill, capsys)
+
+        code, report = await backfill.undo(capsys, 'ffffffff')
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
