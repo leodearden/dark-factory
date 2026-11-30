@@ -72,7 +72,6 @@ from _merge_deep_scene import (
     _abort_hook_at,
     _canary_predicate_items_per,
     _CapturingEventStore,
-    _chain_verified,
     _create_branch_editing,
     _drain_residue,
     _ephemeral_merge_wt,
@@ -87,6 +86,7 @@ from _merge_deep_scene import (
     _merge_commit_onto,
     _permit_census,
     _placed_facts,
+    _record_inflight_verifies,
     _rev_parse,
     _shared_txt_with,
     _spy_advance_main,
@@ -3413,22 +3413,7 @@ async def _make_delta_scene(
     scene = _DeltaScene(git_ops, config, worker, repo, store, db_path, queue)
     await scene.enqueue((*heads, *_DELTA_E2E_FOLLOWERS))
 
-    # The round recorder, installed ONCE — re-wrapping per round would capture
-    # the previous round's recorder as `real` and nest a wrapper deeper each
-    # round (γ's note at test_merge_queue_deep_dispatch.py:2398-2401).
-    real_verify = worker.verify_dispatch.run_inflight_verify
-
-    async def _recording(_item, _lease, **kwargs):
-        rec = dict(kwargs)
-        rec['chain'] = kwargs.get('chain')
-        scene.calls.append(rec)
-        try:
-            rec['result'] = await real_verify(_item, _lease, **kwargs)
-        finally:
-            rec['chain'] = _chain_verified(kwargs)
-        return rec['result']
-
-    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)
+    _record_inflight_verifies(worker, monkeypatch, scene.calls)
     scene.lane_releases = _spy_chain_lane_release(monkeypatch)
 
     real_build = merge_queue.build_chain

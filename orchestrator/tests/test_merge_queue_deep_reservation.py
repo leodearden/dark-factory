@@ -1373,7 +1373,6 @@ class TestHTheChainBuildsInsideTheVerifyTask:
 
             await allocator.release(remote_lease)
             await wait_responsive(s_entered.wait(), label="S's verify under way mid-build")
-            assert not release_build.is_set()
             assert [r['owner_task_id'] for r in _reservations(lane)] == ['H']
 
             release_build.set()
@@ -1393,7 +1392,12 @@ class TestHTheChainBuildsInsideTheVerifyTask:
             assert _reservations(lane) == []
             _assert_no_live_permit(lane)
 
-    @pytest.mark.parametrize('failure', ['raise', 'timeout'])
+    @pytest.mark.parametrize('failure', [
+        'raise',
+        pytest.param('timeout', marks=pytest.mark.timing(
+            reason='chain_build_timeout_secs overrun degrades to the adjacent verify',
+        )),
+    ])
     async def test_a_failed_or_timed_out_build_degrades_to_s_own_verify_in_the_same_task(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture, failure: str,
@@ -1461,6 +1465,7 @@ class TestHTheChainBuildsInsideTheVerifyTask:
                 label="the cascade gave S's chain lane back",
                 timeout=MERGE_GATE_BARRIER_TIMEOUT,
             )
+            assert len(scene.lane_releases) == 1, scene.lane_releases
             rnd.release_p.set()
             outcomes = await _outcomes(rnd, ('S', 'F1', 'F2'))
 

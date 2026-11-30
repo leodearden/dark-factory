@@ -44,7 +44,6 @@ import pytest
 from _merge_deep_scene import (
     _add_recording_seed_to_repo,
     _CapturingEventStore,
-    _chain_verified,
     _count_spec_lane_acquires,
     _create_branch_editing,
     _ephemeral_merge_wt,
@@ -57,6 +56,7 @@ from _merge_deep_scene import (
     _make_req,
     _merge_commit_off_main,
     _placed_facts,
+    _record_inflight_verifies,
     _rev_parse,
     _setup_repo,
     _shared_txt_with,
@@ -1977,24 +1977,7 @@ async def _make_deep_scene(
         _seed_frontier(worker, frontier)
     scene = _DeepScene(git_ops, config, worker, head, repo, store)
 
-    # ── the round recorder, installed ONCE ───────────────────────────────────
-    # Once, not per round: re-wrapping `worker.verify_dispatch.run_inflight_verify` each round
-    # would capture the PREVIOUS round's recorder as `real` and nest the
-    # wrappers one deeper every round.
-    real_verify = worker.verify_dispatch.run_inflight_verify
-
-    async def _recording(_item, _lease, **kwargs):
-        rec = dict(kwargs)
-        rec['lease_is_local'] = _lease.is_local
-        rec['chain'] = kwargs.get('chain')
-        scene.calls.append(rec)
-        try:
-            rec['result'] = await real_verify(_item, _lease, **kwargs)
-        finally:
-            rec['chain'] = _chain_verified(kwargs)
-        return rec['result']
-
-    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)
+    _record_inflight_verifies(worker, monkeypatch, scene.calls)
     scene.built = _spy_build_chain(monkeypatch, passthrough=True)
     scene.released = _spy_chain_lane_release(monkeypatch)
     scene.lanes = _count_spec_lane_acquires(git_ops, monkeypatch)

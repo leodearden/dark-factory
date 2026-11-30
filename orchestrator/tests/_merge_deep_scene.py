@@ -37,7 +37,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 import pytest
 from _merge_lane_fakes import lane_scene_config
@@ -438,12 +438,40 @@ async def place_and_build(
 
 
 def _chain_verified(kwargs: dict) -> object:
-    """The chain a recorded verify ran on: the one its verify task built and
-    published on its entry (task 7824), else the prebuilt chain it was handed."""
+    """The chain a recorded verify ran on: the prebuilt chain it was handed,
+    else the one its verify task built and published on its entry (task 7824).
+    A call takes one or the other, never both."""
+    chain = kwargs.get('chain')
+    if chain is not None:
+        return chain
     slot = kwargs.get('entry_slot')
-    if slot is not None and slot.entry is not None:
-        return slot.entry.chain
-    return kwargs.get('chain')
+    return None if slot is None or slot.entry is None else slot.entry.chain
+
+
+def _record_inflight_verifies(
+    worker: SpeculativeMergeWorker, monkeypatch: pytest.MonkeyPatch, calls: list[dict],
+) -> None:
+    """Record each ``run_inflight_verify`` call into *calls*: its keywords, its
+    lease's locality, its result and the chain it verified.
+
+    Install it ONCE per worker: re-wrapping it per round would capture the
+    previous round's recorder as ``real_verify`` and nest one wrapper deeper
+    each round.
+    """
+    real_verify = worker.verify_dispatch.run_inflight_verify
+
+    async def _recording(item: RealMergeItem, lease: Any, **kwargs: Any) -> Any:
+        rec = dict(kwargs)
+        rec['lease_is_local'] = lease.is_local
+        rec['chain'] = kwargs.get('chain')
+        calls.append(rec)
+        try:
+            rec['result'] = await real_verify(item, lease, **kwargs)
+        finally:
+            rec['chain'] = _chain_verified(kwargs)
+        return rec['result']
+
+    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)
 
 
 def _placed_facts(placement: DeepPlacement | BuiltPlacement) -> MergeVerifyDispatchFacts:
