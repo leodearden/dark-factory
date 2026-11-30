@@ -34,8 +34,9 @@ constantly stops being read.
 
 A claim must also be ASSERTED (task 6677). A marker inside a quotation,
 governed by a modal or a bare base-form 'be' (task 11770), inside a
-conditional/interrogative, present-tense temporal or imperative scope, or in
-attributive position is not a claim. Nor is
+conditional/interrogative, present-tense temporal or imperative scope, in
+attributive position, or the as-complement of a describe verb (task 12261) is not
+a claim. Nor is
 a bare participle after a temporal cue ('until merged') a claim about an earlier
 ref (task 7811). A marker predicated of a ref that a contingency, necessity or
 simulation head governs ('depends on task N having landed', 'needs task N merged
@@ -293,11 +294,14 @@ _TEMPORAL_CUE: str = (
 _PRESENT_AUXILIARY_RE: re.Pattern[str] = re.compile(
     r'\b(?:has|have|is|are)\b', re.IGNORECASE,
 )
-# The (cue, tense gate) rows of _MOOD_SCOPES whose cue can open a scope mid-clause. A
+_DESCRIPTION_CUE: str = r'(?<![-\w])describ(?:e|es|ed|ing)'
+_AS_COMPLEMENT_RE: re.Pattern[str] = re.compile(r'\bas\b', re.IGNORECASE)
+# The (cue, scope gate) rows of _MOOD_SCOPES whose cue can open a scope mid-clause. A
 # governed-verb tail must not swallow one of these cues (_MOOD_CUE), or the scope is lost.
 _MID_CLAUSE_MOOD_CUES: tuple[tuple[str, re.Pattern[str] | None], ...] = (
     (_NON_VERIDICAL_CUE, None),
     (_TEMPORAL_CUE, _PRESENT_AUXILIARY_RE),
+    (_DESCRIPTION_CUE, _AS_COMPLEMENT_RE),
 )
 _MOOD_CUE: str = r'(?:' + r'|'.join(cue for cue, _gate in _MID_CLAUSE_MOOD_CUES) + r')(?![-\w])'
 
@@ -418,20 +422,25 @@ _IMPERATIVE_HEAD_RE: re.Pattern[str] = re.compile(
 )
 
 # A mood scope opens at a cue and runs to the next binding barrier (or clause
-# end); a marker inside it is not asserted. Three cue classes: non-veridical
+# end); a marker inside it is not asserted. Four cue classes: non-veridical
 # (if/whether/unless/in case) and imperative heads (check/verify/confirm...)
 # always blank; a temporal cue blanks only a PRESENT-tense scope, because
 # present tense in a temporal clause is future reference ('once #N has
 # landed') while simple past is narrative and presupposes the event ('after
-# task 5 landed'). Each row is (cue, tense gate); None means always blank.
+# task 5 landed'); a 'describe' scope blanks only when it holds an 'as' complement,
+# because 'describes task N as landed' reports another source's characterisation
+# while 'describes how task N merged' presupposes it (pinned by
+# tests/test_completion_claim_mood.py::TestReportedDescriptionsAreNotClaims).
+# Each row is (cue, scope gate): evidence the scope must contain before it is
+# blanked, where None means always blank.
 # The imperative head is clause-initial, so it is the one row outside
 # _MID_CLAUSE_MOOD_CUES. A verbless temporal clause ('holds once merged') has no
 # tense to read; binding handles it instead (_FORWARD_ONLY_LEAD_RE).
 # Pinned by tests/test_completion_claim_mood.py::TestNonAssertiveScopes.
 _MOOD_SCOPES: tuple[tuple[re.Pattern[str], re.Pattern[str] | None], ...] = (
     *(
-        (re.compile(cue + r'(?![-\w])', re.IGNORECASE), tense_gate)
-        for cue, tense_gate in _MID_CLAUSE_MOOD_CUES
+        (re.compile(cue + r'(?![-\w])', re.IGNORECASE), scope_gate)
+        for cue, scope_gate in _MID_CLAUSE_MOOD_CUES
     ),
     (_IMPERATIVE_HEAD_RE, None),
 )
@@ -440,17 +449,17 @@ _MOOD_SCOPES: tuple[tuple[re.Pattern[str], re.Pattern[str] | None], ...] = (
 def _blank_mood_scopes(stripped: str, clause: str) -> str:
     """*stripped* with every non-assertive mood scope blanked, offsets preserved.
 
-    A scope's cue and tense are read from *stripped*, but the barrier ending it
+    A scope's cue and gate are read from *stripped*, but the barrier ending it
     from the unstripped *clause*: a governed-verb tail can swallow the barrier
     word itself ('if we let it be and task N was merged'), and a scope that ran
     past it would blank the asserted claim beyond.
     """
     chars = list(stripped)
-    for cue_re, tense_gate in _MOOD_SCOPES:
+    for cue_re, scope_gate in _MOOD_SCOPES:
         for cue in cue_re.finditer(stripped):
             barrier = _BINDING_BARRIER_RE.search(clause, cue.end())
             scope_end = barrier.start() if barrier else len(clause)
-            if tense_gate is None or tense_gate.search(stripped, cue.end(), scope_end):
+            if scope_gate is None or scope_gate.search(stripped, cue.end(), scope_end):
                 chars[cue.start():scope_end] = ' ' * (scope_end - cue.start())
     return ''.join(chars)
 
