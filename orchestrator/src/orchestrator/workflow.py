@@ -546,6 +546,22 @@ def _is_transient_architect_glitch(result: AgentResult, *, plan_on_disk: bool) -
     return result.turns <= 2 and result.cost_usd < 0.20 and not plan_on_disk
 
 
+def _architect_retry_shape(result: AgentResult, *, plan_on_disk: bool) -> str | None:
+    """Name the failure shape that buys a FAILED architect run its one retry, else None.
+
+    A zero-turn timeout ignores *plan_on_disk*: ``transcript_turns == 0``
+    proves this run wrote nothing, so any plan on disk is an earlier
+    session's.
+    """
+    if is_zero_output_timeout(result):
+        return 'zero-turn timeout'
+    if is_zero_work_failure(result) and _is_transient_architect_glitch(
+        result, plan_on_disk=plan_on_disk
+    ):
+        return 'zero-work transient glitch'
+    return None
+
+
 def _is_server_error_zero_output(result: AgentResult) -> bool:
     """γ's transient-requeue shape: a zero-output kill whose flushed result carries a 5xx."""
     return is_zero_output_timeout(result) and is_server_error_status(result.api_error_status)
@@ -6136,34 +6152,34 @@ class TaskWorkflow:
                         )
                         return WorkflowOutcome.DONE if outcome is None else outcome
 
-                    # Transient-glitch retry on the FAILURE path (task 3143).
-                    # The same anomalous-premature-exit signature the success
-                    # path below has always retried — few turns, negligible
-                    # cost, nothing on disk — but reached via success=False.
-                    # Ranked BELOW salvage (a finalized plan always wins) and
-                    # ABOVE the terminal _mark_blocked, which stays the
-                    # fall-through for the second occurrence and for every
-                    # non-transient kind: this strictly ADDS one retry and
-                    # removes no terminal path.
+                    # One in-dispatch retry on the FAILURE path, for two
+                    # shapes that did no work and billed nothing:
                     #
-                    # Zero-work shape and its transcript-authoritative clause:
-                    # orchestrator/zero_work_failure.py.
+                    # - the zero-work transient glitch (task 3143): the same
+                    #   anomalous-premature-exit signature the success path
+                    #   below has always retried, reached via success=False;
+                    # - the zero-turn timeout: the pre-turn-1 startup-grace
+                    #   kill of a first API call that never returned (reify
+                    #   6644 / esc-6644-3). It gets the same one retry the
+                    #   execute loop's zero-output breaker gives that shape.
+                    #
+                    # Ranked BELOW salvage (a finalized plan always wins) and
+                    # the 5xx requeue, and ABOVE the terminal _mark_blocked,
+                    # which stays the fall-through for the second occurrence
+                    # and for every other kind.
                     #
                     # bool(salvaged) is the honest analogue of the success
                     # path's `not self.plan`: `salvaged` is already
                     # self.artifacts.read_plan(), which returns {} (never None)
                     # when plan.json is absent, so re-reading here would only
                     # risk the two branches disagreeing.
-                    if (
-                        attempt == 0
-                        and is_zero_work_failure(result)
-                        and _is_transient_architect_glitch(
-                            result, plan_on_disk=bool(salvaged)
-                        )
-                    ):
+                    retry_shape = _architect_retry_shape(
+                        result, plan_on_disk=bool(salvaged),
+                    )
+                    if attempt == 0 and retry_shape is not None:
                         logger.warning(
                             f'Task {self.task_id}: architect failed with a '
-                            f'zero-work transient glitch ({cls.kind.value}: '
+                            f'{retry_shape} ({cls.kind.value}: '
                             f'{cls.summary}) — turns={result.turns}, '
                             f'cost=${result.cost_usd:.2f}, '
                             f'duration={result.duration_ms}ms, '
