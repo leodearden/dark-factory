@@ -17,7 +17,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.scheduler import BlastRadiusResult, files_to_modules
+from orchestrator.scheduler import BlastRadiusResult, TerminalExitRejection, files_to_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 
@@ -430,6 +430,30 @@ async def test_simple_task_server_error_requeues(tmp_path: Path, result: AgentRe
     assert report.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR
     assert 'agent API error: HTTP 529' in report.reason
     assert not _saturation_stamp_calls(f.update_task)
+
+
+@pytest.mark.asyncio
+async def test_simple_task_server_error_on_a_done_row_drops_the_requeue(tmp_path: Path):
+    """A row already done refuses the re-pend; the work landed, so the slot
+    exits DONE rather than falling through to the architect."""
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        invoke_outcome=_make_result(
+            success=False, output='API Error: 529', subtype='', turns=0,
+            cost_usd=0.0, api_error_status=529,
+        ),
+    )
+    f.set_task_status.side_effect = TerminalExitRejection(
+        task_id=f.wf.task_id,
+        old_status='done',
+        target_status='pending',
+        raw='terminal-exit gate',
+    )
+
+    outcome = await f.wf._run_simple_task()
+
+    assert outcome is WorkflowOutcome.DONE
+    assert f.invocation_count == [1]
 
 
 @pytest.mark.asyncio

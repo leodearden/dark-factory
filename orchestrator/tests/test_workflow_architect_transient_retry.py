@@ -7,7 +7,9 @@ Each rung is pinned by the dispatch count and the exit it produces:
 - a provider 5xx re-pends the row onto the scheduler's transient lane with no
   L0 and no steward (plans/server-side-api-error-handling-prd.md task θ,
   contract C2);
-- a zero-work failure buys one in-dispatch retry (DEFECT B, below);
+- a zero-work failure buys one in-dispatch retry (DEFECT B, below), and so
+  does a zero-turn timeout (reify 6644), the same one retry the execute loop's
+  zero-output breaker gives that shape;
 - everything else, and any second occurrence, blocks.
 
 DEFECT B (task 3143): the architect's transient-glitch retry must not be
@@ -39,7 +41,7 @@ from shared.cli_invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.scheduler import Scheduler, TerminalExitRejection
+from orchestrator.scheduler import BlastRadiusResult, Scheduler, TerminalExitRejection
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 
@@ -51,7 +53,6 @@ class _Fixture:
     handle_no_plan: AsyncMock
     invoke: AsyncMock
     scheduler: MagicMock
-    escalation_queue: MagicMock
 
 
 def _empty_output_failure() -> AgentResult:
@@ -174,6 +175,9 @@ def _make(
     scheduler.set_task_status = AsyncMock()
     scheduler.update_task = AsyncMock(return_value=True)
     scheduler.get_status = AsyncMock(return_value='in-progress')
+    scheduler.handle_blast_radius_expansion = AsyncMock(
+        return_value=BlastRadiusResult(applied=True),
+    )
 
     git_ops = MagicMock()
     git_ops.get_main_sha = AsyncMock(return_value='currentmain')
@@ -215,11 +219,12 @@ def _make(
         handle_no_plan=handle_no_plan,
         invoke=invoke,
         scheduler=scheduler,
-        escalation_queue=escalation_queue,
     )
 
 
-def _write_finalized_plan(artifacts: TaskArtifacts, *, steps: int = 2) -> None:
+def _write_finalized_plan(
+    artifacts: TaskArtifacts, *, steps: int = 2, files: tuple[str, ...] = (),
+) -> None:
     artifacts.write_plan({
         '_finalized_at': '2026-08-03T12:00:00Z',
         'analysis': 'a',
@@ -228,7 +233,7 @@ def _write_finalized_plan(artifacts: TaskArtifacts, *, steps: int = 2) -> None:
              'status': 'pending', 'commit': None}
             for i in range(1, steps + 1)
         ],
-        'files': [],
+        'files': list(files),
         'prerequisites': [],
         'design_decisions': [],
         'reuse': [],
@@ -550,7 +555,6 @@ class TestServerErrorRequeuesWithoutSteward:
         assert outcome is WorkflowOutcome.REQUEUED
         assert f.invoke.await_count == 1
         f.mark_blocked.assert_not_called()
-        f.escalation_queue.submit.assert_not_called()
         f.scheduler.set_task_status.assert_awaited_once_with(f.wf.task_id, 'pending')
 
     @pytest.mark.parametrize('result', _SERVER_ERROR_SHAPES)
@@ -608,13 +612,14 @@ class TestServerErrorRequeuesWithoutSteward:
             project_root=tmp_path / 'proj',
             invoke_side_effect=[_fast_server_error(), _succeeded()],
         )
-        _write_finalized_plan(f.artifacts, steps=3)
+        _write_finalized_plan(f.artifacts, steps=3, files=('mod_a/x.py',))
 
         outcome = await f.wf._plan()
 
-        assert outcome is not WorkflowOutcome.REQUEUED
+        assert outcome is WorkflowOutcome.PLANNED
         assert f.invoke.await_count == 1
         f.mark_blocked.assert_not_called()
+        f.handle_no_plan.assert_not_awaited()
         assert (f.wf.task_id, 'pending') not in [
             call.args for call in f.scheduler.set_task_status.await_args_list
         ]
