@@ -650,6 +650,24 @@ class TestRequeueRecordLane:
         assert record.lane is RequeueLane.GENUINE
         assert record.server_error_status is None
 
+    @pytest.mark.parametrize(
+        ('lane', 'server_error_status', 'named'),
+        [
+            pytest.param(RequeueLane.TRANSIENT, None, 'TRANSIENT', id='transient_without_status'),
+            pytest.param(RequeueLane.GENUINE, 529, '529', id='genuine_with_status'),
+        ],
+    )
+    def test_lane_contradicting_its_status_is_refused(
+        self, lane: RequeueLane, server_error_status: int | None, named: str,
+    ):
+        with pytest.raises(ValueError, match=named):
+            RequeueRecord(
+                attempt=1, phase='plan', reason='r', detail='d', run_id='r',
+                cost_usd=0.0, timestamp=0.0,
+                requeue_cause=RequeueCause.UNCLASSIFIED,
+                lane=lane, server_error_status=server_error_status,
+            )
+
 
 def _record_provider_outage(scheduler: Scheduler) -> None:
     statuses = [529] * 7 + [503] * 3
