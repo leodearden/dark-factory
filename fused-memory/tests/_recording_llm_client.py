@@ -26,6 +26,10 @@ DECISIONS_PROMPTS: frozenset[RoutedPromptName] = frozenset({
     'extract_nodes.extract_message', 'extract_nodes.extract_text',
     'extract_nodes.extract_json', 'extract_edges.edge',
 })
+LUNA_MODEL = 'gpt-6-luna'
+LUNA_PROMPTS: frozenset[RoutedPromptName] = frozenset({
+    'extract_nodes.extract_text', 'extract_edges.edge', 'extract_nodes.extract_summaries_batch',
+})
 
 
 class RecordingSdk:
