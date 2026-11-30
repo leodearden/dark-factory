@@ -193,6 +193,7 @@ class TestTaskRoleRedMain:
     def _guard(self, tree: Path, result: VerifyResult) -> tuple[bool, str]:
         return asyncio.run(verify_failure_is_preexisting_on_main(
             tree, _config(tree), [ORCH_MC], [MOD], result, GitOps(lane_git_config(), tree),
+            role='task',
         ))
 
     def test_a_screen_check_red_on_main_is_preexisting_through_the_legacy_guard(self, tmp_path):

@@ -4800,6 +4800,10 @@ class OrchestratorConfig(BaseSettings):
     # post-upgrade — it does not inherit the old tuned value — and must retune
     # this knob explicitly.
     merge_verify_max_concurrent_modules: int = Field(default=4, ge=1)
+    # How many DETACHED merge-lane main-health probes run at once; the
+    # synchronous probe and the merge verify itself are never counted.
+    # Design: plans/verify-oversubscription-control-prd.md §10.
+    deferred_main_probe_max_concurrent: int = Field(default=1, ge=1)
     # When True, each verify command is spawned inside a transient systemd
     # ``--scope`` (its own cgroup) so a timeout/cancel can kill the ENTIRE
     # subtree by cgroup, regardless of process-group escapes (e.g. an inner GNU
@@ -7550,6 +7554,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # read fresh per run_scoped_verification call, so a live reload
         # lowers the merge fan-out without a restart.
         'merge_verify_max_concurrent_modules',
+        # Read at each detached main-health probe's arrival and departure.
+        'deferred_main_probe_max_concurrent',
         # Delivered-check dep-gate sweep budget (task 2580, capability-
         # delivered-checks PRD delta) and the terminal-dep record-fetch budget
         # (task 9029, S16 D13) — scheduler tuning, same tier as
