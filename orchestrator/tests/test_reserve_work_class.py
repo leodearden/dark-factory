@@ -244,12 +244,16 @@ async def _served(store: CostStore) -> list[dict]:
         await asyncio.sleep(0)
 
 
-def _succeeded(**fields: object) -> AgentResult:
-    return AgentResult(success=True, output='done', cost_usd=0.25, turns=2, duration_ms=1000, **fields)
+def _succeeded(structured_output: dict | None = None) -> AgentResult:
+    return AgentResult(
+        success=True, output='done', cost_usd=0.25, turns=2, duration_ms=1000,
+        structured_output=structured_output,
+    )
 
 
 def _review_checkpoint(gate: UsageGate) -> ReviewCheckpoint:
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    # Outside pytest's tmp_path: ReviewCheckpoint._run_review refuses any /tmp/pytest root.
     config.project_root = Path('/tmp')
     config.models.deep_reviewer = 'opus'
     config.max_turns.deep_reviewer = 50
