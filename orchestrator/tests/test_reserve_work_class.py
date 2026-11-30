@@ -18,10 +18,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import _init_harness_state_for_test, pydantic_spec, stamp_stock_routing_config
+from _run_loop_board import build_board_harness, fleet_dir_env
 from _steward_helpers import _make_escalation
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
 from shared.cost_store import CostStore
+from shared.project_layout import runs_db
 from shared.testing import make_gate_mock
 from shared.testing_reserve import (
     PROTECTED,
@@ -362,3 +364,30 @@ class TestEssentialWorkIsServedByTheReserve:
         assert [(row['kind'], row['role'], row['task_id']) for row in served] == [
             ('essential', 'triage', '42'),
         ]
+
+
+class TestHarnessStartUp:
+
+    @pytest.mark.asyncio
+    async def test_starting_the_harness_records_the_reserve_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fleet_dir_env(monkeypatch, tmp_path, 'orchestrator-reserve-config-test.service')
+        h, _board = build_board_harness(tmp_path, monkeypatch, general_slots=1, reserve=1, tasks=[])
+        accounts_dir = tmp_path / 'accounts'
+        accounts_dir.mkdir()
+        h.usage_gate = reserve_gate(accounts_dir, clock=ReserveClock(PROTECTED))
+
+        await h.run(until_idle=True)
+
+        store = CostStore(runs_db(h.config.project_root))
+        await store.open()
+        try:
+            rows = await store.account_events_in_window(*_ANY_TIME, event_type='reserve_config')
+        finally:
+            await store.close()
+        assert [(row['account_name'], row['project_id']) for row in rows] == [
+            (RESERVE_ACCOUNT, h.config.fused_memory.project_id),
+        ]
+        assert rows[0]['run_id']
+        assert json.loads(rows[0]['details'])['state'] == 'active'
