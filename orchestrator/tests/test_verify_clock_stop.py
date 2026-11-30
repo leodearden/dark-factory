@@ -534,10 +534,11 @@ class TestRunCmdClockStop:
     tuple.  Margins are not uniformly large: test_gate_disabled_markers_ignored's
     stub outlives its 1.0s budget by only 0.2s, a margin that holds under load
     only because the budget runs from launch (TestRunCmdBudgetAnchoredAtLaunch).
-    test_happy_exclude_span is the exception to the real bash stub: its pass
-    condition (running time < budget < stopped span) is a race against host
-    latency on a real clock, so it runs a _ScriptedProcess on
-    shared/src/shared/testing_virtual_clock.py::virtual_clock_test.
+    test_happy_exclude_span and test_heartbeat_idle_kill are the exceptions to
+    the real bash stub: each runs a _ScriptedProcess on
+    shared/src/shared/testing_virtual_clock.py::virtual_clock_test, because
+    its pass condition is a deadline on the loop clock, which a real clock
+    lets host load move.
     """
 
     @pytest.mark.timeout(15)
