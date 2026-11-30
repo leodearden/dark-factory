@@ -11,6 +11,7 @@ are loaded by path: fused-memory/tests is not on this suite's sys.path.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib.util
 import json
 import sqlite3
@@ -32,10 +33,11 @@ from fused_memory.reconciliation.consolidation_auto_executor import run_auto_con
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     SHOWN_TEXT_CHARS,
+    ConsolidationProposal,
     ProposalOutcome,
     outcome_from_record,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -462,3 +464,124 @@ class TestUnreadableLedger:
         assert out == ''
         assert str(other) in err
         assert 'recon_ledger' in err
+
+
+def _historical_row(topic: str, outcome: dict[str, Any], *, state: str) -> ReconLedgerRecord:
+    """A proposal row as written before the adjudicator: the proposal payload plus a 13-key outcome."""
+    proposal = ConsolidationProposal(
+        project_id=PROJECT_ID, run_id=PROPOSAL_RUN, topic=topic, member_ids=('m-1', 'm-2'),
+        category=fakes.CATEGORY, claim=fakes.VALID_CLAIM, rationale='Two records state one rule.',
+    )
+    record = proposal.to_ledger_record(now=fakes.PROPOSED_AT, ttl_hours=168)
+    payload = {**json.loads(record.payload_json), 'outcome': outcome}
+    return dataclasses.replace(record, state=state, payload_json=json.dumps(payload))
+
+
+@pytest.fixture
+def historical_ledger(tmp_path) -> Path:
+    """Rows written before the adjudicator fields existed (adjudicator PRD §5 A20, clause 2)."""
+    db = tmp_path / 'historical' / 'reconciliation.db'
+    db.parent.mkdir(parents=True)
+    acted = NOW.isoformat()
+    rows = [
+        _historical_row('legacy-executed-topic', historical.pre_adjudicator_outcome(
+            state='addressed', acted_run_id=EXEC_RUN, acted_at=acted, verdict='pass',
+            canonical_minted=True, canonical_id='canon-1', tagged_ids=['m-1', 'm-2'],
+        ), state='addressed'),
+        _historical_row('legacy-refused-topic', historical.pre_adjudicator_outcome(
+            state='refused', acted_run_id=EXEC_RUN, acted_at=acted, reason_codes=['mixed_category'],
+        ), state='refused'),
+    ]
+
+    async def write():
+        store = ReconLedgerStore(db)
+        await store.initialize()
+        try:
+            for row in rows:
+                await store.upsert(row)
+        finally:
+            await store.close()
+
+    asyncio.run(write())
+    return db
+
+
+def _upsert(db: Path, row: ReconLedgerRecord) -> None:
+    async def write():
+        store = ReconLedgerStore(db)
+        await store.initialize()
+        try:
+            await store.upsert(row)
+        finally:
+            await store.close()
+
+    asyncio.run(write())
+
+
+_LEGACY_KEYS = {
+    f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/{topic}/{PROPOSAL_RUN}'
+    for topic in ('legacy-executed-topic', 'legacy-refused-topic')
+}
+
+
+class TestPreAdjudicatorRows:
+    def _argv(self, db: Path, *extra: str) -> list[str]:
+        return ['--db', str(db), '--project-id', PROJECT_ID, '--since', SINCE, *extra]
+
+    def test_text_lists_them_with_the_adjudication_absent(self, historical_ledger, capsys):
+        code, out, err = _main(capsys, self._argv(historical_ledger))
+
+        assert code == 0
+        assert 'Traceback' not in err
+        for key in _LEGACY_KEYS:
+            assert 'adjudication: absent' in _row_block(out, key)
+        assert f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/legacy-executed-topic/{PROPOSAL_RUN}' in _section(
+            out, 'execution',
+        )
+
+    def test_json_shows_the_new_fields_at_their_defaults(self, historical_ledger, capsys):
+        code, out, _ = _main(capsys, self._argv(historical_ledger, '--json'))
+
+        assert code == 0
+        rows = _rows_by_key(json.loads(out))
+        assert set(rows) == _LEGACY_KEYS
+        assert rows[f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/legacy-executed-topic/{PROPOSAL_RUN}'][
+            'section'
+        ] == 'execution'
+        for row in rows.values():
+            outcome = row['outcome']
+            assert outcome['members_key'] is None
+            assert outcome['kept_ids'] == []
+            assert outcome['repaired'] == {}
+            assert outcome['effective_claim'] is None
+            assert outcome['effective_category'] is None
+            assert outcome['reused_from'] is None
+            assert outcome['adjudication_reused_from'] is None
+            assert outcome['adjudication'] is None
+
+    def test_an_undecodable_row_is_listed_beside_the_others(self, historical_ledger, capsys):
+        malformed = historical.pre_adjudicator_outcome(
+            state='addressed', acted_run_id=EXEC_RUN, acted_at=NOW.isoformat(), canonical_minted='yes',
+        )
+        bad = _historical_row('legacy-malformed-topic', malformed, state='addressed')
+        _upsert(historical_ledger, bad)
+        bad_key = f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/legacy-malformed-topic/{PROPOSAL_RUN}'
+        with pytest.raises(ValueError) as decoder:
+            outcome_from_record(bad)
+
+        code, out, err = _main(capsys, self._argv(historical_ledger))
+
+        assert code == 0
+        assert 'Traceback' not in err
+        assert bad_key in _section(out, 'undecodable')
+        assert str(decoder.value) in _row_block(out, bad_key)
+        for key in _LEGACY_KEYS:
+            assert key in out
+
+        code, out, _ = _main(capsys, self._argv(historical_ledger, '--json'))
+        rows = _rows_by_key(json.loads(out))
+        assert code == 0
+        assert set(rows) == {*_LEGACY_KEYS, bad_key}
+        assert rows[bad_key]['section'] == 'undecodable'
+        assert rows[bad_key]['decode_error'] == str(decoder.value)
+        assert rows[bad_key]['payload_json'] == bad.payload_json
