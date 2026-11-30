@@ -8,7 +8,9 @@ caller's role, and only a merge-role caller pays for the junit baseline diff
 
 The verifies themselves are recorders standing in for ``run_scoped_verification``
 and ``run_verification``; ``MainProbeHarness`` supplies the main-probe worktree
-and the main SHA.
+and the main SHA. The task path is driven through the workflow's verify loop
+with the real probe underneath; the merge lane's side is pinned in
+test_merge_lane_main_health_probe.py.
 """
 
 from __future__ import annotations
@@ -16,14 +18,18 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _main_probe_doubles import MainProbeHarness
 
 from orchestrator import verify
+from orchestrator.agents.invoke import AgentResult
+from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 MAIN_SHA = 'feedface' * 5
 MODULE = ModuleConfig(prefix='orchestrator', test_command='pytest tests')
@@ -133,6 +139,54 @@ class TestSignatureProbeRunsAtTheCallersRole:
 
         assert verdict == (True, MAIN_SHA)
         assert main.scoped_roles == [role]
+
+
+def _task_workflow_at_verify(main: _MainSide) -> TaskWorkflow:
+    """A task workflow ready for its verify loop over *main*: agents and rebases stubbed out."""
+    workflow = TaskWorkflow(
+        assignment=TaskAssignment(
+            task_id='42',
+            task={
+                'id': '42', 'title': 'X', 'description': '', 'status': 'pending',
+                'metadata': {'files': [TEST_FILE]}, 'dependencies': [],
+            },
+            modules=['orchestrator'],
+        ),
+        config=main.config,
+        git_ops=main.probe.git_ops,
+        scheduler=MagicMock(set_task_status=AsyncMock()),
+        briefing=MagicMock(build_debugger_prompt=AsyncMock(return_value='debug')),
+        mcp=MagicMock(),
+    )
+    workflow.worktree = main.task_worktree
+    workflow.artifacts = TaskArtifacts(main.task_worktree)
+    workflow.artifacts.init('42', 'X', 'desc', base_commit='base-sha')
+    workflow.plan = {'task_id': '42', 'steps': []}
+    workflow._check_escalations = MagicMock(return_value=[])
+    workflow._invoke = AsyncMock(return_value=AgentResult(success=False, output=''))
+    workflow._get_head_commit = AsyncMock(return_value='head-sha')
+    workflow._inter_iteration_rebase = AsyncMock(return_value=None)
+    return workflow
+
+
+class TestTheTaskPathProbesAtTask:
+    @pytest.mark.asyncio
+    async def test_a_red_task_verify_probes_main_at_task(self, tmp_path: Path) -> None:
+        main = _MainSide(tmp_path, scoped=COMPILE_ERROR)
+        workflow = _task_workflow_at_verify(main)
+
+        with (
+            patch(
+                'orchestrator.workflow.run_scoped_verification',
+                new=AsyncMock(return_value=COMPILE_ERROR),
+            ),
+            patch.object(verify, 'run_scoped_verification', side_effect=main.run_scoped_verification),
+            patch.object(verify, 'run_verification', side_effect=main.run_verification),
+        ):
+            outcome = await workflow._verify_debugfix_loop()
+
+        assert outcome == WorkflowOutcome.BLOCKED, 'main fails alike: an inherited break'
+        assert main.all_roles() == ['task']
 
 
 class TestSignatureVerdictsAnswerOnlyTheirOwnRole:
