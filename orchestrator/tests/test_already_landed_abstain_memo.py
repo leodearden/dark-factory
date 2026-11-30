@@ -14,6 +14,7 @@ from orchestrator.already_landed_abstain_memo import (
 )
 from orchestrator.already_landed_tick_view import AlreadyLandedTickView
 from orchestrator.merge_lane.landing_evidence import (
+    EvidenceSource,
     LandingMethod,
     LandingReason,
     LandingVerdict,
@@ -102,7 +103,7 @@ class TestWhatIsMemoised:
         memo = SilentAbstainMemo()
 
         memo.remember(_key(), _verdict(
-            LandingReason.no_attribution, evidence_source='merge_base_unresolved',
+            LandingReason.no_attribution, evidence_source=EvidenceSource.merge_base_unresolved,
         ))
 
         assert memo.holds(_key()) is False
@@ -112,7 +113,7 @@ class TestWhatIsMemoised:
         memo = SilentAbstainMemo()
 
         memo.remember(_key(), _verdict(
-            LandingReason.no_attribution, evidence_source='no_equivalent_on_main',
+            LandingReason.no_attribution, evidence_source=EvidenceSource.no_equivalent_on_main,
         ))
 
         assert memo.holds(_key()) is True
