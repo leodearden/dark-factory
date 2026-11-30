@@ -675,6 +675,30 @@ class TestConfirmIsolatedRerunVerdictMergeGate:
 # ---------------------------------------------------------------------------
 
 
+class TestTheMergeGateReRunsOnlyAtMerge:
+    """The merge gate's policy fixes its re-run role. Asked at another role, the
+    discriminator refuses before it re-runs anything, naming the site and the role."""
+
+    def test_a_merge_gate_asked_at_task_is_refused(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        rerun = AsyncMock(return_value=_result(True))
+
+        with (
+            patch.object(verify_module, 'run_verification', rerun),
+            pytest.raises(ValueError, match=r"call_site=merge_gate .*role='task'"),
+        ):
+            asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
+                    _failing_result(), call_site='merge_gate', role='task',
+                )
+            )
+
+        rerun.assert_not_awaited()
+
+
 class TestConfirmIsolatedRerunVerdictTotality:
     """The whole point of β: the facts both gates drop today as a bare
     `return None` become typed verdicts with named reasons."""

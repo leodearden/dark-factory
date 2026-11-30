@@ -12588,8 +12588,9 @@ async def _merge_gate_isolated_rerun(
     *,
     role: CallerVerifyRole,
 ) -> _RerunObservation:
-    """The merge gate's re-run engine: ONE shot (PRD §5.1), at the *role* the
-    gate binds (merge), judged against *original* by ``_classify_rerun_result``.
+    """The merge gate's re-run engine: ONE shot (PRD §5.1), at *role*, which the
+    merge_gate policy fixes at merge, judged against *original* by
+    ``_classify_rerun_result``.
 
     Deliberately does NOT catch: an exception here belongs to
     ``confirm_isolated_rerun_verdict``'s outer fail-CLOSED handler (INV-1), so
@@ -12695,6 +12696,9 @@ class _RerunPolicy:
     log_success: Callable[[list[str], Path], None]
     #: Emitted per non-confirming group, when the site has such a line today.
     log_group_not_confirmed: Callable[[str, _RerunObservation], None] | None = None
+    #: The one role this site may be asked at, or None for a site that re-runs
+    #: at whichever role its caller asks.
+    fixed_role: CallerVerifyRole | None = None
 
 
 def _load_sample(
@@ -12975,6 +12979,10 @@ async def confirm_isolated_rerun_verdict(
     named-``unconfirmable`` paths, which are cases we UNDERSTAND well enough
     to say we could not tell — an unhandled exception is not.
 
+    The one raise is a caller defect, not an outcome: a site whose policy
+    fixes its role (``fixed_role``; the merge gate re-runs at ``merge``) asked
+    at another *role* raises ``ValueError`` before anything runs.
+
     PURE (INV-5). It OBSERVES; it does not act. Deliberately absent, and
     fenced by ``TestConfirmIsolatedRerunVerdictIsPure``: no event emit, no
     ledger write, no escalation, no task filing, no suppression-streak bump,
@@ -13038,7 +13046,8 @@ async def confirm_isolated_rerun_verdict(
         call_site: Which gate is asking. Selects the ``_CALL_SITE_POLICY``
             entry; a valid member with no entry answers ``unconfirmable``.
         role: The verify role every isolated re-run is admitted under: the
-            role of the caller asking.
+            role of the caller asking. Must be the site's ``fixed_role`` when
+            its policy has one.
         runner: WHERE the re-run ran. ``'local'`` is correct for both of this
             task's in-process call sites; it exists so the dispatcher can
             supply the true origin at the remote boundary (task ε).
@@ -13081,6 +13090,11 @@ async def confirm_isolated_rerun_verdict(
         return _observe(
             FlakeVerdict.fails_in_isolation, (),
             call_site=coerced_site, runner=runner, now=now,
+        )
+    if policy.fixed_role is not None and role != policy.fixed_role:
+        raise ValueError(
+            f'confirm_isolated_rerun_verdict: call_site={coerced_site} re-runs only '
+            f'at role={policy.fixed_role!r}, asked at role={role!r}'
         )
 
     try:
@@ -13284,6 +13298,7 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         engine=_merge_gate_isolated_rerun,
         log_success=_log_merge_gate_success,
         log_group_not_confirmed=_log_merge_gate_group_not_confirmed,
+        fixed_role='merge',
     ),
     FlakeCallSite.main_probe: _RerunPolicy(
         log_label='verify_failure_is_preexisting_on_main confirm gate',
