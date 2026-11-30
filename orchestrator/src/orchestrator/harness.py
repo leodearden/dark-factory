@@ -93,6 +93,7 @@ from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.skill_prompt import load_skill_system_prompt
 from orchestrator.agents.watcher_rearm_outcome_guidance import WATCHER_REARM_OUTCOME_GUIDANCE
+from orchestrator.already_landed_abstain_memo import SilentAbstainMemo, silent_abstain_key
 from orchestrator.already_landed_tick_view import (
     AlreadyLandedTickView,
     PendingEscalationsByTask,
@@ -2108,6 +2109,8 @@ class Harness:
         # Released at dispatch in run(); bound and counting unit in the
         # orchestrator/src/orchestrator/landing_reject_emission.py docstring.
         self._landing_rejects = LandingRejectRecorder()
+        # Released at dispatch in _launch_slot; bound and WHY in already_landed_abstain_memo.py.
+        self._silent_abstains = SilentAbstainMemo()
         # task_id -> streak at the last time we asked the escalation queue
         # whether a veto-streak alarm was already open (same memo contract as
         # _zero_progress_filed_at above: keeps has_open_l1's pending-queue
@@ -14187,6 +14190,9 @@ class Harness:
         is consulted only after every veto above, and only to abstain early —
         the safety argument lives in
         ``orchestrator/src/orchestrator/already_landed_tick_view.py``.
+        Its ``main_sha`` keys a memo of silent-abstain verdicts, consulted after
+        every veto, that only ever abstains
+        (``orchestrator/src/orchestrator/already_landed_abstain_memo.py``).
         ``pending_escalations`` (task 8073) is the consult's shared
         pending-store snapshot, standing in for the per-candidate
         ``get_by_task(task_id, status='pending')`` read: a task id it lacks
@@ -14232,6 +14238,11 @@ class Harness:
 
         branch_tip_sha = await self.git_ops.resolve_branch_sha(branch)
         branch_exists = branch_tip_sha is not None
+        abstain_key = silent_abstain_key(
+            task_id, branch_tip_sha=branch_tip_sha, tick_view=tick_view, metadata=metadata,
+        )
+        if self._silent_abstains.holds(abstain_key):
+            return False
 
         if branch_tip_sha is not None and await self.git_ops.is_ancestor(
             branch, self.git_ops.config.main_branch,
@@ -14260,6 +14271,7 @@ class Harness:
                 # agent redoing landed work — the event makes that countable.
                 # git_error is recorded under its own reason, never as
                 # not_landed, and the producer's storm escape escalates it.
+                self._silent_abstains.remember(abstain_key, verdict)
                 return False
             if await self._delivered_checks_block(
                 task_id, metadata, site='dispatch-gate-already-on-main',
@@ -14349,6 +14361,7 @@ class Harness:
         if not verdict.accepted:
             # The recorded negative (git_error recorded as itself, and
             # escalated by the producer's storm escape): the task dispatches.
+            self._silent_abstains.remember(abstain_key, verdict)
             return False
         if await self._delivered_checks_block(
             task_id, metadata, site='dispatch-gate-content-equivalent',
@@ -14926,9 +14939,11 @@ class Harness:
         # where a resolving escalation would mis-classify a just-
         # dispatched task as an orphan and double-flip it.
         dispatched_esc_event = self._register_escalation_event(assignment.task_id)
-        # Dispatch ends the episode a landing reject was memoised
-        # for, so a reject that brings the task back re-announces.
+        # Dispatch ends the episode both landing-reject memos were kept
+        # for, so a reject that brings the task back is re-derived and
+        # re-announces.
         self._landing_rejects.release(assignment.task_id)
+        self._silent_abstains.forget(assignment.task_id)
         task = asyncio.create_task(
             self._run_slot(assignment, lease),
             name=f'workflow-{assignment.task_id}',
