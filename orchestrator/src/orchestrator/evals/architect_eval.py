@@ -15,6 +15,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
 
 from orchestrator.agents.invoke import invoke_agent
@@ -63,6 +64,8 @@ from .snapshots import (
 )
 
 logger = logging.getLogger(__name__)
+
+_RESERVE_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role='architect_eval')
 
 CreateWorktree = Callable[..., Awaitable[tuple[Path, str]]]
 CleanupWorktree = Callable[[Path, Path], Awaitable[None]]
@@ -308,6 +311,7 @@ class _ArchitectCall:
                 f'Architect eval {self.label}',
                 invoke_fn=timed_attempt,
                 backend=self.config.backend,
+                work_class=_RESERVE_CLASS,
                 **architect_invocation(self.task, self.config, prompt, self.worktree),
             )
         return result, artifacts

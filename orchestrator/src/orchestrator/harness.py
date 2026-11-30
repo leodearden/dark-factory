@@ -3442,6 +3442,10 @@ class Harness:
                 # fixture in test_digest.py's rollup tests.
                 project_id=self.config.fused_memory.project_id,
                 role='module_tagger',
+                work_class=WorkClass(
+                    kind=WorkKind.BACKGROUND, project_id=self.config.fused_memory.project_id,
+                    role='module_tagger',
+                ),
                 invoke_fn=invoke_agent,
                 prompt=prompt,
                 system_prompt=TAGGER_SYSTEM_PROMPT,
