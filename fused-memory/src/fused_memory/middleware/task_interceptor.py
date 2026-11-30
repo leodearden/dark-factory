@@ -143,6 +143,7 @@ from fused_memory.middleware.followup_hold import (
     repromote,
     starts_waiting,
 )
+from fused_memory.middleware.followup_parent import with_unfinished_parent_edge
 from fused_memory.middleware.followup_promotion_escalation import file_followup_promotion_failure
 from fused_memory.middleware.live_task_write_guard import (
     FileFindingFn,
@@ -4590,12 +4591,14 @@ class TaskInterceptor:
         A birth the hold rule matches is born deferred AND held behind the
         follow-up holder, and journals ``followup_held``. Since every planning
         birth carries ``human_decomposed``, only a marked finding-set member
-        matches (plans/follow-up-filing-shape-prd.md §3 decision 9).
+        matches (plans/follow-up-filing-shape-prd.md §3 decision 9). A
+        follow-up birth whose spawned_from parent is unfinished is also born
+        depending on it (docs/task-authoring.md §3.5).
 
         Returns ``{'task_id', 'status', 'planning_mode'}`` synchronously, plus
         ``held_by``, the holder's id, when the birth was held. A failure of the
-        hold or of the insert returns ``{'error', 'error_type'}``, and the
-        submitted task is not created.
+        parent read, the hold or the insert returns ``{'error', 'error_type'}``,
+        and the submitted task is not created.
         """
         normalized_metadata: dict[str, Any]
         if metadata is None:
@@ -4637,8 +4640,9 @@ class TaskInterceptor:
         task_id_str: str | None = None
         async with self._write_lock(project_id):
             try:
+                parent_kwargs = await with_unfinished_parent_edge(tm, project_root, kwargs, normalized_metadata)
                 held_kwargs, held_metadata, birth_holder = await hold_birth(
-                    tm, project_root, self._followup_holders, kwargs, normalized_metadata,
+                    tm, project_root, self._followup_holders, parent_kwargs, normalized_metadata,
                 )
                 add_result = await tm.add_task(
                     project_root=project_root,
@@ -4667,7 +4671,7 @@ class TaskInterceptor:
                 }
             except Exception as exc:
                 logger.exception(
-                    'submit_task[planning_mode]: the hold or tm.add_task failed for project=%s',
+                    'submit_task[planning_mode]: the parent read, the hold or tm.add_task failed for project=%s',
                     project_id,
                 )
                 return {'error': str(exc), 'error_type': type(exc).__name__}
@@ -5323,6 +5327,7 @@ class TaskInterceptor:
         tm = await self._ensure_taskmaster()
 
         async with self._write_lock(project_id):
+            kwargs = await with_unfinished_parent_edge(tm, project_root, kwargs, metadata)
             kwargs, metadata, birth_holder = await hold_birth(
                 tm, project_root, self._followup_holders, kwargs, metadata,
             )
