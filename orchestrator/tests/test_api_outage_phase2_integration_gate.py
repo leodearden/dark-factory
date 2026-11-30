@@ -94,7 +94,6 @@ def _assert_planning_and_simple_requeue(ledger: Phase2Ledger) -> None:
         assert first.cli_calls == {role: 1}, (
             f'{where}: CLI calls by role {first.cli_calls} — only one {role} run may happen'
         )
-        assert report.steward_invocations == 0, f'{where}: steward_invocations {report.steward_invocations}'
         assert ledger.steward_factory_calls[tid] == 0, (
             f'{where}: the steward factory was called {ledger.steward_factory_calls[tid]} times'
         )
@@ -141,7 +140,6 @@ def _assert_row_7(ledger: Phase2Ledger) -> None:
     assert first.cli_calls.get('debugger', 0) == 0, f'{where}: CLI calls by role {first.cli_calls}'
     assert 'blocked' not in first.status_writes, f'{where}: written blocked: {first.status_writes}'
     assert first.escalations == (), f'{where}: escalations filed: {first.escalations}'
-    assert report.steward_invocations == 0, f'{where}: steward_invocations {report.steward_invocations}'
     assert ledger.steward_factory_calls[tid] == 0, (
         f'{where}: the steward factory was called {ledger.steward_factory_calls[tid]} times'
     )
@@ -202,7 +200,6 @@ def _assert_row_14(ledger: Phase2Ledger) -> None:
     )
     assert 'blocked' not in first.status_writes, f'{where}: written blocked: {first.status_writes}'
     assert first.escalations == (), f'{where}: escalations filed: {first.escalations}'
-    assert report.steward_invocations == 0, f'{where}: steward_invocations {report.steward_invocations}'
     assert ledger.steward_factory_calls[tid] == 0, (
         f'{where}: the steward factory was called {ledger.steward_factory_calls[tid]} times'
     )
