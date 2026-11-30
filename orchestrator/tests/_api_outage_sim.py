@@ -28,7 +28,7 @@ import os
 import random
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypedDict, Unpack
@@ -39,7 +39,7 @@ from _orch_helpers import HermeticMcpSession
 from escalation.queue import EscalationQueue
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.scheduler import Scheduler, TaskAssignment
@@ -61,13 +61,17 @@ __all__ = [
     'failing_verify_result',
     'healthy_implementer_result',
     'incident_529_result',
-    'merged_done',
+    'install_scenario',
     'one_step_plan',
     'open_lane',
     'package_default_config',
     'reify_4429_wedge_result',
     'sigkill_wedge_result',
+    'stub_lane_setup',
+    'stub_merge_landing',
     'stub_recovery_probes',
+    'stub_review_passing',
+    'stub_verify_passing',
 ]
 
 PROVIDER_529_ERROR = (
@@ -266,6 +270,14 @@ def package_default_config(tmp_path: Path, **knobs: Unpack[SubstrateKnobs]) -> O
     )
 
 
+def install_scenario(
+    monkeypatch: pytest.MonkeyPatch, build_workflow: Callable[..., TaskWorkflow], cli: CliScript,
+) -> None:
+    """``_run_slot`` builds its workflows with *build_workflow*, and every agent CLI call reaches *cli*."""
+    monkeypatch.setattr('orchestrator.harness.build_workflow', build_workflow)
+    monkeypatch.setattr('orchestrator.workflow.invoke_with_cap_retry', cli)
+
+
 def build_outage_harness(
     config: OrchestratorConfig,
     store: OutageTaskStore,
@@ -338,13 +350,22 @@ def one_step_plan(task_id: str) -> dict:
 
 
 def open_lane(wf: TaskWorkflow, lane: Path, cli: CliScript) -> TaskArtifacts:
-    """What worktree setup leaves behind in the existing *lane*: initialised artifacts, registered with *cli*."""
+    """What worktree setup leaves behind in the existing *lane*: initialised artifacts and the
+    lane ``.task/`` links into them, registered with *cli*. No base commit is recorded."""
     artifacts = TaskArtifacts.for_task(lane, wf.task_id)
     artifacts.init(wf.task_id, wf.task.get('title', ''), wf.task.get('description', ''))
+    artifacts.ensure_lane_symlinks()
     wf.worktree = lane
     wf.artifacts = artifacts
     cli.register_worktree(lane, wf.task_id, artifacts)
     return artifacts
+
+
+def stub_lane_setup(
+    wf: TaskWorkflow, monkeypatch: pytest.MonkeyPatch, setup: Callable[[str], Awaitable[None]],
+) -> None:
+    """Worktree setup is *setup*, called with the branch name; it ends by calling ``open_lane``."""
+    monkeypatch.setattr(wf, '_setup_worktree_and_artifacts', setup)
 
 
 def stub_recovery_probes(wf: TaskWorkflow, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -357,8 +378,20 @@ def stub_recovery_probes(wf: TaskWorkflow, monkeypatch: pytest.MonkeyPatch) -> N
         monkeypatch.setattr(wf, probe, AsyncMock(return_value=None))
 
 
-def merged_done(wf: TaskWorkflow):
-    """The merge phase landing: the done write, then the DONE phase, as the real tail orders them."""
+def stub_verify_passing(wf: TaskWorkflow, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The verify/debugfix loop passes without running a verify or an agent."""
+    monkeypatch.setattr(wf, '_verify_debugfix_loop', AsyncMock(return_value=WorkflowOutcome.DONE))
+
+
+def stub_review_passing(wf: TaskWorkflow, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The review phase passes without running a reviewer: no blocking issue, no suggestion."""
+    monkeypatch.setattr(wf, '_review', AsyncMock(return_value=ReviewAggregation(
+        has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
+    )))
+
+
+def stub_merge_landing(wf: TaskWorkflow, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The merge phase lands: the done write, then the DONE phase, as the real tail orders them."""
 
     async def merge_and_finalise(branch_name: str) -> WorkflowOutcome:
         wf._enter_phase(WorkflowState.MERGE)
@@ -366,4 +399,4 @@ def merged_done(wf: TaskWorkflow):
         wf._enter_phase(WorkflowState.DONE)
         return WorkflowOutcome.DONE
 
-    return merge_and_finalise
+    monkeypatch.setattr(wf, '_merge_and_finalise', merge_and_finalise)

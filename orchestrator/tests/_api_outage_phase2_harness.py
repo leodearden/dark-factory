@@ -11,17 +11,20 @@ loop, whose task verify fails so the debugger runs). A quality-error control
 runs the same real review arm, but its reviewer completes without leaving a
 verdict. Every other role the cast reaches is healthy.
 
-The review arm computes its diff with git, and the debugfix loop reads HEAD
-around the debugger, so those members' lanes are real repositories: ``main``
-plus the task branch carrying one commit. Every other lane is a bare directory.
-The debugfix member runs with ``escalate_preexisting_main_break`` off, so a
+Every lane is a real repository checked out on the task branch forked from
+``main``, as worktree setup leaves it: the planning path probes the branch for
+committed work, the review arm computes its diff with git, and the debugfix
+loop reads HEAD around the debugger. A member dispatched with a plan finds its
+branch one commit ahead, standing for its healthy implementer's work. The
+debugfix member runs with ``escalate_preexisting_main_break`` off, so a
 failing verify goes straight to the debugger rather than to a real verify of
 main.
 
 Every member is first dispatched at t=0. Each provider-down member is then
 re-dispatched once the cooldown its last requeue armed has run out, until the
 transient requeue cap blocks it; the members' dispatches interleave on the one
-clock, as they would during a real outage.
+clock, as they would during a real outage. A member whose dispatch ends any
+other way is not re-dispatched, so the gate's row assertions report it.
 
 Each provider-down member gets a recording steward factory. The workflow calls
 a steward factory only once an L0 is pending, so a recorded call is the
@@ -54,11 +57,15 @@ from _api_outage_sim import (
     failing_verify_result,
     healthy_implementer_result,
     incident_529_result,
-    merged_done,
+    install_scenario,
     one_step_plan,
     open_lane,
     package_default_config,
+    stub_lane_setup,
+    stub_merge_landing,
     stub_recovery_probes,
+    stub_review_passing,
+    stub_verify_passing,
 )
 from _workflow_helpers import _init_repo, _make_resolving_steward
 from escalation.models import Escalation
@@ -67,7 +74,6 @@ from shared.scheduler_state import RequeueCooldown
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import reviewers_for
-from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.scheduler import RequeueRecord, TaskAssignment
@@ -194,10 +200,6 @@ class _Member:
     def starts_planned(self) -> bool:
         return self.phase not in (OutagePhase.PLANNING, OutagePhase.SIMPLE_TASK)
 
-    @property
-    def needs_git(self) -> bool:
-        return self.phase in (OutagePhase.REVIEW, OutagePhase.DEBUGFIX)
-
     def assignment(self) -> TaskAssignment:
         return cast_assignment(
             self.task_id, description=f'{self.phase} outage cast member', metadata=self.metadata,
@@ -217,8 +219,8 @@ def _verdictless_review_result() -> AgentResult:
     )
 
 
-def _down_for(roles: frozenset[str], make_result: Callable[[], AgentResult]) -> AgentScript:
-    """*roles* meet *make_result*; every other role finds the provider healthy."""
+def _roles_answer(roles: frozenset[str], make_result: Callable[[], AgentResult]) -> AgentScript:
+    """*roles* are answered by *make_result*; every other role finds the provider healthy."""
 
     def script(role: str, _n: int) -> AgentResult:
         return make_result() if role in roles else healthy_implementer_result()
@@ -281,37 +283,31 @@ class _WorkflowFactory:
         })
         self._sequence += 1
         lane = self._dispatch_root / f'{self._sequence:03d}-{member.task_id}' / 'lane'
-        self._monkeypatch.setattr(
-            wf, '_setup_worktree_and_artifacts', self._setup(wf, lane, git=member.needs_git),
-        )
+        stub_lane_setup(wf, self._monkeypatch, self._setup(wf, lane, implemented=member.starts_planned))
         stub_recovery_probes(wf, self._monkeypatch)
         if member.phase is not OutagePhase.DEBUGFIX:
-            self._monkeypatch.setattr(
-                wf, '_verify_debugfix_loop', AsyncMock(return_value=WorkflowOutcome.DONE),
-            )
+            stub_verify_passing(wf, self._monkeypatch)
         if member.phase is not OutagePhase.REVIEW:
-            self._monkeypatch.setattr(wf, '_review', AsyncMock(return_value=ReviewAggregation(
-                has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
-            )))
-        self._monkeypatch.setattr(wf, '_merge_and_finalise', merged_done(wf))
+            stub_review_passing(wf, self._monkeypatch)
+        stub_merge_landing(wf, self._monkeypatch)
         return wf
 
-    def _setup(self, wf: TaskWorkflow, lane: Path, *, git: bool):
+    def _setup(self, wf: TaskWorkflow, lane: Path, *, implemented: bool):
         async def setup_worktree_and_artifacts(branch_name: str) -> None:
-            if git:
-                _seed_task_branch(lane, branch_name)
-            else:
-                lane.mkdir(parents=True)
+            _seed_task_branch(lane, branch_name, implemented=implemented)
             open_lane(wf, lane, self._cli)
 
         return setup_worktree_and_artifacts
 
 
-def _seed_task_branch(lane: Path, branch_name: str) -> None:
-    """*lane* as a real checkout of *branch_name*, one commit ahead of ``main``."""
+def _seed_task_branch(lane: Path, branch_name: str, *, implemented: bool) -> None:
+    """*lane* as a real checkout of *branch_name* forked from ``main``; an *implemented*
+    branch is one commit ahead."""
     lane.parent.mkdir(parents=True)
     _init_repo(lane)
     _git(lane, 'checkout', '-q', '-b', branch_name)
+    if not implemented:
+        return
     lib = lane / 'lib.py'
     lib.write_text(lib.read_text() + '\n\ndef farewell(name: str) -> str:\n    return f"Bye, {name}"\n')
     _git(lane, 'commit', '-q', '-am', 'Add farewell')
@@ -339,19 +335,20 @@ class _Simulation:
         self.members = (
             _Member(
                 self.cast.planning, OutagePhase.PLANNING,
-                _down_for(frozenset({'architect'}), incident_529_result),
+                _roles_answer(frozenset({'architect'}), incident_529_result),
             ),
             _Member(
                 self.cast.simple, OutagePhase.SIMPLE_TASK,
-                _down_for(frozenset({'simple_task'}), incident_529_result),
+                _roles_answer(frozenset({'simple_task'}), incident_529_result),
             ),
-            _Member(self.cast.review, OutagePhase.REVIEW, _down_for(reviewers, incident_529_result)),
+            _Member(self.cast.review, OutagePhase.REVIEW, _roles_answer(reviewers, incident_529_result)),
             _Member(
                 self.cast.debugfix, OutagePhase.DEBUGFIX,
-                _down_for(frozenset({'debugger'}), incident_529_result),
+                _roles_answer(frozenset({'debugger'}), incident_529_result),
             ),
             _Member(
-                self.cast.control, OutagePhase.REVIEW, _down_for(reviewers, _verdictless_review_result),
+                self.cast.control, OutagePhase.REVIEW,
+                _roles_answer(reviewers, _verdictless_review_result),
             ),
         )
         self.clock = SimClock()
@@ -369,8 +366,7 @@ class _Simulation:
             {m.task_id: m for m in self.members}, self.stewards, self.verify,
             tmp_path / 'dispatches', self.cli, monkeypatch,
         )
-        monkeypatch.setattr('orchestrator.harness.build_workflow', factory)
-        monkeypatch.setattr('orchestrator.workflow.invoke_with_cap_retry', self.cli)
+        install_scenario(monkeypatch, factory, self.cli)
         self.dispatches: list[Phase2Dispatch] = []
 
     async def run(self) -> None:
@@ -380,11 +376,16 @@ class _Simulation:
             at, _, member = heapq.heappop(arrivals)
             self.clock.advance_to(at)
             record = await self.dispatch(member)
-            if member.task_id in self.cast.provider_down and not self._blocked(member.task_id):
+            if self._awaits_redispatch(record):
                 heapq.heappush(arrivals, (self._redispatch_at(record), next(sequence), member))
 
-    def _blocked(self, task_id: str) -> bool:
-        return self.store.statuses()[task_id] == 'blocked'
+    def _awaits_redispatch(self, record: Phase2Dispatch) -> bool:
+        """A provider-down member re-pends after each requeue until the cap blocks it."""
+        return (
+            record.task_id in self.cast.provider_down
+            and record.report.outcome is WorkflowOutcome.REQUEUED
+            and self.store.statuses()[record.task_id] != 'blocked'
+        )
 
     def _redispatch_at(self, record: Phase2Dispatch) -> float:
         task_id = record.task_id

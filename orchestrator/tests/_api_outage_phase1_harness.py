@@ -21,7 +21,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 from _api_outage_sim import (
@@ -34,20 +33,23 @@ from _api_outage_sim import (
     dispatch,
     healthy_implementer_result,
     incident_529_result,
-    merged_done,
+    install_scenario,
     one_step_plan,
     open_lane,
     package_default_config,
     reify_4429_wedge_result,
     sigkill_wedge_result,
+    stub_lane_setup,
+    stub_merge_landing,
     stub_recovery_probes,
+    stub_review_passing,
+    stub_verify_passing,
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.scheduler_state import RequeueCooldown
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import WarmLaneReseedContaminated
 from orchestrator.harness import TaskReport
@@ -237,17 +239,11 @@ class _WorkflowFactory:
         lane = self._dispatch_root / f'{next(self._sequence):03d}-{task_id}' / 'lane'
         self._dispatches[task_id] += 1
         contaminated = task_id in self._contaminated_first_lane and self._dispatches[task_id] == 1
-        self._monkeypatch.setattr(
-            wf, '_setup_worktree_and_artifacts', self._setup(wf, lane, contaminated=contaminated),
-        )
+        stub_lane_setup(wf, self._monkeypatch, self._setup(wf, lane, contaminated=contaminated))
         stub_recovery_probes(wf, self._monkeypatch)
-        self._monkeypatch.setattr(
-            wf, '_verify_debugfix_loop', AsyncMock(return_value=WorkflowOutcome.DONE),
-        )
-        self._monkeypatch.setattr(wf, '_review', AsyncMock(return_value=ReviewAggregation(
-            has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
-        )))
-        self._monkeypatch.setattr(wf, '_merge_and_finalise', merged_done(wf))
+        stub_verify_passing(wf, self._monkeypatch)
+        stub_review_passing(wf, self._monkeypatch)
+        stub_merge_landing(wf, self._monkeypatch)
         self._latest[task_id] = wf
         return wf
 
@@ -287,8 +283,7 @@ class _Simulation:
             tmp_path / 'dispatches', self.cli, monkeypatch,
             contaminated_first_lane=frozenset({self.cast.genuine}),
         )
-        monkeypatch.setattr('orchestrator.harness.build_workflow', self.factory)
-        monkeypatch.setattr('orchestrator.workflow.invoke_with_cap_retry', self.cli)
+        install_scenario(monkeypatch, self.factory, self.cli)
         self._sequence = itertools.count()
         self.dispatches: list[DispatchRecord] = []
 
