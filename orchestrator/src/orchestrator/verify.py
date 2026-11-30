@@ -7720,6 +7720,7 @@ def admission_policy(config: OrchestratorConfig) -> AdmissionPolicy:
         slots=config.verify_admission_task_slots,
         order=config.verify_admission_order,
         promote_after_secs=config.verify_admission_background_promote_secs,
+        priority_age_secs=config.verify_admission_priority_age_secs,
     )
 
 

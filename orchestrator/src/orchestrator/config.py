@@ -4873,13 +4873,17 @@ class OrchestratorConfig(BaseSettings):
     verify_admission_pytest_n: str = Field(default='auto')
     # The in-process admission gate in front of that flock slot (task 5628;
     # plans/verify-admission-fifo-prd.md). The code default 'unordered' keeps
-    # today's random winner; a project flips to 'arrival' in its yaml. Promote
-    # is the gate age at which a background waiter ranks with task verifies,
-    # keeping its own arrival stamp. The alarm age sits above today's p90 wait
-    # (about 11h), so it is not a standing alarm.
+    # today's random winner; a project flips to 'arrival' or 'priority' in its
+    # yaml. Promote is the gate age at which a background waiter ranks with task
+    # verifies, keeping its own arrival stamp. The alarm age sits above today's
+    # p90 wait (about 11h), so it is not a standing alarm. Under 'priority'
+    # (task 8261) a task leg below 'high' rises one tier per priority age; the
+    # default's derivation is plans/priority-at-later-gates-prd.md D9, measured
+    # by scripts/verify_admission_promotion_period.py.
     verify_admission_order: AdmissionOrder = Field(default='unordered')
     verify_admission_background_promote_secs: float = Field(default=7200.0, gt=0)
     verify_admission_wait_alarm_secs: float = Field(default=43200.0, gt=0)
+    verify_admission_priority_age_secs: float = Field(default=14400.0, gt=0)
 
     # Steward lifecycle
     steward_lifetime_budget: float = Field(default=12.0)
@@ -7532,7 +7536,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # seventh, `_pytest_n`) — all seven knobs are green-tier: an operator
         # can retune slot counts / nice tiers / the -n cap / toggle the gate
         # without a process restart. The admission gate's knobs (task 5628)
-        # are read at each grant (slots/order/promote) or each watch tick
+        # are read at each grant (slots/order/promote/priority age) or each watch tick
         # (alarm), so a reload applies to the next grant or tick.
         'verify_admission_enabled',
         'verify_admission_task_slots',
@@ -7544,6 +7548,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'verify_admission_order',
         'verify_admission_background_promote_secs',
         'verify_admission_wait_alarm_secs',
+        'verify_admission_priority_age_secs',
         # Per-role verify scope CPUWeight (task 5205): read at each verify scope
         # spawn (verify.py::_resolve_scope_cpu_weight), so a reload applies from
         # the next spawn; a scope already running keeps the weight it started with.
