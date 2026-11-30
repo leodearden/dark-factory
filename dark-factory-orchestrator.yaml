@@ -1613,6 +1613,14 @@ merge_train_max_members: 3
 # serialized), accepted against the oversubscription-flake churn it removes.
 merge_verify_max_concurrent_modules: 1
 
+# Detached merge-lane main-health probes run one at a time
+# (orchestrator/src/orchestrator/main_probe_turns.py::MainProbeTurns). The
+# merge verify and the synchronous probe are not counted, and the probes run at
+# role merge, so they never wait on task admission. Green tier: live-tunable
+# via mcp__escalation__reload_config. Design:
+# plans/verify-oversubscription-control-prd.md §10.
+deferred_main_probe_max_concurrent: 1
+
 # Verify-result cache in log mode for both roles: plans/verify-result-cache-prd.md § Modes and rollout, A3.
 # The code default stays off; merge 'on' waits for epsilon (task 5655).
 # Remote replay logs first (A5.2); 'on' is an operator action after three days in log, and remote_merge_mode on also waits for epsilon (task 5655).

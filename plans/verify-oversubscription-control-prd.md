@@ -111,3 +111,32 @@ No reciprocal ambiguity. G4 satisfied.
 ## META check
 
 Complete/coherent/good under decompose: the mechanism is fully resolved (semaphore-on-tasks + three nice tiers, per-pytest granularity), every hard constraint is a named contract clause, all substrate is verified, the integration gate (T4) closes the G2 loop, and the two follow-ups the user asked for (merge fan-out cap = T5; `-n`/N tuning = T6) are explicit tasks later in the DAG. No open design questions remain.
+
+## 10. Merge verify and main-health probe concurrency (task 5139)
+
+Added 2026-11-30.
+
+**The merge verify gets no new cap.** Leo's 2026-11-20 ruling on gate task 10572
+(`plans/gate-10572-verify-balance-2026-11-19/RULINGS.md`, ruling 1): merge verifies get no cap and no
+share. On 2026-11-19 both hosts ran merge verifies 83 to 88 percent of the time with 77 requests waiting
+(`EVIDENCE.md` in the same folder), so a cap would cost landings. A merge verify is already bounded by
+structure: `verify_runner.py::HostAllocator` holds one slot per host, `merge_verify_max_concurrent_modules`
+bounds its module fan-out, and `PYTEST_XDIST_AUTO_NUM_WORKERS` pins its `-n`.
+
+**The main-health probe runs at its caller's role.** `verify.py::verify_failure_is_preexisting_on_main`
+takes a required `role` and admits every verify it runs under it: the signature probe and both isolated
+confirm re-runs. The task path (`workflow.py`) passes `task`, so its probe is gated as a task verify. The
+merge lane (`merge_lane/main_health_probe.py::_bare_main_fails_alike`) passes `merge`, so its probes never
+wait on task admission. The junit baseline diff runs only for `merge`, since only a merge-role
+full-breadth verify yields the ids it compares. Under `merge_verify_breadth: full` a merge-role signature
+probe measures main at the merge gate's own breadth, which is the like-for-like comparison.
+
+**Detached merge-lane probes are bounded.** `main_probe_turns.py::MainProbeTurns` lets at most
+`deferred_main_probe_max_concurrent` (green tier, default 1) detached probes run at once; the rest wait in
+arrival order. The merge worker owns one instance and passes it in every `MainHealthProbeHandles` it
+builds. The synchronous probe (`classify_main_health_red`, reached by the solo re-verify and train
+callers) runs inside the merge slot its caller holds and is never counted. A limit of 1 also turns a
+duplicate probe of the same main SHA into a cache hit.
+
+**Unchanged:** `verify.py::_admission_slot`, the role set of `shared/verify_admission.py::is_gated_role`,
+and the merge `-n` exemption.
