@@ -908,6 +908,35 @@ async def test_an_over_long_candidate_names_its_payload_hash_in_the_cut_fact(tmp
     assert embedding_cut_subjects(caplog) == [candidate.payload_hash()]
 
 
+_LONE_SURROGATE_TITLE = 'a\ud800b'
+
+
+@pytest.mark.asyncio
+async def test_a_fileless_candidate_holding_a_lone_surrogate_is_embedded(tmp_path):
+    embedder = _windowed_embedder()
+    async with _open_stack(tmp_path / 'project', SqliteTaskBackend, embedder=embedder) as stack:
+        prepared = await stack.prepare(CandidateTask(title=_LONE_SURROGATE_TITLE))
+
+    assert _unavailable(prepared) == ()
+    assert embedder.inputs == ['ab']
+
+
+@pytest.mark.asyncio
+async def test_an_over_long_candidate_holding_a_lone_surrogate_is_cut_without_a_subject(
+    tmp_path, caplog,
+):
+    capture_embedding_cuts(caplog)
+    async with _open_stack(
+        tmp_path / 'project', SqliteTaskBackend, embedder=_windowed_embedder(),
+    ) as stack:
+        prepared = await stack.prepare(
+            CandidateTask(title=_LONE_SURROGATE_TITLE, description=_OVER_THE_WINDOW),
+        )
+
+    assert _unavailable(prepared) == ()
+    assert embedding_cut_subjects(caplog) == [None]
+
+
 @pytest.mark.asyncio
 async def test_a_refused_embedding_is_curated_over_the_remaining_streams_not_deferred(
     tmp_path, caplog,

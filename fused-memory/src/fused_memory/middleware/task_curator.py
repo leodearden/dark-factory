@@ -2670,7 +2670,7 @@ class TaskCurator:
         embedder = await self._get_embedder()
         text = embedding_text(
             candidate.title, candidate.description, candidate.files_to_modify,
-            subject=candidate.payload_hash(),
+            subject=_cut_subject(candidate),
         )
         embedding = await embedder.create(text)
         client = await self._get_qdrant()
@@ -3475,6 +3475,19 @@ def _with_stream_census(decision: CuratorDecision, bundle: PreparedCandidate) ->
         unavailable_streams=bundle.withheld.unavailable_streams,
         every_stream_refused=bundle.withheld.every_stream_refused,
     )
+
+
+def _cut_subject(candidate: CandidateTask) -> str | None:
+    """*candidate*'s decision-cache key, naming it in an embedding cut fact, or None when it has none.
+
+    A lone surrogate leaves the candidate without a key, since ``payload_hash``
+    cannot encode it, while its embedding input drops it and still reads: the
+    label must not fail the read it labels.
+    """
+    try:
+        return candidate.payload_hash()
+    except UnicodeEncodeError:
+        return None
 
 
 def _count_absent(task_ids: Iterable[str], admitted: set[str]) -> int:
