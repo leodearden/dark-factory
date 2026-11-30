@@ -7,6 +7,7 @@ automatic pin is not.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 from collections import deque
@@ -228,11 +229,17 @@ async def _b2_gate(tmp_path: Path) -> AsyncIterator[tuple[UsageGate, CostStore]]
         await store.close()
 
 
-async def _served(gate: UsageGate, store: CostStore) -> list[dict]:
-    """The details of every ``reserve_served`` row, once the gate's background writes have drained."""
-    await gate.shutdown()
-    rows = await store.account_events_in_window(*_ANY_TIME, event_type='reserve_served')
-    return [json.loads(row['details']) for row in rows]
+async def _served(store: CostStore) -> list[dict]:
+    """The details of every ``reserve_served`` row, once the gate's fire-and-forget write landed.
+
+    ``UsageGate.shutdown`` cancels a write still pending, so the rows are awaited, not drained.
+    The per-test timeout is the only hang backstop.
+    """
+    while True:
+        rows = await store.account_events_in_window(*_ANY_TIME, event_type='reserve_served')
+        if rows:
+            return [json.loads(row['details']) for row in rows]
+        await asyncio.sleep(0)
 
 
 def _succeeded(**fields: object) -> AgentResult:
@@ -296,7 +303,7 @@ class TestEssentialWorkIsServedByTheReserve:
             ):
                 report = await checkpoint.run_focused()
             waiting = gate.reserve_waiters
-            served = await _served(gate, store)
+            served = await _served(store)
 
         assert report.outcome is not ReviewOutcome.SKIPPED_CAPPED
         assert waiting == 0
@@ -308,7 +315,7 @@ class TestEssentialWorkIsServedByTheReserve:
             h = _rotation_harness(tmp_path, gate)
             with patch('orchestrator.harness.invoke_agent', new=AsyncMock(return_value=_succeeded())):
                 result = await h._run_watcher_rotation()
-            served = await _served(gate, store)
+            served = await _served(store)
 
         assert (result.success, result.account_name) == (True, RESERVE_ACCOUNT)
         assert [(row['kind'], row['role']) for row in served] == [
@@ -327,7 +334,7 @@ class TestEssentialWorkIsServedByTheReserve:
                     prompt='handle it', cwd=steward.worktree, mcp_config={},
                     per_invocation_budget=3.0, escalation=_make_escalation(),
                 )
-            served = await _served(gate, store)
+            served = await _served(store)
 
         assert result.account_name == RESERVE_ACCOUNT
         assert steward.metrics.subprocess_attempts == 1
@@ -349,7 +356,7 @@ class TestEssentialWorkIsServedByTheReserve:
             steward.usage_gate = gate
             with patch('orchestrator.steward.invoke_agent', new=AsyncMock(return_value=_succeeded())):
                 await steward._pre_triage_suggestions(escalation)
-            served = await _served(gate, store)
+            served = await _served(store)
 
         assert (steward.metrics.invocations, steward.metrics.subprocess_attempts) == (1, 1)
         assert [(row['kind'], row['role'], row['task_id']) for row in served] == [
