@@ -2902,8 +2902,7 @@ class TaskCurator:
         Gate-less, no per-call OAuth token is passed, so the CLI needs the login
         in its default config dir, which an isolated one would hide. Concurrent
         gated calls share this dir safely: each authenticates from its own
-        ``CLAUDE_CODE_OAUTH_TOKEN``, never from the ``.credentials.json`` they
-        all rewrite (``shared/tests/test_config_dir_credentials_live.py``).
+        ``CLAUDE_CODE_OAUTH_TOKEN``, and the dir holds no credential.
 
         The dead-PID sweep runs on a worker thread and is not awaited: it
         reclaims other processes' leftovers, so no call depends on it, and a

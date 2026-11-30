@@ -52,8 +52,9 @@ session:
   with no admissible seat ends the run at once.
 - ``--timeout-secs`` bounds the whole run, failovers and the cooldowns
   between them included.
-- The leased token lives in the run's config dir and is removed on every exit
-  that reaches ``run``'s ``finally`` (a SIGKILL leaves it).
+- The seat's token reaches the CLI only as ``CLAUDE_CODE_OAUTH_TOKEN``; the
+  run's config dir under ``data/sitting/config/`` holds the session transcript
+  and no credential.
 - An empty pool skips the night (exit 1): the host login is never a fallback.
 
 The runner builds the child's env as ``shared.secret_env.agent_subprocess_env``
@@ -274,13 +275,10 @@ def run(settings: Settings, *, gate: Any = None) -> int:
     inbox = _new_inbox(root)
     sitting_data = root / SITTING_DATA_PATH
     config_dir = TaskConfigDir(f'nightly-prepare-{inbox.name}', base_dir=sitting_data / 'config')
-    try:
-        return _run_confined(
-            claude=claude, settings=settings, mcp_config=mcp_config, gate=gate, config_dir=config_dir,
-            root=root, inbox=inbox, grants=(sitting_data, _ensure_uv_cache()),
-        )
-    finally:
-        config_dir.remove_credentials()
+    return _run_confined(
+        claude=claude, settings=settings, mcp_config=mcp_config, gate=gate, config_dir=config_dir,
+        root=root, inbox=inbox, grants=(sitting_data, _ensure_uv_cache()),
+    )
 
 
 def _ensure_uv_cache() -> Path:

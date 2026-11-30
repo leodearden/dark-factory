@@ -967,16 +967,18 @@ class UsageGate:
         # creating this process's own, so our fresh dirs are never sweep
         # candidates (task 3086).
         _sweep_stale_probe_dirs_once()
-        # Per-(account, pid) probe config dirs (PRD §6 task θ, finding 5):
-        # concurrent probes across the ~6-process fleet, and the SIGHUP
-        # parallel all-account probe gather within one process, must not
-        # share a single .credentials.json. pid disambiguates cross-process
-        # same-account probes; acct.name disambiguates same-process
-        # cross-account probes.
+        # Per-(account, pid) probe config dirs (PRD §6 task θ, finding 5).
+        # They hold no credential: each probe authenticates from its own
+        # CLAUDE_CODE_OAUTH_TOKEN. The split remains so that concurrent probes
+        # (across the fleet's processes, and the SIGHUP parallel all-account
+        # gather within one) each keep their own CLI session state: pid
+        # separates cross-process same-account probes; acct.name separates
+        # same-process cross-account probes. The trailing pid is also what
+        # the dead-PID sweep above reads to recognise a dead owner's dir.
         #
-        # That per-(account, pid) naming fixed the race but made the dirs
-        # unbounded in /tmp, since nothing reclaimed them once their owner
-        # died (task 3086). They are now covered from both ends:
+        # That per-(account, pid) naming made the dirs unbounded in /tmp,
+        # since nothing reclaimed them once their owner died (task 3086).
+        # They are now covered from both ends:
         # cleanup_at_exit handles clean exits — including the constructors
         # that never call shutdown() (orchestrator/evals/runner.py,
         # fused_memory/reconciliation/harness.py) — and the sweep above
@@ -3184,8 +3186,7 @@ class UsageGate:
         _PROBE_TIMEOUT = 30
 
         config_dir = self._config_dir_for(acct)
-        if acct.token is not None:
-            config_dir.write_credentials(acct.token)
+        config_dir.recreate_if_missing()
 
         cmd = [
             claude_binary_spec(),

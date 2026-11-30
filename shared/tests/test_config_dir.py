@@ -848,21 +848,74 @@ class TestTaskConfigDirCleanupAtExit:
         assert register.call_count == 2
 
 
-class TestRemoveCredentials:
-    def test_removes_the_token_and_keeps_the_rest(self, tmp_path):
-        config_dir = TaskConfigDir('creds', base_dir=tmp_path)
-        config_dir.write_credentials('tok')
+class TestConfigDirLifecycle:
+
+    def test_directory_exists_on_creation(self, tmp_path):
+        """TaskConfigDir creates the directory on init."""
+        d = TaskConfigDir('lifecycle-test', base_dir=tmp_path)
+        assert d.path.exists()
+        assert d.path.is_dir()
+        d.cleanup()
+
+    def test_cleanup_removes_everything(self, tmp_path):
+        """Cleanup removes the directory and all contents."""
+        d = TaskConfigDir('full-cleanup', base_dir=tmp_path)
+        session = d.path / 'projects' / '-tmp' / 'session.jsonl'
+        session.parent.mkdir(parents=True)
+        session.write_text('{}\n')
+        path = d.path
+        d.cleanup()
+        assert not path.exists()
+
+    def test_symlinks_created_for_settings(self, tmp_path):
+        """Symlinks created for settings.json if source exists."""
+        # Create a mock ~/.claude/settings.json
+        fake_home_claude = tmp_path / 'home_claude'
+        fake_home_claude.mkdir()
+        settings = fake_home_claude / 'settings.json'
+        settings.write_text('{}')
+
+        with patch('shared.config_dir._HOME_CLAUDE', fake_home_claude):
+            d = TaskConfigDir('symlink-test', base_dir=tmp_path)
+
+        link = d.path / 'settings.json'
+        assert link.exists()
+        assert link.is_symlink()
+        assert link.resolve() == settings.resolve()
+        d.cleanup()
+
+
+class TestRecreateIfMissing:
+    def test_a_removed_dir_comes_back_with_its_settings_link_and_a_warning(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        home_claude = tmp_path / 'home-claude'
+        home_claude.mkdir()
+        (home_claude / 'settings.json').write_text('{}')
+        monkeypatch.setattr(config_dir_module, '_HOME_CLAUDE', home_claude)
+        config_dir = TaskConfigDir('reaped', base_dir=tmp_path / 'base')
+        shutil.rmtree(tmp_path / 'base')
+
+        with caplog.at_level(logging.WARNING, logger='shared.config_dir'):
+            config_dir.recreate_if_missing()
+
+        assert config_dir.path.is_dir()
+        assert (config_dir.path / 'settings.json').resolve() == home_claude / 'settings.json'
+        assert [r.getMessage() for r in caplog.records] == [
+            f'Config dir {config_dir.path} was deleted — recreating',
+        ]
+
+    def test_a_present_dir_is_left_alone_silently(self, tmp_path, caplog):
+        config_dir = TaskConfigDir('present', base_dir=tmp_path)
         transcript = config_dir.path / 'projects' / 'p' / 's.jsonl'
         transcript.parent.mkdir(parents=True)
         transcript.write_text('{}')
 
-        config_dir.remove_credentials()
+        with caplog.at_level(logging.WARNING, logger='shared.config_dir'):
+            config_dir.recreate_if_missing()
 
-        assert not (config_dir.path / '.credentials.json').exists()
-        assert transcript.exists()
-
-    def test_is_a_no_op_without_credentials(self, tmp_path):
-        TaskConfigDir('creds', base_dir=tmp_path).remove_credentials()
+        assert transcript.read_text() == '{}'
+        assert not caplog.records
 
 
 class TestAmbientConfigDir:

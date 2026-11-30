@@ -699,15 +699,15 @@ def test_the_entry_point_pins_landlock(tmp_path, monkeypatch, capsys, pool):
     assert "backend='landlock'" in capsys.readouterr().err
 
 
-def test_the_leased_token_is_the_config_dirs_login_for_the_run_only(tmp_path, pool):
+def test_the_leased_token_reaches_the_cli_only_through_its_env(tmp_path, pool):
     fake = _fake_claude(tmp_path)
 
     assert _run(fake, pool) == mod.EXIT_OK
 
     call = fake.only_call()
-    assert json.loads(call['credentials']) == {'claudeAiOauth': {'accessToken': TOKEN_B}}
-    assert call['credentials_mode'] == 0o600
-    assert not (Path(call['env']['CLAUDE_CONFIG_DIR']) / '.credentials.json').exists()
+    assert call['env']['CLAUDE_CODE_OAUTH_TOKEN'] == TOKEN_B
+    assert 'credentials' not in call
+    assert _credentials_left(tmp_path) == []
 
 
 # ---------------------------------------------------------------------------

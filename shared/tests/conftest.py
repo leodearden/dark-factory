@@ -77,7 +77,7 @@ def reload_module_under_env(monkeypatch):
     during fixture SETUP and so dodged the hazard only by accident.
 
     Shared by every test module in this directory (visible via ``conftest.py``):
-    ``test_usage_gate``, ``test_cli_invoke_integration`` and
+    ``test_cli_invoke_integration`` and
     ``test_startup_completion_fixtures`` via ``test_oauth_accounts.py``, and
     ``test_cli_invoke_integration`` via ``test_cross_account_evidence.py``.
 

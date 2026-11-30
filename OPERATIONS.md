@@ -6889,8 +6889,9 @@ supersedes `data/afk-digest.md`, which was last written 2026-08-19.
    rejected (401/403), hands the run to the next seat, and a capped session
    that had made progress resumes there. It never parks: after one pass
    over the pool it gives up. Its `CLAUDE_CONFIG_DIR` is a per-run directory
-   under `data/sitting/config/` holding the current seat's token, which is
-   removed on every exit short of a SIGKILL. With no pool account resolved
+   under `data/sitting/config/` holding the session transcript; the current
+   seat's token reaches the CLI only as `CLAUDE_CODE_OAUTH_TOKEN` and is never
+   written to disk. With no pool account resolved
    the night is skipped (`prepare=1`, `no pool account resolved; skipping`):
    the run never uses the host's own login. It stops itself after 2700s,
    failovers and the cooldowns between them included.

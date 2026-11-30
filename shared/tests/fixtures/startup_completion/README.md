@@ -139,9 +139,9 @@ main `11df885c73d8`. All five are `capture_method: live_spawn`.
 
 ## Secret hygiene
 
-The healthy observations come from a config dir that really holds a live OAuth
-access token (`TaskConfigDir.write_credentials`), so redaction is not optional
-here. It is enforced twice:
+The healthy observations were captured while `TaskConfigDir` still wrote a
+live OAuth access token to `.credentials.json`, so they come from a config dir
+that really held one, and redaction is not optional here. It is enforced twice:
 
 - **capture time** — `startup_completion_probe.py` scans every assembled
   observation before emitting it, and never inlines file contents. The scrub

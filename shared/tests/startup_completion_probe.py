@@ -36,8 +36,10 @@ One redacted JSON observation object per sample, JSONL, to stdout (or ``--out``)
 Redaction happens at CAPTURE time, not at curation time: file *contents* are
 never inlined (only path/kind/size metadata), and transcript records are reduced
 to a fixed safe field projection that excludes all prompt/response text.  The
-healthy observation is taken from a config dir that really does hold a live OAuth
-token in ``.credentials.json``, so this is load-bearing, not hygiene theatre.
+healthy run hands the CLI a live OAuth token through its environment, which its
+stderr can echo, and the committed captures were taken while the config dir
+still held that token in ``.credentials.json`` — so this is load-bearing, not
+hygiene theatre.
 
 The scrub rewrites dict KEYS as well as values, and guarantees cleanliness of the
 JSON-ENCODED form rather than the raw one — the encoding is what the gate scans,
@@ -1026,10 +1028,10 @@ def _sweep_stale_probe_dirs_once() -> int:
     The SIGKILL half of config-dir reclamation, and the only half that covers a
     hard kill: ``cleanup_at_exit`` handles a clean exit and ``run_live_probe``'s
     ``finally`` handles a raise, but no teardown hook survives ``SIGKILL`` — and
-    what is stranded is a 0600 ``.credentials.json`` holding a live OAuth access
-    token.  Only reclaiming other processes' dead-PID leftovers bounds the
-    on-disk population, which is why ``usage_gate`` pairs the same two
-    mechanisms for its own probe dirs.
+    what is stranded is the whole config dir, session state included.  Only
+    reclaiming other processes' dead-PID leftovers bounds the on-disk
+    population, which is why ``usage_gate`` pairs the same two mechanisms for
+    its own probe dirs.
 
     The once-per-process bookkeeping, the set-before-call ordering and the
     never-raise contract all live in
@@ -1129,11 +1131,11 @@ def _teardown_step(label: str) -> Iterator[None]:
     flight, so an unguarded raise from any step there does two harms at once: it
     REPLACES the exception being unwound (the caller is then told about tidy-up
     instead of the actual cause) and it SKIPS every remaining step — including
-    ``config.cleanup()``, the only thing that removes a 0600
-    ``.credentials.json`` holding a live OAuth access token, and ``proc.kill()``,
-    the only reaper left once the ``try`` body has raised.  Isolating each step
-    individually buys both back, and is why the ordering comment in that
-    ``finally`` can now describe a mechanism rather than an intention.
+    ``config.cleanup()``, the only thing that removes the config dir, and
+    ``proc.kill()``, the only reaper left once the ``try`` body has raised.
+    Isolating each step individually buys both back, and is why the ordering
+    comment in that ``finally`` can now describe a mechanism rather than an
+    intention.
 
     LOUD, not silent.  ``contextlib.suppress`` would leave a probe that failed to
     tidy up indistinguishable from one that succeeded — the silent fail-soft this
@@ -1202,19 +1204,13 @@ def run_live_probe(
     observations: list[dict] = []
     proc: subprocess.Popen | None = None
 
-    # The `try` deliberately starts at the FIRST credential-bearing operation.
-    # write_credentials puts a live OAuth access token in
-    # <tmp>/claude-config-startup-probe-<mode>-<pid>/.credentials.json (0600),
-    # and config.cleanup() in the `finally` is the only thing that removes it —
-    # so a raise anywhere after the write and before the try (a missing binary,
-    # a full /tmp, an error building argv or env) used to strand a real token on
-    # disk indefinitely.  TaskConfigDir CONSTRUCTION stays outside: no token
-    # exists until write_credentials, and `config` must be bound before the
-    # `finally` that cleans it can refer to it.
+    # The `try` opens before the FIRST allocation the `finally` reclaims — the
+    # stub dir, the argv temp files, the capture handles and the child — so a
+    # raise anywhere after it (a missing binary, a full /tmp, an error building
+    # argv or env) still reaches the teardown.  TaskConfigDir CONSTRUCTION stays
+    # outside: `config` must be bound before the `finally` that cleans it can
+    # refer to it.
     try:
-        if token_pair is not None:
-            config.write_credentials(token_pair[1])
-
         stub_dir = Path(tempfile.mkdtemp(prefix='startup_probe_stubs_'))
         argv, temp_paths = _build_argv(
             mode,
@@ -1377,7 +1373,7 @@ def run_live_probe(
         #
         # Still None-safe throughout: the try opens before these exist, so any of
         # them can still be its sentinel.  Still ordered least-to-most important,
-        # with the credential dir LAST — now genuinely unconditionally reached,
+        # with the config dir LAST — now genuinely unconditionally reached,
         # because no earlier step can abort the block.
         if stdout_fh is not None:
             with _teardown_step('close stdout capture'):
@@ -1413,7 +1409,7 @@ def run_live_probe(
             with _teardown_step(f'remove stub dir {stub_dir}'):
                 shutil.rmtree(stub_dir)
         if not keep_config_dir:
-            # Isolated too.  This does not weaken the security guarantee: the
+            # Isolated too.  This does not weaken the guarantee: the
             # guarantee is that cleanup is always ATTEMPTED, no code inside this
             # finally could do better if the rmtree itself fails, and letting it
             # raise here would only mask the in-flight exception.  The two
@@ -1427,15 +1423,12 @@ def run_live_probe(
                 # CANNOT raise and the step above can never report a failure of
                 # its own — which would make a genuinely failed removal (EACCES
                 # on a root-owned child, EBUSY, an immutable inode) completely
-                # silent, in the one teardown step with security consequences.
-                # So check, and be loud: what survives is a 0600
-                # .credentials.json holding a live OAuth access token, and this
-                # WARNING naming the path is the operator's only signal.
+                # silent.  So check, and be loud: this WARNING naming the
+                # surviving path is the operator's only signal.
                 if config_dir.exists():
                     print(
-                        f'startup_completion_probe: WARNING — the OAuth-bearing config '
-                        f'dir {config_dir} SURVIVED cleanup and still holds a 0600 '
-                        f'.credentials.json with a live access token. Remove it by hand: '
+                        f'startup_completion_probe: WARNING — the config dir '
+                        f'{config_dir} SURVIVED cleanup. Remove it by hand: '
                         f'nothing else will (atexit rmtree ignores errors too).',
                         file=sys.stderr,
                     )

@@ -2737,6 +2737,8 @@ async def invoke_with_cap_retry(
             ):
                 retry_aborted = True
                 break
+            if config_dir:
+                config_dir.recreate_if_missing()
             started_at = datetime.now(UTC).isoformat()
             result = await invoke(
                 **invoke_kwargs,
@@ -2803,9 +2805,9 @@ async def invoke_with_cap_retry(
                         why, consecutive_cap_hits, elapsed, pool_frozen=frozen,
                     ) from frozen
                 # Consulted inside the acquired slot, after any cooldown or
-                # park, and before attribution and credentials: a declined
-                # retry keeps the last attempt's account, writes nothing, and
-                # leaves the unsettled slot for __aexit__ to release.
+                # park, and before attribution: a declined retry keeps the
+                # last attempt's account and leaves the unsettled slot for
+                # __aexit__ to release.
                 if (
                     dispatches
                     and rebuild_prompt is not None
@@ -2821,8 +2823,8 @@ async def invoke_with_cap_retry(
                 # boundary test B5).
                 account_name = slot.account_name
 
-                if config_dir and slot.token:
-                    config_dir.write_credentials(slot.token)
+                if config_dir:
+                    config_dir.recreate_if_missing()
 
                 started_at = datetime.now(UTC).isoformat()
                 logger.info(f'{label}: dispatching on account {account_name!r}')
@@ -3029,11 +3031,10 @@ async def invoke_with_cap_retry(
                     # the account switch.
                     #
                     # The retry loop below keeps that reachable on purpose: it
-                    # reuses ONE TaskConfigDir across rotations and rewrites
-                    # .credentials.json in place (see the write_credentials call
-                    # further down), passing the same config_dir.path every
-                    # attempt.  The guard below ENFORCES that invariant instead of
-                    # assuming it.
+                    # reuses ONE TaskConfigDir across rotations, passing the same
+                    # config_dir.path every attempt, and only the per-call
+                    # CLAUDE_CODE_OAUTH_TOKEN changes.  The guard below ENFORCES
+                    # that invariant instead of assuming it.
                     #
                     # VERDICT (2026-08-05, task 3484): a cross-account resume
                     # DOES PRESERVE conversation context.  Measured
@@ -3827,7 +3828,7 @@ async def _invoke_claude(
     if endpoint is not None:
         env.pop(AGENT_CREDENTIAL_VAR, None)
         env.update(endpoint.env())
-    # Per-task config dir: credential file + session isolation
+    # Per-task config dir: session and transcript isolation
     if config_dir:
         env['CLAUDE_CONFIG_DIR'] = str(config_dir)
 
