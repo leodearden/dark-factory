@@ -55,6 +55,7 @@ from orchestrator.merge_lane import landing_evidence, patch_content_contained
 from orchestrator.merge_lane.landing_evidence import (
     LANDING_GIT_ERROR_STORM_CATEGORY,
     LANDING_GIT_ERROR_STORM_SENTINEL,
+    EvidenceSource,
     LandingMethod,
     LandingReason,
     LandingTally,
@@ -1148,7 +1149,8 @@ class TestReseededAncestorTipIsNotAttributedBySubject:
         assert verdict.accepted is False, verdict.probe
         assert verdict.reason is LandingReason.no_attribution
         assert verdict.evidence_sha is None
-        assert verdict.probe['evidence_source'] == 'no_equivalent_on_main'
+        assert verdict.probe['evidence_source'] is EvidenceSource.no_equivalent_on_main
+        assert verdict.fork_point_unresolved is False
 
 
 @pytest.mark.asyncio
@@ -1196,7 +1198,7 @@ class TestCitationPatternIsHonoured:
         assert verdict.accepted is True, verdict.probe
         assert verdict.evidence_sha == twin
         assert verdict.probe['citation'] is None
-        assert verdict.probe['evidence_source'] == 'patch_id_equivalent'
+        assert verdict.probe['evidence_source'] is EvidenceSource.patch_id_equivalent
 
     async def test_an_override_that_does_not_match_falls_to_the_twin(
         self, git_ops: GitOps, repo: _Repo,
@@ -1214,7 +1216,7 @@ class TestCitationPatternIsHonoured:
         cited = repo.commit(f'[{TASK_ID}] release note', {'pkg/note.py': numbered_lines('note', 6)})
         verdict = await self._verdict(git_ops, sc, pattern_template=self.OVERRIDE)
         assert verdict.evidence_sha == cited, verdict.probe
-        assert verdict.probe['evidence_source'] == 'citation'
+        assert verdict.probe['evidence_source'] is EvidenceSource.citation
 
 
 # --------------------------------------------------------------------------
