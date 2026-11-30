@@ -15,6 +15,7 @@ import dataclasses
 import importlib.util
 import json
 import sqlite3
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import closing
@@ -38,6 +39,7 @@ from fused_memory.reconciliation.consolidation_proposal import (
     outcome_from_record,
 )
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+from shared.project_layout import reconciliation_ledger_db
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -585,3 +587,56 @@ class TestPreAdjudicatorRows:
         assert rows[bad_key]['section'] == 'undecodable'
         assert rows[bad_key]['decode_error'] == str(decoder.value)
         assert rows[bad_key]['payload_json'] == bad.payload_json
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True, text=True)
+
+
+@pytest.fixture
+def linked_worktree(tmp_path) -> tuple[Path, Path]:
+    """A temp main repository and a linked worktree of it, returned as (main, worktree)."""
+    main = tmp_path / 'main-repo'
+    main.mkdir()
+    _git(main, 'init', '-q', '-b', 'main')
+    for key, value in (('user.name', 'Test'), ('user.email', 'test@example.invalid'), ('commit.gpgsign', 'false')):
+        _git(main, 'config', key, value)
+    _git(main, 'commit', '-q', '--allow-empty', '-m', 'root')
+    worktree = main / '.worktrees' / 'task-1'
+    _git(main, 'worktree', 'add', '-q', '-b', 'task-1', str(worktree))
+    return main, worktree
+
+
+class TestLedgerResolution:
+    def test_a_worktree_project_root_reads_the_main_checkouts_ledger(self, linked_worktree, capsys):
+        main, worktree = linked_worktree
+        db = reconciliation_ledger_db(main)
+        db.parent.mkdir(parents=True)
+
+        async def write():
+            store = ReconLedgerStore(db)
+            await store.initialize()
+            try:
+                await fakes.propose(store, topic='resolved-from-main', member_ids=['m-1', 'm-2'], run_id='run-9')
+            finally:
+                await store.close()
+
+        asyncio.run(write())
+        inside = worktree / 'some' / 'subdir'
+        inside.mkdir(parents=True)
+
+        code, out, _ = _main(capsys, [
+            '--project-root', str(inside), '--project-id', PROJECT_ID, '--since', SINCE, '--json',
+        ])
+
+        assert code == 0
+        assert set(_rows_by_key(json.loads(out))) == {
+            f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/resolved-from-main/run-9',
+        }
+        assert not (worktree / 'data').exists()
+
+    def test_db_and_project_root_are_mutually_exclusive(self, tmp_path, capsys):
+        with pytest.raises(SystemExit) as exc:
+            mod.main(['--db', str(tmp_path / 'x.db'), '--project-root', str(tmp_path)])
+        assert exc.value.code == 2
+        assert capsys.readouterr().out == ''
