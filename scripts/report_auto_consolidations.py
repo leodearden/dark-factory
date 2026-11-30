@@ -23,7 +23,12 @@ A row is selected by the time of its last state change (the outcome's
 ``--run-id``, which matches the run that proposed it or the run that acted on
 it. Calibration rows belong to no project and are always listed in full. Each
 section says whether its producer has ever written for the project, so an
-empty selection and a never-written ledger read differently.
+empty selection and a never-written ledger read differently. A row the
+library's decoder refuses, proposal or calibration, is listed as undecodable
+with the decoder's reason, beside the rest.
+
+The ledger is the fused-memory server's, one file for every project it serves:
+``--project-root`` only finds it, and ``--project-id`` picks the project.
 
 EXIT CODES
   0  the selection holds proposal rows
@@ -53,7 +58,7 @@ import dataclasses
 import json
 import sqlite3
 import sys
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -177,7 +182,7 @@ def open_ledger_readonly(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _select(conn: Any, project_id: str, record_kind: str) -> tuple[ReconLedgerRecord, ...]:
+def _select(conn: sqlite3.Connection, project_id: str, record_kind: str) -> tuple[ReconLedgerRecord, ...]:
     rows = conn.execute(
         f'SELECT {", ".join(_LEDGER_COLUMNS)} FROM recon_ledger '
         'WHERE project_id = ? AND record_kind = ? ORDER BY created_at, flag_type, run_id',
@@ -299,6 +304,10 @@ class Window:
         """Did *row* last change in this window? A row with no readable time is always shown."""
         return row.changed_at is None or self.since <= row.changed_at <= self.until
 
+    @property
+    def label(self) -> str:
+        return f'{self.since.isoformat()} .. {self.until.isoformat()}'
+
     def to_payload(self) -> dict[str, str]:
         return {'since': self.since.isoformat(), 'until': self.until.isoformat()}
 
@@ -310,6 +319,10 @@ class RunSelection:
     def holds(self, row: ListedRow) -> bool:
         acted_run_id = None if row.outcome is None else row.outcome.acted_run_id
         return self.run_id in (row.record.run_id, acted_run_id)
+
+    @property
+    def label(self) -> str:
+        return f'run {self.run_id}'
 
     def to_payload(self) -> dict[str, str]:
         return {'run_id': self.run_id}
@@ -346,26 +359,76 @@ class ProducerState(StrEnum):
 # --------------------------------------------------------------------------- #
 
 
+@dataclass(frozen=True)
+class ListedCalibration:
+    """One calibration row as the library decoded it, or the decoder's refusal of it."""
+
+    record: ReconLedgerRecord
+    #: None exactly when the row is undecodable, and then ``decode_error`` says why.
+    calibration: CalibrationRecord | None
+    decode_error: str | None = None
+
+    @property
+    def identity(self) -> str:
+        return self.record.flag_type
+
+
+def decode_calibration(record: ReconLedgerRecord) -> ListedCalibration:
+    """*record* decoded by the library; a row it refuses is listed as undecodable, with the reason."""
+    try:
+        return ListedCalibration(record=record, calibration=CalibrationRecord.from_ledger_record(record))
+    except ValueError as exc:
+        return ListedCalibration(record=record, calibration=None, decode_error=str(exc))
+
+
+@dataclass(frozen=True)
+class Report:
+    """The *selection*'s proposal rows and every calibration row, each with whether its producer has written."""
+
+    ledger: Path
+    project_id: str
+    selection: Selection
+    proposals_producer: ProducerState
+    rows: tuple[ListedRow, ...]
+    calibrations: tuple[ListedCalibration, ...]
+
+    @property
+    def calibrations_producer(self) -> ProducerState:
+        return ProducerState.of(self.calibrations)
+
+
 def build_report(
     *,
     ledger: Path,
     project_id: str,
     selection: Selection,
     rows: Sequence[ListedRow],
-    calibrations: Sequence[CalibrationRecord],
-) -> dict[str, Any]:
-    """The listing as JSON-ready data: the *selection* of *rows*, and every calibration."""
+    calibrations: Sequence[ListedCalibration],
+) -> Report:
+    """The listing: the *selection* of *rows*, and every calibration."""
+    return Report(
+        ledger=ledger,
+        project_id=project_id,
+        selection=selection,
+        proposals_producer=ProducerState.of(rows),
+        rows=tuple(row for row in rows if selection.holds(row)),
+        calibrations=tuple(calibrations),
+    )
+
+
+def report_payload(report: Report) -> dict[str, Any]:
+    """*report* as JSON-ready data, the one place the listing is spelled as a mapping."""
     return {
-        'ledger': str(ledger),
-        'project_id': project_id,
-        'selection': selection.to_payload(),
+        'ledger': str(report.ledger),
+        'project_id': report.project_id,
+        'selection': report.selection.to_payload(),
         'proposals': {
-            'producer_state': ProducerState.of(rows).value,
-            'rows': [_row_payload(row) for row in rows if selection.holds(row)],
+            'producer_state': report.proposals_producer.value,
+            'rows': [_row_payload(row) for row in report.rows],
         },
         'calibrations': {
-            'producer_state': ProducerState.of(calibrations).value,
-            'records': [_calibration_payload(record) for record in calibrations],
+            'producer_state': report.calibrations_producer.value,
+            'records': [_calibration_payload(listed) for listed in report.calibrations],
         },
     }
 
@@ -399,10 +462,18 @@ def _proposal_payload(proposal: ConsolidationProposal) -> dict[str, Any]:
     }
 
 
-def _calibration_payload(record: CalibrationRecord) -> dict[str, Any]:
+def _calibration_payload(listed: ListedCalibration) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        'identity': listed.identity,
+        'state': listed.record.state,
+        'decode_error': listed.decode_error,
+    }
+    record = listed.calibration
+    if record is None:
+        payload['payload_json'] = listed.record.payload_json
+        return payload
     return {
-        'identity': record.identity,
-        'state': record.state.value,
+        **payload,
         'attempt': record.attempt,
         'model': record.model,
         'resolved_models': list(record.resolved_models),
@@ -422,83 +493,76 @@ def or_dash(value: object) -> str:
 _NO_PRODUCER_TEXT = 'no producer has written here'
 
 
-def render_text(report: Mapping[str, Any]) -> str:
-    selection = report['selection']
-    selected = (
-        f'run {selection["run_id"]}' if 'run_id' in selection
-        else f'{selection["since"]} .. {selection["until"]}'
-    )
+def render_text(report: Report) -> str:
+    selected = report.selection.label
     lines = [
-        f'recon ledger: {report["ledger"]}',
-        f'project: {report["project_id"]}',
+        f'recon ledger: {report.ledger}',
+        f'project: {report.project_id}',
         f'selection: {selected}',
         '',
     ]
-    proposals = report['proposals']
-    rows = proposals['rows']
-    if proposals['producer_state'] == ProducerState.NO_PRODUCER:
+    if report.proposals_producer is ProducerState.NO_PRODUCER:
         lines.append(f'== proposals: {_NO_PRODUCER_TEXT} ==')
-    elif not rows:
+    elif not report.rows:
         lines.append(f'== proposals: nothing happened for the selection {selected} ==')
     else:
-        lines.append(f'== proposals ({len(rows)}) ==')
+        lines.append(f'== proposals ({len(report.rows)}) ==')
     for section in _SECTION_ORDER:
-        grouped = [row for row in rows if row['section'] == section.value]
+        grouped = [row for row in report.rows if row.section is section]
         if grouped:
             lines.append(f'-- {section.value} ({len(grouped)}) --')
             for row in grouped:
                 lines.extend(_row_lines(row))
-    calibrations = report['calibrations']
-    records = calibrations['records']
-    if calibrations['producer_state'] == ProducerState.NO_PRODUCER:
+    if report.calibrations_producer is ProducerState.NO_PRODUCER:
         lines.extend(['', f'== calibrations: {_NO_PRODUCER_TEXT} =='])
     else:
-        lines.extend(['', f'== calibrations ({len(records)}) =='])
-    lines.extend(_calibration_line(record) for record in records)
+        lines.extend(['', f'== calibrations ({len(report.calibrations)}) =='])
+    for listed in report.calibrations:
+        lines.extend(_calibration_lines(listed))
     return '\n'.join(lines)
 
 
-def _row_lines(row: Mapping[str, Any]) -> list[str]:
-    if row['decode_error'] is not None:
+def _row_lines(row: ListedRow) -> list[str]:
+    record = row.record
+    if row.proposal is None:
         return [
-            f'  {row["ledger_key"]}  state {row["state"]}, created {row["created_at"]}',
-            f'    decode_error: {row["decode_error"]}',
+            f'  {row.ledger_key}  state {record.state}, created {record.created_at}',
+            f'    decode_error: {row.decode_error}',
         ]
-    outcome = row['outcome']
+    outcome = row.outcome
     if outcome is None:
-        return [f'  {row["ledger_key"]}  proposed {row["created_at"]}', *_member_lines(row, None)]
+        return [f'  {row.ledger_key}  proposed {record.created_at}', _member_line(row.proposal, None)]
     lines = [
-        f'  {row["ledger_key"]}  acted {outcome["acted_run_id"]} at {outcome["acted_at"]}',
-        *_member_lines(row, outcome),
+        f'  {row.ledger_key}  acted {outcome.acted_run_id} at {outcome.acted_at}',
+        _member_line(row.proposal, outcome),
         '    reason_codes={} closure_codes={} repaired={} reused_from={} adjudication_reused_from={}'.format(
-            or_dash(', '.join(outcome['reason_codes'])),
-            or_dash(', '.join(outcome['closure_codes'])),
-            or_dash(', '.join(f'{code}:{"+".join(ids)}' for code, ids in outcome['repaired'].items())),
-            _ref_text(outcome['reused_from']),
-            _ref_text(outcome['adjudication_reused_from']),
+            or_dash(', '.join(outcome.reason_codes)),
+            or_dash(', '.join(outcome.closure_codes)),
+            or_dash(', '.join(f'{code}:{"+".join(ids)}' for code, ids in outcome.repaired.items())),
+            _ref_text(outcome.reused_from),
+            _ref_text(outcome.adjudication_reused_from),
         ),
     ]
-    if outcome['canonical_id'] is not None:
-        minted = 'minted' if outcome['canonical_minted'] else 'incumbent'
-        lines.append(f'    canonical: {outcome["canonical_id"]} ({minted})')
-    lines.append(_adjudication_line(outcome['adjudication']))
+    if outcome.canonical_id is not None:
+        minted = 'minted' if outcome.canonical_minted else 'incumbent'
+        lines.append(f'    canonical: {outcome.canonical_id} ({minted})')
+    lines.append(_adjudication_line(outcome.adjudication))
     return lines
 
 
-def _member_lines(row: Mapping[str, Any], outcome: Mapping[str, Any] | None) -> list[str]:
-    if outcome is not None and outcome['kept_ids']:
-        return [f'    kept: {", ".join(outcome["kept_ids"])}']
-    return [f'    members: {or_dash(", ".join(row["proposal"]["member_ids"]))}']
+def _member_line(proposal: ConsolidationProposal, outcome: ProposalOutcome | None) -> str:
+    if outcome is not None and outcome.kept_ids:
+        return f'    kept: {", ".join(outcome.kept_ids)}'
+    return f'    members: {or_dash(", ".join(proposal.member_ids))}'
 
 
-def _ref_text(ref: Mapping[str, str] | None) -> str:
-    return '-' if ref is None else ledger_key(ProposalRef.from_payload(ref))
+def _ref_text(ref: ProposalRef | None) -> str:
+    return '-' if ref is None else ledger_key(ref)
 
 
-def _adjudication_line(adjudication: Mapping[str, Any] | None) -> str:
-    if adjudication is None:
+def _adjudication_line(record: AdjudicationRecord | None) -> str:
+    if record is None:
         return '    adjudication: absent'
-    record = AdjudicationRecord.from_payload(adjudication)
     waivers = ', '.join(f'{code}:{subject}' for code, subject in record.waivers)
     return (
         f'    adjudication: decision={record.decision} reason_code={record.reason_code} '
@@ -509,14 +573,21 @@ def _adjudication_line(adjudication: Mapping[str, Any] | None) -> str:
     )
 
 
-def _calibration_line(record: Mapping[str, Any]) -> str:
-    return (
-        f'  {record["identity"]}\n'
-        f'    state={record["state"]} attempt={record["attempt"]} model={record["model"]} '
-        f'resolved_models={or_dash(", ".join(record["resolved_models"]))} '
-        f'failed_bounds={or_dash(", ".join(record["failed_bounds"]))} '
-        f'cost_usd={or_dash(record["cost_usd"])} wall_time_s={or_dash(record["wall_time_s"])}'
-    )
+def _calibration_lines(listed: ListedCalibration) -> list[str]:
+    record = listed.calibration
+    if record is None:
+        return [
+            f'  {listed.identity}',
+            f'    state {listed.record.state}, created {listed.record.created_at}',
+            f'    decode_error: {listed.decode_error}',
+        ]
+    return [
+        f'  {record.identity}',
+        f'    state={record.state.value} attempt={record.attempt} model={record.model} '
+        f'resolved_models={or_dash(", ".join(record.resolved_models))} '
+        f'failed_bounds={or_dash(", ".join(bound.value for bound in record.failed_bounds))} '
+        f'cost_usd={or_dash(record.cost_usd)} wall_time_s={or_dash(record.wall_time_s)}',
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -571,14 +642,14 @@ def _revert_payload(ref: ProposalRef, result: RevertResult) -> dict[str, Any]:
     return {'ledger_key': ledger_key(ref), **dataclasses.asdict(result)}
 
 
-def _render_revert(payload: Mapping[str, Any]) -> str:
-    verdict = 'reverted' if payload['reverted'] else 'NOT fully reverted'
+def _render_revert(ref: ProposalRef, result: RevertResult) -> str:
+    verdict = 'reverted' if result.reverted else 'NOT fully reverted'
     lines = [
-        f'{verdict}: {payload["ledger_key"]}',
-        f'  canonical_deleted: {or_dash(payload["canonical_deleted"])}',
-        f'  untagged: {or_dash(", ".join(payload["untagged"]))}',
+        f'{verdict}: {ledger_key(ref)}',
+        f'  canonical_deleted: {or_dash(result.canonical_deleted)}',
+        f'  untagged: {or_dash(", ".join(result.untagged))}',
     ]
-    lines.extend(f'  failed: {failure}' for failure in payload['failures'])
+    lines.extend(f'  failed: {failure}' for failure in result.failures)
     return '\n'.join(lines)
 
 
@@ -595,12 +666,11 @@ async def _run_revert(args: argparse.Namespace, memory: Any) -> int:
         return _error(EXIT_NOT_REVERTED, exc)
     except LedgerUnreadable as exc:
         return _error(EXIT_UNREADABLE, exc)
-    payload = _revert_payload(ref, result)
-    print(json.dumps(payload, indent=2) if args.as_json else _render_revert(payload))
+    print(json.dumps(_revert_payload(ref, result), indent=2) if args.as_json else _render_revert(ref, result))
     if not result.reverted:
         return _error(
             EXIT_NOT_REVERTED,
-            f'{payload["ledger_key"]}: a step failed or the row moved since it was read; '
+            f'{ledger_key(ref)}: a step failed or the row moved since it was read; '
             'the row stays as it was',
         )
     return EXIT_ROWS
@@ -622,11 +692,15 @@ def build_parser() -> argparse.ArgumentParser:
     where.add_argument('--db', default=None, help='the recon ledger file (default: the main checkout\'s)')
     where.add_argument(
         '--project-root', default=None,
-        help='any path inside a checkout of the project; a linked worktree is followed to its main checkout '
-        '(default: the main checkout holding this script)',
+        help='any path inside a checkout of the fused-memory server whose recon ledger to read; a linked '
+        'worktree is followed to its main checkout (default: the main checkout holding this script). '
+        'That one ledger serves every project of its server: select another project\'s rows with '
+        '--project-id, not with this flag',
     )
     parser.add_argument(
-        '--project-id', default=None, help='the project whose rows to list (default: the project root\'s id)',
+        '--project-id', default=None,
+        help='the project whose rows to list, any project the ledger\'s server serves '
+        '(default: the id of the checkout --project-root names)',
     )
     parser.add_argument(
         '--since', type=_timestamp_arg, default=None,
@@ -683,12 +757,15 @@ def _error(code: int, message: object) -> int:
     return code
 
 
-async def run(args: argparse.Namespace, *, memory: Any = None) -> int:
-    """The whole run. *memory* is injected by tests; --revert otherwise opens the live service."""
+async def run(args: argparse.Namespace, *, now: datetime, memory: Any = None) -> int:
+    """The whole run, with the default window ending at *now*.
+
+    *memory* is injected by tests; --revert otherwise opens the live service.
+    """
     if args.revert is not None:
         return await _run_revert(args, memory)
     try:
-        selection = parse_selection(args, now=datetime.now(UTC))
+        selection = parse_selection(args, now=now)
     except UsageError as exc:
         return _error(EXIT_USAGE, exc)
     try:
@@ -702,14 +779,14 @@ async def run(args: argparse.Namespace, *, memory: Any = None) -> int:
         project_id=project_id,
         selection=selection,
         rows=[decode_row(record) for record in read.proposals],
-        calibrations=[CalibrationRecord.from_ledger_record(record) for record in read.calibrations],
+        calibrations=[decode_calibration(record) for record in read.calibrations],
     )
-    print(json.dumps(report, indent=2) if args.as_json else render_text(report))
-    return EXIT_ROWS if report['proposals']['rows'] else EXIT_NO_ROWS
+    print(json.dumps(report_payload(report), indent=2) if args.as_json else render_text(report))
+    return EXIT_ROWS if report.rows else EXIT_NO_ROWS
 
 
 def main(argv: list[str] | None = None) -> int:
-    return asyncio.run(run(build_parser().parse_args(argv)))
+    return asyncio.run(run(build_parser().parse_args(argv), now=datetime.now(UTC)))
 
 
 if __name__ == '__main__':

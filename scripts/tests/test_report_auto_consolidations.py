@@ -5,24 +5,21 @@ hand: proposals through ``consolidation_proposal.py::record_proposal``, their
 outcomes by one REAL ``run_auto_consolidation`` cycle over the executor
 suite's stateful Mem0 fake and a scripted adjudicator, and the calibration row
 through ``CalibrationRecord.to_ledger_record``. The fused-memory test helpers
-are loaded by path: fused-memory/tests is not on this suite's sys.path.
+are loaded by path (``fused_memory_test_helpers.py``).
 """
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
-import importlib.util
 import json
 import sqlite3
 import subprocess
-import sys
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
@@ -30,6 +27,7 @@ import report_auto_consolidations as mod
 from escalation.queue import EscalationQueue
 from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.reconciliation.consolidation_adjudicator import Decision
+from fused_memory.reconciliation.consolidation_adjudicator_calibration import CalibrationRecord
 from fused_memory.reconciliation.consolidation_auto_executor import run_auto_consolidation
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
@@ -39,28 +37,16 @@ from fused_memory.reconciliation.consolidation_proposal import (
     outcome_from_record,
 )
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+from fused_memory_test_helpers import load_fused_memory_test_helper
 from shared.project_layout import reconciliation_ledger_db
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
-_FUSED_MEMORY_TESTS = Path(__file__).resolve().parents[2] / 'fused-memory' / 'tests'
-
-
-def _load_helper(name: str) -> ModuleType:
-    """Load one fused-memory test helper by path, registered under its bare name."""
-    spec = importlib.util.spec_from_file_location(name, _FUSED_MEMORY_TESTS / f'{name}.py')
-    assert spec is not None and spec.loader is not None, name
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-fakes = _load_helper('_auto_consolidation_fakes')
-doubles = _load_helper('_adjudicator_doubles')
-wiring = _load_helper('_auto_consolidation_wiring')
-historical = _load_helper('_pre_adjudicator_outcome')
+fakes = load_fused_memory_test_helper('_auto_consolidation_fakes')
+doubles = load_fused_memory_test_helper('_adjudicator_doubles')
+wiring = load_fused_memory_test_helper('_auto_consolidation_wiring')
+historical = load_fused_memory_test_helper('_pre_adjudicator_outcome')
 
 PROJECT_ID: str = fakes.PROJECT_ID
 NOW = fakes.NOW
@@ -93,10 +79,7 @@ class World:
     db: Path
     svc: FakeMemoryService
     members: Mapping[str, Sequence[str]]
-    calibration_identity: str
-
-    def topic(self, name: str) -> str:
-        return TOPICS[name]
+    calibration: CalibrationRecord
 
     def key(self, name: str, run_id: str = PROPOSAL_RUN) -> str:
         return f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/{TOPICS[name]}/{run_id}'
@@ -174,7 +157,7 @@ async def _write_executor_ledger(tmp_path: Path) -> World:
         )
     finally:
         await ledger.close()
-    return World(db=db, svc=svc, members=members, calibration_identity=calibration.identity)
+    return World(db=db, svc=svc, members=members, calibration=calibration)
 
 
 @pytest.fixture
@@ -188,11 +171,16 @@ def _main(capsys, argv: Sequence[str]) -> tuple[int, str, str]:
     return code, captured.out, captured.err
 
 
+def _run(argv: Sequence[str], *, now: datetime = NOW, memory: Any = None) -> int:
+    """The script's run() at a fixed *now*, with *memory* standing in for the live service."""
+    return asyncio.run(mod.run(mod.build_parser().parse_args(list(argv)), now=now, memory=memory))
+
+
 def _listing_args(world: World, *extra: str) -> list[str]:
     return ['--db', str(world.db), '--project-id', PROJECT_ID, '--since', SINCE, *extra]
 
 
-def _stored_outcome(world: World, name: str, run_id: str = PROPOSAL_RUN) -> ProposalOutcome:
+def _stored_row(world: World, name: str, run_id: str = PROPOSAL_RUN) -> ReconLedgerRecord:
     async def read():
         store = ReconLedgerStore(world.db)
         await store.initialize()
@@ -205,9 +193,26 @@ def _stored_outcome(world: World, name: str, run_id: str = PROPOSAL_RUN) -> Prop
 
     row = asyncio.run(read())
     assert row is not None
-    outcome = outcome_from_record(row)
+    return row
+
+
+def _stored_outcome(world: World, name: str, run_id: str = PROPOSAL_RUN) -> ProposalOutcome:
+    outcome = outcome_from_record(_stored_row(world, name, run_id))
     assert outcome is not None
     return outcome
+
+
+def _upsert(db: Path, *rows: ReconLedgerRecord) -> None:
+    async def write():
+        store = ReconLedgerStore(db)
+        await store.initialize()
+        try:
+            for row in rows:
+                await store.upsert(row)
+        finally:
+            await store.close()
+
+    asyncio.run(write())
 
 
 def _section(text: str, name: str) -> str:
@@ -275,8 +280,8 @@ class TestListing:
         _, out, _ = _main(capsys, _listing_args(world))
 
         calibrations = out[out.index('== calibrations'):]
-        assert world.calibration_identity in calibrations
-        assert 'state=pass' in _row_block(calibrations, world.calibration_identity)
+        assert world.calibration.identity in calibrations
+        assert 'state=pass' in _row_block(calibrations, world.calibration.identity)
 
     def test_json_carries_what_the_adjudicator_was_shown(self, executor_ledger, capsys):
         world = executor_ledger
@@ -299,7 +304,7 @@ class TestListing:
         _, out, _ = _main(capsys, _listing_args(world, '--json'))
 
         (calibration,) = json.loads(out)['calibrations']['records']
-        assert calibration['identity'] == world.calibration_identity
+        assert calibration['identity'] == world.calibration.identity
         assert calibration['state'] == 'pass'
 
     def test_json_rows_carry_the_executor_ledger_key(self, executor_ledger, capsys):
@@ -375,7 +380,7 @@ class TestProducerState:
         assert payload['proposals']['rows'] == []
         assert payload['proposals']['producer_state'] == 'written'
         assert payload['calibrations']['producer_state'] == 'written'
-        assert [r['identity'] for r in payload['calibrations']['records']] == [world.calibration_identity]
+        assert [r['identity'] for r in payload['calibrations']['records']] == [world.calibration.identity]
 
 
 class TestSelection:
@@ -441,6 +446,26 @@ class TestSelection:
         _, out, _ = _main(capsys, ['--db', str(world.db), '--project-id', PROJECT_ID, *window])
         assert key in _section(out, 'pending')
 
+    @pytest.mark.parametrize(('now', 'listed'), [
+        (NOW + timedelta(days=7) - timedelta(minutes=1), ('EXEC', 'TAG', 'DROP', 'UNRES', 'MIXED', 'DRY')),
+        (NOW + timedelta(days=7) + timedelta(minutes=45), ('DRY',)),
+    ], ids=['seven-days-reach-back-to-the-first-cycle', 'not-further'])
+    def test_with_no_window_the_last_seven_days_are_listed(self, executor_ledger, capsys, now, listed):
+        world = executor_ledger
+        assert _stored_outcome(world, 'EXEC').acted_at == NOW.isoformat()
+        assert _stored_outcome(world, 'DRY', LATE_PROPOSAL_RUN).acted_at == (NOW + timedelta(hours=1)).isoformat()
+
+        code = _run(['--db', str(world.db), '--project-id', PROJECT_ID, '--json'], now=now)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0
+        assert payload['selection'] == {
+            'since': (now - timedelta(days=7)).isoformat(), 'until': now.isoformat(),
+        }
+        assert set(_rows_by_key(payload)) == {
+            world.key(name, LATE_PROPOSAL_RUN if name == 'DRY' else PROPOSAL_RUN) for name in listed
+        }
+
 
 class TestUnreadableLedger:
     def test_a_missing_file_exits_3_and_is_not_created(self, tmp_path, capsys):
@@ -494,30 +519,8 @@ def historical_ledger(tmp_path) -> Path:
             state='refused', acted_run_id=EXEC_RUN, acted_at=acted, reason_codes=['mixed_category'],
         ), state='refused'),
     ]
-
-    async def write():
-        store = ReconLedgerStore(db)
-        await store.initialize()
-        try:
-            for row in rows:
-                await store.upsert(row)
-        finally:
-            await store.close()
-
-    asyncio.run(write())
+    _upsert(db, *rows)
     return db
-
-
-def _upsert(db: Path, row: ReconLedgerRecord) -> None:
-    async def write():
-        store = ReconLedgerStore(db)
-        await store.initialize()
-        try:
-            await store.upsert(row)
-        finally:
-            await store.close()
-
-    asyncio.run(write())
 
 
 _LEGACY_KEYS = {
@@ -589,6 +592,47 @@ class TestPreAdjudicatorRows:
         assert rows[bad_key]['payload_json'] == bad.payload_json
 
 
+class TestUndecodableCalibration:
+    BAD_IDENTITY = 'malformed-calibration-identity'
+
+    def _write_bad(self, world: World) -> ReconLedgerRecord:
+        good = world.calibration.to_ledger_record(now=NOW)
+        bad = dataclasses.replace(good, flag_type=self.BAD_IDENTITY, payload_json=json.dumps({'attempt': 1}))
+        _upsert(world.db, bad)
+        return bad
+
+    def test_text_lists_it_beside_the_decodable_one(self, executor_ledger, capsys):
+        world = executor_ledger
+        bad = self._write_bad(world)
+        with pytest.raises(ValueError) as decoder:
+            CalibrationRecord.from_ledger_record(bad)
+
+        code, out, err = _main(capsys, _listing_args(world))
+
+        assert code == 0
+        assert 'Traceback' not in err
+        calibrations = out[out.index('== calibrations'):]
+        assert calibrations.startswith('== calibrations (2) ==')
+        assert 'state=pass' in _row_block(calibrations, world.calibration.identity)
+        assert str(decoder.value) in _row_block(calibrations, self.BAD_IDENTITY)
+
+    def test_json_carries_the_reason_and_the_raw_payload(self, executor_ledger, capsys):
+        world = executor_ledger
+        bad = self._write_bad(world)
+        with pytest.raises(ValueError) as decoder:
+            CalibrationRecord.from_ledger_record(bad)
+
+        code, out, _ = _main(capsys, _listing_args(world, '--json'))
+
+        assert code == 0
+        records = {record['identity']: record for record in json.loads(out)['calibrations']['records']}
+        assert set(records) == {world.calibration.identity, self.BAD_IDENTITY}
+        assert records[world.calibration.identity]['decode_error'] is None
+        assert records[world.calibration.identity]['state'] == 'pass'
+        assert records[self.BAD_IDENTITY]['decode_error'] == str(decoder.value)
+        assert records[self.BAD_IDENTITY]['payload_json'] == bad.payload_json
+
+
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True, text=True)
 
@@ -643,29 +687,12 @@ class TestLedgerResolution:
 
 
 def _revert(world: World, *extra: str) -> int:
-    argv = ['--db', str(world.db), '--project-id', PROJECT_ID, *extra]
-    return asyncio.run(mod.run(mod.build_parser().parse_args(argv), memory=world.svc))
+    return _run(['--db', str(world.db), '--project-id', PROJECT_ID, *extra], memory=world.svc)
 
 
 def _ledger_rows(db: Path) -> list[tuple[Any, ...]]:
     with closing(sqlite3.connect(db)) as conn:
         return conn.execute('SELECT * FROM recon_ledger ORDER BY record_kind, flag_type, run_id').fetchall()
-
-
-def _stored_row(world: World, name: str) -> ReconLedgerRecord:
-    async def read():
-        store = ReconLedgerStore(world.db)
-        await store.initialize()
-        try:
-            return await store.get_by_identity(
-                PROJECT_ID, RECORD_KIND_CONSOLIDATION_PROPOSAL, '', TOPICS[name], PROPOSAL_RUN,
-            )
-        finally:
-            await store.close()
-
-    row = asyncio.run(read())
-    assert row is not None
-    return row
 
 
 class TestRevert:
@@ -730,6 +757,59 @@ class TestRevert:
         assert "Refusing to begin 'report_auto_consolidations --revert'" in capsys.readouterr().err
         assert world.svc.write_awaits() == writes
         assert _ledger_rows(world.db) == rows
+
+    def test_a_failed_step_exits_4_and_leaves_the_row_unmoved(self, executor_ledger, capsys):
+        world = executor_ledger
+        execution = _stored_outcome(world, 'EXEC')
+        assert execution.canonical_id is not None
+        world.svc.delete_errors[execution.canonical_id] = RuntimeError('mem0 delete unavailable')
+        row = _stored_row(world, 'EXEC')
+
+        assert _revert(world, '--revert', world.key('EXEC')) == 4
+
+        captured = capsys.readouterr()
+        assert f'NOT fully reverted: {world.key("EXEC")}' in captured.out
+        assert f'untagged: {", ".join(execution.tagged_ids)}' in captured.out
+        (failed,) = [line for line in captured.out.splitlines() if line.strip().startswith('failed:')]
+        assert execution.canonical_id in failed
+        assert 'mem0 delete unavailable' in failed
+        assert world.key('EXEC') in captured.err
+        assert execution.canonical_id in world.svc.records
+        assert _stored_row(world, 'EXEC') == row
+
+    def test_a_missing_ledger_exits_3_and_is_not_created(self, executor_ledger, tmp_path, capsys):
+        world = executor_ledger
+        missing = tmp_path / 'nowhere' / 'reconciliation.db'
+        writes = world.svc.write_awaits()
+
+        code = _run(
+            ['--db', str(missing), '--project-id', PROJECT_ID, '--revert', world.key('EXEC')], memory=world.svc,
+        )
+
+        assert code == 3
+        assert str(missing) in capsys.readouterr().err
+        assert not missing.exists()
+        assert not missing.parent.exists()
+        assert world.svc.write_awaits() == writes
+
+    def test_a_file_without_the_ledger_table_exits_3_and_gains_none(self, executor_ledger, tmp_path, capsys):
+        world = executor_ledger
+        other = tmp_path / 'other.db'
+        with closing(sqlite3.connect(other)) as conn:
+            conn.execute('CREATE TABLE something_else (x)')
+            conn.commit()
+        writes = world.svc.write_awaits()
+
+        code = _run(
+            ['--db', str(other), '--project-id', PROJECT_ID, '--revert', world.key('EXEC')], memory=world.svc,
+        )
+
+        assert code == 3
+        assert 'recon_ledger' in capsys.readouterr().err
+        with closing(sqlite3.connect(other)) as conn:
+            tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert tables == {'something_else'}
+        assert world.svc.write_awaits() == writes
 
     def test_json_prints_the_revert_result(self, executor_ledger, capsys):
         world = executor_ledger
