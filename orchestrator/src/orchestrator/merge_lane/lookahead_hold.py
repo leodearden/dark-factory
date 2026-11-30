@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from typing import Any
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,7 +38,7 @@ class LookaheadHold:
         if decision is not None and not decision.done():
             decision.set_result(successor_base)
 
-    def decide_on_exit(self, request_id: str, task: asyncio.Future[object]) -> None:
+    def decide_on_exit(self, request_id: str, task: asyncio.Future[Any]) -> None:
         """Decide None on *request_id*'s current hold if *task* ends first.
 
         The hold registered now is captured, so a later hold for the same id
@@ -47,7 +48,7 @@ class LookaheadHold:
         if decision is None:
             return
 
-        def _undecided_at_exit(_task: asyncio.Future[object]) -> None:
+        def _undecided_at_exit(_task: asyncio.Future[Any]) -> None:
             if not decision.done():
                 decision.set_result(None)
 

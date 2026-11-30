@@ -9,6 +9,7 @@ import contextlib
 from typing import Any
 
 import pytest
+from _orch_helpers import wait_responsive
 
 from orchestrator.merge_lane.lookahead_hold import HoldEnded, LookaheadHold
 
@@ -137,7 +138,7 @@ async def test_decide_on_exit_decides_none_when_the_task_ends_undecided() -> Non
     await asyncio.sleep(0)
     assert not waiter.done()
     await _task_ended(task)
-    assert await asyncio.wait_for(waiter, 5) == HoldEnded(None)
+    assert await wait_responsive(waiter, label='the exit decided') == HoldEnded(None)
     assert not hold.is_held('mr-s')
 
 
@@ -148,11 +149,12 @@ async def test_decide_on_exit_leaves_a_later_hold_for_the_same_id_untouched() ->
     task = _never_ending_task()
     hold.decide_on_exit('mr-s', task)
     hold.decide('mr-s', 'TIP')
-    assert await asyncio.wait_for(hold.wait('mr-s', alive=alive), 5) == HoldEnded('TIP')
+    decided = await wait_responsive(hold.wait('mr-s', alive=alive), label='the hold decided')
+    assert decided == HoldEnded('TIP')
     hold.hold('mr-s')
     later = asyncio.create_task(hold.wait('mr-s', alive=alive))
     await _task_ended(task)
     assert not later.done()
     assert hold.is_held('mr-s')
     hold.decide('mr-s', 'NEXT')
-    assert await asyncio.wait_for(later, 5) == HoldEnded('NEXT')
+    assert await wait_responsive(later, label='the later hold decided') == HoldEnded('NEXT')

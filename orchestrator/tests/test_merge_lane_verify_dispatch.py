@@ -1040,7 +1040,7 @@ class TestAPlannedChainBuildsInTheVerifyTask:
         scene.ports.placement = DeepPlacement(plan=plan, depth_reason=None)
         gate = scene.ports.build_gate = asyncio.Event()
 
-        entry = await asyncio.wait_for(dispatcher.dispatch(item), 5)
+        entry = await wait_responsive(dispatcher.dispatch(item), label='the dispatch returned')
 
         assert isinstance(entry, InflightEntry)
         assert entry.chain_plan is plan
@@ -1074,7 +1074,9 @@ class TestAPlannedChainBuildsInTheVerifyTask:
         scene.ports.built = chain
         assert link.merge_wt is not None and link.merge_wt.exists()
 
-        entry = await _launched(await asyncio.wait_for(dispatcher.dispatch(item), 5))
+        entry = await _launched(
+            await wait_responsive(dispatcher.dispatch(item), label='the dispatch returned'),
+        )
 
         link_member = tested_tree.TreeMember(
             request_id=link.request.request_id, task_id='link',
@@ -1105,7 +1107,7 @@ class TestAPlannedChainBuildsInTheVerifyTask:
         scene.ports.placement = DeepPlacement(plan=_plan_for(item), depth_reason=None)
         gate = scene.ports.build_gate = asyncio.Event()
 
-        entry = await asyncio.wait_for(dispatcher.dispatch(item), 5)
+        entry = await wait_responsive(dispatcher.dispatch(item), label='the dispatch returned')
         assert isinstance(entry, InflightEntry)
         scene.ports.live_trees = ()
         gate.set()

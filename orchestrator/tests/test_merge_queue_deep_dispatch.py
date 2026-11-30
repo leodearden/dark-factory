@@ -817,7 +817,9 @@ class TestDeepChainPlacementBuild:
         offered = scene.worker.chain_snapshot()
         posted = _spy_post_merge_verify(monkeypatch)
 
-        entry = await asyncio.wait_for(scene.worker.verify_dispatch.dispatch(item), timeout=60)
+        entry = await wait_responsive(
+            scene.worker.verify_dispatch.dispatch(item), label='the dispatch returned',
+        )
         assert isinstance(entry, InflightEntry) and entry.verify_task is not None
         await asyncio.wait_for(entered.wait(), timeout=60)
         assert scene.worker.chain_snapshot() == (), 'the dispatch reserved the candidates'
