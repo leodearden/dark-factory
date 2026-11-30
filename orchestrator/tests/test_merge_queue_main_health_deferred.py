@@ -45,6 +45,7 @@ from orchestrator.flake_ledger import (
     read_occurrences,
 )
 from orchestrator.main_health_actions import MainHealthNextAction
+from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_lane.main_health_probe import (
     MAIN_HEALTH_RED_REASON_PREFIX,
     MainHealthProbeHandles,
@@ -732,12 +733,29 @@ class TestShutdownDrainsMainHealthProbeTask:
 # ---------------------------------------------------------------------------
 
 
+def _inflight_item(tmp_path: Path, config, task_id: str) -> RealMergeItem:
+    task_wt = tmp_path / f'task-wt-{task_id}'
+    task_wt.mkdir()
+    merge_wt = tmp_path / f'merge-wt-{task_id}'
+    merge_wt.mkdir()
+    merge_result = MagicMock()
+    merge_result.merge_commit = 'abc123def456789abc1'
+    return RealMergeItem(
+        request=_make_req(task_id, task_wt, config),
+        merge_result=merge_result,
+        merge_wt=merge_wt,
+        base_sha='base123',
+        speculative=False,
+    )
+
+
 class TestRunInflightVerifyPassesAutoHealCallback:
     """_run_inflight_verify must thread
     worker._auto_heal_main_health_deferred (bound-method identity) as the
     auto_heal callback on main_health_probe_handles, alongside the existing
     background_tasks=worker._background_tasks wiring (step-16), which this
-    test pins too.
+    test pins too. Every handles the worker builds carries the worker's one
+    MainProbeTurns, so its deferred probes share one turn bound (task 5139).
     """
 
     def test_run_inflight_verify_passes_auto_heal_callback(
@@ -746,20 +764,7 @@ class TestRunInflightVerifyPassesAutoHealCallback:
         git_ops = _make_git_ops(tmp_path)
         config = _make_config(tmp_path)
         worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-
-        req = _make_req('99', tmp_path / 'task-wt', config)
-        (tmp_path / 'task-wt').mkdir()
-        merge_wt = tmp_path / 'merge-wt'
-        merge_wt.mkdir()
-        merge_result = MagicMock()
-        merge_result.merge_commit = 'abc123def456789abc1'
-        item = RealMergeItem(
-            request=req,
-            merge_result=merge_result,
-            merge_wt=merge_wt,
-            base_sha='base123',
-            speculative=False,
-        )
+        items = [_inflight_item(tmp_path, config, task_id) for task_id in ('99', '100')]
 
         # REMOTE lease — bypasses the local warm-swap path, keeping this
         # test focused on the main_health_probe_handles kwarg (mirrors
@@ -773,12 +778,14 @@ class TestRunInflightVerifyPassesAutoHealCallback:
 
         async def _run() -> None:
             with patch('orchestrator.merge_lane.verify_dispatch.run_post_merge_verify', new=spy):
-                await worker.verify_dispatch.run_inflight_verify(item, lease)
+                for item in items:
+                    await worker.verify_dispatch.run_inflight_verify(item, lease)
 
         asyncio.run(_run())
 
-        assert spy.await_args is not None, 'run_post_merge_verify was not called'
-        handles = spy.await_args.kwargs.get('main_health_probe_handles')
+        handles, second_handles = (
+            call.kwargs.get('main_health_probe_handles') for call in spy.await_args_list
+        )
         assert handles is not None, (
             '_run_inflight_verify must pass a live main_health_probe_handles '
             'into run_post_merge_verify'
@@ -791,6 +798,11 @@ class TestRunInflightVerifyPassesAutoHealCallback:
         assert handles.background_tasks is worker._background_tasks, (
             'Expected main_health_probe_handles.background_tasks to remain '
             'bound to the SAME set instance as worker._background_tasks'
+        )
+        assert second_handles is not None
+        assert isinstance(handles.probe_turns, MainProbeTurns)
+        assert second_handles.probe_turns is handles.probe_turns, (
+            'every handles the worker builds must carry its ONE MainProbeTurns'
         )
 
 

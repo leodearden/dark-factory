@@ -77,11 +77,14 @@ def _fresh_probe_caches() -> Iterator[None]:
     clear_main_probe_caches()
 
 
-def _config(tmp_path: Path, *, escalate_preexisting: bool = True) -> OrchestratorConfig:
+def _config(
+    tmp_path: Path, *, escalate_preexisting: bool = True, deferred_main_probe_max_concurrent: int = 1,
+) -> OrchestratorConfig:
     return OrchestratorConfig(
         project_root=tmp_path,
         max_concurrent_tasks=1,
         escalate_preexisting_main_break=escalate_preexisting,
+        deferred_main_probe_max_concurrent=deferred_main_probe_max_concurrent,
         git=GitConfig(
             main_branch='main', branch_prefix='task/', remote='origin',
             worktree_dir='.worktrees',
@@ -337,6 +340,126 @@ class TestMergeLaneProbesBareMainAtMerge:
             asyncio.run(spawn_and_settle())
 
         assert harness.whole_tree_runs[0]['role'] == 'merge'
+
+
+# ---------------------------------------------------------------------------
+# (f) Deferred probes take turns; the synchronous probe never waits for one
+
+
+async def _settle() -> None:
+    """Yield to the loop enough times for every runnable task to reach its next await."""
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+class _GatedMain:
+    """One git_ops per probe whose main-SHA lookup, the probe's first await,
+    logs its entry, parks until released, then logs its exit."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.log: list[str] = []
+        self.entered: dict[str, asyncio.Event] = {}
+        self.release: dict[str, asyncio.Event] = {}
+
+    def git_ops(self, task_id: str) -> GitOps:
+        entered = self.entered[task_id] = asyncio.Event()
+        release = self.release[task_id] = asyncio.Event()
+
+        async def main_sha() -> str:
+            self.log.append(f'enter {task_id}')
+            entered.set()
+            await release.wait()
+            self.log.append(f'leave {task_id}')
+            return MAIN_SHA
+
+        git_ops = _git_ops(self.tmp_path)
+        git_ops.get_main_sha = AsyncMock(side_effect=main_sha)
+        return git_ops
+
+    async def wait_entered(self, task_id: str) -> None:
+        async with asyncio.timeout(5):
+            await self.entered[task_id].wait()
+
+    def spawn(
+        self, handles: MainHealthProbeHandles, config: OrchestratorConfig, task_id: str,
+    ) -> bool:
+        return spawn_main_health_probe(
+            handles, self.git_ops(task_id), _request(self.tmp_path, config, task_id),
+            COMPILE_ERROR,
+        )
+
+
+class TestDeferredProbesTakeTurns:
+    def test_one_turn_runs_deferred_probes_one_after_the_other(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        _script_bare_main(COMPILE_ERROR, fails=False)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def scenario() -> list[str]:
+            main = _GatedMain(tmp_path)
+            assert main.spawn(handles, config, '1')
+            assert main.spawn(handles, config, '2')
+            in_flight = set(handles.background_tasks)
+            await main.wait_entered('1')
+            await _settle()
+            assert not main.entered['2'].is_set()
+
+            main.release['1'].set()
+            await main.wait_entered('2')
+            main.release['2'].set()
+            async with asyncio.timeout(5):
+                await asyncio.gather(*in_flight)
+            return main.log
+
+        assert asyncio.run(scenario()) == ['enter 1', 'leave 1', 'enter 2', 'leave 2']
+        assert handles.background_tasks == set()
+
+    def test_two_turns_run_two_deferred_probes_at_once(self, tmp_path: Path) -> None:
+        config = _config(tmp_path, deferred_main_probe_max_concurrent=2)
+        _script_bare_main(COMPILE_ERROR, fails=False)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def scenario() -> None:
+            main = _GatedMain(tmp_path)
+            assert main.spawn(handles, config, '1')
+            assert main.spawn(handles, config, '2')
+            in_flight = set(handles.background_tasks)
+            await main.wait_entered('1')
+            await main.wait_entered('2')
+
+            main.release['1'].set()
+            main.release['2'].set()
+            async with asyncio.timeout(5):
+                await asyncio.gather(*in_flight)
+
+        asyncio.run(scenario())
+        assert handles.background_tasks == set()
+
+    def test_the_synchronous_classifier_never_waits_for_a_turn(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        _script_bare_main(COMPILE_ERROR, fails=False)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def scenario() -> None:
+            main = _GatedMain(tmp_path)
+            assert main.spawn(handles, config, '1')
+            in_flight = set(handles.background_tasks)
+            await main.wait_entered('1')
+
+            synchronous = asyncio.create_task(classify_main_health_red(
+                _git_ops(tmp_path), _request(tmp_path, config, '2'), COMPILE_ERROR,
+            ))
+            await _settle()
+            assert synchronous.done()
+            assert synchronous.result() is None
+            assert not any(task.done() for task in in_flight)
+
+            main.release['1'].set()
+            async with asyncio.timeout(5):
+                await asyncio.gather(*in_flight)
+
+        asyncio.run(scenario())
 
 
 # ---------------------------------------------------------------------------
