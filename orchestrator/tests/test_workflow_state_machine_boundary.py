@@ -96,6 +96,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.harness import TaskReport
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.module_charter import derive_modules
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import BlastRadiusResult, SetTaskStatusRejected, TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.unblock_types import BlockClass
@@ -1072,6 +1073,7 @@ class TestStateMachineLegalityAndConsistency:
         report = await workflow.run()
 
         assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
         assert scheduler.statuses[workflow.task_id][-1] == 'pending'
         assert _exit_contract_records(caplog, 'store_unavailable') == []
         assert _exit_contract_records(caplog, 'violation') == []
