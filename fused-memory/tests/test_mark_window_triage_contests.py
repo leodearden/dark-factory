@@ -26,14 +26,27 @@ from _link_heal_harness import (
     ALL_LINK_HEAL_PREFIXES,
     DF,
     PARENT,
+    PARENT_TEXT,
     REIFY,
+    WITHOUT_LINK_HEAL_PREFIX,
     FailingCensus,
     LinkHealHarness,
     assert_store_invariants,
     build_harness,
+    corpus_basis,
+    run_corpus_plan,
 )
 
-from fused_memory.maintenance.link_heal_store import WRITE_TOOL, LinkCensus, LiveRecord, ToolCaller
+from fused_memory.maintenance.link_heal import HealAction
+from fused_memory.maintenance.link_heal_executor import link_heal_agent_id
+from fused_memory.maintenance.link_heal_ledger import LinkHealLedger
+from fused_memory.maintenance.link_heal_store import (
+    READ_TOOL,
+    WRITE_TOOL,
+    LinkCensus,
+    LiveRecord,
+    ToolCaller,
+)
 from fused_memory.memory_metadata import TRIAGE_CONTESTED_METADATA_KEY
 from fused_memory.server.grouped_read import AMENDMENT_KIND, CONTESTED_METADATA_KEY, PARENT_ID_KEY
 from fused_memory.server.write_triage import (
@@ -361,12 +374,16 @@ CHILDREN = WindowChildren()
 HAND_DECLARED_META = {PARENT_ID_KEY: PARENT, 'kind': AMENDMENT_KIND, CONTESTED_METADATA_KEY: True}
 
 
+def child_text(memory_id: str) -> str:
+    return f'the note {memory_id}'
+
+
 def seed_window(harness: LinkHealHarness, archive: Path) -> None:
     """The window population and the session transcript that wrote it."""
 
     def child(memory_id: str, project: str = DF, created_at: str = CREATED_IN_WINDOW, **kw: Any):
         harness.seed_link(
-            child=memory_id, child_text=f'the note {memory_id}', project=project,
+            child=memory_id, child_text=child_text(memory_id), project=project,
             meta={'created_at': created_at}, **kw,
         )
 
@@ -459,11 +476,22 @@ class Backfill:
             conn.close()
 
 
-@pytest.fixture
-def backfill(harness, mock_config, tmp_path) -> Backfill:
-    made = Backfill(harness=harness, config=mock_config, root=tmp_path / 'backfill', calls=[])
+def seeded_backfill(harness: LinkHealHarness, config: Any, tmp_path: Path) -> Backfill:
+    made = Backfill(harness=harness, config=config, root=tmp_path / 'backfill', calls=[])
     seed_window(harness, made.archive)
     return made
+
+
+@pytest.fixture
+def backfill(harness, mock_config, tmp_path) -> Backfill:
+    return seeded_backfill(harness, mock_config, tmp_path)
+
+
+@pytest_asyncio.fixture
+async def unadmitted_backfill(mock_config, tmp_path):
+    """The seeded window over a server whose metadata allowlist does not admit ``link-heal-``."""
+    async for built in _harness(mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
+        yield seeded_backfill(built, mock_config, tmp_path)
 
 
 @pytest.mark.asyncio
@@ -548,3 +576,149 @@ class TestDryRun:
 
         assert (code, report) == (mod.EXIT_REFUSED, None)
         assert backfill.calls == []
+
+
+JUDGE_PROVEN = ((DF, CHILDREN.judge_df), (REIFY, CHILDREN.judge_reify))
+
+
+def marker_of(backfill: Backfill, project: str, child: str) -> Any:
+    return backfill.harness.mem0.payload(project, child).get(TRIAGE_CONTESTED_METADATA_KEY)
+
+
+def payloads(backfill: Backfill) -> dict[tuple[str, str], dict[str, Any]]:
+    return {key: dict(backfill.harness.mem0.payload(*key)) for key in CHILDREN.seeded}
+
+
+def written_children(backfill: Backfill) -> list[str]:
+    return [arguments['memory_id'] for arguments in backfill.writes()]
+
+
+async def corpus_plan_counts(backfill: Backfill, tmp_path: Path, name: str):
+    """link-heal's own plan over the window, with RELATED verdicts on the judge and hand children."""
+    bases = tuple(
+        corpus_basis(
+            'RELATED', child=child, child_text=child_text(child), parent_text=PARENT_TEXT, key=key,
+        )
+        for key, child in (('H001', CHILDREN.judge_df), ('H002', CHILDREN.hand_df))
+    )
+    ledger = LinkHealLedger(tmp_path / f'{name}.db')
+    try:
+        report = await run_corpus_plan(backfill.harness, ledger, tmp_path / f'{name}.json', bases)
+        heals = {(row.planned.child_id, row.planned.action) for row in ledger.run_actions(report.run_id)}
+    finally:
+        ledger.close()
+    return report.counts, heals
+
+
+@pytest.mark.asyncio
+class TestApply:
+    async def test_apply_marks_only_the_judge_proven_children(self, backfill, capsys):
+        before = payloads(backfill)
+
+        code, report = await backfill.run(capsys, '--apply')
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert report['marks'] == {'applied': 2, 'skipped_stale': 0, 'failed': 0, 'not_attempted': 0}
+        agent_id = link_heal_agent_id(report['run_id'])
+        writes = backfill.writes()
+        assert sorted((w['project_id'], w['memory_id']) for w in writes) == sorted(JUDGE_PROVEN)
+        for arguments in writes:
+            assert arguments['metadata_patch'] == {TRIAGE_CONTESTED_METADATA_KEY: True}
+            assert arguments['store'] == 'mem0'
+            assert arguments['agent_id'] == agent_id
+            assert 'metadata_delete_keys' not in arguments
+        after = payloads(backfill)
+        for key in CHILDREN.seeded:
+            expected = dict(before[key])
+            if key in JUDGE_PROVEN:
+                expected[TRIAGE_CONTESTED_METADATA_KEY] = True
+            assert after[key] == expected, key
+
+    async def test_each_applied_mark_is_ledgered_with_its_images(self, backfill, capsys):
+        _code, report = await backfill.run(capsys, '--apply')
+
+        assert report is not None
+        marks = backfill.ledger_rows('marks')
+        assert sorted((m['project_id'], m['child_id']) for m in marks) == sorted(JUDGE_PROVEN)
+        contested = {PARENT_ID_KEY: PARENT, 'kind': AMENDMENT_KIND, CONTESTED_METADATA_KEY: True}
+        for mark in marks:
+            assert mark['run_id'] == report['run_id']
+            assert mark['state'] == 'applied'
+            assert json.loads(mark['pre_image_json']) == contested
+            assert json.loads(mark['post_image_json']) == {
+                **contested, TRIAGE_CONTESTED_METADATA_KEY: True,
+            }
+            (archived,) = json.loads(mark['ack_json'])
+            assert archived['routed'] == OUTCOME_CONTESTED
+        runs = backfill.ledger_rows('runs')
+        assert [(run['run_id'], run['mode']) for run in runs] == [(report['run_id'], 'apply')]
+
+    async def test_a_marked_judge_contest_falls_to_link_heals_detach(
+        self, backfill, capsys, tmp_path,
+    ):
+        before, heals_before = await corpus_plan_counts(backfill, tmp_path, 'before')
+
+        await backfill.run(capsys, '--apply')
+        after, heals_after = await corpus_plan_counts(backfill, tmp_path, 'after')
+
+        assert heals_before == set()
+        assert heals_after == {(CHILDREN.judge_df, HealAction.DETACH)}
+        assert before.contested_reported - after.contested_reported == len(JUDGE_PROVEN)
+        assert after.contested_reported >= 1
+        assert marker_of(backfill, DF, CHILDREN.hand_df) is None
+
+    async def test_a_child_changed_since_the_survey_is_skipped_stale(self, backfill, capsys):
+        inner = backfill.harness.recording_tool_caller(backfill.calls)
+        reads: list[str] = []
+
+        async def reparent_after_survey(tool: str, arguments: dict[str, Any]):
+            reply = await inner(tool, arguments)
+            if tool == READ_TOOL and arguments['memory_id'] == CHILDREN.judge_df:
+                reads.append(arguments['memory_id'])
+                if len(reads) == 1:
+                    backfill.harness.mem0.payload(DF, CHILDREN.judge_df)[PARENT_ID_KEY] = OTHER_PARENT
+            return reply
+
+        code, report = await backfill.run(capsys, '--apply', tool_caller=reparent_after_survey)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert CHILDREN.judge_df not in written_children(backfill)
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is None
+        (stale,) = [m for m in backfill.ledger_rows('marks') if m['child_id'] == CHILDREN.judge_df]
+        assert (stale['state'], stale['detail']) == ('skipped_stale', PARENT_ID_KEY)
+        assert report['marks']['skipped_stale'] == 1
+
+    async def test_a_refused_write_stops_the_run(self, unadmitted_backfill, capsys):
+        backfill = unadmitted_backfill
+
+        code, report = await backfill.run(capsys, '--apply')
+
+        assert code == mod.EXIT_FAILED
+        assert report is not None
+        assert report['marks'] == {'applied': 0, 'skipped_stale': 0, 'failed': 1, 'not_attempted': 1}
+        assert written_children(backfill) == [CHILDREN.judge_df]
+        states = {m['child_id']: (m['state'], m['detail']) for m in backfill.ledger_rows('marks')}
+        assert states[CHILDREN.judge_reify] == ('not_attempted', None)
+        failed_state, failed_detail = states[CHILDREN.judge_df]
+        assert failed_state == 'failed'
+        assert 'Mem0UpdateNotAuthorized' in failed_detail
+        for key in CHILDREN.seeded:
+            if key != (DF, CHILDREN.marked_df):
+                assert marker_of(backfill, *key) is None, key
+
+    async def test_a_second_apply_finds_them_already_marked(self, backfill, capsys):
+        await backfill.run(capsys, '--apply')
+        backfill.calls.clear()
+
+        code, report = await backfill.run(capsys, '--apply')
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert backfill.writes() == []
+        assert report['marks']['applied'] == 0
+        assert sorted(report['projects'][DF]['children']['already_marked']) == sorted(
+            [CHILDREN.judge_df, CHILDREN.marked_df],
+        )
+        assert report['projects'][REIFY]['children']['already_marked'] == [CHILDREN.judge_reify]
