@@ -6,6 +6,8 @@ real submit stack and reads the edges back through ``get_task``.
 
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -238,20 +240,52 @@ async def test_a_followup_filed_from_another_project_neither_waits_on_nor_promot
 
 
 @pytest.mark.asyncio
+async def test_a_followup_filed_from_another_project_logs_the_skip_naming_both_projects(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate], caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    target = two_projects.other
+    stamp = resolve_project_id(two_projects.home.root)
+    colliding = await _seed_task(target)
+
+    await _file(target, 'The retry loop swallows the timeout', _followup(colliding, filed_from_project=stamp))
+
+    here = resolve_project_id(target.root)
+    assert any(
+        record.levelno == logging.INFO and _names_all(record.getMessage(), 'filed_from_project', stamp, here)
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def _names_all(message: str, *words: str) -> bool:
+    return all(re.search(rf'\b{re.escape(word)}\b', message) for word in words)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('stamp_for', [
     pytest.param(resolve_project_id, id='own-project'),
     pytest.param(lambda root: resolve_project_id(root).upper(), id='own-project-unnormalised'),
-    pytest.param(lambda _root: '', id='names-no-project'),
-    pytest.param(lambda _root: 7, id='not-a-string'),
 ])
 async def test_a_followup_stamped_with_its_own_project_keeps_the_parent_edge(
-    stack: Stack, curator_creates: list[PreparedCandidate], stamp_for: Callable[[str], object],
+    stack: Stack, curator_creates: list[PreparedCandidate], stamp_for: Callable[[str], str],
 ) -> None:
     parent = await _seed_task(stack)
 
     child = await _file(
         stack, 'The retry loop swallows the timeout', _followup(parent, filed_from_project=stamp_for(stack.root)),
     )
+
+    assert await _edges(stack, child) == {parent}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stamp', [pytest.param('', id='blank'), pytest.param(7, id='not-a-string')])
+async def test_a_followup_whose_stamp_names_no_project_keeps_the_parent_edge(
+    stack: Stack, curator_creates: list[PreparedCandidate], stamp: object,
+) -> None:
+    parent = await _seed_task(stack)
+
+    child = await _file(stack, 'The retry loop swallows the timeout', _followup(parent, filed_from_project=stamp))
 
     assert await _edges(stack, child) == {parent}
 

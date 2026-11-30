@@ -1116,16 +1116,25 @@ predicate, `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_
 `metadata.source == 'agent-followup'` or
 `metadata.spawn_context == 'review_suggestions'`.
 
-**The rule.** The filer stamps `metadata.filed_from_project` with its own
-project id (`shared/src/shared/filing_origin.py::filed_from_project` reads
-it). When `metadata.spawned_from` names a task of the project the filing goes
-into that is not `done` or `cancelled`, the follow-up is born with a plain
-local dependency on that parent
+**The rule.** An architect or implementer follow-up filer stamps
+`metadata.filed_from_project` with its own project id
+(`shared/src/shared/filing_origin.py::filed_from_project` reads it). The
+review-suggestion router files unstamped, always into its own project. When
+`metadata.spawned_from` names a task of the project the filing goes into that
+is not `done` or `cancelled`, the follow-up is born with a plain local
+dependency on that parent
 (`fused-memory/src/fused_memory/middleware/followup_parent.py::with_unfinished_parent_edge`),
 so it cannot dispatch before the parent lands. The filer sends no
 `dependencies` for it; an edge the filer does send is kept. An unstamped
 filing, or one whose stamp names no project, is read as filed from the
 project it goes into: the stamp can only remove an edge, never add one.
+
+The project a filing goes into is the basename id of its `project_root`
+(`fused-memory/src/fused_memory/models/scope.py::resolve_project_id`), while
+the stamp is the briefing's `fused_memory.project_id`. A project whose
+declared id differs from its basename id therefore reads every stamped
+follow-up as filed from elsewhere, and gets no parent edges. Each such skip
+is logged at INFO, naming the stamp, the basename id and the root.
 
 **No edge** is added when the parent is `done` or `cancelled`, when
 `spawned_from` names no task in the project, or when the filing is not a
