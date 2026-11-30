@@ -16,12 +16,18 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from _fm_helpers import load_script_module
 
+from fused_memory.maintenance.link_heal_store import LiveRecord
+from fused_memory.memory_metadata import TRIAGE_CONTESTED_METADATA_KEY
 from fused_memory.server.grouped_read import AMENDMENT_KIND, CONTESTED_METADATA_KEY, PARENT_ID_KEY
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
+    OUTCOME_AMENDED,
     OUTCOME_CONTESTED,
+    OUTCOME_RESTATED,
+    OUTCOME_STORED,
     ROUTED_KEY,
 )
 
@@ -211,3 +217,100 @@ class TestAddMemoryAckIndex:
         acks = index(tmp_path)[(DF, CHILD_A)]
 
         assert sorted(found.source.path for found in acks) == sorted([first, second])
+
+
+OTHER_PARENT = 'cccccccc-0000-4000-8000-000000000002'
+
+
+def contested_record(*, parent: str = CANONICAL, **meta: Any) -> LiveRecord:
+    """A live contested child of *parent*, carrying *meta* too."""
+    return LiveRecord(
+        memory_id=CHILD_A,
+        text='the contesting note',
+        metadata={
+            PARENT_ID_KEY: parent, 'kind': AMENDMENT_KIND, CONTESTED_METADATA_KEY: True, **meta,
+        },
+    )
+
+
+def archived_ack(
+    *,
+    routed: str | None = OUTCOME_CONTESTED,
+    canonical_id: str | None = CANONICAL,
+    caller_declares_attach: bool = False,
+    tool_use_id: str = 'toolu_A',
+):
+    return mod.AddMemoryAck(
+        project_id=DF,
+        memory_id=CHILD_A,
+        routed=routed,
+        canonical_id=canonical_id,
+        caller_declares_attach=caller_declares_attach,
+        source=mod.AckSource(
+            path=Path('/archive/s.jsonl'), tool_use_id=tool_use_id, timestamp=IN_WINDOW,
+        ),
+    )
+
+
+class TestWindowContestProvenance:
+    def test_one_contested_ack_onto_the_live_parent_proves_the_judge(self):
+        provenance = mod.classify_window_contest(contested_record(), [archived_ack()])
+
+        assert provenance is mod.Provenance.JUDGE_PROVEN
+
+    def test_the_same_session_archived_twice_still_proves_the_judge(self):
+        acks = [archived_ack(), archived_ack(tool_use_id='toolu_A')]
+
+        assert mod.classify_window_contest(contested_record(), acks) is mod.Provenance.JUDGE_PROVEN
+
+    def test_a_child_carrying_the_marker_is_already_marked(self):
+        record = contested_record(**{TRIAGE_CONTESTED_METADATA_KEY: True})
+
+        assert mod.classify_window_contest(record, [archived_ack()]) is mod.Provenance.ALREADY_MARKED
+
+    @pytest.mark.parametrize('contested', [None, False])
+    def test_an_uncontested_child_is_not_contested(self, contested):
+        meta = {PARENT_ID_KEY: CANONICAL, 'kind': AMENDMENT_KIND}
+        if contested is not None:
+            meta[CONTESTED_METADATA_KEY] = contested
+        record = LiveRecord(memory_id=CHILD_A, text='a note', metadata=meta)
+
+        assert mod.classify_window_contest(record, [archived_ack()]) is mod.Provenance.NOT_CONTESTED
+
+    def test_a_contest_with_no_ack_is_unproven(self):
+        assert mod.classify_window_contest(contested_record(), []) is mod.Provenance.UNPROVEN
+
+    def test_any_call_that_declared_the_attach_makes_it_hand_declared(self):
+        acks = [archived_ack(), archived_ack(routed=None, canonical_id=None, caller_declares_attach=True)]
+
+        assert mod.classify_window_contest(contested_record(), acks) is mod.Provenance.HAND_DECLARED
+
+    @pytest.mark.parametrize(
+        ('record', 'acks'),
+        [
+            pytest.param(contested_record(parent=OTHER_PARENT), [archived_ack()], id='reparented'),
+            pytest.param(contested_record(), [archived_ack(routed=OUTCOME_AMENDED)], id='amended'),
+            pytest.param(contested_record(), [archived_ack(routed=OUTCOME_RESTATED)], id='restated'),
+            pytest.param(contested_record(), [archived_ack(routed=OUTCOME_STORED)], id='stored'),
+            pytest.param(
+                contested_record(), [archived_ack(routed=None, canonical_id=None)], id='no-routed',
+            ),
+            pytest.param(
+                contested_record(),
+                [archived_ack(), archived_ack(canonical_id=OTHER_PARENT)],
+                id='acks-disagree-on-canonical',
+            ),
+            pytest.param(
+                contested_record(),
+                [archived_ack(), archived_ack(routed=OUTCOME_AMENDED)],
+                id='acks-disagree-on-routed',
+            ),
+            pytest.param(
+                contested_record(**{TRIAGE_CONTESTED_METADATA_KEY: 'true'}),
+                [archived_ack()],
+                id='marker-not-exactly-true',
+            ),
+        ],
+    )
+    def test_evidence_that_does_not_agree_is_a_conflict(self, record, acks):
+        assert mod.classify_window_contest(record, acks) is mod.Provenance.EVIDENCE_CONFLICT
