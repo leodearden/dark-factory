@@ -12,7 +12,6 @@ from _queued_write_fixtures import queued
 
 from fused_memory.models.scope import Scope
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.queued_writes import QueuedEpisodeWrite
 
@@ -27,7 +26,7 @@ async def registry(tmp_path):
 
 
 @pytest_asyncio.fixture
-async def service_with_real_registry(mock_config, tmp_path):
+async def service_with_real_registry(mock_config, tmp_path, build_memory_service):
     """MemoryService with real PlannedEpisodeRegistry, mocked graphiti/mem0 backends.
 
     The durable queue is also mocked so we can call internal methods directly
@@ -35,22 +34,20 @@ async def service_with_real_registry(mock_config, tmp_path):
     """
     from _fm_helpers import install_identity_mocks
 
-    svc = MemoryService(mock_config)
-
     # Wire real registry (bypasses initialize() to avoid durable queue creation)
     reg = PlannedEpisodeRegistry(data_dir=tmp_path / 'reg')
     await reg.initialize()
-    svc.planned_episode_registry = reg
+    svc = build_memory_service(
+        mock_config, graphiti=MagicMock(), mem0=MagicMock(), planned_registry=reg,
+    )
 
     # Mock Graphiti backend — add_episode returns None (no edges to dedup)
-    svc.graphiti = MagicMock()
     svc.graphiti.add_episode = AsyncMock(return_value=None)
     svc.graphiti.search = AsyncMock(return_value=[])
     svc.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
     install_identity_mocks(svc.graphiti)
 
     # Mock Mem0 backend
-    svc.mem0 = MagicMock()
     svc.mem0.search = AsyncMock(return_value={'results': []})
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
 

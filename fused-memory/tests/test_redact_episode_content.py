@@ -287,17 +287,14 @@ class TestMemoryServiceRedactEpisodeContent:
     delete_episode/update_edge."""
 
     @pytest.fixture
-    def service(self, mock_config):
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+    def service(self, mock_config, build_memory_service):
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.graphiti.redact_episode_content = AsyncMock(return_value={
             'uuid': _EPISODE_UUID,
             'group_id': _GROUP_ID,
             'old_content': _DIRTY_CONTENT,
             'new_content': _CLEAN_CONTENT,
         })
-        svc.mem0 = MagicMock()
         return svc
 
     @pytest.mark.asyncio

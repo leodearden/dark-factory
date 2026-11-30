@@ -15,7 +15,6 @@ import pytest
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 _FILTERS = {'source': 'stage1_flag_marker'}
@@ -162,7 +161,7 @@ class TestGetMemoriesByMetadataTool:
         )
 
     @pytest.mark.asyncio
-    async def test_scroll_read_timeout_surfaces_as_error_not_empty_list(self, mock_config):
+    async def test_scroll_read_timeout_surfaces_as_error_not_empty_list(self, mock_config, build_memory_service):
         """A Qdrant scroll timeout surfaces as {'error', 'error_type': 'TimeoutError'} —
         it must NOT masquerade as an empty {'memories': []} result (no-silent-fail
         invariant; esc-2655-3).
@@ -173,8 +172,7 @@ class TestGetMemoriesByMetadataTool:
         a fully-mocked service would pass even against the pre-fix swallow-to-[]
         behaviour.
         """
-        svc = MemoryService(mock_config)
-        svc.mem0 = Mem0Backend(mock_config)
+        svc = build_memory_service(mock_config, mem0=Mem0Backend(mock_config))
         mock_client = AsyncMock()
         mock_client.scroll = AsyncMock(side_effect=TimeoutError('qdrant scroll timed out'))
         server = create_mcp_server(svc)

@@ -29,7 +29,6 @@ from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.recon_pool_map import CYCLE_SUMMARY_TTL_DAYS
 from fused_memory.reconciliation.summary_pool import write_cycle_summary
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 _STAGE = 'task_knowledge_sync'
@@ -69,8 +68,8 @@ class TestWriteThenReadLedgerSeam:
         return StageReport(**defaults)
 
     @pytest.mark.asyncio
-    async def test_written_summary_is_present_unwritten_run_id_is_absent(self, mock_config, tmp_path):
-        service = MemoryService(mock_config)
+    async def test_written_summary_is_present_unwritten_run_id_is_absent(self, mock_config, build_memory_service, tmp_path):
+        service = build_memory_service(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         service.set_recon_ledger(store)
@@ -112,8 +111,8 @@ class TestWriteThenReadLedgerSeam:
             await store.close()
 
     @pytest.mark.asyncio
-    async def test_no_ledger_wired_is_inconclusive(self, mock_config):
-        service = MemoryService(mock_config)
+    async def test_no_ledger_wired_is_inconclusive(self, mock_config, build_memory_service):
+        service = build_memory_service(mock_config)
         assert service.recon_ledger is None
 
         result = await service.get_cycle_summary_presence(
@@ -126,7 +125,7 @@ class TestWriteThenReadLedgerSeam:
         )
 
     @pytest.mark.asyncio
-    async def test_ledger_read_error_is_not_swallowed_as_definitive_absent(self, mock_config, tmp_path):
+    async def test_ledger_read_error_is_not_swallowed_as_definitive_absent(self, mock_config, build_memory_service, tmp_path):
         """A wired ReconLedgerStore whose read raises (e.g. a transient DB
         error) must NOT be swallowed into a false present=False /
         ledger_available=True by the service layer — that shape is
@@ -141,7 +140,7 @@ class TestWriteThenReadLedgerSeam:
         carries neither 'present' nor 'ledger_available', so Stage 3's
         prompt correctly reads it as a tool error and falls through to the
         Mem0 fallback rather than concluding absence."""
-        service = MemoryService(mock_config)
+        service = build_memory_service(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         service.set_recon_ledger(store)
@@ -172,14 +171,14 @@ class TestTypedAbsenceClassification:
     """
 
     @staticmethod
-    async def _wire(mock_config, tmp_path, *, ledger=True, journal=True):
+    async def _wire(mock_config, build_memory_service, tmp_path, *, ledger=True, journal=True):
         """Real service + real stores, returning ``(service, store, journal)``.
 
         ``store``/``journal`` are returned even when not wired into the
         service, so the caller can still write rows through them and close
         them in a ``finally``.
         """
-        service = MemoryService(mock_config)
+        service = build_memory_service(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         recon_journal = ReconciliationJournal(tmp_path)
@@ -232,8 +231,8 @@ class TestTypedAbsenceClassification:
         )
 
     @pytest.mark.asyncio
-    async def test_present_row_needs_no_explanation(self, mock_config, tmp_path):
-        service, store, journal = await self._wire(mock_config, tmp_path)
+    async def test_present_row_needs_no_explanation(self, mock_config, build_memory_service, tmp_path):
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             await self._write_row(store, 'run-present')
 
@@ -249,9 +248,9 @@ class TestTypedAbsenceClassification:
             await journal.close()
 
     @pytest.mark.asyncio
-    async def test_unwired_ledger_is_typed_inconclusive(self, mock_config, tmp_path):
+    async def test_unwired_ledger_is_typed_inconclusive(self, mock_config, build_memory_service, tmp_path):
         service, store, journal = await self._wire(
-            mock_config, tmp_path, ledger=False,
+            mock_config, build_memory_service, tmp_path, ledger=False,
         )
         try:
             result = await service.get_cycle_summary_presence(
@@ -267,9 +266,9 @@ class TestTypedAbsenceClassification:
             await journal.close()
 
     @pytest.mark.asyncio
-    async def test_unwired_journal_cannot_explain_an_absence(self, mock_config, tmp_path):
+    async def test_unwired_journal_cannot_explain_an_absence(self, mock_config, build_memory_service, tmp_path):
         service, store, journal = await self._wire(
-            mock_config, tmp_path, journal=False,
+            mock_config, build_memory_service, tmp_path, journal=False,
         )
         try:
             result = await service.get_cycle_summary_presence(
@@ -287,8 +286,8 @@ class TestTypedAbsenceClassification:
             await journal.close()
 
     @pytest.mark.asyncio
-    async def test_no_runs_row_is_run_unknown_not_a_gap(self, mock_config, tmp_path):
-        service, store, journal = await self._wire(mock_config, tmp_path)
+    async def test_no_runs_row_is_run_unknown_not_a_gap(self, mock_config, build_memory_service, tmp_path):
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             result = await service.get_cycle_summary_presence(
                 project_id=_PROJECT_ID, run_id='run-never-recorded', stage=_STAGE,
@@ -304,12 +303,12 @@ class TestTypedAbsenceClassification:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('run_status', _SETTLED_STATUSES)
     async def test_stage_that_never_ran_is_not_a_gap(
-        self, mock_config, tmp_path, run_status,
+        self, mock_config, build_memory_service, tmp_path, run_status,
     ):
         """The 61-of-64 majority in live data, and the esc-3421-1 shape: a
         settled run whose stage_reports never names Stage 2 simply never
         reached it. Nothing was lost, so nothing should be flagged."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = f'run-never-reached-stage2-{run_status}'
             await self._start_run(journal, run_id, status=run_status)
@@ -328,7 +327,7 @@ class TestTypedAbsenceClassification:
 
     @pytest.mark.asyncio
     async def test_adopted_resumed_run_is_inconclusive_not_stage_not_run(
-        self, mock_config, tmp_path,
+        self, mock_config, build_memory_service, tmp_path,
     ):
         """The in-flight shape the ``running`` gate alone does NOT catch, and
         the fleet redeploys every 8h so it recurs: the startup adopt-and-resume
@@ -341,7 +340,7 @@ class TestTypedAbsenceClassification:
         merely empty: the key is absent precisely because this attempt has not
         re-filed it yet. Must stay inconclusive, or a lost ledger write during
         a resumed cycle is suppressed exactly as it was before the fix."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             await self._start_run(journal, 'run-resumed', status='interrupted')
             # The adopt pass persists its bookkeeping BEFORE resuming, and
@@ -364,7 +363,7 @@ class TestTypedAbsenceClassification:
 
     @pytest.mark.asyncio
     async def test_in_flight_run_is_inconclusive_not_stage_not_run(
-        self, mock_config, tmp_path,
+        self, mock_config, build_memory_service, tmp_path,
     ):
         """The current-cycle shape, and the one that matters most: Stage 3
         verifies the run it is running INSIDE, whose stage_reports the harness
@@ -374,7 +373,7 @@ class TestTypedAbsenceClassification:
         in-flight run as a non-gap and silently suppress exactly the
         current-cycle ledger loss this check exists to catch. Must stay
         inconclusive so the consumer falls through to its Mem0 fallback."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             await self._start_run(journal, 'run-in-flight', status='running')
 
@@ -392,7 +391,7 @@ class TestTypedAbsenceClassification:
 
     @pytest.mark.asyncio
     async def test_current_cycle_loss_is_an_accepted_false_negative(
-        self, mock_config, tmp_path,
+        self, mock_config, build_memory_service, tmp_path,
     ):
         """The sensitivity this task GIVES UP, pinned so a later reader cannot
         mistake it for an oversight (PRD §8.3).
@@ -410,7 +409,7 @@ class TestTypedAbsenceClassification:
         `stage_not_run` findings, fall back to the weaker Mem0 paths — is
         deliberate and is the fail-safe direction: never flag on uncertainty.
         """
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             await self._start_run(journal, 'run-current-cycle-loss', status='running')
             await self._write_row(
@@ -430,13 +429,13 @@ class TestTypedAbsenceClassification:
 
     @pytest.mark.asyncio
     async def test_in_flight_run_with_present_row_still_reads_present(
-        self, mock_config, tmp_path,
+        self, mock_config, build_memory_service, tmp_path,
     ):
         """The in-flight guard must only widen the ABSENCE verdict: a row the
         current cycle's Stage 2 already wrote is still authoritative evidence
         of presence, so the healthy current-cycle case keeps its definitive
         answer rather than degrading to the fallback."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             await self._start_run(journal, 'run-in-flight-present', status='running')
             await self._write_row(store, 'run-in-flight-present')
@@ -455,13 +454,13 @@ class TestTypedAbsenceClassification:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('run_status', _SETTLED_STATUSES)
     async def test_stage_ran_but_row_absent_is_a_real_gap(
-        self, mock_config, tmp_path, run_status,
+        self, mock_config, build_memory_service, tmp_path, run_status,
     ):
         """Regression guard for the CRITICAL constraint: run_status must NOT
         gate the verdict. Three measured `failed` runs really did execute
         Stage 2 and lose the ledger write, so a status-gated implementation
         would suppress every one of them. Every settled status must flag."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = f'run-lost-write-{run_status}'
             await self._start_run(journal, run_id, status=run_status, stage_ran=True)
@@ -480,13 +479,13 @@ class TestTypedAbsenceClassification:
 
     @pytest.mark.asyncio
     async def test_raising_journal_degrades_loudly_without_propagating(
-        self, mock_config, tmp_path, caplog,
+        self, mock_config, build_memory_service, tmp_path, caplog,
     ):
         """The journal is a best-effort EXPLANATION of an absence the ledger
         already established. A broken runs lookup must never crash presence
         detection — but it must not be silent either, or a fault reads as an
         ordinary state."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         journal.get_run_stage_execution = AsyncMock(
             side_effect=RuntimeError('runs read boom')
         )
@@ -504,11 +503,11 @@ class TestTypedAbsenceClassification:
             await journal.close()
 
     @pytest.mark.asyncio
-    async def test_widening_is_strictly_additive(self, mock_config, tmp_path):
+    async def test_widening_is_strictly_additive(self, mock_config, build_memory_service, tmp_path):
         """Every pre-existing key keeps its exact meaning — including
         `remediation`, which is orthogonal to the new discriminator and must
         still report on a present row."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             await self._write_row(store, 'run-remediation', remediation=True)
 
@@ -565,8 +564,8 @@ class TestRetentionCliff:
             tokens_used=10,
         )
 
-    async def _wire(self, mock_config, tmp_path):
-        service = MemoryService(mock_config)
+    async def _wire(self, mock_config, build_memory_service, tmp_path):
+        service = build_memory_service(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         journal = ReconciliationJournal(tmp_path)
@@ -623,10 +622,10 @@ class TestRetentionCliff:
             )
 
     @pytest.mark.asyncio
-    async def test_reaped_row_is_expired_not_missing(self, mock_config, tmp_path):
+    async def test_reaped_row_is_expired_not_missing(self, mock_config, build_memory_service, tmp_path):
         """The headline case. Anti-inversion: the same fixture is asserted live
         BEFORE gc, so the test cannot pass by never having written a row."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = 'run-reaped'
             await self._write_summary(service, run_id)
@@ -655,7 +654,7 @@ class TestRetentionCliff:
 
     @pytest.mark.asyncio
     async def test_a_late_completion_never_pushes_the_reader_past_gcs_cliff(
-        self, mock_config, tmp_path,
+        self, mock_config, build_memory_service, tmp_path,
     ):
         """The two cliffs must not cross, and only one direction is safe.
 
@@ -669,7 +668,7 @@ class TestRetentionCliff:
         exists to remove. Aging from ``started_at`` (always <= the write time)
         keeps the reader at or behind gc().
         """
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = 'run-completed-long-after-its-stage2-write'
             await self._write_summary(service, run_id)
@@ -705,13 +704,13 @@ class TestRetentionCliff:
 
     @pytest.mark.asyncio
     async def test_the_exact_retention_boundary_is_not_yet_expired(
-        self, mock_config, tmp_path,
+        self, mock_config, build_memory_service, tmp_path,
     ):
         """Reader and writer must agree on the boundary itself, not just on
         either side of it: ``gc()`` deletes on ``expires_at < now``, so at
         exactly the cliff the row still exists and its absence is still a
         genuine gap."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = 'run-exactly-at-the-cliff'
             await self._record_run(journal, run_id, stage_ran=True)
@@ -731,14 +730,14 @@ class TestRetentionCliff:
 
     @pytest.mark.asyncio
     async def test_a_naive_run_timestamp_is_read_as_utc_not_raised(
-        self, mock_config, tmp_path,
+        self, mock_config, build_memory_service, tmp_path,
     ):
         """A tz-less ``runs.started_at`` parses fine and then blows up the
         comparison against an aware ``now``. Every other reader of this column
         already reads naive as UTC (``throughput.py``,
         ``summary_pool.py::_assume_utc``), and a read-only presence check must
         classify rather than raise ``TypeError`` at its caller."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = 'run-with-a-naive-timestamp'
             await self._record_run(journal, run_id, stage_ran=True)
@@ -768,10 +767,10 @@ class TestRetentionCliff:
             await journal.close()
 
     @pytest.mark.asyncio
-    async def test_absence_inside_the_window_is_still_a_gap(self, mock_config, tmp_path):
+    async def test_absence_inside_the_window_is_still_a_gap(self, mock_config, build_memory_service, tmp_path):
         """The boundary must not smear into blanket suppression: a run still
         inside retention that ran the stage and has no row IS data loss."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = 'run-inside-window'
             await self._record_run(journal, run_id, stage_ran=True)
@@ -790,13 +789,13 @@ class TestRetentionCliff:
             await journal.close()
 
     @pytest.mark.asyncio
-    async def test_stage_not_run_outranks_expired(self, mock_config, tmp_path):
+    async def test_stage_not_run_outranks_expired(self, mock_config, build_memory_service, tmp_path):
         """esc-3421-1's run 745f2ffb-020c-4409-9543-e99980b9f1e9 exactly as it
         stands today: its ledger rows have been reaped, but its runs row
         survives with stage_reports={}. The durable positive fact outranks the
         destroyed-evidence fact — an expired-first ladder would report
         "evidence destroyed" when the evidence is intact and conclusive."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = 'run-old-and-never-ran-stage2'
             await self._record_run(journal, run_id, stage_ran=False)
@@ -815,11 +814,11 @@ class TestRetentionCliff:
             await journal.close()
 
     @pytest.mark.asyncio
-    async def test_incomplete_run_ages_from_started_at(self, mock_config, tmp_path):
+    async def test_incomplete_run_ages_from_started_at(self, mock_config, build_memory_service, tmp_path):
         """A still-running run has completed_at IS NULL. The absence is aged
         from started_at unconditionally, so the NULL is simply never read —
         there is no fallback to get wrong."""
-        service, store, journal = await self._wire(mock_config, tmp_path)
+        service, store, journal = await self._wire(mock_config, build_memory_service, tmp_path)
         try:
             run_id = 'run-never-completed'
             await journal.start_run(

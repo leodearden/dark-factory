@@ -111,11 +111,9 @@ class TestMemoryServiceSetEntitySummary:
     """
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with mocked backends (no real DB needed)."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.graphiti.set_entity_summary = AsyncMock(
             return_value={
                 'uuid': 'node-1',
@@ -124,7 +122,6 @@ class TestMemoryServiceSetEntitySummary:
                 'new_summary': 'Corrected summary.',
             }
         )
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc

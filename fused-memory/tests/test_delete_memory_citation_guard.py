@@ -33,7 +33,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.memory_metadata import ParentHasChildrenError
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import DescendantScan, MemoryService
+from fused_memory.services.memory_service import DescendantScan
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
@@ -2408,10 +2408,8 @@ class TestMissingParentCascadeOverARealService:
     DOOMED as its ``parent_id`` and cited by a live task."""
 
     @pytest.fixture
-    def service(self, mock_config):
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.mem0 = MagicMock()
+    def service(self, mock_config, build_memory_service):
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
 
         async def _point(memory_id, scope):
             if memory_id == DOOMED:

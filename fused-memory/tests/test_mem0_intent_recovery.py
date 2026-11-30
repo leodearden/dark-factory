@@ -56,10 +56,8 @@ async def recovery_journal(tmp_path):
     yield journal
 
 
-async def _service_with_mocked_backends(mock_config) -> MemoryService:
-    """MemoryService with a real DurableWriteQueue and mocked backends, no journal wired."""
-    svc = MemoryService(mock_config)
-
+async def _start_with_mocked_backends(svc: MemoryService) -> MemoryService:
+    """Give *svc* mocked backends and a real DurableWriteQueue; its journal is whatever it was built with."""
     # Mock backends so we never hit real FalkorDB/Qdrant
     svc.graphiti = MagicMock()
     svc.graphiti.initialize = AsyncMock()
@@ -81,12 +79,12 @@ async def _service_with_mocked_backends(mock_config) -> MemoryService:
 
 
 @pytest_asyncio.fixture
-async def recovery_service(mock_config, recovery_journal):
+async def recovery_service(mock_config, build_memory_service, recovery_journal):
     """MemoryService with real DurableWriteQueue + real WriteJournal, mocked backends."""
-    svc = await _service_with_mocked_backends(mock_config)
-
     # Real WriteJournal so intent bracketing + recovery hit real SQLite
-    svc.set_write_journal(recovery_journal)
+    svc = await _start_with_mocked_backends(
+        build_memory_service(mock_config, write_journal=recovery_journal)
+    )
 
     yield svc
 
@@ -344,14 +342,18 @@ class TestAddMemoryTransientDeferral:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('journal_kind', ['intent-dropping', 'none'])
     async def test_no_durable_intent_means_no_pending_claim(
-        self, mock_config, tmp_path, journal_kind
+        self, mock_config, build_memory_service, tmp_path, journal_kind
     ):
-        svc = await _service_with_mocked_backends(mock_config)
         journal: WriteJournal | None = None
         if journal_kind == 'intent-dropping':
             journal = _IntentDroppingJournal(tmp_path / 'dropping-wj')
             await journal.initialize()
-            svc.set_write_journal(journal)
+            svc = await _start_with_mocked_backends(
+                build_memory_service(mock_config, write_journal=journal)
+            )
+        else:
+            # The subject is an unwired journal, which the factory never builds.
+            svc = await _start_with_mocked_backends(MemoryService(mock_config))
         svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
         try:
             result = await svc.add_memory(

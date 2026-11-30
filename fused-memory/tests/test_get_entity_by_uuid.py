@@ -15,7 +15,6 @@ import pytest
 from _id_resolver_fakes import FakeGraphiti, FakeMem0, make_resolver
 
 from fused_memory.backends.graphiti_client import NodeNotFoundError
-from fused_memory.services.memory_service import MemoryService
 
 
 def _parse_tool_result(result):
@@ -27,10 +26,9 @@ def _parse_tool_result(result):
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """MemoryService with a mocked graphiti backend (no real DB needed)."""
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock())
     svc.graphiti.get_node_text = AsyncMock(return_value=('NodeName', 'a summary'))
     return svc
 

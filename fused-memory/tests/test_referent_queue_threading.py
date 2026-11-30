@@ -31,7 +31,6 @@ from _queued_write_fixtures import enqueued, queued
 from graphiti_core.nodes import EpisodeType
 
 from fused_memory.services.durable_queue import DurableWriteQueue
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.queued_writes import (
     DecodedReferents,
     QueueCallback,
@@ -44,7 +43,7 @@ from fused_memory.utils.referent_resolution import ReferentResolution
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """MemoryService with fully-mocked backends and durable queue.
 
     Copied from tests/test_unverified_claim_tag_propagation.py, the structural
@@ -55,13 +54,11 @@ def service(mock_config):
     """
     from _fm_helpers import install_identity_mocks
 
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
     svc.graphiti.add_episode = AsyncMock(return_value=None)
     svc.graphiti._require_client = MagicMock()
     install_identity_mocks(svc.graphiti)
 
-    svc.mem0 = MagicMock()
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
 
     svc.durable_queue = MagicMock()

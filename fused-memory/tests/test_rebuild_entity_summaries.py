@@ -49,12 +49,9 @@ from fused_memory.config.schema import FusedMemoryConfig
 _SERVICE_LOG = logging.getLogger('fused_memory.services.memory_service')
 
 
-def _make_svc(mock_config):
+def _make_svc(mock_config, build_memory_service):
     """Service with mocked graphiti backend — shared by service-level migration tests."""
-    from fused_memory.services.memory_service import MemoryService
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
-    svc.mem0 = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     return svc
@@ -539,14 +536,14 @@ class TestRebuildEntitySummaries:
     """MemoryService.rebuild_entity_summaries() batch-rebuilds stale entities."""
 
     @pytest.mark.asyncio
-    async def test_rebuilds_only_stale_entities(self, mock_config):
+    async def test_rebuilds_only_stale_entities(self, mock_config, build_memory_service):
         """Only stale entities are rebuilt; clean entities are skipped.
 
         detect_stale_with_edges returns Alice as stale (total_count=2).
         Bob is clean and not in the stale list.
         Total entities=2, stale=1, rebuilt=1.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_with_edges = AsyncMock(
             return_value=StaleSummaryResult(
                 stale=[{'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'stale fact'}],
@@ -570,9 +567,9 @@ class TestRebuildEntitySummaries:
         assert result['details'][0]['old_summary'] == 'stale fact'
 
     @pytest.mark.asyncio
-    async def test_force_rebuilds_all(self, mock_config):
+    async def test_force_rebuilds_all(self, mock_config, build_memory_service):
         """With force=True, rebuilds all entities using enumerate_entity_nodes + enumerate_all_valid_edges."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=([
             {'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'ok'},
             {'uuid': 'uuid-2', 'name': 'Bob', 'summary': 'also ok'},
@@ -594,9 +591,9 @@ class TestRebuildEntitySummaries:
         dispatch.assert_all_dispatched()
 
     @pytest.mark.asyncio
-    async def test_returns_aggregate_result(self, mock_config):
+    async def test_returns_aggregate_result(self, mock_config, build_memory_service):
         """Returns the six count/detail keys plus the four read-completeness keys."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_with_edges = AsyncMock(
             return_value=StaleSummaryResult(
                 stale=[], all_edges={}, total_count=0,
@@ -611,9 +608,9 @@ class TestRebuildEntitySummaries:
         }
 
     @pytest.mark.asyncio
-    async def test_partial_failure_continues(self, mock_config):
+    async def test_partial_failure_continues(self, mock_config, build_memory_service):
         """Both entities stale; rebuild_entity_from_edges raises for Alice, succeeds for Bob."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_with_edges = AsyncMock(
             return_value=StaleSummaryResult(
                 stale=[
@@ -648,9 +645,9 @@ class TestRebuildEntitySummaries:
         dispatch.assert_all_dispatched()
 
     @pytest.mark.asyncio
-    async def test_empty_graph_returns_zero_counts(self, mock_config):
+    async def test_empty_graph_returns_zero_counts(self, mock_config, build_memory_service):
         """No entities means all counts are 0."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_with_edges = AsyncMock(
             return_value=StaleSummaryResult(
                 stale=[], all_edges={}, total_count=0,
@@ -666,12 +663,12 @@ class TestRebuildEntitySummaries:
         assert result['details'] == []
 
     @pytest.mark.asyncio
-    async def test_dry_run_returns_stale_without_rebuilding(self, mock_config):
+    async def test_dry_run_returns_stale_without_rebuilding(self, mock_config, build_memory_service):
         """With dry_run=True, detects stale entities but does not call rebuild_entity_from_edges.
 
         force=False + dry_run=True routes through detect_stale_dry_run.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         stale_list = [{'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'stale',
                        'duplicate_count': 0, 'stale_line_count': 1, 'valid_fact_count': 0,
                        'summary_line_count': 1}]
@@ -698,15 +695,13 @@ class TestMemoryServiceRebuildEntitySummaries:
     """MemoryService.rebuild_entity_summaries() orchestrates via graphiti backend primitives."""
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with mocked graphiti primitives (no real DB needed).
 
         detect_stale_with_edges returns 2 stale entities out of 5 total.
         rebuild_entity_from_edges succeeds for both.
         """
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock())
         svc.graphiti.detect_stale_with_edges = AsyncMock(
             return_value=StaleSummaryResult(
                 stale=[
@@ -789,14 +784,14 @@ class TestMemoryServiceRebuildEntitySummaries:
         assert result['total_entities'] == 5
 
     @pytest.mark.asyncio
-    async def test_journal_result_summary_is_condensed(self, mock_config):
+    async def test_journal_result_summary_is_condensed(self, mock_config, build_memory_service):
         """Journal result_summary holds the aggregate counts and the two completeness booleans.
 
         The service builds the result internally. This test verifies the journal
         only receives the condensed aggregate counts plus entities_complete and
         edges_complete, without the details list or the incomplete kinds.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         # 4 stale entities out of 10 total: 3 rebuilt, 1 skipped_dry_run (force=False)
         svc.graphiti.detect_stale_with_edges = AsyncMock(
             return_value=StaleSummaryResult(
@@ -869,7 +864,7 @@ class TestRebuildEntitySummariesEntityUuids:
     """entity_uuids targets exactly the listed entities, bypassing staleness detection."""
 
     @pytest.mark.asyncio
-    async def test_targets_only_listed_entity_bypassing_detection(self, mock_config):
+    async def test_targets_only_listed_entity_bypassing_detection(self, mock_config, build_memory_service):
         """entity_uuids=['u1'] force-regenerates ONLY u1; detection is never consulted.
 
         u1's baked summary contains a stale line not backed by any valid edge
@@ -878,7 +873,7 @@ class TestRebuildEntitySummariesEntityUuids:
         valid edges, dropping the baked stale line, and must never dispatch u2
         (the _uuid_dispatch mapping below omits u2, so any u2 call would raise).
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=([
             {'uuid': 'u1', 'name': 'Alice', 'summary': 'baked stale line\nvalid fact'},
             {'uuid': 'u2', 'name': 'Bob', 'summary': 'ok'},
@@ -903,12 +898,12 @@ class TestRebuildEntitySummariesEntityUuids:
         assert result['details'][0]['new_summary'] == 'valid fact'
 
     @pytest.mark.asyncio
-    async def test_uuid_absent_from_graph_reported_not_found(self, mock_config):
+    async def test_uuid_absent_from_graph_reported_not_found(self, mock_config, build_memory_service):
         """A requested UUID absent from the graph is reported in details with
         status='not_found' and is never dispatched to rebuild_entity_from_edges,
         while a matched UUID in the same request still rebuilds normally.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=([
             {'uuid': 'u1', 'name': 'Alice', 'summary': 's'},
         ], complete_paged_read()))
@@ -929,11 +924,11 @@ class TestRebuildEntitySummariesEntityUuids:
         assert result['total_entities'] == 1
 
     @pytest.mark.asyncio
-    async def test_dry_run_targeted_skips_without_rebuilding(self, mock_config):
+    async def test_dry_run_targeted_skips_without_rebuilding(self, mock_config, build_memory_service):
         """entity_uuids + dry_run=True reports the target as skipped_dry_run and
         never fetches edges or rebuilds — detection is bypassed but nothing is written.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=([
             {'uuid': 'u1', 'name': 'Alice', 'summary': 's'},
         ], complete_paged_read()))
@@ -950,13 +945,13 @@ class TestRebuildEntitySummariesEntityUuids:
         svc.graphiti.enumerate_all_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_empty_entity_uuids_is_zero_count_noop(self, mock_config):
+    async def test_empty_entity_uuids_is_zero_count_noop(self, mock_config, build_memory_service):
         """entity_uuids=[] is an explicit zero-count no-op — no backend calls at all.
 
         Distinguishes [] (targeting nothing) from None (not targeting, existing
         force/dry_run behavior unchanged).
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock()
         svc.graphiti.rebuild_entity_from_edges = AsyncMock()
 
@@ -1329,7 +1324,7 @@ def two_entity_backend(mock_config, make_backend, make_edge_backend):
 
 
 @pytest.fixture
-def two_entity_service(mock_config):
+def two_entity_service(mock_config, build_memory_service):
     """Service pre-configured with the canonical Alice/Bob two-entity setup.
 
     Service-level equivalent of two_entity_backend for migrated test classes.
@@ -1345,7 +1340,7 @@ def two_entity_service(mock_config):
     Tests supply their own rebuild_entity_from_edges side_effect to exercise
     the specific scenario under test.
     """
-    svc = _make_svc(mock_config)
+    svc = _make_svc(mock_config, build_memory_service)
     svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=([
         {'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'stale1'},
         {'uuid': 'uuid-2', 'name': 'Bob', 'summary': 'stale2'},
@@ -1361,9 +1356,9 @@ class TestRebuildEntitySummariesParallel:
     """service.rebuild_entity_summaries uses graphiti.rebuild_entity_from_edges + asyncio.gather."""
 
     @pytest.mark.asyncio
-    async def test_non_force_does_not_call_get_valid_edges_for_node(self, mock_config):
+    async def test_non_force_does_not_call_get_valid_edges_for_node(self, mock_config, build_memory_service):
         """Non-force path: get_valid_edges_for_node is never called (edges come from detect result)."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_with_edges = AsyncMock(return_value=StaleSummaryResult(
             stale=[
                 {'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'stale1'},
@@ -1390,10 +1385,10 @@ class TestRebuildEntitySummariesParallel:
 
     @pytest.mark.asyncio
     async def test_force_calls_enumerate_all_valid_edges_once_not_refresh_entity_summary(
-        self, mock_config
+        self, mock_config, build_memory_service
     ):
         """Force path: enumerate_all_valid_edges called once; refresh_entity_summary never called."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=([
             {'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'ok'},
             {'uuid': 'uuid-2', 'name': 'Bob', 'summary': 'also ok'},
@@ -1417,7 +1412,7 @@ class TestRebuildEntitySummariesParallel:
 
     @pytest.mark.asyncio
     async def test_force_bulk_fetch_called_exactly_once_and_updates_all_entities(
-        self, mock_config
+        self, mock_config, build_memory_service
     ):
         """Force path: bulk fetches run exactly once and every entity is updated.
 
@@ -1430,7 +1425,7 @@ class TestRebuildEntitySummariesParallel:
            a regression that reused uuid-1 data for every call would fail the
            per-uuid new_summary assertions below.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=([
             {'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'summary-1'},
             {'uuid': 'uuid-2', 'name': 'Bob', 'summary': 'summary-2'},
@@ -1463,7 +1458,7 @@ class TestRebuildEntitySummariesParallel:
         assert by_uuid['uuid-3']['new_summary'] == 'fact-3'
 
     @pytest.mark.asyncio
-    async def test_concurrent_all_five_entities_processed(self, mock_config):
+    async def test_concurrent_all_five_entities_processed(self, mock_config, build_memory_service):
         """With 5 target entities, all 5 get rebuild_entity_from_edges calls (parallel processing)."""
         n = 5
         entities = [
@@ -1474,7 +1469,7 @@ class TestRebuildEntitySummariesParallel:
             f'uuid-{i}': [{'uuid': f'e{i}', 'fact': f'current{i}', 'name': 'edge'}]
             for i in range(n)
         }
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=(entities, complete_paged_read()))
         svc.graphiti.enumerate_all_valid_edges = AsyncMock(return_value=(edges, complete_paged_read()))
         svc.graphiti.rebuild_entity_from_edges = AsyncMock(side_effect=[
@@ -1491,11 +1486,11 @@ class TestRebuildEntitySummariesParallel:
 
     @pytest.mark.asyncio
     async def test_force_path_passes_old_summary_no_get_node_text(
-        self, mock_config
+        self, mock_config, build_memory_service
     ):
         """Force path: old_summary from enumerate_entity_nodes is passed to
         rebuild_entity_from_edges and get_node_text is never called."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=([
             {'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'alice summary'},
             {'uuid': 'uuid-2', 'name': 'Bob', 'summary': 'bob summary'},
@@ -1529,11 +1524,11 @@ class TestRebuildEntitySummariesParallel:
 
     @pytest.mark.asyncio
     async def test_force_path_passes_empty_string_old_summary(
-        self, mock_config
+        self, mock_config, build_memory_service
     ):
         """Force path: old_summary='' (FalkorDB NULL→'' normalisation) is passed
         as empty string — NOT None — to rebuild_entity_from_edges."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=([
             {'uuid': 'uuid-1', 'name': 'Alice', 'summary': ''},
         ], complete_paged_read()))
@@ -1554,11 +1549,11 @@ class TestRebuildEntitySummariesParallel:
 
     @pytest.mark.asyncio
     async def test_non_force_path_passes_old_summary_no_get_node_text(
-        self, mock_config
+        self, mock_config, build_memory_service
     ):
         """Non-force path: old_summary from detect_stale_with_edges stale dict
         is passed to rebuild_entity_from_edges and get_node_text is never called."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_with_edges = AsyncMock(return_value=StaleSummaryResult(
             stale=[
                 {'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'alice stale',
@@ -2076,12 +2071,9 @@ class TestServiceRebuildOrchestration:
     """
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with mocked graphiti backend methods for orchestration tests."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
 
@@ -2157,12 +2149,9 @@ class TestServiceRebuildOrchestrationForce:
     """MemoryService.rebuild_entity_summaries() with force=True rebuilds ALL entities."""
 
     @pytest.fixture
-    def service_force(self, mock_config):
+    def service_force(self, mock_config, build_memory_service):
         """MemoryService with mocked graphiti for force=True path tests."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
 
@@ -2228,12 +2217,9 @@ class TestServiceRebuildOrchestrationDryRun:
     """MemoryService.rebuild_entity_summaries() dry_run paths return skipped status."""
 
     @pytest.fixture
-    def service_dry_run(self, mock_config):
+    def service_dry_run(self, mock_config, build_memory_service):
         """Service with detect_stale_dry_run mocked (force=False, dry_run=True)."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
 
@@ -2248,12 +2234,9 @@ class TestServiceRebuildOrchestrationDryRun:
         return svc
 
     @pytest.fixture
-    def service_force_dry_run(self, mock_config):
+    def service_force_dry_run(self, mock_config, build_memory_service):
         """Service with enumerate_entity_nodes mocked (force=True, dry_run=True)."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
 
@@ -2318,11 +2301,8 @@ class TestServiceRebuildOrchestrationDryRun:
 class TestServiceRebuildOrchestrationErrors:
     """MemoryService.rebuild_entity_summaries() error handling and cancellation."""
 
-    def _make_service(self, mock_config):
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.mem0 = MagicMock()
+    def _make_service(self, mock_config, build_memory_service):
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         stale_entities = [
@@ -2341,9 +2321,9 @@ class TestServiceRebuildOrchestrationErrors:
         return svc
 
     @pytest.mark.asyncio
-    async def test_partial_failure_one_error_one_rebuilt(self, mock_config):
+    async def test_partial_failure_one_error_one_rebuilt(self, mock_config, build_memory_service):
         """One entity fails with RuntimeError, other succeeds: errors=1, rebuilt=1."""
-        svc = self._make_service(mock_config)
+        svc = self._make_service(mock_config, build_memory_service)
         svc.graphiti.rebuild_entity_from_edges = AsyncMock(side_effect=[
             {'uuid': 'uuid-1', 'name': 'Alice', 'old_summary': 'old A',
              'new_summary': 'new A', 'edge_count': 0},
@@ -2357,9 +2337,9 @@ class TestServiceRebuildOrchestrationErrors:
         assert 'FalkorDB timeout' in error_details[0]['error']
 
     @pytest.mark.asyncio
-    async def test_cancelled_error_is_reraised(self, mock_config):
+    async def test_cancelled_error_is_reraised(self, mock_config, build_memory_service):
         """CancelledError in gather results propagates (not swallowed)."""
-        svc = self._make_service(mock_config)
+        svc = self._make_service(mock_config, build_memory_service)
         svc.graphiti.rebuild_entity_from_edges = AsyncMock(side_effect=[
             asyncio.CancelledError(),
             {'uuid': 'uuid-2', 'name': 'Bob', 'old_summary': 'old B',
@@ -2369,9 +2349,9 @@ class TestServiceRebuildOrchestrationErrors:
             await svc.rebuild_entity_summaries(project_id='proj')
 
     @pytest.mark.asyncio
-    async def test_cancelled_error_takes_precedence_over_runtime_error(self, mock_config):
+    async def test_cancelled_error_takes_precedence_over_runtime_error(self, mock_config, build_memory_service):
         """CancelledError + RuntimeError in results: CancelledError wins."""
-        svc = self._make_service(mock_config)
+        svc = self._make_service(mock_config, build_memory_service)
         svc.graphiti.rebuild_entity_from_edges = AsyncMock(side_effect=[
             asyncio.CancelledError(),
             RuntimeError('other error'),
@@ -2380,9 +2360,9 @@ class TestServiceRebuildOrchestrationErrors:
             await svc.rebuild_entity_summaries(project_id='proj')
 
     @pytest.mark.asyncio
-    async def test_non_dict_return_raises_type_error(self, mock_config):
+    async def test_non_dict_return_raises_type_error(self, mock_config, build_memory_service):
         """Non-dict return from rebuild_entity_from_edges raises TypeError."""
-        svc = self._make_service(mock_config)
+        svc = self._make_service(mock_config, build_memory_service)
         svc.graphiti.rebuild_entity_from_edges = AsyncMock(side_effect=[
             'this_is_a_string_not_a_dict',
             {'uuid': 'uuid-2', 'name': 'Bob', 'old_summary': 'old B',
@@ -2392,9 +2372,9 @@ class TestServiceRebuildOrchestrationErrors:
             await svc.rebuild_entity_summaries(project_id='proj')
 
     @pytest.mark.asyncio
-    async def test_cancellation_warning_log_includes_project_id(self, mock_config, caplog):
+    async def test_cancellation_warning_log_includes_project_id(self, mock_config, build_memory_service, caplog):
         """Warning log on CancelledError includes project_id."""
-        svc = self._make_service(mock_config)
+        svc = self._make_service(mock_config, build_memory_service)
         svc.graphiti.rebuild_entity_from_edges = AsyncMock(side_effect=[
             asyncio.CancelledError(),
             asyncio.CancelledError(),
@@ -2596,9 +2576,7 @@ class TestStructuralRefusalNeverBlanksSummaries:
 
     ENTITY_COUNT = 5
 
-    def _svc_with_real_backend(self, mock_config, make_backend):
-        from fused_memory.services.memory_service import MemoryService
-
+    def _svc_with_real_backend(self, mock_config, make_backend, build_memory_service):
         node_rows = [
             [f'u{i}', f'name-{i}', f'a real summary for {i}']
             for i in range(self.ENTITY_COUNT)
@@ -2614,16 +2592,14 @@ class TestStructuralRefusalNeverBlanksSummaries:
         # THE SPY: the write we are pinning the ABSENCE of.
         backend.update_node_summary = AsyncMock(return_value=None)
 
-        svc = MemoryService(mock_config)
-        svc.graphiti = backend
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=backend, mem0=MagicMock())
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc, backend
 
     @pytest.mark.asyncio
     async def test_control_a_healthy_force_rebuild_does_write(
-        self, mock_config, make_backend
+        self, mock_config, build_memory_service, make_backend
     ):
         """CONTROL: with both reads intact the write path really is reached.
 
@@ -2631,7 +2607,7 @@ class TestStructuralRefusalNeverBlanksSummaries:
         satisfied by any wiring that simply never gets that far, and proves
         nothing about the fix.
         """
-        svc, backend = self._svc_with_real_backend(mock_config, make_backend)
+        svc, backend = self._svc_with_real_backend(mock_config, make_backend, build_memory_service)
         result = await svc.rebuild_entity_summaries(
             project_id='test', force=True, dry_run=False
         )
@@ -2641,7 +2617,7 @@ class TestStructuralRefusalNeverBlanksSummaries:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('forced', _STRUCTURAL_CASES)
     async def test_structural_edge_read_raises_and_writes_nothing(
-        self, forced, mock_config, make_backend, monkeypatch
+        self, forced, mock_config, build_memory_service, make_backend, monkeypatch
     ):
         """The whole point: pins the ABSENCE OF A WRITE, not just an exception.
 
@@ -2652,7 +2628,7 @@ class TestStructuralRefusalNeverBlanksSummaries:
         """
         from fused_memory.backends.graphiti_client import IncompleteEnumerationError
 
-        svc, backend = self._svc_with_real_backend(mock_config, make_backend)
+        svc, backend = self._svc_with_real_backend(mock_config, make_backend, build_memory_service)
         _force_edge_read_structural(monkeypatch, **forced)
 
         with pytest.raises(IncompleteEnumerationError):
@@ -2741,9 +2717,9 @@ class TestRebuildReadsApplyThePolicy:
     @pytest.mark.parametrize('read', ['nodes', 'edges'])
     @pytest.mark.parametrize('kind', sorted(INCOMPLETE_STRUCTURAL_KINDS))
     async def test_structural_read_raises_and_writes_nothing(
-        self, path_kwargs, read, kind, mock_config
+        self, path_kwargs, read, kind, mock_config, build_memory_service
     ):
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         nodes_read = incomplete_paged_read(kind) if read == 'nodes' else complete_paged_read()
         edges_read = incomplete_paged_read(kind) if read == 'edges' else complete_paged_read()
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=(
@@ -2775,9 +2751,9 @@ class TestRebuildReportsReadCompleteness:
     _NODES = [{'uuid': 'u1', 'name': 'Alice', 'summary': 'a real summary'}]
     _EDGES = {'u1': [{'uuid': 'e1', 'fact': 'a real summary', 'name': 'knows'}]}
 
-    def _svc(self, mock_config, *, nodes_read, edges_read):
+    def _svc(self, mock_config, build_memory_service, *, nodes_read, edges_read):
         """The service, and the MagicMock backend it reads through."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         graphiti = MagicMock()
         graphiti.enumerate_entity_nodes = AsyncMock(return_value=(self._NODES, nodes_read))
         graphiti.enumerate_all_valid_edges = AsyncMock(return_value=(self._EDGES, edges_read))
@@ -2788,10 +2764,10 @@ class TestRebuildReportsReadCompleteness:
         return svc, graphiti
 
     @pytest.mark.asyncio
-    async def test_force_write_reports_a_short_node_read_and_still_rebuilds(self, mock_config):
+    async def test_force_write_reports_a_short_node_read_and_still_rebuilds(self, mock_config, build_memory_service):
         """Empirical incompleteness is reported, never escalated into a refusal."""
         svc, graphiti = self._svc(
-            mock_config,
+            mock_config, build_memory_service,
             nodes_read=incomplete_paged_read(INCOMPLETE_SHORT_READ),
             edges_read=complete_paged_read(),
         )
@@ -2805,9 +2781,9 @@ class TestRebuildReportsReadCompleteness:
         graphiti.rebuild_entity_from_edges.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_force_dry_run_has_no_edge_verdict(self, mock_config):
+    async def test_force_dry_run_has_no_edge_verdict(self, mock_config, build_memory_service):
         svc, graphiti = self._svc(
-            mock_config,
+            mock_config, build_memory_service,
             nodes_read=incomplete_paged_read(INCOMPLETE_CENSUS_UNAVAILABLE),
             edges_read=complete_paged_read(),
         )
@@ -2820,9 +2796,9 @@ class TestRebuildReportsReadCompleteness:
         graphiti.enumerate_all_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_targeted_write_reports_an_unproven_edge_read(self, mock_config):
+    async def test_targeted_write_reports_an_unproven_edge_read(self, mock_config, build_memory_service):
         svc, _ = self._svc(
-            mock_config,
+            mock_config, build_memory_service,
             nodes_read=complete_paged_read(),
             edges_read=incomplete_paged_read(INCOMPLETE_CENSUS_UNAVAILABLE),
         )
@@ -2834,9 +2810,9 @@ class TestRebuildReportsReadCompleteness:
         assert result['edges_incomplete_kind'] == INCOMPLETE_CENSUS_UNAVAILABLE
 
     @pytest.mark.asyncio
-    async def test_targeted_dry_run_has_no_edge_verdict(self, mock_config):
+    async def test_targeted_dry_run_has_no_edge_verdict(self, mock_config, build_memory_service):
         svc, _ = self._svc(
-            mock_config, nodes_read=complete_paged_read(), edges_read=complete_paged_read(),
+            mock_config, build_memory_service, nodes_read=complete_paged_read(), edges_read=complete_paged_read(),
         )
         result = await svc.rebuild_entity_summaries(
             project_id='test', entity_uuids=['u1'], dry_run=True
@@ -2848,8 +2824,8 @@ class TestRebuildReportsReadCompleteness:
         assert result['edges_incomplete_kind'] is None
 
     @pytest.mark.asyncio
-    async def test_stale_write_mirrors_both_detection_verdicts(self, mock_config):
-        svc = _make_svc(mock_config)
+    async def test_stale_write_mirrors_both_detection_verdicts(self, mock_config, build_memory_service):
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_with_edges = AsyncMock(return_value=StaleSummaryResult(
             stale=[], all_edges={}, total_count=0,
             entities_completeness=COMPLETE_READ,
@@ -2865,8 +2841,8 @@ class TestRebuildReportsReadCompleteness:
         assert result['edges_incomplete_kind'] == INCOMPLETE_SHORT_READ
 
     @pytest.mark.asyncio
-    async def test_journal_records_both_read_verdicts(self, mock_config):
-        svc = _make_svc(mock_config)
+    async def test_journal_records_both_read_verdicts(self, mock_config, build_memory_service):
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_with_edges = AsyncMock(return_value=StaleSummaryResult(
             stale=[], all_edges={}, total_count=0,
             entities_completeness=COMPLETE_READ,
@@ -2887,13 +2863,13 @@ class TestRebuildReportsReadCompleteness:
         assert 'edges_incomplete_kind' not in result_summary
 
     @pytest.mark.asyncio
-    async def test_stale_dry_run_reports_the_node_verdict_only(self, mock_config):
+    async def test_stale_dry_run_reports_the_node_verdict_only(self, mock_config, build_memory_service):
         """The force=False dry_run probe reports its node read's verdict.
 
         There is no edge verdict, because the probe issues only per-node edge
         reads, never a whole-graph one.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
             stale=[], total_count=0,
             entities_completeness=ReadCompleteness(
@@ -2909,10 +2885,10 @@ class TestRebuildReportsReadCompleteness:
 
     @pytest.mark.asyncio
     async def test_stale_dry_run_reports_the_real_probes_short_node_read(
-        self, mock_config, make_backend, make_edge_backend
+        self, mock_config, build_memory_service, make_backend, make_edge_backend
     ):
         """A real backend, so the probe runs the real checked node read."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti = make_edge_backend(
             make_backend(mock_config),
             nodes=self._NODES,
@@ -2939,14 +2915,14 @@ class TestRebuildReportsReadCompleteness:
         ],
     )
     async def test_empirical_warning_is_logged_under_the_service(
-        self, path_kwargs, mock_config, make_backend, make_edge_backend, caplog
+        self, path_kwargs, mock_config, build_memory_service, make_backend, make_edge_backend, caplog
     ):
         """On every path the policy warning surfaces beside the rebuild's own lines.
 
         A real backend, so the stale paths run the real detect_stale_with_edges
         and detect_stale_dry_run.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti = make_edge_backend(
             make_backend(mock_config),
             nodes=self._NODES,

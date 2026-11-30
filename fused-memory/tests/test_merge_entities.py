@@ -973,11 +973,9 @@ class TestMemoryServiceMergeEntities:
     """MemoryService.merge_entities() delegates to graphiti backend with journaling."""
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with mocked graphiti backend."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.graphiti.merge_entities = AsyncMock(return_value={
             'surviving_uuid': 'sur-uuid',
             'surviving_name': 'SurvivingName',
@@ -986,7 +984,6 @@ class TestMemoryServiceMergeEntities:
             'edges_redirected': {'outgoing_redirected': 2, 'incoming_redirected': 1, 'inter_node_deleted': 0},
             'surviving_summary': {'before': 'old', 'after': 'new', 'edge_count': 3},
         })
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc

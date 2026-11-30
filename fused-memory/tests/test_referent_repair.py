@@ -47,7 +47,6 @@ from fused_memory.backends.graphiti_client import (
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.services.memory_service import (
     REFERENT_REPAIR_OUTCOMES,
-    MemoryService,
     ReconcileStats,
     ReferentRepair,
     ReferentRepairStats,
@@ -276,7 +275,7 @@ class TestReconcileStatsCarriesTheRepairRecord:
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """MemoryService with fully-mocked backends.
 
     `install_identity_mocks` is REQUIRED, not decorative: the end-to-end wiring
@@ -285,8 +284,7 @@ def service(mock_config):
     cannot satisfy — and alpha's `ensure_entity_node` LOCK CONTRACT is the
     thing that section exists to honour.
     """
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock())
     svc.graphiti.add_episode = AsyncMock(return_value=None)
     svc.graphiti._require_client = MagicMock()
     svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])

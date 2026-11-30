@@ -296,7 +296,7 @@ async def _extract_off_the_plan_route(svc: MemoryService) -> None:
 @asynccontextmanager
 async def _routed_service(
     config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints, *,
-    clock: FakeClock, graphiti_stand_in: _GraphitiStandIn,
+    clock: FakeClock, graphiti_stand_in: _GraphitiStandIn, build_memory_service: Any,
 ) -> AsyncIterator[MemoryService]:
     """A MemoryService over a real queue and journal on *clock*, whose graphiti
     calls the plan proxy through *graphiti_stand_in*."""
@@ -306,7 +306,7 @@ async def _routed_service(
     config.llm = routed.llm
     config.embedder = routed.embedder
     config.plan_route = PlanRouteConfig(proxy_url=endpoints.proxy.base_url)
-    svc = mock_memory_backends(MemoryService(config, queue_clock=clock))
+    svc = mock_memory_backends(build_memory_service(config, queue_clock=clock))
     graphiti_initialize = AsyncMock()
     svc.graphiti.initialize = graphiti_initialize
     svc.graphiti.list_graphs = AsyncMock(return_value=[])
@@ -410,12 +410,14 @@ class TestACappedPlanThroughMemoryService:
     @pytest.mark.asyncio
     async def test_a_capped_write_parks_behind_one_l2_and_drains_when_the_plan_returns(
         self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
+        build_memory_service: Any,
     ) -> None:
         endpoints.cap()
         clock = FakeClock(start=_CLOCK_START)
         async with _routed_service(
             mock_config, tmp_path, endpoints,
             clock=clock, graphiti_stand_in=_extract_on_the_plan_route,
+            build_memory_service=build_memory_service,
         ) as svc:
             await _add_a_graphiti_write(svc)
 
@@ -465,12 +467,14 @@ class TestACappedPlanThroughMemoryService:
     @pytest.mark.asyncio
     async def test_an_ungated_cap_reprobes_once_per_period_and_clears_when_its_write_lands(
         self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
+        build_memory_service: Any,
     ) -> None:
         endpoints.cap()
         clock = FakeClock(start=_CLOCK_START)
         async with _routed_service(
             mock_config, tmp_path, endpoints,
             clock=clock, graphiti_stand_in=_extract_off_the_plan_route,
+            build_memory_service=build_memory_service,
         ) as svc:
             await _add_a_graphiti_write(svc)
 

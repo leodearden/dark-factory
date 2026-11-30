@@ -30,12 +30,9 @@ from fused_memory.backends.graphiti_client import (
 _SERVICE_LOG = logging.getLogger('fused_memory.services.memory_service')
 
 
-def _make_svc(mock_config):
+def _make_svc(mock_config, build_memory_service):
     """Service with mocked graphiti backend — shared by service-level migration tests."""
-    from fused_memory.services.memory_service import MemoryService
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
-    svc.mem0 = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     svc._write_journal = None  # guard against __init__ refactoring deferring this attr
@@ -418,9 +415,9 @@ class TestRebuildEntitySummariesForceDryRun:
     # Shared setup helper
     # ------------------------------------------------------------------
 
-    def _setup_force_dry_run(self, mock_config, entities):
+    def _setup_force_dry_run(self, mock_config, build_memory_service, entities):
         """Wire a service for force=True dry_run=True tests."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=(entities, complete_paged_read()))
         svc.graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
         svc.graphiti.rebuild_entity_from_edges = AsyncMock()
@@ -432,10 +429,10 @@ class TestRebuildEntitySummariesForceDryRun:
 
     @pytest.mark.asyncio
     async def test_force_dry_run_does_not_call_enumerate_all_valid_edges(
-        self, mock_config, make_stale_list
+        self, mock_config, make_stale_list, build_memory_service,
     ):
         """When force=True and dry_run=True, enumerate_all_valid_edges is NOT called."""
-        svc = self._setup_force_dry_run(mock_config, make_stale_list())
+        svc = self._setup_force_dry_run(mock_config, build_memory_service, make_stale_list())
 
         await svc.rebuild_entity_summaries(project_id='test', force=True, dry_run=True)
 
@@ -444,14 +441,14 @@ class TestRebuildEntitySummariesForceDryRun:
         svc.graphiti.enumerate_entity_nodes.assert_awaited_once()  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
-    async def test_force_dry_run_returns_correct_aggregate(self, mock_config):
+    async def test_force_dry_run_returns_correct_aggregate(self, mock_config, build_memory_service):
         """When force=True and dry_run=True, result has correct structure."""
         entities = [
             {'uuid': 'u1', 'name': 'Alice', 'summary': 'summary A'},
             {'uuid': 'u2', 'name': 'Bob', 'summary': 'summary B'},
             {'uuid': 'u3', 'name': 'Carol', 'summary': 'summary C'},
         ]
-        svc = self._setup_force_dry_run(mock_config, entities)
+        svc = self._setup_force_dry_run(mock_config, build_memory_service, entities)
         result = await svc.rebuild_entity_summaries(project_id='test', force=True, dry_run=True)
 
         assert result['total_entities'] == len(entities)
@@ -470,10 +467,10 @@ class TestRebuildEntitySummariesForceDryRun:
 
     @pytest.mark.asyncio
     async def test_force_no_dry_run_calls_enumerate_all_valid_edges(
-        self, mock_config, make_stale_list
+        self, mock_config, make_stale_list, build_memory_service,
     ):
         """Positive complement: force=True, dry_run=False calls enumerate_all_valid_edges exactly once."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=(make_stale_list(), complete_paged_read()))
         svc.graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
         svc.graphiti.rebuild_entity_from_edges = AsyncMock(
@@ -495,9 +492,9 @@ class TestRebuildEntitySummariesDataFlow:
     """service.rebuild_entity_summaries(force=False) correctly flows total_entities from detect step."""
 
     @pytest.mark.asyncio
-    async def test_total_entities_flows_from_detect_step(self, mock_config):
+    async def test_total_entities_flows_from_detect_step(self, mock_config, build_memory_service):
         """total_entities in result matches detect_stale_with_edges.total_count."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         stale_list = [{'uuid': 'u1', 'name': 'Alice', 'summary': 'old'}]
         all_edges: dict[str, list[EdgeDict]] = {
             'u1': [{'uuid': 'e-1', 'fact': 'Alice knows Bob', 'name': 'knows'}]
@@ -524,7 +521,7 @@ class TestRebuildEntitySummariesDataFlow:
 
     @pytest.mark.asyncio
     async def test_force_false_dry_run_total_entities_from_detect(
-        self, mock_config, make_stale_list
+        self, mock_config, make_stale_list, build_memory_service,
     ):
         """force=False, dry_run=True: total_entities flows from the cheap dry_run probe.
 
@@ -533,7 +530,7 @@ class TestRebuildEntitySummariesDataFlow:
         total_entities in the final result must still come from its total_count,
         not from len(stale).
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         stale_list = make_stale_list(alice_summary='old A', bob_summary='old B')
         # Mock detect_stale_dry_run: total_count deliberately differs from len(stale)
         svc.graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
@@ -548,14 +545,14 @@ class TestRebuildEntitySummariesDataFlow:
         assert result['rebuilt'] == 0
 
     @pytest.mark.asyncio
-    async def test_force_false_dry_run_does_not_fetch_edge_map(self, mock_config):
+    async def test_force_false_dry_run_does_not_fetch_edge_map(self, mock_config, build_memory_service):
         """force=False, dry_run=True: enumerate_all_valid_edges is NOT awaited.
 
         The force=False dry_run=True path routes through detect_stale_dry_run and
         never calls enumerate_all_valid_edges. The dry_run block short-circuits before
         the rebuild loop that would consume the edge map.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
             stale=[], total_count=1, entities_completeness=COMPLETE_READ,
         ))
@@ -566,7 +563,7 @@ class TestRebuildEntitySummariesDataFlow:
         svc.graphiti.enumerate_all_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_force_false_no_dry_run_still_fetches_edge_map(self, mock_config):
+    async def test_force_false_no_dry_run_still_fetches_edge_map(self, mock_config, build_memory_service):
         """force=False, dry_run=False: detect_stale_with_edges IS called (positive contrast).
 
         Positive-contrast companion to test_force_false_dry_run_does_not_fetch_edge_map.
@@ -574,7 +571,7 @@ class TestRebuildEntitySummariesDataFlow:
         (not detect_stale_dry_run). Guards against a future refactor that accidentally
         routes ALL force=False calls through the cheap dry_run probe.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.detect_stale_with_edges = AsyncMock(
             return_value=StaleSummaryResult(
                 stale=[{'uuid': 'u1', 'name': 'Alice', 'summary': 'some summary'}],
@@ -597,7 +594,7 @@ class TestRebuildEntitySummariesDataFlow:
         svc.graphiti.detect_stale_dry_run.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_force_false_dry_run_fetches_edges_per_entity(self, mock_config, make_stale_list):
+    async def test_force_false_dry_run_fetches_edges_per_entity(self, mock_config, make_stale_list, build_memory_service):
         """force=False, dry_run=True: detect_stale_dry_run is called; detect_stale_with_edges is not.
 
         Positive complement to test_force_false_dry_run_does_not_fetch_edge_map.
@@ -605,7 +602,7 @@ class TestRebuildEntitySummariesDataFlow:
         (the cheap probe) rather than detect_stale_with_edges (which fetches all edges).
         Verifies the correct dispatch at service level.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         stale_list = make_stale_list(alice_summary='some summary 1', bob_summary='some summary 2')
         svc.graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
             stale=stale_list, total_count=2, entities_completeness=COMPLETE_READ,
@@ -636,14 +633,14 @@ class TestRebuildEntitySummariesErrorHandling:
     """service.rebuild_entity_summaries records per-entity errors without raising."""
 
     @pytest.mark.asyncio
-    async def test_rebuild_entity_error_recorded_in_result(self, mock_config):
+    async def test_rebuild_entity_error_recorded_in_result(self, mock_config, build_memory_service):
         """When graphiti.rebuild_entity_from_edges raises, errors counter increments and details record it.
 
         service.rebuild_entity_summaries uses asyncio.gather(return_exceptions=True) so a
         per-entity failure does not abort the whole batch. Each exception is captured
         into result['errors'] and result['details'] with status='error'.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(
             return_value=([
                 {'uuid': 'u1', 'name': 'Alice', 'summary': 'stale summary'},
@@ -668,7 +665,7 @@ class TestRebuildEntitySummariesErrorHandling:
         assert detail['name'] == 'Alice'
 
     @pytest.mark.asyncio
-    async def test_partial_success_one_error_one_rebuilt(self, mock_config, make_stale_list):
+    async def test_partial_success_one_error_one_rebuilt(self, mock_config, make_stale_list, build_memory_service):
         """asyncio.gather returns a mix of exceptions and successes without aborting.
 
         With two entities, the first raising and the second succeeding, the result
@@ -676,7 +673,7 @@ class TestRebuildEntitySummariesErrorHandling:
         u2 second). This exercises the zip(targets, results, strict=True) accumulator
         loop that is the core value of return_exceptions=True.
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         svc.graphiti.enumerate_entity_nodes = AsyncMock(
             return_value=(
                 make_stale_list(alice_summary='stale summary', bob_summary='stale summary 2'),
@@ -739,7 +736,7 @@ class TestRebuildEntitySummariesErrorHandling:
 
     @pytest.mark.asyncio
     async def test_force_false_partial_error_uses_detect_total(
-        self, mock_config, make_stale_list
+        self, mock_config, make_stale_list, build_memory_service,
     ):
         """force=False error path: total_entities flows from StaleSummaryResult.total_count.
 
@@ -752,7 +749,7 @@ class TestRebuildEntitySummariesErrorHandling:
         and succeeding for the second, the gather/zip accumulator must record
         errors=1 and rebuilt=1, with details in target order (u1 first, u2 second).
         """
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         stale_list = make_stale_list(alice_summary='old A', bob_summary='old B')
         detect_result = StaleSummaryResult(
             stale=stale_list,

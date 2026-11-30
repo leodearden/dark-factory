@@ -67,23 +67,25 @@ OTHER_PARENT = '33333333-3333-4333-8333-333333333333'
 GRANDCHILD = '55555555-5555-4555-8555-555555555555'
 
 
-async def _harness(mock_config, tmp_path: Path, prefixes: list[str]):
-    built = await build_harness(mock_config, tmp_path, metadata_patch_prefixes=prefixes)
+async def _harness(build_memory_service, mock_config, tmp_path: Path, prefixes: list[str]):
+    built = await build_harness(
+        build_memory_service, mock_config, tmp_path, metadata_patch_prefixes=prefixes,
+    )
     yield built
     await built.journal.close()
     assert_store_invariants(built)
 
 
 @pytest_asyncio.fixture
-async def harness(mock_config, tmp_path):
-    async for built in _harness(mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
+async def harness(build_memory_service, mock_config, tmp_path):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
         yield built
 
 
 @pytest_asyncio.fixture
-async def unadmitted(mock_config, tmp_path):
+async def unadmitted(build_memory_service, mock_config, tmp_path):
     """A server whose metadata allowlist does not admit ``link-heal-``."""
-    async for built in _harness(mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
         yield built
 
 

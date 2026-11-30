@@ -24,7 +24,6 @@ import pytest
 from _fm_helpers import _make_rate_limit_error
 
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 
@@ -38,10 +37,9 @@ def _parse_tool_result(result):
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """A REAL MemoryService with a mocked graphiti backend (no real DB needed)."""
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock())
     svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
     return svc
 
@@ -120,15 +118,14 @@ class TestGetEntityToolFuzzyReadTimeout:
 
     @pytest.mark.asyncio
     async def test_search_nodes_timeout_returns_an_error_naming_it(
-        self, mock_config, make_backend,
+        self, mock_config, make_backend, build_memory_service,
     ):
         mock_config.queue.backend_read_timeout_seconds = 0.05
         backend = make_backend(mock_config)
         backend.get_nodes_by_exact_name = AsyncMock(return_value=[])
         backend.client.search_ = AsyncMock(side_effect=_hang)
         backend.client.search = AsyncMock(return_value=[])
-        service = MemoryService(mock_config)
-        service.graphiti = backend
+        service = build_memory_service(mock_config, graphiti=backend)
 
         result = await create_mcp_server(service)._tool_manager.call_tool(
             'get_entity',

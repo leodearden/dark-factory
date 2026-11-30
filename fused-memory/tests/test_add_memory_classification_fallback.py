@@ -45,16 +45,16 @@ def _journal() -> MagicMock:
     return journal
 
 
-def _service(config, journal: MagicMock, openai_client: MagicMock | None) -> MemoryService:
-    svc = MemoryService(config)
-    svc.mem0 = MagicMock()
+def _service(
+    config, build_memory_service, journal: MagicMock, openai_client: MagicMock | None,
+) -> MemoryService:
+    svc = build_memory_service(config, mem0=MagicMock(), write_journal=journal)
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.count_by_metadata = AsyncMock(return_value=0)
     svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     svc.classifier = WriteClassifier(config, openai_client=openai_client)
-    svc.set_write_journal(journal)  # type: ignore[arg-type]
     return svc
 
 
@@ -139,19 +139,19 @@ def failing_client() -> MagicMock:
 
 
 @pytest.fixture
-def service(llm_config, journal, failing_client) -> MemoryService:
-    return _service(llm_config, journal, failing_client)
+def service(llm_config, build_memory_service, journal, failing_client) -> MemoryService:
+    return _service(llm_config, build_memory_service, journal, failing_client)
 
 
 @pytest_asyncio.fixture
-async def queued_service(llm_config, journal, failing_client, tmp_path):
+async def queued_service(llm_config, build_memory_service, journal, failing_client, tmp_path):
     """The service over a REAL durable queue, so add_episode's facts run as queued writes.
 
     Its per-write timeout is widened to the drain budget, so load can slow a
     write but never turn it into a timeout retry that the tests would count.
     """
     llm_config.queue.write_timeout_seconds = _DRAIN_BUDGET_S
-    svc = _service(llm_config, journal, failing_client)
+    svc = _service(llm_config, build_memory_service, journal, failing_client)
     svc.graphiti = MagicMock()
     svc.graphiti.initialize = AsyncMock()
     svc.graphiti.add_episode = AsyncMock(return_value=None)
@@ -197,9 +197,12 @@ class TestTheResponseReportsTheFallback:
         failing_client.chat.completions.create.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_real_classification_is_not_a_fallback(self, llm_config, journal):
+    async def test_a_real_classification_is_not_a_fallback(
+        self, llm_config, build_memory_service, journal,
+    ):
         service = _service(
             llm_config,
+            build_memory_service,
             journal,
             completion_client(
                 '{"primary": "decisions_and_rationale", "secondary": null, '
@@ -219,8 +222,8 @@ class TestTheResponseReportsTheFallback:
 
 class TestHeuristicOnlyMode:
     @pytest.mark.asyncio
-    async def test_no_confident_match_is_reported(self, mock_config, journal):
-        service = _service(mock_config, journal, openai_client=None)
+    async def test_no_confident_match_is_reported(self, mock_config, build_memory_service, journal):
+        service = _service(mock_config, build_memory_service, journal, openai_client=None)
 
         response = await service.add_memory(
             _NO_HEURISTIC_MATCH, category=None, project_id='p1',
@@ -233,8 +236,10 @@ class TestHeuristicOnlyMode:
 
     @_needs_escalation
     @pytest.mark.asyncio
-    async def test_no_confident_match_never_escalates(self, mock_config, journal, tmp_path):
-        service = _service(mock_config, journal, openai_client=None)
+    async def test_no_confident_match_never_escalates(
+        self, mock_config, build_memory_service, journal, tmp_path,
+    ):
+        service = _service(mock_config, build_memory_service, journal, openai_client=None)
         service.set_known_projects({'p1': str(tmp_path)})
 
         for _ in range(DEFAULT_THRESHOLD + 1):

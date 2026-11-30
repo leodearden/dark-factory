@@ -664,11 +664,9 @@ class TestMemoryServiceReassignEdge:
     journaling + a memory_updated event, mirroring update_edge/merge_entities."""
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with a mocked graphiti backend."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.graphiti.reassign_edge = AsyncMock(return_value={
             'uuid': 'edge-uuid',
             'which_end': 'source',
@@ -678,7 +676,6 @@ class TestMemoryServiceReassignEdge:
             'moved': True,
             'refreshed_nodes': ['old-uuid', 'new-uuid'],
         })
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc

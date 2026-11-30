@@ -68,19 +68,17 @@ async def _expired_row(ledger, entity_uuid):
 
 
 @pytest_asyncio.fixture
-async def merge_memory_service(mock_config, tmp_path):
+async def merge_memory_service(mock_config, tmp_path, build_memory_service):
     """MemoryService with a REAL initialized ReconLedgerStore wired via
     ``set_recon_ledger`` and a mocked graphiti backend whose ``merge_entities``
     succeeds (mirrors test_merge_entities.py's service fixture + the
     writer test's real-ledger-on-tmp_path fixture)."""
-    from fused_memory.services.memory_service import MemoryService
-
     ledger = ReconLedgerStore(tmp_path / 'reconciliation.db')
     await ledger.initialize()
 
-    svc = MemoryService(mock_config)
-    svc.set_recon_ledger(ledger)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(
+        mock_config, graphiti=MagicMock(), mem0=MagicMock(), recon_ledger=ledger,
+    )
     svc.graphiti.merge_entities = AsyncMock(return_value={
         'surviving_uuid': _SURVIVING_UUID,
         'surviving_name': 'SurvivingName',
@@ -91,7 +89,6 @@ async def merge_memory_service(mock_config, tmp_path):
         },
         'surviving_summary': {'before': 'old', 'after': 'new', 'edge_count': 3},
     })
-    svc.mem0 = MagicMock()
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     try:

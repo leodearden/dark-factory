@@ -951,19 +951,16 @@ class TestSweepDeletionGuardReadsRealTombstones:
 
     @pytest.mark.asyncio
     async def test_trim_tombstone_clears_and_unregistered_deleter_keeps(
-        self, tmp_path, mock_config,
+        self, tmp_path, mock_config, build_memory_service,
     ):
         from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
         from fused_memory.reconciliation.sweep_deletion_guard import (
             filter_benign_sweep_deletion_flags,
         )
-        from fused_memory.services.memory_service import MemoryService
-
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         try:
-            service = MemoryService(mock_config)
-            service.set_recon_ledger(store)
+            service = build_memory_service(mock_config, recon_ledger=store)
             for memory_id, deleter in (
                 (self._TRIMMED, 'stage1_cycle_summary_trim'),
                 (self._HAND_SWEPT, 'unregistered_manual_sweep'),
@@ -1011,20 +1008,17 @@ class TestSweepDeletionGuardReadsRealTombstones:
     @pytest.mark.defect('followup:4861:c877d93508a48788')
     @pytest.mark.asyncio
     async def test_agent_mcp_delete_of_a_mirror_keeps_the_flag_through_the_real_ledger(
-        self, tmp_path, mock_config,
+        self, tmp_path, mock_config, build_memory_service,
     ):
         from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
         from fused_memory.reconciliation.sweep_deletion_guard import (
             filter_benign_sweep_deletion_flags,
         )
         from fused_memory.server import delete_tombstone
-        from fused_memory.services.memory_service import MemoryService
-
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         try:
-            service = MemoryService(mock_config)
-            service.set_recon_ledger(store)
+            service = build_memory_service(mock_config, recon_ledger=store)
             written = await record_mem0_deletion_tombstones(
                 service,
                 self._PROJECT,
@@ -1068,16 +1062,13 @@ class TestFindMem0DeletionTombstones:
 
     @pytest.mark.asyncio
     async def test_each_match_is_the_exact_id_decode_plus_its_memory_id(
-        self, tmp_path, mock_config, monkeypatch,
+        self, tmp_path, mock_config, build_memory_service, monkeypatch,
     ):
         from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
-        from fused_memory.services.memory_service import MemoryService
-
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         try:
-            service = MemoryService(mock_config)
-            service.set_recon_ledger(store)
+            service = build_memory_service(mock_config, recon_ledger=store)
             written = await record_mem0_deletion_tombstones(
                 service,
                 self._PROJECT,
@@ -1107,19 +1098,15 @@ class TestFindMem0DeletionTombstones:
         exact_reads.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_no_ledger_wired_is_unchecked(self, mock_config):
-        from fused_memory.services.memory_service import MemoryService
-
-        service = MemoryService(mock_config)
+    async def test_no_ledger_wired_is_unchecked(self, mock_config, build_memory_service):
+        service = build_memory_service(mock_config)
 
         assert await service.find_mem0_deletion_tombstones(self._PROJECT, 'bff81530') is None
 
     @pytest.mark.asyncio
-    async def test_a_raising_listing_is_unchecked_and_warns_once(self, mock_config, caplog):
+    async def test_a_raising_listing_is_unchecked_and_warns_once(self, mock_config, build_memory_service, caplog):
         """INV-11: an unreadable tombstone store is never reported as holding none."""
-        from fused_memory.services.memory_service import MemoryService
-
-        service = MemoryService(mock_config)
+        service = build_memory_service(mock_config)
         ledger = AsyncMock()
         ledger.mem0_tombstones_with_prefix = AsyncMock(side_effect=RuntimeError('sqlite locked'))
         service.set_recon_ledger(ledger)

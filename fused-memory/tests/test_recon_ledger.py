@@ -1954,7 +1954,9 @@ async def test_no_ledger_wired_writes_no_batch_and_does_not_raise():
 
 
 @pytest.mark.asyncio
-async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_config):
+async def test_tombstone_round_trips_from_writer_to_memory_service(
+    build_memory_service, store, mock_config,
+):
     """The auditor-facing payload, end to end, with NO mock in the middle.
 
     Every other tombstone test mocks one side of a seam: the writer's payload
@@ -1966,8 +1968,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     REAL ReconLedgerStore and reads it back through a REAL MemoryService, and
     pins the key set EXACTLY (not a subset) so a lost or renamed field fails.
     """
-    service = MemoryService(mock_config)
-    service.set_recon_ledger(store)
+    service = build_memory_service(mock_config, recon_ledger=store)
 
     await record_mem0_deletion_tombstone(
         service,

@@ -33,24 +33,22 @@ RULING = 'RULING (Leo, 2026-09-01, esc-1-2): the angular gate narrows to ANGLE o
 GROUP = 'dark_factory'
 
 
-def _service(config) -> MemoryService:
-    svc = MemoryService(config)
-    svc.graphiti = MagicMock()
+def _service(build_memory_service, config) -> MemoryService:
+    svc = build_memory_service(config, graphiti=MagicMock(), mem0=MagicMock())
     svc.graphiti.initialize = AsyncMock()
     svc.graphiti.close = AsyncMock()
     svc.graphiti.add_episode = AsyncMock(return_value=SimpleNamespace(
         episode=SimpleNamespace(uuid='ep-1'), edges=[SimpleNamespace(uuid='e1')],
     ))
     install_identity_mocks(svc.graphiti)
-    svc.mem0 = MagicMock()
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.close = AsyncMock()
     return svc
 
 
 @pytest.fixture
-def service(mock_config):
-    svc = _service(mock_config)
+def service(build_memory_service, mock_config):
+    svc = _service(build_memory_service, mock_config)
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     svc.durable_queue.close = AsyncMock()
@@ -110,11 +108,11 @@ class _Judge:
 
 
 @pytest_asyncio.fixture
-async def live(mock_config):
+async def live(build_memory_service, mock_config):
     """An initialized MemoryService: real queue, real shadow, real sidecar."""
     mock_config.overreach_guard.shadow_enabled = True
     mock_config.queue.workers_per_group = 2
-    svc = _service(mock_config)
+    svc = _service(build_memory_service, mock_config)
     graph, judge = _Graph(), _Judge()
     svc.graphiti.add_episode = AsyncMock(side_effect=graph.add_episode)
     svc.graphiti.get_edges_by_uuids = AsyncMock(side_effect=graph.get_edges_by_uuids)
@@ -287,8 +285,10 @@ class TestLifecycle:
         await service.close()
         assert order == ['durable_queue', 'overreach_shadow', 'graphiti']
 
-    def test_the_close_budget_still_fits_the_server_step(self, mock_config) -> None:
-        assert MemoryService(mock_config).close_budget_secs() <= _MEMORY_CLOSE_STEP_TIMEOUT
+    def test_the_close_budget_still_fits_the_server_step(
+        self, build_memory_service, mock_config,
+    ) -> None:
+        assert build_memory_service(mock_config).close_budget_secs() <= _MEMORY_CLOSE_STEP_TIMEOUT
 
     @pytest.mark.asyncio
     async def test_no_shadow_is_skipped_on_close(self, service) -> None:

@@ -28,7 +28,6 @@ import pytest
 from _fm_helpers import install_identity_mocks
 
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 _TOPIC = 'harness-layout-gate-decision-rule'
@@ -40,19 +39,17 @@ _CANONICAL_BODY = (
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """A REAL MemoryService with only its backends mocked.
 
     Real on purpose: the point is to run the production search tail and the
     production MCP boundary, not a re-implementation of either.
     """
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
     svc.graphiti.search = AsyncMock(return_value=[])
     svc.graphiti.search_nodes = AsyncMock(return_value=[])
     install_identity_mocks(svc.graphiti)
 
-    svc.mem0 = MagicMock()
     svc.mem0.search = AsyncMock(return_value={'results': []})
     svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-new'}]})

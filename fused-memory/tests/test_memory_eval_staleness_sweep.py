@@ -3393,14 +3393,15 @@ class TestSeededStalenessSweep:
     )
     async def test_a_superseded_pair_and_a_dangling_pointer_are_both_reported(
         self, sweep_config, sweep_project_id, clean_sweep_collection, tmp_path,
+        build_memory_service,
     ):
         """Seeded through the full open, swept through the read open the CLI takes."""
         from shared.memory_eval_metrics import load_metric_series
 
-        from fused_memory.services.memory_service import MemoryService
+        from fused_memory.backends.graphiti_client import GraphitiBackend
 
         m = _mod()
-        seeder = MemoryService(sweep_config)
+        seeder = build_memory_service(sweep_config, graphiti=GraphitiBackend(sweep_config))
         await seeder.initialize()
         try:
             predecessor = await seeder.add_memory(
@@ -3423,7 +3424,7 @@ class TestSeededStalenessSweep:
         finally:
             await seeder.close()
 
-        memory = MemoryService(sweep_config)
+        memory = build_memory_service(sweep_config, graphiti=GraphitiBackend(sweep_config))
         try:
             await memory.initialize_for_reads()
             outcome = await m.run_sweep(

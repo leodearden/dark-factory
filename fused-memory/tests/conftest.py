@@ -641,6 +641,57 @@ def make_backend():
 
 
 @pytest.fixture
+def build_memory_service(make_backend):
+    """Factory fixture: the one way a test builds a real ``MemoryService``.
+
+    Returns ``_factory(config, *, graphiti=None, mem0=None, write_journal=None,
+    known_projects=None, taskmaster=None, planned_registry=None, **optional)``.
+    Defaults: ``graphiti`` is ``make_backend(config)``; ``mem0`` is the lazy
+    config-built ``Mem0Backend``; ``write_journal`` is an
+    ``AsyncMock(spec=WriteJournal)``; ``known_projects`` is ``{}``;
+    ``taskmaster`` and ``planned_registry`` are unwired.  ``**optional``
+    forwards ``recon_journal``, ``recon_ledger``, ``mem0_retry_policy`` and
+    ``queue_clock``.  It never calls ``initialize()``.  A test that asserts
+    journaling passes a real ``WriteJournal`` over ``tmp_path``, as
+    ``tests/test_journaling_integration.py``'s ``write_journal`` fixture does.
+    """
+    from fused_memory.services.memory_service import MemoryService
+    from fused_memory.services.write_journal import WriteJournal
+
+    def _factory(
+        config,
+        *,
+        graphiti=None,
+        mem0=None,
+        write_journal=None,
+        known_projects=None,
+        taskmaster=None,
+        planned_registry=None,
+        **optional,
+    ) -> MemoryService:
+        recon_journal = optional.pop('recon_journal', None)
+        recon_ledger = optional.pop('recon_ledger', None)
+        service = MemoryService(config, **optional)
+        service.graphiti = make_backend(config) if graphiti is None else graphiti
+        if mem0 is not None:
+            service.mem0 = mem0
+        service.taskmaster = taskmaster
+        service.set_write_journal(
+            AsyncMock(spec=WriteJournal) if write_journal is None else write_journal,
+        )
+        service.set_known_projects({} if known_projects is None else known_projects)
+        if planned_registry is not None:
+            service.set_planned_registry(planned_registry)
+        if recon_journal is not None:
+            service.set_recon_journal(recon_journal)
+        if recon_ledger is not None:
+            service.set_recon_ledger(recon_ledger)
+        return service
+
+    return _factory
+
+
+@pytest.fixture
 def make_graph_driver():
     """Factory fixture: returns a callable(graphs) -> a real _MultiTenantFalkorDriver over *graphs*.
 

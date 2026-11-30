@@ -21,8 +21,8 @@ def held() -> HeldWrites:
 
 
 @pytest_asyncio.fixture
-async def service(mock_config, tmp_path, held):
-    svc = MemoryService(mock_config)
+async def service(mock_config, tmp_path, held, build_memory_service):
+    svc = build_memory_service(mock_config)
     queue = DurableWriteQueue(
         data_dir=tmp_path / 'queue',
         execute_write=held.execute,

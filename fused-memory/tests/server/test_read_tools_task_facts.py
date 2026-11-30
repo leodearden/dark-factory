@@ -116,9 +116,8 @@ class TestSearch:
 
 
 @pytest.fixture
-def graph_service(mock_config) -> MemoryService:
-    service = MemoryService(mock_config)
-    service.graphiti = MagicMock()
+def graph_service(mock_config, build_memory_service) -> MemoryService:
+    service = build_memory_service(mock_config, graphiti=MagicMock())
     service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
     return service
 

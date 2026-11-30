@@ -1859,8 +1859,8 @@ class TestMemoryServiceReconJournalWiring:
     two independently.
     """
 
-    def test_recon_journal_defaults_to_none(self, mock_config):
-        svc = MemoryService(mock_config)
+    def test_recon_journal_defaults_to_none(self, mock_config, build_memory_service):
+        svc = build_memory_service(mock_config)
 
         assert svc.recon_journal is None
 

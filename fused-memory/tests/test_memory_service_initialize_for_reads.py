@@ -16,17 +16,14 @@ import pytest_asyncio
 from _fm_helpers import MockEdge
 
 from fused_memory.models.scope import Scope
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 
 
 @pytest_asyncio.fixture
-async def svc(mock_config):
-    service = MemoryService(mock_config)
-    service.graphiti = MagicMock()
+async def svc(mock_config, build_memory_service):
+    service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
     service.graphiti.initialize = AsyncMock()
     service.graphiti.close = AsyncMock()
-    service.mem0 = MagicMock()
     service.mem0.close = AsyncMock()
     yield service
     await service.close()

@@ -28,12 +28,13 @@ async def write_journal(tmp_path):
 
 
 @pytest.fixture
-def service(mock_config, write_journal):
+def service(build_memory_service, mock_config, write_journal):
     """MemoryService with mocked backends and real WriteJournal."""
     from _fm_helpers import install_identity_mocks
 
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(
+        mock_config, graphiti=MagicMock(), mem0=MagicMock(), write_journal=write_journal,
+    )
     svc.graphiti.search = AsyncMock(return_value=[])
     svc.graphiti.search_nodes = AsyncMock(return_value=[])
     svc.graphiti.add_episode = AsyncMock(return_value=None)
@@ -42,7 +43,6 @@ def service(mock_config, write_journal):
     svc.graphiti.token_probe = lambda: measure_llm_tokens(None)
     install_identity_mocks(svc.graphiti)
 
-    svc.mem0 = MagicMock()
     svc.mem0.search = AsyncMock(return_value={'results': []})
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
@@ -60,7 +60,6 @@ def service(mock_config, write_journal):
     svc.durable_queue.enqueue_batch = AsyncMock(return_value=[1])
     svc.durable_queue.close = AsyncMock()
 
-    svc.set_write_journal(write_journal)
     return svc
 
 

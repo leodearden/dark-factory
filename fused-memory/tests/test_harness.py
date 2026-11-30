@@ -18396,13 +18396,13 @@ class TestHarnessIndexHealthStartupSweep:
 
 
 @contextlib.contextmanager
-def _real_metadata_read_raising(harness, config, scroll_failure: BaseException):
+def _real_metadata_read_raising(
+    harness, config, build_memory_service, scroll_failure: BaseException,
+):
     """Route ``harness.memory.get_memories_by_metadata`` through a REAL
     MemoryService and Mem0Backend whose Qdrant scroll raises *scroll_failure*.
     """
-    from fused_memory.services.memory_service import MemoryService
-
-    real_svc = MemoryService(config)
+    real_svc = build_memory_service(config)
     client = AsyncMock()
     client.scroll = AsyncMock(side_effect=scroll_failure)
     with patch.object(real_svc.mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
@@ -18762,7 +18762,8 @@ class TestHarnessReconcileStatusCorrection:
 
     @pytest.mark.asyncio
     async def test_missing_collection_reads_as_no_prior_corrections_via_the_primitive(
-        self, journal, event_buffer, mock_memory_service, mock_config, caplog
+        self, journal, event_buffer, mock_memory_service, mock_config, caplog,
+        build_memory_service,
     ):
         """A project whose Qdrant collection was never provisioned holds no
         prior corrections: the plain found=False record, with no write and no
@@ -18779,7 +18780,7 @@ class TestHarnessReconcileStatusCorrection:
         missing = missing_collection_404(collection)
 
         with (
-            _real_metadata_read_raising(harness, mock_config, missing),
+            _real_metadata_read_raising(harness, mock_config, build_memory_service, missing),
             caplog.at_level(logging.INFO),
         ):
             result = await harness._reconcile_status_correction(
@@ -18802,7 +18803,8 @@ class TestHarnessReconcileStatusCorrection:
 
     @pytest.mark.asyncio
     async def test_non_missing_collection_failure_still_errors_via_the_primitive(
-        self, journal, event_buffer, mock_memory_service, mock_config, caplog
+        self, journal, event_buffer, mock_memory_service, mock_config, caplog,
+        build_memory_service,
     ):
         """Boundary: ONLY the missing-collection 404 degrades.  A 500 from the
         same client is a real backend failure and must keep surfacing as an
@@ -18812,7 +18814,7 @@ class TestHarnessReconcileStatusCorrection:
         failure = UnexpectedResponse(500, 'Internal Server Error', b'boom', httpx.Headers())
 
         with (
-            _real_metadata_read_raising(harness, mock_config, failure),
+            _real_metadata_read_raising(harness, mock_config, build_memory_service, failure),
             caplog.at_level(logging.INFO),
         ):
             result = await harness._reconcile_status_correction(

@@ -246,11 +246,9 @@ class TestMemoryServiceDeleteEntity:
     """MemoryService.delete_entity() delegates to graphiti backend with journaling."""
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with mocked graphiti backend."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.graphiti.delete_entity = AsyncMock(return_value={
             'deleted_uuid': 'e-uuid',
             'deleted_name': 'N',
@@ -258,7 +256,6 @@ class TestMemoryServiceDeleteEntity:
             'forced': False,
             'connected_refreshed': [],
         })
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc

@@ -41,7 +41,6 @@ from _fm_helpers import (
 )
 
 from fused_memory.services import memory_service as memory_service_module
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils import canonical_labels, referent_verification
 from fused_memory.utils.canonical_labels import Referent
@@ -54,7 +53,7 @@ from fused_memory.utils.referent_verification import (
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """MemoryService with fully-mocked backends.
 
     Lean by design — zeta touches only `self.graphiti` (one read-only
@@ -64,8 +63,7 @@ def service(mock_config):
     `async with self.graphiti._identity_lock_for(...)`, which a bare MagicMock
     cannot satisfy.
     """
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock())
     svc.graphiti.add_episode = AsyncMock(return_value=None)
     svc.graphiti._require_client = MagicMock()
     svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
@@ -2177,7 +2175,7 @@ class TestReferentFindingCounters:
         """Unconditional construction: the escape must not go dark in exactly
         the degraded configuration where a finding storm is least likely to be
         noticed any other way."""
-        assert service._write_journal is None
+        service._write_journal = None
         assert service.referent_finding_counts()
 
     @pytest.mark.asyncio
@@ -3347,6 +3345,7 @@ class TestTheFindingPayloadIsBuiltOnlyWhenTheLevelIsEnabled:
     async def test_a_disabled_level_builds_no_payload_at_all(
         self, service, caplog, monkeypatch,
     ):
+        service._write_journal = None
         built = _count_payload_builds(monkeypatch)
 
         with caplog.at_level(logging.CRITICAL,
@@ -3370,6 +3369,7 @@ class TestTheFindingPayloadIsBuiltOnlyWhenTheLevelIsEnabled:
     ):
         """The uncapped INFO half's whole defence: at the default level it does
         no per-finding work, while the warn half still emits in full."""
+        service._write_journal = None
         built = _count_payload_builds(monkeypatch)
 
         with caplog.at_level(logging.WARNING,
@@ -3743,7 +3743,7 @@ class TestResolvableFindingsAreJournalledDurably:
             )
             return [f.to_dict() for f in stats.findings]
 
-        assert service.write_journal is None
+        service._write_journal = None
         unwired = await _findings()
 
         # Never initialized, so the REAL method's own fire-and-forget guard is

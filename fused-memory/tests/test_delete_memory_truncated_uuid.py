@@ -97,20 +97,16 @@ REJECTED_IDS_MCP = [
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """Real MemoryService with mocked backends.
 
     Deliberately NOT an AsyncMock service: an AsyncMock would intercept
     `delete_memory` wholesale, so the guard under test would never run. Only
     the real method makes service-layer enforcement observable.
     """
-    from fused_memory.services.memory_service import MemoryService
-
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
     svc.graphiti.remove_edge = AsyncMock()
     svc.graphiti.get_edge_text = AsyncMock(return_value=('name', 'fact'))
-    svc.mem0 = MagicMock()
     svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
     # An "id exists" world by default: delete_memory reads the record before
     # deleting it, and a mem0 delete also asks the child gate for a count.

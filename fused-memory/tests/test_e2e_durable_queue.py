@@ -31,7 +31,6 @@ from fused_memory.middleware.dead_letter_escalator import (
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import Mem0WriteState, render_add_memory_message
 from fused_memory.reconciliation.stage_stats import derive_stage_stats
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.queued_writes import QueueOperation
 from fused_memory.services.write_journal import WriteJournal
 
@@ -39,9 +38,9 @@ pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 
 @pytest_asyncio.fixture
-async def integrated_service(mock_config):
+async def integrated_service(mock_config, build_memory_service):
     """MemoryService with real DurableWriteQueue, mocked Graphiti/Mem0."""
-    svc = mock_memory_backends(MemoryService(mock_config))
+    svc = mock_memory_backends(build_memory_service(mock_config))
 
     # Real initialize — creates DurableWriteQueue with real SQLite
     await svc.initialize()
@@ -365,10 +364,10 @@ class TestFailureRecovery:
         assert stats['counts'].get('completed', 0) == 1
 
     @pytest.mark.asyncio
-    async def test_crash_recovery(self, mock_config):
+    async def test_crash_recovery(self, mock_config, build_memory_service):
         """Enqueue item, close before processing, new service recovers and processes it."""
         # Service 1: enqueue but close quickly
-        svc1 = mock_memory_backends(MemoryService(mock_config))
+        svc1 = mock_memory_backends(build_memory_service(mock_config))
 
         await svc1.initialize()
 
@@ -382,7 +381,7 @@ class TestFailureRecovery:
         await svc1.close()
 
         # Service 2: same data_dir -> should recover the item
-        svc2 = mock_memory_backends(MemoryService(mock_config))
+        svc2 = mock_memory_backends(build_memory_service(mock_config))
         svc2.graphiti.add_episode = AsyncMock(return_value={'ok': True})
 
         await svc2.initialize()
@@ -732,7 +731,7 @@ async def test_durable_queue_wired_with_terminal_hook(integrated_service):
 
 
 @contextlib.asynccontextmanager
-async def _service_journaled_by(mock_config, journal: WriteJournal):
+async def _service_journaled_by(mock_config, build_memory_service, journal: WriteJournal):
     """integrated_service + *journal*, wired in PRODUCTION order.
 
     server/main.py calls initialize() before set_write_journal(), so the queue
@@ -740,7 +739,7 @@ async def _service_journaled_by(mock_config, journal: WriteJournal):
     """
     # Same mocked-backend definition as integrated_service — deliberately not a
     # second copy of it.
-    svc = mock_memory_backends(MemoryService(mock_config))
+    svc = mock_memory_backends(build_memory_service(mock_config))
     await svc.initialize()
     await journal.initialize()
     svc.set_write_journal(journal)
@@ -752,10 +751,10 @@ async def _service_journaled_by(mock_config, journal: WriteJournal):
 
 
 @pytest_asyncio.fixture
-async def journaled_service(mock_config, tmp_path):
+async def journaled_service(mock_config, build_memory_service, tmp_path):
     """integrated_service + a real WriteJournal, wired in production order."""
     journal = WriteJournal(tmp_path / 'wj_e2e')
-    async with _service_journaled_by(mock_config, journal) as svc:
+    async with _service_journaled_by(mock_config, build_memory_service, journal) as svc:
         yield svc, journal
 
 
@@ -1024,21 +1023,21 @@ class _SuccessRowBlockingJournal(WriteJournal):
 
 
 @pytest_asyncio.fixture
-async def budget_stalled_service(mock_config, tmp_path):
+async def budget_stalled_service(mock_config, build_memory_service, tmp_path):
     """journaled_service with a narrowed attempt budget and a stalling journal."""
     mock_config.queue.write_timeout_seconds = _ATTEMPT_BUDGET_SECONDS
     journal = _SuccessRowStallingJournal(
         tmp_path / 'wj_e2e', stall_seconds=3 * _ATTEMPT_BUDGET_SECONDS,
     )
-    async with _service_journaled_by(mock_config, journal) as svc:
+    async with _service_journaled_by(mock_config, build_memory_service, journal) as svc:
         yield svc, journal
 
 
 @pytest_asyncio.fixture
-async def success_row_blocked_service(mock_config, tmp_path):
+async def success_row_blocked_service(mock_config, build_memory_service, tmp_path):
     """journaled_service whose journal blocks every success row."""
     journal = _SuccessRowBlockingJournal(tmp_path / 'wj_e2e')
-    async with _service_journaled_by(mock_config, journal) as svc:
+    async with _service_journaled_by(mock_config, build_memory_service, journal) as svc:
         yield svc, journal
 
 
@@ -1483,7 +1482,7 @@ class TestUndecodableRowIsRefusedNotExecuted:
 
     @pytest.mark.asyncio
     async def test_a_typo_operation_dead_letters_unexecuted_and_alarms_with_its_raw_body(
-        self, mock_config, tmp_path, monkeypatch,
+        self, mock_config, build_memory_service, tmp_path, monkeypatch,
     ):
         filed: list[dict] = []
         monkeypatch.setattr(
@@ -1500,7 +1499,7 @@ class TestUndecodableRowIsRefusedNotExecuted:
 
         # The row is written by another build: it is already in the store
         # when this service starts, and startup recovery picks it up.
-        writer = mock_memory_backends(MemoryService(mock_config))
+        writer = mock_memory_backends(build_memory_service(mock_config))
         await writer.initialize()
         await writer.close()
         await insert_raw_row(
@@ -1508,7 +1507,7 @@ class TestUndecodableRowIsRefusedNotExecuted:
             group_id='main', operation='typo_op', payload_text=body,
         )
 
-        svc = mock_memory_backends(MemoryService(mock_config))
+        svc = mock_memory_backends(build_memory_service(mock_config))
         graphiti_add_episode = AsyncMock(return_value=None)
         svc.graphiti.add_episode = graphiti_add_episode
         svc.set_known_projects({'main': str(tmp_path)})

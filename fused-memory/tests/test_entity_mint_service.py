@@ -32,7 +32,6 @@ from _fm_helpers import extract_cypher, extract_params, install_identity_mocks
 from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER
 from fused_memory.services.memory_service import (
     _ENTITY_MINT_DEFAULT_LOCK_TIMEOUT_SECONDS,
-    MemoryService,
 )
 
 _PROJECT = 'dark_factory'
@@ -41,7 +40,7 @@ _EXACT_NAME_READ = 'MATCH (n:Entity {name: $name})'
 
 
 @pytest.fixture
-def service(mock_config):
+def service(build_memory_service, mock_config):
     """MemoryService with fully-mocked backends.
 
     Copies ``tests/test_referent_verification.py``'s fixture in shape.
@@ -49,8 +48,7 @@ def service(mock_config):
     ``self.graphiti._identity_lock_for(project_id)``, and a bare MagicMock hands
     back a child mock with no ``acquire``.
     """
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock())
     svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
     svc.graphiti._mint_entity_node = AsyncMock(return_value='uuid-new')
     svc.graphiti.ensure_entity_node = AsyncMock(return_value='uuid-unreached')
@@ -147,14 +145,13 @@ class TestMintBranchRoundTrips:
 
     @pytest.mark.asyncio
     async def test_the_mint_branch_reads_the_name_exactly_once_under_the_lock(
-        self, mock_config, make_backend, make_graph_mock,
+        self, build_memory_service, mock_config, make_backend, make_graph_mock,
     ):
-        svc = MemoryService(mock_config)
         backend = make_backend(mock_config)
         graph = make_graph_mock([])
         backend._driver._get_graph = MagicMock(return_value=graph)
         backend.client.embedder.create = AsyncMock(return_value=[0.1])
-        svc.graphiti = backend
+        svc = build_memory_service(mock_config, graphiti=backend)
 
         result = await svc.ensure_entity_node(
             name=_NAME, project_id=_PROJECT, agent_id='curator-x',
