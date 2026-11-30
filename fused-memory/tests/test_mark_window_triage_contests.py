@@ -592,7 +592,7 @@ class TestDryRun:
         assert run['since'] == WINDOW_SINCE_ARG
         assert run['until'] == NOW.isoformat()
         assert json.loads(run['counts_json']) == {
-            project: body['counts'] for project, body in report['projects'].items()
+            'projects': {project: body['counts'] for project, body in report['projects'].items()},
         }
         assert backfill.ledger_rows('marks') == []
 
@@ -721,8 +721,12 @@ class TestApply:
             }
             (archived,) = json.loads(mark['ack_json'])
             assert archived['routed'] == OUTCOME_CONTESTED
-        runs = backfill.ledger_rows('runs')
-        assert [(run['run_id'], run['mode']) for run in runs] == [(report['run_id'], 'apply')]
+        (run,) = backfill.ledger_rows('runs')
+        assert (run['run_id'], run['mode']) == (report['run_id'], 'apply')
+        assert json.loads(run['counts_json']) == {
+            'projects': {project: body['counts'] for project, body in report['projects'].items()},
+            'marks': report['marks'],
+        }
 
     async def test_a_marked_judge_contest_falls_to_link_heals_detach(
         self, backfill, capsys, tmp_path,
@@ -837,10 +841,9 @@ class TestUndo:
             assert link_keys(backfill, *key) == links[key]
         apply_marks = [m for m in backfill.ledger_rows('marks') if m['run_id'] == apply_run]
         assert {m['state'] for m in apply_marks} == {'undone'}
-        undo_runs = [run for run in backfill.ledger_rows('runs') if run['mode'] == 'undo']
-        assert [(run['run_id'], run['undo_of']) for run in undo_runs] == [
-            (report['run_id'], apply_run),
-        ]
+        (undo_run,) = [run for run in backfill.ledger_rows('runs') if run['mode'] == 'undo']
+        assert (undo_run['run_id'], undo_run['undo_of']) == (report['run_id'], apply_run)
+        assert json.loads(undo_run['counts_json']) == {'marks': report['marks']}
 
     async def test_a_marker_already_gone_is_skipped_stale(self, backfill, capsys):
         apply_run = await applied_run(backfill, capsys)

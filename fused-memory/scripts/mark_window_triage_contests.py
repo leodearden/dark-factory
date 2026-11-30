@@ -346,7 +346,9 @@ CONTEST_CLASSES = (
 )
 
 #: The classes of an unmarked window contest: the backfill's population.
-UNMARKED_CLASSES = CONTEST_CLASSES[:-1]
+UNMARKED_CLASSES = tuple(
+    provenance for provenance in CONTEST_CLASSES if provenance is not Provenance.ALREADY_MARKED
+)
 
 
 @dataclass(frozen=True)
@@ -588,11 +590,21 @@ class WindowContestLedger:
             )
         return run_id
 
-    def finish_run(self, run_id: str, counts: Mapping[str, Any]) -> None:
+    def finish_run(
+        self,
+        run_id: str,
+        *,
+        projects: Mapping[str, Mapping[str, int]] | None = None,
+        marks: Mapping[str, int] | None = None,
+    ) -> None:
+        """Close *run_id* with its survey counts by project and its mark tallies,
+        each kept under its own key in ``counts_json`` whatever the run's mode."""
+        counts = {'projects': projects, 'marks': marks}
+        kept = {key: value for key, value in counts.items() if value is not None}
         with self._conn:
             self._conn.execute(
                 'UPDATE runs SET finished_at = ?, counts_json = ? WHERE run_id = ?',
-                (_now_iso(), json.dumps(counts, sort_keys=True), run_id),
+                (_now_iso(), json.dumps(kept, sort_keys=True), run_id),
             )
 
     def add_mark(self, run_id: str, mark: PlannedMark) -> int:
@@ -944,6 +956,10 @@ def survey_document(
     }
 
 
+def _project_counts(surveys: Sequence[ProjectSurvey]) -> dict[str, dict[str, int]]:
+    return {one.project_id: one.counts() for one in surveys}
+
+
 def _survey_exit_code(surveys: Sequence[ProjectSurvey]) -> int:
     return EXIT_FAILED if any(one.read_failed for one in surveys) else EXIT_OK
 
@@ -969,7 +985,7 @@ async def _dry_run(
     ledger = WindowContestLedger(ledger_dir / LEDGER_FILENAME)
     try:
         run_id = ledger.start_run(RunMode.DRY_RUN, window=request.window)
-        ledger.finish_run(run_id, {one.project_id: one.counts() for one in surveys})
+        ledger.finish_run(run_id, projects=_project_counts(surveys))
     finally:
         ledger.close()
     document = survey_document(run_id, RunMode.DRY_RUN, request, transcripts, surveys)
@@ -987,7 +1003,7 @@ async def _apply(
             run_id = ledger.start_run(RunMode.APPLY, window=request.window)
             candidates = [one for project in surveys for one in project.candidates]
             tallies = await apply_marks(store, ledger, run_id, candidates)
-            ledger.finish_run(run_id, {one.project_id: one.counts() for one in surveys})
+            ledger.finish_run(run_id, projects=_project_counts(surveys), marks=tallies)
         finally:
             ledger.close()
     document = {
@@ -1031,7 +1047,7 @@ async def _undo(run_ref: str, store: LinkHealStore, ledger_dir: Path) -> Outcome
                 await store.probe(project_id)
             run_id = ledger.start_run(RunMode.UNDO, undo_of=apply_run)
             tallies = await undo_marks(store, ledger, run_id, apply_run)
-            ledger.finish_run(run_id, tallies)
+            ledger.finish_run(run_id, marks=tallies)
         finally:
             ledger.close()
     document = {'run_id': run_id, 'mode': RunMode.UNDO.value, 'undo_of': apply_run, 'marks': tallies}
