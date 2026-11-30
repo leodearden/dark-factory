@@ -50,14 +50,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import json
 import logging
 import re
 import sqlite3
 import stat
 import sys
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -68,9 +67,7 @@ from typing import Any
 
 from shared.project_layout import agent_transcripts_dir
 
-from fused_memory.backends.mem0_client import Mem0Backend
-from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
-from fused_memory.maintenance._utils import override_config_path
+from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.maintenance.link_heal import (
     LinkImage,
     StaleField,
@@ -78,6 +75,13 @@ from fused_memory.maintenance.link_heal import (
     journal_reason,
     undo_changes,
     verification_mismatch,
+)
+from fused_memory.maintenance.link_heal_defaults import (
+    config_ledger_dir,
+    home_project_root,
+    load_config,
+    qdrant_census,
+    utc_now,
 )
 from fused_memory.maintenance.link_heal_executor import link_heal_agent_id
 from fused_memory.maintenance.link_heal_ledger import (
@@ -93,7 +97,6 @@ from fused_memory.maintenance.link_heal_store import (
     LinkHealStore,
     LiveRecord,
     MetadataChange,
-    QdrantLinkCensus,
     StoreReadFailed,
     StoreUnreachable,
     ToolCaller,
@@ -768,36 +771,6 @@ WINDOW_SINCE = datetime(2026, 10, 11, 10, 52, 9, tzinfo=UTC)
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 2
-
-
-def load_config(config_path: str | None) -> FusedMemoryConfig:
-    """The config as its file reads now; ``$CONFIG_PATH`` when *config_path* is None."""
-    with override_config_path(config_path):
-        return FusedMemoryConfig()
-
-
-def config_ledger_dir(config: FusedMemoryConfig) -> Path:
-    """The directory link-heal's own ledger and run lock live in."""
-    return Path(config.reconciliation.data_dir).resolve()
-
-
-def home_project_root(config: FusedMemoryConfig) -> Path:
-    """The fused-memory server's own project root, absolute."""
-    taskmaster = config.taskmaster or TaskmasterConfig()
-    return Path(taskmaster.project_root).expanduser().resolve()
-
-
-@contextlib.asynccontextmanager
-async def qdrant_census(config: FusedMemoryConfig) -> AsyncIterator[LinkCensus]:
-    backend = Mem0Backend(config)
-    try:
-        yield QdrantLinkCensus(backend, config.mem0.collection_prefix)
-    finally:
-        await backend.close()
-
-
-def utc_now() -> datetime:
-    return datetime.now(UTC)
 
 
 @dataclass(frozen=True)

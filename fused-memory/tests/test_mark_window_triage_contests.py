@@ -38,6 +38,7 @@ from _link_heal_harness import (
     run_corpus_plan,
 )
 
+from fused_memory.maintenance import link_heal_defaults
 from fused_memory.maintenance.link_heal import HealAction, Report
 from fused_memory.maintenance.link_heal_executor import link_heal_agent_id
 from fused_memory.maintenance.link_heal_ledger import LOCK_FILENAME, LinkHealLedger, RunLock
@@ -59,7 +60,8 @@ from fused_memory.server.write_triage import (
     ROUTED_KEY,
 )
 
-SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'mark_window_triage_contests.py'
+SCRIPTS_DIR = Path(__file__).parent.parent / 'scripts'
+SCRIPT_PATH = SCRIPTS_DIR / 'mark_window_triage_contests.py'
 
 mod = load_script_module(SCRIPT_PATH, mod_name='mark_window_triage_contests')
 
@@ -858,6 +860,7 @@ class TestApply:
         assert states[CHILDREN.judge_reify] == ('not_attempted', None)
         failed_state, failed_detail = states[CHILDREN.judge_df]
         assert failed_state == 'failed'
+        assert failed_detail is not None
         assert 'Mem0UpdateNotAuthorized' in failed_detail
         for key in CHILDREN.seeded:
             if key != (DF, CHILDREN.marked_df):
@@ -1073,3 +1076,13 @@ class TestInterruptedApply:
         assert report['marks']['skipped_stale'] == 1
         assert backfill.writes() == []
         assert marker_of(backfill, DF, CHILDREN.judge_df) is None
+
+
+class TestRunLockSharedWithLinkHeal:
+    def test_both_scripts_lock_the_same_ledger_directory_in_production(self, mock_config):
+        link_heal_cli = load_script_module(SCRIPTS_DIR / 'link_heal.py', mod_name='link_heal_cli')
+
+        backfill_dir = mod.BackfillEnv().ledger_dir_for(mock_config)
+
+        assert backfill_dir == link_heal_cli.LinkHealEnv().ledger_dir_for(mock_config)
+        assert backfill_dir == link_heal_defaults.config_ledger_dir(mock_config)
