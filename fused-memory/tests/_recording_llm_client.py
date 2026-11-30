@@ -18,10 +18,14 @@ from graphiti_core.llm_client.config import ModelSize
 from graphiti_core.prompts.models import Message
 from pydantic import BaseModel
 
-from fused_memory.config.schema import ExtractionRouteConfig
+from fused_memory.config.schema import ExtractionRouteConfig, RoutedPromptName
 
 ROUTE_MODEL = 'gpt-6.1-sol'
 PLAN_KEY = 'plan-key'
+DECISIONS_PROMPTS: frozenset[RoutedPromptName] = frozenset({
+    'extract_nodes.extract_message', 'extract_nodes.extract_text',
+    'extract_nodes.extract_json', 'extract_edges.edge',
+})
 
 
 class RecordingSdk:
@@ -87,7 +91,8 @@ def decisions_routed_to(api_url: str) -> dict[str, ExtractionRouteConfig]:
     """``llm.extraction_routes`` sending decisions_and_rationale to ROUTE_MODEL at effort low, on *api_url* with PLAN_KEY."""
     return {
         'decisions_and_rationale': ExtractionRouteConfig(
-            model=ROUTE_MODEL, reasoning_effort='low', api_url=api_url, api_key=PLAN_KEY,
+            model=ROUTE_MODEL, reasoning_effort='low', prompt_names=DECISIONS_PROMPTS,
+            api_url=api_url, api_key=PLAN_KEY,
         ),
     }
 

@@ -28,6 +28,7 @@ from _mock_openai_server import (
     mock_openai_server,
     responses_body,
 )
+from _recording_llm_client import decisions_routed_to
 from graphiti_core.llm_client.errors import RateLimitError as GraphitiRateLimitError
 from graphiti_core.prompts.models import Message
 from pydantic import BaseModel
@@ -46,7 +47,6 @@ from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.config.schema import (
     EmbedderConfig,
     EmbedderProvidersConfig,
-    ExtractionRouteConfig,
     FusedMemoryConfig,
     LLMConfig,
     LLMProvidersConfig,
@@ -183,12 +183,7 @@ class TestTheDecisionsRouteRidesThePlanRoute:
     def _routed_config(endpoints: _Endpoints) -> FusedMemoryConfig:
         cfg = endpoints.config()
         cfg.llm.providers.openai = OpenAIProviderConfig(api_key='api-key', api_url=endpoints.api.base_url)
-        cfg.llm.extraction_routes = {
-            'decisions_and_rationale': ExtractionRouteConfig(
-                model='gpt-6.1-sol', reasoning_effort='low',
-                api_url=endpoints.proxy.base_url, api_key='plan-key',
-            ),
-        }
+        cfg.llm.extraction_routes = decisions_routed_to(endpoints.proxy.base_url)
         return cfg
 
     @pytest.mark.asyncio

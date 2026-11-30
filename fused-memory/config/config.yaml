@@ -46,6 +46,7 @@ llm:
     decisions_and_rationale:
       model: "gpt-6.1-sol"
       reasoning_effort: "low"
+      prompt_names: ["extract_nodes.extract_message", "extract_nodes.extract_text", "extract_nodes.extract_json", "extract_edges.edge"]
       api_url: ${OPENAI_PLAN_PROXY_URL}
       api_key: ${OPENAI_PLAN_PROXY_KEY}
 
