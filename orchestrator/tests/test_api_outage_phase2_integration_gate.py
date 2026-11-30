@@ -14,6 +14,7 @@ from _api_outage_phase2_harness import Phase2Ledger, run_phase2_outage
 from _api_outage_sim import incident_529_result
 from shared.cli_invoke import AgentFailureKind, classify_agent_failure
 
+from orchestrator.agents.roles import reviewers_for
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import RequeueLane, is_transient_api_requeue
 from orchestrator.server_error_failure import is_server_error_failure
@@ -29,6 +30,8 @@ async def test_phase2_outage_rows_6_to_8_and_14_hold_in_one_harness_run(tmp_path
 
     _assert_premises(ledger)
     _assert_planning_and_simple_requeue(ledger)
+    _assert_row_7(ledger)
+    _assert_row_8(ledger)
 
 
 def _assert_premises(ledger: Phase2Ledger) -> None:
@@ -98,3 +101,68 @@ def _assert_planning_and_simple_requeue(ledger: Phase2Ledger) -> None:
             f'simple_task requeue: task {ledger.cast.simple} ran the {role} into the outage '
             '(PRD decision 9)'
         )
+
+
+def _reviewer_names(ledger: Phase2Ledger) -> tuple[str, ...]:
+    roster = reviewers_for(ledger.config.review.reviewer_briefing)
+    assert roster, 'premise: the default review briefing has a reviewer roster'
+    return tuple(role.name for role in roster)
+
+
+def _assert_row_7(ledger: Phase2Ledger) -> None:
+    tid = ledger.cast.review
+    where = f'row 7: review member {tid} dispatch 1'
+    first = ledger.dispatches_of(tid)[0]
+    report = first.report
+    assert report.outcome == WorkflowOutcome.REQUEUED, f'{where}: outcome {report.outcome!r}'
+    assert report.api_error_status == 529, f'{where}: api_error_status {report.api_error_status!r}'
+    assert _API_ERROR_MARKER in report.block_reason, f'{where}: reason {report.block_reason!r}'
+    assert report.requeue_cause is RequeueCause.REVIEWER_TRANSIENT, (
+        f'{where}: requeue_cause {report.requeue_cause!r}'
+    )
+    assert is_transient_api_requeue(
+        report.block_reason, api_error_status=report.api_error_status,
+    ), f'{where}: the scheduler does not read this report as a transient requeue'
+    assert first.transient_requeue_count == 1, (
+        f'{where}: transient_requeue_count {first.transient_requeue_count}'
+    )
+    for name in _reviewer_names(ledger):
+        calls = first.cli_calls.get(name, 0)
+        assert calls == 1, (
+            f'{where}: reviewer {name} ran {calls} times — a 5xx must skip the in-phase retry burn '
+            f'(max_reviewer_retries={ledger.config.max_reviewer_retries})'
+        )
+    assert first.cli_calls.get('debugger', 0) == 0, f'{where}: CLI calls by role {first.cli_calls}'
+    assert 'blocked' not in first.status_writes, f'{where}: written blocked: {first.status_writes}'
+    assert first.escalations == (), f'{where}: escalations filed: {first.escalations}'
+    assert report.steward_invocations == 0, f'{where}: steward_invocations {report.steward_invocations}'
+    assert ledger.steward_factory_calls[tid] == 0, (
+        f'{where}: the steward factory was called {ledger.steward_factory_calls[tid]} times'
+    )
+
+
+def _assert_row_8(ledger: Phase2Ledger) -> None:
+    tid = ledger.cast.control
+    where = f'row 8: quality-error control {tid} dispatch 1'
+    first = ledger.dispatches_of(tid)[0]
+    report = first.report
+    assert report.outcome == WorkflowOutcome.BLOCKED, f'{where}: outcome {report.outcome!r}'
+    assert 'without a usable verdict' in report.block_reason, f'{where}: reason {report.block_reason!r}'
+    assert report.api_error_status is None, f'{where}: api_error_status {report.api_error_status!r}'
+    assert not is_transient_api_requeue(report.block_reason, api_error_status=None), (
+        f'{where}: reason reads as a transient requeue: {report.block_reason!r}'
+    )
+    assert first.transient_requeue_count == 0, (
+        f'{where}: transient_requeue_count {first.transient_requeue_count}'
+    )
+    for name in _reviewer_names(ledger):
+        calls = first.cli_calls.get(name, 0)
+        expected = 1 + ledger.config.max_reviewer_retries
+        assert calls == expected, (
+            f'{where}: reviewer {name} ran {calls} times, expected the full in-phase retry burn of {expected}'
+        )
+    assert 'blocked' in first.status_writes, f'{where}: never written blocked: {first.status_writes}'
+    levels = [e.level for e in first.escalations]
+    assert 0 in levels, f'{where}: no L0 filed, escalation levels {levels}'
+    categories = [e.category for e in first.escalations]
+    assert 'retry_cap_exhausted' not in categories, f'{where}: escalation categories {categories}'
