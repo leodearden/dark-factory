@@ -39,7 +39,8 @@ Operator runbook:
        ``link_heal_window_contests.db`` beside link-heal's ``link_heal.db``.
     4. ``link_heal.py sweep --since 2026-10-11T10:52:09+00:00 --dry-run`` to
        see the marked links adjudicated, healed by detach only.
-    5. ``--undo RUN`` (RUN may be its first 8 characters) takes the marks back.
+    5. ``--undo RUN`` (RUN may be its first 8 characters) takes the marks back,
+       a mark a stopped run left ``sending`` included.
 
 Exit codes: 0 when the run completed; 1 when a read or a mark failed, or a
 failed mark stopped the run; 2 when the run was refused before it started.
@@ -393,11 +394,20 @@ class RunMode(StrEnum):
 
 
 class MarkState(StrEnum):
+    """Where one planned write stands. A mark is ``not_attempted`` until its write
+    is sent and ``sending`` from then until its outcome is ledgered, so a run
+    stopped mid-write leaves ``sending`` on the one write that may have landed."""
+
     APPLIED = 'applied'
     SKIPPED_STALE = 'skipped_stale'
     FAILED = 'failed'
     NOT_ATTEMPTED = 'not_attempted'
+    SENDING = 'sending'
     UNDONE = 'undone'
+
+
+#: The marks an undo takes back: every one whose write landed or may have.
+UNDOABLE_STATES = (MarkState.APPLIED, MarkState.SENDING)
 
 
 #: The one write a mark makes, and the one an undo takes back.
@@ -577,10 +587,11 @@ class WindowContestLedger:
         ).fetchall()
         return [(row['run_id'], RunMode(row['mode'])) for row in rows]
 
-    def applied_marks(self, run_id: str) -> list[MarkRow]:
+    def undoable_marks(self, run_id: str) -> list[MarkRow]:
+        """*run_id*'s marks in an :data:`UNDOABLE_STATES` state, oldest first."""
         rows = self._conn.execute(
-            'SELECT * FROM marks WHERE run_id = ? AND state = ? ORDER BY id',
-            (run_id, MarkState.APPLIED.value),
+            'SELECT * FROM marks WHERE run_id = ? AND state IN (?, ?) ORDER BY id',
+            (run_id, *(state.value for state in UNDOABLE_STATES)),
         ).fetchall()
         return [
             MarkRow(
@@ -633,8 +644,11 @@ async def apply_marks(
 async def undo_marks(
     store: LinkHealStore, ledger: WindowContestLedger, undo_run_id: str, apply_run: str,
 ) -> dict[str, int]:
-    """Take back every mark *apply_run* still has applied; the tallies."""
-    planned = [PlannedMark.undoing(row) for row in ledger.applied_marks(apply_run)]
+    """Take back every mark *apply_run* may still have in place; the tallies.
+
+    Each undo corroborates that the child still carries the mark first, so a
+    ``sending`` mark whose write never landed is skipped stale, not written."""
+    planned = [PlannedMark.undoing(row) for row in ledger.undoable_marks(apply_run)]
     return await _write_marks(store, ledger, undo_run_id, planned)
 
 
@@ -645,7 +659,10 @@ async def _write_marks(
     tallies = dict.fromkeys((state.value for state in APPLY_STATES), 0)
     stopped = False
     for mark, mark_id in zip(planned, mark_ids, strict=True):
-        outcome = MarkOutcome(MarkState.NOT_ATTEMPTED) if stopped else await _mark(store, run_id, mark)
+        outcome = (
+            MarkOutcome(MarkState.NOT_ATTEMPTED) if stopped
+            else await _mark(store, ledger, run_id, mark, mark_id)
+        )
         ledger.set_mark_state(mark_id, outcome.state, outcome.detail)
         if outcome.state is MarkState.APPLIED and mark.undoes is not None:
             ledger.set_mark_state(mark.undoes, MarkState.UNDONE, None)
@@ -654,10 +671,13 @@ async def _write_marks(
     return tallies
 
 
-async def _mark(store: LinkHealStore, run_id: str, mark: PlannedMark) -> MarkOutcome:
+async def _mark(
+    store: LinkHealStore, ledger: WindowContestLedger, run_id: str, mark: PlannedMark, mark_id: int,
+) -> MarkOutcome:
     stale = await _corroborate(store, mark)
     if stale is not None:
         return stale
+    ledger.set_mark_state(mark_id, MarkState.SENDING, None)
     reply = await store.write(
         mark.project_id,
         mark.child_id,
@@ -934,7 +954,7 @@ async def _apply(
 
 
 def _undo_target(ledger: WindowContestLedger, run_ref: str) -> str:
-    """The apply run *run_ref* names, refused unless it still has a mark applied."""
+    """The apply run *run_ref* names, refused unless it may still have a mark in place."""
     matches = ledger.runs_matching(run_ref)
     if not matches:
         raise Refused(f'no backfill run is named {run_ref!r}')
@@ -943,8 +963,8 @@ def _undo_target(ledger: WindowContestLedger, run_ref: str) -> str:
     ((run_id, mode),) = matches
     if mode is not RunMode.APPLY:
         raise Refused(f'run {run_id} is a {mode.value} run; only an apply run is undone')
-    if not ledger.applied_marks(run_id):
-        raise Refused(f'run {run_id} has no mark still applied')
+    if not ledger.undoable_marks(run_id):
+        raise Refused(f'run {run_id} has no mark applied or left sending')
     return run_id
 
 
@@ -956,7 +976,7 @@ async def _undo(run_ref: str, store: LinkHealStore, ledger_dir: Path) -> Outcome
         ledger = WindowContestLedger(ledger_path)
         try:
             apply_run = _undo_target(ledger, run_ref)
-            for project_id in dict.fromkeys(row.project_id for row in ledger.applied_marks(apply_run)):
+            for project_id in dict.fromkeys(row.project_id for row in ledger.undoable_marks(apply_run)):
                 await store.probe(project_id)
             run_id = ledger.start_run(RunMode.UNDO, undo_of=apply_run)
             tallies = await undo_marks(store, ledger, run_id, apply_run)

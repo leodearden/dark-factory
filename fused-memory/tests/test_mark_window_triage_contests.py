@@ -9,6 +9,7 @@ archived Claude shape.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -819,3 +820,66 @@ class TestUndo:
 
         assert (code, report) == (mod.EXIT_REFUSED, None)
         assert backfill.writes() == []
+
+
+def cancelled_on_first_write(backfill: Backfill, *, after_it_lands: bool) -> ToolCaller:
+    """The recording caller, cancelled as an operator's Ctrl-C would at the first write."""
+    inner = backfill.harness.recording_tool_caller(backfill.calls)
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        if tool == WRITE_TOOL and not after_it_lands:
+            raise asyncio.CancelledError
+        reply = await inner(tool, arguments)
+        if tool == WRITE_TOOL:
+            raise asyncio.CancelledError
+        return reply
+
+    return call
+
+
+async def interrupted_apply(backfill: Backfill, capsys, *, after_it_lands: bool) -> str:
+    """An --apply stopped at its first write; the stopped run's id."""
+    caller = cancelled_on_first_write(backfill, after_it_lands=after_it_lands)
+    with pytest.raises(asyncio.CancelledError):
+        await backfill.run(capsys, '--apply', tool_caller=caller)
+    backfill.calls.clear()
+    (run,) = backfill.ledger_rows('runs')
+    return run['run_id']
+
+
+def mark_states(backfill: Backfill, run_id: str) -> dict[str, str]:
+    return {m['child_id']: m['state'] for m in backfill.ledger_rows('marks') if m['run_id'] == run_id}
+
+
+@pytest.mark.asyncio
+class TestInterruptedApply:
+    async def test_a_write_in_flight_is_ledgered_as_sending(self, backfill, capsys):
+        apply_run = await interrupted_apply(backfill, capsys, after_it_lands=True)
+
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is True
+        assert mark_states(backfill, apply_run) == {
+            CHILDREN.judge_df: 'sending', CHILDREN.judge_reify: 'not_attempted',
+        }
+
+    async def test_undo_takes_back_a_mark_that_landed_before_the_stop(self, backfill, capsys):
+        apply_run = await interrupted_apply(backfill, capsys, after_it_lands=True)
+
+        code, report = await backfill.undo(capsys, apply_run)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert report['marks']['applied'] == 1
+        assert written_children(backfill) == [CHILDREN.judge_df]
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is None
+        assert mark_states(backfill, apply_run)[CHILDREN.judge_df] == 'undone'
+
+    async def test_undo_writes_nothing_for_a_send_that_never_landed(self, backfill, capsys):
+        apply_run = await interrupted_apply(backfill, capsys, after_it_lands=False)
+
+        code, report = await backfill.undo(capsys, apply_run)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert report['marks']['skipped_stale'] == 1
+        assert backfill.writes() == []
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is None
