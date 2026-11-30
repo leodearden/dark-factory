@@ -32,6 +32,7 @@ async def test_phase2_outage_rows_6_to_8_and_14_hold_in_one_harness_run(tmp_path
     _assert_planning_and_simple_requeue(ledger)
     _assert_row_7(ledger)
     _assert_row_8(ledger)
+    _assert_row_14(ledger)
 
 
 def _assert_premises(ledger: Phase2Ledger) -> None:
@@ -166,3 +167,37 @@ def _assert_row_8(ledger: Phase2Ledger) -> None:
     assert 0 in levels, f'{where}: no L0 filed, escalation levels {levels}'
     categories = [e.category for e in first.escalations]
     assert 'retry_cap_exhausted' not in categories, f'{where}: escalation categories {categories}'
+
+
+def _assert_row_14(ledger: Phase2Ledger) -> None:
+    tid = ledger.cast.debugfix
+    where = f'row 14: debugfix member {tid} dispatch 1'
+    first = ledger.dispatches_of(tid)[0]
+    report = first.report
+    assert report.outcome == WorkflowOutcome.REQUEUED, f'{where}: outcome {report.outcome!r}'
+    assert report.api_error_status == 529, f'{where}: api_error_status {report.api_error_status!r}'
+    assert _API_ERROR_MARKER in report.block_reason, f'{where}: reason {report.block_reason!r}'
+    assert report.block_reason.startswith('Debug fix failed'), f'{where}: reason {report.block_reason!r}'
+    assert report.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR, (
+        f'{where}: requeue_cause {report.requeue_cause!r}'
+    )
+    assert 'Verification attempts exhausted' not in report.block_reason, (
+        f'{where}: the verify budget was burned: {report.block_reason!r}'
+    )
+    assert first.cli_calls.get('debugger', 0) == 1, (
+        f'{where}: CLI calls by role {first.cli_calls} — the loop must exit on the first 5xx-killed debugger'
+    )
+    assert first.verify_calls == 1, (
+        f'{where}: {first.verify_calls} verify runs — no verify may follow the 5xx-killed debugger'
+    )
+    for name in _reviewer_names(ledger):
+        assert first.cli_calls.get(name, 0) == 0, f'{where}: reviewer {name} ran: {first.cli_calls}'
+    assert first.transient_requeue_count == 1, (
+        f'{where}: transient_requeue_count {first.transient_requeue_count}'
+    )
+    assert 'blocked' not in first.status_writes, f'{where}: written blocked: {first.status_writes}'
+    assert first.escalations == (), f'{where}: escalations filed: {first.escalations}'
+    assert report.steward_invocations == 0, f'{where}: steward_invocations {report.steward_invocations}'
+    assert ledger.steward_factory_calls[tid] == 0, (
+        f'{where}: the steward factory was called {ledger.steward_factory_calls[tid]} times'
+    )
