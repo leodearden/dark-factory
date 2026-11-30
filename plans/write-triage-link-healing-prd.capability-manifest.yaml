@@ -368,7 +368,7 @@ tasks:
     verdict: PASS
     delivered_check:
       kind: manual
-      reason: live systemd + ledger state; θ's runs_7d >= 6 re-checks it a week later
+      reason: live systemd + ledger state; θ's run_days_7d >= 6 re-checks it a week later
 - label: ζ
   task_id: 6190
   title: Measure the adjudicator on λ's triage pairs
@@ -398,7 +398,7 @@ tasks:
     verdict: PASS
   - name: sweep-summary
     binding: capability→producer (upstream) — ε writes fused-memory/data/memory-evals/link-heal/summary.json
-      (gitignored, main checkout) with runs_7d, would_escape_7d, adjudication_failure_rate_7d;
+      (gitignored, main checkout) with run_days_7d, would_escape_non_backlog_7d, adjudication_failure_rate_7d;
       η installs it
     verdict: PASS
   - name: theta-sweep-may-write
@@ -449,12 +449,12 @@ tasks:
       - '300'
       - --require
       - s
-      - runs_7d
+      - run_days_7d
       - '>='
       - '6'
       - --require
       - s
-      - would_escape_7d
+      - would_escape_non_backlog_7d
       - <=
       - '0'
       - --require
