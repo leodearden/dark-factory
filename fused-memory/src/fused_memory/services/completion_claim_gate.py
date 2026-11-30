@@ -35,8 +35,8 @@ constantly stops being read.
 A claim must also be ASSERTED (task 6677). A marker inside a quotation,
 governed by a modal or a bare base-form 'be' (task 11770), inside a
 conditional/interrogative, present-tense temporal or imperative scope, in
-attributive position, or the as-complement of a describe verb (task 12261) is not
-a claim. Nor is
+attributive position, or a completion marker heading a describe verb's as-complement
+(task 12261) is not a claim. Nor is
 a bare participle after a temporal cue ('until merged') a claim about an earlier
 ref (task 7811). A marker predicated of a ref that a contingency, necessity or
 simulation head governs ('depends on task N having landed', 'needs task N merged
@@ -260,6 +260,12 @@ APPLIED_WORK_RE: re.Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 
+_MARKER_FAMILIES: tuple[tuple[re.Pattern[str], ClaimKind], ...] = (
+    (APPLIED_WORK_RE, 'applied_work'),
+    (DISPOSITION_RE, 'disposition'),
+    (FILING_DISPATCH_RE, 'filing_dispatch'),
+)
+
 # Supplementary strippers: the delta vocabulary above (BOTH families), in the
 # SAME shape as the recon_prose_grammar originals (each swallows the verb it governs, so
 # removing the span removes the completion evidence).
@@ -295,13 +301,20 @@ _PRESENT_AUXILIARY_RE: re.Pattern[str] = re.compile(
     r'\b(?:has|have|is|are)\b', re.IGNORECASE,
 )
 _DESCRIPTION_CUE: str = r'(?<![-\w])describ(?:e|es|ed|ing)'
-_AS_COMPLEMENT_RE: re.Pattern[str] = re.compile(r'\bas\b', re.IGNORECASE)
+# An 'as' complement whose head is a completion marker, composed from _MARKER_FAMILIES so
+# the gate and the claims it blanks share one vocabulary.
+_AS_MARKER_COMPLEMENT_RE: re.Pattern[str] = re.compile(
+    r'\bas\s+(?:(?:having|been|being|already|now|fully)\s+)*(?:'
+    + r'|'.join(family.pattern for family, _kind in _MARKER_FAMILIES)
+    + r')',
+    re.IGNORECASE,
+)
 # The (cue, scope gate) rows of _MOOD_SCOPES whose cue can open a scope mid-clause. A
 # governed-verb tail must not swallow one of these cues (_MOOD_CUE), or the scope is lost.
 _MID_CLAUSE_MOOD_CUES: tuple[tuple[str, re.Pattern[str] | None], ...] = (
     (_NON_VERIDICAL_CUE, None),
     (_TEMPORAL_CUE, _PRESENT_AUXILIARY_RE),
-    (_DESCRIPTION_CUE, _AS_COMPLEMENT_RE),
+    (_DESCRIPTION_CUE, _AS_MARKER_COMPLEMENT_RE),
 )
 _MOOD_CUE: str = r'(?:' + r'|'.join(cue for cue, _gate in _MID_CLAUSE_MOOD_CUES) + r')(?![-\w])'
 
@@ -427,9 +440,10 @@ _IMPERATIVE_HEAD_RE: re.Pattern[str] = re.compile(
 # always blank; a temporal cue blanks only a PRESENT-tense scope, because
 # present tense in a temporal clause is future reference ('once #N has
 # landed') while simple past is narrative and presupposes the event ('after
-# task 5 landed'); a 'describe' scope blanks only when it holds an 'as' complement,
-# because 'describes task N as landed' reports another source's characterisation
-# while 'describes how task N merged' presupposes it (pinned by
+# task 5 landed'); a 'describe' scope blanks only when it holds an 'as' complement
+# headed by a completion marker, because 'describes task N as landed' reports another
+# source's characterisation while 'describes how task N merged' presupposes it, and a
+# bare 'as' ('merged as planned', 'filed as #2228') heads no such complement (pinned by
 # tests/test_completion_claim_mood.py::TestReportedDescriptionsAreNotClaims).
 # Each row is (cue, scope gate): evidence the scope must contain before it is
 # blanked, where None means always blank.
@@ -702,13 +716,6 @@ class _Marker:
     start: int
     end: int
     kind: ClaimKind
-
-
-_MARKER_FAMILIES: tuple[tuple[re.Pattern[str], ClaimKind], ...] = (
-    (APPLIED_WORK_RE, 'applied_work'),
-    (DISPOSITION_RE, 'disposition'),
-    (FILING_DISPATCH_RE, 'filing_dispatch'),
-)
 
 
 def _marker_spans(stripped_clause: str) -> list[_Marker]:
