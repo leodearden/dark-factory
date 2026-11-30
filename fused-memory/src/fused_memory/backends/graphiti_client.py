@@ -58,6 +58,10 @@ from fused_memory.backends.falkor_indices import (
     vector_drop_statement,
     vector_index_properties,
 )
+from fused_memory.backends.falkor_server_identity import (
+    FalkorServerIdentity,
+    read_falkor_server_identity,
+)
 from fused_memory.backends.falkor_server_settings import (
     FalkorServerSettings,
     read_falkor_server_settings,
@@ -1518,6 +1522,10 @@ class GraphitiBackend:
             client,
             expected_graph_timeout_ms=self.config.graphiti.falkordb.expected_graph_timeout_ms,
         )
+
+    async def read_server_identity(self) -> FalkorServerIdentity:
+        """Read the live server's run_id and uptime (INFO server); read-only, raises when unreadable."""
+        return await read_falkor_server_identity(self._require_driver().client)
 
     async def _ensure_indices(self, group_id: str) -> None:
         """Provision *group_id*'s indices if it is registered and not yet cached.

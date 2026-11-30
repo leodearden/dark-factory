@@ -1205,6 +1205,13 @@ async def run_server():
 
     mem0_retry_task = _start_mem0_retry_loop(memory_service)
 
+    from fused_memory.services.falkor_server_alarm import start_falkor_server_alarm
+
+    falkor_alarm_task = start_falkor_server_alarm(
+        memory_service.graphiti, config.graphiti.falkordb.server_alarm,
+        project_root=_primary_root or None,
+    )
+
     remint_sweep_task: asyncio.Task[None] | None = _start_remint_sweep(
         taskmaster,
         task_interceptor.remint_broken_recurrence_chains,
@@ -1361,6 +1368,9 @@ async def run_server():
         mem0_retry_task.cancel()
         with contextlib.suppress(BaseException):
             await mem0_retry_task
+        falkor_alarm_task.cancel()
+        with contextlib.suppress(BaseException):
+            await falkor_alarm_task
         if remint_sweep_task is not None:
             remint_sweep_task.cancel()
             with contextlib.suppress(BaseException):

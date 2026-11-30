@@ -466,6 +466,31 @@ class EmbedderConfig(BaseModel):
 
 # --- Graphiti backend ---
 
+class FalkorServerAlarmConfig(BaseModel):
+    """Cadence and patience of ``services/falkor_server_alarm.py``.
+
+    Restart-only: absent from ``config/reload.py::RELOADABLE_FIELDS``, because
+    the alarm captures these at construction.
+    """
+
+    check_interval_seconds: float = Field(
+        default=60.0, gt=0,
+        description='Seconds between two reads of the FalkorDB server identity and settings.',
+    )
+    unreadable_alarm_after_seconds: float = Field(
+        default=600.0, gt=0,
+        description=(
+            'Seconds the reads must keep failing before an unreadable alarm files. '
+            "A restart's LOADING window answers errors for its whole length: 165 s "
+            "measured 2026-10-30 at that day's data size."
+        ),
+    )
+    read_timeout_seconds: float = Field(
+        default=10.0, gt=0,
+        description='Bound on each read; a read that outlasts it counts as a read error.',
+    )
+
+
 class FalkorDBProviderConfig(BaseModel):
     uri: str = 'redis://localhost:6379'
     password: str | None = None
@@ -482,6 +507,7 @@ class FalkorDBProviderConfig(BaseModel):
             'its named budget rather than on a socket error.'
         ),
     )
+    server_alarm: FalkorServerAlarmConfig = Field(default_factory=FalkorServerAlarmConfig)
 
 
 class GraphitiBackendConfig(BaseModel):
