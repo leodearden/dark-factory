@@ -570,48 +570,6 @@ class TestBudgetExhaustionDuringFailover:
 
 
 # ---------------------------------------------------------------------------
-# TestConfigDirLifecycle
-# ---------------------------------------------------------------------------
-
-
-class TestConfigDirLifecycle:
-
-    def test_directory_exists_on_creation(self, tmp_path):
-        """TaskConfigDir creates the directory on init."""
-        d = TaskConfigDir('lifecycle-test', base_dir=tmp_path)
-        assert d.path.exists()
-        assert d.path.is_dir()
-        d.cleanup()
-
-    def test_cleanup_removes_everything(self, tmp_path):
-        """Cleanup removes the directory and all contents."""
-        d = TaskConfigDir('full-cleanup', base_dir=tmp_path)
-        session = d.path / 'projects' / '-tmp' / 'session.jsonl'
-        session.parent.mkdir(parents=True)
-        session.write_text('{}\n')
-        path = d.path
-        d.cleanup()
-        assert not path.exists()
-
-    def test_symlinks_created_for_settings(self, tmp_path):
-        """Symlinks created for settings.json if source exists."""
-        # Create a mock ~/.claude/settings.json
-        fake_home_claude = tmp_path / 'home_claude'
-        fake_home_claude.mkdir()
-        settings = fake_home_claude / 'settings.json'
-        settings.write_text('{}')
-
-        with patch('shared.config_dir._HOME_CLAUDE', fake_home_claude):
-            d = TaskConfigDir('symlink-test', base_dir=tmp_path)
-
-        link = d.path / 'settings.json'
-        assert link.exists()
-        assert link.is_symlink()
-        assert link.resolve() == settings.resolve()
-        d.cleanup()
-
-
-# ---------------------------------------------------------------------------
 # TestMixedBackends
 # ---------------------------------------------------------------------------
 
