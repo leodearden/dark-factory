@@ -20,18 +20,43 @@ reported and never marked.
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import contextlib
 import json
+import logging
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import sqlite3
+import sys
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from shared.project_layout import agent_transcripts_dir
+
+from fused_memory.backends.mem0_client import Mem0Backend
+from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
+from fused_memory.maintenance._utils import override_config_path
 from fused_memory.maintenance.link_heal import LinkImage
-from fused_memory.maintenance.link_heal_store import LiveRecord
+from fused_memory.maintenance.link_heal_ledger import RunLockHeld, new_run_id
+from fused_memory.maintenance.link_heal_store import (
+    CensusFailed,
+    CreatedWindow,
+    LinkCensus,
+    LinkHealStore,
+    LiveRecord,
+    QdrantLinkCensus,
+    StoreReadFailed,
+    StoreUnreachable,
+    ToolCaller,
+    server_tool_caller,
+)
+from fused_memory.models.scope import resolve_project_id
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
     OUTCOME_CONTESTED,
@@ -222,3 +247,410 @@ def classify_window_contest(record: LiveRecord, acks: Sequence[AddMemoryAck]) ->
 
 def _routes_contest_onto(one: AddMemoryAck, parent_id: str | None) -> bool:
     return one.routed == OUTCOME_CONTESTED and parent_id is not None and one.canonical_id == parent_id
+
+
+#: Every class a contested child can land in, in report order.
+CONTEST_CLASSES = (
+    Provenance.JUDGE_PROVEN,
+    Provenance.HAND_DECLARED,
+    Provenance.EVIDENCE_CONFLICT,
+    Provenance.UNPROVEN,
+    Provenance.ALREADY_MARKED,
+)
+
+#: The classes of an unmarked window contest: the backfill's population.
+UNMARKED_CLASSES = CONTEST_CLASSES[:-1]
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One contested child of the window, with the acks its class was decided on."""
+
+    project_id: str
+    record: LiveRecord
+    provenance: Provenance
+    acks: tuple[AddMemoryAck, ...]
+
+
+@dataclass(frozen=True)
+class ProjectSurvey:
+    """A project's contested window children; ``read_failed`` holds the ids no read decided."""
+
+    project_id: str
+    candidates: tuple[Candidate, ...]
+    read_failed: tuple[str, ...]
+
+    def of(self, provenance: Provenance) -> tuple[Candidate, ...]:
+        return tuple(one for one in self.candidates if one.provenance is provenance)
+
+    def counts(self) -> dict[str, int]:
+        by_class = {provenance.value: len(self.of(provenance)) for provenance in CONTEST_CLASSES}
+        population = sum(by_class[provenance.value] for provenance in UNMARKED_CLASSES)
+        return {'population': population, **by_class, 'read_failed': len(self.read_failed)}
+
+    def document(self) -> dict[str, Any]:
+        return {
+            'counts': self.counts(),
+            'children': {
+                provenance.value: [one.record.memory_id for one in self.of(provenance)]
+                for provenance in CONTEST_CLASSES
+            },
+        }
+
+
+async def survey(
+    store: LinkHealStore,
+    census: LinkCensus,
+    projects: Sequence[str],
+    window: CreatedWindow,
+    acks: AckIndex,
+) -> tuple[ProjectSurvey, ...]:
+    """Every contested child each project created in *window*, classified against *acks*."""
+    return tuple([await _survey_project(store, census, project, window, acks) for project in projects])
+
+
+async def _survey_project(
+    store: LinkHealStore, census: LinkCensus, project_id: str, window: CreatedWindow, acks: AckIndex,
+) -> ProjectSurvey:
+    candidates: list[Candidate] = []
+    read_failed: list[str] = []
+    for memory_id in await census.linked_ids(project_id, window):
+        try:
+            record = await store.read(project_id, memory_id)
+        except StoreReadFailed:
+            read_failed.append(memory_id)
+            continue
+        if record is None:
+            continue
+        found = acks.get((project_id, memory_id), ())
+        provenance = classify_window_contest(record, found)
+        if provenance is not Provenance.NOT_CONTESTED:
+            candidates.append(Candidate(project_id, record, provenance, found))
+    return ProjectSurvey(project_id, tuple(candidates), tuple(read_failed))
+
+
+class RunMode(StrEnum):
+    DRY_RUN = 'dry_run'
+    APPLY = 'apply'
+    UNDO = 'undo'
+
+
+class MarkState(StrEnum):
+    APPLIED = 'applied'
+    SKIPPED_STALE = 'skipped_stale'
+    FAILED = 'failed'
+    NOT_ATTEMPTED = 'not_attempted'
+    UNDONE = 'undone'
+
+
+LEDGER_FILENAME = 'link_heal_window_contests.db'
+
+_LEDGER_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL UNIQUE,
+    mode TEXT NOT NULL CHECK (mode IN ({', '.join(repr(m.value) for m in RunMode)})),
+    undo_of TEXT,
+    since TEXT,
+    until TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    counts_json TEXT
+);
+CREATE TABLE IF NOT EXISTS marks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    project_id TEXT NOT NULL,
+    child_id TEXT NOT NULL,
+    ack_json TEXT NOT NULL,
+    pre_image_json TEXT NOT NULL,
+    post_image_json TEXT NOT NULL,
+    child_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ({', '.join(repr(s.value) for s in MarkState)})),
+    detail TEXT,
+    at TEXT NOT NULL
+);
+"""
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class WindowContestLedger:
+    """The backfill's own record of its runs and of every mark it wrote or took back."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._conn = sqlite3.connect(db_path)
+        self._conn.row_factory = sqlite3.Row
+        with self._conn:
+            self._conn.executescript(_LEDGER_SCHEMA)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def start_run(
+        self, mode: RunMode, *, window: CreatedWindow | None = None, undo_of: str | None = None,
+    ) -> str:
+        run_id = new_run_id()
+        with self._conn:
+            self._conn.execute(
+                'INSERT INTO runs (run_id, mode, undo_of, since, until, started_at) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                (
+                    run_id, mode.value, undo_of,
+                    None if window is None else window.since.isoformat(),
+                    None if window is None else window.until.isoformat(),
+                    _now_iso(),
+                ),
+            )
+        return run_id
+
+    def finish_run(self, run_id: str, counts: Mapping[str, Any]) -> None:
+        with self._conn:
+            self._conn.execute(
+                'UPDATE runs SET finished_at = ?, counts_json = ? WHERE run_id = ?',
+                (_now_iso(), json.dumps(counts, sort_keys=True), run_id),
+            )
+
+
+#: The author time of the write-triage flip commit (task 3169), earlier than its
+#: 13:35Z hot reload, so the window errs toward examining more children.
+WINDOW_SINCE = datetime(2026, 10, 11, 10, 52, 9, tzinfo=UTC)
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_REFUSED = 2
+
+
+def load_config(config_path: str | None) -> FusedMemoryConfig:
+    """The config as its file reads now; ``$CONFIG_PATH`` when *config_path* is None."""
+    with override_config_path(config_path):
+        return FusedMemoryConfig()
+
+
+def config_ledger_dir(config: FusedMemoryConfig) -> Path:
+    """The directory link-heal's own ledger and run lock live in."""
+    return Path(config.reconciliation.data_dir).resolve()
+
+
+def home_project_root(config: FusedMemoryConfig) -> Path:
+    """The fused-memory server's own project root, absolute."""
+    taskmaster = config.taskmaster or TaskmasterConfig()
+    return Path(taskmaster.project_root).expanduser().resolve()
+
+
+@contextlib.asynccontextmanager
+async def qdrant_census(config: FusedMemoryConfig) -> AsyncIterator[LinkCensus]:
+    backend = Mem0Backend(config)
+    try:
+        yield QdrantLinkCensus(backend, config.mem0.collection_prefix)
+    finally:
+        await backend.close()
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class BackfillEnv:
+    """What a run reaches beyond its arguments. The defaults are production's."""
+
+    config_loader: Callable[[str | None], FusedMemoryConfig] = load_config
+    tool_caller_for: Callable[[str], AbstractAsyncContextManager[ToolCaller]] = (
+        server_tool_caller
+    )
+    census_for: Callable[[FusedMemoryConfig], AbstractAsyncContextManager[LinkCensus]] = (
+        qdrant_census
+    )
+    ledger_dir_for: Callable[[FusedMemoryConfig], Path] = config_ledger_dir
+    home_root_for: Callable[[FusedMemoryConfig], Path] = home_project_root
+    now: Callable[[], datetime] = utc_now
+
+
+class Refused(Exception):
+    """A run refused before it started."""
+
+
+REFUSALS = (Refused, StoreUnreachable, CensusFailed, RunLockHeld)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog='mark_window_triage_contests.py',
+        description='Mark the judge-written contests of the pre-marker window (task 6840).',
+    )
+    parser.add_argument('--config', help='fused-memory config YAML (default: $CONFIG_PATH)')
+    parser.add_argument(
+        '--server-url', help='fused-memory server (default: http://127.0.0.1:<server.port>)',
+    )
+    parser.add_argument(
+        '--project', action='append', dest='projects', metavar='PROJECT',
+        help='a project to survey (repeatable; default: link_heal.projects, else the home project)',
+    )
+    parser.add_argument(
+        '--transcripts-root', action='append', dest='transcripts_roots', type=Path,
+        metavar='DIR',
+        help=(
+            "a directory of Claude session transcripts (repeatable; default: the home "
+            "project's dispatched-agent archive and ~/.claude/projects)"
+        ),
+    )
+    parser.add_argument(
+        '--since', metavar='ISO_DATETIME',
+        help=f'children created from then, with a UTC offset (default: {WINDOW_SINCE.isoformat()})',
+    )
+    parser.add_argument(
+        '--until', metavar='ISO_DATETIME',
+        help='children created before then, with a UTC offset (default: now)',
+    )
+    return parser
+
+
+@dataclass(frozen=True)
+class Request:
+    """A run's validated arguments."""
+
+    projects: tuple[str, ...]
+    transcripts_roots: tuple[Path, ...]
+    window: CreatedWindow
+    server_url: str
+
+
+def _aware_time(value: str | None, flag: str, default: datetime) -> datetime:
+    if value is None:
+        return default
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise Refused(f'{flag} {value!r} is not an ISO datetime') from exc
+    if parsed.tzinfo is None:
+        raise Refused(f'{flag} {value!r} needs a UTC offset')
+    return parsed
+
+
+def _window(args: argparse.Namespace, now: datetime) -> CreatedWindow:
+    since = _aware_time(args.since, '--since', WINDOW_SINCE)
+    until = _aware_time(args.until, '--until', now)
+    try:
+        return CreatedWindow(since, until)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+
+
+def _transcripts_roots(args: argparse.Namespace, home_root: Path) -> tuple[Path, ...]:
+    roots = tuple(
+        args.transcripts_roots
+        or (agent_transcripts_dir(home_root), Path.home() / '.claude' / 'projects'),
+    )
+    missing = [str(root) for root in roots if not root.is_dir()]
+    if missing:
+        raise Refused(f'no transcripts directory at {", ".join(missing)}')
+    return roots
+
+
+def build_request(
+    args: argparse.Namespace, config: FusedMemoryConfig, env: BackfillEnv,
+) -> Request:
+    home_root = env.home_root_for(config)
+    projects = args.projects or config.link_heal.projects or [resolve_project_id(str(home_root))]
+    return Request(
+        projects=tuple(dict.fromkeys(projects)),
+        transcripts_roots=_transcripts_roots(args, home_root),
+        window=_window(args, env.now()),
+        server_url=args.server_url or f'http://127.0.0.1:{config.server.port}',
+    )
+
+
+@dataclass(frozen=True)
+class Outcome:
+    document: dict[str, Any]
+    code: int
+
+
+def _ack_totals(roots: Sequence[Path], acks: AckIndex) -> dict[str, Any]:
+    every = [one for found in acks.values() for one in found]
+    return {
+        'roots': [str(root) for root in roots],
+        'acks': len(every),
+        'memory_ids': len(acks),
+        'routed_contested': sum(
+            1 for one in every if one.routed == OUTCOME_CONTESTED and not one.caller_declares_attach
+        ),
+    }
+
+
+def survey_document(
+    run_id: str, mode: RunMode, request: Request, acks: AckIndex, surveys: Sequence[ProjectSurvey],
+) -> dict[str, Any]:
+    return {
+        'run_id': run_id,
+        'mode': mode.value,
+        'window': {
+            'since': request.window.since.isoformat(),
+            'until': request.window.until.isoformat(),
+        },
+        'transcripts': _ack_totals(request.transcripts_roots, acks),
+        'projects': {one.project_id: one.document() for one in surveys},
+    }
+
+
+def _survey_exit_code(surveys: Sequence[ProjectSurvey]) -> int:
+    return EXIT_FAILED if any(one.read_failed for one in surveys) else EXIT_OK
+
+
+async def _surveyed(
+    request: Request, store: LinkHealStore, census: LinkCensus,
+) -> tuple[AckIndex, tuple[ProjectSurvey, ...]]:
+    for project_id in request.projects:
+        await store.probe(project_id)
+    acks = index_add_memory_acks(request.transcripts_roots, modified_since=request.window.since)
+    return acks, await survey(store, census, request.projects, request.window, acks)
+
+
+async def _dry_run(
+    request: Request, store: LinkHealStore, census: LinkCensus, ledger_dir: Path,
+) -> Outcome:
+    acks, surveys = await _surveyed(request, store, census)
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    ledger = WindowContestLedger(ledger_dir / LEDGER_FILENAME)
+    try:
+        run_id = ledger.start_run(RunMode.DRY_RUN, window=request.window)
+        ledger.finish_run(run_id, {one.project_id: one.counts() for one in surveys})
+    finally:
+        ledger.close()
+    document = survey_document(run_id, RunMode.DRY_RUN, request, acks, surveys)
+    return Outcome(document, _survey_exit_code(surveys))
+
+
+async def _run_command(
+    args: argparse.Namespace, config: FusedMemoryConfig, env: BackfillEnv,
+) -> Outcome:
+    request = build_request(args, config, env)
+    async with (
+        env.tool_caller_for(request.server_url) as tool_caller,
+        env.census_for(config) as census,
+    ):
+        return await _dry_run(request, LinkHealStore(tool_caller), census, env.ledger_dir_for(config))
+
+
+async def run(argv: Sequence[str], env: BackfillEnv) -> int:
+    args = build_parser().parse_args(argv)
+    config = env.config_loader(args.config)
+    try:
+        outcome = await _run_command(args, config, env)
+    except REFUSALS as refusal:
+        print(f'mark_window_triage_contests refused: {refusal}', file=sys.stderr)
+        return EXIT_REFUSED
+    print(json.dumps(outcome.document, indent=2, sort_keys=True))
+    return outcome.code
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    return asyncio.run(run(sys.argv[1:], BackfillEnv()))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
