@@ -13,8 +13,10 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -307,3 +309,156 @@ class TestListing:
         }
         for row in rows:
             assert row['ledger_key'] == f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/{row["topic"]}/{row["run_id"]}'
+
+
+def _empty_ledger(tmp_path: Path) -> Path:
+    db = tmp_path / 'empty' / 'reconciliation.db'
+    db.parent.mkdir(parents=True)
+
+    async def create():
+        store = ReconLedgerStore(db)
+        await store.initialize()
+        await store.close()
+
+    asyncio.run(create())
+    return db
+
+
+def _add_pending(world: World, topic: str, *, at) -> str:
+    async def write():
+        store = ReconLedgerStore(world.db)
+        await store.initialize()
+        try:
+            await fakes.propose(store, topic=topic, member_ids=world.svc.seed_many(2), run_id='run-3', now=at)
+        finally:
+            await store.close()
+
+    asyncio.run(write())
+    return f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/{topic}/run-3'
+
+
+class TestProducerState:
+    def test_an_empty_ledger_says_no_producer_has_written(self, tmp_path, capsys):
+        db = _empty_ledger(tmp_path)
+        argv = ['--db', str(db), '--project-id', PROJECT_ID, '--since', SINCE]
+
+        code, out, _ = _main(capsys, argv)
+
+        assert code == 2
+        proposals = out[out.index('== proposals'):out.index('== calibrations')]
+        calibrations = out[out.index('== calibrations'):]
+        assert 'no producer has written here' in proposals
+        assert 'no producer has written here' in calibrations
+        code, out, _ = _main(capsys, [*argv, '--json'])
+        payload = json.loads(out)
+        assert code == 2
+        assert payload['proposals']['producer_state'] == 'no_producer'
+        assert payload['calibrations']['producer_state'] == 'no_producer'
+
+    def test_an_empty_window_is_not_a_missing_producer(self, executor_ledger, capsys):
+        world = executor_ledger
+        later = (NOW + timedelta(days=3)).isoformat()
+        argv = ['--db', str(world.db), '--project-id', PROJECT_ID, '--since', later]
+
+        code, out, _ = _main(capsys, argv)
+
+        assert code == 2
+        assert 'nothing happened' in out
+        assert 'no producer has written here' not in out
+        code, out, _ = _main(capsys, [*argv, '--json'])
+        payload = json.loads(out)
+        assert code == 2
+        assert payload['proposals']['rows'] == []
+        assert payload['proposals']['producer_state'] == 'written'
+        assert payload['calibrations']['producer_state'] == 'written'
+        assert [r['identity'] for r in payload['calibrations']['records']] == [world.calibration_identity]
+
+
+class TestSelection:
+    def _keys(self, capsys, world: World, *selector: str) -> set[str]:
+        code, out, _ = _main(capsys, ['--db', str(world.db), '--project-id', PROJECT_ID, '--json', *selector])
+        assert code == 0
+        return set(_rows_by_key(json.loads(out)))
+
+    def test_a_run_id_lists_the_rows_it_proposed(self, executor_ledger, capsys):
+        world = executor_ledger
+        assert self._keys(capsys, world, '--run-id', PROPOSAL_RUN) == {
+            world.key(name) for name in ('EXEC', 'TAG', 'DROP', 'UNRES', 'MIXED')
+        }
+
+    def test_a_run_id_lists_the_rows_it_acted_on(self, executor_ledger, capsys):
+        world = executor_ledger
+        assert self._keys(capsys, world, '--run-id', DRY_RUN_EXEC) == {world.key('DRY', LATE_PROPOSAL_RUN)}
+
+    @pytest.mark.parametrize('window_flag', ['--since', '--until'])
+    def test_a_run_id_is_refused_beside_a_window(self, executor_ledger, capsys, window_flag):
+        world = executor_ledger
+        code, out, err = _main(capsys, [
+            '--db', str(world.db), '--project-id', PROJECT_ID, '--run-id', PROPOSAL_RUN, window_flag, SINCE,
+        ])
+        assert code == 2
+        assert out == ''
+        assert '--run-id' in err
+
+    def test_a_naive_timestamp_is_refused(self, executor_ledger, capsys):
+        world = executor_ledger
+        with pytest.raises(SystemExit) as exc:
+            mod.main(['--db', str(world.db), '--since', '2026-07-01T00:00:00'])
+        assert exc.value.code == 2
+        assert capsys.readouterr().out == ''
+
+    def test_the_window_matches_the_time_of_action(self, executor_ledger, capsys):
+        world = executor_ledger
+        acted_late = _stored_outcome(world, 'DRY', LATE_PROPOSAL_RUN).acted_at
+        start, end = NOW + timedelta(minutes=45), NOW + timedelta(minutes=75)
+        assert start.isoformat() < acted_late < end.isoformat()
+
+        assert self._keys(capsys, world, '--since', start.isoformat(), '--until', end.isoformat()) == {
+            world.key('DRY', LATE_PROPOSAL_RUN),
+        }
+
+    def test_a_proposal_created_in_the_window_but_acted_after_it_is_not_listed(self, executor_ledger, capsys):
+        world = executor_ledger
+        code, _, _ = _main(capsys, [
+            '--db', str(world.db), '--project-id', PROJECT_ID,
+            '--since', (NOW + timedelta(minutes=15)).isoformat(),
+            '--until', (NOW + timedelta(minutes=40)).isoformat(),
+        ])
+        assert code == 2
+
+    def test_a_pending_row_is_matched_by_its_creation(self, executor_ledger, capsys):
+        world = executor_ledger
+        created = NOW + timedelta(days=2)
+        key = _add_pending(world, 'pending-cache-flush', at=created)
+        window = ('--since', (created - timedelta(minutes=1)).isoformat(),
+                  '--until', (created + timedelta(minutes=1)).isoformat())
+
+        assert self._keys(capsys, world, *window) == {key}
+        _, out, _ = _main(capsys, ['--db', str(world.db), '--project-id', PROJECT_ID, *window])
+        assert key in _section(out, 'pending')
+
+
+class TestUnreadableLedger:
+    def test_a_missing_file_exits_3_and_is_not_created(self, tmp_path, capsys):
+        missing = tmp_path / 'nowhere' / 'reconciliation.db'
+
+        code, out, err = _main(capsys, ['--db', str(missing), '--project-id', PROJECT_ID])
+
+        assert code == 3
+        assert out == ''
+        assert str(missing) in err
+        assert not missing.exists()
+        assert not missing.parent.exists()
+
+    def test_a_file_without_the_ledger_table_exits_3_naming_it(self, tmp_path, capsys):
+        other = tmp_path / 'other.db'
+        with closing(sqlite3.connect(other)) as conn:
+            conn.execute('CREATE TABLE something_else (x)')
+            conn.commit()
+
+        code, out, err = _main(capsys, ['--db', str(other), '--project-id', PROJECT_ID])
+
+        assert code == 3
+        assert out == ''
+        assert str(other) in err
+        assert 'recon_ledger' in err
