@@ -43,7 +43,7 @@ def capture_embedding_cuts(caplog: pytest.LogCaptureFixture) -> None:
 def embedding_cut_subjects(caplog: pytest.LogCaptureFixture) -> list[str | None]:
     """The subject each captured embedding-input cut fact names, in emission order."""
     return [
-        record.subject
+        record.__dict__['subject']
         for record in caplog.records
         if record.name == _CURATOR_TYPES_LOGGER
         and record.getMessage().startswith(_EMBEDDING_CUT_EVENT)

@@ -94,18 +94,18 @@ class TestClipForEmbeddingCutFact:
 
         [record] = _from_curator_types(cut_facts)
         assert record.levelno == logging.INFO
-        assert record.subject == '42'
-        assert record.bytes_before == _OVER_THE_BOUND
-        assert record.bytes_kept == EMBEDDING_INPUT_MAX_BYTES
+        assert record.__dict__['subject'] == '42'
+        assert record.__dict__['bytes_before'] == _OVER_THE_BOUND
+        assert record.__dict__['bytes_kept'] == EMBEDDING_INPUT_MAX_BYTES
         assert text == 'x' * EMBEDDING_INPUT_MAX_BYTES
 
     def test_a_multibyte_cut_counts_bytes_not_characters(self, cut_facts):
         clip_for_embedding('€' * _OVER_THE_BOUND)
 
         [record] = _from_curator_types(cut_facts)
-        assert record.bytes_before == 180_000
-        assert record.bytes_kept == 7_998
-        assert record.subject is None
+        assert record.__dict__['bytes_before'] == 180_000
+        assert record.__dict__['bytes_kept'] == 7_998
+        assert record.__dict__['subject'] is None
 
     def test_an_uncut_input_logs_nothing(self, cut_facts):
         for text in ('Fix the bug', 'x' * EMBEDDING_INPUT_MAX_BYTES, 'a\ud800b'):
@@ -117,7 +117,7 @@ class TestClipForEmbeddingCutFact:
         embedding_text('T', 'x' * _OVER_THE_BOUND, [], subject='7')
 
         [record] = _from_curator_types(cut_facts)
-        assert record.subject == '7'
+        assert record.__dict__['subject'] == '7'
 
     def test_an_uncut_embedding_text_logs_nothing(self, cut_facts):
         embedding_text('T', 'D', ['a.py'], subject='7')
