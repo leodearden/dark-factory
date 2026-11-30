@@ -1,6 +1,6 @@
 ---
 name: curate-fused-memories
-description: "Run the memory-consolidation curation sitting: batch-rule the backlog of 'Human gate: consolidate duplicate cluster' tasks and execute the resulting consolidations against the fused-memory Mem0 corpus under the gate-3200 retain-and-tag shape. Use when the user says 'run the curation sitting', 'consolidate duplicate memories', 'batch-rule the consolidation gates', 'clean up the Mem0 corpus', 'curate memories', 'adjudicate the duplicate-cluster gates', or wants the memory-consolidation backlog (task 3524 / esc-3524-1) worked. This is NOT for: ordinary memory writes (use /memory), the reconciliation escalation queues (recon-escalation-watcher), unblocking stuck tasks (/unblock), or a single ad-hoc near-exact dedup that recon Stage 1/2 can absorb inline — per the 2026-08-02 policy, new clusters route through inline Stage 1/2 consolidation, not new gate tasks."
+description: "Run the memory-consolidation curation sitting: batch-rule the backlog of 'Human gate: consolidate duplicate cluster' tasks and execute the resulting consolidations against the fused-memory Mem0 corpus under the gate-3200 retain-and-tag shape. Use when the user says 'run the curation sitting', 'consolidate duplicate memories', 'batch-rule the consolidation gates', 'clean up the Mem0 corpus', 'curate memories', 'adjudicate the duplicate-cluster gates', or wants the memory-consolidation backlog (task 3524 / esc-3524-1) worked. This is NOT for: ordinary memory writes (use /memory), the reconciliation escalation queues (recon-escalation-watcher), unblocking stuck tasks (/unblock), or a new duplicate cluster — new clusters go through recon Stage 1's propose_consolidation and the adjudicated auto-consolidation executor, which files no curator gate (plans/consolidation-adjudicator-prd.md E3); the gates this sitting still sees are human-owned or legacy ones."
 ---
 
 # Memory-Consolidation Curation Sitting
@@ -38,9 +38,14 @@ stamped with a date, re-derive it from the named source before acting on it.
   (port 8103), a different consumer with different semantics.
 - **Unblocking tasks** — `/unblock`. The gate tasks this sitting closes are not
   "stuck"; they are deliberate recorded debt.
-- **A single ad-hoc dedup** — a genuinely safe near-exact duplicate found in
-  passing goes through inline Stage 1/2 consolidation, not this skill and not a
-  new gate task. The 2026-08-02 policy stopped filing new consolidation gates.
+- **A new duplicate cluster** — Stage 1 proposes it through
+  `propose_consolidation` and the adjudicated auto-consolidation executor
+  rules on it; Stage 1/2 no longer call `consolidate_memories` inline
+  (`plans/memory-auto-consolidation-prd.md` D12). The automatic path files no
+  curator gate (`plans/consolidation-adjudicator-prd.md` E3), so every gate this
+  sitting still sees is human-owned or legacy;
+  `scripts/migrate_open_consolidation_gates.py` reads the builder's
+  auto-refusal arm for the legacy ones.
 - **Anything that merely wants `update_memory` authority** — see the next section.
   This skill is not a key you borrow.
 
@@ -107,9 +112,12 @@ ruling was a **split ratification**:
 - **RATIFIED — Option C's WRITE shape**: short retained single-claim peers
   sharing `metadata.topic`, **exactly one `canonical: true` per (project, topic)**,
   **RETAIN-not-delete**.
-- **NOT RATIFIED — any read transform.** Deliberately. The read-side choice was
-  delegated to task 4004; nothing in this sitting should assume a grouped or
-  anchored read exists.
+- **NOT RATIFIED — any read transform** at gate 3200. The read side has since
+  landed one (task 3111): whenever any member of a topic lands in a `search`
+  result window, the topic's canonical is pinned first and flagged
+  `topic_anchored` (`fused-memory/src/fused_memory/services/topic_anchor.py::select_canonical_payload`).
+  So a canonical's body is paid on every such query, a further reason to keep
+  it short.
 
 What "consolidate" therefore means in this sitting:
 
@@ -117,7 +125,9 @@ What "consolidate" therefore means in this sitting:
    Long concatenated canonicals are the founding pathology: task 3133's
    `x_deferred_reason` records a ~9k-char canonical (`bbc063a7`) absent from a
    limit-10 same-topic search while ten short siblings ranked 0.66–0.76 (the
-   measurement is task 3111's).
+   measurement is task 3111's). Converge on the automatic path's shape, a claim
+   line then an index line:
+   `fused-memory/src/fused_memory/reconciliation/consolidation_auto.py::build_auto_canonical`.
 2. **RETAIN the folded entries** as topic-tagged peers via a **metadata-only
    patch** (`update_memory` `metadata_patch`), preserving their Qdrant point ids —
    this is what keeps every live task citation valid.
@@ -326,7 +336,12 @@ For each gate task, in whatever order you like (adjudication is read-only):
 2. Fetch the members (`get_memory_by_id`) and read them. Do not rule on the
    gate's summary alone: clusters drift, members get tombstoned, claims go
    stale in both directions.
-3. Classify into a disposition:
+3. Read what the automatic path did to the topic before ruling on it:
+   `python scripts/report_auto_consolidations.py --run-id <run>` (or
+   `--since <time>`), with `--json` for the text the adjudicator was shown. To
+   undo an automatic execution, run `--revert <ledger_key>`, which acts as
+   `curator-auto-consolidation-revert`; never hand-delete its canonical.
+4. Classify into a disposition:
    - **CONSOLIDATE** (retain-and-tag): the C shape — short canonical, stamp the
      retained peers with `metadata.topic`, `supersedes` only what is genuinely
      absorbed.
@@ -337,7 +352,7 @@ For each gate task, in whatever order you like (adjudication is read-only):
      permitting.
    - **NO-OP / OVERTAKEN**: already consolidated, members gone, or the ruling on
      3200's third decision makes the gate's premise moot. Record why.
-4. Draft the disposition text now, per gate — Phase 3 writes it.
+5. Draft the disposition text now, per gate — Phase 3 writes it.
 
 ### Phase 3 — Execute, per gate, in the INVERTED order
 
