@@ -1933,7 +1933,7 @@ merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, p
 pending_since_backfilled, claimant_exception, audit_trail_rotation,
 plan_text_fp, plan_authored_at,
 main_health_signature, superseded_by, cancel_dispositions, trigger_chain,
-predicate_recheck, predicate_verdict
+predicate_recheck, predicate_verdict, filed_from_project
 ```
 <!-- tier-a-blessed-keys-mirror:end -->
 
