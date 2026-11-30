@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from _held_private_root_call import held_under_private_roots
 
 from orchestrator.pytest_temp_root import (
     PYTEST_TEMP_ROOT_ENV,
+    STALE_ROOT_AGE_SECS,
     PytestTempRoot,
     private_pytest_temp_root,
     private_roots_dir,
@@ -238,3 +240,61 @@ async def test_a_leg_cancelled_again_while_its_root_is_being_removed_ends_only_o
     assert task.cancelled()
     [root] = roots
     assert not root.exists()
+
+
+def _age(path: Path, by_secs: float) -> None:
+    then = time.time() - by_secs
+    os.utime(path, (then, then), follow_symlinks=False)
+
+
+async def test_a_leg_ending_reaps_roots_older_than_a_day_and_keeps_younger_ones(temp_dir: Path) -> None:
+    private_roots_dir().mkdir(mode=0o700)
+    stale = private_roots_dir() / 'stale'
+    stale.mkdir()
+    build_pytest_shaped_tree(stale)
+    _age(stale, 2 * STALE_ROOT_AGE_SECS)
+    young = private_roots_dir() / 'young'
+    young.mkdir()
+    _age(young, 0.5 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root():
+        pass
+
+    assert not stale.exists()
+    assert young.is_dir()
+
+
+async def test_reaping_never_follows_a_symlink_in_the_roots_dir(tmp_path: Path, temp_dir: Path) -> None:
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'kept').write_text('x')
+    private_roots_dir().mkdir(mode=0o700)
+    link = private_roots_dir() / 'link'
+    link.symlink_to(outside)
+    outside.chmod(0o500)
+    try:
+        _age(link, 2 * STALE_ROOT_AGE_SECS)
+        _age(outside, 2 * STALE_ROOT_AGE_SECS)
+
+        async with private_pytest_temp_root():
+            pass
+
+        assert link.is_symlink()
+        assert outside.stat().st_mode & 0o777 == 0o500
+        assert (outside / 'kept').read_text() == 'x'
+    finally:
+        outside.chmod(0o700)
+
+
+async def test_a_refused_roots_dir_is_never_reaped(
+    tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    elsewhere = _symlinked_to_a_dir_elsewhere(private_roots_dir(), tmp_path, monkeypatch)
+    aged = elsewhere / 'aged'
+    aged.mkdir()
+    _age(aged, 2 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root() as root:
+        assert root.path is None
+
+    assert aged.is_dir()
