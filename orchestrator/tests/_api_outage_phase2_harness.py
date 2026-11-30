@@ -4,16 +4,25 @@
 substrate: the real harness, workflow, scheduler and escalation queue on one
 simulated clock. Each provider-down member runs its phase under test for real
 and meets a 529 kill there: planning (no initial plan, so the real architect
-path runs) and simple_task (declared ``complexity='simple'``, so the real
-SIMPLE_TASK path runs). Every other role the cast reaches is healthy.
+path runs), simple_task (declared ``complexity='simple'``, so the real
+SIMPLE_TASK path runs) and review (the real review arm, after a healthy
+implementer and a verify stubbed passing). A quality-error control runs the
+same real review arm, but its reviewer completes without leaving a verdict.
+Every other role the cast reaches is healthy.
+
+The review arm computes its diff with git, so a review member's lane is a real
+repository: ``main`` plus the task branch carrying one commit. Every other lane
+is a bare directory.
 
 Each provider-down member gets a recording steward factory. The workflow calls
 a steward factory only once an L0 is pending, so a recorded call is the
 regression signal; the factory's stewards resolve that L0 rather than hang.
+The control has no steward factory, so its block files its L0 and returns.
 """
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -38,12 +47,13 @@ from _api_outage_sim import (
     package_default_config,
     stub_recovery_probes,
 )
-from _workflow_helpers import _make_resolving_steward
+from _workflow_helpers import _init_repo, _make_resolving_steward
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.scheduler_state import RequeueCooldown
 
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.roles import reviewers_for
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness, TaskReport
@@ -63,10 +73,14 @@ SEED = 3323
 
 _PLANNING_ID = '9301'
 _SIMPLE_ID = '9302'
+_REVIEW_ID = '9303'
+_CONTROL_ID = '9304'
 
 _PROMPT_BUILDERS = (
     'build_architect_prompt',
     'build_simple_task_prompt',
+    'build_reviewer_prompt',
+    'build_context_complete_reviewer_prompt',
 )
 
 
@@ -75,22 +89,26 @@ class OutagePhase(StrEnum):
 
     PLANNING = 'planning'
     SIMPLE_TASK = 'simple_task'
+    REVIEW = 'review'
 
 
 @dataclass(frozen=True)
 class Phase2Cast:
-    """One provider-down member per Phase-2 requeue producer."""
+    """One provider-down member per Phase-2 requeue producer, and the review arm's
+    quality-error control."""
 
     planning: str
     simple: str
+    review: str
+    control: str
 
     @property
     def provider_down(self) -> tuple[str, ...]:
-        return (self.planning, self.simple)
+        return (self.planning, self.simple, self.review)
 
     @property
     def all_ids(self) -> tuple[str, ...]:
-        return self.provider_down
+        return (*self.provider_down, self.control)
 
 
 @dataclass(frozen=True)
@@ -149,10 +167,27 @@ class _Member:
     def starts_planned(self) -> bool:
         return self.phase not in (OutagePhase.PLANNING, OutagePhase.SIMPLE_TASK)
 
+    @property
+    def needs_git(self) -> bool:
+        return self.phase is OutagePhase.REVIEW
+
     def assignment(self) -> TaskAssignment:
         return cast_assignment(
             self.task_id, description=f'{self.phase} outage cast member', metadata=self.metadata,
         )
+
+
+def _verdictless_review_result() -> AgentResult:
+    """A reviewer session that completes normally but never records a verdict."""
+    return AgentResult(
+        success=True,
+        output='review complete',
+        timed_out=False,
+        turns=8,
+        cost_usd=0.2,
+        duration_ms=60_000,
+        transcript_turns=8,
+    )
 
 
 def _down_for(roles: frozenset[str], make_result: Callable[[], AgentResult]) -> AgentScript:
@@ -205,23 +240,43 @@ class _WorkflowFactory:
         })
         self._sequence += 1
         lane = self._dispatch_root / f'{self._sequence:03d}-{member.task_id}' / 'lane'
-        self._monkeypatch.setattr(wf, '_setup_worktree_and_artifacts', self._setup(wf, lane))
+        self._monkeypatch.setattr(
+            wf, '_setup_worktree_and_artifacts', self._setup(wf, lane, git=member.needs_git),
+        )
         stub_recovery_probes(wf, self._monkeypatch)
         self._monkeypatch.setattr(
             wf, '_verify_debugfix_loop', AsyncMock(return_value=WorkflowOutcome.DONE),
         )
-        self._monkeypatch.setattr(wf, '_review', AsyncMock(return_value=ReviewAggregation(
-            has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
-        )))
+        if member.phase is not OutagePhase.REVIEW:
+            self._monkeypatch.setattr(wf, '_review', AsyncMock(return_value=ReviewAggregation(
+                has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
+            )))
         self._monkeypatch.setattr(wf, '_merge_and_finalise', merged_done(wf))
         return wf
 
-    def _setup(self, wf: TaskWorkflow, lane: Path):
+    def _setup(self, wf: TaskWorkflow, lane: Path, *, git: bool):
         async def setup_worktree_and_artifacts(branch_name: str) -> None:
-            lane.mkdir(parents=True)
+            if git:
+                _seed_task_branch(lane, branch_name)
+            else:
+                lane.mkdir(parents=True)
             open_lane(wf, lane, self._cli)
 
         return setup_worktree_and_artifacts
+
+
+def _seed_task_branch(lane: Path, branch_name: str) -> None:
+    """*lane* as a real checkout of *branch_name*, one commit ahead of ``main``."""
+    lane.parent.mkdir(parents=True)
+    _init_repo(lane)
+    _git(lane, 'checkout', '-q', '-b', branch_name)
+    lib = lane / 'lib.py'
+    lib.write_text(lib.read_text() + '\n\ndef farewell(name: str) -> str:\n    return f"Bye, {name}"\n')
+    _git(lane, 'commit', '-q', '-am', 'Add farewell')
+
+
+def _git(checkout: Path, *args: str) -> None:
+    subprocess.run(['git', *args], cwd=checkout, check=True, capture_output=True)
 
 
 def _brief_every_role(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -231,8 +286,11 @@ def _brief_every_role(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None
 
 class _Simulation:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.cast = Phase2Cast(planning=_PLANNING_ID, simple=_SIMPLE_ID)
+        self.cast = Phase2Cast(
+            planning=_PLANNING_ID, simple=_SIMPLE_ID, review=_REVIEW_ID, control=_CONTROL_ID,
+        )
         self.config = package_default_config(tmp_path, reviewer_stagger_secs=0.0)
+        reviewers = frozenset(r.name for r in reviewers_for(self.config.review.reviewer_briefing))
         self.members = (
             _Member(
                 self.cast.planning, OutagePhase.PLANNING,
@@ -241,6 +299,10 @@ class _Simulation:
             _Member(
                 self.cast.simple, OutagePhase.SIMPLE_TASK,
                 _down_for(frozenset({'simple_task'}), incident_529_result),
+            ),
+            _Member(self.cast.review, OutagePhase.REVIEW, _down_for(reviewers, incident_529_result)),
+            _Member(
+                self.cast.control, OutagePhase.REVIEW, _down_for(reviewers, _verdictless_review_result),
             ),
         )
         self.clock = SimClock()
