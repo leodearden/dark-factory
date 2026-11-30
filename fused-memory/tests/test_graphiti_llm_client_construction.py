@@ -28,13 +28,14 @@ from _recording_llm_client import (
     LUNA_PROMPTS,
     PLAN_KEY,
     ROUTE_MODEL,
+    SUMMARIES_PROMPT,
+    call_as_graphiti_does,
     decisions_routed_to,
     luna_routed_to,
     scrub_ambient_openai_base_url,
 )
 from graphiti_core.llm_client import OpenAIClient
 from graphiti_core.llm_client.config import LLMConfig as GraphitiLLMConfig
-from graphiti_core.llm_client.config import ModelSize
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.prompts.models import Message
 from pydantic import BaseModel, ValidationError
@@ -973,16 +974,6 @@ class TestAnExtractionRouteIsBuiltOnTheGatedPlanProxy:
 
 
 _ENTITIES = MemoryCategory.entities_and_relations
-_SUMMARIES = 'extract_nodes.extract_summaries_batch'
-
-
-async def _call_as_graphiti_does(client: Any, prompt_name: str) -> Any:
-    """One call carrying *prompt_name* at the model size graphiti sends it with."""
-    model_size = ModelSize.small if prompt_name == _SUMMARIES else ModelSize.medium
-    return await client.generate_response(
-        [Message(role='user', content='the record')], response_model=_Item,
-        model_size=model_size, prompt_name=prompt_name,
-    )
 
 
 @pytest.fixture
@@ -999,7 +990,7 @@ class TestALunaRouteCarriesExactlyItsPrompts:
     ) -> None:
         async with _built(luna_rig.cfg, gated_http_client_for=luna_rig.gate()) as client:
             with extraction_category_scope(_ENTITIES):
-                assert await _call_as_graphiti_does(client, prompt_name) == {'name': 'Alice'}
+                assert await call_as_graphiti_does(client, prompt_name, _Item) == {'name': 'Alice'}
 
         [sent] = luna_rig.proxy.requests_to('/responses')
         body = sent['json_body']
@@ -1037,7 +1028,7 @@ class TestALunaRouteCarriesExactlyItsPrompts:
             measure_llm_tokens(client) as m,
         ):
             with extraction_category_scope(_ENTITIES):
-                await _call_as_graphiti_does(client, _SUMMARIES)
+                await call_as_graphiti_does(client, SUMMARIES_PROMPT, _Item)
                 await _call(client, 'dedupe_edges.resolve_edge')
 
         assert m.by_model == {

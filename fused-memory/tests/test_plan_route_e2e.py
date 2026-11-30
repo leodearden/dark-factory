@@ -28,8 +28,12 @@ from _mock_openai_server import (
     mock_openai_server,
     responses_body,
 )
-from _recording_llm_client import LUNA_PROMPTS, decisions_routed_to, luna_routed_to
-from graphiti_core.llm_client.config import ModelSize
+from _recording_llm_client import (
+    LUNA_PROMPTS,
+    call_as_graphiti_does,
+    decisions_routed_to,
+    luna_routed_to,
+)
 from graphiti_core.llm_client.errors import RateLimitError as GraphitiRateLimitError
 from graphiti_core.prompts.models import Message
 from pydantic import BaseModel
@@ -245,10 +249,10 @@ class TestTheLunaRouteRidesThePlanRoute:
         try:
             with extraction_category_scope(MemoryCategory.entities_and_relations):
                 with pytest.raises(GraphitiRateLimitError) as first:
-                    await self._send(client, prompt_name)
+                    await call_as_graphiti_does(client, prompt_name, _Extraction)
                 assert len(endpoints.proxy.requests_to('/responses')) == 1
                 with pytest.raises(GraphitiRateLimitError):
-                    await self._send(client, prompt_name)
+                    await call_as_graphiti_does(client, prompt_name, _Extraction)
         finally:
             await close_wrapped_sdk_clients(wrapped_llm_clients(client))
 
@@ -257,16 +261,6 @@ class TestTheLunaRouteRidesThePlanRoute:
         assert exhaustion.source is BillingSource.PLAN_CAP
         assert len(endpoints.proxy.requests_to('/responses')) == 1
         assert endpoints.api_llm_requests() == []
-
-    @staticmethod
-    async def _send(client: Any, prompt_name: str) -> Any:
-        model_size = (
-            ModelSize.small if prompt_name == 'extract_nodes.extract_summaries_batch' else ModelSize.medium
-        )
-        return await client.generate_response(
-            [Message(role='user', content='Alice knows Bob.')], response_model=_Extraction,
-            model_size=model_size, prompt_name=prompt_name,
-        )
 
 
 _CLOCK_START = datetime(2026, 11, 24, 12, 0, tzinfo=UTC).timestamp()

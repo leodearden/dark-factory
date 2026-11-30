@@ -344,7 +344,7 @@ class TestLLMConfigExtractionRoutes:
         assert route.prompt_names == frozenset({'extract_nodes.extract_text', 'extract_edges.edge'})
 
     @pytest.mark.parametrize('missing', ['model', 'reasoning_effort', 'prompt_names'])
-    def test_a_route_without_model_or_effort_is_refused(self, missing):
+    def test_a_route_missing_a_required_leaf_is_refused(self, missing):
         route = {k: v for k, v in self.ROUTE.items() if k != missing}
         with pytest.raises(ValidationError):
             LLMConfig.model_validate({'extraction_routes': {'decisions_and_rationale': route}})

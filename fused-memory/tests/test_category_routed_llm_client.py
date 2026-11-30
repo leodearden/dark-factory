@@ -38,14 +38,7 @@ from fused_memory.backends.llm_clients import (
 )
 from fused_memory.models.enums import MemoryCategory
 
-_EXTRACTION = (
-    'extract_nodes.extract_message',
-    'extract_nodes.extract_text',
-    'extract_nodes.extract_json',
-    'extract_edges.edge',
-)
-
-_NOT_EXTRACTION = (
+_DECISIONS_LEAVES_ON_THE_DEFAULT = (
     'dedupe_edges.resolve_edge',
     'dedupe_nodes.nodes',
     'extract_nodes.extract_summaries_batch',
@@ -101,10 +94,10 @@ async def _answered_by(router: CategoryRoutedLLMClient, prompt_name: str | None)
     return result['client']
 
 
-class TestAScopedExtractionPromptRidesItsCategorysRoute:
+class TestTheDecisionsRouteCarriesItsNamedPrompts:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('prompt_name', _EXTRACTION)
-    async def test_an_extraction_prompt_reaches_the_route(
+    @pytest.mark.parametrize('prompt_name', sorted(DECISIONS_PROMPTS))
+    async def test_a_named_prompt_reaches_the_route(
         self, router: CategoryRoutedLLMClient, route: RecordingLLMClient, prompt_name: str,
     ) -> None:
         messages = [Message(role='user', content='the record')]
@@ -120,7 +113,7 @@ class TestAScopedExtractionPromptRidesItsCategorysRoute:
         }]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('prompt_name', _NOT_EXTRACTION)
+    @pytest.mark.parametrize('prompt_name', _DECISIONS_LEAVES_ON_THE_DEFAULT)
     async def test_any_other_prompt_stays_on_the_default(
         self, router: CategoryRoutedLLMClient, prompt_name: str | None,
     ) -> None:
