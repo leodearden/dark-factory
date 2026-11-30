@@ -541,7 +541,9 @@ def _is_transient_architect_glitch(result: AgentResult, *, plan_on_disk: bool) -
     transcript-authoritative zero-turn clause is the only signal there that
     distinguishes "nothing ran" from "a productive run was killed from
     outside".  That predicate is kept out of this one precisely because its
-    zero-turn clause is NOT a no-op on the success path.
+    zero-turn clause is NOT a no-op on the success path.  For a timeout whose
+    transcript went unread (:func:`_architect_retry_shape`) only the
+    *plan_on_disk* clause testifies.
     """
     return result.turns <= 2 and result.cost_usd < 0.20 and not plan_on_disk
 
@@ -549,11 +551,16 @@ def _is_transient_architect_glitch(result: AgentResult, *, plan_on_disk: bool) -
 def _architect_retry_shape(result: AgentResult, *, plan_on_disk: bool) -> str | None:
     """Name the failure shape that buys a FAILED architect run its one retry, else None.
 
-    A zero-turn timeout ignores *plan_on_disk*: ``transcript_turns == 0``
-    proves this run wrote nothing, so any plan on disk is an earlier
-    session's.
+    A zero-turn timeout with a read transcript ignores *plan_on_disk*:
+    ``transcript_turns == 0`` proves this run wrote nothing, so any plan on
+    disk is an earlier session's. With the transcript unread,
+    ``is_zero_output_timeout`` falls back to JSON counters a timed-out run
+    never fills, so nothing proves that and the glitch gate keeps its veto.
     """
-    if is_zero_output_timeout(result):
+    if is_zero_output_timeout(result) and (
+        result.transcript_turns == 0
+        or _is_transient_architect_glitch(result, plan_on_disk=plan_on_disk)
+    ):
         return 'zero-turn timeout'
     if is_zero_work_failure(result) and _is_transient_architect_glitch(
         result, plan_on_disk=plan_on_disk

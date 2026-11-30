@@ -111,15 +111,18 @@ def _flushed_server_error_kill() -> AgentResult:
     )
 
 
-def _zero_turn_timeout() -> AgentResult:
+def _zero_turn_timeout(*, transcript_turns: int | None = 0) -> AgentResult:
     """The reify-6644 shape: the first API call never returned, so the
-    pre-turn-1 startup grace killed the run with no status to flush."""
+    pre-turn-1 startup grace killed the run with no status to flush.
+
+    ``transcript_turns=None`` is the same kill with the transcript unread.
+    """
     return AgentResult(
         success=False,
         output='',
         subtype='error_empty_output',
         timed_out=True,
-        transcript_turns=0,
+        transcript_turns=transcript_turns,
         turns=0,
         cost_usd=0.0,
         duration_ms=120_000,
@@ -299,13 +302,19 @@ class TestZeroTurnTimeoutIsRetriedOnce:
     """A timeout that never reached a model turn buys the one retry the
     execute loop's zero-output breaker gives the same shape (reify 6644)."""
 
-    async def _drive(self, tmp_path: Path, *, partial_plan_on_disk: bool) -> _Fixture:
+    async def _drive(
+        self,
+        tmp_path: Path,
+        *,
+        partial_plan_on_disk: bool,
+        first: AgentResult | None = None,
+    ) -> _Fixture:
         calls = {'n': 0}
 
         async def _scripted(*_args, **_kwargs) -> AgentResult:
             calls['n'] += 1
             if calls['n'] == 1:
-                return _zero_turn_timeout()
+                return first or _zero_turn_timeout()
             _write_finalized_plan(f.artifacts)
             return _succeeded()
 
@@ -330,6 +339,28 @@ class TestZeroTurnTimeoutIsRetriedOnce:
 
         assert f.invoke.await_count == 2
         f.mark_blocked.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ('partial_plan_on_disk', 'dispatches'),
+        [
+            pytest.param(False, 2, id='nothing_on_disk_retries'),
+            pytest.param(True, 1, id='plan_on_disk_may_be_this_runs'),
+        ],
+    )
+    async def test_unread_transcript_keeps_the_plan_on_disk_veto(
+        self, tmp_path: Path, partial_plan_on_disk: bool, dispatches: int,
+    ):
+        """With no transcript count, nothing proves this run wrote nothing:
+        ``is_zero_output_timeout`` falls back to JSON counters a timed-out run
+        never fills, so a plan on disk may be this run's partial work."""
+        f = await self._drive(
+            tmp_path,
+            partial_plan_on_disk=partial_plan_on_disk,
+            first=_zero_turn_timeout(transcript_turns=None),
+        )
+
+        assert f.invoke.await_count == dispatches
+        assert f.mark_blocked.await_count == 2 - dispatches
 
     async def test_second_zero_turn_timeout_blocks(self, tmp_path: Path):
         f = _make(
