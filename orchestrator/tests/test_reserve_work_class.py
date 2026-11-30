@@ -7,23 +7,41 @@ automatic pin is not.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+import contextlib
+import json
+from collections import deque
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _orch_helpers import _init_harness_state_for_test, pydantic_spec, stamp_stock_routing_config
+from _steward_helpers import _make_escalation
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
+from shared.cost_store import CostStore
 from shared.testing import make_gate_mock
+from shared.testing_reserve import (
+    PROTECTED,
+    RESERVE_ACCOUNT,
+    ReserveClock,
+    cap_all_but_reserve,
+    reserve_gate,
+)
+from shared.usage_gate import UsageGate
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.config import FusedMemoryConfig, OrchestratorConfig, SandboxConfig
+from orchestrator.harness import Harness
 from orchestrator.overrides import OverrideStore
 from orchestrator.reserve_work_class import task_work_class
+from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome
 from orchestrator.scheduler import Scheduler, TaskAssignment
+from orchestrator.steward import TaskSteward
 from orchestrator.task_priority import PINNED, TaskPriority, TaskPriorityLookup
+from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 
 PROJECT = 'p'
@@ -190,3 +208,150 @@ class TestTaskRoles:
             kind=WorkKind.TASK, project_id=PROJECT, tier='critical', task_id='4242',
             role=IMPLEMENTER.name,
         )
+
+
+_ANY_TIME = ('2000-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00')
+
+
+@contextlib.asynccontextmanager
+async def _b2_gate(tmp_path: Path) -> AsyncIterator[tuple[UsageGate, CostStore]]:
+    """A real gate in the B2 state: every account but the reserve capped, inside its protected window."""
+    gate = reserve_gate(tmp_path, clock=ReserveClock(PROTECTED))
+    cap_all_but_reserve(gate)
+    store = CostStore(tmp_path / 'runs.db')
+    await store.open()
+    gate.attach_cost_store(store)
+    try:
+        yield gate, store
+    finally:
+        await gate.shutdown()
+        await store.close()
+
+
+async def _served(gate: UsageGate, store: CostStore) -> list[dict]:
+    """The details of every ``reserve_served`` row, once the gate's background writes have drained."""
+    await gate.shutdown()
+    rows = await store.account_events_in_window(*_ANY_TIME, event_type='reserve_served')
+    return [json.loads(row['details']) for row in rows]
+
+
+def _succeeded(**fields: object) -> AgentResult:
+    return AgentResult(success=True, output='done', cost_usd=0.25, turns=2, duration_ms=1000, **fields)
+
+
+def _review_checkpoint(gate: UsageGate) -> ReviewCheckpoint:
+    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    config.project_root = Path('/tmp')
+    config.models.deep_reviewer = 'opus'
+    config.max_turns.deep_reviewer = 50
+    config.budgets.deep_reviewer = 10.0
+    config.effort.deep_reviewer = 'max'
+    config.backends.deep_reviewer = 'claude'
+    config.fused_memory.project_id = PROJECT
+    config.escalation.host = 'localhost'
+    config.escalation.port = 9999
+    stamp_stock_routing_config(config)
+    mcp = MagicMock()
+    mcp.mcp_config_json.return_value = {'mcpServers': {}}
+    return ReviewCheckpoint(config, mcp=mcp, usage_gate=gate)
+
+
+def _rotation_harness(tmp_path: Path, gate: UsageGate) -> Harness:
+    h = Harness.__new__(Harness)
+    _init_harness_state_for_test(h)
+    h.config = OrchestratorConfig(project_root=tmp_path)
+    h._watcher_supervisor_task = None
+    h._watcher_unclean_exits = deque()
+    h.usage_gate = gate
+    h.cost_store = MagicMock(save_invocation=AsyncMock())
+    h._run_id = 'run-10430'
+    h.mcp = MagicMock()
+    h.mcp.mcp_config_json.return_value = {'mcp': 'sentinel'}
+    return h
+
+
+class TestEssentialWorkIsServedByTheReserve:
+    """C8: in the B2 state the review checkpoint, the watcher and a low task's steward still run."""
+
+    @pytest.mark.asyncio
+    async def test_the_review_checkpoint_completes_on_the_reserve(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(
+            'orchestrator.review_checkpoint.run_full_verification',
+            AsyncMock(return_value=VerifyResult(
+                passed=True, summary='OK', test_output='', lint_output='', type_output='',
+            )),
+        )
+        monkeypatch.setattr(
+            'orchestrator.review_checkpoint.ReviewCheckpoint._save_report', lambda *a, **kw: None,
+        )
+        async with _b2_gate(tmp_path) as (gate, store):
+            checkpoint = _review_checkpoint(gate)
+            with patch(
+                'orchestrator.review_checkpoint.invoke_agent',
+                new=AsyncMock(return_value=_succeeded(
+                    structured_output={'findings': [], 'summary': 'all good'},
+                )),
+            ):
+                report = await checkpoint.run_focused()
+            waiting = gate.reserve_waiters
+            served = await _served(gate, store)
+
+        assert report.outcome is not ReviewOutcome.SKIPPED_CAPPED
+        assert waiting == 0
+        assert [(row['kind'], row['role']) for row in served] == [('essential', 'deep_reviewer')]
+
+    @pytest.mark.asyncio
+    async def test_the_watcher_rotation_runs_on_the_reserve(self, tmp_path: Path) -> None:
+        async with _b2_gate(tmp_path) as (gate, store):
+            h = _rotation_harness(tmp_path, gate)
+            with patch('orchestrator.harness.invoke_agent', new=AsyncMock(return_value=_succeeded())):
+                result = await h._run_watcher_rotation()
+            served = await _served(gate, store)
+
+        assert (result.success, result.account_name) == (True, RESERVE_ACCOUNT)
+        assert [(row['kind'], row['role']) for row in served] == [
+            ('essential', 'escalation-watcher-auto'),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_low_tasks_steward_session_runs_on_the_reserve(
+        self, tmp_path: Path, make_steward,
+    ) -> None:
+        async with _b2_gate(tmp_path) as (gate, store):
+            steward: TaskSteward = make_steward(task={'id': '42', 'title': 'T', 'priority': 'low'})
+            steward.usage_gate = gate
+            with patch('orchestrator.steward.invoke_agent', new=AsyncMock(return_value=_succeeded())):
+                result = await steward._invoke_with_session(
+                    prompt='handle it', cwd=steward.worktree, mcp_config={},
+                    per_invocation_budget=3.0, escalation=_make_escalation(),
+                )
+            served = await _served(gate, store)
+
+        assert result.account_name == RESERVE_ACCOUNT
+        assert steward.metrics.subprocess_attempts == 1
+        assert [(row['kind'], row['role'], row['task_id']) for row in served] == [
+            ('essential', 'steward', '42'),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_low_tasks_pre_triage_runs_on_the_reserve(
+        self, tmp_path: Path, make_steward,
+    ) -> None:
+        suggestions = [
+            {'description': f'suggestion {i}', 'location': f'f{i}.py', 'reviewer': 'r', 'category': 'style'}
+            for i in range(12)
+        ]
+        escalation = _make_escalation(detail=json.dumps(suggestions), category='review_suggestions')
+        async with _b2_gate(tmp_path) as (gate, store):
+            steward: TaskSteward = make_steward(task={'id': '42', 'title': 'T', 'priority': 'low'})
+            steward.usage_gate = gate
+            with patch('orchestrator.steward.invoke_agent', new=AsyncMock(return_value=_succeeded())):
+                await steward._pre_triage_suggestions(escalation)
+            served = await _served(gate, store)
+
+        assert (steward.metrics.invocations, steward.metrics.subprocess_attempts) == (1, 1)
+        assert [(row['kind'], row['role'], row['task_id']) for row in served] == [
+            ('essential', 'triage', '42'),
+        ]
