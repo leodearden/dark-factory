@@ -7,11 +7,20 @@ with the adjudicator's decision on each, and every adjudicator calibration row.
 Each row is decoded by fused-memory's own ledger decoders, so the listing never
 re-derives a verdict. ``--json`` adds what the adjudicator was shown.
 
-READ-ONLY by default: the ledger is opened through a read-only SQLite URI.
+READ-ONLY by default: the ledger is opened through a read-only SQLite URI, and a
+missing file is refused before any open, so a listing never creates a ledger.
+
+A row is selected by the time of its last state change (the outcome's
+``acted_at``, else its ``created_at``), by default over the last 7 days, or by
+``--run-id``, which matches the run that proposed it or the run that acted on
+it. Calibration rows belong to no project and are always listed in full. Each
+section says whether its producer has ever written for the project, so an
+empty selection and a never-written ledger read differently.
 
 EXIT CODES
   0  the selection holds proposal rows
-  2  it holds none; argparse usage errors also exit 2, with nothing on stdout
+  2  it holds none; usage errors also exit 2, with nothing on stdout
+  3  the ledger could not be read (missing file, no recon_ledger table, sqlite error)
   1  stdout could not be written (shared/src/shared/cli_boundary.py::run_cli)
 
 Design: plans/consolidation-adjudicator-prd.md K6 (the row is a reviewer's whole
@@ -20,7 +29,8 @@ input) and N7.
 Usage
 -----
   python scripts/report_auto_consolidations.py
-  python scripts/report_auto_consolidations.py --json
+  python scripts/report_auto_consolidations.py --since 2026-11-01T00:00:00+00:00 --json
+  python scripts/report_auto_consolidations.py --run-id <recon run id>
 """
 
 from __future__ import annotations
@@ -29,9 +39,11 @@ import argparse
 import asyncio
 import dataclasses
 import json
+import sqlite3
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -57,6 +69,10 @@ from shared.sqlite_readonly import connect_readonly
 
 EXIT_ROWS = 0
 EXIT_NO_ROWS = 2
+EXIT_USAGE = 2
+EXIT_UNREADABLE = 3
+
+DEFAULT_WINDOW = timedelta(days=7)
 
 #: How much of an adjudicator identity (a sha256 hex digest) the text listing shows.
 IDENTITY_PREFIX_CHARS = 12
@@ -69,6 +85,14 @@ _LEDGER_COLUMNS = tuple(field.name for field in dataclasses.fields(ReconLedgerRe
 # --------------------------------------------------------------------------- #
 
 
+class UsageError(Exception):
+    """The arguments ask for something this script cannot do."""
+
+
+class LedgerUnreadable(Exception):
+    """The ledger file is missing, holds no recon_ledger table, or SQLite failed reading it."""
+
+
 @dataclass(frozen=True)
 class LedgerRead:
     proposals: tuple[ReconLedgerRecord, ...]
@@ -77,14 +101,35 @@ class LedgerRead:
 
 def read_ledger(db_path: Path, project_id: str) -> LedgerRead:
     """The project's proposal rows and the service-scope calibration rows, read-only."""
+    try:
+        conn = open_ledger_readonly(db_path)
+        try:
+            return LedgerRead(
+                proposals=_select(conn, project_id, RECORD_KIND_CONSOLIDATION_PROPOSAL),
+                calibrations=_select(conn, SERVICE_SCOPE_PROJECT_ID, RECORD_KIND_ADJUDICATOR_CALIBRATION),
+            )
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise LedgerUnreadable(f'{db_path}: {type(exc).__name__}: {exc}') from exc
+
+
+def open_ledger_readonly(db_path: Path) -> sqlite3.Connection:
+    """A read-only connection to *db_path*, refused before any open unless it holds a recon_ledger table."""
+    if not db_path.is_file():
+        raise LedgerUnreadable(f'{db_path}: no such file; pass --db, or --project-root of a checkout whose ledger exists')
     conn = connect_readonly(db_path)
     try:
-        return LedgerRead(
-            proposals=_select(conn, project_id, RECORD_KIND_CONSOLIDATION_PROPOSAL),
-            calibrations=_select(conn, SERVICE_SCOPE_PROJECT_ID, RECORD_KIND_ADJUDICATOR_CALIBRATION),
-        )
-    finally:
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recon_ledger'",
+        ).fetchone()
+    except BaseException:
         conn.close()
+        raise
+    if table is None:
+        conn.close()
+        raise LedgerUnreadable(f'{db_path}: no recon_ledger table, so this is not a recon ledger')
+    return conn
 
 
 def _select(conn: Any, project_id: str, record_kind: str) -> tuple[ReconLedgerRecord, ...]:
@@ -120,6 +165,8 @@ class ListedRow:
     section: RowSection
     proposal: ConsolidationProposal
     outcome: ProposalOutcome | None
+    #: The row's last state change: its outcome's ``acted_at``, else its ``created_at``.
+    changed_at: datetime
 
     @property
     def ledger_key(self) -> str:
@@ -138,7 +185,16 @@ def decode_row(record: ReconLedgerRecord) -> ListedRow:
         section=_section_of(ProposalState(record.state), outcome),
         proposal=from_ledger_record(record),
         outcome=outcome,
+        changed_at=_aware_timestamp(record.created_at if outcome is None else outcome.acted_at),
     )
+
+
+def _aware_timestamp(text: str) -> datetime:
+    """*text* as a timezone-aware datetime; ``ValueError`` for anything else."""
+    stamp = datetime.fromisoformat(text)
+    if stamp.utcoffset() is None:
+        raise ValueError(f'timestamp {text!r} has no UTC offset')
+    return stamp
 
 
 def _section_of(state: ProposalState, outcome: ProposalOutcome | None) -> RowSection:
@@ -150,18 +206,86 @@ def _section_of(state: ProposalState, outcome: ProposalOutcome | None) -> RowSec
 
 
 # --------------------------------------------------------------------------- #
+# Selection
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class Window:
+    since: datetime
+    until: datetime
+
+    def holds(self, row: ListedRow) -> bool:
+        return self.since <= row.changed_at <= self.until
+
+    def to_payload(self) -> dict[str, str]:
+        return {'since': self.since.isoformat(), 'until': self.until.isoformat()}
+
+
+@dataclass(frozen=True)
+class RunSelection:
+    run_id: str
+
+    def holds(self, row: ListedRow) -> bool:
+        acted_run_id = None if row.outcome is None else row.outcome.acted_run_id
+        return self.run_id in (row.record.run_id, acted_run_id)
+
+    def to_payload(self) -> dict[str, str]:
+        return {'run_id': self.run_id}
+
+
+Selection = Window | RunSelection
+
+
+def parse_selection(args: argparse.Namespace, *, now: datetime) -> Selection:
+    if args.run_id is not None:
+        if args.since is not None or args.until is not None:
+            raise UsageError('--run-id selects rows by run, so it cannot be combined with --since or --until')
+        return RunSelection(args.run_id)
+    until = now if args.until is None else args.until
+    since = until - DEFAULT_WINDOW if args.since is None else args.since
+    if since > until:
+        raise UsageError(f'--since {since.isoformat()} is after --until {until.isoformat()}')
+    return Window(since=since, until=until)
+
+
+class ProducerState(StrEnum):
+    """Whether a section's producer has ever written a row of its kind for the project."""
+
+    NO_PRODUCER = 'no_producer'
+    WRITTEN = 'written'
+
+    @classmethod
+    def of(cls, rows: Sequence[object]) -> ProducerState:
+        return cls.WRITTEN if rows else cls.NO_PRODUCER
+
+
+# --------------------------------------------------------------------------- #
 # The report
 # --------------------------------------------------------------------------- #
 
 
 def build_report(
-    *, ledger: Path, project_id: str, rows: Sequence[ListedRow], calibrations: Iterable[CalibrationRecord],
+    *,
+    ledger: Path,
+    project_id: str,
+    selection: Selection,
+    rows: Sequence[ListedRow],
+    calibrations: Sequence[CalibrationRecord],
 ) -> dict[str, Any]:
+    """The listing as JSON-ready data: the *selection* of *rows*, and every calibration."""
     return {
         'ledger': str(ledger),
         'project_id': project_id,
-        'proposals': {'rows': [_row_payload(row) for row in rows]},
-        'calibrations': {'records': [_calibration_payload(record) for record in calibrations]},
+        'selection': selection.to_payload(),
+        'proposals': {
+            'producer_state': ProducerState.of(rows).value,
+            'rows': [_row_payload(row) for row in rows if selection.holds(row)],
+        },
+        'calibrations': {
+            'producer_state': ProducerState.of(calibrations).value,
+            'records': [_calibration_payload(record) for record in calibrations],
+        },
     }
 
 
@@ -206,18 +330,41 @@ def or_dash(value: object) -> str:
     return text or '-'
 
 
+_NO_PRODUCER_TEXT = 'no producer has written here'
+
+
 def render_text(report: Mapping[str, Any]) -> str:
-    lines = [f'recon ledger: {report["ledger"]}', f'project: {report["project_id"]}', '']
-    rows = report['proposals']['rows']
-    lines.append(f'== proposals ({len(rows)}) ==')
+    selection = report['selection']
+    selected = (
+        f'run {selection["run_id"]}' if 'run_id' in selection
+        else f'{selection["since"]} .. {selection["until"]}'
+    )
+    lines = [
+        f'recon ledger: {report["ledger"]}',
+        f'project: {report["project_id"]}',
+        f'selection: {selected}',
+        '',
+    ]
+    proposals = report['proposals']
+    rows = proposals['rows']
+    if proposals['producer_state'] == ProducerState.NO_PRODUCER:
+        lines.append(f'== proposals: {_NO_PRODUCER_TEXT} ==')
+    elif not rows:
+        lines.append(f'== proposals: nothing happened for the selection {selected} ==')
+    else:
+        lines.append(f'== proposals ({len(rows)}) ==')
     for section in _SECTION_ORDER:
         grouped = [row for row in rows if row['section'] == section.value]
         if grouped:
             lines.append(f'-- {section.value} ({len(grouped)}) --')
             for row in grouped:
                 lines.extend(_row_lines(row))
-    records = report['calibrations']['records']
-    lines.extend(['', f'== calibrations ({len(records)}) =='])
+    calibrations = report['calibrations']
+    records = calibrations['records']
+    if calibrations['producer_state'] == ProducerState.NO_PRODUCER:
+        lines.extend(['', f'== calibrations: {_NO_PRODUCER_TEXT} =='])
+    else:
+        lines.extend(['', f'== calibrations ({len(records)}) =='])
     lines.extend(_calibration_line(record) for record in records)
     return '\n'.join(lines)
 
@@ -295,31 +442,56 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--project-id', default=None, help='the project whose rows to list (default: the project root\'s id)',
     )
-    parser.add_argument('--since', default=None, help='ISO-8601 timestamp with an offset')
-    parser.add_argument('--until', default=None, help='ISO-8601 timestamp with an offset')
+    parser.add_argument(
+        '--since', type=_timestamp_arg, default=None,
+        help='list rows that changed at or after this ISO-8601 time with an offset (default: 7 days before --until)',
+    )
+    parser.add_argument(
+        '--until', type=_timestamp_arg, default=None,
+        help='list rows that changed at or before this ISO-8601 time with an offset (default: now)',
+    )
     parser.add_argument('--run-id', default=None, help='list the rows one recon run proposed or acted on')
     parser.add_argument('--json', action='store_true', dest='as_json', help='emit the report as JSON')
     return parser
+
+
+def _timestamp_arg(text: str) -> datetime:
+    try:
+        return _aware_timestamp(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'{exc}; give an ISO-8601 time with an offset, e.g. +00:00') from exc
 
 
 def _project_root(args: argparse.Namespace) -> Path:
     return Path(args.project_root) if args.project_root is not None else default_project_root()
 
 
+def _error(code: int, message: object) -> int:
+    print(f'error: {message}', file=sys.stderr)
+    return code
+
+
 async def run(args: argparse.Namespace) -> int:
+    try:
+        selection = parse_selection(args, now=datetime.now(UTC))
+    except UsageError as exc:
+        return _error(EXIT_USAGE, exc)
     root = _project_root(args)
     db_path = Path(args.db) if args.db is not None else reconciliation_ledger_db(root)
     project_id = args.project_id if args.project_id is not None else project_id_for_root(root)
-    read = read_ledger(db_path, project_id)
-    rows = [decode_row(record) for record in read.proposals]
+    try:
+        read = read_ledger(db_path, project_id)
+    except LedgerUnreadable as exc:
+        return _error(EXIT_UNREADABLE, exc)
     report = build_report(
         ledger=db_path,
         project_id=project_id,
-        rows=rows,
+        selection=selection,
+        rows=[decode_row(record) for record in read.proposals],
         calibrations=[CalibrationRecord.from_ledger_record(record) for record in read.calibrations],
     )
     print(json.dumps(report, indent=2) if args.as_json else render_text(report))
-    return EXIT_ROWS if rows else EXIT_NO_ROWS
+    return EXIT_ROWS if report['proposals']['rows'] else EXIT_NO_ROWS
 
 
 def main(argv: list[str] | None = None) -> int:
