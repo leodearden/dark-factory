@@ -19,12 +19,17 @@ import pytest
 from _briefing_helpers import (
     _edge,
     _entity_envelope,
-    _found_task,
     _mcp_search_envelope,
     _node,
     _result,
-    _task_facts,
     memory_transport,
+)
+from _task_facts_helpers import (
+    LIVE_HEADER,
+    LIVE_LABEL,
+    LIVE_UNAVAILABLE,
+    found_task,
+    task_facts_field,
 )
 from shared.briefing_queries import BriefingScope, queries_for
 from shared.project_id import normalize_project_id
@@ -41,12 +46,6 @@ _PLAN = {
 """A dispatch with an id, a title and declared files, so the task-scoped query table fires."""
 
 _SCOPE = BriefingScope.from_plan(_PLAN)
-
-LIVE_HEADER = (
-    '**Live task status** (read from the task store at 15:04Z; '
-    'status words inside the memory text below are history)'
-)
-UNREADABLE = '**Live task status** could not be read from the task store: '
 
 
 def _ref(briefing: BriefingAssembler, task_id: str) -> str:
@@ -72,7 +71,7 @@ async def _context(briefing: BriefingAssembler, transport: AsyncMock) -> str:
 
 def _live_block(context: str) -> list[str]:
     """The lines of the paragraph that opens with the live block's bold label."""
-    start = context.index('**Live task status**')
+    start = context.index(LIVE_LABEL)
     return context[start:].split('\n\n', 1)[0].splitlines()
 
 
@@ -96,18 +95,18 @@ class TestOneLiveBlockPerBriefing:
         assert len(queries_for(_SCOPE)) == 2, 'the dispatch must fire both searches'
         transport = _answering(
             [
-                _search('Task 3609 builds on task 3651.', _task_facts(
-                    _found_task(_ref(briefing, '3609'), status='pending', title='Print live task status'),
-                    _found_task(
+                _search('Task 3609 builds on task 3651.', task_facts_field(
+                    found_task(_ref(briefing, '3609'), status='pending', title='Print live task status'),
+                    found_task(
                         _ref(briefing, '3651'), title='Bind recalled results',
                         finished={'how': 'merged', 'commit': '8ca12d33a1b2c3d4'},
                     ),
                 )),
-                _search('Task 3127 moved retries.', _task_facts(
-                    _found_task(_ref(briefing, '3127'), binding='mentioned', title='Move retries into the caller'),
+                _search('Task 3127 moved retries.', task_facts_field(
+                    found_task(_ref(briefing, '3127'), binding='mentioned', title='Move retries into the caller'),
                 )),
             ],
-            _entity(_task_facts(_found_task(
+            _entity(task_facts_field(found_task(
                 _ref(briefing, '4725'), title='Date the graph edges',
                 finished={'how': 'found_on_main', 'commit': None},
             ))),
@@ -115,7 +114,7 @@ class TestOneLiveBlockPerBriefing:
 
         context = await _context(briefing, transport)
 
-        assert context.count('**Live task status**') == 1
+        assert context.count(LIVE_LABEL) == 1
         caveat = MEMORY_CONTEXT_CAVEAT.format(project_id=briefing.project_id)
         assert context.index(caveat) < context.index(LIVE_HEADER) < context.index('\n## ')
         assert _live_block(context) == [
@@ -136,8 +135,8 @@ class TestOneLiveBlockPerBriefing:
 
         context = await _context(briefing, transport)
 
-        line = f'{UNREADABLE}no task store configured'
-        assert context.count('**Live task status**') == 1
+        line = f'{LIVE_UNAVAILABLE}no task store configured'
+        assert context.count(LIVE_LABEL) == 1
         assert _live_block(context) == [line]
         assert context.index(line) < context.index('\n## ')
 
@@ -147,7 +146,7 @@ class TestTheFieldIsAdditive:
     async def test_a_malformed_field_is_named_in_the_block_and_warned(
         self, briefing: BriefingAssembler, caplog: pytest.LogCaptureFixture,
     ):
-        malformed = {**_task_facts(), 'tasks': 'oops'}
+        malformed = {**task_facts_field(), 'tasks': 'oops'}
         transport = _answering(
             [_search('A recalled fact.', malformed), _search('Another fact.', None)],
             _entity(None),
@@ -157,7 +156,7 @@ class TestTheFieldIsAdditive:
             context = await _context(briefing, transport)
 
         (line,) = _live_block(context)
-        assert line.startswith(f"{UNREADABLE}the memory reply's task_facts field is malformed: ")
+        assert line.startswith(f"{LIVE_UNAVAILABLE}the memory reply's task_facts field is malformed: ")
         assert "'oops'" in line
         assert any(
             record.levelno == logging.WARNING and 'task_facts' in record.getMessage()
@@ -172,4 +171,4 @@ class TestTheFieldIsAdditive:
         context = await _context(briefing, transport)
 
         assert 'A recalled fact.' in context
-        assert 'Live task status' not in context
+        assert LIVE_LABEL not in context

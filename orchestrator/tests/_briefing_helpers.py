@@ -77,42 +77,6 @@ def _tool_text_envelope(payload: dict, task_facts: dict | None) -> dict:
     return {'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
 
 
-TASK_FACTS_READ_AT = '2026-11-13T15:04:05+00:00'
-
-
-def _task_facts(*tasks: dict, ambiguous: tuple[str, ...] = ()) -> dict:
-    """A reply's C3 ``task_facts`` field, as
-    ``fused-memory/src/fused_memory/server/task_facts_reply.py::task_facts_field`` serialises it."""
-    return {
-        'read_at': TASK_FACTS_READ_AT,
-        'tasks': list(tasks),
-        'ambiguous': list(ambiguous),
-        'omitted_tasks': 0,
-        'results_not_scanned': 0,
-    }
-
-
-def _found_task(
-    ref: str,
-    *,
-    binding: str = 'structural',
-    status: str = 'done',
-    title: str | None = 'T',
-    finished: dict | None = None,
-) -> dict:
-    """One found task of a ``task_facts`` field: *ref* is ``'project:id'``."""
-    return {
-        'ref': ref,
-        'binding': binding,
-        'result_ids': ['1'],
-        'lookup': 'found',
-        'status': status,
-        'title': title,
-        'waits_on': [],
-        'finished': finished,
-    }
-
-
 CONTESTING_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_contesting_child'
 SUPERSEDED_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_superseded_child'
 AMENDMENT_BODY_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_amendment_bodies'

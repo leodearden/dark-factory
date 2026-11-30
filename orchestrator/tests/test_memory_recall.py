@@ -24,15 +24,14 @@ from _briefing_helpers import (
     SUPERSEDED_CHILD_FIXTURES,
     WORST_CASE_AMENDMENT_LIST_CHARS,
     _edge,
-    _found_task,
     _grouped_block,
     _grouped_parent,
     _node,
     _result,
-    _task_facts,
     amendment_list_chars,
     recorded_search_text,
 )
+from _task_facts_helpers import LIVE_HEADER, LIVE_LABEL, found_task, task_facts_field
 from shared.elision import elision_marker
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
 
@@ -160,7 +159,7 @@ class TestParseSearchReply:
         assert parse_search_reply(text) == UnparsedReply(text)
 
     def test_a_task_facts_field_is_parsed_into_the_reply(self):
-        field = _task_facts(_found_task('dark_factory:3651'))
+        field = task_facts_field(found_task('dark_factory:3651'))
 
         reply = parse_search_reply(json.dumps({'results': [], 'task_facts': field}))
 
@@ -1317,14 +1316,10 @@ class TestRenderContextBlock:
         )
 
 
-_LIVE_FIELD = parse_task_facts(_task_facts(
-    _found_task('dark_factory:3651', title='Short title'),
-    _found_task('dark_factory:3127', binding='mentioned'),
+_LIVE_FIELD = parse_task_facts(task_facts_field(
+    found_task('dark_factory:3651', title='Short title'),
+    found_task('dark_factory:3127', binding='mentioned', title='T'),
 ))
-_LIVE_HEADER = (
-    '**Live task status** (read from the task store at 15:04Z; '
-    'status words inside the memory text below are history)'
-)
 _LIVE_DONE = '- done: 3651 "Short title"'
 _LIVE_MENTIONED = '- mentioned in the text only, check the title: 3127 "T" (done)'
 
@@ -1338,7 +1333,7 @@ class TestRenderContextBlockLiveTaskStatus:
         assert render_context_block(tally, PROJECT) == (
             '# Context\n\n'
             + MEMORY_CONTEXT_CAVEAT.format(project_id=PROJECT)
-            + f'\n\n{_LIVE_HEADER}\n{_LIVE_DONE}\n{_LIVE_MENTIONED}'
+            + f'\n\n{LIVE_HEADER}\n{_LIVE_DONE}\n{_LIVE_MENTIONED}'
             + '\n\n'
             + _SECTION
         )
@@ -1352,7 +1347,7 @@ class TestRenderContextBlockLiveTaskStatus:
             '# Context\n\n'
             + MEMORY_CONTEXT_CAVEAT.format(project_id=PROJECT)
             + f'\n\n_In total, {tally.drop_note}._'
-            + f'\n\n{_LIVE_HEADER}\n{_LIVE_DONE}\n{_LIVE_MENTIONED}'
+            + f'\n\n{LIVE_HEADER}\n{_LIVE_DONE}\n{_LIVE_MENTIONED}'
             + '\n\n'
             + _SECTION
         )
@@ -1362,7 +1357,7 @@ class TestRenderContextBlockLiveTaskStatus:
 
         rendered = render_context_block(tally, PROJECT, own_task_id='3651')
 
-        assert f'{_LIVE_HEADER}\n{_LIVE_MENTIONED}\n\n{_SECTION}' in rendered
+        assert f'{LIVE_HEADER}\n{_LIVE_MENTIONED}\n\n{_SECTION}' in rendered
         assert '3651' not in rendered
 
     def test_the_fields_of_every_reply_combine_into_one_block(self):
@@ -1374,9 +1369,9 @@ class TestRenderContextBlockLiveTaskStatus:
 
         rendered = render_context_block(tally, PROJECT)
 
-        assert rendered.count('**Live task status**') == 1
+        assert rendered.count(LIVE_LABEL) == 1
         assert (
-            f'{_LIVE_HEADER}\n{_LIVE_DONE}\n{_LIVE_MENTIONED}\n'
+            f'{LIVE_HEADER}\n{_LIVE_DONE}\n{_LIVE_MENTIONED}\n'
             '- could not be read for part of the recalled memory: no task store configured\n\n'
         ) in rendered
 
@@ -1391,4 +1386,4 @@ class TestRenderContextBlockLiveTaskStatus:
         assert render_context_block(with_facts, PROJECT) == render_context_block(
             RecallTally(searches=searches), PROJECT,
         )
-        assert 'Live task status' not in render_context_block(with_facts, PROJECT)
+        assert LIVE_LABEL not in render_context_block(with_facts, PROJECT)
