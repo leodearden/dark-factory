@@ -2866,9 +2866,9 @@ class Harness:
 
         # Wire cost store into usage gate for cap/failover/resume events
         if self.usage_gate and self.cost_store:
-            self.usage_gate._cost_store = self.cost_store
             self.usage_gate._project_id = self.config.fused_memory.project_id
             self.usage_gate._run_id = run_id
+            self.usage_gate.attach_cost_store(self.cost_store)
 
         # Wire cost store into review checkpoint for review invocation costs
         if self.review_checkpoint and self.cost_store:
