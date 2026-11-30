@@ -191,6 +191,7 @@ class TestCheckRun:
             'arrived_at': '2026-10-12T00:00:00+00:00', 'granted_at': '2026-10-12T00:00:01+00:00',
             'waited_secs': 1.0, 'depth_at_arrival': 0, 'slot_held': True,
             'flock_wait_secs': 0.5, 'held_secs': 2.5, 'rc': 0, 'timed_out': False,
+            'tier': None, 'base_tier': None, 'age_secs': None, 'age_from': None,
         }
 
 

@@ -88,6 +88,7 @@ from orchestrator.verify_admission_gate import (
     AdmissionPolicy,
     AdmissionRequest,
     gate_for,
+    report_pick,
 )
 from orchestrator.verify_admission_record import (
     AdmissionLeg,
@@ -7752,6 +7753,7 @@ async def _admission_slot(
     gate = gate_for(Path(config.verify_admission_slots_dir))
     async with gate.admit(request, lambda: admission_policy(config)) as grant:
         _mark_plan_granted(grant.request)
+        report_pick(grant)
         async with _flock_slot(role, config) as held:
             yield replace(grant, slot_held=held)
 
