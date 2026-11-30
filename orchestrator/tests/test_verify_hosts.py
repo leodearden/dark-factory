@@ -18,8 +18,9 @@ from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 
 from orchestrator import verify_hosts
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
+from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import admission_policy
-from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy
+from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, AdmissionPriority
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import RemoteRunner, RunnerUnavailable
 
@@ -140,6 +141,15 @@ class TestPolicy:
 
         assert _pool().policy('laptop', config) == admission_policy(config)
 
+    def test_an_admitted_host_carries_the_order_and_priority_age(self, tmp_path):
+        config = _config(
+            tmp_path, verify_admission_order='priority', verify_admission_priority_age_secs=1800.0,
+        )
+
+        policy = _pool().policy('laptop', config)
+
+        assert (policy.order, policy.priority_age_secs) == ('priority', 1800.0)
+
     def test_a_benched_host_reads_zero_slots(self, tmp_path):
         config = _config(tmp_path, verify_admission_task_slots=2)
         quarantine: set[str] = set()
@@ -150,6 +160,7 @@ class TestPolicy:
         policy = pool.policy('laptop', config)
         assert policy == AdmissionPolicy(
             slots=0, order='arrival', promote_after_secs=policy.promote_after_secs,
+            priority_age_secs=config.verify_admission_priority_age_secs,
         )
         assert policy.promote_after_secs == admission_policy(config).promote_after_secs
 
@@ -226,6 +237,34 @@ class TestReadmission:
         release.set()
         async with asyncio.timeout(5):
             await asyncio.gather(*waiters)
+
+    async def test_a_host_gate_under_priority_grants_the_higher_tier_first(self, tmp_path):
+        config = _config(tmp_path, verify_admission_order='priority')
+        quarantine = {'laptop'}
+        pool = _pool(quarantine=quarantine)
+        gate = pool.gate('laptop')
+        tiers = {'low': TaskPriority(tier='low'), 'high': TaskPriority(tier='high')}
+        wiring = AdmissionPriority(lookup=tiers.__getitem__, note_pick=lambda _priority: None)
+        granted: list[str | None] = []
+
+        async def wait_turn(task_id: str) -> None:
+            plan = AdmissionPlan.begin(role='task', task_id=task_id, priority=wiring)
+            async with gate.admit(
+                plan.request(module=None, scope_kind=None), lambda: pool.policy('laptop', config),
+            ):
+                granted.append(task_id)
+
+        waiters = [asyncio.create_task(wait_turn('low'))]
+        await _until(lambda: gate.snapshot().depth == 1)
+        waiters.append(asyncio.create_task(wait_turn('high')))
+        await _until(lambda: gate.snapshot().depth == 2)
+
+        quarantine.discard('laptop')
+        pool.note_readmitted('laptop', config)
+        async with asyncio.timeout(5):
+            await asyncio.gather(*waiters)
+
+        assert granted == ['high', 'low']
 
     async def test_readmission_while_still_benched_grants_nothing(self, tmp_path):
         config = _config(tmp_path)
