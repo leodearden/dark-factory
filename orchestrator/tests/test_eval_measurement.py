@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import build_usage_gate
+from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.config_models import AccountConfig
 from shared.invocation_outcome import (
@@ -25,6 +26,7 @@ from shared.invocation_outcome import (
     CliLocalError,
     classify_invocation,
 )
+from shared.testing import make_gate_mock
 
 from orchestrator.evals.measurement import (
     MeasurementStage,
@@ -502,3 +504,17 @@ class TestMeasuredCall:
         assert len(calls) == 2
         assert calls[1]['oauth_token'] == 'tok-b'
         assert calls[1]['prompt'] == 'P'
+
+    async def test_a_gated_call_declares_background_work_named_for_its_stage(self):
+        gate = make_gate_mock()
+        invoke, calls = _recording_invoke(_answer('{"x": 3}'))
+
+        await measured_call(
+            invoke, json_answer, stage=MeasurementStage.JUDGE, backend='claude',
+            usage_gate=gate, prompt='P',
+        )
+
+        declared = resolve_work_class(gate.invoke_slot.call_args.kwargs['work_class'])
+        assert declared.kind is WorkKind.BACKGROUND
+        assert declared.role == 'eval_judge'
+        assert 'work_class' not in calls[0]
