@@ -16,8 +16,15 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from _link_heal_calibrations import record_calibration
+from _link_heal_forecasts import (
+    BACKLOG_FORECAST,
+    MISFILE_SHARE_FORECAST,
+    link_id,
+    seed_in_window,
+)
 from _link_heal_harness import (
     ALL_LINK_HEAL_PREFIXES,
+    DEFAULT_LIMITS,
     DF,
     FAKE_ADJUDICATOR_MODEL,
     FAKE_PROMPT_SHA256,
@@ -81,15 +88,6 @@ THETA_KEYS = (
     'would_escape_non_backlog_7d', 'adjudication_failure_rate_7d', 'actions_planned_7d',
     'skipped_cap_7d',
 )
-LIMITS = RunLimits(
-    max_actions_per_run=25, backlog_multiplier=5, write_failure_streak=3,
-    misfile_share_ceiling=0.25, corrects_share_ceiling=0.60,
-)
-
-
-def _id(prefix: str, n: int) -> str:
-    return f'{prefix}-0000-4000-8000-{n:012d}'
-
 
 def _run(n: int, **counts) -> LedgerRun:
     return LedgerRun(run_id=f'{n:032x}', counts=RunCounts(**counts))
@@ -535,7 +533,7 @@ def ledger(tmp_path: Path):
 def _seed_sightings(harness: LinkHealHarness, count: int, *, project: str = DF, first: int = 0):
     for n in range(first, first + count):
         harness.seed_link(
-            kind=SIGHTING_KIND, child=_id('aaaaaaaa', n), parent=_id('bbbbbbbb', n),
+            kind=SIGHTING_KIND, child=link_id('aaaaaaaa', n), parent=link_id('bbbbbbbb', n),
             project=project, child_text=f'sighting {n}', parent_text=f'the parent of {n}',
         )
 
@@ -549,7 +547,7 @@ class TestTheCorpusCountsExaminedLinksPerProject:
         _seed_sightings(harness, 2, project=REIFY, first=10)
         plan = await run_adjudicator_plan(
             adjudicate=FakeAdjudicator(lambda _text: Verdict.SAME),
-            store=harness.store(), census=harness.mem0, ledger=ledger, limits=LIMITS,
+            store=harness.store(), census=harness.mem0, ledger=ledger, limits=DEFAULT_LIMITS,
             projects=PROJECTS, plan_path_for=lambda _run_id: tmp_path / 'p.json',
             source=RunSource.SWEEP,
         )
@@ -562,23 +560,12 @@ class TestTheCorpusCountsExaminedLinksPerProject:
         assert series.corpus.counts == {DF: 3, REIFY: 2}
 
 
-INSIDE = (NOW - timedelta(hours=12)).isoformat()
-
-
 def _sweep_settings(*, writes: bool = False, max_adjudications: int = 200) -> SweepSettings:
     return SweepSettings(
         projects=(DF,), writes=writes, dry_run=False,
         actions=frozenset({HealAction.DETACH, HealAction.RELABEL}), window_hours=24,
         max_adjudications=max_adjudications,
     )
-
-
-def _seed_in_window(harness: LinkHealHarness, texts: list[str]) -> None:
-    for n, text in enumerate(texts):
-        harness.seed_link(
-            kind=SIGHTING_KIND, child=_id('cccccccc', n), parent=_id('dddddddd', n),
-            child_text=text, parent_text=f'the parent of {text}', meta={'created_at': INSIDE},
-        )
 
 
 async def _sweep(
@@ -589,7 +576,7 @@ async def _sweep(
     *,
     settings: SweepSettings | None = None,
     filer: RecordingFiler | None = None,
-    limits: RunLimits = LIMITS,
+    limits: RunLimits = DEFAULT_LIMITS,
     now: datetime = NOW,
     metrics_root: Path | None = None,
 ) -> SweepReport:
@@ -621,7 +608,9 @@ class TestAReportModeSweepLeavesItsSeriesAndTheSummary:
     async def test_one_non_writing_run_leaves_a_series_and_a_summary_theta_can_read(
         self, harness, ledger, tmp_path,
     ):
-        _seed_in_window(harness, ['an extending sighting', 'another extending sighting'])
+        seed_in_window(
+            harness, ['an extending sighting', 'another extending sighting'], swept_at=NOW,
+        )
         filer = RecordingFiler()
 
         report = await _sweep(
@@ -646,16 +635,12 @@ class TestAReportModeSweepLeavesItsSeriesAndTheSummary:
     async def test_a_backlog_the_plan_forecasts_is_counted_and_never_filed(
         self, harness, ledger, tmp_path,
     ):
-        _seed_in_window(harness, [f'an extending sighting {n}' for n in range(3)])
+        seed_in_window(harness, BACKLOG_FORECAST.texts, swept_at=NOW)
         filer = RecordingFiler()
-        limits = RunLimits(
-            max_actions_per_run=1, backlog_multiplier=1, write_failure_streak=3,
-            misfile_share_ceiling=0.25, corrects_share_ceiling=0.60,
-        )
 
         report = await _sweep(
-            harness, ledger, tmp_path, FakeAdjudicator(lambda _text: Verdict.EXTENDS),
-            filer=filer, limits=limits,
+            harness, ledger, tmp_path, BACKLOG_FORECAST.adjudicator(),
+            filer=filer, limits=BACKLOG_FORECAST.limits,
         )
 
         assert BACKLOG_ANCHOR in report.view.plan.counts.would_escape
@@ -669,18 +654,12 @@ class TestAReportModeSweepLeavesItsSeriesAndTheSummary:
     async def test_a_misfile_share_the_plan_forecasts_is_counted_and_writes_nothing(
         self, harness, ledger, tmp_path,
     ):
-        _seed_in_window(
-            harness,
-            [f'misfiled sighting {n}' if n < 8 else f'belonging sighting {n}' for n in range(20)],
-        )
+        seed_in_window(harness, MISFILE_SHARE_FORECAST.texts, swept_at=NOW)
         filer = RecordingFiler()
 
         report = await _sweep(
-            harness, ledger, tmp_path,
-            FakeAdjudicator(
-                lambda text: Verdict.RELATED if text.startswith('misfiled') else Verdict.SAME,
-            ),
-            filer=filer,
+            harness, ledger, tmp_path, MISFILE_SHARE_FORECAST.adjudicator(),
+            filer=filer, limits=MISFILE_SHARE_FORECAST.limits,
         )
 
         assert MISFILE_SHARE_ANCHOR in report.view.plan.counts.would_escape
@@ -694,7 +673,7 @@ class TestAReportModeSweepLeavesItsSeriesAndTheSummary:
 class TestTheAdjudicationFiguresReachTheSummary:
     @pytest.mark.asyncio
     async def test_the_failure_rate_is_over_the_pairs_asked(self, harness, ledger, tmp_path):
-        _seed_in_window(harness, [f'a sighting {n}' for n in range(4)])
+        seed_in_window(harness, [f'a sighting {n}' for n in range(4)], swept_at=NOW)
         answers = iter([AdjudicationFailure.PARSE_FAILURE])
 
         await _sweep(
@@ -707,7 +686,7 @@ class TestTheAdjudicationFiguresReachTheSummary:
 
     @pytest.mark.asyncio
     async def test_the_cap_is_counted(self, harness, ledger, tmp_path):
-        _seed_in_window(harness, [f'a sighting {n}' for n in range(5)])
+        seed_in_window(harness, [f'a sighting {n}' for n in range(5)], swept_at=NOW)
 
         await _sweep(
             harness, ledger, tmp_path, FakeAdjudicator(lambda _text: Verdict.SAME),
@@ -722,7 +701,7 @@ class TestTheAdjudicationFiguresReachTheSummary:
 class TestWritingRunsAndNights:
     @pytest.mark.asyncio
     async def test_a_writing_sweep_counts_as_a_writing_run(self, harness, ledger, tmp_path):
-        _seed_in_window(harness, ['an extending sighting'])
+        seed_in_window(harness, ['an extending sighting'], swept_at=NOW)
         record_calibration(ledger)
 
         report = await _sweep(
@@ -735,7 +714,7 @@ class TestWritingRunsAndNights:
 
     @pytest.mark.asyncio
     async def test_two_nights_are_two_runs(self, harness, ledger, tmp_path):
-        _seed_in_window(harness, ['a sighting'])
+        seed_in_window(harness, ['a sighting'], swept_at=NOW)
         same = FakeAdjudicator(lambda _text: Verdict.SAME)
 
         await _sweep(harness, ledger, tmp_path, same)

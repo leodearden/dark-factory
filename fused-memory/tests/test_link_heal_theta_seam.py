@@ -5,9 +5,10 @@ Report-mode sweeps over the in-process server in ``_link_heal_harness`` write
 then runs over it with θ's own summary bounds, so a key θ requires that the
 producer stops writing fails here, and so does a summary no run has replaced
 since it expired. A burst of hand runs on one afternoon does not meet θ's run
-bound while six nights do, and a forecast backlog does not fail θ's escape bound
-while a forecast misfile share does. The predicate is reached through the
-repository, which is why this module is apart from ``test_link_heal_metrics``.
+bound while six nights do, even six that each forecast the backlog, and a forecast
+backlog does not fail θ's escape bound while a forecast misfile share does. The
+predicate is reached through the repository, which is why this module is apart
+from ``test_link_heal_metrics``.
 """
 
 from __future__ import annotations
@@ -20,8 +21,10 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _link_heal_forecasts import BACKLOG_FORECAST, MISFILE_SHARE_FORECAST, seed_in_window
 from _link_heal_harness import (
     ALL_LINK_HEAL_PREFIXES,
+    DEFAULT_LIMITS,
     DF,
     FakeAdjudicator,
     RecordingFiler,
@@ -38,7 +41,6 @@ from fused_memory.maintenance.link_heal_metrics import (
     summary_path,
 )
 from fused_memory.maintenance.link_heal_sweep import SweepSettings, run_sweep
-from fused_memory.server.grouped_read import SIGHTING_KIND
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
@@ -53,15 +55,6 @@ THETA_SUMMARY_REQUIRES = (
 )
 RUN_DAYS_BOUND = 's:run_days_7d >= 6'
 NON_BACKLOG_BOUND = 's:would_escape_non_backlog_7d <= 0'
-LIMITS = RunLimits(
-    max_actions_per_run=25, backlog_multiplier=5, write_failure_streak=3,
-    misfile_share_ceiling=0.25, corrects_share_ceiling=0.60,
-)
-#: A run may stage one heal, so three staged heals forecast the backlog.
-ONE_HEAL_LIMITS = RunLimits(
-    max_actions_per_run=1, backlog_multiplier=1, write_failure_streak=3,
-    misfile_share_ceiling=0.25, corrects_share_ceiling=0.60,
-)
 
 
 @pytest_asyncio.fixture
@@ -84,20 +77,6 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(microsecond=0)
 
 
-def _id(prefix: str, n: int) -> str:
-    return f'{prefix}-0000-4000-8000-{n:012d}'
-
-
-def _seed_sightings(harness, texts: list[str], *, created_at: datetime) -> None:
-    """One sighting per text, each under its own parent, created at *created_at*."""
-    for n, text in enumerate(texts):
-        harness.seed_link(
-            kind=SIGHTING_KIND, child=_id('cccccccc', n), parent=_id('dddddddd', n),
-            child_text=text, parent_text=f'the parent of {text}',
-            meta={'created_at': created_at.isoformat()},
-        )
-
-
 async def _report_mode_sweep(
     harness,
     ledger,
@@ -105,7 +84,7 @@ async def _report_mode_sweep(
     now: datetime,
     *,
     adjudicate: FakeAdjudicator | None = None,
-    limits: RunLimits = LIMITS,
+    limits: RunLimits = DEFAULT_LIMITS,
     dry_run: bool = False,
 ) -> Path:
     """Sweep, at *now* and without writes, what is seeded; the summary it leaves."""
@@ -130,8 +109,8 @@ async def _report_mode_sweep(
 
 
 async def _one_sighting_sweep(harness, ledger, tmp_path: Path, now: datetime) -> Path:
-    """Sweep, at *now*, one sighting created half a day before it."""
-    _seed_sightings(harness, ['a sighting'], created_at=now - timedelta(hours=12))
+    """Sweep, at *now*, one sighting inside its window."""
+    seed_in_window(harness, ['a sighting'], swept_at=now)
     return await _report_mode_sweep(harness, ledger, tmp_path, now)
 
 
@@ -191,7 +170,7 @@ class TestThetasRunBoundCountsDays:
         self, harness, ledger, tmp_path,
     ):
         now = _now()
-        _seed_sightings(harness, ['a sighting'], created_at=now - timedelta(hours=12))
+        seed_in_window(harness, ['a sighting'], swept_at=now)
         for minutes_before in (25, 20, 15, 10, 5, 0):
             summary = await _report_mode_sweep(
                 harness, ledger, tmp_path, now - timedelta(minutes=minutes_before), dry_run=True,
@@ -203,19 +182,24 @@ class TestThetasRunBoundCountsDays:
         assert RUN_DAYS_BOUND in _failing(verdict)
 
     @pytest.mark.asyncio
-    async def test_a_run_on_each_of_six_days_meets_every_summary_bound(
+    async def test_a_run_on_each_of_six_days_each_forecasting_the_backlog_meets_every_summary_bound(
         self, harness, ledger, tmp_path,
     ):
         now = _now()
-        _seed_sightings(harness, ['a sighting'], created_at=now - timedelta(hours=12))
-        for days_before in range(5, -1, -1):
+        texts = BACKLOG_FORECAST.texts
+        for night, days_before in enumerate(range(5, -1, -1)):
+            swept_at = now - timedelta(days=days_before)
+            seed_in_window(harness, texts, swept_at=swept_at, first=night * len(texts))
             summary = await _report_mode_sweep(
-                harness, ledger, tmp_path, now - timedelta(days=days_before),
+                harness, ledger, tmp_path, swept_at,
+                adjudicate=BACKLOG_FORECAST.adjudicator(), limits=BACKLOG_FORECAST.limits,
             )
 
         verdict = _theta(summary)
 
-        assert json.loads(summary.read_text())['run_days_7d'] == 6
+        written = json.loads(summary.read_text())
+        assert written['run_days_7d'] == 6
+        assert (written['would_escape_7d'], written['would_escape_backlog_7d']) == (6, 6)
         assert _failing(verdict) == []
 
 
@@ -223,14 +207,11 @@ class TestThetasEscapeBoundLeavesOutTheBacklog:
     @pytest.mark.asyncio
     async def test_a_forecast_backlog_alone_meets_it(self, harness, ledger, tmp_path):
         now = _now()
-        _seed_sightings(
-            harness, [f'an extending sighting {n}' for n in range(3)],
-            created_at=now - timedelta(hours=12),
-        )
+        seed_in_window(harness, BACKLOG_FORECAST.texts, swept_at=now)
 
         summary = await _report_mode_sweep(
             harness, ledger, tmp_path, now,
-            adjudicate=FakeAdjudicator(lambda _text: Verdict.EXTENDS), limits=ONE_HEAL_LIMITS,
+            adjudicate=BACKLOG_FORECAST.adjudicator(), limits=BACKLOG_FORECAST.limits,
         )
 
         written = json.loads(summary.read_text())
@@ -242,17 +223,11 @@ class TestThetasEscapeBoundLeavesOutTheBacklog:
     @pytest.mark.asyncio
     async def test_a_forecast_misfile_share_fails_it(self, harness, ledger, tmp_path):
         now = _now()
-        _seed_sightings(
-            harness,
-            [f'misfiled sighting {n}' if n < 8 else f'belonging sighting {n}' for n in range(20)],
-            created_at=now - timedelta(hours=12),
-        )
+        seed_in_window(harness, MISFILE_SHARE_FORECAST.texts, swept_at=now)
 
         summary = await _report_mode_sweep(
             harness, ledger, tmp_path, now,
-            adjudicate=FakeAdjudicator(
-                lambda text: Verdict.RELATED if text.startswith('misfiled') else Verdict.SAME,
-            ),
+            adjudicate=MISFILE_SHARE_FORECAST.adjudicator(), limits=MISFILE_SHARE_FORECAST.limits,
         )
 
         bound = _check(_theta(summary), NON_BACKLOG_BOUND)
