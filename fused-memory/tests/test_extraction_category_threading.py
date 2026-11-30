@@ -22,10 +22,12 @@ from _fm_polling import poll_until
 from _mock_openai_server import mock_openai_server, responses_body
 from _recording_llm_client import (
     DECISIONS_PROMPTS,
+    LUNA_MODEL,
     PLAN_KEY,
     ROUTE_MODEL,
     RecordingLLMClient,
     decisions_routed_to,
+    luna_routed_to,
     scrub_ambient_openai_base_url,
 )
 from graphiti_core.llm_client.client import LLMClient
@@ -170,6 +172,18 @@ class TestMemoryServicePassesTheWritesCategory:
             assert await queued.landed_extraction_category() is category
 
     @pytest.mark.asyncio
+    async def test_a_dual_written_mem0_primary_write_carries_its_category(
+        self, mock_config, tmp_path: Path,
+    ) -> None:
+        async with _queued_service(mock_config, tmp_path) as queued:
+            await queued.svc.add_memory(
+                content='Run uv sync before the first verify in a fresh worktree',
+                category=MemoryCategory.procedural_knowledge.value, project_id='main', dual_write=True,
+            )
+
+            assert await queued.landed_extraction_category() is MemoryCategory.procedural_knowledge
+
+    @pytest.mark.asyncio
     async def test_an_add_episode_write_carries_none(self, mock_config, tmp_path: Path) -> None:
         async with _queued_service(mock_config, tmp_path) as queued:
             await queued.svc.add_episode(content='Alice met Bob.', project_id='main')
@@ -231,4 +245,28 @@ class TestInitializeBuildsTheGatedRoute:
         assert proxy.base_url in line
         assert PLAN_KEY not in line
         assert [m for lv, m in messages if lv >= logging.WARNING and 'decisions_and_rationale' in m] == []
+        assert [m for _, m in messages if 'is OFF' in m] == []
+
+    @pytest.mark.asyncio
+    async def test_startup_logs_the_luna_route_once_and_nothing_off(
+        self, mock_config, tmp_path: Path, monkeypatch, caplog,
+    ) -> None:
+        scrub_ambient_openai_base_url(monkeypatch)
+        with mock_openai_server() as proxy:
+            _route_decisions_through(mock_config, proxy.base_url)
+            mock_config.llm.extraction_routes |= luna_routed_to(proxy.base_url)
+
+            with caplog.at_level(logging.DEBUG):
+                async with _queued_service(mock_config, tmp_path):
+                    pass
+
+        messages = [(r.levelno, r.getMessage()) for r in caplog.records]
+        [(level, line)] = [
+            (level, message) for level, message in messages
+            if message.startswith('Graphiti LLM:') and 'entities_and_relations' in message
+        ]
+        assert level == logging.INFO
+        assert LUNA_MODEL in line
+        assert proxy.base_url in line
+        assert 'extract_nodes.extract_summaries_batch' in line
         assert [m for _, m in messages if 'is OFF' in m] == []

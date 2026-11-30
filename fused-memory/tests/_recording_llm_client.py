@@ -1,8 +1,8 @@
 """Shared doubles for the graphiti extraction-route tests (task 9943).
 
 RecordingLLMClient stands in for one of CategoryRoutedLLMClient's inner
-clients. decisions_routed_to and scrub_ambient_openai_base_url set a
-decisions_and_rationale route up onto a local mock server.
+clients. decisions_routed_to, luna_routed_to and scrub_ambient_openai_base_url
+set a category's route up onto a local mock server (luna: task 11369).
 """
 
 from __future__ import annotations
@@ -96,6 +96,18 @@ def decisions_routed_to(api_url: str) -> dict[str, ExtractionRouteConfig]:
     return {
         'decisions_and_rationale': ExtractionRouteConfig(
             model=ROUTE_MODEL, reasoning_effort='low', prompt_names=DECISIONS_PROMPTS,
+            api_url=api_url, api_key=PLAN_KEY,
+        ),
+    }
+
+
+def luna_routed_to(
+    api_url: str, category: str = 'entities_and_relations',
+) -> dict[str, ExtractionRouteConfig]:
+    """``llm.extraction_routes`` sending *category*'s LUNA_PROMPTS to LUNA_MODEL at effort low, on *api_url* with PLAN_KEY."""
+    return {
+        category: ExtractionRouteConfig(
+            model=LUNA_MODEL, reasoning_effort='low', prompt_names=LUNA_PROMPTS,
             api_url=api_url, api_key=PLAN_KEY,
         ),
     }

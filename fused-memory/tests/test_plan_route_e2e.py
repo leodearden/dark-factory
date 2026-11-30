@@ -28,7 +28,8 @@ from _mock_openai_server import (
     mock_openai_server,
     responses_body,
 )
-from _recording_llm_client import decisions_routed_to
+from _recording_llm_client import LUNA_PROMPTS, decisions_routed_to, luna_routed_to
+from graphiti_core.llm_client.config import ModelSize
 from graphiti_core.llm_client.errors import RateLimitError as GraphitiRateLimitError
 from graphiti_core.prompts.models import Message
 from pydantic import BaseModel
@@ -47,6 +48,7 @@ from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.config.schema import (
     EmbedderConfig,
     EmbedderProvidersConfig,
+    ExtractionRouteConfig,
     FusedMemoryConfig,
     LLMConfig,
     LLMProvidersConfig,
@@ -176,27 +178,34 @@ class TestGraphitisLLMRidesThePlanRoute:
         assert endpoints.api_llm_requests() == []
 
 
+def _with_routes(endpoints: _Endpoints, routes: dict[str, ExtractionRouteConfig]) -> FusedMemoryConfig:
+    """*endpoints*' config with its default arm on the API server and *routes* on the proxy."""
+    cfg = endpoints.config()
+    cfg.llm.providers.openai = OpenAIProviderConfig(api_key='api-key', api_url=endpoints.api.base_url)
+    cfg.llm.extraction_routes = routes
+    return cfg
+
+
+def _build_on_the_plan_route(endpoints: _Endpoints, cfg: FusedMemoryConfig) -> CategoryRoutedLLMClient:
+    route = endpoints.route()
+    client = build_llm_client(
+        cfg, gated_http_client_for=lambda url: route.http_client_for(url, site=PlanRouteSite.GRAPHITI),
+    )
+    assert isinstance(client, CategoryRoutedLLMClient)
+    return client
+
+
 class TestTheDecisionsRouteRidesThePlanRoute:
     """The decisions extraction route (task 9943): a capped plan parks, never reaching the API key."""
-
-    @staticmethod
-    def _routed_config(endpoints: _Endpoints) -> FusedMemoryConfig:
-        cfg = endpoints.config()
-        cfg.llm.providers.openai = OpenAIProviderConfig(api_key='api-key', api_url=endpoints.api.base_url)
-        cfg.llm.extraction_routes = decisions_routed_to(endpoints.proxy.base_url)
-        return cfg
 
     @pytest.mark.asyncio
     async def test_a_capped_plan_raises_once_and_never_falls_back(
         self, endpoints: _Endpoints,
     ) -> None:
         endpoints.proxy.set_response_sequence('/responses', [(429, _USAGE_LIMIT)])
-        route = endpoints.route()
-        client = build_llm_client(
-            self._routed_config(endpoints),
-            gated_http_client_for=lambda url: route.http_client_for(url, site=PlanRouteSite.GRAPHITI),
+        client = _build_on_the_plan_route(
+            endpoints, _with_routes(endpoints, decisions_routed_to(endpoints.proxy.base_url)),
         )
-        assert isinstance(client, CategoryRoutedLLMClient)
         try:
             with extraction_category_scope(MemoryCategory.decisions_and_rationale):
                 with pytest.raises(GraphitiRateLimitError) as first:
@@ -218,6 +227,45 @@ class TestTheDecisionsRouteRidesThePlanRoute:
         return await client.generate_response(
             [Message(role='user', content='Alice knows Bob.')], response_model=_Extraction,
             prompt_name='extract_edges.edge',
+        )
+
+
+class TestTheLunaRouteRidesThePlanRoute:
+    """A non-decision category's luna route (task 11369): a capped plan parks, never reaching the API key."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('prompt_name', sorted(LUNA_PROMPTS))
+    async def test_a_capped_plan_raises_once_and_never_falls_back(
+        self, endpoints: _Endpoints, prompt_name: str,
+    ) -> None:
+        endpoints.proxy.set_response_sequence('/responses', [(429, _USAGE_LIMIT)])
+        client = _build_on_the_plan_route(
+            endpoints, _with_routes(endpoints, luna_routed_to(endpoints.proxy.base_url)),
+        )
+        try:
+            with extraction_category_scope(MemoryCategory.entities_and_relations):
+                with pytest.raises(GraphitiRateLimitError) as first:
+                    await self._send(client, prompt_name)
+                assert len(endpoints.proxy.requests_to('/responses')) == 1
+                with pytest.raises(GraphitiRateLimitError):
+                    await self._send(client, prompt_name)
+        finally:
+            await close_wrapped_sdk_clients(wrapped_llm_clients(client))
+
+        exhaustion = classify_billing_exhaustion(first.value)
+        assert exhaustion is not None
+        assert exhaustion.source is BillingSource.PLAN_CAP
+        assert len(endpoints.proxy.requests_to('/responses')) == 1
+        assert endpoints.api_llm_requests() == []
+
+    @staticmethod
+    async def _send(client: Any, prompt_name: str) -> Any:
+        model_size = (
+            ModelSize.small if prompt_name == 'extract_nodes.extract_summaries_batch' else ModelSize.medium
+        )
+        return await client.generate_response(
+            [Message(role='user', content='Alice knows Bob.')], response_model=_Extraction,
+            model_size=model_size, prompt_name=prompt_name,
         )
 
 
