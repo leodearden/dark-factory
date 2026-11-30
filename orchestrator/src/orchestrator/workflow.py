@@ -279,6 +279,7 @@ from orchestrator.scope_drift import (
     build_scope_drift_report,
     pending_scope_paths,
 )
+from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.session_records import build_session_slug
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
@@ -5522,12 +5523,17 @@ class TaskWorkflow:
         that failed in the reason (``f'{activity} failed: ...'``) and
         *iteration* is that loop's own counter.
 
-        Both callers gate on :func:`_is_server_error_zero_output`: the execute
-        loop (``_execute_iterations``, ahead of its zero-output breaker, so
-        this class of result never touches ``consecutive_zero_output``) and
-        the debugfix loop (``_verify_debugfix_loop``, after the debugger, so
-        a debugger outage never spends the verify budget). A watchdog SIGTERM
-        kill flushes the CLI's result JSON with ``api_error_status`` set, and
+        Four callers, on two gates. The execute loop (``_execute_iterations``,
+        ahead of its zero-output breaker, so this class of result never
+        touches ``consecutive_zero_output``) and the debugfix loop
+        (``_verify_debugfix_loop``, after the debugger, so a debugger outage
+        never spends the verify budget) gate on
+        :func:`_is_server_error_zero_output`. Planning
+        (``_run_architect_for_plan``, after salvage) and ``_run_simple_task``
+        gate on ``orchestrator/server_error_failure.py::is_server_error_failure``,
+        the wider shape: those paths used to block, or fall through to the
+        architect, on ANY 5xx-attributed failure, not only the zero-output
+        kill (PRD task θ, decision 9). A watchdog SIGTERM kill flushes the CLI's result JSON with ``api_error_status`` set, and
         ``is_zero_output_timeout`` is shape-only (PRD decision 2:
         ``timed_out`` + ``transcript_turns==0``, consulting neither status nor
         subtype) — so without this guard a provider outage is
@@ -6123,6 +6129,12 @@ class TaskWorkflow:
                             )
                         self.plan = salvaged
                         break  # fall through to validation / provenance / lock
+
+                    if is_server_error_failure(result):
+                        outcome = await self._requeue_on_server_error(
+                            result, activity='Planning', iteration=attempt + 1,
+                        )
+                        return WorkflowOutcome.DONE if outcome is None else outcome
 
                     # Transient-glitch retry on the FAILURE path (task 3143).
                     # The same anomalous-premature-exit signature the success
