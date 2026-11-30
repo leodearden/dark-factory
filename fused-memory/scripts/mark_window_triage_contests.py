@@ -55,6 +55,7 @@ import json
 import logging
 import re
 import sqlite3
+import stat
 import sys
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -110,8 +111,9 @@ from fused_memory.server.write_triage import (
 #: An ``add_memory`` call through any MCP server name the session gave fused-memory.
 ADD_MEMORY_TOOL_NAME = re.compile(r'^mcp__.+__add_memory$')
 
-#: Only a line holding one of these can hold an ``add_memory`` call or its reply.
-_LINE_MARKERS = ('add_memory', 'tool_result')
+#: How an ``add_memory`` tool name ends in a JSONL line that calls it. Inside a
+#: JSON string a quote is escaped, so a line merely quoting the name never holds it.
+_CALL_MARKER = '__add_memory"'
 
 
 @dataclass(frozen=True)
@@ -155,38 +157,65 @@ AckIndex = Mapping[tuple[str, str], tuple[AddMemoryAck, ...]]
 
 
 @dataclass(frozen=True)
+class TranscriptScan:
+    """The acks the transcripts held, and how many files vanished or could not be read."""
+
+    acks: AckIndex
+    unreadable: int
+
+
+@dataclass(frozen=True)
 class _PendingCall:
     project_id: str
     caller_declares_attach: bool
 
 
-def index_add_memory_acks(roots: Iterable[Path], *, modified_since: datetime) -> AckIndex:
+def index_add_memory_acks(roots: Iterable[Path], *, modified_since: datetime) -> TranscriptScan:
     """Every archived ``add_memory`` ack under *roots*, keyed by (project, memory id).
 
     A transcript last written before *modified_since* cannot hold an ack from
-    after it, so it is not read.
+    after it, so it is not read. Live sessions and the archiver write and move
+    these files while the scan runs, so one that vanishes or cannot be read is
+    counted and skipped whole, never half-read.
     """
-    found: dict[tuple[str, str], list[AddMemoryAck]] = {}
-    for path in _transcripts(roots, modified_since):
-        for one in _file_acks(path):
-            found.setdefault((one.project_id, one.memory_id), []).append(one)
-    return MappingProxyType({key: tuple(acks) for key, acks in found.items()})
-
-
-def _transcripts(roots: Iterable[Path], modified_since: datetime) -> Iterator[Path]:
     cutoff = modified_since.timestamp()
+    found: dict[tuple[str, str], list[AddMemoryAck]] = {}
+    unreadable = 0
+    for path in _transcripts(roots):
+        try:
+            file_acks = _acks_written_since(path, cutoff)
+        except OSError:
+            unreadable += 1
+            continue
+        for one in file_acks:
+            found.setdefault((one.project_id, one.memory_id), []).append(one)
+    acks = MappingProxyType({key: tuple(held) for key, held in found.items()})
+    return TranscriptScan(acks=acks, unreadable=unreadable)
+
+
+def _transcripts(roots: Iterable[Path]) -> Iterator[Path]:
     for root in roots:
-        for path in sorted(root.rglob('*.jsonl')):
-            if path.is_file() and path.stat().st_mtime >= cutoff:
-                yield path
+        yield from sorted(root.rglob('*.jsonl'))
+
+
+def _acks_written_since(path: Path, cutoff: float) -> tuple[AddMemoryAck, ...]:
+    """*path*'s acks when it is a file last written at or after *cutoff*; raises OSError."""
+    status = path.stat()
+    if not stat.S_ISREG(status.st_mode) or status.st_mtime < cutoff:
+        return ()
+    return tuple(_file_acks(path))
 
 
 def _file_acks(path: Path) -> Iterator[AddMemoryAck]:
-    """The acks one transcript holds, each paired to the call it answers."""
+    """The acks one transcript holds, each paired to the call it answers.
+
+    Only a line naming an ``add_memory`` call, or naming a call still awaiting
+    its reply, is decoded; every other tool's output is passed over unparsed.
+    """
     pending: dict[str, _PendingCall] = {}
     with path.open(encoding='utf-8', errors='replace') as lines:
         for line in lines:
-            entry = _json_or_none(line) if any(m in line for m in _LINE_MARKERS) else None
+            entry = _json_or_none(line) if _may_concern(line, pending) else None
             if not isinstance(entry, dict):
                 continue
             for block in _content_blocks(entry):
@@ -198,6 +227,10 @@ def _file_acks(path: Path) -> Iterator[AddMemoryAck]:
                         yield from _ack_for(
                             block, call, path, _str_or_none(entry.get('timestamp')),
                         )
+
+
+def _may_concern(line: str, pending: Mapping[str, _PendingCall]) -> bool:
+    return _CALL_MARKER in line or any(tool_use_id in line for tool_use_id in pending)
 
 
 def _content_blocks(entry: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -879,20 +912,25 @@ class Outcome:
     code: int
 
 
-def _ack_totals(roots: Sequence[Path], acks: AckIndex) -> dict[str, Any]:
-    every = [one for found in acks.values() for one in found]
+def _ack_totals(roots: Sequence[Path], transcripts: TranscriptScan) -> dict[str, Any]:
+    every = [one for found in transcripts.acks.values() for one in found]
     return {
         'roots': [str(root) for root in roots],
         'acks': len(every),
-        'memory_ids': len(acks),
+        'memory_ids': len(transcripts.acks),
         'routed_contested': sum(
             1 for one in every if one.routed == OUTCOME_CONTESTED and not one.caller_declares_attach
         ),
+        'unreadable': transcripts.unreadable,
     }
 
 
 def survey_document(
-    run_id: str, mode: RunMode, request: Request, acks: AckIndex, surveys: Sequence[ProjectSurvey],
+    run_id: str,
+    mode: RunMode,
+    request: Request,
+    transcripts: TranscriptScan,
+    surveys: Sequence[ProjectSurvey],
 ) -> dict[str, Any]:
     return {
         'run_id': run_id,
@@ -901,7 +939,7 @@ def survey_document(
             'since': request.window.since.isoformat(),
             'until': request.window.until.isoformat(),
         },
-        'transcripts': _ack_totals(request.transcripts_roots, acks),
+        'transcripts': _ack_totals(request.transcripts_roots, transcripts),
         'projects': {one.project_id: one.document() for one in surveys},
     }
 
@@ -912,17 +950,21 @@ def _survey_exit_code(surveys: Sequence[ProjectSurvey]) -> int:
 
 async def _surveyed(
     request: Request, store: LinkHealStore, census: LinkCensus,
-) -> tuple[AckIndex, tuple[ProjectSurvey, ...]]:
+) -> tuple[TranscriptScan, tuple[ProjectSurvey, ...]]:
     for project_id in request.projects:
         await store.probe(project_id)
-    acks = index_add_memory_acks(request.transcripts_roots, modified_since=request.window.since)
-    return acks, await survey(store, census, request.projects, request.window, acks)
+    transcripts = index_add_memory_acks(
+        request.transcripts_roots, modified_since=request.window.since,
+    )
+    return transcripts, await survey(
+        store, census, request.projects, request.window, transcripts.acks,
+    )
 
 
 async def _dry_run(
     request: Request, store: LinkHealStore, census: LinkCensus, ledger_dir: Path,
 ) -> Outcome:
-    acks, surveys = await _surveyed(request, store, census)
+    transcripts, surveys = await _surveyed(request, store, census)
     ledger_dir.mkdir(parents=True, exist_ok=True)
     ledger = WindowContestLedger(ledger_dir / LEDGER_FILENAME)
     try:
@@ -930,14 +972,14 @@ async def _dry_run(
         ledger.finish_run(run_id, {one.project_id: one.counts() for one in surveys})
     finally:
         ledger.close()
-    document = survey_document(run_id, RunMode.DRY_RUN, request, acks, surveys)
+    document = survey_document(run_id, RunMode.DRY_RUN, request, transcripts, surveys)
     return Outcome(document, _survey_exit_code(surveys))
 
 
 async def _apply(
     request: Request, store: LinkHealStore, census: LinkCensus, ledger_dir: Path,
 ) -> Outcome:
-    acks, surveys = await _surveyed(request, store, census)
+    transcripts, surveys = await _surveyed(request, store, census)
     ledger_dir.mkdir(parents=True, exist_ok=True)
     with RunLock(ledger_dir / LOCK_FILENAME):
         ledger = WindowContestLedger(ledger_dir / LEDGER_FILENAME)
@@ -948,7 +990,9 @@ async def _apply(
             ledger.finish_run(run_id, {one.project_id: one.counts() for one in surveys})
         finally:
             ledger.close()
-    document = {**survey_document(run_id, RunMode.APPLY, request, acks, surveys), 'marks': tallies}
+    document = {
+        **survey_document(run_id, RunMode.APPLY, request, transcripts, surveys), 'marks': tallies,
+    }
     failed = tallies[MarkState.FAILED.value] or tallies[MarkState.NOT_ATTEMPTED.value]
     return Outcome(document, EXIT_FAILED if failed else _survey_exit_code(surveys))
 

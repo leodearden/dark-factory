@@ -150,8 +150,12 @@ def write_transcript(path: Path, lines: Sequence[Mapping[str, Any] | str]) -> Pa
     return path
 
 
-def index(*roots: Path, modified_since: datetime = WINDOW_SINCE):
+def scan(*roots: Path, modified_since: datetime = WINDOW_SINCE):
     return mod.index_add_memory_acks(list(roots), modified_since=modified_since)
+
+
+def index(*roots: Path, modified_since: datetime = WINDOW_SINCE):
+    return scan(*roots, modified_since=modified_since).acks
 
 
 class TestAddMemoryAckIndex:
@@ -244,6 +248,40 @@ class TestAddMemoryAckIndex:
         acks = index(tmp_path)[(DF, CHILD_A)]
 
         assert sorted(found.source.path for found in acks) == sorted([first, second])
+
+    def test_a_call_answered_after_other_tool_results_is_still_paired(self, tmp_path):
+        write_transcript(tmp_path / 's.jsonl', [
+            tool_use_line('toolu_A'),
+            tool_use_line('toolu_S', name=SEARCH_TOOL),
+            tool_result_line('toolu_S', ack([CHILD_B])),
+            tool_result_line('toolu_A', contested_ack(CHILD_A)),
+        ])
+
+        assert list(index(tmp_path)) == [(DF, CHILD_A)]
+
+    def test_a_file_that_vanished_after_listing_is_counted_and_skipped(self, tmp_path):
+        write_transcript(tmp_path / 'a.jsonl', add_memory_call('toolu_A', contested_ack(CHILD_A)))
+        (tmp_path / 'gone.jsonl').symlink_to(tmp_path / 'no-such-session.jsonl')
+
+        found = scan(tmp_path)
+
+        assert list(found.acks) == [(DF, CHILD_A)]
+        assert found.unreadable == 1
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root reads a mode-000 file')
+    def test_a_file_that_cannot_be_opened_is_counted_and_skipped(self, tmp_path):
+        write_transcript(tmp_path / 'a.jsonl', add_memory_call('toolu_A', contested_ack(CHILD_A)))
+        locked = write_transcript(
+            tmp_path / 'locked.jsonl', add_memory_call('toolu_B', contested_ack(CHILD_B)),
+        )
+        locked.chmod(0)
+        try:
+            found = scan(tmp_path)
+        finally:
+            locked.chmod(0o644)
+
+        assert list(found.acks) == [(DF, CHILD_A)]
+        assert found.unreadable == 1
 
 
 OTHER_PARENT = 'cccccccc-0000-4000-8000-000000000002'
@@ -537,6 +575,7 @@ class TestDryRun:
         assert df['children']['unproven'] == [CHILDREN.unproven_df]
         assert reify['counts']['judge_proven'] == 1
         assert reify['children']['judge_proven'] == [CHILDREN.judge_reify]
+        assert report['transcripts']['unreadable'] == 0
         printed = json.dumps(report)
         assert CHILDREN.early_df not in printed
         assert CHILDREN.amendment_df not in printed
@@ -556,6 +595,16 @@ class TestDryRun:
             project: body['counts'] for project, body in report['projects'].items()
         }
         assert backfill.ledger_rows('marks') == []
+
+    async def test_an_unreadable_transcript_is_reported_and_not_fatal(self, backfill, capsys):
+        (backfill.archive / 'gone.jsonl').symlink_to(backfill.root / 'no-such-session.jsonl')
+
+        code, report = await backfill.run(capsys)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert report['transcripts']['unreadable'] == 1
+        assert report['projects'][DF]['counts']['judge_proven'] == 1
 
     async def test_an_unreachable_server_is_refused_before_anything_is_written(
         self, backfill, capsys,
