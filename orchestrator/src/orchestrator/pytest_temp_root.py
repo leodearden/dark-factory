@@ -15,6 +15,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,8 @@ from shared.asyncio_tasks import await_all_through_cancels
 logger = logging.getLogger(__name__)
 
 PYTEST_TEMP_ROOT_ENV = 'PYTEST_DEBUG_TEMPROOT'
+
+STALE_ROOT_AGE_SECS = 24 * 3600.0
 
 
 def private_roots_dir() -> Path:
@@ -94,6 +97,25 @@ def _remove_tree(path: Path) -> None:
         logger.warning('could not fully remove private pytest temp root %s', path)
 
 
+def _reap_stale_roots(parent: Path) -> None:
+    """Remove each real directory in *parent* older than STALE_ROOT_AGE_SECS; symlinks and files are left alone."""
+    with contextlib.suppress(OSError):
+        _require_private_dir(parent)
+        cutoff = time.time() - STALE_ROOT_AGE_SECS
+        with os.scandir(parent) as scan:
+            entries = list(scan)
+        for entry in entries:
+            with contextlib.suppress(OSError):
+                status = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(status.st_mode) and status.st_mtime < cutoff:
+                    _remove_tree(Path(entry.path))
+
+
+def _remove_with_stale_siblings(path: Path) -> None:
+    _remove_tree(path)
+    _reap_stale_roots(path.parent)
+
+
 @contextlib.asynccontextmanager
 async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
     """A fresh root under :func:`private_roots_dir`, removed off the event loop on exit.
@@ -110,4 +132,4 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
     finally:
         path = allocation.result() if allocation.done() else None
         if path is not None:
-            await await_all_through_cancels([loop.run_in_executor(None, _remove_tree, path)])
+            await await_all_through_cancels([loop.run_in_executor(None, _remove_with_stale_siblings, path)])
