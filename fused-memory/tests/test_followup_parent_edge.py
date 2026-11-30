@@ -189,6 +189,18 @@ async def test_a_medium_followup_of_a_held_parent_promotes_it_by_dependent(
     assert await _edges(stack, child) == {held_parent}
 
 
+@pytest.mark.asyncio
+async def test_a_followup_whose_spawned_from_names_the_followup_holder_gets_no_edge_on_it(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    await _file(stack, 'The retry loop swallows the timeout', _followup(_NO_SUCH_TASK), priority='low')
+    [holder] = await stack.holder_ids()
+
+    child = await _file(stack, 'The tenant leaks into the log', _followup(holder))
+
+    assert await _edges(stack, child) == set()
+
+
 async def _file_planned(stack: Stack, title: str, metadata: dict[str, Any]) -> str:
     return await stack.file_planned(
         title=title, description=f'{title}: a planning-mode follow-up.', priority='medium', metadata=metadata,
