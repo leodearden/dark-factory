@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from _api_outage_harness import incident_529_result, sigkill_wedge_result
+from _api_outage_sim import incident_529_result, sigkill_wedge_result
 from _workflow_helpers import (
     AgentStub,
     FakeScheduler,
