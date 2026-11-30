@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import getpass
 import logging
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _held_private_root_call import held_under_private_roots
 
 from orchestrator.pytest_temp_root import (
     PYTEST_TEMP_ROOT_ENV,
@@ -179,3 +182,59 @@ async def test_a_root_that_cannot_be_removed_is_named_in_a_warning(
         )
     finally:
         parent.chmod(0o700)
+
+
+WAIT_SECS = 10.0
+
+
+async def _yield_to_the_loop(times: int) -> None:
+    for _ in range(times):
+        await asyncio.sleep(0)
+
+
+async def test_a_leg_cancelled_while_its_root_is_being_allocated_leaves_no_root(temp_dir: Path) -> None:
+    async def leg() -> None:
+        async with private_pytest_temp_root():
+            pytest.fail('the leg body ran although the leg was cancelled while its root was being allocated')
+
+    with held_under_private_roots(os, 'mkdir') as hold:
+        task = asyncio.create_task(leg())
+        assert await asyncio.to_thread(hold.entered.wait, WAIT_SECS)
+        task.cancel()
+        hold.release.set()
+        await asyncio.wait([task], timeout=WAIT_SECS)
+        assert await asyncio.to_thread(hold.finished.wait, WAIT_SECS)
+
+    assert task.cancelled()
+    assert list(private_roots_dir().iterdir()) == []
+
+
+async def test_a_leg_cancelled_again_while_its_root_is_being_removed_ends_only_once_the_root_is_gone(
+    temp_dir: Path,
+) -> None:
+    roots: list[Path] = []
+    in_body = asyncio.Event()
+
+    async def leg() -> None:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            roots.append(root.path)
+            in_body.set()
+            await asyncio.Event().wait()
+
+    with held_under_private_roots(shutil, 'rmtree') as hold:
+        task = asyncio.create_task(leg())
+        async with asyncio.timeout(WAIT_SECS):
+            await in_body.wait()
+        task.cancel()
+        assert await asyncio.to_thread(hold.entered.wait, WAIT_SECS)
+        task.cancel()
+        await _yield_to_the_loop(5)
+
+        assert not task.done(), 'the leg ended while its root was still being removed'
+        hold.release.set()
+        await asyncio.wait([task], timeout=WAIT_SECS)
+
+    assert task.cancelled()
+    [root] = roots
+    assert not root.exists()

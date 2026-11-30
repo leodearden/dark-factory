@@ -8,6 +8,8 @@ dead session's dirs.
 
 from __future__ import annotations
 
+import asyncio
+import os
 import shlex
 import sys
 import tempfile
@@ -15,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from _held_private_root_call import held_under_private_roots
 from _host_pytest_temp_root import listing, seed_dead_session_dirs
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -189,3 +192,40 @@ async def test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_u
             'the leg shares one PYTEST_DEBUG_TEMPROOT, and each session exit cleans the dead '
             'numbered dirs more than tmp_path_retention_count behind it'
         )
+
+
+@pytest.mark.asyncio
+async def test_a_verify_cancelled_while_its_leg_root_is_being_allocated_leaves_no_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    temp_dir = tmp_path / 'tmp'
+    temp_dir.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
+    worktree = tmp_path / 'worktree'
+    worktree.mkdir()
+    config = OrchestratorConfig(
+        project_root=worktree,
+        verify_admission_enabled=False,
+        verify_use_cgroup_scope=False,
+        verify_cold_preprovision_command='',
+        verify_env={},
+    )
+    module = ModuleConfig(
+        prefix='__fallback__',
+        test_command='true',
+        lint_command=None,
+        type_check_command=None,
+    )
+
+    with held_under_private_roots(os, 'mkdir') as hold:
+        task = asyncio.create_task(run_verification(
+            worktree, config, module, allow_cold_cache=False, max_retries=0, role='task',
+        ))
+        assert await asyncio.to_thread(hold.entered.wait, 10.0)
+        task.cancel()
+        hold.release.set()
+        await asyncio.wait([task], timeout=10.0)
+        assert await asyncio.to_thread(hold.finished.wait, 10.0)
+
+    assert task.done()
+    assert list(private_roots_dir().iterdir()) == []
