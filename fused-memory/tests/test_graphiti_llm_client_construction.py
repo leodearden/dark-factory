@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _mock_openai_server import MockOpenAIServer, mock_openai_server, responses_body
 from _recording_llm_client import (
+    DECISIONS_PROMPTS,
     PLAN_KEY,
     ROUTE_MODEL,
     decisions_routed_to,
@@ -894,7 +895,8 @@ class TestAnExtractionRouteIsBuiltOnTheGatedPlanProxy:
     async def test_the_router_holds_an_effort_client_for_the_category(self, rig: _RouteRig) -> None:
         async with _built(rig.cfg, gated_http_client_for=rig.gate()) as client:
             assert isinstance(client, CategoryRoutedLLMClient)
-            route = client.routes[_DECISIONS]
+            assert client.routes[_DECISIONS].prompt_names == DECISIONS_PROMPTS
+            route = client.routes[_DECISIONS].client
             assert isinstance(route, ExplicitEffortOpenAIClient)
             assert (route.reasoning_effort, route.model, route.max_tokens) == (
                 'low', ROUTE_MODEL, rig.cfg.llm.max_tokens,

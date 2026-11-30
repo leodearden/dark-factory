@@ -21,6 +21,7 @@ from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
 from _mock_openai_server import mock_openai_server, responses_body
 from _recording_llm_client import (
+    DECISIONS_PROMPTS,
     PLAN_KEY,
     ROUTE_MODEL,
     RecordingLLMClient,
@@ -35,6 +36,7 @@ from fused_memory.backends.falkor_server_settings import FalkorServerSettings
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.llm_clients import (
     CategoryRoutedLLMClient,
+    PromptRoute,
     extraction_category_scope,
     wrapped_llm_clients,
 )
@@ -62,7 +64,9 @@ class _ExtractingGraphiti:
 @pytest.fixture
 def clients() -> tuple[RecordingLLMClient, RecordingLLMClient, CategoryRoutedLLMClient]:
     default, route = RecordingLLMClient('default'), RecordingLLMClient('route')
-    return default, route, CategoryRoutedLLMClient(default, {_DECISIONS: route})
+    return default, route, CategoryRoutedLLMClient(
+        default, {_DECISIONS: PromptRoute(route, DECISIONS_PROMPTS)},
+    )
 
 
 class TestTheBackendScopesTheCategoryOverGraphitisAddEpisode:

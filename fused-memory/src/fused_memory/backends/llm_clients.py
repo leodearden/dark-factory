@@ -1,8 +1,8 @@
 """Thin graphiti-core LLM client subclasses owned by fused-memory.
 
-It also holds the category router, CategoryRoutedLLMClient, which sends the
-extraction prompts made inside an extraction_category_scope to that
-category's route.
+It also holds the category router, CategoryRoutedLLMClient, which sends a
+prompt made inside an extraction_category_scope to that category's route
+when the route names that prompt.
 
 Kept out of the already-large ``graphiti_client.py``, following the
 ``backends/falkor_fulltext.py`` convention for focused helpers.
@@ -12,6 +12,7 @@ import contextlib
 import json
 from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
@@ -305,13 +306,17 @@ class ExplicitEffortOpenAIClient(OpenAIClient):
         )
 
 
-EXTRACTION_PROMPT_NAMES: frozenset[str] = frozenset({
-    'extract_nodes.extract_message',
-    'extract_nodes.extract_text',
-    'extract_nodes.extract_json',
-    'extract_edges.edge',
-})
-"""graphiti_core 0.28.2's node_operations.py::_call_extraction_llm and edge_operations.py::extract_edges prompts."""
+@dataclass(frozen=True)
+class PromptRoute:
+    """One category's route: the client its named prompts ride."""
+
+    client: LLMClient
+    prompt_names: frozenset[str]
+
+    def __post_init__(self) -> None:
+        if not self.prompt_names:
+            raise ValueError('a route names at least one prompt it carries')
+
 
 _EXTRACTION_CATEGORY: ContextVar[MemoryCategory | None] = ContextVar('extraction_category', default=None)
 
@@ -327,30 +332,32 @@ def extraction_category_scope(category: MemoryCategory | None) -> Iterator[None]
 
 
 class CategoryRoutedLLMClient(LLMClient):
-    """Sends a scoped category's extraction prompts to that category's route, everything else to the default.
+    """Sends the prompts a scoped category's route names to that route, everything else to the default.
 
     The category is the one extraction_category_scope set for the calling
     context. The default's token tracker is the router's, so a measured window
     over the router credits every inner client whose tracker attributes.
     """
 
-    def __init__(self, default: LLMClient, routes: Mapping[MemoryCategory, LLMClient]) -> None:
+    def __init__(self, default: LLMClient, routes: Mapping[MemoryCategory, PromptRoute]) -> None:
         super().__init__(config=default.config)
         self.token_tracker = default.token_tracker
         self._default = default
-        self._routes: Mapping[MemoryCategory, LLMClient] = MappingProxyType(dict(routes))
+        self._routes: Mapping[MemoryCategory, PromptRoute] = MappingProxyType(dict(routes))
 
     @property
     def default(self) -> LLMClient:
         return self._default
 
     @property
-    def routes(self) -> Mapping[MemoryCategory, LLMClient]:
+    def routes(self) -> Mapping[MemoryCategory, PromptRoute]:
         return self._routes
 
     def client_for(self, prompt_name: str | None) -> LLMClient:
-        if prompt_name in EXTRACTION_PROMPT_NAMES and (category := _EXTRACTION_CATEGORY.get()) is not None:
-            return self._routes.get(category, self._default)
+        category = _EXTRACTION_CATEGORY.get()
+        route = self._routes.get(category) if category is not None else None
+        if route is not None and prompt_name in route.prompt_names:
+            return route.client
         return self._default
 
     async def generate_response(
@@ -382,12 +389,12 @@ class CategoryRoutedLLMClient(LLMClient):
 
     def set_tracer(self, tracer: Any) -> None:
         super().set_tracer(tracer)
-        for client in (self._default, *self._routes.values()):
+        for client in (self._default, *(route.client for route in self._routes.values())):
             client.set_tracer(tracer)
 
 
 def wrapped_llm_clients(client: LLMClient | None) -> tuple[LLMClient | None, ...]:
     """The clients that actually send *client*'s calls: a router's default then its routes, else *client*."""
     if isinstance(client, CategoryRoutedLLMClient):
-        return (client.default, *client.routes.values())
+        return (client.default, *(route.client for route in client.routes.values()))
     return (client,)

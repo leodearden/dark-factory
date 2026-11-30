@@ -79,6 +79,7 @@ from fused_memory.backends.llm_clients import (
     CategoryRoutedLLMClient,
     ExplicitEffortOpenAIClient,
     ForceJsonObjectOpenAIGenericClient,
+    PromptRoute,
     TokenRecordingOpenAIGenericClient,
     extraction_category_scope,
     wrapped_llm_clients,
@@ -267,8 +268,8 @@ def build_llm_client(
     if gated_http_client_for is None:
         return llm_client
     routes = {
-        category: client for category, route in routed.items()
-        if (client := _build_extraction_route(cfg, category, route, gated_http_client_for)) is not None
+        category: built for category, route in routed.items()
+        if (built := _build_extraction_route(cfg, category, route, gated_http_client_for)) is not None
     }
     return CategoryRoutedLLMClient(llm_client, routes) if routes else llm_client
 
@@ -293,8 +294,8 @@ def _build_extraction_route(
     category: MemoryCategory,
     route: ExtractionRouteConfig,
     gated_http_client_for: Callable[[str], httpx.AsyncClient | None],
-) -> LLMClient | None:
-    """*category*'s extraction client on the gated plan proxy, or None (logged) when it cannot be built.
+) -> PromptRoute | None:
+    """*category*'s route on the gated plan proxy, or None (logged) when it cannot be built.
 
     Only the route's own api_url and api_key are used, never llm.providers.openai's.
     """
@@ -319,7 +320,9 @@ def _build_extraction_route(
             f'Graphiti LLM: route {category.value} extract_nodes/extract_edges -> {route.model} '
             f'(effort {route.reasoning_effort}) at {route.api_url} via the plan route'
         )
-        return ExplicitEffortOpenAIClient(built, route.reasoning_effort)
+        return PromptRoute(
+            ExplicitEffortOpenAIClient(built, route.reasoning_effort), frozenset(route.prompt_names),
+        )
     logger.warning(
         f'Graphiti LLM: extraction route {category.value} is OFF: {reason}. Its '
         f'extract_nodes/extract_edges calls stay on {cfg.llm.model}.'
