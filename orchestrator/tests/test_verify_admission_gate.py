@@ -20,12 +20,14 @@ from typing import Any, cast
 import pytest
 from shared.verify_admission import acquire_task_slot, is_gated_role
 
+from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
 from orchestrator.verify_admission_gate import (
     ROLE_CLASSES,
     AdmissionGrant,
     AdmissionOrder,
     AdmissionPlan,
     AdmissionPolicy,
+    AdmissionPriority,
     AdmissionRequest,
     PlanLatch,
     gate_for,
@@ -163,6 +165,98 @@ class TestAdmissionPlan:
                 task_id=None, module=None, scope_kind=None,
             )
 
+    def test_every_request_carries_its_plan_wall_clock_stamp(self):
+        plan = AdmissionPlan.begin(role='task', task_id='7')
+
+        request = plan.request(module='m', scope_kind=None)
+
+        assert request.plan_arrived_at == plan.arrived_at
+        assert request.plan_arrival == plan.arrival
+
+    def test_a_plan_begun_without_wiring_carries_no_priority(self):
+        plan = AdmissionPlan.begin(role='task', task_id='7')
+
+        assert plan.priority is None
+        assert plan.arrival_priority is None
+        assert plan.request(module='m', scope_kind=None).priority is None
+
+
+class _Lookup:
+    """A dict-backed task priority lookup that records every task id it is asked about."""
+
+    def __init__(self, answers: dict[str, TaskPriority] | None = None) -> None:
+        self.answers = dict(answers or {})
+        self.asked: list[str] = []
+
+    def __call__(self, task_id: str, /) -> TaskPriority:
+        self.asked.append(task_id)
+        return self.answers.get(task_id, UNKNOWN_PRIORITY)
+
+
+def _raising_lookup(task_id: str, /) -> TaskPriority:
+    raise RuntimeError(f'the lookup is broken for {task_id}')
+
+
+class TestAdmissionPriority:
+    def test_the_wiring_is_a_frozen_value(self):
+        wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            cast(Any, wiring).lookup = None
+
+    def test_a_plan_keeps_its_wiring_on_itself_and_every_request(self):
+        wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+
+        first = plan.request(module='a', scope_kind=None)
+        second = plan.request(module='b', scope_kind='file_scoped')
+
+        assert plan.priority is wiring
+        assert first.priority is wiring
+        assert second.priority is wiring
+
+    def test_the_wiring_is_not_part_of_a_request_value(self):
+        wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+        request = plan.request(module='m', scope_kind=None)
+
+        assert request == dataclasses.replace(request, priority=None)
+        assert 'priority' not in repr(request)
+
+    def test_the_wiring_is_not_part_of_a_plan_value(self):
+        wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+
+        assert plan == dataclasses.replace(plan, priority=None, arrival_priority=None)
+
+    def test_a_task_plan_reads_its_priority_once_at_begin(self):
+        high = TaskPriority(tier='high', pinned=False, base_tier='high')
+        lookup = _Lookup({'7': high})
+        wiring = AdmissionPriority(lookup=lookup, note_pick=[].append)
+
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+        plan.request(module='a', scope_kind=None)
+        plan.request(module='b', scope_kind=None)
+
+        assert plan.arrival_priority == high
+        assert lookup.asked == ['7']
+
+    def test_a_raising_lookup_reads_as_unknown_at_begin(self):
+        wiring = AdmissionPriority(lookup=_raising_lookup, note_pick=[].append)
+
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+
+        assert plan.arrival_priority == UNKNOWN_PRIORITY
+
+    def test_a_background_plan_reads_no_priority(self):
+        lookup = _Lookup()
+        wiring = AdmissionPriority(lookup=lookup, note_pick=[].append)
+
+        plan = AdmissionPlan.begin(role='background', task_id=None, priority=wiring)
+
+        assert plan.arrival_priority is None
+        assert lookup.asked == []
+
 
 class TestPlanLatch:
     def test_a_fresh_latch_is_not_granted(self):
@@ -237,6 +331,31 @@ class TestAdmissionPolicy:
     def test_a_negative_promote_age_is_rejected(self):
         with pytest.raises(ValueError, match=r'promote_after_secs.*-1'):
             AdmissionPolicy(slots=1, order='arrival', promote_after_secs=-1.0)
+
+    def test_the_priority_order_is_accepted(self):
+        policy = AdmissionPolicy(slots=1, order='priority', promote_after_secs=1.0)
+
+        assert policy.order == 'priority'
+
+    def test_no_tier_promotion_is_the_default(self):
+        policy = AdmissionPolicy(slots=1, order='priority', promote_after_secs=1.0)
+
+        assert policy.priority_age_secs is None
+
+    def test_a_positive_priority_age_constructs(self):
+        policy = AdmissionPolicy(
+            slots=1, order='priority', promote_after_secs=1.0, priority_age_secs=14400.0,
+        )
+
+        assert policy.priority_age_secs == 14400.0
+
+    @pytest.mark.parametrize('priority_age_secs', [0.0, -1.0])
+    def test_a_non_positive_priority_age_is_rejected(self, priority_age_secs):
+        with pytest.raises(ValueError, match=rf'priority_age_secs.*{priority_age_secs!r}'):
+            AdmissionPolicy(
+                slots=1, order='priority', promote_after_secs=1.0,
+                priority_age_secs=priority_age_secs,
+            )
 
 
 class TestRegistry:
