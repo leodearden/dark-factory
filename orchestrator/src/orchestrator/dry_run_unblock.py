@@ -700,10 +700,6 @@ async def run_dry_run_unblock(
         # rather than degrading it.
         raw_md = task_doc.get('metadata') if task_doc else None
         md = raw_md if isinstance(raw_md, dict) else {}
-        work_class = task_work_class(
-            project_id=project_id or None, task_id=task_id, role='unblock_auto',
-            lookup=task_priority, own_priority=task_doc.get('priority') if task_doc else None,
-        )
 
         proposals = md.get('dry_run_proposals')
         if isinstance(proposals, list) and _latest_proposal_covers(
@@ -768,6 +764,10 @@ async def run_dry_run_unblock(
             scheduler=scheduler,
             cost_store=cost_store,
             phase=WorkflowState.BLOCKED,
+        )
+        work_class = task_work_class(
+            project_id=project_id or None, task_id=task_id, role='unblock_auto',
+            lookup=task_priority, own_priority=task_doc.get('priority') if task_doc else None,
         )
 
         async def _one_attempt(session_id: str) -> Any:
