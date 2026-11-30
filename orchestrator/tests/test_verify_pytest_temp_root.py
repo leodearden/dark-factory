@@ -194,6 +194,9 @@ async def test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_u
         )
 
 
+WAIT_SECS = 10.0
+
+
 @pytest.mark.asyncio
 async def test_a_verify_cancelled_while_its_leg_root_is_being_allocated_leaves_no_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -221,11 +224,11 @@ async def test_a_verify_cancelled_while_its_leg_root_is_being_allocated_leaves_n
         task = asyncio.create_task(run_verification(
             worktree, config, module, allow_cold_cache=False, max_retries=0, role='task',
         ))
-        assert await asyncio.to_thread(hold.entered.wait, 10.0)
+        assert await asyncio.to_thread(hold.entered.wait, WAIT_SECS)
         task.cancel()
         hold.release.set()
-        await asyncio.wait([task], timeout=10.0)
-        assert await asyncio.to_thread(hold.finished.wait, 10.0)
+        await asyncio.wait([task], timeout=WAIT_SECS)
+        assert await asyncio.to_thread(hold.finished.wait, WAIT_SECS)
 
     assert task.done()
     assert list(private_roots_dir().iterdir()) == []

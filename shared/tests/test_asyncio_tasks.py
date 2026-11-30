@@ -718,8 +718,7 @@ class TestAwaitAllThroughCancels:
         assert not waiter.done()
         second.set_result(2)
 
-        async with asyncio.timeout(5.0):
-            assert await waiter is None
+        assert await waiter is None
 
     async def test_a_caller_cancelled_repeatedly_ends_only_once_every_future_is_done_then_raises_the_cancel(self):
         future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
@@ -735,5 +734,4 @@ class TestAwaitAllThroughCancels:
         assert not future.cancelled()
         future.set_result(1)
         with pytest.raises(asyncio.CancelledError):
-            async with asyncio.timeout(5.0):
-                await waiter
+            await waiter

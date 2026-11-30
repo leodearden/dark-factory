@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from _held_private_root_call import held_under_private_roots
+from _orch_helpers import wait_responsive
 
 from orchestrator.pytest_temp_root import (
     PYTEST_TEMP_ROOT_ENV,
@@ -226,8 +227,7 @@ async def test_a_leg_cancelled_again_while_its_root_is_being_removed_ends_only_o
 
     with held_under_private_roots(shutil, 'rmtree') as hold:
         task = asyncio.create_task(leg())
-        async with asyncio.timeout(WAIT_SECS):
-            await in_body.wait()
+        await wait_responsive(in_body.wait(), label='the leg to reach its body')
         task.cancel()
         assert await asyncio.to_thread(hold.entered.wait, WAIT_SECS)
         task.cancel()
