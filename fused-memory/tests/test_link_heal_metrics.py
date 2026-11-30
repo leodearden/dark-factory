@@ -58,6 +58,7 @@ from fused_memory.maintenance.link_heal_metrics import (
     SweepMetrics,
     SweepMetricsTarget,
     check_summary_contract,
+    judge_series,
     summarize_series,
     summary_path,
     sweep_metric_series,
@@ -76,8 +77,9 @@ NOW = datetime(2026, 11, 15, 2, 15, tzinfo=UTC)
 DAY = timedelta(days=1)
 STAMP = format_stamp(NOW)
 THETA_KEYS = (
-    'runs_7d', 'writing_runs_7d', 'would_escape_7d', 'adjudication_failure_rate_7d',
-    'actions_planned_7d', 'skipped_cap_7d',
+    'runs_7d', 'run_days_7d', 'writing_runs_7d', 'would_escape_7d',
+    'would_escape_non_backlog_7d', 'adjudication_failure_rate_7d', 'actions_planned_7d',
+    'skipped_cap_7d',
 )
 LIMITS = RunLimits(
     max_actions_per_run=25, backlog_multiplier=5, write_failure_streak=3,
@@ -165,6 +167,15 @@ class TestOneRunsSeries:
         assert values['would_escape'] == 2
         assert values['skipped_cap'] == 4
 
+    def test_the_backlog_forecasts_are_counted_apart_over_both_runs(self):
+        plan = _run(1, would_escape=(MISFILE_SHARE_ANCHOR, BACKLOG_ANCHOR))
+        apply = _run(2, would_escape=(BACKLOG_ANCHOR,))
+
+        values = _values(sweep_metric_series(_view(plan, apply), project_id=DF, stamp=STAMP))
+
+        assert values['would_escape'] == 3
+        assert values['would_escape_backlog'] == 2
+
     def test_the_adjudication_counts_are_the_plan_runs(self):
         plan = _run(
             1, planned=6, adjudications_asked=20, adjudication_failed=1, adjudication_capped=3,
@@ -234,6 +245,18 @@ class TestTheSummary:
         assert summary['adjudications_asked_7d'] == 20
         assert summary['adjudication_failed_7d'] == 1
         assert summary['adjudication_failure_rate_7d'] == pytest.approx(0.05)
+
+    def test_the_non_backlog_escapes_are_the_escapes_less_the_backlog(self, tmp_path):
+        write_metric_series(_series(STAMP, would_escape=3, would_escape_backlog=2), tmp_path)
+        write_metric_series(
+            _series(format_stamp(NOW - DAY), would_escape=1, would_escape_backlog=1), tmp_path,
+        )
+
+        summary = summarize_series(tmp_path, now=NOW)
+
+        assert summary['would_escape_7d'] == 4
+        assert summary['would_escape_backlog_7d'] == 3
+        assert summary['would_escape_non_backlog_7d'] == 1
 
     def test_with_nothing_asked_the_rate_is_zero(self, tmp_path):
         write_metric_series(_series(STAMP), tmp_path)
@@ -305,6 +328,32 @@ class TestAMetricAnEarlierSeriesLacks:
         assert summary['actions_planned_7d'] == 3
         assert_theta_keys(summary)
 
+    def test_a_series_without_the_backlog_count_counts_every_escape_as_non_backlog(
+        self, tmp_path,
+    ):
+        write_metric_series(
+            _series(format_stamp(NOW - DAY), without='would_escape_backlog', would_escape=2),
+            tmp_path,
+        )
+        write_metric_series(_series(STAMP, would_escape=1, would_escape_backlog=1), tmp_path)
+
+        summary = summarize_series(tmp_path, now=NOW)
+
+        assert summary['would_escape_non_backlog_7d'] == 2
+
+    def test_the_first_run_after_the_backlog_count_still_writes_its_summary(self, tmp_path):
+        root = tmp_path / 'memory-evals'
+        earlier = _series(format_stamp(NOW - DAY), without='would_escape_backlog')
+        write_metric_series(earlier, root)
+        judge_series(root, earlier)
+
+        emitted = SweepMetricsTarget(root, DF).write(
+            _view(_run(1, would_escape=(BACKLOG_ANCHOR,))), NOW,
+        )
+
+        assert emitted.unwritten is None
+        assert emitted.summary_path.exists()
+
     @pytest.mark.parametrize('metric_id', CONTRACT_METRIC_IDS)
     def test_one_in_the_contract_fails_the_summary_naming_it(self, tmp_path, metric_id):
         write_metric_series(_series(format_stamp(NOW - DAY), without=metric_id), tmp_path)
@@ -321,7 +370,7 @@ def _complete_summary() -> dict[str, object]:
 
 
 class TestTheThetaKeyContract:
-    def test_the_producers_contract_is_thetas_six_keys(self):
+    def test_the_producers_contract_is_thetas_keys(self):
         assert THETA_SUMMARY_KEYS == THETA_KEYS
 
     def test_a_complete_summary_passes(self, tmp_path):
@@ -611,7 +660,10 @@ class TestAReportModeSweepLeavesItsSeriesAndTheSummary:
 
         assert BACKLOG_ANCHOR in report.view.plan.counts.would_escape
         assert BACKLOG_ANCHOR not in {escape.anchor for escape in filer.escapes}
-        assert _summary(tmp_path)['would_escape_7d'] == 1
+        summary = _summary(tmp_path)
+        assert summary['would_escape_7d'] == 1
+        assert summary['would_escape_backlog_7d'] == 1
+        assert summary['would_escape_non_backlog_7d'] == 0
 
     @pytest.mark.asyncio
     async def test_a_misfile_share_the_plan_forecasts_is_counted_and_writes_nothing(
@@ -634,7 +686,9 @@ class TestAReportModeSweepLeavesItsSeriesAndTheSummary:
         assert MISFILE_SHARE_ANCHOR in report.view.plan.counts.would_escape
         assert MISFILE_SHARE_ANCHOR not in {escape.anchor for escape in filer.escapes}
         assert harness.mem0.write_count == 0
-        assert _summary(tmp_path)['would_escape_7d'] == 1
+        summary = _summary(tmp_path)
+        assert summary['would_escape_7d'] == 1
+        assert summary['would_escape_non_backlog_7d'] == 1
 
 
 class TestTheAdjudicationFiguresReachTheSummary:
