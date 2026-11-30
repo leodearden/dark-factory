@@ -474,6 +474,18 @@ class Backfill:
     def writes(self) -> list[dict[str, Any]]:
         return [arguments for tool, arguments in self.calls if tool == WRITE_TOOL]
 
+    def ledger_insert_run(self, run_id: str, mode: str) -> None:
+        """A run row as another backfill run would have ledgered it."""
+        conn = sqlite3.connect(self.ledger_path)
+        try:
+            with conn:
+                conn.execute(
+                    'INSERT INTO runs (run_id, mode, started_at) VALUES (?, ?, ?)',
+                    (run_id, mode, NOW.isoformat()),
+                )
+        finally:
+            conn.close()
+
     def ledger_rows(self, table: str) -> list[dict[str, Any]]:
         if not self.ledger_path.exists():
             return []
@@ -733,6 +745,12 @@ class TestApply:
         assert report['projects'][REIFY]['children']['already_marked'] == [CHILDREN.judge_reify]
 
 
+def sharing_prefix(run_id: str) -> str:
+    """Another run id with *run_id*'s first 8 characters."""
+    rest = '0' * 24 if run_id[8:] != '0' * 24 else 'f' * 24
+    return run_id[:8] + rest
+
+
 def link_keys(backfill: Backfill, project: str, child: str) -> dict[str, Any]:
     payload = backfill.harness.mem0.payload(project, child)
     return {key: payload.get(key) for key in (PARENT_ID_KEY, 'kind', CONTESTED_METADATA_KEY)}
@@ -817,6 +835,34 @@ class TestUndo:
         await applied_run(backfill, capsys)
 
         code, report = await backfill.undo(capsys, 'ffffffff')
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
+
+    @pytest.mark.parametrize('ref_length', [0, 3, 7], ids=['empty', 'three', 'seven'])
+    async def test_a_run_ref_shorter_than_eight_characters_is_refused(
+        self, backfill, capsys, ref_length,
+    ):
+        apply_run = await applied_run(backfill, capsys)
+
+        code, report = await backfill.undo(capsys, apply_run[:ref_length])
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
+
+    async def test_a_run_ref_that_is_not_lowercase_hex_is_refused(self, backfill, capsys):
+        apply_run = await applied_run(backfill, capsys)
+
+        code, report = await backfill.undo(capsys, apply_run.upper())
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
+
+    async def test_a_run_ref_naming_two_runs_is_refused(self, backfill, capsys):
+        apply_run = await applied_run(backfill, capsys)
+        backfill.ledger_insert_run(sharing_prefix(apply_run), 'dry_run')
+
+        code, report = await backfill.undo(capsys, apply_run[:8])
 
         assert (code, report) == (mod.EXIT_REFUSED, None)
         assert backfill.writes() == []

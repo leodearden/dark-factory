@@ -953,8 +953,15 @@ async def _apply(
     return Outcome(document, EXIT_FAILED if failed else _survey_exit_code(surveys))
 
 
+#: A reference to a run: its id or a prefix of it, as link-heal's own --undo
+#: accepts one, so a typo cannot widen into another run.
+RUN_REF = re.compile(r'[0-9a-f]{8,32}')
+
+
 def _undo_target(ledger: WindowContestLedger, run_ref: str) -> str:
     """The apply run *run_ref* names, refused unless it may still have a mark in place."""
+    if not RUN_REF.fullmatch(run_ref):
+        raise Refused(f'{run_ref!r} is not a run reference: expected 8-32 hex characters')
     matches = ledger.runs_matching(run_ref)
     if not matches:
         raise Refused(f'no backfill run is named {run_ref!r}')
