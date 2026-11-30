@@ -10,16 +10,21 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from shared.account_reserve import WorkClass, WorkKind
+from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
+from shared.testing import make_gate_mock
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.roles import IMPLEMENTER
+from orchestrator.config import FusedMemoryConfig, OrchestratorConfig, SandboxConfig
 from orchestrator.overrides import OverrideStore
 from orchestrator.reserve_work_class import task_work_class
-from orchestrator.scheduler import Scheduler
+from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.task_priority import PINNED, TaskPriority, TaskPriorityLookup
+from orchestrator.workflow import TaskWorkflow
 
 PROJECT = 'p'
 
@@ -143,3 +148,45 @@ class TestPins:
             return TaskPriority(tier=PINNED, pinned=False, base_tier='low')
 
         assert _class_now(inherited, 'I', 'low').tier == PINNED
+
+
+def _answering(tier: str) -> TaskPriorityLookup:
+    def lookup(task_id: str) -> TaskPriority:
+        return TaskPriority(tier=tier, pinned=False, base_tier=tier)
+
+    return lookup
+
+
+class TestTaskRoles:
+
+    @pytest.mark.asyncio
+    async def test_a_role_invocation_declares_the_tasks_live_class(self, tmp_path: Path) -> None:
+        gate = make_gate_mock()
+        workflow = TaskWorkflow(
+            assignment=TaskAssignment(
+                task_id='4242', task={'id': '4242', 'title': 'T', 'priority': 'low'}, modules=[],
+            ),
+            config=OrchestratorConfig(
+                project_root=tmp_path, fused_memory=FusedMemoryConfig(project_id=PROJECT),
+                sandbox=SandboxConfig(enabled=False),
+            ),
+            git_ops=MagicMock(),
+            scheduler=FakeScheduler(),  # type: ignore[arg-type]
+            briefing=FakeBriefing(),  # type: ignore[arg-type]
+            mcp=FakeMcp(),  # type: ignore[arg-type]
+            usage_gate=gate,
+            task_priority=_answering('critical'),
+        )
+
+        with patch(
+            'orchestrator.workflow.invoke_agent',
+            new=AsyncMock(return_value=AgentResult(success=True, output='done')),
+        ):
+            await workflow._invoke(IMPLEMENTER, fixed_prompt('p'), tmp_path)
+
+        declared = gate.invoke_slot.call_args.kwargs['work_class']
+        assert not isinstance(declared, WorkClass)
+        assert resolve_work_class(declared) == WorkClass(
+            kind=WorkKind.TASK, project_id=PROJECT, tier='critical', task_id='4242',
+            role=IMPLEMENTER.name,
+        )
