@@ -2560,6 +2560,7 @@ class TestAlreadyLandedGateTickView:
         git_ops_double.config = h.git_ops.config
         git_ops_double.list_local_branches = AsyncMock(return_value=frozenset({'main'}))
         git_ops_double.find_merge_marker = AsyncMock(return_value=None)
+        git_ops_double.resolve_branch_sha = AsyncMock(return_value='c' * 40)
         h.git_ops = git_ops_double
 
         gate = _GateProbe(h)
@@ -2570,7 +2571,9 @@ class TestAlreadyLandedGateTickView:
         git_ops_double.find_merge_marker.assert_awaited_once_with(
             branch, gate_on_existing_ref=False,
         )
-        git_ops_double.resolve_branch_sha.assert_not_awaited()
+        git_ops_double.resolve_branch_sha.assert_awaited_once_with(
+            h.git_ops.config.main_branch,
+        )
 
 
 # ---------------------------------------------------------------------------
