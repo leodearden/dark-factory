@@ -20,7 +20,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -639,4 +639,116 @@ class TestLedgerResolution:
         with pytest.raises(SystemExit) as exc:
             mod.main(['--db', str(tmp_path / 'x.db'), '--project-root', str(tmp_path)])
         assert exc.value.code == 2
+        assert capsys.readouterr().out == ''
+
+
+def _revert(world: World, *extra: str) -> int:
+    argv = ['--db', str(world.db), '--project-id', PROJECT_ID, *extra]
+    return asyncio.run(mod.run(mod.build_parser().parse_args(argv), memory=world.svc))
+
+
+def _ledger_rows(db: Path) -> list[tuple[Any, ...]]:
+    with closing(sqlite3.connect(db)) as conn:
+        return conn.execute('SELECT * FROM recon_ledger ORDER BY record_kind, flag_type, run_id').fetchall()
+
+
+def _stored_row(world: World, name: str) -> ReconLedgerRecord:
+    async def read():
+        store = ReconLedgerStore(world.db)
+        await store.initialize()
+        try:
+            return await store.get_by_identity(
+                PROJECT_ID, RECORD_KIND_CONSOLIDATION_PROPOSAL, '', TOPICS[name], PROPOSAL_RUN,
+            )
+        finally:
+            await store.close()
+
+    row = asyncio.run(read())
+    assert row is not None
+    return row
+
+
+class TestRevert:
+    def test_an_execution_is_undone_and_the_row_moves_to_reverted(self, executor_ledger, capsys):
+        world = executor_ledger
+        execution = _stored_outcome(world, 'EXEC')
+        assert execution.canonical_id in world.svc.records
+
+        code = _revert(world, '--revert', world.key('EXEC'))
+
+        assert code == 0
+        assert execution.canonical_id not in world.svc.records
+        assert execution.tagged_ids
+        for member in execution.tagged_ids:
+            metadata = world.svc.metadata_of(member)
+            assert 'topic' not in metadata
+            assert 'x_auto_consolidated_run' not in metadata
+        row = _stored_row(world, 'EXEC')
+        assert row.state == 'reverted'
+        retention = timedelta(days=world.svc.config.consolidation_auto.outcome_retention_days)
+        assert row.expires_at == (datetime.fromisoformat(execution.acted_at) + retention).isoformat()
+        capsys.readouterr()
+        _, out, _ = _main(capsys, _listing_args(world))
+        assert world.key('EXEC') in _section(out, 'reverted')
+
+    def test_a_second_revert_writes_nothing(self, executor_ledger, capsys):
+        world = executor_ledger
+        assert _revert(world, '--revert', world.key('EXEC')) == 0
+        writes, rows = world.svc.write_awaits(), _ledger_rows(world.db)
+
+        assert _revert(world, '--revert', world.key('EXEC')) == 4
+
+        assert world.svc.write_awaits() == writes
+        assert _ledger_rows(world.db) == rows
+
+    @pytest.mark.parametrize('key', [
+        f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/{TOPICS["DROP"]}/{PROPOSAL_RUN}',
+        f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/no-such-topic/{PROPOSAL_RUN}',
+        f'cycle_summary/{TOPICS["EXEC"]}/{PROPOSAL_RUN}',
+        f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/{TOPICS["EXEC"]}',
+        f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/{TOPICS["EXEC"]}/{PROPOSAL_RUN}/extra',
+    ], ids=['not-an-execution', 'unknown', 'wrong-kind', 'too-few-parts', 'too-many-parts'])
+    def test_a_key_naming_no_execution_writes_nothing(self, executor_ledger, capsys, key):
+        world = executor_ledger
+        records, rows = {k: dict(v) for k, v in world.svc.records.items()}, _ledger_rows(world.db)
+
+        assert _revert(world, '--revert', key) == 4
+
+        assert world.svc.records == records
+        assert world.svc.write_awaits() == (0, 0, 0, 0)
+        assert _ledger_rows(world.db) == rows
+        assert capsys.readouterr().err
+
+    def test_a_refused_store_mutation_writes_nothing(self, executor_ledger, capsys, tmp_path, monkeypatch):
+        world = executor_ledger
+        monkeypatch.setenv('MEM0_DIR', str(tmp_path / 'no-such-mem0-dir'))
+        rows = _ledger_rows(world.db)
+
+        assert _revert(world, '--revert', world.key('EXEC')) == 4
+
+        assert world.svc.write_awaits() == (0, 0, 0, 0)
+        assert _ledger_rows(world.db) == rows
+
+    def test_json_prints_the_revert_result(self, executor_ledger, capsys):
+        world = executor_ledger
+        execution = _stored_outcome(world, 'EXEC')
+
+        assert _revert(world, '--revert', world.key('EXEC'), '--json') == 0
+
+        result = json.loads(capsys.readouterr().out)
+        assert result['ledger_key'] == world.key('EXEC')
+        assert result['canonical_deleted'] == execution.canonical_id
+        assert sorted(result['untagged']) == sorted(execution.tagged_ids)
+        assert result['failures'] == []
+        assert result['reverted'] is True
+
+    @pytest.mark.parametrize('selector', [('--since', SINCE), ('--until', SINCE), ('--run-id', PROPOSAL_RUN)])
+    def test_revert_is_refused_beside_a_listing_selector(self, executor_ledger, capsys, selector):
+        world = executor_ledger
+        rows = _ledger_rows(world.db)
+
+        assert _revert(world, '--revert', world.key('EXEC'), *selector) == 2
+
+        assert world.svc.write_awaits() == (0, 0, 0, 0)
+        assert _ledger_rows(world.db) == rows
         assert capsys.readouterr().out == ''
