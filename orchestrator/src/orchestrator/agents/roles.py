@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Literal, TypeVar
 
 from shared.defects import DefectOrigin, IssueKind, RulingSubject
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.followup_items import (
     BUNDLE_MINTED_DEFECT_ORIGIN,
     FOLLOWUP_ITEMS_METADATA_KEY,
@@ -1725,7 +1726,9 @@ candidate so it is captured deterministically instead of left for a downstream
 reaper to maybe recover:
 """ + submit_only_instructions(
     '{"source": "agent-followup", "spawn_context": "agent_followup",\n'
-    '"spawned_from": "<this task id>", "files": ["<every file any item names>", ...],\n'
+    '"spawned_from": "<this task id>",\n'
+    f'"{FILED_FROM_PROJECT_KEY}": "<your project_id from the Agent Identity section>",\n'
+    '"files": ["<every file any item names>", ...],\n'
     f'"{FOLLOWUP_ITEMS_METADATA_KEY}": [{{"summary": "<one standalone line, at most {MAX_SUMMARY_CHARS} chars>",\n'
     '"files": ["path/to/file.py", ...]}, ...]}',
     outcome_target='iteration log',
@@ -1745,7 +1748,8 @@ reaper to maybe recover:
         "overwrites any you send, which is what makes a re-filed observation dedupe.\n"
         "The submit boundary also makes the follow-up depend on this task while this\n"
         "task is unfinished, so it cannot dispatch before your work lands; send no\n"
-        "`dependencies` for that (docs/task-authoring.md §3.5).\n"
+        f"`dependencies` for that. The edge applies only when `{FILED_FROM_PROJECT_KEY}`\n"
+        "names the project you file into (docs/task-authoring.md §3.5).\n"
         f"A `{FOLLOWUP_ITEMS_REFUSED_ERROR}` error is the exception to skipping: it is\n"
         "correctable, so fix what its `reason` and `detail` name (add the file to the\n"
         "top-level `files`, or move the extra items into a second call) and resubmit once.\n"
