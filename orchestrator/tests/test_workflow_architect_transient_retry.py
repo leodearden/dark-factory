@@ -1,4 +1,18 @@
-"""DEFECT B (task 3143): the architect's transient-glitch retry must not be
+"""The architect failure ladder in ``_plan()``: salvage, provider-5xx requeue,
+in-dispatch retry, terminal block.
+
+Each rung is pinned by the dispatch count and the exit it produces:
+
+- a finalized plan on disk is salvaged, whatever the run's failure;
+- a provider 5xx re-pends the row onto the scheduler's transient lane with no
+  L0 and no steward (plans/server-side-api-error-handling-prd.md task θ,
+  contract C2);
+- a zero-work failure buys one in-dispatch retry (DEFECT B, below), and so
+  does a zero-turn timeout (reify 6644), the same one retry the execute loop's
+  zero-output breaker gives that shape;
+- everything else, and any second occurrence, blocks.
+
+DEFECT B (task 3143): the architect's transient-glitch retry must not be
 gated on ``result.success``.
 
 ``_plan``'s anomalous-premature-exit heuristic (turns <= 2, cost < $0.20, no
@@ -26,6 +40,8 @@ from shared.cli_invoke import AgentResult
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.requeue_cause import RequeueCause
+from orchestrator.scheduler import BlastRadiusResult, Scheduler, TerminalExitRejection
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 
@@ -36,6 +52,7 @@ class _Fixture:
     mark_blocked: AsyncMock
     handle_no_plan: AsyncMock
     invoke: AsyncMock
+    scheduler: MagicMock
 
 
 def _empty_output_failure() -> AgentResult:
@@ -63,6 +80,54 @@ def _cli_input_rejected_failure() -> AgentResult:
             'Error: Input must be provided either through stdin or as a '
             'prompt argument when using --print\n'
         ),
+    )
+
+
+def _fast_server_error() -> AgentResult:
+    """A 529 surfaced after the CLI exhausted its own internal retries."""
+    return AgentResult(
+        success=False,
+        output='API Error: 529 Overloaded',
+        subtype='',
+        turns=0,
+        cost_usd=0.0,
+        duration_ms=240_000,
+        api_error_status=529,
+        timed_out=False,
+    )
+
+
+def _flushed_server_error_kill() -> AgentResult:
+    """The 2026-07-29 incident shape: a watchdog kill that flushed a 529."""
+    return AgentResult(
+        success=False,
+        output='',
+        subtype='error_empty_output',
+        turns=0,
+        cost_usd=0.0,
+        duration_ms=120_000,
+        timed_out=True,
+        transcript_turns=0,
+        api_error_status=529,
+    )
+
+
+def _zero_turn_timeout(*, transcript_turns: int | None = 0) -> AgentResult:
+    """The reify-6644 shape: the first API call never returned, so the
+    pre-turn-1 startup grace killed the run with no status to flush.
+
+    ``transcript_turns=None`` is the same kill with the transcript unread.
+    """
+    return AgentResult(
+        success=False,
+        output='',
+        subtype='error_empty_output',
+        timed_out=True,
+        transcript_turns=transcript_turns,
+        turns=0,
+        cost_usd=0.0,
+        duration_ms=120_000,
+        api_error_status=None,
     )
 
 
@@ -110,6 +175,9 @@ def _make(
     scheduler.set_task_status = AsyncMock()
     scheduler.update_task = AsyncMock(return_value=True)
     scheduler.get_status = AsyncMock(return_value='in-progress')
+    scheduler.handle_blast_radius_expansion = AsyncMock(
+        return_value=BlastRadiusResult(applied=True),
+    )
 
     git_ops = MagicMock()
     git_ops.get_main_sha = AsyncMock(return_value='currentmain')
@@ -150,10 +218,13 @@ def _make(
         mark_blocked=mark_blocked,
         handle_no_plan=handle_no_plan,
         invoke=invoke,
+        scheduler=scheduler,
     )
 
 
-def _write_finalized_plan(artifacts: TaskArtifacts, *, steps: int = 2) -> None:
+def _write_finalized_plan(
+    artifacts: TaskArtifacts, *, steps: int = 2, files: tuple[str, ...] = (),
+) -> None:
     artifacts.write_plan({
         '_finalized_at': '2026-08-03T12:00:00Z',
         'analysis': 'a',
@@ -162,7 +233,7 @@ def _write_finalized_plan(artifacts: TaskArtifacts, *, steps: int = 2) -> None:
              'status': 'pending', 'commit': None}
             for i in range(1, steps + 1)
         ],
-        'files': [],
+        'files': list(files),
         'prerequisites': [],
         'design_decisions': [],
         'reuse': [],
@@ -216,6 +287,100 @@ class TestTransientFailureIsRetriedOnce:
         f.mark_blocked.assert_not_called()
 
 
+def _write_partial_plan(artifacts: TaskArtifacts) -> None:
+    """Steps from an earlier session that was cut off before finalizing."""
+    artifacts.write_plan({
+        'analysis': 'a',
+        'steps': [
+            {'id': 'step-1', 'description': 'do it', 'type': 'impl',
+             'status': 'pending', 'commit': None},
+        ],
+        'files': [],
+        'prerequisites': [],
+        'design_decisions': [],
+        'reuse': [],
+    })
+
+
+@pytest.mark.asyncio
+class TestZeroTurnTimeoutIsRetriedOnce:
+    """A timeout that never reached a model turn buys the one retry the
+    execute loop's zero-output breaker gives the same shape (reify 6644)."""
+
+    async def _drive(
+        self,
+        tmp_path: Path,
+        *,
+        partial_plan_on_disk: bool,
+        first: AgentResult | None = None,
+    ) -> _Fixture:
+        calls = {'n': 0}
+
+        async def _scripted(*_args, **_kwargs) -> AgentResult:
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return first or _zero_turn_timeout()
+            _write_finalized_plan(f.artifacts)
+            return _succeeded()
+
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=_scripted,
+        )
+        if partial_plan_on_disk:
+            _write_partial_plan(f.artifacts)
+        await f.wf._plan()
+        return f
+
+    async def test_zero_turn_timeout_is_retried(self, tmp_path: Path):
+        f = await self._drive(tmp_path, partial_plan_on_disk=False)
+
+        assert f.invoke.await_count == 2
+        f.mark_blocked.assert_not_called()
+
+    async def test_earlier_sessions_partial_plan_does_not_veto_the_retry(self, tmp_path: Path):
+        f = await self._drive(tmp_path, partial_plan_on_disk=True)
+
+        assert f.invoke.await_count == 2
+        f.mark_blocked.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ('partial_plan_on_disk', 'dispatches'),
+        [
+            pytest.param(False, 2, id='nothing_on_disk_retries'),
+            pytest.param(True, 1, id='plan_on_disk_may_be_this_runs'),
+        ],
+    )
+    async def test_unread_transcript_keeps_the_plan_on_disk_veto(
+        self, tmp_path: Path, partial_plan_on_disk: bool, dispatches: int,
+    ):
+        """With no transcript count, nothing proves this run wrote nothing:
+        ``is_zero_output_timeout`` falls back to JSON counters a timed-out run
+        never fills, so a plan on disk may be this run's partial work."""
+        f = await self._drive(
+            tmp_path,
+            partial_plan_on_disk=partial_plan_on_disk,
+            first=_zero_turn_timeout(transcript_turns=None),
+        )
+
+        assert f.invoke.await_count == dispatches
+        assert f.mark_blocked.await_count == 2 - dispatches
+
+    async def test_second_zero_turn_timeout_blocks(self, tmp_path: Path):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[_zero_turn_timeout(), _zero_turn_timeout()],
+        )
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 2
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.args[0].startswith('Planning failed: ')
+
+
 @pytest.mark.asyncio
 class TestTransientRetryIsBounded:
     """BOUNDEDNESS: exactly one extra dispatch, never a loop.  A second
@@ -254,13 +419,6 @@ class TestNonTransientKindsStayTerminal:
             ),
             pytest.param(
                 AgentResult(
-                    success=False, output='', subtype='error_empty_output',
-                    turns=0, cost_usd=0.0, api_error_status=503,
-                ),
-                id='api_error',
-            ),
-            pytest.param(
-                AgentResult(
                     success=False, output='model not found', subtype='',
                     turns=0, cost_usd=0.0, api_error_status=404,
                 ),
@@ -270,8 +428,9 @@ class TestNonTransientKindsStayTerminal:
                 AgentResult(
                     success=False, output='', subtype='error_empty_output',
                     turns=0, cost_usd=0.0, duration_ms=600_000, timed_out=True,
+                    transcript_turns=12,
                 ),
-                id='timed_out',
+                id='productive_timeout',
             ),
             pytest.param(
                 # An architect SIGKILLed from OUTSIDE (OOM killer, not our
@@ -368,4 +527,118 @@ class TestSuccessPathHeuristicUnchanged:
         await f.wf._plan()
 
         assert f.invoke.await_count == 2
+        f.mark_blocked.assert_not_called()
+
+
+_SERVER_ERROR_SHAPES = [
+    pytest.param(_fast_server_error(), id='fast_529'),
+    pytest.param(_flushed_server_error_kill(), id='flushed_529_kill'),
+]
+
+
+@pytest.mark.asyncio
+class TestServerErrorRequeuesWithoutSteward:
+    """A provider 5xx re-pends the row onto the transient lane on the first
+    occurrence: no in-dispatch retry, no ``_mark_blocked``, no L0 and so no
+    steward dispatched into the same degraded API."""
+
+    @pytest.mark.parametrize('result', _SERVER_ERROR_SHAPES)
+    async def test_exits_requeued_without_blocking(self, tmp_path: Path, result: AgentResult):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[result, _succeeded()],
+        )
+
+        outcome = await f.wf._plan()
+
+        assert outcome is WorkflowOutcome.REQUEUED
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_not_called()
+        f.scheduler.set_task_status.assert_awaited_once_with(f.wf.task_id, 'pending')
+
+    @pytest.mark.parametrize('result', _SERVER_ERROR_SHAPES)
+    async def test_report_feeds_the_transient_lane(self, tmp_path: Path, result: AgentResult):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[result, _succeeded()],
+        )
+
+        await f.wf._plan()
+
+        report = f.wf._terminal_report
+        assert report is not None
+        assert report.outcome is WorkflowOutcome.REQUEUED
+        assert report.api_error_status == 529
+        assert report.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR
+        assert report.reason.startswith('Planning failed: agent API error: HTTP 529')
+        assert report.phase == f.wf.machine.state
+
+        scheduler = Scheduler(OrchestratorConfig(project_root=tmp_path, max_per_module=1))
+        genuine = scheduler.record_requeue(
+            f.wf.task_id,
+            phase='plan',
+            reason=report.reason,
+            detail=report.detail,
+            run_id='r',
+            cost_usd=0.0,
+            api_error_status=report.api_error_status,
+            requeue_cause=report.requeue_cause,
+        )
+        assert genuine == 0
+        assert scheduler.transient_requeue_count(f.wf.task_id) == 1
+
+    async def test_client_error_still_blocks(self, tmp_path: Path):
+        rate_limited = AgentResult(
+            success=False, output='API Error: 429', subtype='',
+            turns=0, cost_usd=0.0, api_error_status=429, timed_out=False,
+        )
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[rate_limited, _succeeded()],
+        )
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.args[0].startswith('Planning failed: ')
+
+    async def test_finalized_plan_on_disk_outranks_the_requeue(self, tmp_path: Path):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[_fast_server_error(), _succeeded()],
+        )
+        _write_finalized_plan(f.artifacts, steps=3, files=('mod_a/x.py',))
+
+        outcome = await f.wf._plan()
+
+        assert outcome is WorkflowOutcome.PLANNED
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_not_called()
+        f.handle_no_plan.assert_not_awaited()
+        assert (f.wf.task_id, 'pending') not in [
+            call.args for call in f.scheduler.set_task_status.await_args_list
+        ]
+        assert len(f.wf.plan.get('steps', [])) == 3
+
+    async def test_done_row_drops_the_requeue(self, tmp_path: Path):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[_fast_server_error(), _succeeded()],
+        )
+        f.scheduler.set_task_status.side_effect = TerminalExitRejection(
+            task_id=f.wf.task_id,
+            old_status='done',
+            target_status='pending',
+            raw='terminal-exit gate',
+        )
+
+        outcome = await f.wf._plan()
+
+        assert outcome is WorkflowOutcome.DONE
         f.mark_blocked.assert_not_called()

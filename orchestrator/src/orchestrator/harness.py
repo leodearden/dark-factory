@@ -1071,11 +1071,12 @@ class TaskReport:
     # the ``agent API error: HTTP <n>`` marker regex over block_reason
     # survives only as the legacy fallback.
     #
-    # Like block_detail above, this is deliberately IN-MEMORY ONLY: it is
-    # neither persisted by run_store.save_task_result nor emitted on the
-    # EventType.task_completed payload.  The cap-exhaust forensics that would
-    # consume it (the transient breakdown / HTTP-status distribution) are PRD
-    # task θ's scope, and that is where the durability question belongs.
+    # Like block_detail above, this is IN-MEMORY ONLY: it is neither
+    # persisted by run_store.save_task_result nor emitted on the
+    # EventType.task_completed payload.  The cap-exhaust forensics read
+    # RequeueRecord.server_error_status, which record_requeue stamps in
+    # memory; their durable trail is the HTTP-status distribution on the
+    # retry_cap_exhausted event (task 3322).
     api_error_status: int | None = None
     # Task 6771: the structured cause of a REQUEUED outcome, mapped from
     # ``TerminalReport.requeue_cause`` in _run_slot and passed to
@@ -11616,7 +11617,7 @@ class Harness:
                 # Task 3315 (PRD contract C2): the structured 5xx evidence is
                 # the PRIMARY transient-routing signal (INV-1).  A report
                 # without it (None) falls back to the legacy marker regex
-                # over block_reason inside is_transient_api_requeue.  This
+                # over block_reason inside transient_api_error_status.  This
                 # closes the TerminalReport -> TaskReport -> record_requeue
                 # -> _transient_requeue_counts chain.
                 api_error_status=report.api_error_status,

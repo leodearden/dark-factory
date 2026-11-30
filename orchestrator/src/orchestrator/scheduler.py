@@ -11,7 +11,7 @@ import math
 import random
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -308,6 +308,7 @@ __all__ = [
     'normalize_lock',
     'files_to_modules',
     'McpSessionLike',
+    'RequeueLane',
     'RequeueRecord',
     'TaskAssignment',
     'Scheduler',
@@ -321,6 +322,7 @@ __all__ = [
     'extract_structured_rejection',
     'is_transient_rejection',
     'is_transient_api_requeue',
+    'transient_api_error_status',
 ]
 
 
@@ -615,29 +617,39 @@ def is_transient_rejection(rejection: str | None) -> bool:
 
 
 # LEGACY FALLBACK ONLY as of task 3315 (PRD contract C2).  The PRIMARY
-# transient-routing signal is now the STRUCTURED ``api_error_status`` field,
+# transient-routing signal is the STRUCTURED ``api_error_status`` field,
 # threaded ``TerminalReport -> TaskReport -> Scheduler.record_requeue`` and
-# checked first by ``is_transient_api_requeue`` (INV-1 "structured field over
-# regex").  This regex survives only for reasons produced by phases that do
-# not yet carry the field — the producers land in the sibling PRD tasks γ
-# (execute), η (review) and θ (planning/simple_task) — and it is the one and
-# only site that still parses the marker.
+# checked first by ``transient_api_error_status`` (INV-1 "structured field
+# over regex").  Every 5xx REQUEUED producer now sets that field: γ
+# (execute), ι (debugfix), η (review) and θ (planning and simple_task, task
+# 3322).  This regex is the defensive fallback for a reason that carries the
+# marker without the field, and it is the one and only site that still
+# parses the marker.
 #
-# The marker itself is produced solely by
-# ``shared.cli_invoke.classify_agent_failure`` (its 5xx rule and its generic
-# ``api_error_status`` rule).  PLANNING is its sole producer in a block reason
-# today: the architect path writes it via ``_mark_blocked('Planning failed:
-# ...')`` and ``_handle_no_plan_failure``.  The EXECUTE phase never calls
-# ``classify_agent_failure`` at all (PRD background §3), and
-# ``_run_simple_task`` uses the classification only to decide its
-# fall-through to the architect path — it does not write block_reason.
+# The marker is composed by ``shared.cli_invoke.classify_agent_failure`` (its
+# 5xx rule and its generic ``api_error_status`` rule) and, on the 5xx
+# requeue paths, by
+# ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._requeue_on_server_error``.
+# A planning failure with a NON-5xx status still writes it into a block
+# reason via ``_mark_blocked('Planning failed: ...')``.
 _API_ERROR_REASON_RE = re.compile(r'agent API error: HTTP (\d{3})')
 
 
 def is_transient_api_requeue(
     reason: str | None, *, api_error_status: int | None = None,
 ) -> bool:
-    """True when a requeue was caused by a transient server-side (5xx) API error.
+    """True when :func:`transient_api_error_status` resolves a 5xx for this requeue."""
+    return transient_api_error_status(reason, api_error_status=api_error_status) is not None
+
+
+def transient_api_error_status(
+    reason: str | None, *, api_error_status: int | None = None,
+) -> int | None:
+    """The 5xx status that makes a requeue transient, or None when it is not.
+
+    Returns *api_error_status* when it is a 5xx, else the status of the
+    ``"agent API error: HTTP <status>"`` marker in *reason* when that is a
+    5xx, else None.
 
     FIELD-FIRST (task 3315, PRD contract C2 / INV-1 "structured field over
     regex"), but POSITIVE-ONLY: EITHER signal suffices and NEITHER can veto
@@ -646,32 +658,27 @@ def is_transient_api_requeue(
     1. *api_error_status* — the STRUCTURED status threaded
        ``TerminalReport -> TaskReport -> Scheduler.record_requeue`` from
        ``AgentResult.api_error_status``.  This is the primary signal and
-       needs no cooperation from the prose of *reason*: a 5xx here
-       short-circuits True before *reason* is even looked at.
-    2. The ``"agent API error: HTTP <status>"`` marker in *reason* — retained
-       ONLY as a LEGACY FALLBACK, for reasons produced by phases that do not
-       yet carry the field (the producers land in the sibling PRD tasks γ
-       (execute), η (review) and θ (planning/simple_task)).  This is the one
+       needs no cooperation from the prose of *reason*: a 5xx here is
+       returned before *reason* is even looked at.
+    2. The marker in *reason* — retained ONLY as a LEGACY FALLBACK, for a
+       reason that carries the marker without the field.  This is the one
        and only site that still parses that marker.
 
     Source 1 is consulted first, but a ``None`` OR NON-5xx status means only
-    "no evidence from the field" — never an authoritative False — so it falls
+    "no evidence from the field", never an authoritative None, so it falls
     THROUGH to source 2.  Conflicting evidence (e.g. ``api_error_status=400``
-    alongside a ``HTTP 503`` marker in *reason*) therefore resolves
-    TRANSIENT; that disagreement is pinned both ways by
+    alongside a ``HTTP 503`` marker in *reason*) therefore returns the
+    marker's 503; that disagreement is pinned both ways by
     ``test_non_5xx_field_does_not_veto_legacy_marker`` and
     ``test_5xx_field_wins_without_any_marker``.  The asymmetry is deliberate
-    (PRD resolved decision 5): the field defaults ``None`` at every product
-    construction site until tasks γ/η/θ land, so reading its absence as
-    authoritative-False would silently delete the existing planning-phase
-    transient lane.  Producers derive both signals from the same
-    ``AgentResult`` via ``classify_agent_failure``, so in practice they
-    cannot disagree today.
+    (PRD resolved decision 5): a reason that predates its producer setting
+    the field must still route transient.  Producers derive both signals
+    from the same ``AgentResult``, so in practice they cannot disagree.
 
     Both sources classify through ``shared.cli_invoke.is_server_error_status``,
     the single canonical definition of the 5xx band (INV-5) — the band is
     deliberately NOT re-encoded here.  HTTP 4xx (client/auth errors) and
-    non-API reasons return False and still count against ``requeue_cap``.
+    non-API reasons return None and still count against ``requeue_cap``.
 
     Note: HTTP 429 (rate-limit / too-many-requests) is intentionally
     classified as non-transient.  Unlike a server-side 5xx overload that
@@ -679,18 +686,16 @@ def is_transient_api_requeue(
     problem that benefits from human review.  To change this policy, also
     update the ``test_false_for_non_transient`` parametrize list and the
     PRD's resolved decision 1 (``plans/server-side-api-error-handling-prd.md``).
-
-    *api_error_status* is keyword-only and defaults ``None``, so every
-    pre-existing positional caller is source-compatible.
     """
     if is_server_error_status(api_error_status):
-        return True
+        return api_error_status
     if not reason:
-        return False
+        return None
     m = _API_ERROR_REASON_RE.search(reason)
     if m is None:
-        return False
-    return is_server_error_status(int(m.group(1)))
+        return None
+    marker_status = int(m.group(1))
+    return marker_status if is_server_error_status(marker_status) else None
 
 
 # Hard ceiling on the exponent used by `transient_requeue_cooldown` (task 3317
@@ -768,13 +773,23 @@ def transient_requeue_cooldown(
     return uniform(envelope / 2, envelope), envelope
 
 
+class RequeueLane(enum.StrEnum):
+    """Which retry-cap counter a requeue fed, as ``Scheduler.record_requeue`` decided."""
+
+    GENUINE = 'genuine'
+    TRANSIENT = 'transient'
+    NON_COUNTING = 'non_counting'
+
+
 @dataclass(frozen=True)
 class RequeueRecord:
     """A single REQUEUED outcome for a task, tracked for the retry cap.
 
     Instances accumulate in ``Scheduler._requeue_history`` until a DONE
     outcome clears them or the cap is hit and a cap-exhaust escalation is
-    submitted.  Fields mirror the cap-exhaust report layout.
+    submitted.  Fields mirror the cap-exhaust report layout.  ``lane`` and
+    ``server_error_status`` are stamped once by ``record_requeue``, so the
+    cap-exhaust breakdown reads them rather than re-deriving them.
     """
 
     attempt: int
@@ -785,6 +800,48 @@ class RequeueRecord:
     cost_usd: float
     timestamp: float
     requeue_cause: RequeueCause
+    lane: RequeueLane
+    server_error_status: int | None
+
+    def __post_init__(self) -> None:
+        if self.lane is RequeueLane.TRANSIENT and self.server_error_status is None:
+            raise ValueError(
+                f'RequeueRecord attempt {self.attempt}: lane TRANSIENT needs the '
+                f'5xx server_error_status that routed it, got None',
+            )
+        if self.lane is RequeueLane.GENUINE and self.server_error_status is not None:
+            raise ValueError(
+                f'RequeueRecord attempt {self.attempt}: lane GENUINE cannot carry '
+                f'server_error_status={self.server_error_status}, which routes TRANSIENT',
+            )
+
+
+@dataclass(frozen=True)
+class _ProviderOutage:
+    """The provider 5xx requeues in a cap-exhausted history (PRD task θ)."""
+
+    status_counts: tuple[tuple[int, int], ...]
+    last_error_detail: str
+
+    @classmethod
+    def from_history(cls, history: Sequence[RequeueRecord]) -> _ProviderOutage | None:
+        transient = [r for r in history if r.lane is RequeueLane.TRANSIENT]
+        if not transient:
+            return None
+        counts = Counter(
+            r.server_error_status for r in transient if r.server_error_status is not None
+        )
+        return cls(tuple(counts.most_common()), transient[-1].detail)
+
+    def distribution(self) -> str:
+        """Most frequent first, e.g. ``'HTTP 529 x7, HTTP 503 x3'``."""
+        return ', '.join(f'HTTP {status} x{count}' for status, count in self.status_counts)
+
+    def event_statuses(self) -> dict[str, int]:
+        return {str(status): count for status, count in self.status_counts}
+
+    def last_error_tail(self) -> str:
+        return self.last_error_detail[-500:]
 
 
 @dataclass(frozen=True)
@@ -852,6 +909,7 @@ def _render_retry_cap_report(
     cap: int,
     history: list[RequeueRecord],
     cost_usd: float,
+    outage: _ProviderOutage | None,
 ) -> str:
     """Render the markdown report artifact for a retry-cap exhaustion event.
 
@@ -867,18 +925,23 @@ def _render_retry_cap_report(
         f'- **Attempts recorded:** {len(history)}',
         f'- **Cost-to-date (this run):** ${cost_usd:.2f}',
         f'- **Exhausted at:** {exhausted_at}',
-        '',
-        '## Timeline',
-        '',
     ]
+    if outage is not None:
+        lines.append(f'- **Provider outage:** {outage.distribution()}')
+    lines.extend(['', '## Timeline', ''])
     if not history:
         lines.append('_No attempts recorded._')
         lines.append('')
     for record in history:
         iso = datetime.fromtimestamp(record.timestamp, UTC).isoformat()
+        status = (
+            f' (HTTP {record.server_error_status})'
+            if record.server_error_status is not None else ''
+        )
         lines.extend([
             f'### Attempt {record.attempt} — phase={record.phase} at {iso}',
             '- **Outcome:** REQUEUED',
+            f'- **Lane:** {record.lane.value}{status}',
             f'- **Block reason:** {record.reason}',
             f'- **Block detail:** {record.detail[:500]}',
             f'- **Cost (this attempt):** ${record.cost_usd:.2f}',
@@ -9838,8 +9901,8 @@ class Scheduler:
            signal for the WarmLanePoolExhausted case that drives this route is
            the pool-level structural-exhaustion L2, NOT a per-task retry-cap
            escalation.
-        2. Transient API requeue (a server-side HTTP 5xx), classified by
-           ``is_transient_api_requeue`` — routed to
+        2. Transient API requeue (a server-side HTTP 5xx), resolved by
+           ``transient_api_error_status`` — routed to
            ``_transient_requeue_counts`` (feeds ``config.transient_requeue_cap``);
            does NOT increment the genuine ``_requeue_counts``.  This route is
            ALSO the sole writer of ``_pending_transient_cooldown[task_id]``
@@ -9848,10 +9911,10 @@ class Scheduler:
            is its sole reader and pops it unconditionally.  As of task
            3315 (PRD contract C2 / INV-1) this classification is FIELD-FIRST
            on the structured *api_error_status* threaded here from
-           ``TerminalReport -> TaskReport``; the ``agent API error: HTTP <n>``
-           marker in *reason* is retained only as the legacy fallback for
-           phases that do not yet carry the field.  The param defaults
-           ``None``, so every existing caller is unchanged.
+           ``TerminalReport -> TaskReport``, which every 5xx REQUEUED producer
+           sets; the ``agent API error: HTTP <n>`` marker in *reason* is the
+           defensive fallback for a reason that carries the marker without
+           the field.
         3. Genuine requeue (the default) — increments ``_requeue_counts``
            (feeds ``config.requeue_cap``); behaves exactly as before.
 
@@ -9866,14 +9929,21 @@ class Scheduler:
 
         *requeue_cause* (task 6771) is the producer's structured cause, kept on
         the record in all three routes; ``trigger_retry_cap_exhausted`` reads
-        the last record's onto the escalation's ``retry_cap_trip``.
+        the last record's onto the escalation's ``retry_cap_trip``.  The route
+        taken is stamped on the record as its ``lane``, beside the resolved
+        5xx ``server_error_status`` (task 3322), which is what the cap-exhaust
+        breakdown counts.
         """
         history = self._requeue_history.setdefault(task_id, [])
         overall_attempt = len(history) + 1
+        server_error_status = transient_api_error_status(
+            reason, api_error_status=api_error_status,
+        )
         if not counts_against_cap:
             # Route 1: history-only — neither counter moves.
-            pass
-        elif is_transient_api_requeue(reason, api_error_status=api_error_status):
+            lane = RequeueLane.NON_COUNTING
+        elif server_error_status is not None:
+            lane = RequeueLane.TRANSIENT
             t_count = self._transient_requeue_counts.get(task_id, 0) + 1
             self._transient_requeue_counts[task_id] = t_count
             # Stamp the pending cooldown for THIS requeue (task 3317 / PRD C3).
@@ -9881,6 +9951,7 @@ class Scheduler:
             # their arming stays flat.  Consumed by ``release``.
             self._pending_transient_cooldown[task_id] = t_count
         else:
+            lane = RequeueLane.GENUINE
             g_count = self._requeue_counts.get(task_id, 0) + 1
             self._requeue_counts[task_id] = g_count
         history.append(
@@ -9893,6 +9964,8 @@ class Scheduler:
                 cost_usd=cost_usd,
                 timestamp=time.time(),
                 requeue_cause=requeue_cause,
+                lane=lane,
+                server_error_status=server_error_status,
             )
         )
         return self._requeue_counts.get(task_id, 0)
@@ -9977,29 +10050,13 @@ class Scheduler:
         last_reason = history[-1].reason if history else 'unknown'
         # The requeue that crossed the ceiling (a non-counting one never can).
         last_cause = history[-1].requeue_cause if history else RequeueCause.UNCLASSIFIED
-        # Per-bucket breakdown for human-readable reports/escalations so the
-        # triaging engineer sees which ceiling fired and how many of each kind
-        # accumulated (avoids the misleading "10 iterations (cap=10)" when only
-        # 8 were transient but total history also includes genuine ones).
-        #
-        # KNOWN DIVERGENCE (task 3315, PRD contract C2) — this breakdown is
-        # REGEX-ONLY and can therefore under-count ``n_transient`` relative to
-        # the routing that actually filled ``_transient_requeue_counts``.
-        # ``record_requeue`` classifies FIELD-FIRST on the structured
-        # ``api_error_status``, but ``RequeueRecord`` does not carry that field
-        # (deliberately: the PRD assigns the cap-exhaust forensics — this
-        # breakdown and the HTTP-status distribution — to sibling task θ), so a
-        # requeue routed transient on the field alone with a MARKER-FREE reason
-        # is recounted here as genuine.  Result: the report/escalation can read
-        # ``cap=<transient_requeue_cap>`` alongside ``n_transient=0``.  Do not
-        # trust this breakdown as the bucket of record; ``cap`` and
-        # ``transient_requeue_count()`` are authoritative.  The fix (stamp
-        # ``api_error_status`` onto ``RequeueRecord`` in ``record_requeue`` and
-        # pass it through here) belongs with task θ's report rework.
-        n_transient = sum(
-            1 for r in history if is_transient_api_requeue(r.reason)
-        )
-        n_genuine = n_attempts - n_transient
+        # Per-lane breakdown, counted from the lane record_requeue stamped, so
+        # the triaging engineer sees which ceiling fired and how many of each
+        # kind accumulated.
+        n_transient = sum(1 for r in history if r.lane is RequeueLane.TRANSIENT)
+        n_genuine = sum(1 for r in history if r.lane is RequeueLane.GENUINE)
+        n_non_counting = n_attempts - n_transient - n_genuine
+        outage = _ProviderOutage.from_history(history)
 
         if reports_dir is None:
             reports_dir = (
@@ -10017,6 +10074,7 @@ class Scheduler:
                     cap=cap,
                     history=history,
                     cost_usd=cost_usd,
+                    outage=outage,
                 )
             )
         except Exception:
@@ -10047,25 +10105,47 @@ class Scheduler:
                     'last_reason': last_reason[:200],
                     'requeue_cause': last_cause.value,
                     'report_path': str(report_path) if report_path else '',
+                    'n_genuine': n_genuine,
+                    'n_transient': n_transient,
+                    'server_error_statuses': (
+                        outage.event_statuses() if outage is not None else {}
+                    ),
                 },
             )
 
         if escalation_queue is not None:
             try:
                 from escalation.models import Escalation, RetryCapTripFacts
+                outage_clause = (
+                    f'provider outage: {outage.distribution()}; '
+                    if outage is not None else ''
+                )
                 summary = (
                     f'Retry cap hit: {n_attempts} REQUEUED iterations '
                     f'({n_genuine} genuine/{n_transient} transient, cap={cap}); '
-                    f'last reason: {last_reason[:120]}'
+                    f'{outage_clause}last reason: {last_reason[:120]}'
                 )
                 detail_lines = [
                     f'Task {task_id} exceeded requeue cap after {n_attempts} '
                     f'REQUEUED outcomes '
                     f'({n_genuine} genuine, {n_transient} transient; cap={cap}).',
+                ]
+                if n_non_counting:
+                    detail_lines.append(
+                        f'Non-counting requeues (history only): {n_non_counting}',
+                    )
+                if outage is not None:
+                    detail_lines.append(
+                        f'Provider outage (HTTP status per transient requeue): '
+                        f'{outage.distribution()}',
+                    )
+                detail_lines.extend([
                     f'Run: {run_id}',
                     f'Cost-to-date: ${cost_usd:.2f}',
                     f'Last reason: {last_reason}',
-                ]
+                ])
+                if outage is not None:
+                    detail_lines.append(f'Last provider error: {outage.last_error_tail()}')
                 if report_path is not None:
                     detail_lines.append(f'See report: {report_path}')
                 esc = Escalation(
