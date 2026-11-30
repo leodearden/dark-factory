@@ -44,6 +44,8 @@ from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
 __all__ = [
@@ -56,6 +58,7 @@ __all__ = [
     'build_outage_harness',
     'cast_assignment',
     'dispatch',
+    'failing_verify_result',
     'healthy_implementer_result',
     'incident_529_result',
     'merged_done',
@@ -116,6 +119,19 @@ def reify_4429_wedge_result() -> AgentResult:
         duration_ms=1_200_000,
         transcript_turns=0,
         api_error_status=None,
+    )
+
+
+def failing_verify_result() -> VerifyResult:
+    """A task verify that fails its tests, so the debugfix loop hands it to the debugger."""
+    return VerifyResult(
+        passed=False,
+        test_output='FAILED test_farewell',
+        lint_output='',
+        type_output='',
+        summary='tests failed',
+        category=FailureCategory.TEST_FAILURE,
+        cause_hint='FAILED test_lib.py::test_farewell',
     )
 
 
@@ -231,6 +247,7 @@ class SubstrateKnobs(TypedDict, total=False):
     """The config knobs a scenario may move off their package defaults: none is PRD-owned."""
 
     reviewer_stagger_secs: float
+    escalate_preexisting_main_break: bool
 
 
 def package_default_config(tmp_path: Path, **knobs: Unpack[SubstrateKnobs]) -> OrchestratorConfig:

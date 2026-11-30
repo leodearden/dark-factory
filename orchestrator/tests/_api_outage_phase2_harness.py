@@ -5,14 +5,18 @@ substrate: the real harness, workflow, scheduler and escalation queue on one
 simulated clock. Each provider-down member runs its phase under test for real
 and meets a 529 kill there: planning (no initial plan, so the real architect
 path runs), simple_task (declared ``complexity='simple'``, so the real
-SIMPLE_TASK path runs) and review (the real review arm, after a healthy
-implementer and a verify stubbed passing). A quality-error control runs the
-same real review arm, but its reviewer completes without leaving a verdict.
-Every other role the cast reaches is healthy.
+SIMPLE_TASK path runs), review (the real review arm, after a healthy
+implementer and a verify stubbed passing) and debugfix (the real verify/debugfix
+loop, whose task verify fails so the debugger runs). A quality-error control
+runs the same real review arm, but its reviewer completes without leaving a
+verdict. Every other role the cast reaches is healthy.
 
-The review arm computes its diff with git, so a review member's lane is a real
-repository: ``main`` plus the task branch carrying one commit. Every other lane
-is a bare directory.
+The review arm computes its diff with git, and the debugfix loop reads HEAD
+around the debugger, so those members' lanes are real repositories: ``main``
+plus the task branch carrying one commit. Every other lane is a bare directory.
+The debugfix member runs with ``escalate_preexisting_main_break`` off, so a
+failing verify goes straight to the debugger rather than to a real verify of
+main.
 
 Each provider-down member gets a recording steward factory. The workflow calls
 a steward factory only once an L0 is pending, so a recorded call is the
@@ -23,6 +27,7 @@ The control has no steward factory, so its block files its L0 and returns.
 from __future__ import annotations
 
 import subprocess
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -39,6 +44,7 @@ from _api_outage_sim import (
     build_outage_harness,
     cast_assignment,
     dispatch,
+    failing_verify_result,
     healthy_implementer_result,
     incident_529_result,
     merged_done,
@@ -58,6 +64,7 @@ from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.scheduler import RequeueRecord, TaskAssignment
+from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow import build_workflow as real_build_workflow
 
@@ -75,12 +82,14 @@ _PLANNING_ID = '9301'
 _SIMPLE_ID = '9302'
 _REVIEW_ID = '9303'
 _CONTROL_ID = '9304'
+_DEBUGFIX_ID = '9305'
 
 _PROMPT_BUILDERS = (
     'build_architect_prompt',
     'build_simple_task_prompt',
     'build_reviewer_prompt',
     'build_context_complete_reviewer_prompt',
+    'build_debugger_prompt',
 )
 
 
@@ -90,6 +99,7 @@ class OutagePhase(StrEnum):
     PLANNING = 'planning'
     SIMPLE_TASK = 'simple_task'
     REVIEW = 'review'
+    DEBUGFIX = 'debugfix'
 
 
 @dataclass(frozen=True)
@@ -100,11 +110,12 @@ class Phase2Cast:
     planning: str
     simple: str
     review: str
+    debugfix: str
     control: str
 
     @property
     def provider_down(self) -> tuple[str, ...]:
-        return (self.planning, self.simple, self.review)
+        return (self.planning, self.simple, self.review, self.debugfix)
 
     @property
     def all_ids(self) -> tuple[str, ...]:
@@ -115,13 +126,14 @@ class Phase2Cast:
 class Phase2Dispatch:
     """One dispatch's report, and what the operator read paths showed right after it.
 
-    ``cli_calls`` and ``status_writes`` are this dispatch's own; ``escalations``
-    is everything filed for the task by the time it ended.
+    ``cli_calls``, ``verify_calls`` and ``status_writes`` are this dispatch's own;
+    ``escalations`` is everything filed for the task by the time it ended.
     """
 
     task_id: str
     report: TaskReport
     cli_calls: Mapping[str, int]
+    verify_calls: int
     status_writes: tuple[str, ...]
     escalations: tuple[Escalation, ...]
     cooldown: RequeueCooldown | None
@@ -169,7 +181,7 @@ class _Member:
 
     @property
     def needs_git(self) -> bool:
-        return self.phase is OutagePhase.REVIEW
+        return self.phase in (OutagePhase.REVIEW, OutagePhase.DEBUGFIX)
 
     def assignment(self) -> TaskAssignment:
         return cast_assignment(
@@ -199,6 +211,17 @@ def _down_for(roles: frozenset[str], make_result: Callable[[], AgentResult]) -> 
     return script
 
 
+class _FailingVerify:
+    """The task-verify boundary: every run fails its tests, and each run is counted per task."""
+
+    def __init__(self) -> None:
+        self.calls: Counter[str] = Counter()
+
+    async def __call__(self, *args: object, task_id: str, **kwargs: object) -> VerifyResult:
+        self.calls[task_id] += 1
+        return failing_verify_result()
+
+
 class _RecordingStewardFactory:
     """A steward factory that counts its calls; its stewards resolve the task's pending L0s."""
 
@@ -219,12 +242,14 @@ class _WorkflowFactory:
         self,
         members: Mapping[str, _Member],
         stewards: Mapping[str, _RecordingStewardFactory],
+        verify: _FailingVerify,
         dispatch_root: Path,
         cli: CliScript,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         self._members = members
         self._stewards = stewards
+        self._verify = verify
         self._dispatch_root = dispatch_root
         self._cli = cli
         self._monkeypatch = monkeypatch
@@ -237,6 +262,7 @@ class _WorkflowFactory:
             **kwargs,
             'steward_factory': self._stewards.get(member.task_id),
             'initial_plan': one_step_plan(member.task_id) if member.starts_planned else None,
+            'task_verify': self._verify,
         })
         self._sequence += 1
         lane = self._dispatch_root / f'{self._sequence:03d}-{member.task_id}' / 'lane'
@@ -244,9 +270,10 @@ class _WorkflowFactory:
             wf, '_setup_worktree_and_artifacts', self._setup(wf, lane, git=member.needs_git),
         )
         stub_recovery_probes(wf, self._monkeypatch)
-        self._monkeypatch.setattr(
-            wf, '_verify_debugfix_loop', AsyncMock(return_value=WorkflowOutcome.DONE),
-        )
+        if member.phase is not OutagePhase.DEBUGFIX:
+            self._monkeypatch.setattr(
+                wf, '_verify_debugfix_loop', AsyncMock(return_value=WorkflowOutcome.DONE),
+            )
         if member.phase is not OutagePhase.REVIEW:
             self._monkeypatch.setattr(wf, '_review', AsyncMock(return_value=ReviewAggregation(
                 has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
@@ -287,9 +314,12 @@ def _brief_every_role(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None
 class _Simulation:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.cast = Phase2Cast(
-            planning=_PLANNING_ID, simple=_SIMPLE_ID, review=_REVIEW_ID, control=_CONTROL_ID,
+            planning=_PLANNING_ID, simple=_SIMPLE_ID, review=_REVIEW_ID, debugfix=_DEBUGFIX_ID,
+            control=_CONTROL_ID,
         )
-        self.config = package_default_config(tmp_path, reviewer_stagger_secs=0.0)
+        self.config = package_default_config(
+            tmp_path, reviewer_stagger_secs=0.0, escalate_preexisting_main_break=False,
+        )
         reviewers = frozenset(r.name for r in reviewers_for(self.config.review.reviewer_briefing))
         self.members = (
             _Member(
@@ -301,6 +331,10 @@ class _Simulation:
                 _down_for(frozenset({'simple_task'}), incident_529_result),
             ),
             _Member(self.cast.review, OutagePhase.REVIEW, _down_for(reviewers, incident_529_result)),
+            _Member(
+                self.cast.debugfix, OutagePhase.DEBUGFIX,
+                _down_for(frozenset({'debugger'}), incident_529_result),
+            ),
             _Member(
                 self.cast.control, OutagePhase.REVIEW, _down_for(reviewers, _verdictless_review_result),
             ),
@@ -315,8 +349,9 @@ class _Simulation:
         self.stewards = {
             tid: _RecordingStewardFactory(self.queue, tid) for tid in self.cast.provider_down
         }
+        self.verify = _FailingVerify()
         factory = _WorkflowFactory(
-            {m.task_id: m for m in self.members}, self.stewards,
+            {m.task_id: m for m in self.members}, self.stewards, self.verify,
             tmp_path / 'dispatches', self.cli, monkeypatch,
         )
         monkeypatch.setattr('orchestrator.harness.build_workflow', factory)
@@ -327,6 +362,7 @@ class _Simulation:
         task_id = member.task_id
         calls_before = self.cli.calls_by_role(task_id)
         writes_before = len(self.store.writes()[task_id])
+        verify_before = self.verify.calls[task_id]
         report = await dispatch(self.harness, member.assignment())
         calls_after = self.cli.calls_by_role(task_id)
         record = Phase2Dispatch(
@@ -336,6 +372,7 @@ class _Simulation:
                 role: n - calls_before.get(role, 0)
                 for role, n in calls_after.items() if n > calls_before.get(role, 0)
             }),
+            verify_calls=self.verify.calls[task_id] - verify_before,
             status_writes=self.store.writes()[task_id][writes_before:],
             escalations=tuple(self.queue.get_by_task(task_id)),
             cooldown=self.scheduler.get_state_snapshot().requeue_cooldowns.get(task_id),

@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from _api_outage_sim import incident_529_result, sigkill_wedge_result
+from _api_outage_sim import failing_verify_result, incident_529_result, sigkill_wedge_result
 from _workflow_helpers import (
     AgentStub,
     FakeScheduler,
@@ -36,25 +36,12 @@ from orchestrator.scheduler import (
     is_transient_api_requeue,
 )
 from orchestrator.task_status import TERMINAL_STATUSES
-from orchestrator.verify import VerifyResult
-from orchestrator.verify_categories import FailureCategory
 from orchestrator.workflow import TerminalReport, WorkflowOutcome, WorkflowState
 
 # Autouse; named here so the agent-side doubles resolve the meta_root production does.
 pytestmark = pytest.mark.usefixtures(_derive_meta_root_like_production.__name__)
 
 TASK_ID = '42'
-
-FAILING_VERIFY = VerifyResult(
-    passed=False,
-    test_output='FAILED test_farewell',
-    lint_output='',
-    type_output='',
-    summary='tests failed',
-    category=FailureCategory.TEST_FAILURE,
-    cause_hint='FAILED test_lib.py::test_farewell',
-)
-
 
 @pytest.fixture(autouse=True)
 def _no_dry_run_unblock(monkeypatch):
@@ -169,7 +156,7 @@ async def _run(
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
     monkeypatch.setattr(
         'orchestrator.workflow.run_scoped_verification',
-        AsyncMock(return_value=FAILING_VERIFY),
+        AsyncMock(return_value=failing_verify_result()),
     )
     report = await workflow.run()
     return report, stub, scheduler or default_scheduler
