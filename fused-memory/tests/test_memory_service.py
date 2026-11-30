@@ -170,8 +170,9 @@ def _configure_mocked_backends(svc) -> None:
     svc.mem0.count_by_metadata = AsyncMock(return_value=0)
     svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
-    # Mock durable queue
+    # Mock durable queue, not yet started
     svc.durable_queue = MagicMock()
+    svc.durable_queue.started = False
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     svc.durable_queue.enqueue_batch = AsyncMock(return_value=[1, 2, 3])
     svc.durable_queue.get_stats = AsyncMock(return_value={'counts': {}, 'oldest_pending_age_seconds': None})
@@ -8382,6 +8383,7 @@ class TestGetStatusSurfacesDeadByOperation:
             write_timeout_seconds=2.0,
         )
         await queue.initialize()
+        await queue.start()
         service.durable_queue = queue
         service.graphiti.list_graphs = AsyncMock(return_value=[])
         service.mem0.list_projects = AsyncMock(return_value=[])

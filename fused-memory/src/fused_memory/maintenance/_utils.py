@@ -31,7 +31,7 @@ class ServiceOpen(StrEnum):
     """How :func:`maintenance_service` opens the service it yields.
 
     * ``FULL`` awaits ``initialize()``: every backend, startup maintenance and
-      the durable queue.
+      the durable queue's store, which is opened but runs no worker.
     * ``READS`` awaits ``initialize_for_reads()``: the stores a read-only run
       needs, and nothing that writes.
     * ``NONE`` awaits nothing; only the backends that connect lazily on first
@@ -116,6 +116,10 @@ async def maintenance_service(
 
     The class is looked up on ``fused_memory.services.memory_service`` at call
     time, which is the seam tests replace it on.
+
+    The service is never started.  A script's queued Graphiti leg lands when
+    the server next starts workers for that group, and ``get_queue_stats``'
+    ``oldest_pending_age_seconds`` reports the hold.
 
     A caller that turns a failed opening into its own error maps the entry
     alone, never the body. Enter the factory on a ``contextlib.AsyncExitStack``

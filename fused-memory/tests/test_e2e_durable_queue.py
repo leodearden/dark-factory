@@ -44,6 +44,7 @@ async def integrated_service(mock_config, build_memory_service):
 
     # Real initialize — creates DurableWriteQueue with real SQLite
     await svc.initialize()
+    await svc.start()
     queue = svc.durable_queue
     assert queue is not None, 'MemoryService.initialize() built no DurableWriteQueue'
     # Rationale: test_integrated_service_queue_commits_do_not_wait_on_the_disk
@@ -385,6 +386,7 @@ class TestFailureRecovery:
         svc2.graphiti.add_episode = AsyncMock(return_value={'ok': True})
 
         await svc2.initialize()
+        await svc2.start()
         assert svc2.durable_queue is not None
 
         async def _completed():
@@ -741,6 +743,7 @@ async def _service_journaled_by(mock_config, build_memory_service, journal: Writ
     # second copy of it.
     svc = mock_memory_backends(build_memory_service(mock_config))
     await svc.initialize()
+    await svc.start()
     await journal.initialize()
     svc.set_write_journal(journal)
     try:
@@ -1512,6 +1515,7 @@ class TestUndecodableRowIsRefusedNotExecuted:
         svc.graphiti.add_episode = graphiti_add_episode
         svc.set_known_projects({'main': str(tmp_path)})
         await svc.initialize()
+        await svc.start()
         try:
             queue = svc.durable_queue
             assert queue is not None

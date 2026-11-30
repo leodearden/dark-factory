@@ -160,6 +160,7 @@ async def queued_service(llm_config, build_memory_service, journal, failing_clie
     svc.mem0.close = AsyncMock()
     svc.set_known_projects({'p1': str(tmp_path)})
     await svc.initialize()
+    await svc.start()
     yield svc
     await svc.close()
 

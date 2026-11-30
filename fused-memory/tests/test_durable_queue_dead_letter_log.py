@@ -37,6 +37,7 @@ async def test_one_dead_letter_warning_carries_every_triage_field(
         tmp_path, AsyncMock(side_effect=exc), transient_max_attempts=3
     )
     await q.initialize()
+    await q.start()
     try:
         with caplog.at_level(
             logging.WARNING, logger='fused_memory.services.durable_queue'

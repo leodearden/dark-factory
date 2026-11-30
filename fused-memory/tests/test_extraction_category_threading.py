@@ -151,6 +151,7 @@ async def _queued_service(
         expected_graph_timeout_ms=30000, graph_timeout_ms=30000, appendonly='yes',
     ))
     await svc.initialize()
+    await svc.start()
     svc.set_known_projects({'main': str(tmp_path)})
     try:
         yield queued

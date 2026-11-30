@@ -1082,6 +1082,7 @@ class TestReferentsSurviveTheRealQueue:
             write_timeout_seconds=5.0,
         )
         await q.initialize()
+        await q.start()
         service.durable_queue = q
         yield q
         await q.close()

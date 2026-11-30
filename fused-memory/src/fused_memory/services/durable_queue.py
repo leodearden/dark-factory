@@ -372,6 +372,7 @@ class DurableWriteQueue:
         self._worker_tasks: dict[str, list[asyncio.Task]] = {}
         # item id -> (group_id, instant the item was handed to execute_write)
         self._executing_started_at: dict[int, tuple[str, datetime]] = {}
+        self._started = False
         self._closed = False
 
     # -- lifecycle ------------------------------------------------------------
@@ -391,11 +392,31 @@ class DurableWriteQueue:
         await self._migrate()
         async with self._access.write() as db:
             await db.execute(_CREATE_INDEX)
-        # Recover any items left in_flight from a previous crash
-        await self._recover_in_flight()
-        # Spin up workers for groups that have pending work
-        await self._start_workers_for_pending_groups()
         logger.info('DurableWriteQueue initialized at %s', db_path)
+
+    async def start(self) -> None:
+        """Recover in_flight rows to pending and start workers; idempotent.
+
+        The one call that flips in_flight rows to pending (INV-6: a row's status
+        matches its liveness, so it is reset only under the process that will
+        run it) and starts workers.  Before it, enqueue, enqueue_batch and
+        replay_dead only persist and return ids.
+        """
+        if self._closed:
+            raise RuntimeError('DurableWriteQueue.start() after close()')
+        if self._access is None:
+            raise RuntimeError(
+                'DurableWriteQueue.start() requires initialize(): the queue store is not open'
+            )
+        if self._started:
+            return
+        await self._recover_in_flight()
+        self._started = True
+        await self._start_workers_for_pending_groups()
+
+    @property
+    def started(self) -> bool:
+        return self._started
 
     async def _migrate(self) -> None:
         """Add columns that post-date a DB's creation.
@@ -421,7 +442,7 @@ class DurableWriteQueue:
         self._worker_tasks.clear()
         # Workers first: one cancelled inside a write unit rolls that unit
         # back, so a half-claimed item stays pending, and one cancelled
-        # mid-execute leaves its item in_flight for _recover_in_flight.
+        # mid-execute leaves its item in_flight for the next start().
         if self._access is not None:
             await self._access.close()
             self._access = None
@@ -504,7 +525,7 @@ class DurableWriteQueue:
 
     def _ensure_workers(self, group_id: str) -> None:
         """Spawn workers for group_id if not already running."""
-        if self._closed:
+        if self._closed or not self._started:
             return
         if group_id not in self._group_events:
             self._group_events[group_id] = asyncio.Event()

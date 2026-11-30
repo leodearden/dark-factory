@@ -2329,7 +2329,9 @@ class MemoryService:
         )
 
     def set_event_buffer(self, buffer: EventBuffer) -> None:
-        """Wire the reconciliation event buffer into the service."""
+        """Wire the reconciliation event buffer: the one setter allowed, and only before start()."""
+        if self.durable_queue is not None and self.durable_queue.started:
+            raise RuntimeError('event_buffer wired after start()')
         self._event_buffer = buffer
 
     def set_write_journal(self, journal: WriteJournal) -> None:
@@ -2482,7 +2484,7 @@ class MemoryService:
         )
 
     async def initialize(self) -> None:
-        """Initialize backends and the durable write queue."""
+        """Open the backends, the planned registry, the overreach shadow, the billing alarm's restored state and the queue store's schema; start nothing."""
         await self.graphiti.initialize(
             llm_client=build_llm_client(
                 self.config,
@@ -2553,6 +2555,15 @@ class MemoryService:
             self.planned_episode_registry = await self._open_planned_registry_read_only()
 
         logger.info('MemoryService initialized for reads')
+
+    async def start(self) -> None:
+        """Start the durable queue's workers once wiring is done; a second call is a no-op."""
+        if self.durable_queue is None:
+            raise RuntimeError('MemoryService.start() requires initialize()')
+        if self.durable_queue.started:
+            return
+        await self.durable_queue.start()
+        logger.info('MemoryService started')
 
     async def _open_planned_registry_read_only(self) -> PlannedEpisodeRegistry | None:
         from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry

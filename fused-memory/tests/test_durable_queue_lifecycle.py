@@ -92,9 +92,8 @@ async def test_writes_before_start_only_persist(opened, execute):
     assert isinstance(item_id, int)
     assert len(batch_ids) == 2
     assert replayed == 1
-    stats = await poll_until_stable(opened.get_stats, settle=0.3)
-    assert stats['counts'] == {'pending': 6, 'in_flight': 1}
-    assert stats['oldest_pending_age_seconds'] is not None
+    assert await _settled_counts(opened) == {'pending': 6, 'in_flight': 1}
+    assert (await opened.get_stats())['oldest_pending_age_seconds'] is not None
     assert execute.await_count == 0
     assert _worker_tasks() == []
 

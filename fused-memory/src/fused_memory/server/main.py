@@ -1203,6 +1203,7 @@ async def run_server():
         config.write_journal.prune_max_rows_per_run,
     )
 
+    await memory_service.start()
     mem0_retry_task = _start_mem0_retry_loop(memory_service)
 
     from fused_memory.services.falkor_server_alarm import start_falkor_server_alarm

@@ -29,6 +29,7 @@ async def service(mock_config, tmp_path, held, build_memory_service):
         write_timeout_seconds=5.0,
     )
     await queue.initialize()
+    await queue.start()
     svc.durable_queue = queue
     try:
         yield svc

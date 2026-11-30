@@ -319,6 +319,7 @@ async def _routed_service(
 
     svc.graphiti.add_episode = add_episode
     await svc.initialize()
+    await svc.start()
     journal = WriteJournal(tmp_path / 'wj_plan_route')
     await journal.initialize()
     svc.set_write_journal(journal)

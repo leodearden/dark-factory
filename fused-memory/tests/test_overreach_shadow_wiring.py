@@ -118,6 +118,7 @@ async def live(build_memory_service, mock_config):
     svc.graphiti.get_edges_by_uuids = AsyncMock(side_effect=graph.get_edges_by_uuids)
     with patch('fused_memory.services.overreach_shadow.build_llm_client', return_value=judge):
         await svc.initialize()
+        await svc.start()
     yield SimpleNamespace(service=svc, judge=judge)
     judge.release.set()
     await svc.close()
