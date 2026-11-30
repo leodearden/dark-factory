@@ -16,6 +16,33 @@ write that declares one (``write_triage.declares_attach_keys`` force-stores
 it), and the ack carries ``routed`` only when triage ran, so such an ack is a
 direct statement that the judge wrote the contest. Every other child is
 reported and never marked.
+
+Usage:
+    python fused-memory/scripts/mark_window_triage_contests.py [--config PATH]
+        [--server-url URL] [--project P ...] [--transcripts-root DIR ...]
+        [--since ISO_DATETIME] [--until ISO_DATETIME] [--apply | --undo RUN]
+
+Operator runbook:
+    1. Dry run over every project, naming each project's transcript archive
+       (``<project_root>/data/orchestrator/agent-transcripts``) and
+       ``~/.claude/projects``. A --transcripts-root replaces the defaults, so
+       name them all:
+           mark_window_triage_contests.py --project dark_factory --project reify \
+               --transcripts-root <dark-factory root>/data/orchestrator/agent-transcripts \
+               --transcripts-root <reify root>/data/orchestrator/agent-transcripts \
+               --transcripts-root ~/.claude/projects
+    2. Read each project's counts: ``population`` (the unmarked window
+       contests), then ``judge_proven``, ``hand_declared``,
+       ``evidence_conflict``, ``unproven``, plus ``already_marked``. Only
+       ``judge_proven`` children are ever marked.
+    3. Re-run the same command with --apply. Every mark is ledgered in
+       ``link_heal_window_contests.db`` beside link-heal's ``link_heal.db``.
+    4. ``link_heal.py sweep --since 2026-10-11T10:52:09+00:00 --dry-run`` to
+       see the marked links adjudicated, healed by detach only.
+    5. ``--undo RUN`` (RUN may be its first 8 characters) takes the marks back.
+
+Exit codes: 0 when the run completed; 1 when a read or a mark failed, or a
+failed mark stopped the run; 2 when the run was refused before it started.
 """
 
 from __future__ import annotations

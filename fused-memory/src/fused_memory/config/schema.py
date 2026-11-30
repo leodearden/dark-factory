@@ -3478,7 +3478,9 @@ class Mem0UpdateConfig(BaseModel):
             'preserving half. link-heal- admits the link-heal executor\'s '
             'metadata-only heals (fused-memory/scripts/link_heal.py, agent_id '
             'link-heal-<run8>; plans/write-triage-link-healing-prd.md H1, task '
-            '6181); task 6431 made it a schema default on this arm only, '
+            '6181) and the window backfill of the triage-contest marker '
+            '(fused-memory/scripts/mark_window_triage_contests.py, task 6840, '
+            'same agent_id shape); task 6431 made it a schema default on this arm only, '
             'mirroring curator-\'s 2026-08-12 ruling, so no config.yaml '
             'override is needed on any deployment. Green-tier hot-reloadable '
             'via reload_config.'
@@ -3499,8 +3501,11 @@ class Mem0UpdateConfig(BaseModel):
             ),
             'link-heal-': (
                 'the link-heal executor (fused-memory/scripts/link_heal.py), which '
-                'writes metadata-only heals as agent_id link-heal-<run>; no '
-                'session adopts it by hand'
+                'writes metadata-only heals as agent_id link-heal-<run>, and the '
+                'window backfill of the triage-contest marker '
+                '(fused-memory/scripts/mark_window_triage_contests.py), which writes '
+                'that marker under the same agent_id shape; no session adopts it '
+                'by hand'
             ),
         },
         description=(
