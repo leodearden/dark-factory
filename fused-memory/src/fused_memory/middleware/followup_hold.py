@@ -38,6 +38,7 @@ from fused_memory.backends.task_backend_errors import (
     TaskmasterError,
     TaskNotFoundError,
 )
+from fused_memory.middleware.add_task_dependencies import with_dependency_edge
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
@@ -96,7 +97,6 @@ __all__ = [
     'starts_waiting',
     'unregister_promotion_guard',
     'waits_on_its_dependencies',
-    'with_dependency_edge',
 ]
 
 HELD_PRIORITIES: Final = frozenset({'low', 'polish'})
@@ -297,18 +297,6 @@ def citation_ref(metadata: object) -> str | None:
     finding_keys = fields.get(_FINDING_KEY)
     candidates = [*(finding_keys if isinstance(finding_keys, list) else [finding_keys]), fields.get(_PRD_PATH_KEY)]
     return next((value for value in candidates if isinstance(value, str) and value), None)
-
-
-def with_dependency_edge(dependencies: object, task_id: int | str) -> str:
-    """The comma-separated ``add_task`` dependencies with *task_id* appended once."""
-    if dependencies is not None and not isinstance(dependencies, str):
-        raise TypeError(
-            f'add_task dependencies must be a comma-separated id string, got {type(dependencies).__name__}'
-        )
-    named = [part.strip() for part in (dependencies or '').split(',') if part.strip()]
-    if str(task_id) not in named:
-        named.append(str(task_id))
-    return ','.join(named)
 
 
 _HOLDER_WATCH = (

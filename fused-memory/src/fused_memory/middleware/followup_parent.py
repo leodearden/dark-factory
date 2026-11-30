@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING, Any, Final
 from shared.task_statuses import ACTIVE
 
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
+from fused_memory.middleware.add_task_dependencies import with_dependency_edge
 from fused_memory.middleware.curator_types import spawned_from_of
-from fused_memory.middleware.followup_hold import filed_as_followup, with_dependency_edge
+from fused_memory.middleware.followup_hold import filed_as_followup
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 
 if TYPE_CHECKING:
