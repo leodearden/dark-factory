@@ -47,6 +47,7 @@ from fused_memory.maintenance.link_heal import (
     StaleField,
     apply_change,
     journal_reason,
+    undo_changes,
     verification_mismatch,
 )
 from fused_memory.maintenance.link_heal_executor import link_heal_agent_id
@@ -354,6 +355,10 @@ async def _survey_project(
     return ProjectSurvey(project_id, tuple(candidates), tuple(read_failed))
 
 
+class Refused(Exception):
+    """A run refused before it started."""
+
+
 class RunMode(StrEnum):
     DRY_RUN = 'dry_run'
     APPLY = 'apply'
@@ -371,18 +376,39 @@ class MarkState(StrEnum):
 #: The one write a mark makes, and the one an undo takes back.
 MARKER_CHANGE = MetadataChange.patch_only({TRIAGE_CONTESTED_METADATA_KEY: True})
 MARK_ACTION = 'mark_triage_contest'
+UNDO_ACTION = 'undo_mark_triage_contest'
+
+
+@dataclass(frozen=True)
+class MarkRow:
+    """An applied mark as the ledger holds it."""
+
+    mark_id: int
+    project_id: str
+    child_id: str
+    evidence: tuple[Mapping[str, Any], ...]
+    pre: LinkImage
+    post: LinkImage
+    child_sha256: str
 
 
 @dataclass(frozen=True)
 class PlannedMark:
-    """One marker write: the link keys the child must show before, and after."""
+    """One write of a run: the link keys the child must show before, and after.
+
+    ``undoes`` names the applied mark an undo write takes back. A mark rests on
+    the text the survey read, so its corroboration checks that text too; an
+    undo restores the link keys whatever the text became.
+    """
 
     project_id: str
     child_id: str
     pre: LinkImage
     post: LinkImage
+    change: MetadataChange
     child_sha256: str
     evidence: tuple[Mapping[str, Any], ...]
+    undoes: int | None = None
 
     @classmethod
     def of(cls, candidate: Candidate) -> PlannedMark:
@@ -392,9 +418,34 @@ class PlannedMark:
             child_id=candidate.record.memory_id,
             pre=pre,
             post=apply_change(pre, MARKER_CHANGE),
+            change=MARKER_CHANGE,
             child_sha256=candidate.record.text_sha256,
             evidence=tuple(one.as_dict() for one in candidate.acks),
         )
+
+    @classmethod
+    def undoing(cls, row: MarkRow) -> PlannedMark:
+        changes = undo_changes(row.post, row.pre)
+        if len(changes) != 1:
+            raise Refused(f'mark {row.mark_id} cannot be taken back by one write: {changes}')
+        return cls(
+            project_id=row.project_id,
+            child_id=row.child_id,
+            pre=row.post,
+            post=row.pre,
+            change=changes[0],
+            child_sha256=row.child_sha256,
+            evidence=row.evidence,
+            undoes=row.mark_id,
+        )
+
+    @property
+    def action(self) -> str:
+        return MARK_ACTION if self.undoes is None else UNDO_ACTION
+
+    @property
+    def rests_on_text(self) -> bool:
+        return self.undoes is None
 
 
 @dataclass(frozen=True)
@@ -428,6 +479,7 @@ CREATE TABLE IF NOT EXISTS marks (
     child_sha256 TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ({', '.join(repr(s.value) for s in MarkState)})),
     detail TEXT,
+    undoes INTEGER REFERENCES marks(id),
     at TEXT NOT NULL
 );
 """
@@ -478,16 +530,43 @@ class WindowContestLedger:
         with self._conn:
             cursor = self._conn.execute(
                 'INSERT INTO marks (run_id, project_id, child_id, ack_json, pre_image_json, '
-                'post_image_json, child_sha256, state, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'post_image_json, child_sha256, state, undoes, at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     run_id, mark.project_id, mark.child_id,
                     json.dumps(list(mark.evidence), sort_keys=True),
                     _image_json(mark.pre), _image_json(mark.post), mark.child_sha256,
-                    MarkState.NOT_ATTEMPTED.value, _now_iso(),
+                    MarkState.NOT_ATTEMPTED.value, mark.undoes, _now_iso(),
                 ),
             )
         assert cursor.lastrowid is not None
         return cursor.lastrowid
+
+    def runs_matching(self, run_ref: str) -> list[tuple[str, RunMode]]:
+        """The (run id, mode) of every run whose id is or starts with *run_ref*."""
+        rows = self._conn.execute(
+            'SELECT run_id, mode FROM runs WHERE substr(run_id, 1, ?) = ? ORDER BY id',
+            (len(run_ref), run_ref),
+        ).fetchall()
+        return [(row['run_id'], RunMode(row['mode'])) for row in rows]
+
+    def applied_marks(self, run_id: str) -> list[MarkRow]:
+        rows = self._conn.execute(
+            'SELECT * FROM marks WHERE run_id = ? AND state = ? ORDER BY id',
+            (run_id, MarkState.APPLIED.value),
+        ).fetchall()
+        return [
+            MarkRow(
+                mark_id=row['id'],
+                project_id=row['project_id'],
+                child_id=row['child_id'],
+                evidence=tuple(json.loads(row['ack_json'])),
+                pre=_image(row['pre_image_json']),
+                post=_image(row['post_image_json']),
+                child_sha256=row['child_sha256'],
+            )
+            for row in rows
+        ]
 
     def set_mark_state(self, mark_id: int, state: MarkState, detail: str | None) -> None:
         with self._conn:
@@ -499,6 +578,10 @@ class WindowContestLedger:
 
 def _image_json(image: LinkImage) -> str:
     return json.dumps(image.as_dict(), sort_keys=True)
+
+
+def _image(text: str) -> LinkImage:
+    return LinkImage.from_metadata(json.loads(text))
 
 
 #: The states an apply run's marks end in, in report order.
@@ -517,12 +600,28 @@ async def apply_marks(
     planned = [
         PlannedMark.of(one) for one in candidates if one.provenance is Provenance.JUDGE_PROVEN
     ]
+    return await _write_marks(store, ledger, run_id, planned)
+
+
+async def undo_marks(
+    store: LinkHealStore, ledger: WindowContestLedger, undo_run_id: str, apply_run: str,
+) -> dict[str, int]:
+    """Take back every mark *apply_run* still has applied; the tallies."""
+    planned = [PlannedMark.undoing(row) for row in ledger.applied_marks(apply_run)]
+    return await _write_marks(store, ledger, undo_run_id, planned)
+
+
+async def _write_marks(
+    store: LinkHealStore, ledger: WindowContestLedger, run_id: str, planned: Sequence[PlannedMark],
+) -> dict[str, int]:
     mark_ids = [ledger.add_mark(run_id, mark) for mark in planned]
     tallies = dict.fromkeys((state.value for state in APPLY_STATES), 0)
     stopped = False
     for mark, mark_id in zip(planned, mark_ids, strict=True):
         outcome = MarkOutcome(MarkState.NOT_ATTEMPTED) if stopped else await _mark(store, run_id, mark)
         ledger.set_mark_state(mark_id, outcome.state, outcome.detail)
+        if outcome.state is MarkState.APPLIED and mark.undoes is not None:
+            ledger.set_mark_state(mark.undoes, MarkState.UNDONE, None)
         tallies[outcome.state.value] += 1
         stopped = stopped or outcome.state is MarkState.FAILED
     return tallies
@@ -535,40 +634,39 @@ async def _mark(store: LinkHealStore, run_id: str, mark: PlannedMark) -> MarkOut
     reply = await store.write(
         mark.project_id,
         mark.child_id,
-        MARKER_CHANGE,
+        mark.change,
         agent_id=link_heal_agent_id(run_id),
         causation_id=run_id,
-        reason=journal_reason(run_id[:8], MARK_ACTION, mark.pre),
+        reason=journal_reason(run_id[:8], mark.action, mark.pre),
     )
     if not reply.landed:
         return MarkOutcome(MarkState.FAILED, f'{reply.error_type}: {reply.error}')
-    return await _verify(store, mark.project_id, mark.child_id, mark.post, MarkState.APPLIED)
+    return await _verify(store, mark)
 
 
 async def _corroborate(store: LinkHealStore, mark: PlannedMark) -> MarkOutcome | None:
-    """``None`` when the child still shows the surveyed link and text, else why not."""
+    """``None`` when the child still shows what *mark* was planned on, else why not."""
     try:
         record = await store.read(mark.project_id, mark.child_id)
     except StoreReadFailed as failure:
         return MarkOutcome(MarkState.FAILED, failure.error_type)
     stale = verification_mismatch(mark.pre, record)
-    if stale is None and record is not None and record.text_sha256 != mark.child_sha256:
+    text_moved = record is not None and record.text_sha256 != mark.child_sha256
+    if stale is None and mark.rests_on_text and text_moved:
         stale = StaleField.CHILD_SHA256
     return None if stale is None else MarkOutcome(MarkState.SKIPPED_STALE, stale.value)
 
 
-async def _verify(
-    store: LinkHealStore, project_id: str, child_id: str, image: LinkImage, landed: MarkState,
-) -> MarkOutcome:
-    """*landed* when a re-read shows *image*, else a failure naming what it shows instead."""
+async def _verify(store: LinkHealStore, mark: PlannedMark) -> MarkOutcome:
+    """APPLIED when a re-read shows *mark*'s post-image, else a failure naming what differs."""
     try:
-        record = await store.read(project_id, child_id)
+        record = await store.read(mark.project_id, mark.child_id)
     except StoreReadFailed as failure:
         return MarkOutcome(MarkState.FAILED, f'verify read: {failure.error_type}')
-    mismatch = verification_mismatch(image, record)
+    mismatch = verification_mismatch(mark.post, record)
     if mismatch is not None:
         return MarkOutcome(MarkState.FAILED, f'verify: {mismatch.value}')
-    return MarkOutcome(landed)
+    return MarkOutcome(MarkState.APPLIED)
 
 
 #: The author time of the write-triage flip commit (task 3169), earlier than its
@@ -626,10 +724,6 @@ class BackfillEnv:
     now: Callable[[], datetime] = utc_now
 
 
-class Refused(Exception):
-    """A run refused before it started."""
-
-
 REFUSALS = (Refused, StoreUnreachable, CensusFailed, RunLockHeld)
 
 
@@ -665,6 +759,10 @@ def build_parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         '--apply', action='store_true', help='mark the judge-proven children (default: dry run)',
+    )
+    mode.add_argument(
+        '--undo', metavar='RUN',
+        help="take back an apply run's marks; RUN may be its first 8 characters",
     )
     return parser
 
@@ -711,6 +809,10 @@ def _transcripts_roots(args: argparse.Namespace, home_root: Path) -> tuple[Path,
     return roots
 
 
+def _server_url(args: argparse.Namespace, config: FusedMemoryConfig) -> str:
+    return args.server_url or f'http://127.0.0.1:{config.server.port}'
+
+
 def build_request(
     args: argparse.Namespace, config: FusedMemoryConfig, env: BackfillEnv,
 ) -> Request:
@@ -720,7 +822,7 @@ def build_request(
         projects=tuple(dict.fromkeys(projects)),
         transcripts_roots=_transcripts_roots(args, home_root),
         window=_window(args, env.now()),
-        server_url=args.server_url or f'http://127.0.0.1:{config.server.port}',
+        server_url=_server_url(args, config),
     )
 
 
@@ -804,9 +906,47 @@ async def _apply(
     return Outcome(document, EXIT_FAILED if failed else _survey_exit_code(surveys))
 
 
+def _undo_target(ledger: WindowContestLedger, run_ref: str) -> str:
+    """The apply run *run_ref* names, refused unless it still has a mark applied."""
+    matches = ledger.runs_matching(run_ref)
+    if not matches:
+        raise Refused(f'no backfill run is named {run_ref!r}')
+    if len(matches) > 1:
+        raise Refused(f'{run_ref!r} names {len(matches)} runs; give more of the run id')
+    ((run_id, mode),) = matches
+    if mode is not RunMode.APPLY:
+        raise Refused(f'run {run_id} is a {mode.value} run; only an apply run is undone')
+    if not ledger.applied_marks(run_id):
+        raise Refused(f'run {run_id} has no mark still applied')
+    return run_id
+
+
+async def _undo(run_ref: str, store: LinkHealStore, ledger_dir: Path) -> Outcome:
+    ledger_path = ledger_dir / LEDGER_FILENAME
+    if not ledger_path.exists():
+        raise Refused(f'no backfill run is ledgered at {ledger_path}')
+    with RunLock(ledger_dir / LOCK_FILENAME):
+        ledger = WindowContestLedger(ledger_path)
+        try:
+            apply_run = _undo_target(ledger, run_ref)
+            for project_id in dict.fromkeys(row.project_id for row in ledger.applied_marks(apply_run)):
+                await store.probe(project_id)
+            run_id = ledger.start_run(RunMode.UNDO, undo_of=apply_run)
+            tallies = await undo_marks(store, ledger, run_id, apply_run)
+            ledger.finish_run(run_id, tallies)
+        finally:
+            ledger.close()
+    document = {'run_id': run_id, 'mode': RunMode.UNDO.value, 'undo_of': apply_run, 'marks': tallies}
+    failed = tallies[MarkState.FAILED.value] or tallies[MarkState.NOT_ATTEMPTED.value]
+    return Outcome(document, EXIT_FAILED if failed else EXIT_OK)
+
+
 async def _run_command(
     args: argparse.Namespace, config: FusedMemoryConfig, env: BackfillEnv,
 ) -> Outcome:
+    if args.undo is not None:
+        async with env.tool_caller_for(_server_url(args, config)) as tool_caller:
+            return await _undo(args.undo, LinkHealStore(tool_caller), env.ledger_dir_for(config))
     request = build_request(args, config, env)
     command = _apply if args.apply else _dry_run
     async with (
