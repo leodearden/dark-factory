@@ -149,7 +149,11 @@ def read_ledger(db_path: Path, project_id: str) -> LedgerRead:
         finally:
             conn.close()
     except sqlite3.Error as exc:
-        raise LedgerUnreadable(f'{db_path}: {type(exc).__name__}: {exc}') from exc
+        raise _sqlite_failure(db_path, exc) from exc
+
+
+def _sqlite_failure(db_path: Path, exc: sqlite3.Error) -> LedgerUnreadable:
+    return LedgerUnreadable(f'{db_path}: {type(exc).__name__}: {exc}')
 
 
 def open_ledger_readonly(db_path: Path) -> sqlite3.Connection:
@@ -159,14 +163,14 @@ def open_ledger_readonly(db_path: Path) -> sqlite3.Connection:
     try:
         conn = connect_readonly(db_path)
     except sqlite3.Error as exc:
-        raise LedgerUnreadable(f'{db_path}: {type(exc).__name__}: {exc}') from exc
+        raise _sqlite_failure(db_path, exc) from exc
     try:
         table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recon_ledger'",
         ).fetchone()
     except sqlite3.Error as exc:
         conn.close()
-        raise LedgerUnreadable(f'{db_path}: {type(exc).__name__}: {exc}') from exc
+        raise _sqlite_failure(db_path, exc) from exc
     if table is None:
         conn.close()
         raise LedgerUnreadable(f'{db_path}: no recon_ledger table, so this is not a recon ledger')
