@@ -22,15 +22,19 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from fused_memory.maintenance.link_heal import LinkImage
+from fused_memory.maintenance.link_heal_store import LiveRecord
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
+    OUTCOME_CONTESTED,
     ROUTED_KEY,
     declares_attach_keys,
 )
@@ -184,3 +188,37 @@ def _json_or_none(text: str) -> Any:
 
 def _str_or_none(value: Any) -> str | None:
     return value if isinstance(value, str) else None
+
+
+class Provenance(StrEnum):
+    """Where a window child's contest came from. JUDGE_PROVEN is the only class
+    that permits a write; every other one is reported and never marked."""
+
+    JUDGE_PROVEN = 'judge_proven'
+    HAND_DECLARED = 'hand_declared'
+    EVIDENCE_CONFLICT = 'evidence_conflict'
+    UNPROVEN = 'unproven'
+    ALREADY_MARKED = 'already_marked'
+    NOT_CONTESTED = 'not_contested'
+
+
+def classify_window_contest(record: LiveRecord, acks: Sequence[AddMemoryAck]) -> Provenance:
+    """What *acks*, every archived ack for *record*, prove about its contest."""
+    link = LinkImage.from_metadata(record.metadata)
+    if not link.contested:
+        return Provenance.NOT_CONTESTED
+    if link.contested_by_triage is True:
+        return Provenance.ALREADY_MARKED
+    if link.contested_by_triage is not None:
+        return Provenance.EVIDENCE_CONFLICT
+    if not acks:
+        return Provenance.UNPROVEN
+    if any(one.caller_declares_attach for one in acks):
+        return Provenance.HAND_DECLARED
+    if all(_routes_contest_onto(one, link.parent_id) for one in acks):
+        return Provenance.JUDGE_PROVEN
+    return Provenance.EVIDENCE_CONFLICT
+
+
+def _routes_contest_onto(one: AddMemoryAck, parent_id: str | None) -> bool:
+    return one.routed == OUTCOME_CONTESTED and parent_id is not None and one.canonical_id == parent_id
