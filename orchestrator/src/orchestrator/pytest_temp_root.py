@@ -3,7 +3,9 @@
 Without one, every pytest session a leg spawns shares the host's default temp
 root and its exit hook deletes other sessions' leftovers outside any test
 timeout. Why: task 10939 (esc-6986-4,
-plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B).
+plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B). A leg also removes
+the roots that legs killed without unwinding left behind, once they are older
+than STALE_ROOT_AGE_SECS (task 12088).
 """
 
 from __future__ import annotations

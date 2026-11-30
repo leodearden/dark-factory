@@ -437,12 +437,16 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
   and that delete counts toward the later session's duration. The strict xfail
   `orchestrator/tests/test_verify_pytest_temp_root.py::test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends`
   pins this and names its follow-up.
-- **Leaks.** An entry with no running leg leaked from a process killed
-  mid-leg. Measure them with `du -sh /tmp/df-pytest-temproots-$(id -u)`.
-  Entries older than a day are safe to `rm -rf`. Otherwise the host's
-  systemd-tmpfiles rule for `/tmp` (`D /tmp 1777 root root 30d`) ages them out.
-- **No reaper.** None was added, on purpose; the pricing is in the commit
-  that added this subsection.
+- **Leaks.** A cancelled leg does not leak: it ends only once its directory
+  is gone. A directory leaks only when its process dies without unwinding: a
+  SIGKILL from cancel-verify's tree kill, the stdin watchdog's `os._exit`, or
+  a host crash. The next leg to end on that host removes it once it is older
+  than `orchestrator/src/orchestrator/pytest_temp_root.py::STALE_ROOT_AGE_SECS`;
+  on a host where no leg ends, the systemd-tmpfiles rule for `/tmp`
+  (`D /tmp 1777 root root 30d`) still ages it out. Measure them with
+  `du -sh /tmp/df-pytest-temproots-$(id -u)`.
+- **Reaping.** Legs reap stale roots on exit (task 12088); there is no
+  periodic reaper.
 
 ### Reading a task-verify admission wait
 
