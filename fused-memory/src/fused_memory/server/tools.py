@@ -595,6 +595,9 @@ Read operations:
   lowest-ranked result its slot; topics are read from the window you see, never from hits
   that were cut). NOTE this is currently a no-op for almost every search: stamping coverage, not
   ranking, is the binding constraint, and that coverage is still being built out.
+  When a topic_anchored canonical, or any result carrying metadata.topic, covers what you are
+  about to write, write it as a peer stamped with that topic (metadata={'topic': '<slug>'})
+  rather than as a new unstamped entry: unstamped re-emissions regrow the cluster.
 - get_entity: Direct entity lookup in the knowledge graph
 - get_episodes: Retrieve raw episode history
 - scan_memory_content: Literal substring scan over Mem0 memory TEXT (deterministic, not semantic) — use when search cannot find a string because it carries no semantic signal
