@@ -466,6 +466,7 @@ def backfill(harness, mock_config, tmp_path) -> Backfill:
     return made
 
 
+@pytest.mark.asyncio
 class TestDryRun:
     async def test_the_dry_run_counts_every_class_and_writes_nothing(self, backfill, capsys):
         code, report = await backfill.run(capsys)
