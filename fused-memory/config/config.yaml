@@ -37,17 +37,33 @@ llm:
   # response_format (llama.cpp#21228).
   # structured_output_mode: "json_object"
 
-  # graphiti's extract_nodes/extract_edges prompts for decisions_and_rationale
-  # episodes ride the ChatGPT plan through the plan_route proxy (ruling
-  # esc-9522-1, task 9943). A cap parks the write (task 9944) and never falls
-  # back onto OPENAI_API_KEY. Every other call and the embedders stay on
+  # Per add_memory category, the graphiti prompts that ride the ChatGPT plan:
+  # - decisions_and_rationale: its extraction prompts ride gpt-6.1-sol
+  #   (ruling esc-9522-1, task 9943).
+  # - every other category: extract_text, edge and extract_summaries_batch
+  #   ride gpt-6-luna at effort low (task 9945's PASS,
+  #   docs/luna-migration-eval-2026-11/report.md; task 11369).
+  # All of them go through the plan_route proxy. A cap parks the write
+  # (task 9944) and never falls back onto OPENAI_API_KEY. Every other prompt,
+  # resolve_edge included (it failed R2), and the embedders stay on
   # providers.openai. Restart-tier.
   extraction_routes:
     decisions_and_rationale:
       model: "gpt-6.1-sol"
       reasoning_effort: "low"
+      prompt_names: ["extract_nodes.extract_message", "extract_nodes.extract_text", "extract_nodes.extract_json", "extract_edges.edge"]
       api_url: ${OPENAI_PLAN_PROXY_URL}
       api_key: ${OPENAI_PLAN_PROXY_KEY}
+    entities_and_relations: &luna_route
+      model: "gpt-6-luna"
+      reasoning_effort: "low"
+      prompt_names: ["extract_nodes.extract_text", "extract_edges.edge", "extract_nodes.extract_summaries_batch"]
+      api_url: ${OPENAI_PLAN_PROXY_URL}
+      api_key: ${OPENAI_PLAN_PROXY_KEY}
+    temporal_facts: *luna_route
+    preferences_and_norms: *luna_route
+    procedural_knowledge: *luna_route
+    observations_and_summaries: *luna_route
 
   # NOTE: api_url below is always passed explicitly to the LLM/embedder
   # clients, so this config WINS over the ambient OPENAI_BASE_URL /

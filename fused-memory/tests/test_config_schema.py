@@ -37,6 +37,7 @@ from fused_memory.config.schema import (
     TaskStatusConfig,
     YamlSettingsSource,
 )
+from fused_memory.models.enums import MemoryCategory
 from fused_memory.server.mem0_update_authz import (
     resolve_mem0_update_allowed_prefixes,
     resolve_mem0_update_sanctioned_uses,
@@ -326,6 +327,7 @@ class TestLLMConfigExtractionRoutes:
 
     ROUTE = {
         'model': 'gpt-6.1-sol', 'reasoning_effort': 'low',
+        'prompt_names': ['extract_nodes.extract_text', 'extract_edges.edge'],
         'api_url': 'http://127.0.0.1:8317/v1', 'api_key': 'k',
     }
 
@@ -339,12 +341,37 @@ class TestLLMConfigExtractionRoutes:
         assert (route.model, route.reasoning_effort, route.api_url, route.api_key) == (
             'gpt-6.1-sol', 'low', 'http://127.0.0.1:8317/v1', 'k',
         )
+        assert route.prompt_names == frozenset({'extract_nodes.extract_text', 'extract_edges.edge'})
 
-    @pytest.mark.parametrize('missing', ['model', 'reasoning_effort'])
-    def test_a_route_without_model_or_effort_is_refused(self, missing):
+    @pytest.mark.parametrize('missing', ['model', 'reasoning_effort', 'prompt_names'])
+    def test_a_route_missing_a_required_leaf_is_refused(self, missing):
         route = {k: v for k, v in self.ROUTE.items() if k != missing}
         with pytest.raises(ValidationError):
             LLMConfig.model_validate({'extraction_routes': {'decisions_and_rationale': route}})
+
+    def test_a_route_naming_no_prompt_is_refused(self):
+        with pytest.raises(ValidationError):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'prompt_names': []},
+            }})
+
+    @pytest.mark.parametrize('unknown', ['dedupe_edges.resolve_edge', 'extract_nodes.extract_texts'])
+    def test_an_unknown_prompt_name_is_refused_by_name(self, unknown):
+        with pytest.raises(ValidationError, match=re.escape(unknown)):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'prompt_names': [unknown]},
+            }})
+
+    def test_the_summaries_prompt_may_be_routed(self):
+        cfg = LLMConfig.model_validate({'extraction_routes': {
+            'entities_and_relations': self.ROUTE | {
+                'prompt_names': ['extract_nodes.extract_summaries_batch'],
+            },
+        }})
+
+        assert cfg.extraction_routes['entities_and_relations'].prompt_names == frozenset(
+            {'extract_nodes.extract_summaries_batch'},
+        )
 
     def test_an_unknown_effort_is_refused(self):
         with pytest.raises(ValidationError):
@@ -362,31 +389,54 @@ class TestLLMConfigExtractionRoutes:
     @pytest.mark.parametrize('blank', ['', '   '])
     def test_a_blank_url_or_key_reads_as_unset(self, blank):
         route = ExtractionRouteConfig(
-            model='gpt-6.1-sol', reasoning_effort='low', api_url=blank, api_key=blank,
+            model='gpt-6.1-sol', reasoning_effort='low',
+            prompt_names=frozenset({'extract_nodes.extract_text', 'extract_edges.edge'}),
+            api_url=blank, api_key=blank,
         )
         assert (route.api_url, route.api_key) == (None, None)
 
-    def test_the_deployed_config_routes_decisions_onto_the_plan_proxy(self, monkeypatch):
+    def test_the_deployed_config_routes_every_add_memory_category_onto_the_plan_proxy(
+        self, monkeypatch,
+    ):
         monkeypatch.setenv('CONFIG_PATH', str(self.FM_CONFIG_YAML))
         monkeypatch.setenv('OPENAI_PLAN_PROXY_URL', 'http://127.0.0.1:9999/v1')
         monkeypatch.setenv('OPENAI_PLAN_PROXY_KEY', 'plan-key')
 
         routes = FusedMemoryConfig().llm.extraction_routes
 
-        assert set(routes) == {'decisions_and_rationale'}
-        route = routes['decisions_and_rationale']
-        assert (route.model, route.reasoning_effort, route.api_url, route.api_key) == (
-            'gpt-6.1-sol', 'low', 'http://127.0.0.1:9999/v1', 'plan-key',
+        assert set(routes) == {category.value for category in MemoryCategory}
+        leaves = {
+            key: (route.model, route.reasoning_effort, route.prompt_names, route.api_url, route.api_key)
+            for key, route in routes.items()
+        }
+        assert leaves.pop('decisions_and_rationale') == (
+            'gpt-6.1-sol', 'low',
+            frozenset({
+                'extract_nodes.extract_message', 'extract_nodes.extract_text',
+                'extract_nodes.extract_json', 'extract_edges.edge',
+            }),
+            'http://127.0.0.1:9999/v1', 'plan-key',
         )
+        luna = (
+            'gpt-6-luna', 'low',
+            frozenset({
+                'extract_nodes.extract_text', 'extract_edges.edge',
+                'extract_nodes.extract_summaries_batch',
+            }),
+            'http://127.0.0.1:9999/v1', 'plan-key',
+        )
+        assert leaves == dict.fromkeys(leaves, luna)
+        assert len(leaves) == 5
 
     def test_the_deployed_route_loads_unset_without_the_plan_env(self, monkeypatch):
         monkeypatch.setenv('CONFIG_PATH', str(self.FM_CONFIG_YAML))
         monkeypatch.delenv('OPENAI_PLAN_PROXY_URL', raising=False)
         monkeypatch.delenv('OPENAI_PLAN_PROXY_KEY', raising=False)
 
-        route = FusedMemoryConfig().llm.extraction_routes['decisions_and_rationale']
+        routes = FusedMemoryConfig().llm.extraction_routes
 
-        assert (route.model, route.api_url, route.api_key) == ('gpt-6.1-sol', None, None)
+        assert routes
+        assert {(route.api_url, route.api_key) for route in routes.values()} == {(None, None)}
 
 
 class TestEmbedderConfigProvider:

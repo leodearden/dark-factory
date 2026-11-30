@@ -313,14 +313,28 @@ class LLMProvidersConfig(BaseModel):
     anthropic: AnthropicProviderConfig | None = None
 
 
+# The graphiti_core 0.28.2 prompts a route may carry (node_operations.py::_call_extraction_llm, edge_operations.py::extract_edges, node_operations.py::_process_summary_flight).
+RoutedPromptName = Literal[
+    'extract_nodes.extract_message',
+    'extract_nodes.extract_text',
+    'extract_nodes.extract_json',
+    'extract_edges.edge',
+    'extract_nodes.extract_summaries_batch',
+]
+
+
 class ExtractionRouteConfig(BaseModel):
-    """One category's graphiti extraction route: the model, effort, endpoint and key it rides."""
+    """One category's graphiti route: the prompts it carries, and the model, effort, endpoint and key they ride."""
 
     model_config = ConfigDict(extra='forbid')
 
-    model: str = Field(description='Model the routed extract_nodes/extract_edges calls are sent to.')
+    model: str = Field(description="Model the route's prompts are sent to.")
     reasoning_effort: Literal['low', 'medium', 'high'] = Field(
         description='reasoning.effort sent on every routed call, with no temperature.',
+    )
+    prompt_names: frozenset[RoutedPromptName] = Field(
+        min_length=1,
+        description='The graphiti prompt_names this route carries; every other prompt stays on llm.model.',
     )
     api_url: str | None = Field(
         default=None,
@@ -372,7 +386,7 @@ class LLMConfig(BaseModel):
     extraction_routes: dict[str, ExtractionRouteConfig] = Field(
         default_factory=dict,
         description=(
-            'Keyed by a graphiti-routed MemoryCategory value, validated where consumed '
+            'Keyed by a MemoryCategory value, validated where consumed '
             '(graphiti_client.py::build_llm_client): schema.py cannot import fused_memory.models '
             'without an import cycle.'
         ),
