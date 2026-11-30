@@ -420,6 +420,30 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
 (`verify.py::_prune_archive`). `flaky-ledger.jsonl` sits one level up, in
 `data/verify-logs/` itself, and is deliberately outside that sweep.
 
+### Per-leg pytest temp roots (task 10939)
+
+- **Where they live.** Every verify leg and every offline-lane sub-run runs
+  pytest with `PYTEST_DEBUG_TEMPROOT` set to its own directory under
+  `<tmp>/df-pytest-temproots-<uid>/`, one per running leg, created at leg
+  start. `<tmp>` is Python's `tempfile.gettempdir()`, normally `/tmp`. The
+  code is `orchestrator/src/orchestrator/pytest_temp_root.py::private_pytest_temp_root`.
+- **When they go.** A leg's directory is removed when the leg ends, so verify
+  legs and lane sub-runs no longer write to or clean `/tmp/pytest-of-<user>`.
+  Only pytest runs outside verify still use that root: agent shells and
+  interactive sessions.
+- **Inside one leg, sessions still share.** Every pytest session in a leg
+  uses the leg's one directory. A later session's exit can still delete an
+  earlier session's finished tree, most often on the unsegmented merge chain,
+  and that delete counts toward the later session's duration. The strict xfail
+  `orchestrator/tests/test_verify_pytest_temp_root.py::test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends`
+  pins this and names its follow-up.
+- **Leaks.** An entry with no running leg leaked from a process killed
+  mid-leg. Measure them with `du -sh /tmp/df-pytest-temproots-$(id -u)`.
+  Entries older than a day are safe to `rm -rf`. Otherwise the host's
+  systemd-tmpfiles rule for `/tmp` (`D /tmp 1777 root root 30d`) ages them out.
+- **No reaper.** None was added, on purpose; the pricing is in the commit
+  that added this subsection.
+
 ### Reading a task-verify admission wait
 
 Before a gated verify leg (role `task`, a task's own verify, or role

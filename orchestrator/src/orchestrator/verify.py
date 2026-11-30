@@ -78,6 +78,7 @@ from orchestrator.narrow_gate_class import (
     classify_docs_change,
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 from orchestrator.tree_removal import remove_tree
@@ -8734,17 +8735,19 @@ async def run_verification(
         current_attempt: int,
     ) -> CheckRun:
         """One leg invocation under its own fresh REIFY_VERIFY_EVENT_LOG channel,
-        read back onto ``CheckRun.event_channel``; ``CheckRun.skipped`` when
-        *cmd* is None.
+        read back onto ``CheckRun.event_channel``, and its own private
+        PYTEST_DEBUG_TEMPROOT, removed once the leg has ended; ``CheckRun.skipped``
+        when *cmd* is None.
         """
         if cmd is None:
             return CheckRun.skipped(label)
-        with allocate_verify_event_log(role=role) as event_log:
-            run = await _run_leg_command(
-                cmd, label=label, current_attempt=current_attempt,
-                leg_env=event_log.export_into(verify_env),
-            )
-            channel = event_log.read()
+        async with private_pytest_temp_root() as temp_root:
+            with allocate_verify_event_log(role=role) as event_log:
+                run = await _run_leg_command(
+                    cmd, label=label, current_attempt=current_attempt,
+                    leg_env=temp_root.export_into(event_log.export_into(verify_env)),
+                )
+                channel = event_log.read()
         _log_event_channel(label, channel)
         return replace(run, event_channel=channel)
 

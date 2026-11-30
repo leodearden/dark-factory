@@ -66,6 +66,7 @@ from orchestrator.offline_lane_records import (
     RunRecord,
 )
 from orchestrator.offline_lane_runs import ConfirmRunner
+from orchestrator.pytest_temp_root import PYTEST_TEMP_ROOT_ENV, private_roots_dir
 
 # ---------------------------------------------------------------------------
 # Shared test helpers
@@ -990,9 +991,13 @@ def _assert_lane_env(env: dict[str, str]) -> None:
     assert env['DF_VERIFY_ROLE'] == 'offline'
     pool = [k for k in env if k.startswith('CLAUDE_OAUTH_TOKEN_')]
     assert pool == [], f'the lane env must not carry the CLAUDE_OAUTH_TOKEN_* account pool: {pool!r}'
+    assert Path(env[PYTEST_TEMP_ROOT_ENV]).parent == private_roots_dir(), (
+        'every lane run gets its own private pytest temp root (task 10939)'
+    )
+    overridden = {'DF_VERIFY_ROLE', PYTEST_TEMP_ROOT_ENV}
     altered = sorted(
         k for k in os.environ
-        if k != 'DF_VERIFY_ROLE' and not k.startswith('CLAUDE_OAUTH_TOKEN_') and env.get(k) != os.environ[k]
+        if k not in overridden and not k.startswith('CLAUDE_OAUTH_TOKEN_') and env.get(k) != os.environ[k]
     )
     assert altered == [], f'the lane env must overlay os.environ (missing/altered: {altered!r})'
 

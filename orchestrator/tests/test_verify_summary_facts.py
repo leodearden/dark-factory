@@ -665,9 +665,17 @@ class TestASegmentedLegCarriesOneRecordPerSegment:
             _assert_iso_ordered(record)
 
     @virtual_clock_test
-    async def test_a_segment_that_never_ran_has_no_record(self, tmp_path):
+    async def test_a_segment_that_never_ran_has_no_record(self, tmp_path, monkeypatch):
         import asyncio
 
+        from orchestrator.pytest_temp_root import PytestTempRoot
+
+        @contextlib.asynccontextmanager
+        async def default_temp_root():
+            yield PytestTempRoot(None)
+
+        # The real root is allocated and removed on a thread, which the virtual clock refuses.
+        monkeypatch.setattr('orchestrator.verify.private_pytest_temp_root', default_temp_root)
         capturing = _capturing()
 
         async def first_segment_spends_the_budget(cmd, cwd, timeout, *args, **kwargs):
