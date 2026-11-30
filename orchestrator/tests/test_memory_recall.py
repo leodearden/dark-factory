@@ -24,16 +24,19 @@ from _briefing_helpers import (
     SUPERSEDED_CHILD_FIXTURES,
     WORST_CASE_AMENDMENT_LIST_CHARS,
     _edge,
+    _found_task,
     _grouped_block,
     _grouped_parent,
     _node,
     _result,
+    _task_facts,
     amendment_list_chars,
     recorded_search_text,
 )
 from shared.elision import elision_marker
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
 
+from orchestrator.agents.live_task_status import FactsUnavailable, parse_task_facts
 from orchestrator.agents.memory_recall import (
     ENTITY_BLOCK_MAX_EDGES,
     ENTITY_EDGES_OMITTED_NOTICE,
@@ -155,6 +158,28 @@ class TestParseSearchReply:
     )
     def test_text_that_is_not_json_fails_open_unchanged(self, text):
         assert parse_search_reply(text) == UnparsedReply(text)
+
+    def test_a_task_facts_field_is_parsed_into_the_reply(self):
+        field = _task_facts(_found_task('dark_factory:3651'))
+
+        reply = parse_search_reply(json.dumps({'results': [], 'task_facts': field}))
+
+        assert isinstance(reply, SearchReply)
+        assert reply.task_facts == parse_task_facts(field)
+
+    def test_a_reply_from_a_server_without_task_facts_has_none(self):
+        reply = parse_search_reply(json.dumps({'results': []}))
+
+        assert isinstance(reply, SearchReply)
+        assert reply.task_facts is None
+
+    def test_an_unavailable_task_facts_field_is_facts_unavailable(self):
+        reply = parse_search_reply(json.dumps({
+            'results': [], 'task_facts': {'unavailable': 'no task store configured'},
+        }))
+
+        assert isinstance(reply, SearchReply)
+        assert reply.task_facts == FactsUnavailable('no task store configured')
 
 
 class TestFilterForeignProjectResults:
@@ -1290,3 +1315,80 @@ class TestRenderContextBlock:
         assert render_context_block(tally, PROJECT) == (
             '# Context\n\n' + MEMORY_CONTEXT_CAVEAT.format(project_id=PROJECT) + '\n\n' + _SECTION
         )
+
+
+_LIVE_FIELD = parse_task_facts(_task_facts(
+    _found_task('dark_factory:3651', title='Short title'),
+    _found_task('dark_factory:3127', binding='mentioned'),
+))
+_LIVE_HEADER = (
+    '**Live task status** (read from the task store at 15:04Z; '
+    'status words inside the memory text below are history)'
+)
+_LIVE_DONE = '- done: 3651 "Short title"'
+_LIVE_MENTIONED = '- mentioned in the text only, check the title: 3127 "T" (done)'
+
+
+class TestRenderContextBlockLiveTaskStatus:
+    """The live task status block sits between the provenance caveat and the sections."""
+
+    def test_the_live_block_follows_the_caveat_and_precedes_the_sections(self):
+        tally = RecallTally(sections=(_SECTION,), searches=(_HEALTHY,), task_facts=(_LIVE_FIELD,))
+
+        assert render_context_block(tally, PROJECT) == (
+            '# Context\n\n'
+            + MEMORY_CONTEXT_CAVEAT.format(project_id=PROJECT)
+            + f'\n\n{_LIVE_HEADER}\n{_LIVE_DONE}\n{_LIVE_MENTIONED}'
+            + '\n\n'
+            + _SECTION
+        )
+
+    def test_the_live_block_follows_the_drop_note(self):
+        tally = RecallTally(
+            sections=(_SECTION,), searches=(MemoryQueryOutcome(dropped=1),), task_facts=(_LIVE_FIELD,),
+        )
+
+        assert render_context_block(tally, PROJECT) == (
+            '# Context\n\n'
+            + MEMORY_CONTEXT_CAVEAT.format(project_id=PROJECT)
+            + f'\n\n_In total, {tally.drop_note}._'
+            + f'\n\n{_LIVE_HEADER}\n{_LIVE_DONE}\n{_LIVE_MENTIONED}'
+            + '\n\n'
+            + _SECTION
+        )
+
+    def test_the_dispatched_task_is_left_out(self):
+        tally = RecallTally(sections=(_SECTION,), searches=(_HEALTHY,), task_facts=(_LIVE_FIELD,))
+
+        rendered = render_context_block(tally, PROJECT, own_task_id='3651')
+
+        assert f'{_LIVE_HEADER}\n{_LIVE_MENTIONED}\n\n{_SECTION}' in rendered
+        assert '3651' not in rendered
+
+    def test_the_fields_of_every_reply_combine_into_one_block(self):
+        tally = RecallTally(
+            sections=(_SECTION,),
+            searches=(_HEALTHY, _HEALTHY),
+            task_facts=(_LIVE_FIELD, FactsUnavailable('no task store configured')),
+        )
+
+        rendered = render_context_block(tally, PROJECT)
+
+        assert rendered.count('**Live task status**') == 1
+        assert (
+            f'{_LIVE_HEADER}\n{_LIVE_DONE}\n{_LIVE_MENTIONED}\n'
+            '- could not be read for part of the recalled memory: no task store configured\n\n'
+        ) in rendered
+
+    @pytest.mark.parametrize(
+        'searches',
+        [(MemoryQueryOutcome(),), (_TIMEOUT,)],
+        ids=['empty-corpus', 'outage'],
+    )
+    def test_nothing_recalled_renders_no_live_block(self, searches):
+        with_facts = RecallTally(searches=searches, task_facts=(_LIVE_FIELD,))
+
+        assert render_context_block(with_facts, PROJECT) == render_context_block(
+            RecallTally(searches=searches), PROJECT,
+        )
+        assert 'Live task status' not in render_context_block(with_facts, PROJECT)

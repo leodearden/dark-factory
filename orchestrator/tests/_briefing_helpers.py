@@ -59,20 +59,57 @@ def _result(
     }
 
 
-def _mcp_search_envelope(results: list[dict]) -> dict:
+def _mcp_search_envelope(results: list[dict], task_facts: dict | None = None) -> dict:
     """Build the real ``tools/call`` response envelope memory recall reads.
 
     FastMCP returns ``{'result': {'content': [{'type': 'text', 'text': ...}]}}``
     where ``text`` is the JSON-serialised ``search`` tool payload. Handed to
     :func:`memory_transport` so the real ``orchestrator.agents.memory_recall``
-    pipeline runs end to end.
+    pipeline runs end to end. The payload carries a ``task_facts`` field only
+    when one is given, as a server predating that field sends none.
     """
+    return _tool_text_envelope({'results': results}, task_facts)
+
+
+def _tool_text_envelope(payload: dict, task_facts: dict | None) -> dict:
+    if task_facts is not None:
+        payload = {**payload, 'task_facts': task_facts}
+    return {'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
+
+
+TASK_FACTS_READ_AT = '2026-11-13T15:04:05+00:00'
+
+
+def _task_facts(*tasks: dict, ambiguous: tuple[str, ...] = ()) -> dict:
+    """A reply's C3 ``task_facts`` field, as
+    ``fused-memory/src/fused_memory/server/task_facts_reply.py::task_facts_field`` serialises it."""
     return {
-        'result': {
-            'content': [
-                {'type': 'text', 'text': json.dumps({'results': results})},
-            ],
-        },
+        'read_at': TASK_FACTS_READ_AT,
+        'tasks': list(tasks),
+        'ambiguous': list(ambiguous),
+        'omitted_tasks': 0,
+        'results_not_scanned': 0,
+    }
+
+
+def _found_task(
+    ref: str,
+    *,
+    binding: str = 'structural',
+    status: str = 'done',
+    title: str | None = 'T',
+    finished: dict | None = None,
+) -> dict:
+    """One found task of a ``task_facts`` field: *ref* is ``'project:id'``."""
+    return {
+        'ref': ref,
+        'binding': binding,
+        'result_ids': ['1'],
+        'lookup': 'found',
+        'status': status,
+        'title': title,
+        'waits_on': [],
+        'finished': finished,
     }
 
 
@@ -162,22 +199,17 @@ def _grouped_block() -> dict:
     }
 
 
-def _entity_envelope(nodes: list[dict], edges: list[dict]) -> dict:
+def _entity_envelope(nodes: list[dict], edges: list[dict], task_facts: dict | None = None) -> dict:
     """The ``get_entity`` reply envelope, in the shape the server sends it.
 
     Mirrors ``fused_memory.services.memory_service``'s ``_node_to_dict`` /
     ``_edge_to_dict``: nodes carry ``{uuid, name, summary, labels}`` and edges
-    ``{uuid, fact, temporal}``, where ``temporal`` is ``None`` on the
-    exact-match path (EdgeDict has no valid_at) and a
-    ``{valid_at, invalid_at}`` dict on the fuzzy path.
+    ``{uuid, fact, temporal}``, where ``temporal`` is a
+    ``{valid_at, invalid_at}`` dict on the exact-match and the fuzzy path
+    alike, and ``None`` only for an edge with neither date. A ``task_facts``
+    field is carried only when one is given.
     """
-    return {
-        'result': {
-            'content': [
-                {'type': 'text', 'text': json.dumps({'nodes': nodes, 'edges': edges})},
-            ],
-        },
-    }
+    return _tool_text_envelope({'nodes': nodes, 'edges': edges}, task_facts)
 
 
 def _node(name: str, summary: str = 'A task node.') -> dict:

@@ -151,6 +151,12 @@ class TestParseUnavailable:
             'no task store configured',
         )
 
+    def test_a_server_reported_unavailable_is_not_malformed(self):
+        facts = parse_task_facts({'unavailable': 'no task store configured'})
+
+        assert isinstance(facts, FactsUnavailable)
+        assert facts.malformed is False
+
 
 def _broken_entry(**changes: Any) -> dict[str, Any]:
     entry = _found()
@@ -202,6 +208,7 @@ class TestParseMalformed:
         facts = parse_task_facts(value)
 
         assert isinstance(facts, FactsUnavailable), facts
+        assert facts.malformed is True
         assert facts.reason.startswith(MALFORMED), facts.reason
         assert offending in facts.reason.removeprefix(MALFORMED), facts.reason
 
