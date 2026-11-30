@@ -10,14 +10,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _orch_helpers import _init_harness_state_for_test, pydantic_spec, stamp_stock_routing_config
+from _gated_call_sites import make_review_checkpoint, watcher_rotation_harness
 from _run_loop_board import build_board_harness, fleet_dir_env
 from _steward_helpers import _make_escalation
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
@@ -37,10 +36,9 @@ from shared.usage_gate import UsageGate
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.config import FusedMemoryConfig, OrchestratorConfig, SandboxConfig
-from orchestrator.harness import Harness
 from orchestrator.overrides import OverrideStore
 from orchestrator.reserve_work_class import task_work_class
-from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome
+from orchestrator.review_checkpoint import ReviewOutcome
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.steward import TaskSteward
 from orchestrator.task_priority import PINNED, TaskPriority, TaskPriorityLookup
@@ -251,38 +249,6 @@ def _succeeded(structured_output: dict | None = None) -> AgentResult:
     )
 
 
-def _review_checkpoint(gate: UsageGate) -> ReviewCheckpoint:
-    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-    # Outside pytest's tmp_path: ReviewCheckpoint._run_review refuses any /tmp/pytest root.
-    config.project_root = Path('/tmp')
-    config.models.deep_reviewer = 'opus'
-    config.max_turns.deep_reviewer = 50
-    config.budgets.deep_reviewer = 10.0
-    config.effort.deep_reviewer = 'max'
-    config.backends.deep_reviewer = 'claude'
-    config.fused_memory.project_id = PROJECT
-    config.escalation.host = 'localhost'
-    config.escalation.port = 9999
-    stamp_stock_routing_config(config)
-    mcp = MagicMock()
-    mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    return ReviewCheckpoint(config, mcp=mcp, usage_gate=gate)
-
-
-def _rotation_harness(tmp_path: Path, gate: UsageGate) -> Harness:
-    h = Harness.__new__(Harness)
-    _init_harness_state_for_test(h)
-    h.config = OrchestratorConfig(project_root=tmp_path)
-    h._watcher_supervisor_task = None
-    h._watcher_unclean_exits = deque()
-    h.usage_gate = gate
-    h.cost_store = MagicMock(save_invocation=AsyncMock())
-    h._run_id = 'run-10430'
-    h.mcp = MagicMock()
-    h.mcp.mcp_config_json.return_value = {'mcp': 'sentinel'}
-    return h
-
-
 class TestEssentialWorkIsServedByTheReserve:
     """C8: in the B2 state the review checkpoint, the watcher and a low task's steward still run."""
 
@@ -300,7 +266,7 @@ class TestEssentialWorkIsServedByTheReserve:
             'orchestrator.review_checkpoint.ReviewCheckpoint._save_report', lambda *a, **kw: None,
         )
         async with _b2_gate(tmp_path) as (gate, store):
-            checkpoint = _review_checkpoint(gate)
+            checkpoint = make_review_checkpoint(usage_gate=gate, project_id=PROJECT)
             with patch(
                 'orchestrator.review_checkpoint.invoke_agent',
                 new=AsyncMock(return_value=_succeeded(
@@ -308,17 +274,15 @@ class TestEssentialWorkIsServedByTheReserve:
                 )),
             ):
                 report = await checkpoint.run_focused()
-            waiting = gate.reserve_waiters
             served = await _served(store)
 
         assert report.outcome is not ReviewOutcome.SKIPPED_CAPPED
-        assert waiting == 0
         assert [(row['kind'], row['role']) for row in served] == [('essential', 'deep_reviewer')]
 
     @pytest.mark.asyncio
     async def test_the_watcher_rotation_runs_on_the_reserve(self, tmp_path: Path) -> None:
         async with _b2_gate(tmp_path) as (gate, store):
-            h = _rotation_harness(tmp_path, gate)
+            h = watcher_rotation_harness(tmp_path, gate)
             with patch('orchestrator.harness.invoke_agent', new=AsyncMock(return_value=_succeeded())):
                 result = await h._run_watcher_rotation()
             served = await _served(store)

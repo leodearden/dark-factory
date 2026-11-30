@@ -1190,13 +1190,14 @@ _ADJUDICATED_TMP_PROJECT_ROOT_LITERALS: dict[str, _Adjudicated] = {
             'tmp_path project_root (task 5628, esc-5628-1)'
         ),
     ),
-    'test_reserve_work_class.py': _Adjudicated(
+    '_gated_call_sites.py': _Adjudicated(
         sites=1,
         reason=(
             'same ReviewCheckpoint `/tmp/pytest`-guard family as '
-            'test_review_checkpoint_cap.py: its C8 review row drives a real '
-            'ReviewCheckpoint against a real reserve gate, and _run_review '
-            'refuses any tmp_path project_root (task 10430)'
+            'test_review_checkpoint_cap.py: make_review_checkpoint is the '
+            'shared builder of a real ReviewCheckpoint on a mocked config '
+            '(first used by task 10430\'s C8 reserve row), and _run_review '
+            'refuses any tmp_path project_root'
         ),
     ),
 }
