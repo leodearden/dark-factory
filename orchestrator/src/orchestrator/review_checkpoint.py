@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import (
     AllAccountsCappedException,
     classify_cap_kill,
@@ -346,6 +347,10 @@ class ReviewCheckpoint:
                 mcp_config=mcp_config,
                 effort=decision.effort,
                 backend=backend,
+                work_class=WorkClass(
+                    kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
+                    role='deep_reviewer',
+                ),
             )
         except AllAccountsCappedException as e:
             # BD-1: the reason text is single-sourced from the SAME
