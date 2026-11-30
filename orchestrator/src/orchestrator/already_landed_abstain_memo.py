@@ -13,12 +13,18 @@ every consult.
 THE KEY IS COMPLETE. ``branch_work_landed`` reads the branch tip, live main and
 ``metadata['branch_base_sha']``, plus ``git.commit_citation_pattern``, which is
 restart tier and so fixed for the memo's lifetime. ``SilentAbstainKey`` carries
-the first three and the task id, so an equal key means an equal verdict.
+the first three and the task id, so an equal key means an equal verdict. One
+residue remains: the patch-id tier behind ``no_attribution`` calls
+``GitOps.find_equivalent_commit``, which swallows its own errors and searches up
+to the main checkout's HEAD, not the keyed main sha. A transient failure there
+is held as a reject until the key changes or the task is dispatched.
 
 ``git_error`` IS NEVER MEMOISED. It describes the detector, not the task, and
 ``LANDING_TALLY`` and the landing-detector storm escape must keep seeing it
-repeat. ``MEMOISABLE_REASONS`` is an allowlist, so a reason added later is not
-memoised by default.
+repeat. For the same reason a verdict whose ``probe['evidence_source']`` is
+``merge_base_unresolved`` is never memoised, though its reason is
+``no_attribution``. ``MEMOISABLE_REASONS`` is an allowlist, so a reason added
+later is not memoised by default.
 
 THE BOUND. Entries for one main sha at a time, all dropped when a key names
 another. One entry per task id, dropped when a lookup sees a different tip or
@@ -26,8 +32,10 @@ base, and by ``forget`` when the task is dispatched. A FIFO cap is the backstop.
 
 SAFETY. The memo only ever answers abstain, so a stale entry costs at most a
 missed auto-done until the next consult reads a moved main. A hit skips
-``LANDING_TALLY`` and the reject observe; the observe would be silent anyway,
-because the signature it compares is unchanged.
+``LANDING_TALLY`` and the reject observe. The observe would be silent anyway,
+because the signature it compares is unchanged, unless the reject went
+unannounced (no event store, or a raising emit); that retry then waits until
+the key changes or the task is dispatched.
 """
 
 from __future__ import annotations
@@ -49,6 +57,8 @@ MEMOISABLE_REASONS: frozenset[LandingReason] = frozenset({
     LandingReason.degenerate_branch,
     LandingReason.no_attribution,
 })
+
+_UNRESOLVED_FORK_POINT = 'merge_base_unresolved'
 
 
 @dataclass(frozen=True)
@@ -79,7 +89,7 @@ def silent_abstain_key(
 
 
 def _is_memoisable(verdict: LandingVerdict) -> bool:
-    if verdict.accepted:
+    if verdict.accepted or verdict.probe.get('evidence_source') == _UNRESOLVED_FORK_POINT:
         return False
     try:
         return LandingReason(verdict.reason) in MEMOISABLE_REASONS

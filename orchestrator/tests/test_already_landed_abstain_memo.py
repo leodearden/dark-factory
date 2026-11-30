@@ -44,13 +44,13 @@ def _key(
     )
 
 
-def _verdict(reason: LandingReason | str) -> LandingVerdict:
+def _verdict(reason: LandingReason | str, **probe_facts: str) -> LandingVerdict:
     accepted = reason == LandingReason.landed
     return LandingVerdict(
         accepted=accepted,
         evidence_sha=_TIP if accepted else None,
         reason=reason,
-        probe={'reason': str(reason)},
+        probe={'reason': str(reason), **probe_facts},
         method=LandingMethod.patch_id,
     )
 
@@ -97,6 +97,25 @@ class TestWhatIsMemoised:
 
         assert memo.holds(_key()) is False
         assert len(memo) == 0
+
+    def test_a_no_attribution_from_an_unresolved_merge_base_is_never_remembered(self):
+        memo = SilentAbstainMemo()
+
+        memo.remember(_key(), _verdict(
+            LandingReason.no_attribution, evidence_source='merge_base_unresolved',
+        ))
+
+        assert memo.holds(_key()) is False
+        assert len(memo) == 0
+
+    def test_a_no_attribution_that_searched_main_is_remembered(self):
+        memo = SilentAbstainMemo()
+
+        memo.remember(_key(), _verdict(
+            LandingReason.no_attribution, evidence_source='no_equivalent_on_main',
+        ))
+
+        assert memo.holds(_key()) is True
 
 
 class TestTheKeyIsComplete:
