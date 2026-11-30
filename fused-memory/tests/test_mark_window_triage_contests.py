@@ -14,7 +14,7 @@ import contextlib
 import json
 import os
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -38,9 +38,9 @@ from _link_heal_harness import (
     run_corpus_plan,
 )
 
-from fused_memory.maintenance.link_heal import HealAction
+from fused_memory.maintenance.link_heal import HealAction, Report
 from fused_memory.maintenance.link_heal_executor import link_heal_agent_id
-from fused_memory.maintenance.link_heal_ledger import LinkHealLedger
+from fused_memory.maintenance.link_heal_ledger import LOCK_FILENAME, LinkHealLedger, RunLock
 from fused_memory.maintenance.link_heal_store import (
     READ_TOOL,
     WRITE_TOOL,
@@ -596,6 +596,17 @@ class TestDryRun:
         }
         assert backfill.ledger_rows('marks') == []
 
+    async def test_a_child_the_survey_cannot_read_fails_the_run(self, backfill, capsys):
+        backfill.harness.mem0.read_failures.add(CHILDREN.unproven_df)
+
+        code, report = await backfill.run(capsys)
+
+        assert code == mod.EXIT_FAILED
+        assert report is not None
+        counts = report['projects'][DF]['counts']
+        assert (counts['read_failed'], counts['unproven']) == (1, 0)
+        assert counts['judge_proven'] == 1
+
     async def test_an_unreadable_transcript_is_reported_and_not_fatal(self, backfill, capsys):
         (backfill.archive / 'gone.jsonl').symlink_to(backfill.root / 'no-such-session.jsonl')
 
@@ -655,6 +666,29 @@ def marker_of(backfill: Backfill, project: str, child: str) -> Any:
     return backfill.harness.mem0.payload(project, child).get(TRIAGE_CONTESTED_METADATA_KEY)
 
 
+def mark_rows(backfill: Backfill) -> dict[str, tuple[str, str | None]]:
+    """Each ledgered mark's (state, detail), by child."""
+    return {m['child_id']: (m['state'], m['detail']) for m in backfill.ledger_rows('marks')}
+
+
+def after_first_read_of(
+    backfill: Backfill, child: str, change: Callable[[dict[str, Any]], None],
+) -> ToolCaller:
+    """The recording caller, applying *change* to *child*'s payload once the survey has read it."""
+    inner = backfill.harness.recording_tool_caller(backfill.calls)
+    reads: list[str] = []
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        reply = await inner(tool, arguments)
+        if tool == READ_TOOL and arguments['memory_id'] == child:
+            reads.append(child)
+            if len(reads) == 1:
+                change(backfill.harness.mem0.payload(DF, child))
+        return reply
+
+    return call
+
+
 def payloads(backfill: Backfill) -> dict[tuple[str, str], dict[str, Any]]:
     return {key: dict(backfill.harness.mem0.payload(*key)) for key in CHILDREN.seeded}
 
@@ -663,8 +697,9 @@ def written_children(backfill: Backfill) -> list[str]:
     return [arguments['memory_id'] for arguments in backfill.writes()]
 
 
-async def corpus_plan_counts(backfill: Backfill, tmp_path: Path, name: str):
-    """link-heal's own plan over the window, with RELATED verdicts on the judge and hand children."""
+async def corpus_plan(backfill: Backfill, tmp_path: Path, name: str):
+    """link-heal's own plan over the window, with RELATED verdicts on the judge and hand
+    children: the children it reported contested, and the heals it planned."""
     bases = tuple(
         corpus_basis(
             'RELATED', child=child, child_text=child_text(child), parent_text=PARENT_TEXT, key=key,
@@ -675,9 +710,15 @@ async def corpus_plan_counts(backfill: Backfill, tmp_path: Path, name: str):
     try:
         report = await run_corpus_plan(backfill.harness, ledger, tmp_path / f'{name}.json', bases)
         heals = {(row.planned.child_id, row.planned.action) for row in ledger.run_actions(report.run_id)}
+        contested = {
+            record.child_id
+            for record in ledger.run_records(report.run_id)
+            if record.decision is Report.CONTESTED_REPORTED
+        }
     finally:
         ledger.close()
-    return report.counts, heals
+    assert report.counts.contested_reported == len(contested)
+    return contested, heals
 
 
 @pytest.mark.asyncio
@@ -731,38 +772,78 @@ class TestApply:
     async def test_a_marked_judge_contest_falls_to_link_heals_detach(
         self, backfill, capsys, tmp_path,
     ):
-        before, heals_before = await corpus_plan_counts(backfill, tmp_path, 'before')
+        contested_before, heals_before = await corpus_plan(backfill, tmp_path, 'before')
 
         await backfill.run(capsys, '--apply')
-        after, heals_after = await corpus_plan_counts(backfill, tmp_path, 'after')
+        contested_after, heals_after = await corpus_plan(backfill, tmp_path, 'after')
 
         assert heals_before == set()
         assert heals_after == {(CHILDREN.judge_df, HealAction.DETACH)}
-        assert before.contested_reported - after.contested_reported == len(JUDGE_PROVEN)
-        assert after.contested_reported >= 1
+        assert contested_before - contested_after == {child for _project, child in JUDGE_PROVEN}
+        assert contested_after == {CHILDREN.hand_df, CHILDREN.unproven_df, CHILDREN.early_df}
         assert marker_of(backfill, DF, CHILDREN.hand_df) is None
 
-    async def test_a_child_changed_since_the_survey_is_skipped_stale(self, backfill, capsys):
-        inner = backfill.harness.recording_tool_caller(backfill.calls)
-        reads: list[str] = []
+    async def test_a_child_reparented_since_the_survey_is_skipped_stale(self, backfill, capsys):
+        caller = after_first_read_of(
+            backfill, CHILDREN.judge_df, lambda payload: payload.update({PARENT_ID_KEY: OTHER_PARENT}),
+        )
 
-        async def reparent_after_survey(tool: str, arguments: dict[str, Any]):
-            reply = await inner(tool, arguments)
-            if tool == READ_TOOL and arguments['memory_id'] == CHILDREN.judge_df:
-                reads.append(arguments['memory_id'])
-                if len(reads) == 1:
-                    backfill.harness.mem0.payload(DF, CHILDREN.judge_df)[PARENT_ID_KEY] = OTHER_PARENT
-            return reply
-
-        code, report = await backfill.run(capsys, '--apply', tool_caller=reparent_after_survey)
+        code, report = await backfill.run(capsys, '--apply', tool_caller=caller)
 
         assert code == mod.EXIT_OK
         assert report is not None
         assert CHILDREN.judge_df not in written_children(backfill)
         assert marker_of(backfill, DF, CHILDREN.judge_df) is None
-        (stale,) = [m for m in backfill.ledger_rows('marks') if m['child_id'] == CHILDREN.judge_df]
-        assert (stale['state'], stale['detail']) == ('skipped_stale', PARENT_ID_KEY)
+        assert mark_rows(backfill)[CHILDREN.judge_df] == ('skipped_stale', PARENT_ID_KEY)
         assert report['marks']['skipped_stale'] == 1
+
+    async def test_a_child_whose_text_changed_since_the_survey_is_skipped_stale(
+        self, backfill, capsys,
+    ):
+        caller = after_first_read_of(
+            backfill, CHILDREN.judge_df,
+            lambda payload: payload.update(data='the note, edited since the survey'),
+        )
+
+        code, report = await backfill.run(capsys, '--apply', tool_caller=caller)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert CHILDREN.judge_df not in written_children(backfill)
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is None
+        assert mark_rows(backfill)[CHILDREN.judge_df] == ('skipped_stale', 'child_sha256')
+
+    async def test_a_write_the_re_read_does_not_show_fails_the_run(self, backfill, capsys):
+        inner = backfill.harness.recording_tool_caller(backfill.calls)
+
+        async def marker_lost_after_write(tool: str, arguments: dict[str, Any]):
+            reply = await inner(tool, arguments)
+            if tool == WRITE_TOOL:
+                backfill.harness.mem0.payload(DF, arguments['memory_id']).pop(
+                    TRIAGE_CONTESTED_METADATA_KEY,
+                )
+            return reply
+
+        code, report = await backfill.run(capsys, '--apply', tool_caller=marker_lost_after_write)
+
+        assert code == mod.EXIT_FAILED
+        assert report is not None
+        assert report['marks'] == {'applied': 0, 'skipped_stale': 0, 'failed': 1, 'not_attempted': 1}
+        rows = mark_rows(backfill)
+        assert rows[CHILDREN.judge_df] == ('failed', f'verify: {TRIAGE_CONTESTED_METADATA_KEY}')
+        assert rows[CHILDREN.judge_reify] == ('not_attempted', None)
+        assert written_children(backfill) == [CHILDREN.judge_df]
+
+    async def test_an_apply_while_link_heal_holds_the_run_lock_is_refused(
+        self, backfill, capsys,
+    ):
+        backfill.ledger_dir.mkdir(parents=True)
+        with RunLock(backfill.ledger_dir / LOCK_FILENAME):
+            code, report = await backfill.run(capsys, '--apply')
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
+        assert backfill.ledger_rows('runs') == []
 
     async def test_a_refused_write_stops_the_run(self, unadmitted_backfill, capsys):
         backfill = unadmitted_backfill
@@ -773,7 +854,7 @@ class TestApply:
         assert report is not None
         assert report['marks'] == {'applied': 0, 'skipped_stale': 0, 'failed': 1, 'not_attempted': 1}
         assert written_children(backfill) == [CHILDREN.judge_df]
-        states = {m['child_id']: (m['state'], m['detail']) for m in backfill.ledger_rows('marks')}
+        states = mark_rows(backfill)
         assert states[CHILDREN.judge_reify] == ('not_attempted', None)
         failed_state, failed_detail = states[CHILDREN.judge_df]
         assert failed_state == 'failed'
@@ -862,6 +943,17 @@ class TestUndo:
         assert undo_marks[CHILDREN.judge_df] == ('skipped_stale', TRIAGE_CONTESTED_METADATA_KEY)
         assert undo_marks[CHILDREN.judge_reify][0] == 'applied'
         assert report['marks']['skipped_stale'] == 1
+
+    async def test_an_undo_while_link_heal_holds_the_run_lock_is_refused(self, backfill, capsys):
+        apply_run = await applied_run(backfill, capsys)
+
+        with RunLock(backfill.ledger_dir / LOCK_FILENAME):
+            code, report = await backfill.undo(capsys, apply_run)
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
+        assert all(marker_of(backfill, *key) is True for key in JUDGE_PROVEN)
+        assert [run['mode'] for run in backfill.ledger_rows('runs')] == ['apply']
 
     async def test_a_second_undo_of_the_same_run_is_refused(self, backfill, capsys):
         apply_run = await applied_run(backfill, capsys)
