@@ -21,7 +21,7 @@ from functools import cached_property
 from typing import TypedDict
 
 from orchestrator.overrides import OverrideRow
-from orchestrator.scheduler_priority_lookup import automatic_pins, combine_priority, pin_orders
+from orchestrator.scheduler_priority_lookup import PinsInForce, combine_priority
 from orchestrator.task_priority import TaskPriority
 
 
@@ -75,15 +75,8 @@ class TaskPicture:
 
     def priority_of(self, task_id: str) -> TaskPriority:
         """*task_id*'s base tier in this picture combined with the pins in force."""
-        return combine_priority(
-            task_id, self.effective_priorities.get(task_id), self._pin_orders,
-            automatic=self._automatic_pins,
-        )
+        return combine_priority(task_id, self.effective_priorities.get(task_id), self._pins)
 
     @cached_property
-    def _pin_orders(self) -> dict[str, int]:
-        return pin_orders(self.overrides)
-
-    @cached_property
-    def _automatic_pins(self) -> frozenset[str]:
-        return automatic_pins(self.overrides)
+    def _pins(self) -> PinsInForce:
+        return PinsInForce.from_rows(self.overrides)

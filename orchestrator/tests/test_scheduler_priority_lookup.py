@@ -13,10 +13,9 @@ from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.scheduler_priority_lookup import (
     PAUSED_PIN_REFRESH_SECS,
     LookupPins,
-    automatic_pins,
+    PinsInForce,
     combine_priority,
     last_written_tiers,
-    pin_orders,
 )
 from orchestrator.task_priority import PINNED, TaskPriority
 
@@ -96,7 +95,7 @@ class TestLastWrittenTiers:
         assert last_written_tiers(path) == {'Q': 'low'}
 
 
-class TestPinOrders:
+class TestPinsInForce:
 
     def test_every_pinned_row_maps_to_its_order(self) -> None:
         rows = {
@@ -105,10 +104,7 @@ class TestPinOrders:
             'U': _row(pinned=False, pin_order=None),
         }
 
-        assert pin_orders(rows) == {'P': 3, 'Q': 0}
-
-
-class TestAutomaticPins:
+        assert PinsInForce.from_rows(rows).orders == {'P': 3, 'Q': 0}
 
     def test_only_pinned_rows_an_automatic_owner_holds_are_automatic(self) -> None:
         rows = {
@@ -119,32 +115,42 @@ class TestAutomaticPins:
             'B': _row(pinned=False),
         }
 
-        assert automatic_pins(rows) == frozenset({'W', 'M'})
+        assert PinsInForce.from_rows(rows).automatic == frozenset({'W', 'M'})
 
 
 class TestCombinePriority:
     """The one function that combines a base tier with pins."""
 
     def test_an_automatically_pinned_task_says_so(self) -> None:
-        assert combine_priority('W', 'low', {'W': 3}, automatic={'W'}) == TaskPriority(
+        pins = PinsInForce(orders={'W': 3}, automatic=frozenset({'W'}))
+
+        assert combine_priority('W', 'low', pins) == TaskPriority(
             tier=PINNED, pinned=True, base_tier='low', pin_order=3, automatic_pin=True,
         )
 
     def test_an_operator_pin_is_not_automatic(self) -> None:
-        assert combine_priority('P', 'low', {'P': 3, 'W': 1}, automatic={'W'}) == TaskPriority(
+        pins = PinsInForce(orders={'P': 3, 'W': 1}, automatic=frozenset({'W'}))
+
+        assert combine_priority('P', 'low', pins) == TaskPriority(
             tier=PINNED, pinned=True, base_tier='low', pin_order=3, automatic_pin=False,
         )
 
     def test_an_unpinned_task_is_never_automatically_pinned(self) -> None:
-        assert combine_priority('W', 'low', {}, automatic={'W'}).automatic_pin is False
+        pins = PinsInForce(orders={}, automatic=frozenset({'W'}))
+
+        assert combine_priority('W', 'low', pins).automatic_pin is False
 
     def test_a_task_with_a_pin_reads_pinned_with_its_order(self) -> None:
-        assert combine_priority('P', 'low', {'P': 3}) == TaskPriority(
+        pins = PinsInForce(orders={'P': 3}, automatic=frozenset())
+
+        assert combine_priority('P', 'low', pins) == TaskPriority(
             tier=PINNED, pinned=True, base_tier='low', pin_order=3,
         )
 
     def test_a_task_without_a_pin_keeps_its_base_tier(self) -> None:
-        assert combine_priority('U', 'high', {'P': 3}) == TaskPriority(
+        pins = PinsInForce(orders={'P': 3}, automatic=frozenset())
+
+        assert combine_priority('U', 'high', pins) == TaskPriority(
             tier='high', pinned=False, base_tier='high',
         )
 
@@ -165,7 +171,7 @@ class TestCombinePriority:
 
         for task_id, base in (('P', 'low'), ('W', 'low'), ('U', 'high'), ('X', None)):
             assert pins.priority(task_id, base) == combine_priority(
-                task_id, base, pin_orders(rows), automatic=automatic_pins(rows),
+                task_id, base, PinsInForce.from_rows(rows),
             )
 
 
