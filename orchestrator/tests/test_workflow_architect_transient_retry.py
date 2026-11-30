@@ -1,4 +1,16 @@
-"""DEFECT B (task 3143): the architect's transient-glitch retry must not be
+"""The architect failure ladder in ``_plan()``: salvage, provider-5xx requeue,
+in-dispatch retry, terminal block.
+
+Each rung is pinned by the dispatch count and the exit it produces:
+
+- a finalized plan on disk is salvaged, whatever the run's failure;
+- a provider 5xx re-pends the row onto the scheduler's transient lane with no
+  L0 and no steward (plans/server-side-api-error-handling-prd.md task θ,
+  contract C2);
+- a zero-work failure buys one in-dispatch retry (DEFECT B, below);
+- everything else, and any second occurrence, blocks.
+
+DEFECT B (task 3143): the architect's transient-glitch retry must not be
 gated on ``result.success``.
 
 ``_plan``'s anomalous-premature-exit heuristic (turns <= 2, cost < $0.20, no
@@ -26,6 +38,8 @@ from shared.cli_invoke import AgentResult
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.requeue_cause import RequeueCause
+from orchestrator.scheduler import Scheduler, TerminalExitRejection
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 
@@ -36,6 +50,8 @@ class _Fixture:
     mark_blocked: AsyncMock
     handle_no_plan: AsyncMock
     invoke: AsyncMock
+    scheduler: MagicMock
+    escalation_queue: MagicMock
 
 
 def _empty_output_failure() -> AgentResult:
@@ -63,6 +79,35 @@ def _cli_input_rejected_failure() -> AgentResult:
             'Error: Input must be provided either through stdin or as a '
             'prompt argument when using --print\n'
         ),
+    )
+
+
+def _fast_server_error() -> AgentResult:
+    """A 529 surfaced after the CLI exhausted its own internal retries."""
+    return AgentResult(
+        success=False,
+        output='API Error: 529 Overloaded',
+        subtype='',
+        turns=0,
+        cost_usd=0.0,
+        duration_ms=240_000,
+        api_error_status=529,
+        timed_out=False,
+    )
+
+
+def _flushed_server_error_kill() -> AgentResult:
+    """The 2026-07-29 incident shape: a watchdog kill that flushed a 529."""
+    return AgentResult(
+        success=False,
+        output='',
+        subtype='error_empty_output',
+        turns=0,
+        cost_usd=0.0,
+        duration_ms=120_000,
+        timed_out=True,
+        transcript_turns=0,
+        api_error_status=529,
     )
 
 
@@ -150,6 +195,8 @@ def _make(
         mark_blocked=mark_blocked,
         handle_no_plan=handle_no_plan,
         invoke=invoke,
+        scheduler=scheduler,
+        escalation_queue=escalation_queue,
     )
 
 
@@ -251,13 +298,6 @@ class TestNonTransientKindsStayTerminal:
                     turns=50, cost_usd=4.80, output_tokens=900,
                 ),
                 id='max_turns',
-            ),
-            pytest.param(
-                AgentResult(
-                    success=False, output='', subtype='error_empty_output',
-                    turns=0, cost_usd=0.0, api_error_status=503,
-                ),
-                id='api_error',
             ),
             pytest.param(
                 AgentResult(
@@ -368,4 +408,118 @@ class TestSuccessPathHeuristicUnchanged:
         await f.wf._plan()
 
         assert f.invoke.await_count == 2
+        f.mark_blocked.assert_not_called()
+
+
+_SERVER_ERROR_SHAPES = [
+    pytest.param(_fast_server_error(), id='fast_529'),
+    pytest.param(_flushed_server_error_kill(), id='flushed_529_kill'),
+]
+
+
+@pytest.mark.asyncio
+class TestServerErrorRequeuesWithoutSteward:
+    """A provider 5xx re-pends the row onto the transient lane on the first
+    occurrence: no in-dispatch retry, no ``_mark_blocked``, no L0 and so no
+    steward dispatched into the same degraded API."""
+
+    @pytest.mark.parametrize('result', _SERVER_ERROR_SHAPES)
+    async def test_exits_requeued_without_blocking(self, tmp_path: Path, result: AgentResult):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[result, _succeeded()],
+        )
+
+        outcome = await f.wf._plan()
+
+        assert outcome is WorkflowOutcome.REQUEUED
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_not_called()
+        f.escalation_queue.submit.assert_not_called()
+        f.scheduler.set_task_status.assert_awaited_once_with(f.wf.task_id, 'pending')
+
+    @pytest.mark.parametrize('result', _SERVER_ERROR_SHAPES)
+    async def test_report_feeds_the_transient_lane(self, tmp_path: Path, result: AgentResult):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[result, _succeeded()],
+        )
+
+        await f.wf._plan()
+
+        report = f.wf._terminal_report
+        assert report is not None
+        assert report.outcome is WorkflowOutcome.REQUEUED
+        assert report.api_error_status == 529
+        assert report.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR
+        assert report.reason.startswith('Planning failed: agent API error: HTTP 529')
+        assert report.phase == f.wf.machine.state
+
+        scheduler = Scheduler(OrchestratorConfig(project_root=tmp_path, max_per_module=1))
+        genuine = scheduler.record_requeue(
+            f.wf.task_id,
+            phase='plan',
+            reason=report.reason,
+            detail=report.detail,
+            run_id='r',
+            cost_usd=0.0,
+            api_error_status=report.api_error_status,
+            requeue_cause=report.requeue_cause,
+        )
+        assert genuine == 0
+        assert scheduler.transient_requeue_count(f.wf.task_id) == 1
+
+    async def test_client_error_still_blocks(self, tmp_path: Path):
+        rate_limited = AgentResult(
+            success=False, output='API Error: 429', subtype='',
+            turns=0, cost_usd=0.0, api_error_status=429, timed_out=False,
+        )
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[rate_limited, _succeeded()],
+        )
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.args[0].startswith('Planning failed: ')
+
+    async def test_finalized_plan_on_disk_outranks_the_requeue(self, tmp_path: Path):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[_fast_server_error(), _succeeded()],
+        )
+        _write_finalized_plan(f.artifacts, steps=3)
+
+        outcome = await f.wf._plan()
+
+        assert outcome is not WorkflowOutcome.REQUEUED
+        assert f.invoke.await_count == 1
+        f.mark_blocked.assert_not_called()
+        assert (f.wf.task_id, 'pending') not in [
+            call.args for call in f.scheduler.set_task_status.await_args_list
+        ]
+        assert len(f.wf.plan.get('steps', [])) == 3
+
+    async def test_done_row_drops_the_requeue(self, tmp_path: Path):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[_fast_server_error(), _succeeded()],
+        )
+        f.scheduler.set_task_status.side_effect = TerminalExitRejection(
+            task_id=f.wf.task_id,
+            old_status='done',
+            target_status='pending',
+            raw='terminal-exit gate',
+        )
+
+        outcome = await f.wf._plan()
+
+        assert outcome is WorkflowOutcome.DONE
         f.mark_blocked.assert_not_called()
