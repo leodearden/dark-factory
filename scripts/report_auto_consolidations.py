@@ -20,7 +20,8 @@ empty selection and a never-written ledger read differently.
 EXIT CODES
   0  the selection holds proposal rows
   2  it holds none; usage errors also exit 2, with nothing on stdout
-  3  the ledger could not be read (missing file, no recon_ledger table, sqlite error)
+  3  the ledger could not be read (missing file, no recon_ledger table, sqlite error,
+     or no main checkout to find it in)
   1  stdout could not be written (shared/src/shared/cli_boundary.py::run_cli)
 
 Design: plans/consolidation-adjudicator-prd.md K6 (the row is a reviewer's whole
@@ -64,7 +65,12 @@ from fused_memory.reconciliation.consolidation_proposal import (
 from fused_memory.reconciliation.recon_ledger import SERVICE_SCOPE_PROJECT_ID, ReconLedgerRecord
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.project_id import project_id_for_root
-from shared.project_layout import default_project_root, reconciliation_ledger_db
+from shared.project_layout import (
+    CheckoutRootError,
+    default_project_root,
+    main_checkout_of,
+    reconciliation_ledger_db,
+)
 from shared.sqlite_readonly import connect_readonly
 
 EXIT_ROWS = 0
@@ -475,8 +481,13 @@ def build_parser() -> argparse.ArgumentParser:
             'Exit 0 = proposal rows listed, 2 = none.'
         ),
     )
-    parser.add_argument('--db', default=None, help='the recon ledger file (default: the main checkout\'s)')
-    parser.add_argument('--project-root', default=None, help='a checkout of the project (default: this one)')
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument('--db', default=None, help='the recon ledger file (default: the main checkout\'s)')
+    where.add_argument(
+        '--project-root', default=None,
+        help='any path inside a checkout of the project; a linked worktree is followed to its main checkout '
+        '(default: the main checkout holding this script)',
+    )
     parser.add_argument(
         '--project-id', default=None, help='the project whose rows to list (default: the project root\'s id)',
     )
@@ -500,8 +511,30 @@ def _timestamp_arg(text: str) -> datetime:
         raise argparse.ArgumentTypeError(f'{exc}; give an ISO-8601 time with an offset, e.g. +00:00') from exc
 
 
-def _project_root(args: argparse.Namespace) -> Path:
-    return Path(args.project_root) if args.project_root is not None else default_project_root()
+def _main_checkout(args: argparse.Namespace) -> Path:
+    """The main checkout of ``--project-root``, else of this script, resolved at use."""
+    try:
+        if args.project_root is not None:
+            return main_checkout_of(args.project_root)
+        return default_project_root()
+    except CheckoutRootError as exc:
+        raise LedgerUnreadable(f'cannot locate the ledger: {exc}; pass --db') from exc
+
+
+def resolve_ledger_path(args: argparse.Namespace) -> Path:
+    """``--db`` as given, else the main checkout's ledger (``is not None``, never truthiness)."""
+    if args.db is not None:
+        return Path(args.db)
+    return reconciliation_ledger_db(_main_checkout(args))
+
+
+def resolve_project_id(args: argparse.Namespace) -> str:
+    if args.project_id is not None:
+        return args.project_id
+    try:
+        return project_id_for_root(_main_checkout(args))
+    except ValueError as exc:
+        raise LedgerUnreadable(f'{exc}, or pass --project-id') from exc
 
 
 def _error(code: int, message: object) -> int:
@@ -514,10 +547,9 @@ async def run(args: argparse.Namespace) -> int:
         selection = parse_selection(args, now=datetime.now(UTC))
     except UsageError as exc:
         return _error(EXIT_USAGE, exc)
-    root = _project_root(args)
-    db_path = Path(args.db) if args.db is not None else reconciliation_ledger_db(root)
-    project_id = args.project_id if args.project_id is not None else project_id_for_root(root)
     try:
+        db_path = resolve_ledger_path(args)
+        project_id = resolve_project_id(args)
         read = read_ledger(db_path, project_id)
     except LedgerUnreadable as exc:
         return _error(EXIT_UNREADABLE, exc)
