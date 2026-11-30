@@ -6,19 +6,22 @@ real submit stack and reads the edges back through ``get_task``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
-from _submit_stack import Stack
+from _submit_stack import Stack, TwoProjects
 from _submit_stack import curator_creates as curator_creates
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
+from _submit_stack import two_projects as two_projects
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.task_statuses import ACTIVE, TERMINAL
 
 from fused_memory.backends.task_backend_errors import TASKMASTER_UNAVAILABLE, TaskmasterError
 from fused_memory.middleware.curator_types import PreparedCandidate
 from fused_memory.models.reconciliation import EventType
+from fused_memory.models.scope import resolve_project_id
 
 _FILE = 'src/app/a.py'
 _NO_SUCH_TASK = '999'
@@ -199,6 +202,58 @@ async def test_a_followup_whose_spawned_from_names_the_followup_holder_gets_no_e
     child = await _file(stack, 'The tenant leaks into the log', _followup(holder))
 
     assert await _edges(stack, child) == set()
+
+
+@pytest.mark.asyncio
+async def test_a_followup_filed_from_another_project_gets_no_edge_on_a_same_numbered_task(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate],
+) -> None:
+    target = two_projects.other
+    colliding = await _seed_task(target)
+
+    child = await _file(
+        target, 'The retry loop swallows the timeout',
+        _followup(colliding, filed_from_project=resolve_project_id(two_projects.home.root)),
+    )
+
+    assert await _edges(target, child) == set()
+
+
+@pytest.mark.asyncio
+async def test_a_followup_filed_from_another_project_neither_waits_on_nor_promotes_a_held_task_with_the_parents_id(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate],
+) -> None:
+    target = two_projects.other
+    held = await _file(target, 'The retry loop swallows the timeout', _followup(_NO_SUCH_TASK), priority='low')
+    [holder] = await target.holder_ids()
+
+    child = await _file(
+        target, 'The tenant leaks into the log',
+        _followup(held, filed_from_project=resolve_project_id(two_projects.home.root)),
+    )
+
+    assert await _edges(target, child) == set()
+    assert await target.dependencies(held) == [holder]
+    assert await target.events(EventType.followup_promoted) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stamp_for', [
+    pytest.param(resolve_project_id, id='own-project'),
+    pytest.param(lambda root: resolve_project_id(root).upper(), id='own-project-unnormalised'),
+    pytest.param(lambda _root: '', id='names-no-project'),
+    pytest.param(lambda _root: 7, id='not-a-string'),
+])
+async def test_a_followup_stamped_with_its_own_project_keeps_the_parent_edge(
+    stack: Stack, curator_creates: list[PreparedCandidate], stamp_for: Callable[[str], object],
+) -> None:
+    parent = await _seed_task(stack)
+
+    child = await _file(
+        stack, 'The retry loop swallows the timeout', _followup(parent, filed_from_project=stamp_for(stack.root)),
+    )
+
+    assert await _edges(stack, child) == {parent}
 
 
 async def _file_planned(stack: Stack, title: str, metadata: dict[str, Any]) -> str:
