@@ -4,8 +4,10 @@ Gated verify legs (roles ``task`` and ``background``) queue here as awaitables,
 and the gate decides whose turn it is to go on and take the cross-process flock
 slot in ``shared.verify_admission``. The gate does no I/O and never touches the
 flock. Under ``order='arrival'`` the turn goes to the lowest ``(role class, plan
-arrival, leg sequence)``; under ``'unordered'`` it goes to a uniformly random
-waiter, as the flock's poll race did before the gate existed. Facts about a wait
+arrival, leg sequence)``; under ``'priority'`` it goes to the lowest ``(role
+class, task_priority.order_key, plan arrival, leg sequence)``; under
+``'unordered'`` it goes to a uniformly random waiter, as the flock's poll race
+did before the gate existed. Facts about a wait
 leave by return value (the grant) and through a pure ``snapshot()``. Design,
 contract and invariants: plans/verify-admission-fifo-prd.md.
 """
@@ -27,7 +29,9 @@ from typing import Literal, get_args
 
 from shared.verify_admission import is_gated_role
 
-AdmissionOrder = Literal['unordered', 'arrival']
+from orchestrator.task_priority import TaskPriority, TaskPriorityLookup, read_task_priority
+
+AdmissionOrder = Literal['unordered', 'arrival', 'priority']
 
 ROLE_CLASSES: Mapping[str, int] = MappingProxyType({'task': 0, 'background': 1})
 
@@ -50,6 +54,7 @@ class AdmissionPolicy:
     slots: int
     order: AdmissionOrder
     promote_after_secs: float
+    priority_age_secs: float | None = None
 
     def __post_init__(self) -> None:
         if self.slots < 0:
@@ -64,6 +69,19 @@ class AdmissionPolicy:
                 'AdmissionPolicy.promote_after_secs must be >= 0: '
                 f'promote_after_secs={self.promote_after_secs!r}',
             )
+        if self.priority_age_secs is not None and not self.priority_age_secs > 0:
+            raise ValueError(
+                'AdmissionPolicy.priority_age_secs must be > 0 when set: '
+                f'priority_age_secs={self.priority_age_secs!r}',
+            )
+
+
+@dataclass(frozen=True)
+class AdmissionPriority:
+    """How a task plan's legs learn their priority, and where a grant's reading is reported."""
+
+    lookup: TaskPriorityLookup
+    note_pick: Callable[[TaskPriority], None]
 
 
 @dataclass(eq=False)
@@ -85,6 +103,8 @@ class AdmissionRequest:
     module: str | None
     scope_kind: str | None
     plan_latch: PlanLatch | None = field(default=None, compare=False, repr=False)
+    plan_arrived_at: datetime | None = None
+    priority: AdmissionPriority | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         role_class(self.role)
@@ -100,6 +120,9 @@ class AdmissionPlan:
     arrival: float
     arrived_at: datetime
     latch: PlanLatch = field(default_factory=PlanLatch, compare=False, repr=False)
+    priority: AdmissionPriority | None = field(default=None, compare=False, repr=False)
+    arrival_priority: TaskPriority | None = field(default=None, compare=False)
+    """The task's priority as read when the plan began; ``None`` with no wiring or no task."""
 
     def __post_init__(self) -> None:
         role_class(self.role)
@@ -108,13 +131,17 @@ class AdmissionPlan:
         return self.latch.granted
 
     @classmethod
-    def begin(cls, *, role: str, task_id: str | None) -> AdmissionPlan:
+    def begin(
+        cls, *, role: str, task_id: str | None, priority: AdmissionPriority | None = None,
+    ) -> AdmissionPlan:
         return cls(
             plan_id=uuid.uuid4().hex,
             role=role,
             task_id=task_id,
             arrival=time.monotonic(),
             arrived_at=datetime.now(UTC),
+            priority=priority,
+            arrival_priority=_read_plan_priority(priority, task_id),
         )
 
     def request(self, *, module: str | None, scope_kind: str | None) -> AdmissionRequest:
@@ -126,7 +153,17 @@ class AdmissionPlan:
             module=module,
             scope_kind=scope_kind,
             plan_latch=self.latch,
+            plan_arrived_at=self.arrived_at,
+            priority=self.priority,
         )
+
+
+def _read_plan_priority(
+    priority: AdmissionPriority | None, task_id: str | None,
+) -> TaskPriority | None:
+    if priority is None or task_id is None:
+        return None
+    return read_task_priority(priority.lookup, task_id)
 
 
 @dataclass(frozen=True)
