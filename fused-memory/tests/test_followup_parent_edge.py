@@ -16,6 +16,7 @@ from _submit_stack import stack as stack
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.task_statuses import ACTIVE, TERMINAL
 
+from fused_memory.backends.task_backend_errors import TASKMASTER_UNAVAILABLE, TaskmasterError
 from fused_memory.middleware.curator_types import PreparedCandidate
 from fused_memory.models.reconciliation import EventType
 
@@ -33,7 +34,7 @@ def _followup(parent: object, **extra: Any) -> dict[str, Any]:
     }
 
 
-async def _parent(stack: Stack, status: str = 'in-progress', *, title: str = 'Ship the retry budget') -> str:
+async def _seed_task(stack: Stack, status: str = 'in-progress', *, title: str = 'Ship the retry budget') -> str:
     return await stack.seed(title, {'files': [_FILE]}, status=status)
 
 
@@ -52,7 +53,7 @@ async def _edges(stack: Stack, task_id: str) -> set[str]:
 async def test_a_followup_of_an_unfinished_parent_is_born_depending_on_it(
     stack: Stack, curator_creates: list[PreparedCandidate], status: str,
 ) -> None:
-    parent = await _parent(stack, status)
+    parent = await _seed_task(stack, status)
 
     child = await _file(stack, 'The retry loop swallows the timeout', _followup(parent))
 
@@ -64,7 +65,7 @@ async def test_a_followup_of_an_unfinished_parent_is_born_depending_on_it(
 async def test_a_followup_of_a_finished_parent_is_born_with_no_dependencies(
     stack: Stack, curator_creates: list[PreparedCandidate], status: str,
 ) -> None:
-    parent = await _parent(stack, status)
+    parent = await _seed_task(stack, status)
 
     child = await _file(stack, 'The retry loop swallows the timeout', _followup(parent))
 
@@ -75,7 +76,7 @@ async def test_a_followup_of_a_finished_parent_is_born_with_no_dependencies(
 async def test_a_review_suggestion_of_an_unfinished_parent_depends_on_it(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    parent = await _parent(stack)
+    parent = await _seed_task(stack)
 
     suggestion = await _file(
         stack, 'Reviewer: name the retry budget',
@@ -93,7 +94,7 @@ async def test_a_review_suggestion_of_an_unfinished_parent_depends_on_it(
 async def test_a_filing_that_is_not_a_followup_gets_no_parent_edge(
     stack: Stack, curator_creates: list[PreparedCandidate], shape: dict[str, Any],
 ) -> None:
-    parent = await _parent(stack)
+    parent = await _seed_task(stack)
 
     filed = await _file(stack, 'Redo the retry budget', {**shape, 'spawned_from': parent, 'files': [_FILE]})
 
@@ -105,7 +106,7 @@ async def test_a_filing_that_is_not_a_followup_gets_no_parent_edge(
 async def test_a_followup_whose_parent_names_no_task_is_created_with_no_dependencies(
     stack: Stack, curator_creates: list[PreparedCandidate], spawned_from: str,
 ) -> None:
-    await _parent(stack)
+    await _seed_task(stack)
 
     child = await _file(stack, 'The retry loop swallows the timeout', _followup(spawned_from))
 
@@ -116,7 +117,7 @@ async def test_a_followup_whose_parent_names_no_task_is_created_with_no_dependen
 async def test_an_integer_spawned_from_gets_the_same_parent_edge(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    parent = await _parent(stack)
+    parent = await _seed_task(stack)
 
     child = await _file(stack, 'The retry loop swallows the timeout', _followup(int(parent)))
 
@@ -127,7 +128,7 @@ async def test_an_integer_spawned_from_gets_the_same_parent_edge(
 async def test_a_caller_edge_on_the_parent_is_kept_as_the_one_parent_edge(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    parent = await _parent(stack)
+    parent = await _seed_task(stack)
 
     child = await _file(stack, 'The retry loop swallows the timeout', _followup(parent), dependencies=parent)
 
@@ -138,8 +139,8 @@ async def test_a_caller_edge_on_the_parent_is_kept_as_the_one_parent_edge(
 async def test_a_caller_edge_on_another_task_is_kept_beside_the_parent_edge(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    parent = await _parent(stack)
-    other = await _parent(stack, 'pending', title='Name the cache key')
+    parent = await _seed_task(stack)
+    other = await _seed_task(stack, 'pending', title='Name the cache key')
 
     child = await _file(stack, 'The retry loop swallows the timeout', _followup(parent), dependencies=other)
 
@@ -150,7 +151,7 @@ async def test_a_caller_edge_on_another_task_is_kept_beside_the_parent_edge(
 async def test_a_low_followup_of_an_unfinished_parent_is_born_held_and_waiting_on_it(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    parent = await _parent(stack)
+    parent = await _seed_task(stack)
 
     child = await _file(stack, 'The retry loop swallows the timeout', _followup(parent), priority='low')
 
@@ -198,7 +199,7 @@ async def _file_planned(stack: Stack, title: str, metadata: dict[str, Any]) -> s
 async def test_a_planned_followup_of_an_unfinished_parent_depends_on_it_before_and_after_commit(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    parent = await _parent(stack)
+    parent = await _seed_task(stack)
 
     child = await _file_planned(stack, 'PRD leaf: name the retry budget', _followup(parent))
 
@@ -213,8 +214,55 @@ async def test_a_planned_followup_of_an_unfinished_parent_depends_on_it_before_a
 async def test_a_planned_followup_of_a_done_parent_is_born_with_no_dependencies(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
-    parent = await _parent(stack, 'done')
+    parent = await _seed_task(stack, 'done')
 
     child = await _file_planned(stack, 'PRD leaf: name the retry budget', _followup(parent))
 
     assert await _edges(stack, child) == set()
+
+
+def _fail_reads_of(stack: Stack, monkeypatch: pytest.MonkeyPatch, task_id: str) -> None:
+    """Every read of *task_id* fails with a backend outage; every other read answers as before."""
+    read = stack.backend.get_task
+
+    async def _outage_for_task(requested: str, project_root: str, tag: str | None = None) -> dict:
+        if str(requested) == task_id:
+            raise TaskmasterError(TASKMASTER_UNAVAILABLE, f'store unreachable reading task {task_id}')
+        return await read(requested, project_root, tag)
+
+    monkeypatch.setattr(stack.backend, 'get_task', _outage_for_task)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_parent_read_fails_the_ticket_and_creates_no_task(
+    stack: Stack, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = await _seed_task(stack)
+    count_before = await stack.task_count()
+    _fail_reads_of(stack, monkeypatch, parent)
+
+    _ticket, resolved = await stack.submit(
+        title='The retry loop swallows the timeout', description='One observation.',
+        priority='medium', metadata=_followup(parent),
+    )
+
+    assert resolved.get('status') == 'failed', resolved
+    assert await stack.task_count() == count_before
+
+
+@pytest.mark.asyncio
+async def test_a_failed_parent_read_fails_a_planned_followup_with_an_error_answer(
+    stack: Stack, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = await _seed_task(stack)
+    count_before = await stack.task_count()
+    _fail_reads_of(stack, monkeypatch, parent)
+
+    answer = await stack.call(
+        'submit_task', planning_mode=True, title='PRD leaf: name the retry budget',
+        description='A planning-mode follow-up.', priority='medium', metadata=_followup(parent),
+    )
+
+    assert answer.get('error_type') == 'TaskmasterError', answer
+    assert parent in answer['error'], answer
+    assert await stack.task_count() == count_before
