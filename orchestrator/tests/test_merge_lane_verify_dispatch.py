@@ -815,7 +815,7 @@ class TestDispatch:
         ))
         assert _stale_discards(scene.ports) == ['chain_invalidated', 'chain_invalidated']
 
-    async def test_a_raise_in_deep_placement_releases_the_lease_and_permit(
+    async def test_a_raise_in_deep_placement_releases_the_lease_permit_and_reservation(
         self, scene: _Scene,
     ) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
@@ -827,7 +827,9 @@ class TestDispatch:
             await dispatcher.dispatch(item)
 
         assert scene.hosts.released == scene.hosts.acquired != []
-        assert scene.ports.names()[-1] == 'release_permit'
+        assert scene.ports.calls[-2:] == [
+            ('end_chain_reservation', item.request.request_id), ('release_permit',),
+        ]
 
     async def test_a_launch_raising_after_a_remerge_discards_the_unlaunched_replacement(
         self, scene: _Scene,
@@ -1016,13 +1018,46 @@ class TestTheTestedTree:
 
 
 def _plan_for(item: RealMergeItem) -> ChainPlan:
+    """A one-link plan from *item*, its link a request queued behind it."""
     merge_commit = item.merge_result.merge_commit
     assert merge_commit is not None
-    return ChainPlan(snapshot=(), base=merge_commit, depth=2, verify_is_local=True)
+    link = dataclasses.replace(
+        item.request, task_id='link', request_id='mr-link',
+        result=asyncio.get_running_loop().create_future(),
+    )
+    return ChainPlan(links=(link,), base=merge_commit, verify_is_local=True)
 
 
 def _decisions(ports: _Ports) -> list[tuple[Any, ...]]:
     return [call[1:] for call in ports.calls if call[0] == 'decide_successor_base']
+
+
+async def _one_link_chain(scene: _Scene) -> tuple[RealMergeItem, ChainResult]:
+    """A merged link and the one-link chain onto it, which the fake build returns."""
+    link = await scene.merged_item('link')
+    link_commit = link.merge_result.merge_commit
+    assert link_commit is not None
+    chain = ChainResult(
+        links=[('link', link_commit)], tip=link_commit, lane=link.merge_wt,
+        link_request_ids=(link.request.request_id,), link_tips=('k' * 40,),
+    )
+    scene.ports.built = chain
+    return link, chain
+
+
+def _port_calls_at_verify(
+    dispatcher: VerifyDispatcher, ports: _Ports, monkeypatch: pytest.MonkeyPatch,
+) -> list[list[str]]:
+    """The port calls already made as each post_merge_verify call is entered."""
+    seen: list[list[str]] = []
+    real = dispatcher.post_merge_verify
+
+    def noting(*args: Any, **per_call: Any) -> Any:
+        seen.append(ports.names())
+        return real(*args, **per_call)
+
+    monkeypatch.setattr(dispatcher, 'post_merge_verify', noting)
+    return seen
 
 
 @pytest.mark.asyncio
@@ -1061,17 +1096,12 @@ class TestAPlannedChainBuildsInTheVerifyTask:
     ) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
         calls = _recorded_per_call(dispatcher, monkeypatch)
+        at_verify = _port_calls_at_verify(dispatcher, scene.ports, monkeypatch)
         item = await scene.merged_item()
-        link = await scene.merged_item('link')
-        link_commit = link.merge_result.merge_commit
-        assert link_commit is not None
+        link, chain = await _one_link_chain(scene)
+        link_commit = chain.tip
         scene.ports.main = item.base_sha
         scene.ports.placement = DeepPlacement(plan=_plan_for(item), depth_reason=None)
-        chain = ChainResult(
-            links=[('link', link_commit)], tip=link_commit, lane=link.merge_wt,
-            link_request_ids=(link.request.request_id,), link_tips=('k' * 40,),
-        )
-        scene.ports.built = chain
         assert link.merge_wt is not None and link.merge_wt.exists()
 
         entry = await _launched(
@@ -1082,6 +1112,8 @@ class TestAPlannedChainBuildsInTheVerifyTask:
             request_id=link.request.request_id, task_id='link',
             merge_commit=link_commit, tip='k' * 40, own=True,
         )
+        [names_at_verify] = at_verify
+        assert 'decide_successor_base' in names_at_verify, 'decided before the tip verify'
         [(decided_chain, decided_tree)] = _decisions(scene.ports)
         assert decided_chain is chain
         assert decided_tree is not None
@@ -1090,6 +1122,32 @@ class TestAPlannedChainBuildsInTheVerifyTask:
         assert entry.chain is chain and entry.tree is decided_tree
         assert [(call['merge_sha'], call['chain_items']) for call in calls] == [(link_commit, 2)]
         assert not link.merge_wt.exists(), 'the verify gave the cold chain lane back'
+
+    async def test_the_chain_is_published_once(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        _, chain = await _one_link_chain(scene)
+        scene.ports.main = item.base_sha
+        scene.ports.placement = DeepPlacement(plan=_plan_for(item), depth_reason=None)
+        entry = await _launched(await dispatcher.dispatch(item))
+        assert entry.chain is chain
+        refused = ChainResult(links=[], tip='r' * 40)
+
+        with pytest.raises(ValueError, match='published once') as raised:
+            InflightEntrySlot(entry=entry).publish_chain(refused)
+
+        for named in (item.request.task_id, chain.tip, refused.tip):
+            assert repr(named) in str(raised.value)
+        assert entry.chain is chain
+
+    async def test_a_chain_plan_needs_a_link_and_a_base(self, scene: _Scene) -> None:
+        link = (await scene.merged_item('link')).request
+
+        with pytest.raises(ValueError, match='at least one link and a base'):
+            ChainPlan(links=(), base='b' * 40, verify_is_local=True)
+        with pytest.raises(ValueError, match='at least one link and a base'):
+            ChainPlan(links=(link,), base='', verify_is_local=True)
+        assert ChainPlan(links=(link,), base='b' * 40, verify_is_local=True).depth == 2
 
     async def test_a_planned_entrys_tree_base_is_resolved_at_dispatch(
         self, scene: _Scene,

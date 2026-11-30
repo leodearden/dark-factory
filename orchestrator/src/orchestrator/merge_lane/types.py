@@ -1583,27 +1583,26 @@ class ChainResult:
 class ChainPlan:
     """A chain decided and reserved at dispatch, which the dispatch's verify task builds (task 7824).
 
-    *snapshot* is the buffered queue the decision read, *base* the
-    dispatching item's merge commit the chain anchors on, and *depth* the
-    chain's items, the dispatching item being #1.
+    *links* are the requests reserved to chain behind the dispatching item,
+    in pick order, and *base* the dispatching item's merge commit the chain
+    anchors on.
     """
 
-    snapshot: tuple[MergeRequest, ...]
+    links: tuple[MergeRequest, ...]
     base: str
-    depth: int
     verify_is_local: bool
 
     def __post_init__(self) -> None:
-        if self.depth < 2 or not self.base:
+        if not self.links or not self.base:
             raise ValueError(
-                f'a chain plan needs depth >= 2 and a base; got depth={self.depth!r} '
-                f'base={self.base!r}',
+                f'a chain plan needs at least one link and a base; got '
+                f'{len(self.links)} link(s), base={self.base!r}',
             )
 
     @property
-    def candidates(self) -> tuple[MergeRequest, ...]:
-        """The requests reserved as links: the snapshot's first ``depth - 1``."""
-        return self.snapshot[:self.depth - 1]
+    def depth(self) -> int:
+        """The chain's items, the dispatching item being #1."""
+        return 1 + len(self.links)
 
 
 @dataclass(frozen=True)
@@ -2140,8 +2139,10 @@ class InflightEntry:
                      passthroughs and hand-built entries, and for a chaining
                      entry until its build returns.
     chain_plan     : the :class:`ChainPlan` this dispatch reserved and its
-                     verify task builds (task 7824), written once at dispatch;
-                     ``None`` when the dispatch planned no chain.
+                     verify task builds (task 7824), written once at dispatch
+                     and read there to defer the look-ahead decision to the
+                     build; it holds only the reserved links. ``None`` when
+                     the dispatch planned no chain.
     """
 
     item: SpeculativeItem
@@ -2269,15 +2270,23 @@ class InflightEntrySlot:
         self.entry.verify_base = facts
 
     def publish_chain(self, chain: ChainResult) -> None:
-        """Record the chain the verify built on the entry (task 7824).
+        """Record the chain the verify built on the entry, once (task 7824).
 
-        An empty slot warns and returns, as :meth:`publish_verify_base` does.
+        An empty slot warns and returns, as :meth:`publish_verify_base` does;
+        a second publication is refused, as :meth:`publish_tree` refuses one.
         """
         if self.entry is None:
             logger.warning(
                 'chain tip %s not published: the entry slot was never filled', chain.tip,
             )
             return
+        published = self.entry.chain
+        if published is not None:
+            raise ValueError(
+                f'published once: the entry already has a chain (task='
+                f'{self.entry.item.request.task_id!r}, published tip={published.tip!r}, '
+                f'refused tip={chain.tip!r})',
+            )
         self.entry.chain = chain
 
     def publish_tree(self, tree: TestedTree) -> None:

@@ -7402,15 +7402,19 @@ class SpeculativeMergeWorker:
         then the pure policy.  The one structural difference is what a firing
         placement MEANS.  A :class:`ProbePlacement` only RELABELS the dispatch's
         depth/base attribution — the verify still exercises *item*'s own tree
-        (its "KNOWN PHASE-1 LIMITATION").  A :class:`ChainResult` genuinely
-        REDIRECTS it: :meth:`VerifyDispatcher.run_inflight_verify` verifies ``chain.tip`` inside
-        ``chain.lane``, a cumulative tree containing *item* plus every chained
-        successor.  That redirect is the capability γ adds.
+        (its "KNOWN PHASE-1 LIMITATION").  A :class:`ChainPlan` genuinely
+        REDIRECTS it: the dispatch's verify task builds the plan, and the
+        :class:`ChainResult` that build returns is what
+        :meth:`VerifyDispatcher.run_inflight_verify` verifies, ``chain.tip``
+        inside ``chain.lane``, a cumulative tree containing *item* plus every
+        chained successor.  That redirect is the capability γ adds.
 
-        A placement with no chain means **"take today's adjacent-verify path,
+        A placement with no plan means **"take today's adjacent-verify path,
         unchanged"** — byte-identical to pre-γ dispatch, not merely equivalent
-        in effect, because no chain code has run.  Its ``depth_reason`` is
-        ``None`` when a guard declined before the policy was asked.
+        in effect, because no chain code has run.  A plan whose build returns
+        no chain degrades to that same verify, inside the same verify task.
+        Its ``depth_reason`` is ``None`` when a guard declined before the
+        policy was asked.
 
         The guards, in order, and why that order:
 
@@ -7446,10 +7450,10 @@ class SpeculativeMergeWorker:
           3. ``(d, reason) = choose_depth(...)``
              (:mod:`~orchestrator.merge_lane.chain_policy`): the depth table
              over the rolling pass estimate, bounded by the queue.
-             ``d < 2`` plans nothing.  ``snapshot`` is bound ONCE and carried
-             in the :class:`ChainPlan` the verify task builds from; its
-             candidates are reserved here, synchronously, and the reservation
-             is what keeps the snapshot valid until the build (task 7824).
+             ``d < 2`` plans nothing.  ``snapshot`` is bound ONCE; its first
+             ``d - 1`` requests become the links of the :class:`ChainPlan`
+             the verify task builds, reserved here, synchronously, and the
+             reservation is what keeps them valid until the build (task 7824).
 
         *verify_is_local* is the dispatch's host-lease locality.  It picks the
         lane the chain is built in (and its tip verified in): a warm ``_spec-``
@@ -7469,7 +7473,7 @@ class SpeculativeMergeWorker:
 
         Returns:
             A :class:`DeepPlacement`.  A non-``None`` ``plan`` has its
-            candidates reserved provisionally; the dispatch's verify task
+            links reserved provisionally; the dispatch's verify task
             builds it (:meth:`_build_planned_chain`), which confirms or
             releases the reservation.
         """
@@ -7496,7 +7500,7 @@ class SpeculativeMergeWorker:
         *, verify_is_local: bool,
     ) -> ChainPlan | None:
         """Plan a *d*-item chain from *item* over *snapshot* and reserve its
-        candidates provisionally; ``None`` when *item* has no merge commit."""
+        links provisionally; ``None`` when *item* has no merge commit."""
         # UNIT CONVERSION. *d* counts ITEMS IN THE CHAIN, with the dispatching
         # item as #1; build_chain counts ADDITIONAL LINKS BEYOND the base it is
         # handed, and the base here IS the dispatching item's merge commit.
@@ -7515,8 +7519,8 @@ class SpeculativeMergeWorker:
             # than assert: this is the OPTIONAL deep path, and it must never be
             # the thing that crashes a dispatch.
             return None
-        plan = ChainPlan(snapshot=snapshot, base=base, depth=d, verify_is_local=verify_is_local)
-        self._chain_reservations.reserve_candidates(item.request, plan.candidates)
+        plan = ChainPlan(links=snapshot[:d - 1], base=base, verify_is_local=verify_is_local)
+        self._chain_reservations.reserve_candidates(item.request, plan.links)
         return plan
 
     async def _build_planned_chain(
@@ -7526,9 +7530,7 @@ class SpeculativeMergeWorker:
         onto the built links, or release it on None or any raise (task 7824)."""
         owner = item.request
         try:
-            result = await self._build_deep_chain(
-                item, plan.snapshot, plan.base, d=plan.depth, verify_is_local=plan.verify_is_local,
-            )
+            result = await self._build_deep_chain(item, plan)
         except BaseException:
             self._chain_reservations.release(owner.request_id)
             raise
@@ -7538,20 +7540,19 @@ class SpeculativeMergeWorker:
         chained = {task_id for task_id, _ in result.links}
         self._chain_reservations.confirm(
             owner.request_id,
-            link_request_ids={c.request_id for c in plan.candidates if c.task_id in chained},
+            link_request_ids={c.request_id for c in plan.links if c.task_id in chained},
             tip=result.tip,
             timeout_secs=owner.config.merge_deep.chain_reservation_timeout_secs,
         )
         return result
 
     async def _build_deep_chain(
-        self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...], base: str,
-        *, d: int, verify_is_local: bool,
+        self, item: RealMergeItem, plan: ChainPlan,
     ) -> ChainResult | None:
-        """Build *item*'s chain over *snapshot* onto *base*, bounded by the build
-        deadline; None (the adjacent verify) on overrun, error or zero links.
+        """Build *plan*'s links onto its base, bounded by the build deadline;
+        None (the adjacent verify) on overrun, error or zero links.
 
-        Its candidates are reserved for the whole call (task 7720), so no other
+        Its links are reserved for the whole call (task 7720), so no other
         consumer of the lane buffers can take one mid-build.
         """
         # Bound on the whole build: one lane acquisition (a warm lane's
@@ -7568,11 +7569,11 @@ class SpeculativeMergeWorker:
             async with asyncio.timeout(chain_build_timeout_secs):
                 result = await build_chain(
                     self._git_ops,
-                    snapshot,
-                    base,
-                    cap=d - 1,
-                    target_depth=d - 1,
-                    verify_is_local=verify_is_local,
+                    plan.links,
+                    plan.base,
+                    cap=plan.depth - 1,
+                    target_depth=plan.depth - 1,
+                    verify_is_local=plan.verify_is_local,
                 )
         except TimeoutError:
             # FAIL-OPEN. An overrun is not a merge fault, so it must not fail
@@ -7604,7 +7605,7 @@ class SpeculativeMergeWorker:
             logger.warning(
                 'deep chain build exceeded %.0fs for %s (target_depth=%d) -- '
                 'falling back to the adjacent verify',
-                chain_build_timeout_secs, item.request.task_id, d,
+                chain_build_timeout_secs, item.request.task_id, plan.depth,
             )
             return None
         except Exception:
@@ -15594,7 +15595,7 @@ class SpeculativeMergeWorker:
             return dispatched
         if dispatched.chain_plan is None:
             self._decide_lookahead(dispatched)
-        elif dispatched.verify_task is not None:
+        else:
             self._lookahead_hold.decide_on_exit(rid, dispatched.verify_task)
         return dispatched
 

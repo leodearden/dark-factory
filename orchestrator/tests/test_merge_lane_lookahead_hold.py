@@ -142,6 +142,14 @@ async def test_decide_on_exit_decides_none_when_the_task_ends_undecided() -> Non
     assert not hold.is_held('mr-s')
 
 
+async def test_decide_on_exit_with_no_task_decides_none_at_once() -> None:
+    hold = LookaheadHold()
+    hold.hold('mr-s')
+    hold.decide_on_exit('mr-s', None)
+    decided = await wait_responsive(hold.wait('mr-s', alive=_pending()), label='decided at once')
+    assert decided == HoldEnded(None)
+
+
 async def test_decide_on_exit_leaves_a_later_hold_for_the_same_id_untouched() -> None:
     alive = _pending()
     hold = LookaheadHold()

@@ -563,11 +563,12 @@ class VerifyDispatcher:
         frame alone, across the awaits of :meth:`_place`. Any raise hands both
         back (``release``, not ``cancel_and_release``: nothing is dispatched
         on the lease yet) and re-raises unchanged. A ``return`` in that window
-        would leak the lease. A planned chain's reservation needs no release
-        here: it is taken by :meth:`_place`'s last, synchronous call, and
-        nothing after it awaits or raises before the verify task exists. From
-        then on lease, permit and reservation follow the entry's own release
-        paths (task 7824).
+        would leak the lease. A planned chain's reservation is taken by
+        :meth:`_place`'s last, synchronous call, so a raise after it is
+        unexpected; the same arm still ends any reservation, idempotently, so
+        no link stays hidden from the pick if one does. From the verify task
+        on, lease, permit and reservation follow the entry's own release paths
+        (task 7824).
         """
         lease = await allocator.acquire(
             self._local_runner_factory(item), policy=item.request.config.verify_host_policy,
@@ -577,6 +578,8 @@ class VerifyDispatcher:
         try:
             placement = await self._place(item, lease)
         except BaseException:
+            with contextlib.suppress(BaseException):
+                self._chain_planning.end_chain_reservation(item.request.request_id)
             with contextlib.suppress(BaseException):
                 await allocator.release(lease)
             if item.permit is not None:
@@ -716,9 +719,17 @@ class VerifyDispatcher:
         merger stacks on the chain tip finds that tree among the live trees.
         """
         if chain is not None:
-            entry_slot.publish_chain(chain)
+            self._publish_chain(entry_slot, chain)
         self._publish_tree(entry_slot, base_tree, chain)
         self._chain_planning.decide_successor_base(entry_slot)
+
+    def _publish_chain(self, entry_slot: InflightEntrySlot, chain: ChainResult) -> None:
+        """Publish *chain* on the entry, once; never raises, as :meth:`_publish_tree`
+        never does. A refused chain is logged and the entry keeps the one it has."""
+        try:
+            entry_slot.publish_chain(chain)
+        except Exception:
+            logger.exception('chain tip %s not recorded; the entry keeps its chain', chain.tip)
 
     def _resolve_base_tree(self, item: RealMergeItem, base_on_main: bool) -> TestedTree | None:
         """The owner-only tree of *item*, its base resolved now (PRD §6.1).
@@ -746,9 +757,11 @@ class VerifyDispatcher:
     ) -> None:
         """Publish *base_tree* extended by *chain*'s links, once, before the verify runs.
 
-        Never raises: it runs after the lease-holding verify task is
-        scheduled, so a raise would orphan that task. A tree that cannot be
-        recorded is logged and the entry keeps ``tree`` None.
+        Never raises. One caller, :meth:`_start_verify`, runs after the
+        lease-holding verify task is scheduled, so a raise there would orphan
+        that task. The other, :meth:`_publish_build`, runs inside that task,
+        where a raise would fail the verify over a record. A tree that cannot
+        be recorded is logged and the entry keeps ``tree`` None.
         """
         if base_tree is None:
             return
