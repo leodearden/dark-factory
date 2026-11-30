@@ -326,6 +326,7 @@ class TestLLMConfigExtractionRoutes:
 
     ROUTE = {
         'model': 'gpt-6.1-sol', 'reasoning_effort': 'low',
+        'prompt_names': ['extract_nodes.extract_text', 'extract_edges.edge'],
         'api_url': 'http://127.0.0.1:8317/v1', 'api_key': 'k',
     }
 
@@ -339,12 +340,37 @@ class TestLLMConfigExtractionRoutes:
         assert (route.model, route.reasoning_effort, route.api_url, route.api_key) == (
             'gpt-6.1-sol', 'low', 'http://127.0.0.1:8317/v1', 'k',
         )
+        assert route.prompt_names == frozenset({'extract_nodes.extract_text', 'extract_edges.edge'})
 
-    @pytest.mark.parametrize('missing', ['model', 'reasoning_effort'])
+    @pytest.mark.parametrize('missing', ['model', 'reasoning_effort', 'prompt_names'])
     def test_a_route_without_model_or_effort_is_refused(self, missing):
         route = {k: v for k, v in self.ROUTE.items() if k != missing}
         with pytest.raises(ValidationError):
             LLMConfig.model_validate({'extraction_routes': {'decisions_and_rationale': route}})
+
+    def test_a_route_naming_no_prompt_is_refused(self):
+        with pytest.raises(ValidationError):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'prompt_names': []},
+            }})
+
+    @pytest.mark.parametrize('unknown', ['dedupe_edges.resolve_edge', 'extract_nodes.extract_texts'])
+    def test_an_unknown_prompt_name_is_refused_by_name(self, unknown):
+        with pytest.raises(ValidationError, match=re.escape(unknown)):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'prompt_names': [unknown]},
+            }})
+
+    def test_the_summaries_prompt_may_be_routed(self):
+        cfg = LLMConfig.model_validate({'extraction_routes': {
+            'entities_and_relations': self.ROUTE | {
+                'prompt_names': ['extract_nodes.extract_summaries_batch'],
+            },
+        }})
+
+        assert cfg.extraction_routes['entities_and_relations'].prompt_names == frozenset(
+            {'extract_nodes.extract_summaries_batch'},
+        )
 
     def test_an_unknown_effort_is_refused(self):
         with pytest.raises(ValidationError):
@@ -362,7 +388,9 @@ class TestLLMConfigExtractionRoutes:
     @pytest.mark.parametrize('blank', ['', '   '])
     def test_a_blank_url_or_key_reads_as_unset(self, blank):
         route = ExtractionRouteConfig(
-            model='gpt-6.1-sol', reasoning_effort='low', api_url=blank, api_key=blank,
+            model='gpt-6.1-sol', reasoning_effort='low',
+            prompt_names=frozenset({'extract_nodes.extract_text', 'extract_edges.edge'}),
+            api_url=blank, api_key=blank,
         )
         assert (route.api_url, route.api_key) == (None, None)
 
