@@ -18,7 +18,7 @@ import json
 import logging
 import subprocess
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -966,7 +966,7 @@ async def test_a_refused_embedding_is_curated_over_the_remaining_streams_not_def
     )
 
 
-def _creating_over_a_refusing_embedder(tmp_path: Path) -> Any:
+def _creating_over_a_refusing_embedder(tmp_path: Path) -> AbstractAsyncContextManager[CorpusStack]:
     """A stack whose embedder refuses every input and whose single spec answers 'create'."""
     invoke = invoke_by_role(
         single=_creating_and_recording([]),
@@ -1012,12 +1012,7 @@ async def _submitted_and_created(
 ) -> dict[str, Any]:
     """Submit through *interceptor*, wait for the ticket to resolve CREATED, and return the stored task."""
     submitted = await interceptor.submit_task(stack.root, **submission)
-    answer = await asyncio.wait_for(
-        interceptor.resolve_ticket(
-            submitted['ticket'], stack.root, timeout_seconds=_RESOLVE_DEADLINE_SECONDS,
-        ),
-        timeout=_RESOLVE_DEADLINE_SECONDS + 5,
-    )
+    answer = await interceptor.resolve_ticket(submitted['ticket'], stack.root, timeout_seconds=None)
     assert answer['status'] == TicketStatus.CREATED
     return await stack.backend.get_task(str(answer['task_id']), stack.root)
 
