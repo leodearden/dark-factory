@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -138,3 +139,50 @@ async def test_a_fault_inside_the_join_is_reported_not_raised(store: TaskFactsSt
 
     assert list(reply) == ['unavailable']
     assert reply['unavailable'].startswith('task facts join failed: ')
+
+
+_FIXTURE = Path(__file__).resolve().parents[3] / 'shared' / 'tests' / 'fixtures' / 'task_facts' / 'c3_field.json'
+
+
+def _key_sets_by_lookup(entries: Sequence[Mapping[str, Any]]) -> dict[str, set[frozenset[str]]]:
+    by_lookup: dict[str, set[frozenset[str]]] = {}
+    for entry in entries:
+        by_lookup.setdefault(entry['lookup'], set()).add(frozenset(entry))
+    return by_lookup
+
+
+def _nested_key_sets(entries: Sequence[Mapping[str, Any]], key: str) -> set[frozenset[str]]:
+    nested: set[frozenset[str]] = set()
+    for entry in entries:
+        value = entry.get(key)
+        items = value if isinstance(value, list) else [value] if isinstance(value, dict) else []
+        nested.update(frozenset(item) for item in items)
+    return nested
+
+
+class TestFixtureMatchesTheProducer:
+    """shared/tests/fixtures/task_facts/c3_field.json carries exactly the keys this serialiser emits,
+    so a key rename here cannot leave the fixture, and the orchestrator parser it feeds, stale."""
+
+    @pytest.mark.asyncio
+    async def test_the_fixture_has_the_producers_keys_for_every_lookup_kind(self, store: TaskFactsStore):
+        merged = await store.add('Ship the fix')
+        waiting = await store.add('Wire the reply')
+        blocker = await store.add('Land the store read')
+        await store.backend.add_dependency(waiting, blocker, store.root)
+        store.merge(merged, 'abc123def')
+
+        reply = await _field(store, [
+            _edge('g1', 'Leo merged the fix', [f'Task {merged}']),
+            _edge('g2', 'Leo reviewed the wiring', [f'Task {waiting}']),
+            _edge('g3', 'mirrors a task', ['reify:132']),
+            _note('m1', 'Task 4242 was filed'),
+        ], store.backend)
+        fixture = json.loads(_FIXTURE.read_text())['task_facts']
+
+        produced = _key_sets_by_lookup(reply['tasks'])
+        assert set(produced) == {'found', 'no_such_task', 'could_not_check'}
+        assert set(fixture) == set(reply)
+        assert _key_sets_by_lookup(fixture['tasks']) == produced
+        assert _nested_key_sets(fixture['tasks'], 'waits_on') == _nested_key_sets(reply['tasks'], 'waits_on')
+        assert _nested_key_sets(fixture['tasks'], 'finished') == _nested_key_sets(reply['tasks'], 'finished')

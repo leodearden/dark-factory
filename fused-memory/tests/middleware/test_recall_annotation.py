@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 import pytest
 from orchestrator.completion_record import completion_record_metadata
@@ -21,7 +25,7 @@ from fused_memory.middleware.recall_annotation import (
     bind_tasks,
     render_task_facts,
 )
-from fused_memory.middleware.task_facts import TaskFacts, TaskRef
+from fused_memory.middleware.task_facts import Lookup, TaskFacts, TaskRef
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.utils.clip_disclosure import fit_at_word
@@ -399,3 +403,64 @@ class TestRenderTaskFactsOtherForms:
     def test_a_bound_ref_without_facts_is_refused_by_name(self):
         with pytest.raises(ValueError, match="task_id='3651'"):
             _render(_structural('3651'), {})
+
+
+_FIXTURE = Path(__file__).resolve().parents[3] / 'shared' / 'tests' / 'fixtures' / 'task_facts' / 'c3_field.json'
+
+
+def _fixture_ref(ref: str) -> TaskRef:
+    project_id, _, task_id = ref.partition(':')
+    return TaskRef(project_id, task_id)
+
+
+def _fixture_facts(ref: TaskRef, entry: dict[str, Any]) -> TaskFacts:
+    lookup = Lookup(entry['lookup'])
+    if lookup is Lookup.NO_SUCH_TASK:
+        return TaskFacts.no_such_task(ref)
+    if lookup is Lookup.COULD_NOT_CHECK:
+        return TaskFacts.could_not_check(ref, entry['reason'])
+    finished = entry['finished'] or {}
+    return TaskFacts.found(
+        ref, status=entry['status'], title=entry['title'],
+        waits_on=tuple((_fixture_ref(waiting['ref']), waiting['status']) for waiting in entry['waits_on']),
+        finished_how=finished.get('how'), finished_commit=finished.get('commit'),
+    )
+
+
+def _typed_fixture(field: dict[str, Any]) -> tuple[TaskBindings, dict[TaskRef, TaskFacts], datetime]:
+    """The fixture's C3 value as render_task_facts's typed inputs, through public constructors only."""
+    bound: list[BoundTask] = []
+    facts: dict[TaskRef, TaskFacts] = {}
+    for entry in field['tasks']:
+        ref = _fixture_ref(entry['ref'])
+        bound.append(BoundTask(ref, Binding(entry['binding']), tuple(entry['result_ids'])))
+        facts[ref] = _fixture_facts(ref, entry)
+    bindings = TaskBindings(
+        tasks=tuple(bound), ambiguous=tuple(field['ambiguous']),
+        omitted_tasks=field['omitted_tasks'], results_not_scanned=field['results_not_scanned'],
+    )
+    return bindings, facts, datetime.fromisoformat(field['read_at'])
+
+
+def _groups(rendered: str) -> list[list[Any]]:
+    """Each '- heading: items' line as [heading, [the leading label of each item]]."""
+    groups: list[list[Any]] = []
+    for line in rendered.splitlines():
+        if not line.startswith('- '):
+            continue
+        heading, _, items = line.removeprefix('- ').partition(': ')
+        groups.append([heading, [re.split(r'[\s,]', item, maxsplit=1)[0] for item in items.split(' · ')]])
+    return groups
+
+
+class TestRenderAgreesWithTheOrchestrator:
+    """B17: shared/tests/fixtures/task_facts/README.md names the other renderer this agrees with."""
+
+    def test_the_shared_fixture_renders_the_agreed_groups(self):
+        fixture = json.loads(_FIXTURE.read_text())
+        bindings, facts, read_at = _typed_fixture(fixture['task_facts'])
+
+        rendered = render_task_facts(bindings, facts, project_id=fixture['project_id'], read_at=read_at)
+
+        assert rendered.splitlines()[0] == HEADER
+        assert _groups(rendered) == fixture['groups']
