@@ -19,6 +19,7 @@ from orchestrator.agents.live_task_status import (
     LiveTaskFacts,
     Lookup,
     TaskStatusEntry,
+    combine_task_facts,
     parse_task_facts,
     render_live_task_status,
 )
@@ -381,3 +382,131 @@ class TestRenderAgreesWithFusedMemory:
 
         assert rendered.splitlines()[0] == HEADER
         assert _groups(rendered) == fixture['groups']
+
+
+def _refs(facts: LiveTaskFacts) -> list[tuple[str, Binding, Lookup]]:
+    return [(entry.ref, entry.binding, entry.lookup) for entry in facts.tasks]
+
+
+def _combined(*fields: object) -> LiveTaskFacts:
+    combined = combine_task_facts([parse_task_facts(field) for field in fields])
+    assert isinstance(combined, LiveTaskFacts), combined
+    return combined
+
+
+class TestCombineTaskFacts:
+    def test_no_fields_combine_to_nothing(self):
+        assert combine_task_facts([]) is None
+
+    def test_one_field_combines_to_itself(self):
+        facts = _parsed(_field(_found(), _no_such('dark_factory:77', binding='mentioned'), ambiguous=('3674',)))
+
+        assert combine_task_facts([facts]) == facts
+
+    def test_a_ref_in_two_fields_appears_once_structural_if_either_bound_it_so(self):
+        combined = _combined(
+            _field(
+                _found('dark_factory:9261', status='pending'),
+                _found('dark_factory:3651', binding='mentioned'),
+                _found('dark_factory:3127', binding='mentioned'),
+            ),
+            _field(_found('dark_factory:3651'), _found('dark_factory:4725')),
+        )
+
+        assert _refs(combined) == [
+            ('dark_factory:9261', Binding.STRUCTURAL, Lookup.FOUND),
+            ('dark_factory:3651', Binding.STRUCTURAL, Lookup.FOUND),
+            ('dark_factory:4725', Binding.STRUCTURAL, Lookup.FOUND),
+            ('dark_factory:3127', Binding.MENTIONED, Lookup.FOUND),
+        ]
+
+    @pytest.mark.parametrize('answered', [_found(), _no_such('dark_factory:3651')], ids=['found', 'no-such-task'])
+    @pytest.mark.parametrize('answered_first', [True, False], ids=['answered-first', 'answered-second'])
+    def test_an_answered_lookup_beats_could_not_check(self, answered, answered_first):
+        unchecked = _field(_unchecked('dark_factory:3651', 'task store read failed: OSError: gone'))
+        fields = [_field(answered), unchecked] if answered_first else [unchecked, _field(answered)]
+
+        (entry,) = _combined(*fields).tasks
+
+        assert entry == _parsed(_field(answered)).tasks[0]
+
+    def test_the_read_time_is_the_earliest(self):
+        combined = _combined(
+            _field(read_at='2026-11-13T15:04:05+00:00'),
+            _field(read_at='2026-11-13T16:00:00+02:00'),
+            _field(read_at='2026-11-13T15:30:00+00:00'),
+        )
+
+        assert combined.read_at == datetime(2026, 11, 13, 14, 0, tzinfo=UTC)
+
+    def test_ambiguous_numbers_are_the_ordered_union_minus_bound_task_ids(self):
+        combined = _combined(
+            _field(_found('dark_factory:3651'), ambiguous=('3674', '9999')),
+            _field(_no_such('reify:9999'), ambiguous=('3675', '3674', '3651')),
+        )
+
+        assert combined.ambiguous == ('3674', '3675')
+
+    def test_the_overflow_counts_are_summed(self):
+        combined = _combined(
+            _field(omitted_tasks=1, results_not_scanned=2),
+            _field(omitted_tasks=3, results_not_scanned=4),
+        )
+
+        assert (combined.omitted_tasks, combined.results_not_scanned) == (4, 6)
+
+    def test_every_field_unavailable_combines_to_one_unavailable_with_each_reason_once(self):
+        combined = combine_task_facts([
+            FactsUnavailable('no task store configured'),
+            FactsUnavailable('task facts join failed: RuntimeError: boom'),
+            FactsUnavailable('no task store configured'),
+        ])
+
+        assert combined == FactsUnavailable(
+            'no task store configured; task facts join failed: RuntimeError: boom',
+        )
+
+    def test_a_mix_keeps_the_available_facts_and_names_the_unread_reasons(self):
+        available = _field(_found())
+        combined = combine_task_facts([
+            FactsUnavailable('no task store configured'),
+            parse_task_facts(available),
+            FactsUnavailable('no task store configured'),
+            parse_task_facts({'unavailable': 'task facts join failed: RuntimeError: boom'}),
+        ])
+
+        assert isinstance(combined, LiveTaskFacts)
+        assert combined.tasks == _parsed(available).tasks
+        assert combined.unread == ('no task store configured', 'task facts join failed: RuntimeError: boom')
+
+    def test_a_parsed_field_has_nothing_unread(self):
+        assert _parsed(_field(_found())).unread == ()
+
+
+class TestRenderUnread:
+    _MIX = (
+        FactsUnavailable('no task store configured'),
+        FactsUnavailable('task facts join failed: RuntimeError: boom'),
+    )
+
+    def test_unread_reasons_are_a_trailing_line(self):
+        combined = combine_task_facts([parse_task_facts(_field(_found(), ambiguous=('3674',))), *self._MIX])
+        assert combined is not None
+
+        assert render_live_task_status(combined, project_id=PROJECT, own_task_id=None).splitlines() == [
+            HEADER,
+            '- done: 3651 "Short title"',
+            '- ambiguous, not looked up: 3674',
+            '- could not be read for part of the recalled memory: '
+            'no task store configured; task facts join failed: RuntimeError: boom',
+        ]
+
+    def test_the_unread_line_renders_when_every_task_was_left_out(self):
+        combined = combine_task_facts([parse_task_facts(_field(_found())), *self._MIX])
+        assert combined is not None
+
+        assert render_live_task_status(combined, project_id=PROJECT, own_task_id='3651').splitlines() == [
+            HEADER,
+            '- could not be read for part of the recalled memory: '
+            'no task store configured; task facts join failed: RuntimeError: boom',
+        ]
