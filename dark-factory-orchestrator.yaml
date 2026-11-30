@@ -1849,10 +1849,11 @@ starvation_watchdog:
 psi_admission:           # PRD plans/load-throttle-harmonisation-prd.md §6.2 (2026-09-08)
   mem_some_avg10: 15.0
   mem_full_avg10: 3.0
-  io_some_avg10: 40.0
+  io_full_avg10: 8.0      # PRD §6.2 amendment of 2026-11-26 (Leo's ruling, task 11899)
   runqueue_ratio: 6.0     # calibrated: plans/load-threshold-calibration-2026-11-03.md (esc-5219-1)
   min_inflight_floor: 3
   # cpu_some_avg10 and own_cpu_some_avg10 deliberately absent: off (D1, D2)
+  # io_some_avg10 absent: off by code default since the 2026-11-26 amendment (io_full replaces it)
 
 # Task 5057 (deep-chain canary; plans/deep-merge-ahead-prd.md), Leo's ruling B of
 # 2026-10-20: carry the flip (carrier 7619) one week after reify's canary 3189.

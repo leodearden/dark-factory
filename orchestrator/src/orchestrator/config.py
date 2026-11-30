@@ -1034,8 +1034,8 @@ class PsiAdmissionConfig(BaseModel):
         ge=0,
         le=100,
         description=(
-            'PSI memory "some" avg10 (%) threshold. Deliberately tighter than '
-            'io_some_avg10 — memory ranks above io per DA-D1. None = arm off.'
+            'PSI memory "some" avg10 (%) threshold — memory ranks above io per '
+            'DA-D1. None = arm off.'
         ),
     )
     mem_full_avg10: float | None = Field(
@@ -1044,13 +1044,25 @@ class PsiAdmissionConfig(BaseModel):
         le=100,
         description='PSI memory "full" avg10 (%) threshold — memory hard-trip. None = arm off.',
     )
-    io_some_avg10: float | None = Field(
-        default=40.0,
+    io_full_avg10: float | None = Field(
+        default=8.0,
         ge=0,
         le=100,
         description=(
-            'PSI io "some" avg10 (%) threshold — looser than mem_some_avg10. '
-            'None = arm off.'
+            'PSI io "full" avg10 (%) threshold — the I/O arm: every runnable '
+            'task stalled on I/O at once, which is lost throughput (Leo\'s '
+            'ruling 2026-11-26, PRD load-throttle-harmonisation §6.2 '
+            'amendment). None = arm off.'
+        ),
+    )
+    io_some_avg10: float | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description=(
+            'PSI io "some" avg10 (%) threshold — off by default in favour of '
+            'io_full_avg10, because on a busy host "some" measures occupancy, '
+            'not lost throughput. None = arm off.'
         ),
     )
     runqueue_ratio: float | None = Field(

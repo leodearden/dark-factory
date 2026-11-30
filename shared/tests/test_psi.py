@@ -245,6 +245,8 @@ class TestPsiSampleV2Fields:
         'own_read_ok',
         # Ruling D17 (task 3353) appends the 60 s CPU window by the same rule.
         'cpu_some60',
+        # Task 11899 appends the io "full" avg10 by the same rule.
+        'io_full10',
     )
 
     def test_v1_construction_still_works_and_v2_fields_default(self):
@@ -263,6 +265,7 @@ class TestPsiSampleV2Fields:
         assert sample.own_cgroup == ''
         assert sample.own_read_ok is False
         assert sample.cpu_some60 == 0.0
+        assert sample.io_full10 == 0.0
 
     def test_v2_fields_settable_by_keyword(self):
         from shared.psi import PsiSample
@@ -311,16 +314,18 @@ def _saturation_cfg():
     """Duck-typed cfg stub in the v2 CODE-DEFAULT shape (PRD §6.2).
 
     ``cpu_some_avg10``, ``runqueue_ratio`` and ``own_cpu_some_avg10`` are
-    ``None`` — off by code default (D1, D2). A test that needs an arm switched
-    on says so explicitly via ``_configured_cfg``, which is why the 85.0 that
-    used to live here now appears only where an operator-set cpu arm is the
-    thing under test.
+    ``None`` — off by code default (D1, D2). ``io_some_avg10`` is ``None`` too:
+    the gate judges I/O by ``io_full_avg10`` (ruling 2026-11-26, task 11899).
+    A test that needs an arm switched on says so explicitly via
+    ``_configured_cfg``, which is why the 85.0 that used to live here now
+    appears only where an operator-set cpu arm is the thing under test.
     """
     return types.SimpleNamespace(
         cpu_some_avg10=None,
         mem_some_avg10=15.0,
         mem_full_avg10=3.0,
-        io_some_avg10=40.0,
+        io_full_avg10=8.0,
+        io_some_avg10=None,
         runqueue_ratio=None,
         own_cpu_some_avg10=None,
     )
@@ -426,17 +431,18 @@ class TestPsiSampleSaturated:
         )
         assert sample.saturated(_saturation_cfg()) is True
 
-    def test_io_some_only_trips_saturation(self):
-        from shared.psi import PsiSample
+    def test_io_full_only_trips_saturation(self):
+        assert _healthy_sample(io_full10=8.0).saturated(_saturation_cfg()) is True
 
-        sample = PsiSample(
-            cpu_some10=50.0,
-            mem_some10=10.0,
-            mem_full10=2.0,
-            io_some10=40.0,
-            read_ok=True,
-        )
-        assert sample.saturated(_saturation_cfg()) is True
+    def test_high_io_some_with_low_io_full_does_not_trip_by_default(self):
+        """Ruling 2026-11-26: on a busy host io "some" measures occupancy."""
+        sample = _healthy_sample(io_some10=99.0, io_full10=1.0)
+        assert sample.saturated(_saturation_cfg()) is False
+
+    def test_io_some_trips_when_an_operator_configures_it(self):
+        """The ruling turns the io_some arm off by default; it does not remove it."""
+        sample = _healthy_sample(io_some10=40.0)
+        assert sample.saturated(_configured_cfg(io_some_avg10=40.0)) is True
 
     def test_all_under_threshold_not_saturated(self):
         from shared.psi import PsiSample
@@ -466,11 +472,13 @@ class TestPsiSampleSaturated:
             mem_full10=99.0,
             io_some10=99.0,
             read_ok=False,
+            io_full10=99.0,
         )
         zero_threshold_cfg = types.SimpleNamespace(
             cpu_some_avg10=0.0,
             mem_some_avg10=0.0,
             mem_full_avg10=0.0,
+            io_full_avg10=0.0,
             io_some_avg10=0.0,
         )
         assert sample.saturated(zero_threshold_cfg) is False
@@ -567,6 +575,7 @@ class TestTrippingMetric:
         'runqueue_ratio',
         'own_cpu_some_avg10',
         'mem_some_avg10',
+        'io_full_avg10',
         'io_some_avg10',
         'cpu_some_avg10',
     )
@@ -574,6 +583,7 @@ class TestTrippingMetric:
     def _all_arms_cfg(self):
         return _configured_cfg(
             cpu_some_avg10=85.0,
+            io_some_avg10=40.0,
             runqueue_ratio=4.0,
             own_cpu_some_avg10=50.0,
         )
@@ -583,6 +593,7 @@ class TestTrippingMetric:
             cpu_some10=99.0,
             mem_some10=99.0,
             mem_full10=99.0,
+            io_full10=99.0,
             io_some10=99.0,
             runqueue_ratio=9.0,
             own_cpu_some10=99.0,
@@ -601,6 +612,16 @@ class TestTrippingMetric:
         cfg = _configured_cfg(runqueue_ratio=4.0)
         assert sample.tripping_metric(cfg) == 'mem_full_avg10'
 
+    def test_io_full_reports_io_full_avg10(self):
+        sample = _healthy_sample(io_full10=9.0)
+        assert sample.tripping_metric(_saturation_cfg()) == 'io_full_avg10'
+
+    def test_the_rank_names_every_arm(self):
+        """The walk below covers every arm only if the rank names them all."""
+        from shared.psi import ARM_FIELDS
+
+        assert set(self.D10_RANK) == ARM_FIELDS
+
     @pytest.mark.parametrize('dropped', range(len(D10_RANK)))
     def test_walks_the_whole_rank_from_the_top(self, dropped):
         """Every arm over its threshold, then removed one at a time from the
@@ -610,6 +631,7 @@ class TestTrippingMetric:
             'runqueue_ratio': {'runqueue_ratio': 0.0},
             'own_cpu_some_avg10': {'own_cpu_some10': 0.0},
             'mem_some_avg10': {'mem_some10': 0.0},
+            'io_full_avg10': {'io_full10': 0.0},
             'io_some_avg10': {'io_some10': 0.0},
         }
         overrides = {}
@@ -1231,6 +1253,7 @@ class TestReadPsiSampleHappyPath:
         assert sample.mem_some10 == pytest.approx(1.23)
         assert sample.mem_full10 == 0.0
         assert sample.io_some10 == pytest.approx(0.75)
+        assert sample.io_full10 == pytest.approx(0.45)
 
     def test_saturated_reflects_injected_values(self):
         from shared.psi import read_psi_sample
@@ -1261,6 +1284,7 @@ class TestReadPsiSampleFailOpen:
             cpu_some_avg10=0.0,
             mem_some_avg10=0.0,
             mem_full_avg10=0.0,
+            io_full_avg10=0.0,
             io_some_avg10=0.0,
         )
 
@@ -1271,6 +1295,7 @@ class TestReadPsiSampleFailOpen:
         assert sample.mem_some10 == 0.0
         assert sample.mem_full10 == 0.0
         assert sample.io_some10 == 0.0
+        assert sample.io_full10 == 0.0
         assert sample.saturated(self._zero_threshold_cfg()) is False
 
     def test_reader_raises_file_not_found_fails_open(self):
@@ -1369,6 +1394,7 @@ class TestReadPsiSampleV2Composition:
         assert sample.mem_some10 == pytest.approx(1.23)
         assert sample.mem_full10 == 0.0
         assert sample.io_some10 == pytest.approx(0.75)
+        assert sample.io_full10 == pytest.approx(0.45)
         assert sample.runqueue_read_ok is True
         assert sample.runqueue_ratio == pytest.approx(64 / len(os.sched_getaffinity(0)))
         assert sample.own_read_ok is True
@@ -1388,6 +1414,7 @@ class TestReadPsiSampleV2Composition:
         assert sample.mem_some10 == 0.0
         assert sample.mem_full10 == 0.0
         assert sample.io_some10 == 0.0
+        assert sample.io_full10 == 0.0
         assert sample.runqueue_read_ok is True
         assert sample.runqueue_ratio > 0
         assert sample.own_read_ok is True
