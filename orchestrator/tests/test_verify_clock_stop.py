@@ -577,27 +577,41 @@ class TestRunCmdClockStop:
             f'or passing says nothing about exclusion; elapsed={elapsed}'
         )
 
-    @pytest.mark.asyncio
-    @pytest.mark.timeout(REAL_SUBPROCESS_TEST_TIMEOUT)
+    @pytest.mark.timeout(15)
+    @virtual_clock_test
     async def test_heartbeat_idle_kill(self, tmp_path: Path):
         """(b) HEARTBEAT-IDLE KILL: silent stop triggers idle backstop.
 
-        timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS, heartbeat_idle_max=0.5.  Stub
-        emits STOP then sleeps 5s silently.  Expected: timed_out is True, killed
-        well before 5s.
+        timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS, heartbeat_idle_max=0.5, on the
+        virtual loop clock.  The scripted process emits STOP at 0.0 and stays
+        silent until 5.0.
+        Expected: timed_out is True, killed at 0.5 on the loop clock.
         """
+        from unittest.mock import AsyncMock, patch
+
         from orchestrator.verify import _run_cmd
-        log_path = tmp_path / 'verify.log'
-        cmd = (
-            'echo "@@REIFY_CLOCK_STOP@@ reason=pressure"; '
-            'sleep 5'
-        )
+
+        loop = asyncio.get_running_loop()
+        proc = _ScriptedProcess([
+            (0.0, b'@@REIFY_CLOCK_STOP@@ reason=pressure\n'),
+            (5.0, b'silent until now\n'),
+        ])
         cfg = _make_clock_stop_cfg(heartbeat_idle_max=0.5)
-        rc, out, timed_out = await _run_cmd(
-            cmd, tmp_path, timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS, log_path=log_path,
-            clock_stop=cfg,
+        started = loop.time()
+        with patch('asyncio.create_subprocess_shell', AsyncMock(return_value=proc)):
+            rc, out, timed_out = await _run_cmd(
+                _SCRIPTED_CMD, tmp_path, timeout=_UNREACHED_RUN_CMD_TIMEOUT_SECS,
+                log_path=tmp_path / 'verify.log', clock_stop=cfg,
+            )
+        elapsed = loop.time() - started
+        assert timed_out is True, (
+            f'Expected timed_out=True; got timed_out={timed_out}, rc={rc}, out={out!r}'
         )
-        assert timed_out is True, f'Expected timed_out=True; got timed_out={timed_out}'
+        assert elapsed == pytest.approx(0.5), (
+            f'The kill must come from the heartbeat-idle backstop at heartbeat_idle_max '
+            f'(0.5s on the loop clock), not the {_UNREACHED_RUN_CMD_TIMEOUT_SECS}s budget '
+            f'or the 5.0s silence; elapsed={elapsed}'
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(REAL_SUBPROCESS_TEST_TIMEOUT)
