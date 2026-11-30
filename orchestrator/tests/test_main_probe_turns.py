@@ -1,6 +1,6 @@
 """MainProbeTurns: at most ``limit()`` detached main-health probes run at once.
 
-Driven through the one public seam, ``MainProbeTurns().run(probe, *, limit)``,
+Driven through the one public seam, ``MainProbeTurns().run(probe, *, limit, label)``,
 with every probe parked on its own asyncio Event. Nothing reads the limiter's
 internals and nothing waits on the wall clock: "has not entered" is observed
 after the loop has been yielded to, never by timing out.
@@ -9,6 +9,7 @@ after the loop has been yielded to, never by timing out.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 
 import pytest
@@ -38,7 +39,9 @@ class _Probes:
     def start(self, label: str) -> asyncio.Task[str]:
         self.entered[label] = asyncio.Event()
         self.release[label] = asyncio.Event()
-        task = asyncio.create_task(self.turns.run(lambda: self._probe(label), limit=self.limit))
+        task = asyncio.create_task(
+            self.turns.run(lambda: self._probe(label), limit=self.limit, label=label),
+        )
         self.tasks[label] = task
         return task
 
@@ -190,14 +193,94 @@ class TestCancellation:
         assert await probes.finish('waiting') == 'waiting'
         assert probes.log == ['enter running', 'enter waiting', 'leave waiting']
 
+    @pytest.mark.asyncio
+    async def test_a_run_granted_but_cancelled_before_it_resumes_hands_its_turn_on(self) -> None:
+        probes = _Probes(limit=lambda: 1)
+
+        async def holder() -> str:
+            probes.start('granted')
+            probes.start('third')
+            await _settle()
+            return 'holder'
+
+        # The holder runs in this test's own task, so its departure grants the
+        # next turn and the cancel below lands in the same step, before 'granted'
+        # has resumed to take it.
+        assert await probes.turns.run(holder, limit=probes.limit, label='holder') == 'holder'
+        await probes.cancel('granted')
+
+        await probes.wait_entered('third')
+        assert not probes.has_entered('granted')
+        await probes.finish('third')
+        assert probes.log == ['enter third', 'leave third']
+
+    @pytest.mark.asyncio
+    async def test_a_queued_run_cancelled_as_the_holder_departs_is_skipped_without_a_leak(
+        self,
+    ) -> None:
+        cancel_at_next_read: list[str] = []
+
+        def limit() -> int:
+            # Read by the departing holder just before it hands its turn on, so
+            # the cancelled run is still queued when the turn is handed out.
+            for label in cancel_at_next_read:
+                probes.tasks[label].cancel()
+            cancel_at_next_read.clear()
+            return 1
+
+        probes = _Probes(limit=limit)
+        probes.start('holder')
+        await probes.wait_entered('holder')
+        probes.start('cancelled')
+        probes.start('next')
+        await _settle()
+
+        cancel_at_next_read.append('cancelled')
+        await probes.finish('holder')
+        await probes.wait_entered('next')
+        with pytest.raises(asyncio.CancelledError):
+            await wait_responsive(probes.tasks['cancelled'], label='probe cancelled cancelled')
+        assert not probes.has_entered('cancelled')
+
+        probes.start('last')
+        await _settle()
+        assert not probes.has_entered('last'), 'the skipped run must not leak a second turn'
+        await probes.finish('next')
+        await probes.wait_entered('last')
+        await probes.finish('last')
+
+
+class TestWaitLog:
+    @pytest.mark.asyncio
+    async def test_a_waiting_probe_is_logged_by_label_with_the_queue_ahead_of_it(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger='orchestrator.main_probe_turns')
+        probes = _Probes(limit=lambda: 1)
+        probes.start('holder')
+        await probes.wait_entered('holder')
+        probes.start('task-7')
+        probes.start('task-9')
+        await _settle()
+
+        waits = [r.getMessage() for r in caplog.records if 'waits for a turn' in r.getMessage()]
+        assert waits == [
+            'main-health probe for task-7 waits for a turn: running=1 queued_ahead=0 limit=1',
+            'main-health probe for task-9 waits for a turn: running=1 queued_ahead=1 limit=1',
+        ]
+
+        for label in ('holder', 'task-7', 'task-9'):
+            await probes.finish(label)
+
 
 class TestOutcome:
     @pytest.mark.asyncio
     async def test_run_returns_the_probe_value_and_releases_its_turn(self) -> None:
         turns = MainProbeTurns()
-        assert await turns.run(_answer, limit=lambda: 1) == 42
+        assert await turns.run(_answer, limit=lambda: 1, label='answer') == 42
         assert await wait_responsive(
-            turns.run(_answer, limit=lambda: 1), label='the released turn admits the next probe',
+            turns.run(_answer, limit=lambda: 1, label='answer'),
+            label='the released turn admits the next probe',
         ) == 42
 
     @pytest.mark.asyncio
@@ -208,9 +291,10 @@ class TestOutcome:
             raise RuntimeError('main probe failed')
 
         with pytest.raises(RuntimeError, match='main probe failed'):
-            await turns.run(failing_probe, limit=lambda: 1)
+            await turns.run(failing_probe, limit=lambda: 1, label='failing')
         assert await wait_responsive(
-            turns.run(_answer, limit=lambda: 1), label='the released turn admits the next probe',
+            turns.run(_answer, limit=lambda: 1, label='answer'),
+            label='the released turn admits the next probe',
         ) == 42
 
 
@@ -225,8 +309,9 @@ class TestLimitInvariant:
             return 0
 
         with pytest.raises(ValueError, match=r'limit must be >= 1.*limit=0'):
-            await turns.run(probe, limit=lambda: 0)
+            await turns.run(probe, limit=lambda: 0, label='probe')
         assert entered == []
         assert await wait_responsive(
-            turns.run(_answer, limit=lambda: 1), label='the released turn admits the next probe',
+            turns.run(_answer, limit=lambda: 1, label='answer'),
+            label='the released turn admits the next probe',
         ) == 42

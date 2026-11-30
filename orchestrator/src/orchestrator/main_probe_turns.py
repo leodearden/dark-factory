@@ -43,8 +43,14 @@ class MainProbeTurns:
         self._holding: set[int] = set()
         self._seq = itertools.count()
 
-    async def run(self, probe: Callable[[], Awaitable[T]], *, limit: Callable[[], int]) -> T:
-        """Wait for a turn, then await ``probe()`` while holding it."""
+    async def run(
+        self, probe: Callable[[], Awaitable[T]], *, limit: Callable[[], int], label: str,
+    ) -> T:
+        """Wait for a turn, then await ``probe()`` while holding it.
+
+        *label* names the probe (the merge lane passes its task id) when it
+        has to wait.
+        """
         waiter = _Waiter(
             seq=next(self._seq),
             limit=limit,
@@ -56,8 +62,9 @@ class MainProbeTurns:
             self._dispatch(limit_value)
             if not waiter.turn.done():
                 logger.info(
-                    'main-health probe waits for a turn: running=%d limit=%d',
-                    len(self._holding), limit_value,
+                    'main-health probe for %s waits for a turn: running=%d '
+                    'queued_ahead=%d limit=%d',
+                    label, len(self._holding), len(self._queued) - 1, limit_value,
                 )
             await waiter.turn
             return await probe()

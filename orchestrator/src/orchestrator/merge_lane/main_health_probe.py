@@ -556,6 +556,7 @@ def spawn_main_health_probe(
                     origin_is_local=origin_is_local,
                 ),
                 limit=lambda: req.config.deferred_main_probe_max_concurrent,
+                label=req.task_id,
             ),
             name=task_name,
         )
