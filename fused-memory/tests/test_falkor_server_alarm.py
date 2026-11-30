@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -44,8 +43,10 @@ _RESTART_ANCHOR = ANCHOR_TASK_IDS[FalkorAlarmKind.RESTART]
 
 
 def _records(root: Path) -> list[dict]:
-    records = (json.loads(p.read_text()) for p in escalation_queue_dir(root).rglob('esc-*.json'))
-    return [r for r in records if r['agent_role'] == _ROLE and r['status'] == 'pending']
+    from escalation.queue import EscalationQueue
+
+    pending = EscalationQueue(escalation_queue_dir(root)).get_pending()
+    return [e.to_dict() for e in pending if e.agent_role == _ROLE]
 
 
 def _under(root: Path, anchor: str) -> list[dict]:
