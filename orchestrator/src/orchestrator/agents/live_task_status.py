@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, TypeVar
@@ -18,6 +18,7 @@ __all__ = [
     'LiveTaskFacts',
     'Lookup',
     'TaskStatusEntry',
+    'combine_task_facts',
     'parse_task_facts',
     'render_live_task_status',
 ]
@@ -85,6 +86,8 @@ class LiveTaskFacts:
     ambiguous: tuple[str, ...]
     omitted_tasks: int
     results_not_scanned: int
+    unread: tuple[str, ...] = ()
+    """Why the rest of a combined dispatch's fields could not be read; () for one reply's field."""
 
     def __post_init__(self) -> None:
         broken = _facts_defect(self)
@@ -99,6 +102,8 @@ def _facts_defect(facts: LiveTaskFacts) -> str | None:
         return f'omitted_tasks is not negative (got {facts.omitted_tasks})'
     if facts.results_not_scanned < 0:
         return f'results_not_scanned is not negative (got {facts.results_not_scanned})'
+    if not all(facts.unread):
+        return f'every unread reason is non-empty (got {facts.unread!r})'
     return None
 
 
@@ -244,6 +249,58 @@ def _whole_number(mapping: Mapping[str, Any], key: str) -> int:
     return value
 
 
+def combine_task_facts(
+    fields: Sequence[LiveTaskFacts | FactsUnavailable],
+) -> LiveTaskFacts | FactsUnavailable | None:
+    """One dispatch's reply fields as the one block its briefing prints; None when no reply carried one.
+
+    A ref several replies name appears once: structural if any bound it so,
+    and answered by whichever reply could check it. A mix of readable and
+    unreadable fields keeps what was read and names the rest in ``unread``.
+    """
+    available = [field for field in fields if isinstance(field, LiveTaskFacts)]
+    unread = tuple(dict.fromkeys(reason for field in fields for reason in _unread_reasons(field)))
+    if not available:
+        return FactsUnavailable('; '.join(unread)) if unread else None
+    tasks = _merged_entries(available)
+    return LiveTaskFacts(
+        read_at=min(field.read_at for field in available),
+        tasks=tasks,
+        ambiguous=_merged_ambiguous(available, tasks),
+        omitted_tasks=sum(field.omitted_tasks for field in available),
+        results_not_scanned=sum(field.results_not_scanned for field in available),
+        unread=unread,
+    )
+
+
+def _unread_reasons(field: LiveTaskFacts | FactsUnavailable) -> tuple[str, ...]:
+    return (field.reason,) if isinstance(field, FactsUnavailable) else field.unread
+
+
+def _merged_entries(fields: Sequence[LiveTaskFacts]) -> tuple[TaskStatusEntry, ...]:
+    """Each ref once, at its first position, structural entries ahead of mentioned ones."""
+    merged: dict[str, TaskStatusEntry] = {}
+    for field in fields:
+        for entry in field.tasks:
+            kept = merged.get(entry.ref)
+            merged[entry.ref] = entry if kept is None else _merged_entry(kept, entry)
+    return tuple(sorted(merged.values(), key=lambda entry: entry.binding is Binding.MENTIONED))
+
+
+def _merged_entry(kept: TaskStatusEntry, later: TaskStatusEntry) -> TaskStatusEntry:
+    unanswered = kept.lookup is Lookup.COULD_NOT_CHECK and later.lookup is not Lookup.COULD_NOT_CHECK
+    answered = later if unanswered else kept
+    structural = Binding.STRUCTURAL in (kept.binding, later.binding)
+    return replace(answered, binding=Binding.STRUCTURAL if structural else Binding.MENTIONED)
+
+
+def _merged_ambiguous(fields: Sequence[LiveTaskFacts], tasks: Sequence[TaskStatusEntry]) -> tuple[str, ...]:
+    """Every field's ambiguous numbers in order, once each, minus any merged task's id."""
+    bound = {entry.task_id for entry in tasks}
+    numbers = dict.fromkeys(number for field in fields for number in field.ambiguous)
+    return tuple(number for number in numbers if number not in bound)
+
+
 TITLE_LIMIT = 60
 """The most characters of a task's title the block shows, as fused-memory's renderer does."""
 
@@ -361,6 +418,8 @@ def _trailing_lines(facts: LiveTaskFacts) -> Iterator[str]:
         overflow.append(_counted(facts.results_not_scanned, 'result not scanned', 'results not scanned'))
     if overflow:
         yield f'- not shown: {"; ".join(overflow)}'
+    if facts.unread:
+        yield f'- could not be read for part of the recalled memory: {"; ".join(facts.unread)}'
 
 
 def _counted(n: int, singular: str, plural: str) -> str:
