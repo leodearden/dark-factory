@@ -407,9 +407,10 @@ def _conflicting_branch_content(
 
     *line* defaults to 5 — a line in the middle of the 20-line seed.  git's
     three-line diff context window makes edits near a file boundary conflict
-    with edits nominally several lines away (the gotcha :func:`_setup_repo`
-    documents), so a boundary default would hand callers accidental conflicts
-    between items this helper never named.
+    with edits nominally several lines away (the gotcha
+    ``_merge_deep_scene.py::DEEP_SCENE_SEED`` documents), so a boundary default
+    would hand callers accidental conflicts between items this helper never
+    named.
     """
     return {
         tid: ('shared.txt', _shared_txt_with(line, f'from-{tid}'))
@@ -4540,7 +4541,7 @@ Line 5 of 20 rather than line 1 or line 20: git's three-line diff context
 window makes edits near a file boundary conflict with edits that are nominally
 several lines away, and a conflict this file did not intend is exactly what
 would turn a "no skip-ahead" claim into an accident.  (The 20-line seed and the
-reason for it are documented on :func:`_setup_repo`.)
+reason for it are documented on ``_merge_deep_scene.py::DEEP_SCENE_SEED``.)
 """
 
 
