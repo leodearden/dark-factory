@@ -16,6 +16,7 @@ from shared.task_text_fingerprint import task_text_fingerprint
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import BlastRadiusResult, files_to_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -28,6 +29,7 @@ class _Fixture:
     update_task: AsyncMock
     invocation_count: list[int]
     event_emit: MagicMock
+    set_task_status: AsyncMock
     # Opt-in merge-faithful backend (task 3579); None unless the test passed one.
     metadata_backend: FakeMetadataBackend | None = None
 
@@ -40,6 +42,10 @@ def _make_result(
     turns: int = 5,
     duration_ms: int = 1000,
     subtype: str | None = None,
+    api_error_status: int | None = None,
+    timed_out: bool = False,
+    transcript_turns: int | None = None,
+    output_tokens: int | None = None,
 ) -> AgentResult:
     return AgentResult(
         success=success,
@@ -52,8 +58,11 @@ def _make_result(
         subtype=subtype if subtype is not None else ('success' if success else 'error'),
         stderr='',
         account_name='test',
-        timed_out=False,
+        timed_out=timed_out,
         schema_salvaged=False,
+        api_error_status=api_error_status,
+        transcript_turns=transcript_turns,
+        output_tokens=output_tokens,
     )
 
 
@@ -164,6 +173,7 @@ def _make(
         update_task=update_task,
         invocation_count=invocation_count,
         event_emit=event_emit,
+        set_task_status=scheduler.set_task_status,
         metadata_backend=metadata_backend,
     )
 
@@ -381,6 +391,80 @@ async def test_simple_task_generic_failure_does_not_stamp(tmp_path: Path):
 
     assert outcome is None
     assert not _saturation_stamp_calls(f.update_task)
+
+
+_SERVER_ERROR_RESULTS = [
+    pytest.param(
+        _make_result(success=False, output='API Error: 529', subtype='', turns=0,
+                     cost_usd=0.0, api_error_status=529),
+        id='fast_529',
+    ),
+    pytest.param(
+        _make_result(success=False, output='', subtype='error_empty_output', turns=0,
+                     cost_usd=0.0, api_error_status=529, timed_out=True,
+                     transcript_turns=0),
+        id='flushed_529_kill',
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result', _SERVER_ERROR_RESULTS)
+async def test_simple_task_server_error_requeues(tmp_path: Path, result: AgentResult):
+    """A provider 5xx re-pends the row onto the transient lane instead of
+    falling through to the architect in the same dispatch, straight back into
+    the outage (plans/server-side-api-error-handling-prd.md decision 9)."""
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        invoke_outcome=result,
+    )
+
+    outcome = await f.wf._run_simple_task()
+
+    assert outcome is WorkflowOutcome.REQUEUED
+    assert f.invocation_count == [1]
+    f.set_task_status.assert_awaited_once_with(f.wf.task_id, 'pending')
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.api_error_status == 529
+    assert report.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR
+    assert 'agent API error: HTTP 529' in report.reason
+    assert not _saturation_stamp_calls(f.update_task)
+
+
+@pytest.mark.asyncio
+async def test_simple_task_max_turns_with_incidental_5xx_still_saturates(tmp_path: Path):
+    """The turn ceiling outranks a 5xx that rode along: the run did real work,
+    so the simple label is retired and the 5xx buys no requeue."""
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        invoke_outcome=_make_result(
+            success=False, subtype='error_max_turns', output='', turns=30,
+            output_tokens=900, api_error_status=503,
+        ),
+    )
+
+    outcome = await f.wf._run_simple_task()
+
+    assert outcome is None
+    assert _saturation_stamp_calls(f.update_task)
+    f.set_task_status.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_simple_task_client_error_falls_through(tmp_path: Path):
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        invoke_outcome=_make_result(
+            success=False, output='API Error: 429', subtype='', turns=0,
+            cost_usd=0.0, api_error_status=429,
+        ),
+    )
+
+    outcome = await f.wf._run_simple_task()
+
+    assert outcome is None
+    f.set_task_status.assert_not_awaited()
 
 
 @pytest.mark.asyncio
