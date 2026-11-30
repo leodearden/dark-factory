@@ -125,6 +125,17 @@ _ESC_183_3_PRECEDENT = (
 )
 
 
+# Verbatim from reify Mem0 334cb1c4, the clause after its ';': a true filing claim on #2228.
+_REIFY_334CB1C4_CLAUSE = 'the task it described had already been filed as #2228 by another session'
+
+
+# Verbatim from dark_factory Mem0 059e1429: a true applied_work claim on task 1973.
+_DARK_FACTORY_059E1429_CLAUSE = (
+    "Escalation/brief prose describing U2 as 'deferred/absent' was stale relative to "
+    "task 1973's landed work"
+)
+
+
 def _extract(text: str, default_project_id: str = 'reify') -> list[CompletionClaim]:
     return extract_completion_claims(
         text,
@@ -939,10 +950,53 @@ class TestReportedDescriptionsAreNotClaims:
                 'Memory M describes task 5422 as landed: that is wrong', 'reify',
                 id='scope-ends-at-colon',
             ),
+            pytest.param('Memory M describes task 5422 as filed', 'reify', id='filing-family'),
+            pytest.param(
+                'Memory M describes task 5422 as already landed', 'reify',
+                id='filler-before-the-marker',
+            ),
         ],
     )
     def test_a_describe_as_complement_is_not_a_claim(self, text, project):
         assert _triples(text, project) == []
+
+    @pytest.mark.parametrize(
+        ('text', 'project', 'claim'),
+        [
+            pytest.param(
+                _REIFY_334CB1C4_CLAUSE, 'reify', ('filing_dispatch', 'task', '2228'),
+                id='filed-as-a-ref',
+            ),
+            pytest.param(
+                _DARK_FACTORY_059E1429_CLAUSE, 'dark_factory', ('applied_work', 'task', '1973'),
+                id='quoted-state-complement',
+            ),
+            pytest.param(
+                'Memory M describes how task 5422 merged as planned', 'reify',
+                ('applied_work', 'task', '5422'), id='merged-as-planned',
+            ),
+            pytest.param(
+                'The fix described in the PRD was merged as commit abc1234f', 'reify',
+                ('applied_work', 'commit', 'abc1234f'), id='merged-as-a-commit',
+            ),
+            pytest.param(
+                'The migration described in the PRD shipped as task 5422', 'reify',
+                ('applied_work', 'task', '5422'), id='shipped-as-a-ref',
+            ),
+            pytest.param(
+                'The design described in task 5422 has landed as expected', 'reify',
+                ('applied_work', 'task', '5422'), id='landed-as-expected',
+            ),
+            pytest.param(
+                'The runbook describes task 5422 which merged as the fix', 'reify',
+                ('applied_work', 'task', '5422'), id='relative-clause-in-scope',
+            ),
+        ],
+    )
+    def test_an_as_without_a_completion_marker_does_not_blank_the_scope(
+        self, text, project, claim,
+    ):
+        assert _triples(text, project) == [claim]
 
     def test_a_describe_scope_ends_at_a_barrier(self):
         assert _triples('Memory M describes task 5421 as landed, and task 5422 merged') == [
@@ -974,7 +1028,3 @@ class TestReportedDescriptionsAreNotClaims:
     )
     def test_a_reporting_verb_no_specimen_evidences_still_claims(self, text):
         assert _triples(text) == [('applied_work', 'task', '5422')]
-
-    def test_a_relative_clause_inside_a_describe_as_scope_is_an_accepted_residual(self):
-        # The writer's own relative clause is lost: the scope's 'as' gate reads the whole scope.
-        assert _triples('The runbook describes task 5422 which merged as the fix') == []
