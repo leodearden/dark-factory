@@ -110,6 +110,8 @@ def _facts_defect(facts: LiveTaskFacts) -> str | None:
 @dataclass(frozen=True)
 class FactsUnavailable:
     reason: str
+    malformed: bool = False
+    """True when a reply's own field broke the C3 shape, rather than the server reporting it could not read."""
 
     def __post_init__(self) -> None:
         if not self.reason:
@@ -126,7 +128,7 @@ def parse_task_facts(value: object) -> LiveTaskFacts | FactsUnavailable:
     try:
         return _parse(value)
     except (ValueError, TypeError, KeyError) as exc:
-        return FactsUnavailable(f"the memory reply's task_facts field is malformed: {exc}")
+        return FactsUnavailable(f"the memory reply's task_facts field is malformed: {exc}", malformed=True)
 
 
 def _parse(value: object) -> LiveTaskFacts | FactsUnavailable:
