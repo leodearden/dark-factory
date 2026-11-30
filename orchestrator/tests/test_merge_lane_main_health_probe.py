@@ -31,7 +31,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _main_probe_doubles import MainProbeHarness
-from _orch_helpers import make_placeholder_future
+from _orch_helpers import make_placeholder_future, wait_responsive
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -378,8 +378,7 @@ class _GatedMain:
         return git_ops
 
     async def wait_entered(self, task_id: str) -> None:
-        async with asyncio.timeout(5):
-            await self.entered[task_id].wait()
+        await wait_responsive(self.entered[task_id].wait(), label=f'probe {task_id} entered')
 
     def spawn(
         self, handles: MainHealthProbeHandles, config: OrchestratorConfig, task_id: str,
@@ -408,8 +407,7 @@ class TestDeferredProbesTakeTurns:
             main.release['1'].set()
             await main.wait_entered('2')
             main.release['2'].set()
-            async with asyncio.timeout(5):
-                await asyncio.gather(*in_flight)
+            await wait_responsive(asyncio.gather(*in_flight), label='the deferred probes finished')
             return main.log
 
         assert asyncio.run(scenario()) == ['enter 1', 'leave 1', 'enter 2', 'leave 2']
@@ -430,8 +428,7 @@ class TestDeferredProbesTakeTurns:
 
             main.release['1'].set()
             main.release['2'].set()
-            async with asyncio.timeout(5):
-                await asyncio.gather(*in_flight)
+            await wait_responsive(asyncio.gather(*in_flight), label='the deferred probes finished')
 
         asyncio.run(scenario())
         assert handles.background_tasks == set()
@@ -456,8 +453,7 @@ class TestDeferredProbesTakeTurns:
             assert not any(task.done() for task in in_flight)
 
             main.release['1'].set()
-            async with asyncio.timeout(5):
-                await asyncio.gather(*in_flight)
+            await wait_responsive(asyncio.gather(*in_flight), label='the deferred probes finished')
 
         asyncio.run(scenario())
 

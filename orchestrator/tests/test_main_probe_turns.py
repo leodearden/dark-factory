@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import Callable
 
 import pytest
+from _orch_helpers import wait_responsive
 
 from orchestrator.main_probe_turns import MainProbeTurns
 
@@ -52,19 +53,16 @@ class _Probes:
         return self.entered[label].is_set()
 
     async def wait_entered(self, label: str) -> None:
-        async with asyncio.timeout(5):
-            await self.entered[label].wait()
+        await wait_responsive(self.entered[label].wait(), label=f'probe {label} entered')
 
     async def finish(self, label: str) -> str:
         self.release[label].set()
-        async with asyncio.timeout(5):
-            return await self.tasks[label]
+        return await wait_responsive(self.tasks[label], label=f'probe {label} finished')
 
     async def cancel(self, label: str) -> None:
         self.tasks[label].cancel()
         with pytest.raises(asyncio.CancelledError):
-            async with asyncio.timeout(5):
-                await self.tasks[label]
+            await wait_responsive(self.tasks[label], label=f'probe {label} cancelled')
 
 
 async def _answer() -> int:
@@ -198,8 +196,9 @@ class TestOutcome:
     async def test_run_returns_the_probe_value_and_releases_its_turn(self) -> None:
         turns = MainProbeTurns()
         assert await turns.run(_answer, limit=lambda: 1) == 42
-        async with asyncio.timeout(5):
-            assert await turns.run(_answer, limit=lambda: 1) == 42
+        assert await wait_responsive(
+            turns.run(_answer, limit=lambda: 1), label='the released turn admits the next probe',
+        ) == 42
 
     @pytest.mark.asyncio
     async def test_run_reraises_the_probe_error_and_releases_its_turn(self) -> None:
@@ -210,8 +209,9 @@ class TestOutcome:
 
         with pytest.raises(RuntimeError, match='main probe failed'):
             await turns.run(failing_probe, limit=lambda: 1)
-        async with asyncio.timeout(5):
-            assert await turns.run(_answer, limit=lambda: 1) == 42
+        assert await wait_responsive(
+            turns.run(_answer, limit=lambda: 1), label='the released turn admits the next probe',
+        ) == 42
 
 
 class TestLimitInvariant:
@@ -227,5 +227,6 @@ class TestLimitInvariant:
         with pytest.raises(ValueError, match=r'limit must be >= 1.*limit=0'):
             await turns.run(probe, limit=lambda: 0)
         assert entered == []
-        async with asyncio.timeout(5):
-            assert await turns.run(_answer, limit=lambda: 1) == 42
+        assert await wait_responsive(
+            turns.run(_answer, limit=lambda: 1), label='the released turn admits the next probe',
+        ) == 42
