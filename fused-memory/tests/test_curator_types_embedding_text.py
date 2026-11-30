@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+
+import pytest
+from _curator_helpers import capture_embedding_cuts, embedding_cuts
+
 from fused_memory.middleware.curator_types import (
     EMBEDDING_INPUT_MAX_BYTES,
     clip_for_embedding,
@@ -68,3 +73,49 @@ class TestClipForEmbedding:
         once = clip_for_embedding('€' * _OVER_THE_BOUND)
 
         assert clip_for_embedding(once) == once
+
+
+@pytest.fixture
+def cut_facts(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    """*caplog*, capturing the embedding-input cut facts."""
+    capture_embedding_cuts(caplog)
+    return caplog
+
+
+class TestClipForEmbeddingCutFact:
+    """Every cut input leaves one structured census fact; an uncut one leaves none."""
+
+    def test_a_cut_names_its_subject_and_both_byte_counts(self, cut_facts):
+        text = clip_for_embedding('x' * _OVER_THE_BOUND, subject='42')
+
+        [record] = embedding_cuts(cut_facts)
+        assert record.levelno == logging.INFO
+        assert record.__dict__['subject'] == '42'
+        assert record.__dict__['bytes_before'] == _OVER_THE_BOUND
+        assert record.__dict__['bytes_kept'] == EMBEDDING_INPUT_MAX_BYTES
+        assert text == 'x' * EMBEDDING_INPUT_MAX_BYTES
+
+    def test_a_multibyte_cut_counts_bytes_not_characters(self, cut_facts):
+        clip_for_embedding('€' * _OVER_THE_BOUND)
+
+        [record] = embedding_cuts(cut_facts)
+        assert record.__dict__['bytes_before'] == 180_000
+        assert record.__dict__['bytes_kept'] == 7_998
+        assert record.__dict__['subject'] is None
+
+    def test_an_uncut_input_leaves_no_cut_fact(self, cut_facts):
+        for text in ('Fix the bug', 'x' * EMBEDDING_INPUT_MAX_BYTES, 'a\ud800b'):
+            clip_for_embedding(text, subject='42')
+
+        assert embedding_cuts(cut_facts) == []
+
+    def test_embedding_text_forwards_its_subject_to_the_cut_fact(self, cut_facts):
+        embedding_text('T', 'x' * _OVER_THE_BOUND, [], subject='7')
+
+        [record] = embedding_cuts(cut_facts)
+        assert record.__dict__['subject'] == '7'
+
+    def test_an_uncut_embedding_text_leaves_no_cut_fact(self, cut_facts):
+        embedding_text('T', 'D', ['a.py'], subject='7')
+
+        assert embedding_cuts(cut_facts) == []

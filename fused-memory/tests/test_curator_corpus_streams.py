@@ -18,8 +18,9 @@ import json
 import logging
 import subprocess
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -28,7 +29,15 @@ import httpx
 import openai
 import pytest
 import pytest_asyncio
-from _curator_helpers import agent_result, invoke_by_role, make_config, must_not_invoke, tripwire
+from _curator_helpers import (
+    agent_result,
+    capture_embedding_cuts,
+    embedding_cut_subjects,
+    invoke_by_role,
+    make_config,
+    must_not_invoke,
+    tripwire,
+)
 from qdrant_client import AsyncQdrantClient
 from shared.cli_invoke import AgentResult
 from shared.task_statuses import ACTIVE
@@ -36,7 +45,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import DEDUPE_SKIPPED_KEY, DeferReason
 from fused_memory.middleware.curator_types import (
     EMBEDDING_INPUT_MAX_BYTES,
     CandidateTask,
@@ -875,6 +884,60 @@ async def test_an_over_long_task_is_recorded_and_found_by_an_over_long_query(tmp
 
 
 @pytest.mark.asyncio
+async def test_an_over_long_recorded_task_names_its_task_id_in_the_cut_fact(tmp_path, caplog):
+    capture_embedding_cuts(caplog)
+    async with _open_stack(
+        tmp_path / 'project', SqliteTaskBackend, embedder=_windowed_embedder(),
+    ) as stack:
+        await stack.curator.record_task(
+            '1', CandidateTask(title='T', description=_OVER_THE_WINDOW), 'p',
+        )
+
+    assert embedding_cut_subjects(caplog) == ['1']
+
+
+@pytest.mark.asyncio
+async def test_an_over_long_candidate_names_its_payload_hash_in_the_cut_fact(tmp_path, caplog):
+    capture_embedding_cuts(caplog)
+    candidate = CandidateTask(title='T', description=_OVER_THE_WINDOW)
+    async with _open_stack(
+        tmp_path / 'project', SqliteTaskBackend, embedder=_windowed_embedder(),
+    ) as stack:
+        await stack.prepare(candidate)
+
+    assert embedding_cut_subjects(caplog) == [candidate.payload_hash()]
+
+
+_LONE_SURROGATE_TITLE = 'a\ud800b'
+
+
+@pytest.mark.asyncio
+async def test_a_fileless_candidate_holding_a_lone_surrogate_is_embedded(tmp_path):
+    embedder = _windowed_embedder()
+    async with _open_stack(tmp_path / 'project', SqliteTaskBackend, embedder=embedder) as stack:
+        prepared = await stack.prepare(CandidateTask(title=_LONE_SURROGATE_TITLE))
+
+    assert _unavailable(prepared) == ()
+    assert embedder.inputs == ['ab']
+
+
+@pytest.mark.asyncio
+async def test_an_over_long_candidate_holding_a_lone_surrogate_is_cut_without_a_subject(
+    tmp_path, caplog,
+):
+    capture_embedding_cuts(caplog)
+    async with _open_stack(
+        tmp_path / 'project', SqliteTaskBackend, embedder=_windowed_embedder(),
+    ) as stack:
+        prepared = await stack.prepare(
+            CandidateTask(title=_LONE_SURROGATE_TITLE, description=_OVER_THE_WINDOW),
+        )
+
+    assert _unavailable(prepared) == ()
+    assert embedding_cut_subjects(caplog) == [None]
+
+
+@pytest.mark.asyncio
 async def test_a_refused_embedding_is_curated_over_the_remaining_streams_not_deferred(
     tmp_path, caplog,
 ):
@@ -901,6 +964,90 @@ async def test_a_refused_embedding_is_curated_over_the_remaining_streams_not_def
         and 'embedding' in r.getMessage() and 'refused' in r.getMessage()
         for r in caplog.records
     )
+
+
+def _creating_over_a_refusing_embedder(tmp_path: Path) -> AbstractAsyncContextManager[CorpusStack]:
+    """A stack whose embedder refuses every input and whose single spec answers 'create'."""
+    invoke = invoke_by_role(
+        single=_creating_and_recording([]),
+        batch=tripwire('one candidate must take the single spec'),
+    )
+    return _open_stack(
+        tmp_path / 'project', SqliteTaskBackend, invoke=invoke,
+        embedder=_FailingEmbedder(_embedder_refusal()),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_whose_only_stream_refused_reports_every_stream_refused(tmp_path):
+    async with _creating_over_a_refusing_embedder(tmp_path) as stack:
+        prepared = await stack.prepare(CandidateTask(title='t'))
+        [decision] = await stack.curator.curate_prepared([prepared], 'p', stack.root)
+
+    assert prepared.withheld is not None
+    assert prepared.withheld.every_stream_refused is True
+    assert decision.action == 'create'
+    assert decision.every_stream_refused is True
+    assert decision.unavailable_streams == ('embedding',)
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_whose_module_stream_answered_does_not_report_every_stream_refused(
+    tmp_path,
+):
+    async with _creating_over_a_refusing_embedder(tmp_path) as stack:
+        await stack.seed_module_task()
+
+        prepared = await stack.prepare(CandidateTask(title='t', files_to_modify=[_CANDIDATE_FILE]))
+        [decision] = await stack.curator.curate_prepared([prepared], 'p', stack.root)
+
+    assert _unavailable(prepared) == ('embedding',)
+    assert prepared.withheld is not None
+    assert prepared.withheld.every_stream_refused is False
+    assert decision.every_stream_refused is False
+
+
+async def _submitted_and_created(
+    stack: CorpusStack, interceptor: TaskInterceptor, **submission: Any,
+) -> dict[str, Any]:
+    """Submit through *interceptor*, wait for the ticket to resolve CREATED, and return the stored task."""
+    submitted = await interceptor.submit_task(stack.root, **submission)
+    answer = await interceptor.resolve_ticket(submitted['ticket'], stack.root, timeout_seconds=None)
+    assert answer['status'] == TicketStatus.CREATED
+    return await stack.backend.get_task(str(answer['task_id']), stack.root)
+
+
+@pytest.mark.asyncio
+async def test_a_fileless_submission_whose_embedding_is_refused_is_created_marked_dedupe_skipped(
+    tmp_path,
+):
+    async with (
+        _creating_over_a_refusing_embedder(tmp_path) as stack,
+        _interceptor_over(stack, tmp_path) as (interceptor, _store),
+    ):
+        created = await _submitted_and_created(
+            stack, interceptor, title='Sweep transcript secrets', description='d',
+        )
+
+    marker = created['metadata'][DEDUPE_SKIPPED_KEY]
+    assert marker['reason'] == 'corpus-refused: embedding'
+    assert datetime.fromisoformat(marker['at']).utcoffset() == timedelta(0)
+
+
+@pytest.mark.asyncio
+async def test_a_submission_whose_module_stream_answered_is_created_unmarked_when_its_embedding_is_refused(
+    tmp_path,
+):
+    async with (
+        _creating_over_a_refusing_embedder(tmp_path) as stack,
+        _interceptor_over(stack, tmp_path) as (interceptor, _store),
+    ):
+        await stack.seed_module_task()
+        created = await _submitted_and_created(
+            stack, interceptor, title='Fix the slate runner', metadata={'files': [_CANDIDATE_FILE]},
+        )
+
+    assert DEDUPE_SKIPPED_KEY not in created['metadata']
 
 
 @pytest.mark.asyncio

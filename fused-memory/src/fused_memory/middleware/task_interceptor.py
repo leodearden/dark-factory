@@ -583,6 +583,10 @@ _CREATE_FALLTHROUGH_LABELS: dict[str, str] = {
     'route_deterministic': 'route_deterministic',
 }
 
+# The dedupe_skipped label of a create judged over a pool no corpus stream read
+# because every attempted stream refused the candidate's input.
+_CORPUS_REFUSED_LABEL = 'corpus-refused'
+
 
 class CuratorUnavailableCause(StrEnum):
     DISABLED = 'disabled'
@@ -632,17 +636,22 @@ def _create_reason(
 def _dedupe_skipped_reason(
     decision: CuratorDecision | None, *, curator_unavailable: CuratorUnavailable | None,
 ) -> str | None:
-    """The ``dedupe_skipped`` marker reason for a create no curator verdict judged, else None.
+    """The ``dedupe_skipped`` marker reason for a create no usable verdict judged, or one judged over a pool no corpus stream read, else None.
 
     Marked: a create no :meth:`CuratorDecision.is_usable_create_verdict`
     stands behind, and one whose curator produced no decision or could not be
-    had (construction failed, interceptor closed). Not marked: a curator
-    disabled by config.
+    had (construction failed, interceptor closed). Also marked: a create judged
+    over a pool that no corpus stream read because every attempted stream
+    refused the candidate's input; it is absent from the corpus for the same
+    refusal, and the marker is the key of the re-dedupe sweep task 6322 is to
+    add. Not marked: a curator disabled by config.
     """
     if curator_unavailable is not None and curator_unavailable.cause is CuratorUnavailableCause.DISABLED:
         return None
     if decision is None or not decision.is_usable_create_verdict():
         return ': '.join(_create_labels(decision, curator_unavailable=curator_unavailable))
+    if decision.every_stream_refused:
+        return ': '.join([_CORPUS_REFUSED_LABEL, ', '.join(decision.unavailable_streams)])
     return None
 
 
@@ -5192,8 +5201,9 @@ class TaskInterceptor:
         ``followup_held`` from it, and it persists in the ticket's ``result_json``.
 
         The one dispatch chokepoint, reached from the worker's batch path,
-        :meth:`_process_add_tickets_batch_prepared`. A create that no curator
-        verdict judged is stamped ``metadata.dedupe_skipped`` here
+        :meth:`_process_add_tickets_batch_prepared`. A create that no usable
+        curator verdict judged, or one judged over a pool no corpus stream read,
+        is stamped ``metadata.dedupe_skipped`` here
         (:func:`_dedupe_skipped_reason`), and a healthy curated create its
         complexity hint
         (``curator_complexity_hint.py::with_complexity_hint``).

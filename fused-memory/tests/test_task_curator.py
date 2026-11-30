@@ -525,6 +525,10 @@ class TestPoolWithheld:
         for source in POOL_SOURCES:
             assert source in str(excinfo.value)
 
+    def test_every_stream_refused_without_a_failed_stream_is_refused(self):
+        with pytest.raises(ValueError, match='every_stream_refused'):
+            PoolWithheld(every_stream_refused=True)
+
 
 class TestFailedStreamCensusOnDecisions:
     """The failed corpus streams travel from the bundle onto the decision's log fields."""
@@ -557,6 +561,29 @@ class TestFailedStreamCensusOnDecisions:
         assert bundle.withheld is not None
         assert bundle.withheld.unavailable_streams == ()
         assert bundle.withheld.render() is None
+
+    def test_a_decision_refuses_every_stream_refused_without_a_failed_stream(self):
+        with pytest.raises(ValueError, match='every_stream_refused'):
+            CuratorDecision(action='create', degraded=False, every_stream_refused=True)
+
+    def test_a_decision_logs_that_every_stream_refused(self):
+        decision = CuratorDecision(
+            action='create', degraded=False, unavailable_streams=('embedding',),
+            every_stream_refused=True,
+        )
+        assert decision.to_log_fields()['every_stream_refused'] is True
+
+    def test_a_default_decision_logs_that_not_every_stream_refused(self):
+        assert CuratorDecision(action='create', degraded=False).to_log_fields()[
+            'every_stream_refused'
+        ] is False
+
+    def test_a_corpus_failed_bundle_does_not_report_every_stream_refused(self):
+        bundle = PreparedCandidate.corpus_failed(
+            CandidateTask(title='t'), 'boom', unavailable_streams=('embedding',),
+        )
+        assert bundle.withheld is not None
+        assert bundle.withheld.every_stream_refused is False
 
 
 class TestCandidateHash:
