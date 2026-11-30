@@ -4,12 +4,14 @@ Each sweep run becomes one M1 metric series (``shared.memory_eval_metrics``)
 under ``<root>/link-heal/``. ``summary.json`` beside the series is rebuilt from
 the series stamped in the last seven days, never from the ledger, so it cannot
 disagree with what it summarises. The summary's contract with gate θ is
-:data:`THETA_SUMMARY_KEYS` (θ requires ``runs_7d``, ``would_escape_7d`` and
-``adjudication_failure_rate_7d``), and no summary that lacks one, or holds a
-non-number under one, is returned. The summary counts the series and the UTC
-days they were stamped on, gives each per-run metric's 7-day sum under its id
-with the ``_7d`` suffix, and gives the failure rate as the failed sum over the
-asked sum, 0.0 when nothing was asked. It also carries ``expires_at``,
+:data:`THETA_SUMMARY_KEYS` (the bounds θ puts on them are task 6191's
+``before_done.args``), and no summary that lacks one, or holds a non-number
+under one, is returned. The summary counts the series and the UTC days they
+were stamped on, gives each per-run metric's 7-day sum under its id with the
+``_7d`` suffix, and gives the failure rate as the failed sum over the asked sum,
+0.0 when nothing was asked. Its non-backlog escape count is the would-escape
+sum less the backlog anchor's, so a series that predates the backlog count
+counts every would-escape as non-backlog. It also carries ``expires_at``,
 :data:`SUMMARY_TTL` after its window ends, and
 ``scripts/check_write_triage_readiness_gate.py`` fails closed on a report past
 its ``expires_at``, so a summary no later run replaced (a refused or crashed
@@ -58,6 +60,7 @@ from shared.memory_eval_metrics import (
 )
 from shared.safe_io import atomic_write_text
 
+from fused_memory.maintenance.link_heal_executor import BACKLOG_ANCHOR
 from fused_memory.maintenance.link_heal_report import SweepRunView
 
 logger = logging.getLogger(__name__)
@@ -73,8 +76,9 @@ SUMMARY_TTL = timedelta(hours=28)
 SUMMARY_SUFFIX = '_7d'
 #: plans/write-triage-link-healing-prd.capability-manifest.md, "Summary key contract (ε → θ)".
 THETA_SUMMARY_KEYS: tuple[str, ...] = (
-    'runs_7d', 'writing_runs_7d', 'would_escape_7d', 'adjudication_failure_rate_7d',
-    'actions_planned_7d', 'skipped_cap_7d',
+    'runs_7d', 'run_days_7d', 'writing_runs_7d', 'would_escape_7d',
+    'would_escape_non_backlog_7d', 'adjudication_failure_rate_7d', 'actions_planned_7d',
+    'skipped_cap_7d',
 )
 
 
@@ -91,11 +95,14 @@ class _RunMetric:
 
 
 _FAILED, _ASKED = 'adjudication_failed', 'adjudications_asked'
+_ESCAPES, _BACKLOG_ESCAPES = 'would_escape', 'would_escape_backlog'
 
 _RUN_METRICS: tuple[_RunMetric, ...] = (
     _RunMetric('writing_runs', lambda view: int(view.apply is not None)),
+    _RunMetric(_ESCAPES, lambda view: sum(len(run.counts.would_escape) for run in view.runs)),
     _RunMetric(
-        'would_escape', lambda view: sum(len(run.counts.would_escape) for run in view.runs),
+        _BACKLOG_ESCAPES,
+        lambda view: sum(run.counts.would_escape.count(BACKLOG_ANCHOR) for run in view.runs),
     ),
     _RunMetric('actions_planned', lambda view: view.plan.counts.planned),
     _RunMetric('skipped_cap', lambda view: sum(run.counts.skipped_cap for run in view.runs)),
@@ -186,6 +193,7 @@ def summarize_series(root: Path, *, now: datetime) -> dict[str, Any]:
         f'run_days{SUMMARY_SUFFIX}': len({stamp_datetime(run.run_stamp).date() for run in series}),
         **{f'{metric_id}{SUMMARY_SUFFIX}': total for metric_id, total in sums.items()},
         f'adjudication_failure_rate{SUMMARY_SUFFIX}': sums[_FAILED] / asked if asked else 0.0,
+        f'would_escape_non_backlog{SUMMARY_SUFFIX}': sums[_ESCAPES] - sums[_BACKLOG_ESCAPES],
     }
     check_summary_contract(summary)
     return summary

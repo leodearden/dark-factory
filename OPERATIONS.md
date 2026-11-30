@@ -5575,12 +5575,17 @@ check.
     `summary.json` beside it. Every metric is a reported scalar, so the limits
     artifact never alarms; it is there because the dashboard reads a
     memory-eval directory with runs and no limits as a failed evaluator. The
-    summary holds six top-level numbers over the runs stamped in the last 7
-    days: `runs_7d`, `writing_runs_7d`, `would_escape_7d`,
-    `adjudication_failure_rate_7d`, `actions_planned_7d` and `skipped_cap_7d`,
-    plus `run_days_7d`, `adjudications_asked_7d`, `adjudication_failed_7d` and
-    `adjudication_capped_7d`. Gate θ (task 6191) reads `runs_7d`,
-    `would_escape_7d` and `adjudication_failure_rate_7d`. Every sweep run counts,
+    summary holds eight contract numbers over the runs stamped in the last 7
+    days: `runs_7d`, `run_days_7d`, `writing_runs_7d`, `would_escape_7d`,
+    `would_escape_non_backlog_7d`, `adjudication_failure_rate_7d`,
+    `actions_planned_7d` and `skipped_cap_7d`, plus `would_escape_backlog_7d`,
+    `adjudications_asked_7d`, `adjudication_failed_7d` and
+    `adjudication_capped_7d`. Gate θ (task 6191) reads `run_days_7d`,
+    `would_escape_non_backlog_7d` and `adjudication_failure_rate_7d`.
+    `would_escape_non_backlog_7d` is `would_escape_7d` less the count of the
+    backlog anchor (`link-heal-backlog`), so a series written before task 10218
+    counts all its would-escapes as non-backlog until it leaves the 7-day
+    window. Every sweep run counts,
     `--dry-run` and `--since` runs included, so a burst of hand runs raises
     `runs_7d`; `run_days_7d`, the distinct UTC days with a run, does not.
     `skipped_cap_7d` stays 0 while writes are off. The rate is 0.0 when nothing

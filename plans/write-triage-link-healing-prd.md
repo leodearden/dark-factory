@@ -434,6 +434,7 @@ No waivers.
 **Threshold home and re-bases.** The filing-time values are above, and each value's home is its gate task's `before_done.args` (D9). Re-bases are appended here as dated lines.
 
 - 2026-11-13: task 7159 built ε's nightly sweep (`link_heal.py sweep`, windowed on child `created_at`, staging only `link_heal.sweep_actions`), the timer files (`scripts/fused-memory-link-heal.{sh,service,timer}`, `scripts/install-link-heal-timer.sh`), the 02:15 ladder row and the soak-calibration gate (`link_heal.py calibrate`; writes need `link_heal.writes` plus a passing calibration of the exact model and prompt, and at write time each sweep heal is written only when the adjudicator behind its verdict has one). Task 6188 keeps only ε's `summary.json`/`_7d` metrics residue.
+- 2026-11-22: θ's summary bounds re-based (Leo, L2 brief item 659, esc-review-20261122T040709-3, option A; task 10218). The would-escape bound now reads `would_escape_non_backlog_7d <= 0`: the backlog anchor (`link-heal-backlog`) is dropped from θ's criterion while `link_heal.writes` is off, because nothing drains the pending sweep heals and it fires every night; misfile-share stays judged at <= 0. `runs_7d >= 6` moves to `run_days_7d >= 6`, the distinct UTC days with a run, which hand `--dry-run` sweeps cannot inflate. `would_escape_7d` and `runs_7d` stay reported.
 
 ## 10. Open questions (tactical)
 
