@@ -201,6 +201,9 @@ class TestFollowupBundlingPrompt:
     def test_a_bundle_refusal_is_named_as_correctable(self):
         assert f'`{FOLLOWUP_ITEMS_REFUSED_ERROR}`' in _FOLLOWUP_FILING_INSTRUCTIONS
 
+    def test_the_template_stamps_the_filers_project(self):
+        assert '"filed_from_project":' in _FOLLOWUP_FILING_INSTRUCTIONS
+
     def test_steward_and_deep_reviewer_keep_their_templates(self):
         for role in (STEWARD, DEEP_REVIEWER):
             assert FOLLOWUP_ITEMS_METADATA_KEY not in role.system_prompt
