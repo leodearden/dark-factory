@@ -440,13 +440,24 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
 - **Leaks.** A cancelled leg does not leak: it ends only once its directory
   is gone. A directory leaks only when its process dies without unwinding: a
   SIGKILL from cancel-verify's tree kill, the stdin watchdog's `os._exit`, or
-  a host crash. The next leg to end on that host removes it once it is older
-  than `orchestrator/src/orchestrator/pytest_temp_root.py::STALE_ROOT_AGE_SECS`;
+  a host crash. The next leg to end normally on that host removes it once its
+  mtime is older than
+  `orchestrator/src/orchestrator/pytest_temp_root.py::STALE_ROOT_AGE_SECS`;
   on a host where no leg ends, the systemd-tmpfiles rule for `/tmp`
   (`D /tmp 1777 root root 30d`) still ages it out. Measure them with
   `du -sh /tmp/df-pytest-temproots-$(id -u)`.
 - **Reaping.** Legs reap stale roots on exit (task 12088); there is no
-  periodic reaper.
+  periodic reaper. A leg first renames each stale root to `.reaping-<hex>`,
+  so exactly one leg removes it. A leftover `.reaping-*` entry is a reap
+  whose process died; it is reaped a day later like any other root. A
+  cancelled leg, or one that leaves by an exception, skips the reap, and a
+  cancel during the reap ends the leg without stopping the removal.
+- **Suspend caveat.** Age is wall-clock mtime age. A leg still running
+  across a host suspend longer than `STALE_ROOT_AGE_SECS` looks stale on
+  resume, because leg timeouts run on monotonic time, which stops during
+  suspend. The next leg to end then removes the live leg's root, and that
+  leg's pytest session loses its `tmp_path` dirs. Only hosts that suspend,
+  such as laptops, are exposed.
 
 ### Reading a task-verify admission wait
 
