@@ -150,14 +150,13 @@ class TerminalReport:
     # transient-requeue routing signal (INV-1 "structured field over regex"),
     # replacing the regex-over-prose match on the block reason — which
     # survives only as a legacy fallback in
-    # ``scheduler.is_transient_api_requeue``.  The thread is
+    # ``scheduler.transient_api_error_status``.  The thread is
     # ``TerminalReport -> TaskReport ->
     # Scheduler.record_requeue(api_error_status=...) ->
-    # is_transient_api_requeue``.
-    # PRODUCERS — the phases that actually SET this on a REQUEUED report —
-    # land in the sibling PRD tasks γ (execute), η (review) and θ
-    # (planning/simple_task); it therefore defaults ``None`` at every
-    # construction site today, exactly like every other additive field here.
+    # transient_api_error_status``.
+    # PRODUCERS — the phases that SET this on a REQUEUED report — are γ
+    # (execute), ι (debugfix), η (review) and θ (planning and simple_task,
+    # task 3322). Every other construction site leaves it ``None``.
     api_error_status: int | None = None
     # Task 6771: the structured cause of a REQUEUED exit, threaded
     # ``TerminalReport -> TaskReport -> Scheduler.record_requeue ->
