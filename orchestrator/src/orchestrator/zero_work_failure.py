@@ -11,7 +11,7 @@ Deliberately EXCLUDED failure kinds, because a second dispatch buys nothing:
   attempt would too. A zero-turn timeout IS retried, but by its callers
   through ``shared.cli_invoke.is_zero_output_timeout`` (the architect ladder
   in workflow.py and the execute loop's zero-output breaker), not through
-  this predicate, so the reviewer's TIMED_OUT handling is unchanged.
+  this predicate.
 - MAX_TURNS: the run saturated its budget doing real work.
 - API_ERROR: provider-side; the scheduler's transient requeue lane owns the
   pacing, and an immediate redispatch multiplies load on a degraded provider.

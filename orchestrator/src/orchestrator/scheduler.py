@@ -647,6 +647,10 @@ def transient_api_error_status(
 ) -> int | None:
     """The 5xx status that makes a requeue transient, or None when it is not.
 
+    Returns *api_error_status* when it is a 5xx, else the status of the
+    ``"agent API error: HTTP <status>"`` marker in *reason* when that is a
+    5xx, else None.
+
     FIELD-FIRST (task 3315, PRD contract C2 / INV-1 "structured field over
     regex"), but POSITIVE-ONLY: EITHER signal suffices and NEITHER can veto
     the other.  Two sources of 5xx evidence:
@@ -654,18 +658,17 @@ def transient_api_error_status(
     1. *api_error_status* — the STRUCTURED status threaded
        ``TerminalReport -> TaskReport -> Scheduler.record_requeue`` from
        ``AgentResult.api_error_status``.  This is the primary signal and
-       needs no cooperation from the prose of *reason*: a 5xx here
-       short-circuits True before *reason* is even looked at.
-    2. The ``"agent API error: HTTP <status>"`` marker in *reason* — retained
-       ONLY as a LEGACY FALLBACK, for a reason that carries the marker
-       without the field.  This is the one and only site that still parses
-       that marker.
+       needs no cooperation from the prose of *reason*: a 5xx here is
+       returned before *reason* is even looked at.
+    2. The marker in *reason* — retained ONLY as a LEGACY FALLBACK, for a
+       reason that carries the marker without the field.  This is the one
+       and only site that still parses that marker.
 
     Source 1 is consulted first, but a ``None`` OR NON-5xx status means only
-    "no evidence from the field" — never an authoritative False — so it falls
+    "no evidence from the field", never an authoritative None, so it falls
     THROUGH to source 2.  Conflicting evidence (e.g. ``api_error_status=400``
-    alongside a ``HTTP 503`` marker in *reason*) therefore resolves
-    TRANSIENT; that disagreement is pinned both ways by
+    alongside a ``HTTP 503`` marker in *reason*) therefore returns the
+    marker's 503; that disagreement is pinned both ways by
     ``test_non_5xx_field_does_not_veto_legacy_marker`` and
     ``test_5xx_field_wins_without_any_marker``.  The asymmetry is deliberate
     (PRD resolved decision 5): a reason that predates its producer setting
@@ -675,7 +678,7 @@ def transient_api_error_status(
     Both sources classify through ``shared.cli_invoke.is_server_error_status``,
     the single canonical definition of the 5xx band (INV-5) — the band is
     deliberately NOT re-encoded here.  HTTP 4xx (client/auth errors) and
-    non-API reasons return False and still count against ``requeue_cap``.
+    non-API reasons return None and still count against ``requeue_cap``.
 
     Note: HTTP 429 (rate-limit / too-many-requests) is intentionally
     classified as non-transient.  Unlike a server-side 5xx overload that
@@ -683,9 +686,6 @@ def transient_api_error_status(
     problem that benefits from human review.  To change this policy, also
     update the ``test_false_for_non_transient`` parametrize list and the
     PRD's resolved decision 1 (``plans/server-side-api-error-handling-prd.md``).
-
-    *api_error_status* is keyword-only and defaults ``None``, so every
-    pre-existing positional caller is source-compatible.
     """
     if is_server_error_status(api_error_status):
         return api_error_status
@@ -9899,10 +9899,10 @@ class Scheduler:
            is its sole reader and pops it unconditionally.  As of task
            3315 (PRD contract C2 / INV-1) this classification is FIELD-FIRST
            on the structured *api_error_status* threaded here from
-           ``TerminalReport -> TaskReport``; the ``agent API error: HTTP <n>``
-           marker in *reason* is retained only as the legacy fallback for
-           phases that do not yet carry the field.  The param defaults
-           ``None``, so every existing caller is unchanged.
+           ``TerminalReport -> TaskReport``, which every 5xx REQUEUED producer
+           sets; the ``agent API error: HTTP <n>`` marker in *reason* is the
+           defensive fallback for a reason that carries the marker without
+           the field.
         3. Genuine requeue (the default) — increments ``_requeue_counts``
            (feeds ``config.requeue_cap``); behaves exactly as before.
 

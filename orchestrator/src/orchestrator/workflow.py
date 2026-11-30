@@ -5542,8 +5542,8 @@ class TaskWorkflow:
     async def _requeue_on_server_error(
         self, result: AgentResult, *, activity: str, iteration: int,
     ) -> WorkflowOutcome | None:
-        """Requeue a zero-output agent session attributed to a provider 5xx
-        (PRD `plans/server-side-api-error-handling-prd.md` tasks γ and ι,
+        """Requeue an agent run a provider 5xx ended onto the transient lane
+        (PRD `plans/server-side-api-error-handling-prd.md` tasks γ, ι and θ,
         contract C2 requeue-not-block invariant). *activity* names the work
         that failed in the reason (``f'{activity} failed: ...'``) and
         *iteration* is that loop's own counter.
@@ -5558,7 +5558,8 @@ class TaskWorkflow:
         gate on ``orchestrator/server_error_failure.py::is_server_error_failure``,
         the wider shape: those paths used to block, or fall through to the
         architect, on ANY 5xx-attributed failure, not only the zero-output
-        kill (PRD task θ, decision 9). A watchdog SIGTERM kill flushes the CLI's result JSON with ``api_error_status`` set, and
+        kill (PRD task θ, decision 9). A watchdog SIGTERM kill flushes the
+        CLI's result JSON with ``api_error_status`` set, and
         ``is_zero_output_timeout`` is shape-only (PRD decision 2:
         ``timed_out`` + ``transcript_turns==0``, consulting neither status nor
         subtype) — so without this guard a provider outage is
@@ -5588,7 +5589,7 @@ class TaskWorkflow:
         # would describe this requeue as a "wedge" while this guard classified
         # it as a provider outage. Compose unconditionally so the reason never
         # describes a provider outage as a wedge: the marker is what the
-        # legacy fallback in scheduler.is_transient_api_requeue, and every
+        # legacy fallback in scheduler.transient_api_error_status, and every
         # operator-facing block-reason reader, keys on. Which rules of that
         # ladder defer, and why, is deliberately NOT restated here — the
         # ladder is owned and enumerated by its own docstring, and a copy on
