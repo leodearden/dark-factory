@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from _held_private_root_call import held_under_private_roots
+from _held_private_root_call import LEG_STEP_TIMEOUT_SECS, held_under_private_roots
 from _host_pytest_temp_root import listing, seed_dead_session_dirs
 from _orch_helpers import wait_responsive
 
@@ -206,7 +206,7 @@ async def test_a_verify_cancelled_while_its_leg_root_is_being_allocated_leaves_n
         await hold.entered()
         task.cancel()
         hold.release()
-        await wait_responsive(asyncio.wait([task]), label='the cancelled verify to end')
+        await wait_responsive(asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS, label='the cancelled verify to end')
         await hold.finished()
 
     assert task.done()

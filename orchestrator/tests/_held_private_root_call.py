@@ -18,6 +18,7 @@ from _orch_helpers import wait_responsive
 from orchestrator.pytest_temp_root import private_roots_dir
 
 HOLD_TIMEOUT_SECS = 30.0
+LEG_STEP_TIMEOUT_SECS = 15.0
 
 _T = TypeVar('_T')
 
@@ -35,10 +36,10 @@ class Hold:
         self._released.set()
 
     async def entered(self) -> None:
-        await wait_responsive(self._entered.wait(), label='a held call under the private roots dir to enter')
+        await wait_responsive(self._entered.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='a held call under the private roots dir to enter')
 
     async def finished(self) -> None:
-        await wait_responsive(self._finished.wait(), label='a held call under the private roots dir to finish')
+        await wait_responsive(self._finished.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='a held call under the private roots dir to finish')
 
     def run_held(self, target: Path, call: Callable[[], _T]) -> _T:
         self._loop.call_soon_threadsafe(self._entered.set)

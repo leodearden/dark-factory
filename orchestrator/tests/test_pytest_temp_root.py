@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _held_private_root_call import held_under_private_roots
+from _held_private_root_call import LEG_STEP_TIMEOUT_SECS, held_under_private_roots
 from _orch_helpers import wait_responsive
 
 from orchestrator.pytest_temp_root import (
@@ -201,7 +201,7 @@ async def test_a_leg_cancelled_while_its_root_is_being_allocated_leaves_no_root(
         await hold.entered()
         task.cancel()
         hold.release()
-        await wait_responsive(asyncio.wait([task]), label='the cancelled leg to end')
+        await wait_responsive(asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS, label='the cancelled leg to end')
         await hold.finished()
 
     assert task.cancelled()
@@ -223,7 +223,7 @@ async def test_a_leg_cancelled_again_while_its_root_is_being_removed_ends_only_o
 
     with held_under_private_roots(os, 'rmdir') as hold:
         task = asyncio.create_task(leg())
-        await wait_responsive(in_body.wait(), label='the leg to reach its body')
+        await wait_responsive(in_body.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='the leg to reach its body')
         task.cancel()
         await hold.entered()
         task.cancel()
@@ -231,7 +231,7 @@ async def test_a_leg_cancelled_again_while_its_root_is_being_removed_ends_only_o
 
         assert not task.done(), 'the leg ended while its root was still being removed'
         hold.release()
-        await wait_responsive(asyncio.wait([task]), label='the leg to end once its root is removed')
+        await wait_responsive(asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS, label='the leg to end once its root is removed')
 
     assert task.cancelled()
     [root] = roots
@@ -323,18 +323,18 @@ async def test_a_stale_root_one_leg_is_reaping_is_left_to_that_leg(
     ):
         first = asyncio.create_task(leg(first_in_body, first_leaves))
         second = asyncio.create_task(leg(second_in_body, second_leaves))
-        await wait_responsive(first_in_body.wait(), label='the first leg to reach its body')
-        await wait_responsive(second_in_body.wait(), label='the second leg to reach its body')
+        await wait_responsive(first_in_body.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='the first leg to reach its body')
+        await wait_responsive(second_in_body.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='the second leg to reach its body')
         first_leaves.set()
         await hold.entered()
 
         second_leaves.set()
         await wait_responsive(
-            asyncio.wait([second]), label='the second leg to end while the first still reaps the stale root',
+            asyncio.wait([second]), timeout=LEG_STEP_TIMEOUT_SECS, label='the second leg to end while the first still reaps the stale root',
         )
         second.result()
         hold.release()
-        await wait_responsive(asyncio.wait([first]), label='the first leg to end once it has reaped the stale root')
+        await wait_responsive(asyncio.wait([first]), timeout=LEG_STEP_TIMEOUT_SECS, label='the first leg to end once it has reaped the stale root')
         first.result()
 
     assert list(private_roots_dir().iterdir()) == []
@@ -356,7 +356,7 @@ async def test_a_leg_cancelled_while_it_reaps_a_stale_root_ends_without_waiting_
         task = asyncio.create_task(leg())
         await hold.entered()
         task.cancel()
-        await wait_responsive(asyncio.wait([task]), label='the leg cancelled mid-reap to end')
+        await wait_responsive(asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS, label='the leg cancelled mid-reap to end')
         assert task.cancelled()
         assert list(private_roots_dir().iterdir()), 'the reap finished before it was released'
         hold.release()
