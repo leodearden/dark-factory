@@ -2106,10 +2106,11 @@ class Harness:
         # exact bound each one buys — so this stays proportional to the number
         # of CURRENTLY-held tasks rather than growing over a weeks-long run.
         self._recovery_veto_tracker = RecoveryVetoStreakTracker()
-        # Released at dispatch in run(); bound and counting unit in the
+        # Released at dispatch in _launch_slot; bound and counting unit in the
         # orchestrator/src/orchestrator/landing_reject_emission.py docstring.
         self._landing_rejects = LandingRejectRecorder()
-        # Released at dispatch in _launch_slot; bound and WHY in already_landed_abstain_memo.py.
+        # Released at dispatch in _launch_slot; bound and WHY in the
+        # orchestrator/src/orchestrator/already_landed_abstain_memo.py docstring.
         self._silent_abstains = SilentAbstainMemo()
         # task_id -> streak at the last time we asked the escalation queue
         # whether a veto-streak alarm was already open (same memo contract as
