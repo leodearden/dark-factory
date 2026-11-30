@@ -1,0 +1,297 @@
+"""A provider outage at every Phase-2 requeue producer, driven through the real dispatch stack.
+
+``run_phase2_outage`` dispatches a fixed cast through the ``_api_outage_sim``
+substrate: the real harness, workflow, scheduler and escalation queue on one
+simulated clock. Each provider-down member runs its phase under test for real
+and meets a 529 kill there: planning (no initial plan, so the real architect
+path runs) and simple_task (declared ``complexity='simple'``, so the real
+SIMPLE_TASK path runs). Every other role the cast reaches is healthy.
+
+Each provider-down member gets a recording steward factory. The workflow calls
+a steward factory only once an L0 is pending, so a recorded call is the
+regression signal; the factory's stewards resolve that L0 rather than hang.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from types import MappingProxyType
+from unittest.mock import AsyncMock
+
+import pytest
+from _api_outage_sim import (
+    AgentScript,
+    CliScript,
+    OutageTaskStore,
+    SimClock,
+    build_outage_harness,
+    cast_assignment,
+    dispatch,
+    healthy_implementer_result,
+    incident_529_result,
+    merged_done,
+    one_step_plan,
+    open_lane,
+    package_default_config,
+    stub_recovery_probes,
+)
+from _workflow_helpers import _make_resolving_steward
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
+from shared.scheduler_state import RequeueCooldown
+
+from orchestrator.agents.invoke import AgentResult
+from orchestrator.artifacts import ReviewAggregation
+from orchestrator.config import OrchestratorConfig
+from orchestrator.harness import Harness, TaskReport
+from orchestrator.scheduler import RequeueRecord, TaskAssignment
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow import build_workflow as real_build_workflow
+
+__all__ = [
+    'OutagePhase',
+    'Phase2Cast',
+    'Phase2Dispatch',
+    'Phase2Ledger',
+    'run_phase2_outage',
+]
+
+SEED = 3323
+
+_PLANNING_ID = '9301'
+_SIMPLE_ID = '9302'
+
+_PROMPT_BUILDERS = (
+    'build_architect_prompt',
+    'build_simple_task_prompt',
+)
+
+
+class OutagePhase(StrEnum):
+    """The Phase-2 requeue producer a cast member runs for real."""
+
+    PLANNING = 'planning'
+    SIMPLE_TASK = 'simple_task'
+
+
+@dataclass(frozen=True)
+class Phase2Cast:
+    """One provider-down member per Phase-2 requeue producer."""
+
+    planning: str
+    simple: str
+
+    @property
+    def provider_down(self) -> tuple[str, ...]:
+        return (self.planning, self.simple)
+
+    @property
+    def all_ids(self) -> tuple[str, ...]:
+        return self.provider_down
+
+
+@dataclass(frozen=True)
+class Phase2Dispatch:
+    """One dispatch's report, and what the operator read paths showed right after it.
+
+    ``cli_calls`` and ``status_writes`` are this dispatch's own; ``escalations``
+    is everything filed for the task by the time it ended.
+    """
+
+    task_id: str
+    report: TaskReport
+    cli_calls: Mapping[str, int]
+    status_writes: tuple[str, ...]
+    escalations: tuple[Escalation, ...]
+    cooldown: RequeueCooldown | None
+    transient_requeue_count: int
+    requeue_history: tuple[RequeueRecord, ...]
+    parked_live_count: int
+    paused: bool
+
+
+@dataclass(frozen=True)
+class Phase2Ledger:
+    config: OrchestratorConfig
+    cast: Phase2Cast
+    dispatches: tuple[Phase2Dispatch, ...]
+    steward_factory_calls: Mapping[str, int]
+    status_writes: Mapping[str, tuple[str, ...]]
+    final_status: Mapping[str, str]
+    escalations_by_task: Mapping[str, tuple[Escalation, ...]]
+
+    def dispatches_of(self, task_id: str) -> tuple[Phase2Dispatch, ...]:
+        return tuple(d for d in self.dispatches if d.task_id == task_id)
+
+
+async def run_phase2_outage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Phase2Ledger:
+    """Requires conftest's ``code_default_config`` fixture."""
+    simulation = _Simulation(tmp_path, monkeypatch)
+    for member in simulation.members:
+        await simulation.dispatch(member)
+    return simulation.ledger()
+
+
+@dataclass(frozen=True)
+class _Member:
+    task_id: str
+    phase: OutagePhase
+    script: AgentScript
+
+    @property
+    def metadata(self) -> Mapping[str, object]:
+        return {'complexity': 'simple'} if self.phase is OutagePhase.SIMPLE_TASK else {}
+
+    @property
+    def starts_planned(self) -> bool:
+        return self.phase not in (OutagePhase.PLANNING, OutagePhase.SIMPLE_TASK)
+
+    def assignment(self) -> TaskAssignment:
+        return cast_assignment(
+            self.task_id, description=f'{self.phase} outage cast member', metadata=self.metadata,
+        )
+
+
+def _down_for(roles: frozenset[str], make_result: Callable[[], AgentResult]) -> AgentScript:
+    """*roles* meet *make_result*; every other role finds the provider healthy."""
+
+    def script(role: str, _n: int) -> AgentResult:
+        return make_result() if role in roles else healthy_implementer_result()
+
+    return script
+
+
+class _RecordingStewardFactory:
+    """A steward factory that counts its calls; its stewards resolve the task's pending L0s."""
+
+    def __init__(self, queue: EscalationQueue, task_id: str) -> None:
+        self._steward = _make_resolving_steward(queue, task_id)
+        self.calls = 0
+
+    def __call__(self, worktree: Path, config_dir: Path) -> object:
+        self.calls += 1
+        return self._steward(worktree, config_dir)
+
+
+class _WorkflowFactory:
+    """``build_workflow`` for ``_run_slot``: the real workflow, with the member's phase under
+    test real and the phases outside it stubbed as Phase 1 stubs them."""
+
+    def __init__(
+        self,
+        members: Mapping[str, _Member],
+        stewards: Mapping[str, _RecordingStewardFactory],
+        dispatch_root: Path,
+        cli: CliScript,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._members = members
+        self._stewards = stewards
+        self._dispatch_root = dispatch_root
+        self._cli = cli
+        self._monkeypatch = monkeypatch
+        self._sequence = 0
+
+    def __call__(self, **kwargs) -> TaskWorkflow:
+        assignment: TaskAssignment = kwargs['assignment']
+        member = self._members[assignment.task_id]
+        wf = real_build_workflow(**{
+            **kwargs,
+            'steward_factory': self._stewards.get(member.task_id),
+            'initial_plan': one_step_plan(member.task_id) if member.starts_planned else None,
+        })
+        self._sequence += 1
+        lane = self._dispatch_root / f'{self._sequence:03d}-{member.task_id}' / 'lane'
+        self._monkeypatch.setattr(wf, '_setup_worktree_and_artifacts', self._setup(wf, lane))
+        stub_recovery_probes(wf, self._monkeypatch)
+        self._monkeypatch.setattr(
+            wf, '_verify_debugfix_loop', AsyncMock(return_value=WorkflowOutcome.DONE),
+        )
+        self._monkeypatch.setattr(wf, '_review', AsyncMock(return_value=ReviewAggregation(
+            has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
+        )))
+        self._monkeypatch.setattr(wf, '_merge_and_finalise', merged_done(wf))
+        return wf
+
+    def _setup(self, wf: TaskWorkflow, lane: Path):
+        async def setup_worktree_and_artifacts(branch_name: str) -> None:
+            lane.mkdir(parents=True)
+            open_lane(wf, lane, self._cli)
+
+        return setup_worktree_and_artifacts
+
+
+def _brief_every_role(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    for builder in _PROMPT_BUILDERS:
+        monkeypatch.setattr(harness.briefing, builder, AsyncMock(return_value=f'{builder} prompt'))
+
+
+class _Simulation:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.cast = Phase2Cast(planning=_PLANNING_ID, simple=_SIMPLE_ID)
+        self.config = package_default_config(tmp_path, reviewer_stagger_secs=0.0)
+        self.members = (
+            _Member(
+                self.cast.planning, OutagePhase.PLANNING,
+                _down_for(frozenset({'architect'}), incident_529_result),
+            ),
+            _Member(
+                self.cast.simple, OutagePhase.SIMPLE_TASK,
+                _down_for(frozenset({'simple_task'}), incident_529_result),
+            ),
+        )
+        self.clock = SimClock()
+        self.store = OutageTaskStore(self.cast.all_ids)
+        self.cli = CliScript({m.task_id: m.script for m in self.members})
+        self.queue = EscalationQueue(tmp_path / 'escalations')
+        self.harness = build_outage_harness(self.config, self.store, self.clock, self.queue, seed=SEED)
+        self.scheduler = self.harness.scheduler
+        _brief_every_role(self.harness, monkeypatch)
+        self.stewards = {
+            tid: _RecordingStewardFactory(self.queue, tid) for tid in self.cast.provider_down
+        }
+        factory = _WorkflowFactory(
+            {m.task_id: m for m in self.members}, self.stewards,
+            tmp_path / 'dispatches', self.cli, monkeypatch,
+        )
+        monkeypatch.setattr('orchestrator.harness.build_workflow', factory)
+        monkeypatch.setattr('orchestrator.workflow.invoke_with_cap_retry', self.cli)
+        self.dispatches: list[Phase2Dispatch] = []
+
+    async def dispatch(self, member: _Member) -> Phase2Dispatch:
+        task_id = member.task_id
+        calls_before = self.cli.calls_by_role(task_id)
+        writes_before = len(self.store.writes()[task_id])
+        report = await dispatch(self.harness, member.assignment())
+        calls_after = self.cli.calls_by_role(task_id)
+        record = Phase2Dispatch(
+            task_id=task_id,
+            report=report,
+            cli_calls=MappingProxyType({
+                role: n - calls_before.get(role, 0)
+                for role, n in calls_after.items() if n > calls_before.get(role, 0)
+            }),
+            status_writes=self.store.writes()[task_id][writes_before:],
+            escalations=tuple(self.queue.get_by_task(task_id)),
+            cooldown=self.scheduler.get_state_snapshot().requeue_cooldowns.get(task_id),
+            transient_requeue_count=self.scheduler.transient_requeue_count(task_id),
+            requeue_history=tuple(self.scheduler.requeue_history(task_id)),
+            parked_live_count=self.scheduler.parked_live_count,
+            paused=self.scheduler.is_paused,
+        )
+        self.dispatches.append(record)
+        return record
+
+    def ledger(self) -> Phase2Ledger:
+        return Phase2Ledger(
+            config=self.config,
+            cast=self.cast,
+            dispatches=tuple(self.dispatches),
+            steward_factory_calls={tid: f.calls for tid, f in self.stewards.items()},
+            status_writes=self.store.writes(),
+            final_status=self.store.statuses(),
+            escalations_by_task={tid: tuple(self.queue.get_by_task(tid)) for tid in self.cast.all_ids},
+        )

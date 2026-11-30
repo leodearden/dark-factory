@@ -201,8 +201,8 @@ class CliScript:
     def calls(self, task_id: str) -> int:
         return self._calls[task_id]
 
-    def role_calls(self, task_id: str, role: str) -> int:
-        return self._role_calls[task_id, role]
+    def calls_by_role(self, task_id: str) -> dict[str, int]:
+        return {role: n for (tid, role), n in self._role_calls.items() if tid == task_id}
 
     def next_duration_secs(self, task_id: str, role: str) -> float:
         return self._scripts[task_id](role, self._calls[task_id] + 1).duration_ms / 1000
