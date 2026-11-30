@@ -147,6 +147,7 @@ class Section(StrEnum):
     EXECUTION = 'execution'
     TAG_ONLY = 'tag_only'
     PENDING = 'pending'
+    UNDECODABLE = 'undecodable'
 
 
 RowSection = Section | ProposalState
@@ -156,17 +157,22 @@ _SECTION_ORDER: tuple[RowSection, ...] = (
     Section.TAG_ONLY,
     *(state for state in ProposalState if state is not ProposalState.PROPOSED),
     Section.PENDING,
+    Section.UNDECODABLE,
 )
 
 
 @dataclass(frozen=True)
 class ListedRow:
+    """One proposal row as the library decoded it, or the decoder's refusal of it."""
+
     record: ReconLedgerRecord
     section: RowSection
-    proposal: ConsolidationProposal
+    proposal: ConsolidationProposal | None
     outcome: ProposalOutcome | None
     #: The row's last state change: its outcome's ``acted_at``, else its ``created_at``.
-    changed_at: datetime
+    #: None only for an undecodable row whose ``created_at`` is not a time either.
+    changed_at: datetime | None
+    decode_error: str | None = None
 
     @property
     def ledger_key(self) -> str:
@@ -179,14 +185,32 @@ def ledger_key(ref: ProposalRef) -> str:
 
 
 def decode_row(record: ReconLedgerRecord) -> ListedRow:
-    outcome = outcome_from_record(record)
-    return ListedRow(
-        record=record,
-        section=_section_of(ProposalState(record.state), outcome),
-        proposal=from_ledger_record(record),
-        outcome=outcome,
-        changed_at=_aware_timestamp(record.created_at if outcome is None else outcome.acted_at),
-    )
+    """*record* decoded by the library; a row it refuses is listed as undecodable, with the reason."""
+    try:
+        outcome = outcome_from_record(record)
+        return ListedRow(
+            record=record,
+            section=_section_of(ProposalState(record.state), outcome),
+            proposal=from_ledger_record(record),
+            outcome=outcome,
+            changed_at=_aware_timestamp(record.created_at if outcome is None else outcome.acted_at),
+        )
+    except ValueError as exc:
+        return ListedRow(
+            record=record,
+            section=Section.UNDECODABLE,
+            proposal=None,
+            outcome=None,
+            changed_at=_created_at_if_readable(record),
+            decode_error=str(exc),
+        )
+
+
+def _created_at_if_readable(record: ReconLedgerRecord) -> datetime | None:
+    try:
+        return _aware_timestamp(record.created_at)
+    except ValueError:
+        return None
 
 
 def _aware_timestamp(text: str) -> datetime:
@@ -216,7 +240,8 @@ class Window:
     until: datetime
 
     def holds(self, row: ListedRow) -> bool:
-        return self.since <= row.changed_at <= self.until
+        """Did *row* last change in this window? A row with no readable time is always shown."""
+        return row.changed_at is None or self.since <= row.changed_at <= self.until
 
     def to_payload(self) -> dict[str, str]:
         return {'since': self.since.isoformat(), 'until': self.until.isoformat()}
@@ -291,7 +316,7 @@ def build_report(
 
 def _row_payload(row: ListedRow) -> dict[str, Any]:
     record = row.record
-    return {
+    payload: dict[str, Any] = {
         'ledger_key': row.ledger_key,
         'topic': record.flag_type,
         'run_id': record.run_id,
@@ -299,14 +324,22 @@ def _row_payload(row: ListedRow) -> dict[str, Any]:
         'section': row.section.value,
         'created_at': record.created_at,
         'expires_at': record.expires_at,
-        'proposal': {
-            'member_ids': list(row.proposal.member_ids),
-            'category': row.proposal.category,
-            'claim': row.proposal.claim,
-            'rationale': row.proposal.rationale,
-            'seeded_from': row.proposal.seeded_from,
-        },
+        'proposal': None if row.proposal is None else _proposal_payload(row.proposal),
         'outcome': None if row.outcome is None else row.outcome.to_payload(),
+        'decode_error': row.decode_error,
+    }
+    if row.decode_error is not None:
+        payload['payload_json'] = record.payload_json
+    return payload
+
+
+def _proposal_payload(proposal: ConsolidationProposal) -> dict[str, Any]:
+    return {
+        'member_ids': list(proposal.member_ids),
+        'category': proposal.category,
+        'claim': proposal.claim,
+        'rationale': proposal.rationale,
+        'seeded_from': proposal.seeded_from,
     }
 
 
@@ -370,6 +403,11 @@ def render_text(report: Mapping[str, Any]) -> str:
 
 
 def _row_lines(row: Mapping[str, Any]) -> list[str]:
+    if row['decode_error'] is not None:
+        return [
+            f'  {row["ledger_key"]}  state {row["state"]}, created {row["created_at"]}',
+            f'    decode_error: {row["decode_error"]}',
+        ]
     outcome = row['outcome']
     if outcome is None:
         return [f'  {row["ledger_key"]}  proposed {row["created_at"]}', *_member_lines(row, None)]
