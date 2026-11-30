@@ -41,7 +41,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from _git_fixtures import seed_repo
 from _merge_deep_scene import (
+    DEEP_SCENE_SEED,
     _add_recording_seed_to_repo,
     _CapturingEventStore,
     _count_spec_lane_acquires,
@@ -58,7 +60,6 @@ from _merge_deep_scene import (
     _placed_facts,
     _record_inflight_verifies,
     _rev_parse,
-    _setup_repo,
     _shared_txt_with,
     _spy_chain_lane_release,
     _spy_post_merge_verify,
@@ -1831,9 +1832,7 @@ async def _fresh_repo(tmp_path: Path, name: str) -> Path:
     different ``chain_cap`` values, and a single repo cannot host both (the
     branch names collide and the first run's worktree pool is already warm).
     """
-    repo = tmp_path / name
-    repo.mkdir()
-    await _setup_repo(repo)
+    repo = seed_repo(tmp_path / name, DEEP_SCENE_SEED)
     await _add_recording_seed_to_repo(repo)
     return repo
 

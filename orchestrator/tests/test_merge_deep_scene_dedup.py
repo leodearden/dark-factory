@@ -44,7 +44,6 @@ _Definition = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 
 SHARED_SCENE_LAYER: tuple[str, ...] = (
     # repo fixtures and builders
-    '_setup_repo',
     '_add_recording_seed_to_repo',
     '_commit_seed_script',
     'git_repo',

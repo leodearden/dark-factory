@@ -15,9 +15,9 @@ Deduplicate a BODY, never a NAME.  Some helpers share a name across consumers
 but not a body, so they stay local to each consumer: ``_make_worker`` (each
 builds a differently-defaulted lane), ``_assert_quiescent`` and
 ``_finalized_rows`` (different surfaces and readers), and the single-consumer
-``_lane_of``.  The invariant gate's ``_setup_repo``, ``git_repo`` and
-``_make_req`` collide by name only (a README-only repo with no recording seed,
-a positional ``lane``), so that module imports nothing from here.
+``_lane_of``.  The invariant gate's ``git_repo`` and ``_make_req`` collide by
+name only (a README-only repo with no recording seed, a positional ``lane``),
+so that module imports nothing from here.
 
 This module follows the flat-helper convention ``_merge_queue_harness.py``
 documents: conftest.py puts the tests dir on ``sys.path``, so consumers import
@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config
 
 from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
@@ -61,24 +62,22 @@ from orchestrator.merge_verify_facts import ChainDepthReason, MergeVerifyDispatc
 # ── repo fixtures ────────────────────────────────────────────────────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Init a repo with a 20-line shared.txt plus disjoint.txt.
+_SHARED_TXT_LINES = tuple(f'line{i}\n' for i in range(1, 21))
 
-    ``shared.txt`` gets **20** numbered lines rather than 3: git's 3-line diff
-    context window makes near-line edits in a tiny file conflict even when they
-    touch different lines (gotcha documented in
-    test_merge_queue_conflict_graph.py).  20 lines makes a line-1 vs line-15
-    edit pair genuinely non-conflicting, so one seed can back both
-    conflicting and non-conflicting chain fixtures.
-    """
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    (repo / 'shared.txt').write_text(''.join(f'line{i}\n' for i in range(1, 21)))
-    (repo / 'disjoint.txt').write_text('aaa\nbbb\nccc\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+#: ``shared.txt`` gets 20 numbered lines rather than 3: git's 3-line diff
+#: context window makes near-line edits in a tiny file conflict even when they
+#: touch different lines (gotcha documented in
+#: test_merge_queue_conflict_graph.py).  20 lines make a line-1 vs line-15 edit
+#: pair genuinely non-conflicting, so one seed backs both conflicting and
+#: non-conflicting chain fixtures.
+DEEP_SCENE_SEED = RepoSeed(
+    files=(
+        ('README.md', '# Test\n'),
+        ('shared.txt', ''.join(_SHARED_TXT_LINES)),
+        ('disjoint.txt', 'aaa\nbbb\nccc\n'),
+    ),
+    message='Initial commit',
+)
 
 
 async def _commit_seed_script(repo: Path, body: str, message: str) -> None:
@@ -112,9 +111,7 @@ async def _add_recording_seed_to_repo(repo: Path) -> None:
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
+    repo = seed_repo(tmp_path / 'repo', DEEP_SCENE_SEED)
     asyncio.run(_add_recording_seed_to_repo(repo))
     return repo
 
@@ -319,8 +316,8 @@ async def _worktree_names(git_ops: GitOps) -> set[str]:
 
 
 def _shared_txt_with(line_no: int, text: str) -> str:
-    """Return a 20-line shared.txt body with line *line_no* replaced by *text*."""
-    lines = [f'line{i}\n' for i in range(1, 21)]
+    """Return :data:`DEEP_SCENE_SEED`'s shared.txt with line *line_no* replaced by *text*."""
+    lines = list(_SHARED_TXT_LINES)
     lines[line_no - 1] = f'{text}\n'
     return ''.join(lines)
 
