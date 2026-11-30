@@ -173,7 +173,7 @@ def test_merge_gate_isolated_rerun_actually_runs_the_test(tmp_path):
     with patch.object(verify_module, '_run_cmd', spy):
         suppression = asyncio.run(confirm_isolated_rerun_verdict(
             worktree, config, [_module_config()], _failing_result(),
-            call_site='merge_gate',
+            call_site='merge_gate', role='merge',
         ))
 
     pytest_argvs = [c for c in seen if 'pytest' in c]
@@ -204,7 +204,7 @@ def test_merge_gate_rerun_that_only_errors_at_setup_is_unconfirmable(tmp_path):
     suppression = asyncio.run(confirm_isolated_rerun_verdict(
         tmp_path, _make_config(tmp_path), [_module_config()],
         _failing_result(node_id=WORKER_ID_PROBE_NODE_ID),
-        call_site='merge_gate',
+        call_site='merge_gate', role='merge',
     ))
 
     rendered = f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
@@ -236,7 +236,7 @@ def test_merge_gate_confirms_a_worker_id_test_where_the_config_runs_xdist(tmp_pa
         suppression = asyncio.run(confirm_isolated_rerun_verdict(
             tmp_path, _make_config(tmp_path), [_module_config()],
             _failing_result(node_id=WORKER_ID_PROBE_NODE_ID),
-            call_site='merge_gate',
+            call_site='merge_gate', role='merge',
         ))
 
     pytest_argvs = [c for c in seen if 'pytest' in c]
@@ -265,7 +265,7 @@ def test_merge_gate_rerun_setup_error_reproduces_an_original_error(tmp_path, cap
         suppression = asyncio.run(confirm_isolated_rerun_verdict(
             tmp_path, _make_config(tmp_path), [_module_config()],
             _failing_result(node_id=module_relative_id, kind='ERROR'),
-            call_site='merge_gate',
+            call_site='merge_gate', role='merge',
         ))
 
     rendered = f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
@@ -325,7 +325,8 @@ def test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids(tmp_
     failing = replace(_failing_result(), test_output=detect_output)
 
     suppression = asyncio.run(confirm_isolated_rerun_verdict(
-        worktree, _make_config(worktree), [_module_config()], failing, call_site='merge_gate',
+        worktree, _make_config(worktree), [_module_config()], failing,
+        call_site='merge_gate', role='merge',
     ))
 
     assert suppression.verdict is FlakeVerdict.passes_in_isolation, (

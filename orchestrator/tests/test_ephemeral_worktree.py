@@ -732,6 +732,7 @@ class TestBothProbesRouteThroughEphemeralWorktree:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, git_ops,
+                    role='task',
                 )
             )
 
@@ -832,6 +833,7 @@ class TestBothProbesFailSafeOnEphemeralWorktreeError:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, git_ops,
+                    role='task',
                 )
             )
 

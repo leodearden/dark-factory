@@ -1129,6 +1129,7 @@ class TestEphemeralWorktreeNoPrune:
             asyncio.run(
                 verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, git_ops,
+                    role='task',
                 )
             )
 

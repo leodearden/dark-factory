@@ -32,6 +32,7 @@ import asyncio
 import shlex
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -79,6 +80,11 @@ def _materialize(worktree: Path, *relpaths: str) -> None:
         p = worktree / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text('def test_x():\n    pass\n')
+
+
+def _role_asked_at(call_site: str) -> Literal['merge', 'task']:
+    """The role each gate's wrapper binds: the merge gate asks at merge."""
+    return 'merge' if call_site == 'merge_gate' else 'task'
 
 
 def _module_config(prefix: str) -> ModuleConfig:
@@ -214,7 +220,7 @@ class TestRunIsolatedConfirmGroupOutcome:
     def _run(self, verify_module, config, tmp_path):
         return asyncio.run(
             verify_module._run_isolated_confirm_group_observation(
-                tmp_path, config, _module_config('orchestrator'),
+                tmp_path, config, _module_config('orchestrator'), role='task',
             )
         ).outcome
 
@@ -461,7 +467,7 @@ class TestConfirmIsolatedRerunVerdictMergeGate:
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
                 worktree, config, module_configs, failing,
-                call_site='merge_gate', **kw,
+                call_site='merge_gate', role='merge', **kw,
             )
         )
 
@@ -676,7 +682,8 @@ class TestConfirmIsolatedRerunVerdictTotality:
     def _run(self, verify_module, config, module_configs, failing, worktree):
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
-                worktree, config, module_configs, failing, call_site='merge_gate',
+                worktree, config, module_configs, failing,
+                call_site='merge_gate', role='merge',
             )
         )
 
@@ -908,6 +915,7 @@ class TestConfirmIsolatedRerunVerdictNeverRaises:
 
     def _run(self, verify_module, config, module_configs, failing, worktree, **kw):
         kw.setdefault('call_site', 'merge_gate')
+        kw.setdefault('role', _role_asked_at(kw['call_site']))
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
                 worktree, config, module_configs, failing, **kw,
@@ -1094,7 +1102,7 @@ class TestConfirmIsolatedRerunVerdictMainProbe:
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
                 worktree, config, module_configs, failing,
-                call_site='main_probe', **kw,
+                call_site='main_probe', role='task', **kw,
             )
         )
 
@@ -1170,10 +1178,10 @@ class TestConfirmIsolatedRerunVerdictMainProbe:
     def test_run_verification_called_with_exactly_three_positionals(
         self, tmp_path: Path,
     ) -> None:
-        """No role / is_merge_verify kwargs — the main probe runs at
-        run_verification's own defaults. The sync side_effect would TypeError
-        on a fourth positional; this mirrors the existing suite's fake and is
-        the load-bearing shape pin."""
+        """The caller's role and no is_merge_verify: the main probe re-runs at
+        the role it was asked at. The sync side_effect would TypeError on a
+        fourth positional; this mirrors the existing suite's fake and is the
+        load-bearing shape pin."""
         from orchestrator import verify as verify_module
 
         _materialize(tmp_path, 'orchestrator/tests/test_x.py')
@@ -1193,7 +1201,7 @@ class TestConfirmIsolatedRerunVerdictMainProbe:
 
         assert len(rv.call_args.args) == 3, rv.call_args.args
         assert rv.call_args.args[0] is tmp_path, rv.call_args.args[0]
-        assert seen == [{'max_retries': 0}], seen
+        assert seen == [{'max_retries': 0, 'role': 'task'}], seen
 
     def test_grouping_helper_receives_the_main_probe_log_label(
         self, tmp_path: Path,
@@ -1379,7 +1387,7 @@ class TestRerunCommandRejectedIsUnconfirmable:
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
                 worktree, config, module_configs, failing,
-                call_site=call_site, **kw,
+                call_site=call_site, role=_role_asked_at(call_site), **kw,
             )
         )
 
@@ -1528,7 +1536,7 @@ class TestRerunSetupErrorsOnlyIsUnconfirmable:
             suppression = asyncio.run(
                 verify_module.confirm_isolated_rerun_verdict(
                     worktree, config, module_configs, failing,
-                    call_site=call_site, **kw,
+                    call_site=call_site, role=_role_asked_at(call_site), **kw,
                 )
             )
         rendered = [_fmt_log(call) for call in warning.call_args_list]
@@ -1770,7 +1778,7 @@ def _confirm_with_passing_rerun(
                 _failing_result(
                     test_output, failing_leg_categories=failing_leg_categories,
                 ),
-                call_site=call_site,
+                call_site=call_site, role=_role_asked_at(call_site),
             )
         )
     return s, rerun
@@ -1872,7 +1880,7 @@ class TestMainProbeStillJudgesCrashCoOccurringFailures:
             downgrade_ids = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
-                    _failing_result(XDIST_Q_TRUNCATED_OUTPUT),
+                    _failing_result(XDIST_Q_TRUNCATED_OUTPUT), role='task',
                 )
             )
 
@@ -2122,7 +2130,7 @@ class TestFailingLintOrTypeLegIsUnconfirmableAtBothGates:
             s = asyncio.run(
                 verify_module.confirm_isolated_rerun_verdict(
                     tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
-                    failing, call_site=call_site,
+                    failing, call_site=call_site, role=_role_asked_at(call_site),
                 )
             )
 
@@ -2154,7 +2162,7 @@ class TestConfirmIsolatedRerunVerdictIsPure:
                 asyncio.run(
                     verify_module.confirm_isolated_rerun_verdict(
                         tmp_path, config, [_module_config('orchestrator')],
-                        _failing_result(), call_site=site,
+                        _failing_result(), call_site=site, role=_role_asked_at(site),
                     )
                 )
             )
@@ -2264,7 +2272,7 @@ class TestConfirmIsolatedRerunVerdictIsPure:
                 asyncio.run(
                     verify_module.confirm_isolated_rerun_verdict(
                         tmp_path, config, [_module_config('orchestrator')],
-                        _failing_result(), call_site='merge_gate', now=fixed,
+                        _failing_result(), call_site='merge_gate', role='merge', now=fixed,
                     )
                 ).observed_at
                 for _ in range(2)
@@ -2290,7 +2298,7 @@ class TestConfirmIsolatedRerunVerdictIsPure:
                 asyncio.run(
                     verify_module.confirm_isolated_rerun_verdict(
                         tmp_path, config, [_module_config('orchestrator')],
-                        _failing_result(), call_site='merge_gate',
+                        _failing_result(), call_site='merge_gate', role='merge',
                     )
                 ).observed_at
                 for _ in range(2)
@@ -2486,6 +2494,7 @@ class TestMainProbeWrapperDelegates:
         return asyncio.run(
             verify_module._main_probe_failure_is_isolated_flake(
                 tmp_path, config, [_module_config('orchestrator')], _failing_result(),
+                role='task',
             )
         )
 
@@ -2507,7 +2516,7 @@ class TestMainProbeWrapperDelegates:
         with patch.object(verify_module, 'confirm_isolated_rerun_verdict', spy):
             asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
-                    tmp_path, config, module_configs, main_result,
+                    tmp_path, config, module_configs, main_result, role='task',
                 )
             )
 
@@ -2627,7 +2636,7 @@ class TestBothGatesShareOneDiscriminator:
             )
             probe_out = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
-                    tmp_path, config, module_configs, _failing_result(),
+                    tmp_path, config, module_configs, _failing_result(), role='task',
                 )
             )
 

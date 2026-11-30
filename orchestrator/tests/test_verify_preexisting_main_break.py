@@ -140,6 +140,7 @@ class TestVerifyFailureIsPreexistingOnMain:
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, module_configs, task_files,
                     FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -183,6 +184,7 @@ class TestNoTestsRanIsNeverInheritedFromMain:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['pkg/mod.py'], failing_result, git_ops,
+                    role='task',
                 )
             )
 
@@ -225,6 +227,7 @@ class TestVerifyFailureIsPreexistingFalseCases:
             return asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -286,6 +289,7 @@ class TestVerifyFailureIsPreexistingLifecycle:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -329,6 +333,7 @@ class TestVerifyFailureIsPreexistingLifecycle:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -390,6 +395,7 @@ class TestVerifyFailureProbeWorktreePlacement:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -496,6 +502,7 @@ class TestVerifyFailureIsPreexistingIntegration:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     task_wt, config, [], ['file.txt'], FAILING_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -573,6 +580,7 @@ class TestVerifyFailureProbeWarmSeed:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -619,6 +627,7 @@ class TestVerifyFailureProbeWarmSeed:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -668,6 +677,7 @@ class TestVerifyFailureProbeWarmSeed:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -1178,6 +1188,7 @@ class TestPreexistingForkProbesOnlyRedModules:
         return asyncio.run(verify_module.verify_failure_is_preexisting_on_main(
             worktree, main_probe.config, list(PROBE_MODULES.values()),
             ['b/src/x.py'], failing_result, main_probe.git_ops,
+            role='merge',
         ))
 
     def test_red_ids_wholly_on_main_in_their_one_module(
@@ -1289,6 +1300,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, mock_git_ops,
+                    role='merge',
                 )
             )
         return result, baseline_mock, legacy_probe_mock
@@ -1363,6 +1375,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, mock_git_ops,
+                    role='merge',
                 )
             )
 
@@ -1402,6 +1415,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='merge',
                 )
             )
 
@@ -1448,6 +1462,7 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, mock_git_ops,
+                    role='merge',
                 )
             )
 
@@ -1545,6 +1560,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1603,6 +1619,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1649,6 +1666,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, opaque_main_result,
+                    role='task',
                 )
             )
 
@@ -1692,6 +1710,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, lint_shaped_main_result,
+                    role='task',
                 )
             )
 
@@ -1715,6 +1734,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, [], LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1761,6 +1781,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1795,6 +1816,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, LOAD_FLAKE_MAIN_RESULT,
+                    role='task',
                 )
             )
 
@@ -1842,6 +1864,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, co_occurring_lint_break,
+                    role='task',
                 )
             )
 
@@ -1887,6 +1910,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, co_occurring_type_break,
+                    role='task',
                 )
             )
 
@@ -1961,6 +1985,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     probe_worktree, config, module_configs, two_group_main_result,
+                    role='task',
                 )
             )
 
@@ -2076,6 +2101,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, module_configs, ['src/foo.py'],
                     LOAD_FLAKE_MAIN_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -2136,6 +2162,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, module_configs, ['src/foo.py'],
                     LOAD_FLAKE_MAIN_RESULT, git_ops,
+                    role='task',
                 )
             )
             assert second_result == (False, ''), second_result
@@ -2185,6 +2212,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, module_configs, ['src/foo.py'],
                     LOAD_FLAKE_MAIN_RESULT, git_ops,
+                    role='task',
                 )
             )
 
@@ -2227,6 +2255,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -2262,6 +2291,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -2294,6 +2324,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -2324,6 +2355,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], FAILING_RESULT, mock_git_ops,
+                    role='task',
                 )
             )
 
@@ -2589,6 +2621,7 @@ class TestIdDiffFastPathSkippedOnMainGuard:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.py'], failing_result, mock_git_ops,
+                    role='merge',
                 )
             )
         return result, legacy_probe_mock

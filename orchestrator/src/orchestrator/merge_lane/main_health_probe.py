@@ -165,7 +165,7 @@ async def _bare_main_fails_alike(
     """``(is_preexisting, probe_sha)``: whether bare main fails *verify*'s way, at which sha."""
     return await verify_failure_is_preexisting_on_main(
         req.worktree, req.config, req.module_configs, req.task_files,
-        verify, git_ops,
+        verify, git_ops, role='merge',
         flake_sink=_main_probe_flake_sink(
             req, event_store=event_store, escalation_queue=escalation_queue,
         ),

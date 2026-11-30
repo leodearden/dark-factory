@@ -11627,7 +11627,7 @@ class TaskWorkflow:
                 # main SHA — avoids the TOCTOU window of a second get_main_sha() call.
                 _is_inherited, _probe_sha = await verify_failure_is_preexisting_on_main(
                     self.worktree, self.config, self._module_configs,
-                    self._task_files, result, self.git_ops,
+                    self._task_files, result, self.git_ops, role='task',
                 )
             else:
                 _is_inherited, _probe_sha = False, ''
