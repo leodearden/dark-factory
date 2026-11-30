@@ -991,6 +991,10 @@ class TestReportedDescriptionsAreNotClaims:
                 'The runbook describes task 5422 which merged as the fix', 'reify',
                 ('applied_work', 'task', '5422'), id='relative-clause-in-scope',
             ),
+            pytest.param(
+                'The hotfix described in task 5422 shipped as soon as merged', 'reify',
+                ('applied_work', 'task', '5422'), id='shipped-as-soon-as-merged',
+            ),
         ],
     )
     def test_an_as_without_a_completion_marker_does_not_blank_the_scope(

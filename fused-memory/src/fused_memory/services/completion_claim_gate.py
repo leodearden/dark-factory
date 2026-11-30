@@ -35,8 +35,8 @@ constantly stops being read.
 A claim must also be ASSERTED (task 6677). A marker inside a quotation,
 governed by a modal or a bare base-form 'be' (task 11770), inside a
 conditional/interrogative, present-tense temporal or imperative scope, in
-attributive position, or a completion marker heading a describe verb's as-complement
-(task 12261) is not a claim. Nor is
+attributive position, or heading a describe verb's as-complement (task 12261),
+is not a claim. Nor is
 a bare participle after a temporal cue ('until merged') a claim about an earlier
 ref (task 7811). A marker predicated of a ref that a contingency, necessity or
 simulation head governs ('depends on task N having landed', 'needs task N merged
@@ -248,13 +248,15 @@ _DEPENDENCY_REF_RE: re.Pattern[str] = re.compile(
     r'\bdependency\s+(\d+)\b(?!\.\d)', re.IGNORECASE,
 )
 
+_COMPLETION_FILLER: str = r'been|already|now|fully'
+
 APPLIED_WORK_RE: re.Pattern[str] = re.compile(
     r'\b(?:'
     # bare past-tense/participle completion words that read as a completion of
     # the anchored work even without a copula ("task N landed").
     r'(?<!-)(?:landed|merged|shipped)|'
-    # copula/auxiliary + (been/already/now/fully)* + completion word
-    r'(?:is|are|was|were|has|have|had|been)\s+(?:been\s+|already\s+|now\s+|fully\s+)*'
+    # copula/auxiliary + filler run + completion word
+    r'(?:is|are|was|were|has|have|had|been)\s+(?:(?:' + _COMPLETION_FILLER + r')\s+)*'
     r'(?:landed|merged|shipped|' + _APPLIED_PARTICIPLES + r')'
     r')\b',
     re.IGNORECASE,
@@ -302,9 +304,11 @@ _PRESENT_AUXILIARY_RE: re.Pattern[str] = re.compile(
 )
 _DESCRIPTION_CUE: str = r'(?<![-\w])describ(?:e|es|ed|ing)'
 # An 'as' complement whose head is a completion marker, composed from _MARKER_FAMILIES so
-# the gate and the claims it blanks share one vocabulary.
+# the gate and the claims it blanks share one vocabulary. Composing by pattern text drops
+# a family's own flags, so every family must be IGNORECASE-only, as the gate is. The
+# closing 'as' of the temporal cue 'as soon as' heads no complement.
 _AS_MARKER_COMPLEMENT_RE: re.Pattern[str] = re.compile(
-    r'\bas\s+(?:(?:having|been|being|already|now|fully)\s+)*(?:'
+    r'(?<!\bsoon\s)\bas\s+(?:(?:having|being|' + _COMPLETION_FILLER + r')\s+)*(?:'
     + r'|'.join(family.pattern for family, _kind in _MARKER_FAMILIES)
     + r')',
     re.IGNORECASE,
@@ -446,7 +450,9 @@ _IMPERATIVE_HEAD_RE: re.Pattern[str] = re.compile(
 # bare 'as' ('merged as planned', 'filed as #2228') heads no such complement (pinned by
 # tests/test_completion_claim_mood.py::TestReportedDescriptionsAreNotClaims).
 # Each row is (cue, scope gate): evidence the scope must contain before it is
-# blanked, where None means always blank.
+# blanked, where None means always blank. A firing gate blanks the WHOLE scope, cue
+# to barrier, not just the evidence it matched: a describe gate also blanks any
+# predicate of the writer's own that sits between the cue and the 'as'.
 # The imperative head is clause-initial, so it is the one row outside
 # _MID_CLAUSE_MOOD_CUES. A verbless temporal clause ('holds once merged') has no
 # tense to read; binding handles it instead (_FORWARD_ONLY_LEAD_RE).
