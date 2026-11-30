@@ -18,6 +18,7 @@ from orchestrator.agents.live_task_status import (
     FactsUnavailable,
     LiveTaskFacts,
     Lookup,
+    TaskRef,
     TaskStatusEntry,
     combine_task_facts,
     parse_task_facts,
@@ -101,9 +102,9 @@ class TestParseTaskFacts:
 
         assert facts.read_at == datetime(2026, 11, 13, 15, 4, 5, tzinfo=UTC)
         assert facts.read_at.tzinfo is not None
-        assert [(entry.project_id, entry.task_id) for entry in facts.tasks] == [
-            ('dark_factory', '3651'), ('dark_factory', '9261'), ('dark_factory', '77'),
-            ('reify', '132'), ('dark_factory', '3127'),
+        assert [entry.ref for entry in facts.tasks] == [
+            TaskRef('dark_factory', '3651'), TaskRef('dark_factory', '9261'), TaskRef('dark_factory', '77'),
+            TaskRef('reify', '132'), TaskRef('dark_factory', '3127'),
         ]
         assert facts.ambiguous == ('3674', '3675')
         assert facts.omitted_tasks == 2
@@ -111,11 +112,13 @@ class TestParseTaskFacts:
 
         merged, waiting, missing, unchecked, mentioned = facts.tasks
         assert merged == TaskStatusEntry(
-            project_id='dark_factory', task_id='3651', binding=Binding.STRUCTURAL,
+            ref=TaskRef('dark_factory', '3651'), binding=Binding.STRUCTURAL,
             lookup=Lookup.FOUND, status='done', title='Short title', reason=None,
             waits_on=(), finished_how='merged', finished_commit='8ca12d33a1b2c3d4',
         )
-        assert waiting.waits_on == (('dark_factory:3057', 'pending'), ('reify:12', 'in-progress'))
+        assert waiting.waits_on == (
+            (TaskRef('dark_factory', '3057'), 'pending'), (TaskRef('reify', '12'), 'in-progress'),
+        )
         assert waiting.status == 'pending'
         assert missing.lookup is Lookup.NO_SUCH_TASK
         assert (missing.status, missing.title, missing.reason) == (None, None, None)
@@ -139,6 +142,11 @@ class TestParseTaskFacts:
         (entry,) = _parsed(_field(_found(finished={'how': 'found_on_main', 'commit': None}))).tasks
 
         assert (entry.finished_how, entry.finished_commit) == ('found_on_main', None)
+
+    @pytest.mark.parametrize(('project_id', 'task_id'), [('', '3651'), ('dark_factory', '')])
+    def test_a_task_ref_refuses_an_empty_part(self, project_id, task_id):
+        with pytest.raises(ValueError, match='non-empty'):
+            TaskRef(project_id, task_id)
 
     def test_the_enums_carry_the_c3_wire_words(self):
         assert [kind.value for kind in Binding] == ['structural', 'mentioned']
@@ -396,7 +404,7 @@ class TestRenderAgreesWithFusedMemory:
         assert _groups(rendered) == fixture['groups']
 
 
-def _refs(facts: LiveTaskFacts) -> list[tuple[str, Binding, Lookup]]:
+def _refs(facts: LiveTaskFacts) -> list[tuple[TaskRef, Binding, Lookup]]:
     return [(entry.ref, entry.binding, entry.lookup) for entry in facts.tasks]
 
 
@@ -426,10 +434,10 @@ class TestCombineTaskFacts:
         )
 
         assert _refs(combined) == [
-            ('dark_factory:9261', Binding.STRUCTURAL, Lookup.FOUND),
-            ('dark_factory:3651', Binding.STRUCTURAL, Lookup.FOUND),
-            ('dark_factory:4725', Binding.STRUCTURAL, Lookup.FOUND),
-            ('dark_factory:3127', Binding.MENTIONED, Lookup.FOUND),
+            (TaskRef('dark_factory', '9261'), Binding.STRUCTURAL, Lookup.FOUND),
+            (TaskRef('dark_factory', '3651'), Binding.STRUCTURAL, Lookup.FOUND),
+            (TaskRef('dark_factory', '4725'), Binding.STRUCTURAL, Lookup.FOUND),
+            (TaskRef('dark_factory', '3127'), Binding.MENTIONED, Lookup.FOUND),
         ]
 
     @pytest.mark.parametrize('answered', [_found(), _no_such('dark_factory:3651')], ids=['found', 'no-such-task'])

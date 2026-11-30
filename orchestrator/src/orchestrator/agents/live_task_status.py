@@ -17,6 +17,7 @@ __all__ = [
     'FactsUnavailable',
     'LiveTaskFacts',
     'Lookup',
+    'TaskRef',
     'TaskStatusEntry',
     'combine_task_facts',
     'parse_task_facts',
@@ -37,14 +38,27 @@ class Lookup(StrEnum):
     COULD_NOT_CHECK = 'could_not_check'
 
 
-WaitsOn = tuple[tuple[str, str], ...]
-"""Each task a found task waits on, as its ``'project:id'`` ref and its status."""
+@dataclass(frozen=True)
+class TaskRef:
+    """A task as the C3 wire's ``'project:id'`` ref names it, split once at the boundary."""
+
+    project_id: str
+    task_id: str
+
+    def __post_init__(self) -> None:
+        if not self.project_id or not self.task_id:
+            raise ValueError(
+                f'TaskRef needs a non-empty project_id and task_id, got {self.project_id!r}, {self.task_id!r}',
+            )
+
+
+WaitsOn = tuple[tuple[TaskRef, str], ...]
+"""Each task a found task waits on, with its status."""
 
 
 @dataclass(frozen=True)
 class TaskStatusEntry:
-    project_id: str
-    task_id: str
+    ref: TaskRef
     binding: Binding
     lookup: Lookup
     status: str | None
@@ -59,23 +73,17 @@ class TaskStatusEntry:
         if broken is not None:
             raise ValueError(f'TaskStatusEntry for {self.ref!r} breaks an invariant: {broken}')
 
-    @property
-    def ref(self) -> str:
-        return f'{self.project_id}:{self.task_id}'
-
 
 def _entry_defect(entry: TaskStatusEntry) -> str | None:
-    if not entry.project_id or not entry.task_id:
-        return f'project_id and task_id are non-empty (got {entry.project_id!r}, {entry.task_id!r})'
+    refs = [entry.ref, *(ref for ref, _ in entry.waits_on)]
+    if not all(isinstance(ref, TaskRef) for ref in refs):
+        return f'the ref and every waits_on ref are TaskRefs (got {refs!r})'
     if not isinstance(entry.binding, Binding) or not isinstance(entry.lookup, Lookup):
         return f'binding and lookup are enum members (got {entry.binding!r}, {entry.lookup!r})'
     if (entry.reason is not None) != (entry.lookup is Lookup.COULD_NOT_CHECK):
         return f'reason is set iff COULD_NOT_CHECK (lookup={entry.lookup}, reason={entry.reason!r})'
     if (entry.status is not None) != (entry.lookup is Lookup.FOUND):
         return f'status is set iff FOUND (lookup={entry.lookup}, status={entry.status!r})'
-    unsplit = [ref for ref, _ in entry.waits_on if _split_ref(ref) is None]
-    if unsplit:
-        return f"every waits_on ref is 'project:id' (got {unsplit!r})"
     return None
 
 
@@ -147,11 +155,9 @@ def _parse(value: object) -> LiveTaskFacts | FactsUnavailable:
 
 def _entry(value: object, where: str) -> TaskStatusEntry:
     entry = _mapping(value, where)
-    project_id, task_id = _ref(entry.get('ref'), f'{where}.ref')
     finished_how, finished_commit = _finished_parts(entry.get('finished'), f'{where}.finished')
     return TaskStatusEntry(
-        project_id=project_id,
-        task_id=task_id,
+        ref=_ref(entry.get('ref'), f'{where}.ref'),
         binding=_member(Binding, entry, 'binding', where),
         lookup=_member(Lookup, entry, 'lookup', where),
         status=_optional_text(entry, 'status', where),
@@ -168,7 +174,7 @@ def _waits_on(value: object, where: str) -> WaitsOn:
         raise TypeError(f'{where} is not a list: {value!r}')
     waiting = [_mapping(item, f'{where}[{index}]') for index, item in enumerate(value)]
     return tuple(
-        (_text(item, 'ref', f'{where}[{index}]'), _text(item, 'status', f'{where}[{index}]'))
+        (_ref(item.get('ref'), f'{where}[{index}].ref'), _text(item, 'status', f'{where}[{index}]'))
         for index, item in enumerate(waiting)
     )
 
@@ -192,16 +198,12 @@ def _read_at(value: object) -> datetime:
     return read_at
 
 
-def _ref(value: object, where: str) -> tuple[str, str]:
-    split = _split_ref(value) if isinstance(value, str) else None
-    if split is None:
-        raise ValueError(f"{where} is not a 'project:id' ref: {value!r}")
-    return split
-
-
-def _split_ref(ref: str) -> tuple[str, str] | None:
-    project_id, colon, task_id = ref.partition(':')
-    return (project_id, task_id) if colon and project_id and task_id else None
+def _ref(value: object, where: str) -> TaskRef:
+    if isinstance(value, str):
+        project_id, colon, task_id = value.partition(':')
+        if colon and project_id and task_id:
+            return TaskRef(project_id, task_id)
+    raise ValueError(f"{where} is not a 'project:id' ref: {value!r}")
 
 
 _E = TypeVar('_E', bound=StrEnum)
@@ -281,7 +283,7 @@ def _unread_reasons(field: LiveTaskFacts | FactsUnavailable) -> tuple[str, ...]:
 
 def _merged_entries(fields: Sequence[LiveTaskFacts]) -> tuple[TaskStatusEntry, ...]:
     """Each ref once, at its first position, structural entries ahead of mentioned ones."""
-    merged: dict[str, TaskStatusEntry] = {}
+    merged: dict[TaskRef, TaskStatusEntry] = {}
     for field in fields:
         for entry in field.tasks:
             kept = merged.get(entry.ref)
@@ -298,7 +300,7 @@ def _merged_entry(kept: TaskStatusEntry, later: TaskStatusEntry) -> TaskStatusEn
 
 def _merged_ambiguous(fields: Sequence[LiveTaskFacts], tasks: Sequence[TaskStatusEntry]) -> tuple[str, ...]:
     """Every field's ambiguous numbers in order, once each, minus any merged task's id."""
-    bound = {entry.task_id for entry in tasks}
+    bound = {entry.ref.task_id for entry in tasks}
     numbers = dict.fromkeys(number for field in fields for number in field.ambiguous)
     return tuple(number for number in numbers if number not in bound)
 
@@ -323,7 +325,8 @@ def render_live_task_status(
     if isinstance(facts, FactsUnavailable):
         return f'**Live task status** could not be read from the task store: {facts.reason}'
     project = normalize_project_id(project_id)
-    shown = [entry for entry in facts.tasks if (entry.project_id, entry.task_id) != (project, own_task_id)]
+    own = TaskRef(project, own_task_id) if own_task_id else None
+    shown = [entry for entry in facts.tasks if entry.ref != own]
     lines = [*_group_lines(shown, project), *_trailing_lines(facts)]
     if not lines:
         return ''
@@ -395,10 +398,9 @@ def _fit_title(title: str) -> str:
     return word_boundary_head(title, TITLE_LIMIT - 1) + '…'
 
 
-def _label(ref: str, project: str) -> str:
+def _label(ref: TaskRef, project: str) -> str:
     """The bare task id for *project*'s own task, else the whole 'project:id' ref."""
-    project_id, _, task_id = ref.partition(':')
-    return task_id if project_id == project else ref
+    return ref.task_id if ref.project_id == project else f'{ref.project_id}:{ref.task_id}'
 
 
 def _line_if(heading: str, items: Sequence[str]) -> Iterator[str]:
