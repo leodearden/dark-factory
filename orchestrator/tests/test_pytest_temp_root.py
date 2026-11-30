@@ -6,7 +6,6 @@ import asyncio
 import getpass
 import logging
 import os
-import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -187,9 +186,6 @@ async def test_a_root_that_cannot_be_removed_is_named_in_a_warning(
         parent.chmod(0o700)
 
 
-WAIT_SECS = 10.0
-
-
 async def _yield_to_the_loop(times: int) -> None:
     for _ in range(times):
         await asyncio.sleep(0)
@@ -202,11 +198,11 @@ async def test_a_leg_cancelled_while_its_root_is_being_allocated_leaves_no_root(
 
     with held_under_private_roots(os, 'mkdir') as hold:
         task = asyncio.create_task(leg())
-        assert await asyncio.to_thread(hold.entered.wait, WAIT_SECS)
+        await hold.entered()
         task.cancel()
-        hold.release.set()
-        await asyncio.wait([task], timeout=WAIT_SECS)
-        assert await asyncio.to_thread(hold.finished.wait, WAIT_SECS)
+        hold.release()
+        await wait_responsive(asyncio.wait([task]), label='the cancelled leg to end')
+        await hold.finished()
 
     assert task.cancelled()
     assert list(private_roots_dir().iterdir()) == []
@@ -225,17 +221,17 @@ async def test_a_leg_cancelled_again_while_its_root_is_being_removed_ends_only_o
             in_body.set()
             await asyncio.Event().wait()
 
-    with held_under_private_roots(shutil, 'rmtree') as hold:
+    with held_under_private_roots(os, 'rmdir') as hold:
         task = asyncio.create_task(leg())
         await wait_responsive(in_body.wait(), label='the leg to reach its body')
         task.cancel()
-        assert await asyncio.to_thread(hold.entered.wait, WAIT_SECS)
+        await hold.entered()
         task.cancel()
         await _yield_to_the_loop(5)
 
         assert not task.done(), 'the leg ended while its root was still being removed'
-        hold.release.set()
-        await asyncio.wait([task], timeout=WAIT_SECS)
+        hold.release()
+        await wait_responsive(asyncio.wait([task]), label='the leg to end once its root is removed')
 
     assert task.cancelled()
     [root] = roots

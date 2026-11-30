@@ -19,12 +19,45 @@ from pathlib import Path
 import pytest
 from _held_private_root_call import held_under_private_roots
 from _host_pytest_temp_root import listing, seed_dead_session_dirs
+from _orch_helpers import wait_responsive
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.pytest_temp_root import private_roots_dir
 from orchestrator.verify import run_verification
 
 pytestmark = pytest.mark.usefixtures('code_default_config')
+
+
+@pytest.fixture
+def temp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / 'tmp'
+    directory.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(directory))
+    return directory
+
+
+@pytest.fixture
+def worktree(tmp_path: Path) -> Path:
+    directory = tmp_path / 'worktree'
+    directory.mkdir()
+    return directory
+
+
+def verify_config(worktree: Path, test_command: str) -> tuple[OrchestratorConfig, ModuleConfig]:
+    config = OrchestratorConfig(
+        project_root=worktree,
+        verify_admission_enabled=False,
+        verify_use_cgroup_scope=False,
+        verify_cold_preprovision_command='',
+        verify_env={},
+    )
+    module = ModuleConfig(
+        prefix='__fallback__',
+        test_command=test_command,
+        lint_command=None,
+        type_check_command=None,
+    )
+    return config, module
 
 TEMPROOT_RECORDER = '''\
 import os
@@ -67,31 +100,14 @@ def write_nested_project(worktree: Path, probe_dirs: tuple[str, ...]) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize('shape', LEG_SHAPES.values(), ids=LEG_SHAPES.keys())
 async def test_a_nested_session_in_a_leg_leaves_the_hosts_default_temp_root_untouched(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: LegShape,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, temp_dir: Path, worktree: Path, shape: LegShape,
 ) -> None:
     host = tmp_path / 'host-temp'
     seed_dead_session_dirs(host)
     before = listing(host)
     monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(host))
-    temp_dir = tmp_path / 'tmp'
-    temp_dir.mkdir()
-    monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
-    worktree = tmp_path / 'worktree'
-    worktree.mkdir()
     write_nested_project(worktree, shape.probe_dirs)
-    config = OrchestratorConfig(
-        project_root=worktree,
-        verify_admission_enabled=False,
-        verify_use_cgroup_scope=False,
-        verify_cold_preprovision_command='',
-        verify_env={},
-    )
-    module = ModuleConfig(
-        prefix='__fallback__',
-        test_command=shape.test_command,
-        lint_command=None,
-        type_check_command=None,
-    )
+    config, module = verify_config(worktree, shape.test_command)
 
     result = await run_verification(
         worktree, config, module, allow_cold_cache=False, max_retries=0, role='task',
@@ -157,26 +173,9 @@ def write_chained_sessions_leg(worktree: Path) -> str:
 )
 @pytest.mark.asyncio
 async def test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    temp_dir: Path, worktree: Path,
 ) -> None:
-    temp_dir = tmp_path / 'tmp'
-    temp_dir.mkdir()
-    monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
-    worktree = tmp_path / 'worktree'
-    worktree.mkdir()
-    config = OrchestratorConfig(
-        project_root=worktree,
-        verify_admission_enabled=False,
-        verify_use_cgroup_scope=False,
-        verify_cold_preprovision_command='',
-        verify_env={},
-    )
-    module = ModuleConfig(
-        prefix='__fallback__',
-        test_command=write_chained_sessions_leg(worktree),
-        lint_command=None,
-        type_check_command=None,
-    )
+    config, module = verify_config(worktree, write_chained_sessions_leg(worktree))
 
     result = await run_verification(
         worktree, config, module, allow_cold_cache=False, max_retries=0, role='task',
@@ -194,41 +193,21 @@ async def test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_u
         )
 
 
-WAIT_SECS = 10.0
-
-
 @pytest.mark.asyncio
 async def test_a_verify_cancelled_while_its_leg_root_is_being_allocated_leaves_no_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    temp_dir: Path, worktree: Path,
 ) -> None:
-    temp_dir = tmp_path / 'tmp'
-    temp_dir.mkdir()
-    monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
-    worktree = tmp_path / 'worktree'
-    worktree.mkdir()
-    config = OrchestratorConfig(
-        project_root=worktree,
-        verify_admission_enabled=False,
-        verify_use_cgroup_scope=False,
-        verify_cold_preprovision_command='',
-        verify_env={},
-    )
-    module = ModuleConfig(
-        prefix='__fallback__',
-        test_command='true',
-        lint_command=None,
-        type_check_command=None,
-    )
+    config, module = verify_config(worktree, 'true')
 
     with held_under_private_roots(os, 'mkdir') as hold:
         task = asyncio.create_task(run_verification(
             worktree, config, module, allow_cold_cache=False, max_retries=0, role='task',
         ))
-        assert await asyncio.to_thread(hold.entered.wait, WAIT_SECS)
+        await hold.entered()
         task.cancel()
-        hold.release.set()
-        await asyncio.wait([task], timeout=WAIT_SECS)
-        assert await asyncio.to_thread(hold.finished.wait, WAIT_SECS)
+        hold.release()
+        await wait_responsive(asyncio.wait([task]), label='the cancelled verify to end')
+        await hold.finished()
 
     assert task.done()
     assert list(private_roots_dir().iterdir()) == []
