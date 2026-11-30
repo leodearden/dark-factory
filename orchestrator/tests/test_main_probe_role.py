@@ -1,0 +1,193 @@
+"""The main-health probe runs every verify at its CALLER's role.
+
+``verify.verify_failure_is_preexisting_on_main`` is reached from the task path
+(role ``task``) and from the merge lane (role ``merge``). Whichever caller asks,
+the signature probe and both isolated confirm re-runs are admitted under that
+caller's role, and only a merge-role caller pays for the junit baseline diff
+(design: plans/verify-oversubscription-control-prd.md §10).
+
+The verifies themselves are recorders standing in for ``run_scoped_verification``
+and ``run_verification``; ``MainProbeHarness`` supplies the main-probe worktree
+and the main SHA.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Literal
+from unittest.mock import patch
+
+import pytest
+from _main_probe_doubles import MainProbeHarness
+
+from orchestrator import verify
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.verify import VerifyResult
+
+MAIN_SHA = 'feedface' * 5
+MODULE = ModuleConfig(prefix='orchestrator', test_command='pytest tests')
+TEST_FILE = 'orchestrator/tests/test_x.py'
+NODE_A = f'{TEST_FILE}::test_a'
+JUNIT_A = 'tests.test_x::test_a'
+
+PASSED = VerifyResult(
+    passed=True, test_output='', lint_output='', type_output='', summary='all checks passed',
+)
+
+COMPILE_ERROR = VerifyResult(
+    passed=False,
+    test_output='',
+    lint_output='',
+    type_output='error TS2322: StatusBar.tsx:12',
+    summary='tsc failed',
+    cause_hint='error TS2322: StatusBar.tsx',
+    category='compile_error',
+)
+
+TEST_FAILURE = VerifyResult(
+    passed=False,
+    test_output=f'FAILED {NODE_A} - AssertionError\n1 failed, 900 passed in 60.00s\n',
+    lint_output='',
+    type_output='',
+    summary='Failures: tests failed',
+    cause_hint=f'FAILED {NODE_A}',
+    category='test_failure',
+)
+
+JUNIT_TEST_FAILURE = VerifyResult(
+    passed=False,
+    test_output=TEST_FAILURE.test_output,
+    lint_output='',
+    type_output='',
+    summary='Failures: tests failed',
+    cause_hint=f'FAILED {NODE_A}',
+    category='test_failure',
+    failing_test_ids=[JUNIT_A],
+    failing_leg_categories=['test_failure'],
+)
+
+Role = Literal['merge', 'task']
+ROLES: tuple[Role, ...] = ('merge', 'task')
+
+
+@pytest.fixture(autouse=True)
+def _fresh_probe_caches() -> Iterator[None]:
+    verify.clear_main_probe_caches()
+    yield
+    verify.clear_main_probe_caches()
+
+
+class _MainSide:
+    """Bare main as the probe sees it: what each verify answers, and the role it was asked at."""
+
+    def __init__(self, tmp_path: Path, *, scoped: VerifyResult, rerun: VerifyResult = PASSED) -> None:
+        self.config = OrchestratorConfig(
+            project_root=tmp_path,
+            max_concurrent_tasks=1,
+            git=GitConfig(
+                main_branch='main', branch_prefix='task/', remote='origin',
+                worktree_dir='.worktrees',
+            ),
+        )
+        self.probe = MainProbeHarness(self.config, MAIN_SHA, tmp_path / 'probe')
+        probe_test_file = tmp_path / 'probe' / TEST_FILE
+        probe_test_file.parent.mkdir(parents=True)
+        probe_test_file.write_text('def test_a():\n    pass\n')
+        self.task_worktree = tmp_path / 'task-wt'
+        self.task_worktree.mkdir()
+        self.scoped = scoped
+        self.rerun = rerun
+        self.scoped_roles: list[str | None] = []
+        self.rerun_roles: list[str | None] = []
+
+    async def run_scoped_verification(self, worktree, config, module_configs, task_files=None, **kwargs):
+        self.scoped_roles.append(kwargs.get('role'))
+        return self.scoped
+
+    async def run_verification(self, worktree, config, module_config=None, **kwargs):
+        self.rerun_roles.append(kwargs.get('role'))
+        return self.rerun
+
+    def all_roles(self) -> list[str | None]:
+        return [*self.scoped_roles, *self.rerun_roles]
+
+    async def classify(self, failing: VerifyResult, *, role: Role) -> tuple[bool, str]:
+        with (
+            patch.object(verify, 'run_scoped_verification', side_effect=self.run_scoped_verification),
+            patch.object(verify, 'run_verification', side_effect=self.run_verification),
+        ):
+            return await verify.verify_failure_is_preexisting_on_main(
+                self.task_worktree, self.config, [MODULE], None, failing, self.probe.git_ops,
+                role=role,
+            )
+
+
+class TestSignatureProbeRunsAtTheCallersRole:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('role', ROLES)
+    async def test_the_signature_probe_carries_the_callers_role(self, tmp_path: Path, role: Role) -> None:
+        main = _MainSide(tmp_path, scoped=COMPILE_ERROR)
+
+        verdict = await main.classify(COMPILE_ERROR, role=role)
+
+        assert verdict == (True, MAIN_SHA)
+        assert main.scoped_roles == [role]
+
+
+class TestBaselineDiffIsMergeOnly:
+    @pytest.mark.asyncio
+    async def test_a_task_caller_never_launches_a_merge_role_baseline_probe(
+        self, tmp_path: Path,
+    ) -> None:
+        main = _MainSide(tmp_path, scoped=PASSED)
+
+        verdict = await main.classify(JUNIT_TEST_FAILURE, role='task')
+
+        assert verdict == (False, '')
+        assert 'merge' not in main.all_roles()
+        assert main.scoped_roles == ['task']
+
+    @pytest.mark.asyncio
+    async def test_a_merge_caller_still_probes_main_baseline_at_merge(self, tmp_path: Path) -> None:
+        baseline_probe = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='',
+            summary='main side', failing_test_ids=[JUNIT_A],
+        )
+        failing = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='',
+            summary='Failures: tests failed', category='test_failure',
+            failing_test_ids=[JUNIT_A],
+        )
+        main = _MainSide(tmp_path, scoped=baseline_probe)
+
+        verdict = await main.classify(failing, role='merge')
+
+        assert verdict == (True, MAIN_SHA)
+        assert main.scoped_roles == ['merge']
+
+
+class TestConfirmRerunsRunAtTheCallersRole:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('role', ROLES)
+    async def test_the_signature_match_confirm_rerun_carries_the_callers_role(
+        self, tmp_path: Path, role: Role,
+    ) -> None:
+        main = _MainSide(tmp_path, scoped=TEST_FAILURE, rerun=PASSED)
+
+        verdict = await main.classify(TEST_FAILURE, role=role)
+
+        assert verdict == (False, ''), 'the isolated re-run passed: a load flake, not a red main'
+        assert main.scoped_roles == [role]
+        assert main.rerun_roles == [role]
+
+    @pytest.mark.asyncio
+    async def test_the_mu_fork_confirm_rerun_carries_merge(self, tmp_path: Path) -> None:
+        verify.seed_main_baseline(MAIN_SHA, frozenset({JUNIT_A}))
+        main = _MainSide(tmp_path, scoped=PASSED, rerun=PASSED)
+
+        verdict = await main.classify(JUNIT_TEST_FAILURE, role='merge')
+
+        assert verdict == (False, ''), 'the isolated re-run passed: a load flake, not a red main'
+        assert main.scoped_roles == []
+        assert main.rerun_roles == ['merge']

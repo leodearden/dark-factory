@@ -30,6 +30,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _main_probe_doubles import MainProbeHarness
 from _orch_helpers import make_placeholder_future
 from escalation.queue import EscalationQueue
 
@@ -295,6 +296,47 @@ class TestDeferredVerdict:
 
         assert healed == []
         assert queue.get_pending() == []
+
+
+# ---------------------------------------------------------------------------
+# (e) The merge lane asks bare main at its own role, merge
+
+
+def _main_failing_differently(tmp_path: Path, config: OrchestratorConfig) -> MainProbeHarness:
+    """Bare main fails with no category, so no signature matches and no confirm re-run runs."""
+    harness = MainProbeHarness(config, MAIN_SHA, tmp_path / 'probe')
+    harness.whole_tree_ids = []
+    return harness
+
+
+class TestMergeLaneProbesBareMainAtMerge:
+    def test_the_synchronous_classifier_probes_at_merge(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        harness = _main_failing_differently(tmp_path, config)
+
+        with harness.patched():
+            outcome = asyncio.run(classify_main_health_red(
+                harness.git_ops, _request(tmp_path, config), COMPILE_ERROR,
+            ))
+
+        assert outcome is None
+        assert harness.whole_tree_runs[0]['role'] == 'merge'
+
+    def test_the_deferred_probe_probes_at_merge(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        harness = _main_failing_differently(tmp_path, config)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def spawn_and_settle() -> None:
+            assert spawn_main_health_probe(
+                handles, harness.git_ops, _request(tmp_path, config), COMPILE_ERROR,
+            )
+            await asyncio.gather(*handles.background_tasks)
+
+        with harness.patched():
+            asyncio.run(spawn_and_settle())
+
+        assert harness.whole_tree_runs[0]['role'] == 'merge'
 
 
 # ---------------------------------------------------------------------------
