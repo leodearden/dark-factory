@@ -3371,8 +3371,10 @@ class TaskWorkflow:
             # high-priority or span several files as long as the change is
             # mechanically simple.  Falls through to the architect path when
             # SIMPLE_TASK gives up (no plan written, no steps marked done,
-            # agent failure).  metadata.force_full_path is the hard escape
-            # that always forces the full path.
+            # agent failure), except that a provider 5xx requeues instead of
+            # running the architect into the same outage (PRD decision 9).
+            # metadata.force_full_path is the hard escape that always forces
+            # the full path.
             if self._should_run_simple_task():
                 self._enter_phase(WorkflowState.PLAN)
                 simple_outcome = await self._run_simple_task()
@@ -5682,11 +5684,12 @@ class TaskWorkflow:
           ``BlastRadiusResult.repend_error``, which
           ``_requeue_on_lock_conflict`` hands to the exit-write ledger.
           Routing it through here would be a duplicate write.
-        * ``_run_simple_task`` — it no longer uses REQUEUED as a
-          fall-through (its give-up sentinel is ``None``). Any REQUEUED it
-          returns is either ``_requeue_on_lock_conflict``'s (the bullet
-          above) or an exit handler's verdict, whose status write that
-          handler made.
+        * ``_run_simple_task`` — its provider-5xx exit IS a member, through
+          :meth:`_exit_requeued`. Its other REQUEUED returns are not: it no
+          longer uses REQUEUED as a fall-through (its give-up sentinel is
+          ``None``), so any other REQUEUED it returns is either
+          ``_requeue_on_lock_conflict``'s (the bullet above) or an exit
+          handler's verdict, whose status write that handler made.
 
         So the strand class this helper closes IS closed for the exits that
         can produce it.  A future REQUEUED return that EXITS the slot is a new
@@ -6707,6 +6710,10 @@ class TaskWorkflow:
                 invoking the implementer.
             ``DONE`` — SIMPLE_TASK reported the work is already on main.
             ``BLOCKED`` — SIMPLE_TASK reported the task is unactionable.
+            ``REQUEUED`` — a provider 5xx ended the run; the row is re-pended
+                onto the scheduler's transient lane rather than handed to the
+                architect, which would dispatch straight back into the outage
+                (PRD decision 9). ``DONE`` if a done row dropped that requeue.
             An exit handler may also return ``REQUEUED`` or another verdict.
             ``None`` — SIMPLE_TASK gave up partway; the caller drops the plan
                 and falls through to the architect path.
@@ -6730,6 +6737,11 @@ class TaskWorkflow:
             return None
 
         if not result.success:
+            if is_server_error_failure(result):
+                outcome = await self._requeue_on_server_error(
+                    result, activity='SIMPLE_TASK', iteration=1,
+                )
+                return WorkflowOutcome.DONE if outcome is None else outcome
             cls = classify_agent_failure(result)
             if cls.kind == AgentFailureKind.MAX_TURNS:
                 # Task ν: the SIMPLE_TASK agent exhausted its turn cap without
