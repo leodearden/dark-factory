@@ -20,7 +20,7 @@ import itertools
 import random
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,11 +29,23 @@ from typing import Literal, get_args
 
 from shared.verify_admission import is_gated_role
 
-from orchestrator.task_priority import TaskPriority, TaskPriorityLookup, read_task_priority
+from orchestrator.task_priority import (
+    UNKNOWN_PRIORITY,
+    TaskAge,
+    TaskPriority,
+    TaskPriorityLookup,
+    order_key,
+    read_task_priority,
+    task_age,
+)
 
 AdmissionOrder = Literal['unordered', 'arrival', 'priority']
 
 ROLE_CLASSES: Mapping[str, int] = MappingProxyType({'task': 0, 'background': 1})
+_TASK_CLASS = ROLE_CLASSES['task']
+
+_PROMOTED_BACKGROUND = TaskPriority(tier='high', age_anchor=datetime.min.replace(tzinfo=UTC))
+"""How a promoted background leg ranks under ``'priority'``: the oldest possible high waiter."""
 
 
 def role_class(role: str) -> int:
@@ -167,6 +179,14 @@ def _read_plan_priority(
 
 
 @dataclass(frozen=True)
+class PriorityReading:
+    """What a ``'priority'`` pick read for a task leg: its priority and how long it has waited."""
+
+    priority: TaskPriority
+    age: TaskAge
+
+
+@dataclass(frozen=True)
 class AdmissionGrant:
     request: AdmissionRequest
     order: AdmissionOrder
@@ -181,6 +201,15 @@ class AdmissionGrant:
     """Whether the cross-process flock slot is held. The gate never acquires the
     flock, so a grant straight from ``admit`` carries False and
     ``verify.py::_admission_slot`` replaces it with the flock's answer."""
+    reading: PriorityReading | None = None
+    """What the pick read for this leg; set only for a task leg granted under ``'priority'``."""
+
+
+def report_pick(grant: AdmissionGrant) -> None:
+    """Tell the grant's plan wiring what its pick read. The gate's grant consumers call this; the gate never does."""
+    if grant.reading is None or grant.request.priority is None:
+        return
+    grant.request.priority.note_pick(grant.reading.priority)
 
 
 @dataclass(frozen=True)
@@ -221,6 +250,7 @@ class _Turn:
     order: AdmissionOrder
     granted: float
     granted_at: datetime
+    reading: PriorityReading | None
 
 
 @dataclass(frozen=True, eq=False)
@@ -272,6 +302,7 @@ class AdmissionGate:
                 granted=turn.granted,
                 waited_secs=turn.granted - waiter.arrival,
                 depth_at_arrival=waiter.depth_at_arrival,
+                reading=turn.reading,
             )
         finally:
             self._leave(waiter, policy)
@@ -303,16 +334,22 @@ class AdmissionGate:
 
     def _dispatch(self, policy: AdmissionPolicy) -> None:
         while self._queued and len(self._holding) < policy.slots:
-            waiter = self._pick(policy)
+            waiter, reading = self._pick(policy)
             del self._queued[waiter.seq]
             if waiter.turn.done():
                 continue
             self._holding[waiter.seq] = waiter
-            waiter.turn.set_result(
-                _Turn(order=policy.order, granted=time.monotonic(), granted_at=datetime.now(UTC)),
-            )
+            waiter.turn.set_result(_Turn(
+                order=policy.order, granted=time.monotonic(), granted_at=datetime.now(UTC),
+                reading=reading,
+            ))
 
-    def _pick(self, policy: AdmissionPolicy) -> _Waiter:
+    def _pick(self, policy: AdmissionPolicy) -> tuple[_Waiter, PriorityReading | None]:
+        if policy.order == 'priority':
+            return _pick_by_priority(self._queued.values(), policy)
+        return self._pick_ignoring_priority(policy), None
+
+    def _pick_ignoring_priority(self, policy: AdmissionPolicy) -> _Waiter:
         if policy.order == 'unordered':
             return random.choice(list(self._queued.values()))
         now = time.monotonic()
@@ -323,6 +360,70 @@ class AdmissionGate:
             return (effective_class, waiter.request.plan_arrival, waiter.seq)
 
         return min(self._queued.values(), key=arrival_key)
+
+
+@dataclass(frozen=True)
+class _Ranked:
+    key: tuple[int, tuple[int, int, float], float, int]
+    reading: PriorityReading | None
+    waiter: _Waiter
+
+
+def _pick_by_priority(
+    waiters: Iterable[_Waiter], policy: AdmissionPolicy,
+) -> tuple[_Waiter, PriorityReading | None]:
+    """The waiter with the lowest ``(role class, order_key, plan arrival, leg sequence)``,
+    with what was read for it. Both promotion clocks count from the plan's arrival."""
+    now = datetime.now(UTC)
+    now_monotonic = time.monotonic()
+    best = min(
+        (_priority_rank(w, policy, now=now, now_monotonic=now_monotonic) for w in waiters),
+        key=lambda ranked: ranked.key,
+    )
+    return best.waiter, best.reading
+
+
+def _priority_rank(
+    waiter: _Waiter, policy: AdmissionPolicy, *, now: datetime, now_monotonic: float,
+) -> _Ranked:
+    request = waiter.request
+    waited_secs = now_monotonic - request.plan_arrival
+    if role_class(request.role) == _TASK_CLASS:
+        effective_class, key, reading = _task_leg_rank(request, policy, now=now, waited_secs=waited_secs)
+    else:
+        effective_class, key = _background_leg_rank(request, policy, now=now, waited_secs=waited_secs)
+        reading = None
+    return _Ranked(
+        key=(effective_class, key, request.plan_arrival, waiter.seq), reading=reading, waiter=waiter,
+    )
+
+
+def _task_leg_rank(
+    request: AdmissionRequest, policy: AdmissionPolicy, *, now: datetime, waited_secs: float,
+) -> tuple[int, tuple[int, int, float], PriorityReading]:
+    wiring = request.priority
+    lookup = wiring.lookup if wiring is not None and request.task_id is not None else None
+    priority = read_task_priority(lookup, request.task_id)
+    key = order_key(
+        priority, now=now, waited_secs=waited_secs,
+        promote_after_secs=policy.priority_age_secs, fallback_anchor=request.plan_arrived_at,
+    )
+    age = task_age(priority, now=now, fallback_anchor=request.plan_arrived_at)
+    return _TASK_CLASS, key, PriorityReading(priority=priority, age=age)
+
+
+def _background_leg_rank(
+    request: AdmissionRequest, policy: AdmissionPolicy, *, now: datetime, waited_secs: float,
+) -> tuple[int, tuple[int, int, float]]:
+    if waited_secs >= policy.promote_after_secs:
+        return _TASK_CLASS, order_key(
+            _PROMOTED_BACKGROUND, now=now, waited_secs=waited_secs,
+            promote_after_secs=None, fallback_anchor=None,
+        )
+    return role_class(request.role), order_key(
+        UNKNOWN_PRIORITY, now=now, waited_secs=waited_secs,
+        promote_after_secs=None, fallback_anchor=request.plan_arrived_at,
+    )
 
 
 _GATES: dict[Path, AdmissionGate] = {}
