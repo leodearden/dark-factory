@@ -37,6 +37,7 @@ from fused_memory.config.schema import (
     TaskStatusConfig,
     YamlSettingsSource,
 )
+from fused_memory.models.enums import MemoryCategory
 from fused_memory.server.mem0_update_authz import (
     resolve_mem0_update_allowed_prefixes,
     resolve_mem0_update_sanctioned_uses,
@@ -394,27 +395,48 @@ class TestLLMConfigExtractionRoutes:
         )
         assert (route.api_url, route.api_key) == (None, None)
 
-    def test_the_deployed_config_routes_decisions_onto_the_plan_proxy(self, monkeypatch):
+    def test_the_deployed_config_routes_every_add_memory_category_onto_the_plan_proxy(
+        self, monkeypatch,
+    ):
         monkeypatch.setenv('CONFIG_PATH', str(self.FM_CONFIG_YAML))
         monkeypatch.setenv('OPENAI_PLAN_PROXY_URL', 'http://127.0.0.1:9999/v1')
         monkeypatch.setenv('OPENAI_PLAN_PROXY_KEY', 'plan-key')
 
         routes = FusedMemoryConfig().llm.extraction_routes
 
-        assert set(routes) == {'decisions_and_rationale'}
-        route = routes['decisions_and_rationale']
-        assert (route.model, route.reasoning_effort, route.api_url, route.api_key) == (
-            'gpt-6.1-sol', 'low', 'http://127.0.0.1:9999/v1', 'plan-key',
+        assert set(routes) == {category.value for category in MemoryCategory}
+        leaves = {
+            key: (route.model, route.reasoning_effort, route.prompt_names, route.api_url, route.api_key)
+            for key, route in routes.items()
+        }
+        assert leaves.pop('decisions_and_rationale') == (
+            'gpt-6.1-sol', 'low',
+            frozenset({
+                'extract_nodes.extract_message', 'extract_nodes.extract_text',
+                'extract_nodes.extract_json', 'extract_edges.edge',
+            }),
+            'http://127.0.0.1:9999/v1', 'plan-key',
         )
+        luna = (
+            'gpt-6-luna', 'low',
+            frozenset({
+                'extract_nodes.extract_text', 'extract_edges.edge',
+                'extract_nodes.extract_summaries_batch',
+            }),
+            'http://127.0.0.1:9999/v1', 'plan-key',
+        )
+        assert leaves == dict.fromkeys(leaves, luna)
+        assert len(leaves) == 5
 
     def test_the_deployed_route_loads_unset_without_the_plan_env(self, monkeypatch):
         monkeypatch.setenv('CONFIG_PATH', str(self.FM_CONFIG_YAML))
         monkeypatch.delenv('OPENAI_PLAN_PROXY_URL', raising=False)
         monkeypatch.delenv('OPENAI_PLAN_PROXY_KEY', raising=False)
 
-        route = FusedMemoryConfig().llm.extraction_routes['decisions_and_rationale']
+        routes = FusedMemoryConfig().llm.extraction_routes
 
-        assert (route.model, route.api_url, route.api_key) == ('gpt-6.1-sol', None, None)
+        assert routes
+        assert {(route.api_url, route.api_key) for route in routes.values()} == {(None, None)}
 
 
 class TestEmbedderConfigProvider:
