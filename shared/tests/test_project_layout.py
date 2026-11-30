@@ -30,6 +30,7 @@ from shared.project_layout import (
     offline_lane_dir,
     orchestrator_data_dir,
     park_eviction_requests_db,
+    reconciliation_ledger_db,
     reconciliation_tickets_db,
     runs_db,
     scheduler_eligibility_db,
@@ -97,6 +98,12 @@ class TestStoreLocators:
     def test_reconciliation_tickets_db_is_exported(self) -> None:
         assert 'reconciliation_tickets_db' in shared.project_layout.__all__
 
+    def test_reconciliation_ledger_db(self, root: str | Path) -> None:
+        assert reconciliation_ledger_db(root) == Path(root) / 'data' / 'reconciliation' / 'reconciliation.db'
+
+    def test_reconciliation_ledger_db_is_exported(self) -> None:
+        assert 'reconciliation_ledger_db' in shared.project_layout.__all__
+
     def test_tasks_db_is_the_real_store_not_the_decoy(self, root: str | Path) -> None:
         assert tasks_db(root) == Path(root) / '.taskmaster' / 'tasks' / 'tasks.db'
 
@@ -106,6 +113,7 @@ class TestStoreLocators:
             escalation_queue_dir,
             orchestrator_data_dir,
             *(locator for locator, _ in _ORCHESTRATOR_STORES),
+            reconciliation_ledger_db,
             reconciliation_tickets_db,
             tasks_db,
             verify_logs_dir,
@@ -128,6 +136,7 @@ class TestLocatorsArePure:
             escalation_queue_dir,
             orchestrator_data_dir,
             *(locator for locator, _ in _ORCHESTRATOR_STORES),
+            reconciliation_ledger_db,
             reconciliation_tickets_db,
             tasks_db,
             verify_logs_dir,

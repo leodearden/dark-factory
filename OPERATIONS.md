@@ -3024,6 +3024,42 @@ a bind change is restart-only in both processes (the orchestrator's
   wait for the per-`group_id` write-identity lock. On expiry the tool
   returns an `EntityMintLockBusy` refusal and mints nothing. Read per call,
   so a reload applies from the next mint.
+- `consolidation_auto.*` — the adjudicated auto-consolidation executor
+  (`plans/consolidation-adjudicator-prd.md`). `enabled` is **the kill
+  switch**: `false` stops its writes within one cycle. Removing a project
+  from `enabled_projects` also stops its adjudicator calls. Both are green
+  tier through `mcp__fused-memory__reload_config`; read `applied`.
+  - The newest Stage 1 cycle summary reports the project's mode as
+    `auto_consolidation_mode`: `unstaged`, `uncalibrated`, `dry_run` or
+    `live`. The switches are
+    `fused-memory/src/fused_memory/reconciliation/consolidation_auto_switches.py::resolve_switches`
+    and the PRD's K4 table; read them there.
+  - To read what it did or refused:
+    `python scripts/report_auto_consolidations.py [--run-id R | --since T] [--json]`.
+    It runs read-only from any worktree. Exit 0 means rows were listed, 2
+    none, 3 an unreadable ledger. "no producer has written here" means the
+    executor or calibration has never written for that project. `--json`
+    adds what the adjudicator was shown.
+  - `--revert <ledger_key>` undoes one execution, with the key copied from
+    the watcher record's detail. It works while `enabled` is false.
+  - `adjudicator_calibration_failed`: the executor is off for every project
+    until the adjudicator identity changes. Someone with model access revises
+    the prompt on the dev split and ships a new identity, which calibrates
+    afresh (PRD K5).
+  - `adjudicator_calibration_stalled`: three runs in a row ended inconclusive
+    or crashed, so calibration backs off for 24 h. Check provider
+    reachability; it retries by itself.
+  - The other blocking findings the recon watcher hands you.
+    `adjudicator_unreachable`: three Stage 1 cycles tried the adjudicator
+    and got no verdict, so check provider reachability.
+    `adjudicator_eval_set_invalid`: the packaged eval set differs from its
+    pinned sha, and the executor is skipped until it matches.
+    `store_inconsistent`: the store, not the proposal, is wrong about the
+    topic's canonicals; repair them in a `/curate-fused-memories` sitting.
+    `refusal_streak`: one topic was refused `refusal_streak_threshold` times
+    in a row; read its rows to judge whether the cluster or Stage 1's
+    re-proposal is wrong. `closure_failed_revert_failed`: run `--revert`
+    on the record's `ledger_key`.
 
 A full restart is expensive by comparison: a graceful stop (SIGTERM, up to
 90s before SIGKILL) cancels in-flight agent tasks and verify suites, then
