@@ -19,6 +19,8 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from shared.asyncio_tasks import await_all_through_cancels
+
 logger = logging.getLogger(__name__)
 
 PYTEST_TEMP_ROOT_ENV = 'PYTEST_DEBUG_TEMPROOT'
@@ -45,6 +47,17 @@ def _allocate() -> Path:
     parent.mkdir(mode=0o700, exist_ok=True)
     _require_private_dir(parent)
     return Path(tempfile.mkdtemp(dir=parent))
+
+
+def _allocate_or_warn() -> Path | None:
+    try:
+        return _allocate()
+    except OSError as exc:
+        logger.warning(
+            "could not allocate a private pytest temp root; running this leg under "
+            "pytest's default temp root: %s", exc,
+        )
+        return None
 
 
 def _require_private_dir(directory: Path) -> None:
@@ -83,18 +96,18 @@ def _remove_tree(path: Path) -> None:
 
 @contextlib.asynccontextmanager
 async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
-    """A fresh root under :func:`private_roots_dir`, removed off the event loop on exit."""
-    path: Path | None
+    """A fresh root under :func:`private_roots_dir`, removed off the event loop on exit.
+
+    Cancelling the leg, even repeatedly, cuts short neither the allocation nor
+    the removal, so a cancelled leg ends with its root gone. Both run as plain
+    executor futures, which nothing cancels, not even ``asyncio.run``'s teardown.
+    """
+    loop = asyncio.get_running_loop()
+    allocation = loop.run_in_executor(None, _allocate_or_warn)
     try:
-        path = await asyncio.to_thread(_allocate)
-    except OSError as exc:
-        logger.warning(
-            "could not allocate a private pytest temp root; running this leg under "
-            "pytest's default temp root: %s", exc,
-        )
-        path = None
-    try:
-        yield PytestTempRoot(path)
+        await await_all_through_cancels([allocation])
+        yield PytestTempRoot(allocation.result())
     finally:
+        path = allocation.result() if allocation.done() else None
         if path is not None:
-            await asyncio.to_thread(_remove_tree, path)
+            await await_all_through_cancels([loop.run_in_executor(None, _remove_tree, path)])
