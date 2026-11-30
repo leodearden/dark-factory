@@ -1116,18 +1116,26 @@ predicate, `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_
 `metadata.source == 'agent-followup'` or
 `metadata.spawn_context == 'review_suggestions'`.
 
-**The rule.** When its `metadata.spawned_from` names a task of the same
-project that is not `done` or `cancelled`, the follow-up is born with a plain
+**The rule.** The filer stamps `metadata.filed_from_project` with its own
+project id (`shared/src/shared/filing_origin.py::filed_from_project` reads
+it). When `metadata.spawned_from` names a task of the project the filing goes
+into that is not `done` or `cancelled`, the follow-up is born with a plain
 local dependency on that parent
 (`fused-memory/src/fused_memory/middleware/followup_parent.py::with_unfinished_parent_edge`),
 so it cannot dispatch before the parent lands. The filer sends no
-`dependencies` for it; an edge the filer does send is kept.
+`dependencies` for it; an edge the filer does send is kept. An unstamped
+filing, or one whose stamp names no project, is read as filed from the
+project it goes into: the stamp can only remove an edge, never add one.
 
 **No edge** is added when the parent is `done` or `cancelled`, when
 `spawned_from` names no task in the project, or when the filing is not a
 follow-up. A `spawned_from` alone does not make a filing a follow-up: a redo
-task carries one too. Such a filing stays exactly as eligible as it was
-filed.
+task carries one too. Nor is one added when `filed_from_project` names
+another project: the bare `spawned_from` id is that project's task, so it is
+not read in the project the filing goes into. Nor when `spawned_from` names
+the project's follow-up holder (§3.4): the holder never dispatches, and a
+child waiting on it with no hold record would never be freed. Such a filing
+stays exactly as eligible as it was filed.
 
 A parent cancelled after the follow-up was filed still satisfies the edge
 (§3.1), subject to the parent's `delivered_checks` (§3.3). The
