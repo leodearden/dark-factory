@@ -111,6 +111,22 @@ def _flushed_server_error_kill() -> AgentResult:
     )
 
 
+def _zero_turn_timeout() -> AgentResult:
+    """The reify-6644 shape: the first API call never returned, so the
+    pre-turn-1 startup grace killed the run with no status to flush."""
+    return AgentResult(
+        success=False,
+        output='',
+        subtype='error_empty_output',
+        timed_out=True,
+        transcript_turns=0,
+        turns=0,
+        cost_usd=0.0,
+        duration_ms=120_000,
+        api_error_status=None,
+    )
+
+
 def _succeeded() -> AgentResult:
     return AgentResult(
         success=True,
@@ -263,6 +279,72 @@ class TestTransientFailureIsRetriedOnce:
         f.mark_blocked.assert_not_called()
 
 
+def _write_partial_plan(artifacts: TaskArtifacts) -> None:
+    """Steps from an earlier session that was cut off before finalizing."""
+    artifacts.write_plan({
+        'analysis': 'a',
+        'steps': [
+            {'id': 'step-1', 'description': 'do it', 'type': 'impl',
+             'status': 'pending', 'commit': None},
+        ],
+        'files': [],
+        'prerequisites': [],
+        'design_decisions': [],
+        'reuse': [],
+    })
+
+
+@pytest.mark.asyncio
+class TestZeroTurnTimeoutIsRetriedOnce:
+    """A timeout that never reached a model turn buys the one retry the
+    execute loop's zero-output breaker gives the same shape (reify 6644)."""
+
+    async def _drive(self, tmp_path: Path, *, partial_plan_on_disk: bool) -> _Fixture:
+        calls = {'n': 0}
+
+        async def _scripted(*_args, **_kwargs) -> AgentResult:
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return _zero_turn_timeout()
+            _write_finalized_plan(f.artifacts)
+            return _succeeded()
+
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=_scripted,
+        )
+        if partial_plan_on_disk:
+            _write_partial_plan(f.artifacts)
+        await f.wf._plan()
+        return f
+
+    async def test_zero_turn_timeout_is_retried(self, tmp_path: Path):
+        f = await self._drive(tmp_path, partial_plan_on_disk=False)
+
+        assert f.invoke.await_count == 2
+        f.mark_blocked.assert_not_called()
+
+    async def test_earlier_sessions_partial_plan_does_not_veto_the_retry(self, tmp_path: Path):
+        f = await self._drive(tmp_path, partial_plan_on_disk=True)
+
+        assert f.invoke.await_count == 2
+        f.mark_blocked.assert_not_called()
+
+    async def test_second_zero_turn_timeout_blocks(self, tmp_path: Path):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[_zero_turn_timeout(), _zero_turn_timeout()],
+        )
+
+        await f.wf._plan()
+
+        assert f.invoke.await_count == 2
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.args[0].startswith('Planning failed: ')
+
+
 @pytest.mark.asyncio
 class TestTransientRetryIsBounded:
     """BOUNDEDNESS: exactly one extra dispatch, never a loop.  A second
@@ -310,8 +392,9 @@ class TestNonTransientKindsStayTerminal:
                 AgentResult(
                     success=False, output='', subtype='error_empty_output',
                     turns=0, cost_usd=0.0, duration_ms=600_000, timed_out=True,
+                    transcript_turns=12,
                 ),
-                id='timed_out',
+                id='productive_timeout',
             ),
             pytest.param(
                 # An architect SIGKILLed from OUTSIDE (OOM killer, not our
