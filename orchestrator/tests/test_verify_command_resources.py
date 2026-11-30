@@ -709,6 +709,10 @@ def _outcome(proc: subprocess.CompletedProcess[str]) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _without_line_and_pid(stderr: str) -> str:
+    return re.sub(r'line \d+: +\d+ Killed', 'line N: PID Killed', stderr)
+
+
 HEREDOC_CMD = "cat <<'EOF'\nline one\n  $NOT_EXPANDED\nEOF\necho after"
 
 
@@ -771,10 +775,7 @@ class TestWrapRunsTheCommandUnchanged:
         wrapped, _ = _run_payload(capture.wrap(cmd))
         bare, _ = _run_payload(cmd)
 
-        def without_line_and_pid(stderr: str) -> str:
-            return re.sub(r'line \d+: \d+ Killed', 'line N: PID Killed', stderr)
-
-        assert without_line_and_pid(wrapped.stderr) == without_line_and_pid(bare.stderr)
+        assert _without_line_and_pid(wrapped.stderr) == _without_line_and_pid(bare.stderr)
         assert 'line 2:' in bare.stderr
         assert 'Killed' in bare.stderr
         assert wrapped.stdout == bare.stdout == 'after\n'
@@ -821,6 +822,31 @@ class TestWrapRunsTheCommandUnchanged:
         assert record.capture is Capture.UNAVAILABLE
         assert CPU_STAT in record.capture_reason
         assert 'ended before its capture completed' not in record.capture_reason
+
+
+WIDE_PID_KILL_REPORT = "bash: line 2: 3235830 Killed                  sh -c 'kill -KILL $$'\n"
+NORMALISED_KILL_REPORT = "bash: line N: PID Killed                  sh -c 'kill -KILL $$'\n"
+
+
+class TestKillReportNormaliser:
+    @pytest.mark.parametrize(
+        'report',
+        [
+            pytest.param(
+                "bash: line 2:  1294 Killed                  sh -c 'kill -KILL $$'\n",
+                id='four-digit-pid',
+            ),
+            pytest.param(
+                "bash: line 2:    11 Killed                  sh -c 'kill -KILL $$'\n",
+                id='two-digit-pid',
+            ),
+        ],
+    )
+    def test_a_pid_bash_pads_to_five_columns_normalises_like_a_wide_one(self, report):
+        narrow = _without_line_and_pid(report)
+
+        assert narrow == _without_line_and_pid(WIDE_PID_KILL_REPORT)
+        assert narrow == NORMALISED_KILL_REPORT
 
 
 class TestWrapScriptText:
