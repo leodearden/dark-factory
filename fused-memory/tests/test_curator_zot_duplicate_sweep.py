@@ -227,13 +227,17 @@ async def _sweep(curator, read_statuses, **overrides):
 
 class TestSweepZotDuplicate:
     @pytest.mark.asyncio
-    async def test_an_over_long_query_names_its_task_id_in_the_cut_fact(self, caplog):
-        capture_embedding_cuts(caplog)
-
-        await _sweep(
-            _FakeSearchCurator([]), _RecordingStatusReader(), task_id='99',
-            description='x' * 60_000,
-        )
+    async def test_an_over_long_query_names_its_task_id_in_one_cut_fact(self, caplog):
+        curator = in_memory_corpus_curator(exhaustible_embedder())
+        try:
+            await curator.record_task('42', CandidateTask(title='Existing gate fix'), 'proj')
+            capture_embedding_cuts(caplog)
+            await _sweep(
+                curator, _RecordingStatusReader({'42': 'pending'}), task_id='99',
+                description='x' * 60_000,
+            )
+        finally:
+            await curator.close()
 
         assert embedding_cut_subjects(caplog) == ['99']
 
