@@ -16,7 +16,7 @@ import shlex
 import sys
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -28,6 +28,7 @@ from orchestrator import verify as verify_module
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import (
     VerifyInfraError,
     VerifyResult,
@@ -35,8 +36,8 @@ from orchestrator.verify import (
     run_scoped_verification,
     run_verification,
 )
-from orchestrator.verify_admission_gate import gate_for
-from orchestrator.verify_admission_record import AdmissionLeg
+from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriority, gate_for
+from orchestrator.verify_admission_record import AdmissionLeg, legs_from_wire
 from orchestrator.verify_runner import result_from_json, result_to_json
 
 _BLOCK_SRC = (
@@ -164,6 +165,22 @@ class TestRecordCarriers:
         decoded = result_from_json(result_to_json(result))
 
         assert decoded.admission_legs == result.admission_legs
+
+    def test_a_leg_carries_no_priority_reading_by_default(self):
+        assert (_LEG.tier, _LEG.base_tier, _LEG.age_secs, _LEG.age_from) == (None, None, None, None)
+
+    def test_a_leg_written_before_the_reading_fields_rebuilds_from_the_wire(self):
+        reading_keys = {'tier', 'base_tier', 'age_secs', 'age_from'}
+        written_before = {k: v for k, v in _LEG.to_dict().items() if k not in reading_keys}
+
+        assert legs_from_wire([written_before]) == (_LEG,)
+
+    def test_a_leg_carrying_a_reading_rebuilds_from_the_wire(self):
+        leg = replace(
+            _LEG, order='priority', tier='pinned', base_tier='low', age_secs=12.5, age_from='anchor',
+        )
+
+        assert legs_from_wire([leg.to_dict()]) == (leg,)
 
     def test_the_admission_event_types_exist(self):
         assert {
@@ -335,6 +352,73 @@ class TestRunVerificationAdmission:
         assert len({leg.plan_id for leg in result.admission_legs}) == 1
 
 
+def _wiring(answer: TaskPriority, picks: list[TaskPriority]) -> AdmissionPriority:
+    return AdmissionPriority(lookup=lambda _task_id: answer, note_pick=picks.append)
+
+
+def _backdated(plan: AdmissionPlan, secs: float) -> AdmissionPlan:
+    return replace(
+        plan,
+        arrival=plan.arrival - secs,
+        arrived_at=plan.arrived_at - timedelta(seconds=secs),
+    )
+
+
+async def _one_leg(tmp_path: Path, config: OrchestratorConfig, plan: AdmissionPlan) -> AdmissionLeg:
+    async with asyncio.timeout(30):
+        result = await run_verification(
+            _worktree(tmp_path, 'wt'), config, _module('pkg', _sleep_cmd()), task_id=plan.task_id,
+            admission_request=plan.request(module='pkg', scope_kind=None),
+        )
+    assert result.passed
+    assert result.admission_legs is not None
+    [leg] = result.admission_legs
+    return leg
+
+
+@pytest.mark.real_verify_admission
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.asyncio
+class TestPriorityLegRecord:
+    async def test_a_priority_grant_records_its_reading_aged_from_the_plan_stamp(self, tmp_path):
+        picks: list[TaskPriority] = []
+        answer = TaskPriority(tier='low', pinned=False, base_tier='low')
+        plan = _backdated(
+            AdmissionPlan.begin(role='task', task_id='7', priority=_wiring(answer, picks)), 300.0,
+        )
+
+        leg = await _one_leg(tmp_path, _config(tmp_path, verify_admission_order='priority'), plan)
+
+        assert (leg.order, leg.tier, leg.base_tier, leg.age_from) == ('priority', 'low', 'low', 'plan_arrival')
+        assert leg.age_secs is not None
+        assert 300.0 <= leg.age_secs < 360.0
+        assert picks == [answer]
+
+    async def test_an_anchored_task_records_its_age_from_the_anchor(self, tmp_path):
+        picks: list[TaskPriority] = []
+        anchor = datetime.now(UTC) - timedelta(hours=1)
+        answer = TaskPriority(tier='pinned', pinned=True, base_tier='medium', pin_order=2, age_anchor=anchor)
+        plan = AdmissionPlan.begin(role='task', task_id='8', priority=_wiring(answer, picks))
+
+        leg = await _one_leg(tmp_path, _config(tmp_path, verify_admission_order='priority'), plan)
+
+        assert (leg.tier, leg.base_tier, leg.age_from) == ('pinned', 'medium', 'anchor')
+        assert leg.age_secs is not None
+        assert 3600.0 <= leg.age_secs < 3660.0
+        assert picks == [answer]
+
+    async def test_an_arrival_grant_records_no_reading_and_reports_no_pick(self, tmp_path):
+        picks: list[TaskPriority] = []
+        answer = TaskPriority(tier='low', pinned=False, base_tier='low')
+        plan = AdmissionPlan.begin(role='task', task_id='9', priority=_wiring(answer, picks))
+
+        leg = await _one_leg(tmp_path, _config(tmp_path, verify_admission_order='arrival'), plan)
+
+        assert leg.order == 'arrival'
+        assert (leg.tier, leg.base_tier, leg.age_secs, leg.age_from) == (None, None, None, None)
+        assert picks == []
+
+
 def _plan_rows(store: EventStore) -> list[dict]:
     return store.fetch_events_by_type(EventType.verify_admission_plan)
 
@@ -494,6 +578,45 @@ class TestPlanEvent:
         assert row['data']['role'] == 'background'
         assert row['data']['task_id'] is None
         assert {leg['module'] for leg in row['data']['legs']} == {'a', 'b'}
+
+    async def test_a_wired_task_plan_records_its_priority_at_arrival_and_at_grant(self, tmp_path):
+        anchor = datetime.now(UTC) - timedelta(hours=1)
+        answer = TaskPriority(tier='high', pinned=False, base_tier='high', age_anchor=anchor)
+        plan = AdmissionPlan.begin(role='task', task_id='21', priority=_wiring(answer, []))
+        store = EventStore(tmp_path / 'runs.db', run_id='t')
+
+        async with asyncio.timeout(30):
+            result = await run_scoped_verification(
+                _worktree(tmp_path, 'wt'), _config(tmp_path, verify_admission_order='priority'),
+                [_module('a', _sleep_cmd())], task_files=[], task_id='21', role='task',
+                admission_plan=plan, event_store=store,
+            )
+
+        assert result.passed
+        [row] = _plan_rows(store)
+        data = row['data']
+        assert data['priority_at_arrival'] == {
+            'tier': 'high', 'base_tier': 'high', 'pinned': False,
+            'age_secs': round((plan.arrived_at - anchor).total_seconds(), 3), 'age_from': 'anchor',
+        }
+        [leg] = data['legs']
+        assert (leg['tier'], leg['base_tier'], leg['age_from']) == ('high', 'high', 'anchor')
+        assert leg['age_secs'] >= data['priority_at_arrival']['age_secs']
+
+    async def test_a_background_plan_records_no_priority(self, tmp_path):
+        config = _config(tmp_path, verify_admission_order='priority')
+        config._module_configs = {'a': _module('a', _sleep_cmd())}
+        store = EventStore(tmp_path / 'runs.db', run_id='t')
+
+        async with asyncio.timeout(30):
+            result = await run_full_verification(
+                tmp_path, config, role='background', event_store=store,
+            )
+
+        assert result.passed
+        [row] = _plan_rows(store)
+        assert row['data']['priority_at_arrival'] is None
+        assert [leg['tier'] for leg in row['data']['legs']] == [None]
 
     async def test_the_main_tip_sweep_hands_its_event_store_on(self, tmp_path):
         config = OrchestratorConfig(
