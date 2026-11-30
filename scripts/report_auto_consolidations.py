@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What the auto-consolidation executor did to a project's proposals, read from the recon ledger.
+"""What the auto-consolidation executor did to a project's proposals, read from the recon ledger; undo one.
 
 Lists every ``consolidation_proposal`` row of one project, grouped by what
 happened to it (executed, tag-only, dropped, unresolved, refused, dry run, ...),
@@ -9,6 +9,14 @@ re-derives a verdict. ``--json`` adds what the adjudicator was shown.
 
 READ-ONLY by default: the ledger is opened through a read-only SQLite URI, and a
 missing file is refused before any open, so a listing never creates a ledger.
+
+``--revert <ledger_key>`` is the one write. It takes the key exactly as the
+executor's queue records print it and undoes that execution through
+``consolidation_auto_executor.py::revert_auto_consolidation`` as
+:data:`REVERT_AGENT_ID`, with the non-executed outcome retention of PRD K6. It
+refuses before any write unless this process may mutate the store
+(``store_mutation_preflight.py::assert_store_mutation_allowed``) and the ledger
+already exists. It works while ``consolidation_auto.enabled`` is false.
 
 A row is selected by the time of its last state change (the outcome's
 ``acted_at``, else its ``created_at``), by default over the last 7 days, or by
@@ -22,6 +30,7 @@ EXIT CODES
   2  it holds none; usage errors also exit 2, with nothing on stdout
   3  the ledger could not be read (missing file, no recon_ledger table, sqlite error,
      or no main checkout to find it in)
+  4  --revert was not performed, or is incomplete
   1  stdout could not be written (shared/src/shared/cli_boundary.py::run_cli)
 
 Design: plans/consolidation-adjudicator-prd.md K6 (the row is a reviewer's whole
@@ -32,17 +41,19 @@ Usage
   python scripts/report_auto_consolidations.py
   python scripts/report_auto_consolidations.py --since 2026-11-01T00:00:00+00:00 --json
   python scripts/report_auto_consolidations.py --run-id <recon run id>
+  python scripts/report_auto_consolidations.py --revert consolidation_proposal/<topic>/<run_id>
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import dataclasses
 import json
 import sqlite3
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -51,6 +62,11 @@ from typing import Any
 
 import _checkout as _checkout
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import CalibrationRecord
+from fused_memory.reconciliation.consolidation_auto_executor import (
+    RevertNotAuthorized,
+    RevertResult,
+    revert_auto_consolidation,
+)
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_ADJUDICATOR_CALIBRATION,
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
@@ -62,7 +78,15 @@ from fused_memory.reconciliation.consolidation_proposal import (
     from_ledger_record,
     outcome_from_record,
 )
-from fused_memory.reconciliation.recon_ledger import SERVICE_SCOPE_PROJECT_ID, ReconLedgerRecord
+from fused_memory.reconciliation.recon_ledger import (
+    SERVICE_SCOPE_PROJECT_ID,
+    ReconLedgerRecord,
+    ReconLedgerStore,
+)
+from fused_memory.utils.store_mutation_preflight import (
+    StoreMutationUnavailable,
+    assert_store_mutation_allowed,
+)
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
@@ -77,6 +101,10 @@ EXIT_ROWS = 0
 EXIT_NO_ROWS = 2
 EXIT_USAGE = 2
 EXIT_UNREADABLE = 3
+EXIT_NOT_REVERTED = 4
+
+#: Who --revert acts as: undoing a consolidation is the curator's role (parent PRD C4).
+REVERT_AGENT_ID = 'curator-auto-consolidation-revert'
 
 DEFAULT_WINDOW = timedelta(days=7)
 
@@ -97,6 +125,10 @@ class UsageError(Exception):
 
 class LedgerUnreadable(Exception):
     """The ledger file is missing, holds no recon_ledger table, or SQLite failed reading it."""
+
+
+class RevertRefused(Exception):
+    """--revert was not performed: nothing was written."""
 
 
 @dataclass(frozen=True)
@@ -124,14 +156,17 @@ def open_ledger_readonly(db_path: Path) -> sqlite3.Connection:
     """A read-only connection to *db_path*, refused before any open unless it holds a recon_ledger table."""
     if not db_path.is_file():
         raise LedgerUnreadable(f'{db_path}: no such file; pass --db, or --project-root of a checkout whose ledger exists')
-    conn = connect_readonly(db_path)
+    try:
+        conn = connect_readonly(db_path)
+    except sqlite3.Error as exc:
+        raise LedgerUnreadable(f'{db_path}: {type(exc).__name__}: {exc}') from exc
     try:
         table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recon_ledger'",
         ).fetchone()
-    except BaseException:
+    except sqlite3.Error as exc:
         conn.close()
-        raise
+        raise LedgerUnreadable(f'{db_path}: {type(exc).__name__}: {exc}') from exc
     if table is None:
         conn.close()
         raise LedgerUnreadable(f'{db_path}: no recon_ledger table, so this is not a recon ledger')
@@ -188,6 +223,17 @@ class ListedRow:
 def ledger_key(ref: ProposalRef) -> str:
     """The executor's queue-record spelling of a proposal row: ``consolidation_proposal/<topic>/<run_id>``."""
     return f'{RECORD_KIND_CONSOLIDATION_PROPOSAL}/{ref.topic}/{ref.run_id}'
+
+
+def parse_ledger_key(text: str) -> ProposalRef:
+    """The row :func:`ledger_key` spelled as *text*; :class:`RevertRefused` for any other spelling."""
+    parts = text.split('/')
+    if len(parts) != 3 or parts[0] != RECORD_KIND_CONSOLIDATION_PROPOSAL or not all(parts[1:]):
+        raise RevertRefused(
+            f'{text!r} is not a ledger key; expected {RECORD_KIND_CONSOLIDATION_PROPOSAL}/<topic>/<run_id>, '
+            'as the executor\'s queue records print it',
+        )
+    return ProposalRef(topic=parts[1], run_id=parts[2])
 
 
 def decode_row(record: ReconLedgerRecord) -> ListedRow:
@@ -470,6 +516,93 @@ def _calibration_line(record: Mapping[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Revert
+# --------------------------------------------------------------------------- #
+
+
+@contextlib.asynccontextmanager
+async def _memory_service(memory: Any) -> AsyncIterator[Any]:
+    """*memory* when injected, else the live service opened FULL for writes and always closed."""
+    if memory is not None:
+        yield memory
+        return
+    from fused_memory.config.schema import FusedMemoryConfig
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+
+    async with maintenance_service(config=FusedMemoryConfig(), open_as=ServiceOpen.FULL) as (_, service):
+        yield service
+
+
+async def revert(
+    *, db_path: Path, project_id: str, ref: ProposalRef, memory: Any,
+) -> RevertResult:
+    """Undo the execution recorded on *ref*'s row; :class:`RevertRefused` when nothing was written.
+
+    The ledger must already exist (it is probed read-only first, so a revert
+    never creates one), and the row is read before the service is opened.
+    """
+    open_ledger_readonly(db_path).close()
+    store = ReconLedgerStore(db_path)
+    await store.initialize()
+    try:
+        row = await store.get_by_identity(
+            project_id, RECORD_KIND_CONSOLIDATION_PROPOSAL, '', ref.topic, ref.run_id,
+        )
+        if row is None:
+            raise RevertRefused(f'no row {ledger_key(ref)} for project {project_id!r} in {db_path}')
+        async with _memory_service(memory) as service:
+            service.set_recon_ledger(store)
+            retention = timedelta(days=service.config.consolidation_auto.outcome_retention_days)
+            try:
+                return await revert_auto_consolidation(
+                    service, row, agent_id=REVERT_AGENT_ID, retention=retention,
+                )
+            except (ValueError, RevertNotAuthorized) as exc:
+                raise RevertRefused(f'{ledger_key(ref)}: {exc}') from exc
+    finally:
+        await store.close()
+
+
+def _revert_payload(ref: ProposalRef, result: RevertResult) -> dict[str, Any]:
+    return {'ledger_key': ledger_key(ref), **dataclasses.asdict(result)}
+
+
+def _render_revert(payload: Mapping[str, Any]) -> str:
+    verdict = 'reverted' if payload['reverted'] else 'NOT fully reverted'
+    lines = [
+        f'{verdict}: {payload["ledger_key"]}',
+        f'  canonical_deleted: {or_dash(payload["canonical_deleted"])}',
+        f'  untagged: {or_dash(", ".join(payload["untagged"]))}',
+    ]
+    lines.extend(f'  failed: {failure}' for failure in payload['failures'])
+    return '\n'.join(lines)
+
+
+async def _run_revert(args: argparse.Namespace, memory: Any) -> int:
+    if any(value is not None for value in (args.since, args.until, args.run_id)):
+        return _error(EXIT_USAGE, '--revert undoes one row, so it takes no --since, --until or --run-id')
+    try:
+        ref = parse_ledger_key(args.revert)
+        assert_store_mutation_allowed(operation='report_auto_consolidations --revert')
+        db_path = resolve_ledger_path(args)
+        project_id = resolve_project_id(args)
+        result = await revert(db_path=db_path, project_id=project_id, ref=ref, memory=memory)
+    except (RevertRefused, StoreMutationUnavailable) as exc:
+        return _error(EXIT_NOT_REVERTED, exc)
+    except LedgerUnreadable as exc:
+        return _error(EXIT_UNREADABLE, exc)
+    payload = _revert_payload(ref, result)
+    print(json.dumps(payload, indent=2) if args.as_json else _render_revert(payload))
+    if not result.reverted:
+        return _error(
+            EXIT_NOT_REVERTED,
+            f'{payload["ledger_key"]}: a step failed or the row moved since it was read; '
+            'the row stays as it was',
+        )
+    return EXIT_ROWS
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -500,6 +633,10 @@ def build_parser() -> argparse.ArgumentParser:
         help='list rows that changed at or before this ISO-8601 time with an offset (default: now)',
     )
     parser.add_argument('--run-id', default=None, help='list the rows one recon run proposed or acted on')
+    parser.add_argument(
+        '--revert', default=None, metavar='LEDGER_KEY',
+        help='undo one execution, named as consolidation_proposal/<topic>/<run_id>',
+    )
     parser.add_argument('--json', action='store_true', dest='as_json', help='emit the report as JSON')
     return parser
 
@@ -542,7 +679,10 @@ def _error(code: int, message: object) -> int:
     return code
 
 
-async def run(args: argparse.Namespace) -> int:
+async def run(args: argparse.Namespace, *, memory: Any = None) -> int:
+    """The whole run. *memory* is injected by tests; --revert otherwise opens the live service."""
+    if args.revert is not None:
+        return await _run_revert(args, memory)
     try:
         selection = parse_selection(args, now=datetime.now(UTC))
     except UsageError as exc:

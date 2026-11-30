@@ -711,22 +711,24 @@ class TestRevert:
     def test_a_key_naming_no_execution_writes_nothing(self, executor_ledger, capsys, key):
         world = executor_ledger
         records, rows = {k: dict(v) for k, v in world.svc.records.items()}, _ledger_rows(world.db)
+        writes = world.svc.write_awaits()
 
         assert _revert(world, '--revert', key) == 4
 
         assert world.svc.records == records
-        assert world.svc.write_awaits() == (0, 0, 0, 0)
+        assert world.svc.write_awaits() == writes
         assert _ledger_rows(world.db) == rows
         assert capsys.readouterr().err
 
     def test_a_refused_store_mutation_writes_nothing(self, executor_ledger, capsys, tmp_path, monkeypatch):
         world = executor_ledger
         monkeypatch.setenv('MEM0_DIR', str(tmp_path / 'no-such-mem0-dir'))
-        rows = _ledger_rows(world.db)
+        rows, writes = _ledger_rows(world.db), world.svc.write_awaits()
 
         assert _revert(world, '--revert', world.key('EXEC')) == 4
 
-        assert world.svc.write_awaits() == (0, 0, 0, 0)
+        assert "Refusing to begin 'report_auto_consolidations --revert'" in capsys.readouterr().err
+        assert world.svc.write_awaits() == writes
         assert _ledger_rows(world.db) == rows
 
     def test_json_prints_the_revert_result(self, executor_ledger, capsys):
@@ -745,10 +747,10 @@ class TestRevert:
     @pytest.mark.parametrize('selector', [('--since', SINCE), ('--until', SINCE), ('--run-id', PROPOSAL_RUN)])
     def test_revert_is_refused_beside_a_listing_selector(self, executor_ledger, capsys, selector):
         world = executor_ledger
-        rows = _ledger_rows(world.db)
+        rows, writes = _ledger_rows(world.db), world.svc.write_awaits()
 
         assert _revert(world, '--revert', world.key('EXEC'), *selector) == 2
 
-        assert world.svc.write_awaits() == (0, 0, 0, 0)
+        assert world.svc.write_awaits() == writes
         assert _ledger_rows(world.db) == rows
         assert capsys.readouterr().out == ''
