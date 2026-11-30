@@ -31,7 +31,6 @@ pytestmark = [
 ]
 
 _NOT_YET_MIGRATED = frozenset({
-    '_merge_deep_scene.py',
     '_verify_merge_cli_fixtures.py',  # debt: task 11025
     'test_atomic_train_merge.py',
     'test_create_merge_worktree_retry.py',
