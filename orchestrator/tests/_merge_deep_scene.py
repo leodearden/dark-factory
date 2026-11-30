@@ -35,8 +35,9 @@ the rest) are never patched, so they stay ordinary from-imports.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 import pytest
 from _merge_lane_fakes import lane_scene_config
@@ -47,6 +48,7 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import worker as _mq
 from orchestrator.merge_lane.types import (
     CapPermit,
+    ChainResult,
     DeepPlacement,
     MergeResult,
     QueuedBranch,
@@ -54,7 +56,7 @@ from orchestrator.merge_lane.types import (
     SpecPermit,
 )
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
-from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
+from orchestrator.merge_verify_facts import ChainDepthReason, MergeVerifyDispatchFacts
 
 # ── repo fixtures ────────────────────────────────────────────────────────────
 
@@ -412,7 +414,67 @@ def _abort_hook_at(call_no: int, *, outcome=None, raises=None, bump_repo=None):
 # ── verify-lease / runner helpers ────────────────────────────────────────────
 
 
-def _placed_facts(placement: DeepPlacement) -> MergeVerifyDispatchFacts:
+@dataclass(frozen=True)
+class BuiltPlacement:
+    """A deep placement as the dispatch's verify task leaves it: the chain it
+    built, if any, and the depth reason the policy placed it with."""
+
+    chain: ChainResult | None
+    depth_reason: ChainDepthReason | None
+
+
+async def place_and_build(
+    worker: SpeculativeMergeWorker, item: RealMergeItem, *,
+    frontier_depth: int | None = None, verify_is_local: bool = True,
+) -> BuiltPlacement:
+    """Plan *item*'s chain as its dispatch does, then build the plan as its
+    verify task does (task 7824)."""
+    placement = worker._deep_chain_placement(
+        item, frontier_depth=frontier_depth, verify_is_local=verify_is_local,
+    )
+    plan = placement.plan
+    chain = None if plan is None else await worker._build_planned_chain(item, plan)
+    return BuiltPlacement(chain=chain, depth_reason=placement.depth_reason)
+
+
+def _chain_verified(kwargs: dict) -> object:
+    """The chain a recorded verify ran on: the prebuilt chain it was handed,
+    else the one its verify task built and published on its entry (task 7824).
+    A call takes one or the other, never both."""
+    chain = kwargs.get('chain')
+    if chain is not None:
+        return chain
+    slot = kwargs.get('entry_slot')
+    return None if slot is None or slot.entry is None else slot.entry.chain
+
+
+def _record_inflight_verifies(
+    worker: SpeculativeMergeWorker, monkeypatch: pytest.MonkeyPatch, calls: list[dict],
+) -> None:
+    """Record each ``run_inflight_verify`` call into *calls*: its keywords, its
+    lease's locality, its result and the chain it verified.
+
+    Install it ONCE per worker: re-wrapping it per round would capture the
+    previous round's recorder as ``real_verify`` and nest one wrapper deeper
+    each round.
+    """
+    real_verify = worker.verify_dispatch.run_inflight_verify
+
+    async def _recording(item: RealMergeItem, lease: Any, **kwargs: Any) -> Any:
+        rec = dict(kwargs)
+        rec['lease_is_local'] = lease.is_local
+        rec['chain'] = kwargs.get('chain')
+        calls.append(rec)
+        try:
+            rec['result'] = await real_verify(item, lease, **kwargs)
+        finally:
+            rec['chain'] = _chain_verified(kwargs)
+        return rec['result']
+
+    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)
+
+
+def _placed_facts(placement: DeepPlacement | BuiltPlacement) -> MergeVerifyDispatchFacts:
     """The dispatch facts a real dispatch hands ``_run_inflight_verify``
     beside *placement*'s chain: the depth reason the policy placed it with."""
     return MergeVerifyDispatchFacts().with_chain_depth_reason(placement.depth_reason)

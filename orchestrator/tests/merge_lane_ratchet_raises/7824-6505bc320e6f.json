@@ -1,0 +1,60 @@
+{
+  "task_id": "7824",
+  "reason": "chain build moved into the verify task: _dispatch_deciding defers a chaining dispatch's look-ahead decision to its build; InflightVerifyRun gains the build phase; VerifyDispatcher splits tree resolution (dispatch) from publication (build end); one scene helper replaces per-test private placement calls",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 64,
+      "current": 67
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/lookahead_hold.py",
+      "baseline": 10,
+      "current": 13
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 101,
+      "current": 104
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 46,
+      "current": 52
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::_start_verify",
+      "baseline": 0,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1487,
+      "current": 1490
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_dispatch_deciding",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/_merge_deep_scene.py",
+      "baseline": 4,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5457,
+      "current": 5475
+    }
+  ]
+}

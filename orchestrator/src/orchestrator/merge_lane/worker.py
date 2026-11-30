@@ -207,6 +207,7 @@ from orchestrator.merge_lane.types import (
     CHAIN_FAULT_REASONS,
     NO_DEEP_PLACEMENT,
     CapPermit,
+    ChainPlan,
     ChainResult,
     ChainTruncationReason,
     Decided,
@@ -1943,8 +1944,10 @@ async def build_chain(
     than reached for).
 
     **Sole caller: γ (task 3185).**
-    :meth:`SpeculativeMergeWorker._deep_chain_placement` — the slot-2 deep
-    gate — is the only thing that calls this, and it bounds the call the way
+    :meth:`SpeculativeMergeWorker._build_planned_chain`, reached from the
+    dispatched item's verify task (``InflightVerifyRun._build_planned_chain``,
+    task 7824) for a chain :meth:`SpeculativeMergeWorker._deep_chain_placement`
+    planned, is the only thing that calls this, and it bounds the call the way
     the caller-cost note below requires: one ``asyncio.timeout``
     (``MergeDeepConfig.chain_build_timeout_secs``) wrapped around the whole invocation,
     with a timeout, an unexpected exception, an unavailable lane and a
@@ -1971,7 +1974,7 @@ async def build_chain(
     See the module section comment above for the three invariants (purity,
     one-worktree and base) this function exists to uphold.
 
-    **Caller cost — γ must bound this.**  One call blocks on one lane
+    **Caller cost — the caller must bound this.**  One call blocks on one lane
     acquisition (for a local verify a warm lane's ``git reset --hard``,
     ``git clean -xfd`` and CoW seed; for a remote one a ``git worktree add``)
     plus up to *depth* sequential real ``git merge`` subprocesses, plus one
@@ -1990,17 +1993,9 @@ async def build_chain(
     names the phase.  Every build that reaches the merge loop logs
     ``elapsed_ms``, ``acquire_ms`` and ``merge_ms`` on its one-line summary.
 
-    γ took the SECOND option (``_deep_chain_placement`` wraps this in
-    ``asyncio.timeout(chain_build_timeout_secs)``), which BOUNDS the dispatch
-    stall but does not remove it: the build is still awaited inline, so for its
-    duration ``_verifier_loop`` cannot run FINALIZE-HEAD.  The residual stall is
-    therefore MEASURED rather than assumed — ``_deep_chain_placement`` stamps
-    the caller-side wall clock onto ``ChainResult.build_ms`` (covering the lane
-    acquisition and the timeout wrapper as well as this body) and γ emits it as
-    ``chain_build_ms`` on the merge_verify event, where η1 reads it alongside
-    drain-time.  The first option — build off the dispatch path, consume on a
-    later round — remains open to a later leaf if that measurement says the
-    stall matters.
+    Task 7824 took both options: a deadline, and off the dispatch path, with
+    the chain decided and its links reserved at dispatch and built inside the
+    dispatched item's verify task, so ``_verifier_loop`` stays live.
 
     Args:
         git_ops: Live :class:`~orchestrator.git_ops.GitOps` instance.
@@ -2015,7 +2010,7 @@ async def build_chain(
         cap: Hard ceiling on the links: the depth *d* that
             :func:`~orchestrator.merge_lane.chain_policy.choose_depth` chose
             via :meth:`SpeculativeMergeWorker._deep_chain_placement`, minus
-            one.  ``chain_cap`` bounds nothing here; it is only the kill
+            one (the plan's ``depth - 1``).  ``chain_cap`` bounds nothing here; it is only the kill
             switch, read before this call.  Keyword-only, so a call site can
             never transpose it with *target_depth*.
         target_depth: How deep this round actually wants to go.
@@ -6244,6 +6239,8 @@ class SpeculativeMergeWorker:
                 deep_chain_placement=lambda item, depth, is_local: self._deep_chain_placement(
                     item, frontier_depth=depth, verify_is_local=is_local,
                 ),
+                build_planned_chain=lambda item, plan: self._build_planned_chain(item, plan),
+                decide_successor_base=lambda slot: self._decide_lookahead(slot.entry),
                 note_tip_result=lambda reason, depth, out: self._note_tip_result(
                     reason, depth, out,
                 ),
@@ -7392,7 +7389,7 @@ class SpeculativeMergeWorker:
             return None
         return ProbePlacement(depth=d, base=base)
 
-    async def _deep_chain_placement(
+    def _deep_chain_placement(
         self, item: RealMergeItem, *, frontier_depth: int | None = None,
         verify_is_local: bool = True,
     ) -> DeepPlacement:
@@ -7405,15 +7402,19 @@ class SpeculativeMergeWorker:
         then the pure policy.  The one structural difference is what a firing
         placement MEANS.  A :class:`ProbePlacement` only RELABELS the dispatch's
         depth/base attribution — the verify still exercises *item*'s own tree
-        (its "KNOWN PHASE-1 LIMITATION").  A :class:`ChainResult` genuinely
-        REDIRECTS it: :meth:`VerifyDispatcher.run_inflight_verify` verifies ``chain.tip`` inside
-        ``chain.lane``, a cumulative tree containing *item* plus every chained
-        successor.  That redirect is the capability γ adds.
+        (its "KNOWN PHASE-1 LIMITATION").  A :class:`ChainPlan` genuinely
+        REDIRECTS it: the dispatch's verify task builds the plan, and the
+        :class:`ChainResult` that build returns is what
+        :meth:`VerifyDispatcher.run_inflight_verify` verifies, ``chain.tip``
+        inside ``chain.lane``, a cumulative tree containing *item* plus every
+        chained successor.  That redirect is the capability γ adds.
 
-        A placement with no chain means **"take today's adjacent-verify path,
+        A placement with no plan means **"take today's adjacent-verify path,
         unchanged"** — byte-identical to pre-γ dispatch, not merely equivalent
-        in effect, because no chain code has run.  Its ``depth_reason`` is
-        ``None`` when a guard declined before the policy was asked.
+        in effect, because no chain code has run.  A plan whose build returns
+        no chain degrades to that same verify, inside the same verify task.
+        Its ``depth_reason`` is ``None`` when a guard declined before the
+        policy was asked.
 
         The guards, in order, and why that order:
 
@@ -7449,9 +7450,10 @@ class SpeculativeMergeWorker:
           3. ``(d, reason) = choose_depth(...)``
              (:mod:`~orchestrator.merge_lane.chain_policy`): the depth table
              over the rolling pass estimate, bounded by the queue.
-             ``d < 2`` builds nothing.  ``snapshot`` is bound ONCE and reused
-             as ``build_chain``'s argument below; no ``await`` intervenes
-             between the bind and the use.
+             ``d < 2`` plans nothing.  ``snapshot`` is bound ONCE; its first
+             ``d - 1`` requests become the links of the :class:`ChainPlan`
+             the verify task builds, reserved here, synchronously, and the
+             reservation is what keeps them valid until the build (task 7824).
 
         *verify_is_local* is the dispatch's host-lease locality.  It picks the
         lane the chain is built in (and its tip verified in): a warm ``_spec-``
@@ -7470,9 +7472,10 @@ class SpeculativeMergeWorker:
         decision.
 
         Returns:
-            A :class:`DeepPlacement`.  A non-``None`` ``chain`` HOLDS its
-            scratch lane (the caller must release it exactly once — see
-            :meth:`VerifyDispatcher.run_inflight_verify`'s chain arm).
+            A :class:`DeepPlacement`.  A non-``None`` ``plan`` has its
+            links reserved provisionally; the dispatch's verify task
+            builds it (:meth:`_build_planned_chain`), which confirms or
+            releases the reservation.
         """
         if not may_chain(speculative=item.speculative, frontier_depth=frontier_depth):
             return NO_DEEP_PLACEMENT
@@ -7488,18 +7491,16 @@ class SpeculativeMergeWorker:
         snapshot = self.chain_snapshot()
         d, reason = choose_depth(self._chain_policy, 1 + len(snapshot), deep.depth_table)
         if d < 2:
-            return DeepPlacement(chain=None, depth_reason=reason)
-        chain = await self._reserve_and_build_chain(
-            item, snapshot, d, verify_is_local=verify_is_local,
-        )
-        return DeepPlacement(chain=chain, depth_reason=reason)
+            return DeepPlacement(plan=None, depth_reason=reason)
+        plan = self._reserve_chain(item, snapshot, d, verify_is_local=verify_is_local)
+        return DeepPlacement(plan=plan, depth_reason=reason)
 
-    async def _reserve_and_build_chain(
+    def _reserve_chain(
         self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...], d: int,
         *, verify_is_local: bool,
-    ) -> ChainResult | None:
-        """Build a *d*-item chain from *item* over *snapshot*, its candidates
-        reserved to the round's end; ``None`` when nothing was built."""
+    ) -> ChainPlan | None:
+        """Plan a *d*-item chain from *item* over *snapshot* and reserve its
+        links provisionally; ``None`` when *item* has no merge commit."""
         # UNIT CONVERSION. *d* counts ITEMS IN THE CHAIN, with the dispatching
         # item as #1; build_chain counts ADDITIONAL LINKS BEYOND the base it is
         # handed, and the base here IS the dispatching item's merge commit.
@@ -7518,13 +7519,18 @@ class SpeculativeMergeWorker:
             # than assert: this is the OPTIONAL deep path, and it must never be
             # the thing that crashes a dispatch.
             return None
+        plan = ChainPlan(links=snapshot[:d - 1], base=base, verify_is_local=verify_is_local)
+        self._chain_reservations.reserve_candidates(item.request, plan.links)
+        return plan
+
+    async def _build_planned_chain(
+        self, item: RealMergeItem, plan: ChainPlan,
+    ) -> ChainResult | None:
+        """Build *plan* inside *item*'s verify task, then confirm its reservation
+        onto the built links, or release it on None or any raise (task 7824)."""
         owner = item.request
-        candidates = snapshot[:d - 1]
-        self._chain_reservations.reserve_candidates(owner, candidates)
         try:
-            result = await self._build_deep_chain(
-                item, snapshot, base, d=d, verify_is_local=verify_is_local,
-            )
+            result = await self._build_deep_chain(item, plan)
         except BaseException:
             self._chain_reservations.release(owner.request_id)
             raise
@@ -7534,20 +7540,19 @@ class SpeculativeMergeWorker:
         chained = {task_id for task_id, _ in result.links}
         self._chain_reservations.confirm(
             owner.request_id,
-            link_request_ids={c.request_id for c in candidates if c.task_id in chained},
+            link_request_ids={c.request_id for c in plan.links if c.task_id in chained},
             tip=result.tip,
             timeout_secs=owner.config.merge_deep.chain_reservation_timeout_secs,
         )
         return result
 
     async def _build_deep_chain(
-        self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...], base: str,
-        *, d: int, verify_is_local: bool,
+        self, item: RealMergeItem, plan: ChainPlan,
     ) -> ChainResult | None:
-        """Build *item*'s chain over *snapshot* onto *base*, bounded by the build
-        deadline; None (the adjacent verify) on overrun, error or zero links.
+        """Build *plan*'s links onto its base, bounded by the build deadline;
+        None (the adjacent verify) on overrun, error or zero links.
 
-        Its candidates are reserved for the whole call (task 7720), so no other
+        Its links are reserved for the whole call (task 7720), so no other
         consumer of the lane buffers can take one mid-build.
         """
         # Bound on the whole build: one lane acquisition (a warm lane's
@@ -7556,20 +7561,19 @@ class SpeculativeMergeWorker:
         # default sits above reify's measured whole-process p99 (seeds, n=401
         # over 2026-10-15..30: p99 899 s, last 7 d 1003 s, week 44 1168 s, max
         # 1272 s; plus <=28 s reset/clean, <=30 s lock wait, ~0.5 s per merge).
-        # The build blocks _verifier_loop for its whole duration, so this is
-        # also the worst-case stall on finalising a green head. A cancel during
-        # acquisition gives the lane back: see build_chain's Caller-cost note.
+        # A cancel during acquisition gives the lane back: see build_chain's
+        # Caller-cost note.
         chain_build_timeout_secs = item.request.config.merge_deep.chain_build_timeout_secs
         _build_t0 = self._clock.monotonic()
         try:
             async with asyncio.timeout(chain_build_timeout_secs):
                 result = await build_chain(
                     self._git_ops,
-                    snapshot,
-                    base,
-                    cap=d - 1,
-                    target_depth=d - 1,
-                    verify_is_local=verify_is_local,
+                    plan.links,
+                    plan.base,
+                    cap=plan.depth - 1,
+                    target_depth=plan.depth - 1,
+                    verify_is_local=plan.verify_is_local,
                 )
         except TimeoutError:
             # FAIL-OPEN. An overrun is not a merge fault, so it must not fail
@@ -7581,11 +7585,11 @@ class SpeculativeMergeWorker:
             # DELIBERATELY NARROW -- `asyncio.CancelledError` is NOT caught
             # here, and must not be added. `asyncio.timeout` converts its OWN
             # expiry into TimeoutError (3.11+), so a CancelledError escaping
-            # the context manager above can ONLY be EXTERNAL cancellation of
-            # the verifier-loop task. Absorbing it would CONSUME the cancel
-            # request and let VerifyDispatcher.dispatch run on to launch a whole verify
-            # for a dispatch that was cancelled -- breaking the "CancelledError
-            # is never absorbed" invariant _verifier_loop states, and logging
+            # the context manager above can ONLY be EXTERNAL cancellation: the
+            # teardown of the verify task this build runs in (task 7824).
+            # Absorbing it would CONSUME the cancel request and launch a whole
+            # verify for an entry that was torn down -- breaking the
+            # "CancelledError is never absorbed" invariant, and logging
             # the "exceeded %.0fs" WARNING below at an operator hunting a
             # wedged lane that does not exist. CancelledError derives from
             # BaseException, not Exception, so the fail-open arm directly below
@@ -7601,7 +7605,7 @@ class SpeculativeMergeWorker:
             logger.warning(
                 'deep chain build exceeded %.0fs for %s (target_depth=%d) -- '
                 'falling back to the adjacent verify',
-                chain_build_timeout_secs, item.request.task_id, d,
+                chain_build_timeout_secs, item.request.task_id, plan.depth,
             )
             return None
         except Exception:
@@ -7623,23 +7627,12 @@ class SpeculativeMergeWorker:
         # NON-EMPTY: this result HOLDS its lane, and release is now the
         # CALLER's obligation, exactly once, on every exit.
         #
-        # DISPATCH-STALL COST (amend, reviewer_comprehensive performance): this
-        # build was awaited INLINE on `_verifier_loop`'s dispatch path, so for
-        # its whole duration the loop could not run FINALIZE-HEAD -- an
-        # already-green slot-1 head verify could not be finalized or landed, and
-        # no other item could dispatch. `merge_deep.chain_build_timeout_secs` BOUNDS that
-        # stall but does not remove it, and since the PRD's whole justification
-        # is throughput the cost has to be MEASURABLE before ζ raises the cap.
-        # So stamp the wall clock onto the result and emit it as
-        # `chain_build_ms` on the same merge_verify event that carries
-        # `chain_items`, where η1 reads it alongside drain-time: a per-round
-        # dispatch stall must never be mistaken for verify time.
-        #
-        # Measured out HERE rather than inside build_chain on purpose -- this
-        # span is the stall the dispatch loop actually pays (lane acquisition,
-        # the sequential merges, AND the timeout wrapper's own overhead),
-        # whereas build_chain's internal `elapsed_ms` log line covers only its
-        # own body.
+        # BUILD COST: the build's wall clock inside the verify task (task
+        # 7824), held on the verify's host lease. Measured here, caller-side,
+        # so it covers lane acquisition and the timeout wrapper as well as
+        # build_chain's body, and emitted as `chain_build_ms` on the
+        # merge_verify event beside `chain_items`, so build time is never read
+        # as verify time.
         result.build_ms = _elapsed_ms(_build_t0)
         return result
 
@@ -11626,7 +11619,9 @@ class SpeculativeMergeWorker:
         non-speculative one when it is then alone in the verify frontier,
         which the merger cannot know yet; PRD D5), so the look-ahead waits for
         every dispatch's decision while ``merge_deep.chain_cap`` (read live)
-        is on and a live verifier loop can decide."""
+        is on and a live verifier loop can decide. A dispatch that reserved a
+        chain decides only once its verify task has built it (task 7824; see
+        :meth:`_dispatch_deciding`)."""
         verifier = self._verifier_task
         return (
             item.request.config.merge_deep.chain_cap > 0
@@ -11635,8 +11630,9 @@ class SpeculativeMergeWorker:
         )
 
     async def _await_dispatch_decision(self, req: MergeRequest) -> str | None:
-        """What *req*'s successors stack on, as its dispatch left it, or None
-        when no dispatch decided (see :meth:`_dispatch_deciding`).
+        """What *req*'s successors stack on, as its dispatch (or, for a
+        dispatch that reserved a chain, its build) left it, or None when no
+        dispatch decided (see :meth:`_dispatch_deciding`).
 
         Races the verifier loop, so a verifier that dies undecided can never
         wedge the merger; ``stop()`` releases every hold.  Requests arriving
@@ -15582,16 +15578,32 @@ class SpeculativeMergeWorker:
         tip, else its own commit, which a dispatch-time re-merge replaced
         after the merger queued it. None on a raise, or when the entry built
         no commit. A :class:`NoHost` return decides nothing, since the item
-        dispatches again later."""
+        dispatches again later.
+
+        The decision is published here, at dispatch, unless the dispatch
+        reserved a chain (task 7824). Then its verify task publishes it once
+        the build returns and the chain and tested tree are on the entry
+        (``VerifyDispatcher._publish_build``); if that task ends first, the
+        decision is None."""
         rid = item.request.request_id
         try:
             dispatched = await self._verify_dispatch.dispatch(item)
         except BaseException:
             self._lookahead_hold.decide(rid, None)
             raise
-        if not isinstance(dispatched, NoHost):
-            self._lookahead_hold.decide(rid, entry_successor_base(dispatched))
+        if isinstance(dispatched, NoHost):
+            return dispatched
+        if dispatched.chain_plan is None:
+            self._decide_lookahead(dispatched)
+        else:
+            self._lookahead_hold.decide_on_exit(rid, dispatched.verify_task)
         return dispatched
+
+    def _decide_lookahead(self, entry: InflightEntry | None) -> None:
+        """Publish *entry*'s successor base to a merger held on its request."""
+        if entry is None:
+            return
+        self._lookahead_hold.decide(entry.item.request.request_id, entry_successor_base(entry))
 
 
 # ── MQ-invariants iota (task 1994): resource-audit escalation ───────────────

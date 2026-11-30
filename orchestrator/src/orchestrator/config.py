@@ -1636,7 +1636,8 @@ class MergeDeepConfig(BaseModel):
     narrative for both, deliberately not restated here.
 
     ``chain_build_timeout_secs`` bounds one chain build (lane acquisition plus
-    the merges) inside ``SpeculativeMergeWorker._deep_chain_placement``.
+    the merges) in the dispatched item's verify task
+    (``SpeculativeMergeWorker._build_planned_chain``).
 
     Plain BaseModel (no ``frozen``, no ``validate_assignment``) so ``_set_leaf``
     can mutate it in place on hot-reload and held references observe the update
@@ -1682,8 +1683,8 @@ class MergeDeepConfig(BaseModel):
             'Deadline in seconds for one deep-chain build: lane acquisition '
             '(git reset/clean, the CoW re-seed of target/) plus the sequential '
             'merges. On overrun the dispatch degrades to the adjacent verify. '
-            'The build blocks the verifier loop, so this is also the worst-case '
-            'stall on finalising a green head. Read live per dispatch; must be > 0.'
+            'The build runs inside the verify task, holding its host lease; '
+            'the verifier loop stays live. Read live per dispatch; must be > 0.'
         ),
     )
     chain_reservation_timeout_secs: float = Field(

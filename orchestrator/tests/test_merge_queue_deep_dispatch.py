@@ -56,6 +56,7 @@ from _merge_deep_scene import (
     _make_req,
     _merge_commit_off_main,
     _placed_facts,
+    _record_inflight_verifies,
     _rev_parse,
     _setup_repo,
     _shared_txt_with,
@@ -64,6 +65,7 @@ from _merge_deep_scene import (
     _StubRemoteAllocator,
     _verify_row,
     _worktree_names,
+    place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import queued_in_lane, queued_request_ids
@@ -83,6 +85,7 @@ from orchestrator.merge_lane.chain_policy import TipVerdict, per_item_pass_estim
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
     ChainResult,
+    InflightEntry,
     MergeOutcome,
     RealMergeItem,
 )
@@ -300,7 +303,7 @@ class TestDeepChainPlacementGate:
             git_repo, monkeypatch, chain_cap=0, queued=5,
         )
 
-        assert await worker._deep_chain_placement(item) == NO_DEEP_PLACEMENT
+        assert worker._deep_chain_placement(item) == NO_DEEP_PLACEMENT
         assert built == []
         assert lanes == []
         assert scans == [], 'cap=0 must short-circuit BEFORE the O(n) queue scan'
@@ -338,7 +341,7 @@ class TestDeepChainPlacementGate:
         """
         worker, head_item, built, lanes, scans = await self._head_fixture(git_repo, monkeypatch)
 
-        assert await worker._deep_chain_placement(
+        assert worker._deep_chain_placement(
             head_item, frontier_depth=frontier_depth,
         ) == NO_DEEP_PLACEMENT
         assert built == []
@@ -351,7 +354,7 @@ class TestDeepChainPlacementGate:
         """A head alone in the verify frontier reaches the build, seeded at its own commit (PRD D5)."""
         worker, head_item, built, _lanes, scans = await self._head_fixture(git_repo, monkeypatch)
 
-        await worker._deep_chain_placement(head_item, frontier_depth=0)
+        await place_and_build(worker, head_item, frontier_depth=0)
 
         assert len(built) == 1, 'a head alone in the frontier must reach build_chain'
         assert built[0]['head_merge_commit'] == head_item.merge_result.merge_commit
@@ -370,7 +373,7 @@ class TestDeepChainPlacementGate:
             git_repo, monkeypatch, chain_cap=6, queued=0,
         )
 
-        placement = await worker._deep_chain_placement(item)
+        placement = await place_and_build(worker, item)
         assert placement.chain is None
         assert _asked(placement.depth_reason).queue_depth == 1, 'the policy was asked'
         assert built == []
@@ -389,7 +392,7 @@ class TestDeepChainPlacementGate:
         config.merge_deep.depth_table = [DepthRow(0.5, 6)]
         _seed_window(worker, tmp_path, [False, False, False])
 
-        placement = await worker._deep_chain_placement(item)
+        placement = await place_and_build(worker, item)
 
         assert placement.chain is None
         assert built == []
@@ -408,7 +411,7 @@ class TestDeepChainPlacementGate:
             git_repo, monkeypatch, chain_cap=6, queued=5,
         )
 
-        reason = _asked((await worker._deep_chain_placement(item)).depth_reason)
+        reason = _asked((await place_and_build(worker, item)).depth_reason)
 
         assert reason.queue_depth == 6, 'the dispatcher is chain item #1'
         assert (reason.basis, reason.row) == (ChainDepthBasis.NO_ESTIMATE, (0.0, 6))
@@ -427,11 +430,11 @@ class TestDeepChainPlacementGate:
             git_repo, monkeypatch, chain_cap=0, queued=5,
         )
 
-        assert (await worker._deep_chain_placement(item)).chain is None
+        assert (await place_and_build(worker, item)).chain is None
         assert scans == [] and built == []
 
         config.merge_deep.chain_cap = 6  # operator hot-reloads the knob ON
-        await worker._deep_chain_placement(item)
+        await place_and_build(worker, item)
 
         assert scans, 'the flipped-on cap must be observed on the very next call'
 
@@ -504,7 +507,7 @@ class TestDeepChainPlacementBuild:
         expected_snapshot = worker.chain_snapshot()
         main_sha = await _rev_parse(git_repo, 'main')
 
-        res = (await worker._deep_chain_placement(item)).chain
+        res = (await place_and_build(worker, item)).chain
 
         assert len(built) == 1
         call = built[0]
@@ -533,7 +536,7 @@ class TestDeepChainPlacementBuild:
         before = await _worktree_names(git_ops)
         lanes = _count_spec_lane_acquires(git_ops, monkeypatch)
 
-        res = (await worker._deep_chain_placement(item)).chain
+        res = (await place_and_build(worker, item)).chain
 
         assert res is not None
         assert [tid for tid, _ in res.links] == ['102', '103']
@@ -593,7 +596,7 @@ class TestDeepChainPlacementBuild:
             item.request.config.merge_deep.chain_build_timeout_secs = secs
             caplog.clear()
             with caplog.at_level(logging.WARNING):
-                assert (await worker._deep_chain_placement(item)).chain is None
+                assert (await place_and_build(worker, item)).chain is None
             assert f'exceeded {secs:.0f}s' in caplog.text
             assert reached, 'the stall must be reached, so the cancel lands in the merge loop'
             assert _lane_states(git_ops) == [LaneState.FREE], 'deadline must not strand a lane'
@@ -621,7 +624,7 @@ class TestDeepChainPlacementBuild:
         item.merge_result = dataclasses.replace(item.merge_result, merge_commit=None)
         built = _spy_build_chain(monkeypatch)
 
-        assert (await worker._deep_chain_placement(item)).chain is None
+        assert (await place_and_build(worker, item)).chain is None
         assert built == [], 'declined BEFORE the build, not after'
         assert _lane_states(git_ops) == [LaneState.FREE], 'and without a lane'
 
@@ -656,7 +659,7 @@ class TestDeepChainPlacementBuild:
         monkeypatch.setattr('orchestrator.merge_lane.worker.build_chain', _exploding)
 
         with caplog.at_level(logging.ERROR, logger='orchestrator.merge_lane'):
-            assert (await worker._deep_chain_placement(item)).chain is None
+            assert (await place_and_build(worker, item)).chain is None
 
         assert _lane_states(git_ops) == [LaneState.FREE], 'no lane stranded'
         blown = [r for r in caplog.records if 'deep chain build failed' in r.message]
@@ -681,7 +684,7 @@ class TestDeepChainPlacementBuild:
         walks = _spy_chain_snapshot(worker, monkeypatch)
         built = _spy_build_chain(monkeypatch, passthrough=True)
 
-        res = (await worker._deep_chain_placement(item)).chain
+        res = (await place_and_build(worker, item)).chain
 
         assert walks == [2], f'expected exactly one O(n) walk, got {walks}'
         assert [r.task_id for r in built[0]['queue_snapshot']] == ['102', '103'], (
@@ -699,22 +702,21 @@ class TestDeepChainPlacementBuild:
     async def test_a_firing_build_stamps_its_wall_clock_cost(
         self, git_repo: Path, monkeypatch,
     ):
-        """``build_ms`` is stamped so the per-round DISPATCH STALL is measurable.
+        """``build_ms`` is stamped so the build's cost is measurable apart from the verify.
 
-        The build is awaited INLINE on ``_verifier_loop``'s dispatch path, so
-        for its whole duration no head can be finalized or landed and nothing
-        else can dispatch.  ``merge_deep.chain_build_timeout_secs`` bounds that stall but
-        does not remove it, and the PRD's whole justification is throughput —
-        so the cost has to reach telemetry (as ``chain_build_ms``) before ζ
-        raises the cap.  Stamped by the CALLER, not by ``build_chain``, so it
-        covers lane acquisition and the timeout wrapper too.
+        The build runs inside the dispatched item's verify task (task 7824),
+        on that verify's host lease, before the tip verify starts, and the
+        PRD's whole justification is throughput — so the cost has to reach
+        telemetry (as ``chain_build_ms``) rather than be read as verify time.
+        Stamped by the CALLER, not by ``build_chain``, so it covers lane
+        acquisition and the timeout wrapper too.
         """
         git_ops, worker, item, _head, _cfg = await self._fixture(
             git_repo, chain_cap=6,
             queued=[('102', 'b.txt', 'edit-102\n'), ('103', 'c.txt', 'edit-103\n')],
         )
 
-        res = (await worker._deep_chain_placement(item)).chain
+        res = (await place_and_build(worker, item)).chain
 
         assert res is not None
         assert isinstance(res.build_ms, int), 'stamped, not left None, on a real build'
@@ -759,7 +761,7 @@ class TestDeepChainPlacementBuild:
         monkeypatch.setattr(git_ops, 'merge_branch_into_worktree', _stalled_merge)
         caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
 
-        task = asyncio.ensure_future(worker._deep_chain_placement(item))
+        task = asyncio.ensure_future(place_and_build(worker, item))
         # Wait on the stub's own signal, never a sleep: the cancel has to land
         # INSIDE the build, and a timed guess races the lane acquisition.
         await asyncio.wait_for(entered.wait(), timeout=60)
@@ -782,17 +784,18 @@ class TestDeepChainPlacementBuild:
         assert worker.worktree_ledger_violations(grace_secs=0.0) == []
         assert worker.speculation_accounting_violations() == []
 
-    async def test_cancelling_the_enclosing_dispatch_stops_the_dispatch(
+    async def test_cancelling_the_verify_task_during_its_build_launches_no_verify(
         self, tmp_path: Path, monkeypatch,
     ):
         """REVIEW FIX 2, where the real hazard lives: the ENCLOSING task.
 
-        ``_deep_chain_placement`` is awaited inline by ``VerifyDispatcher.dispatch``, which
-        the verifier loop runs as a task.  If the cancel is swallowed down in
-        the placement, ``VerifyDispatcher.dispatch`` sails on past it and
-        ``ensure_future(self._verify_dispatch.run_inflight_verify(...))`` launches a whole
-        verify for a dispatch that was cancelled — so the observable is not
-        just "the exception vanished" but "work happened after the cancel".
+        The chain is built inside the dispatched verify task (task 7824), so
+        ``VerifyDispatcher.dispatch`` returns at once and the task is what a
+        teardown cancels mid-build.  If the cancel were swallowed down in the
+        build, the task would sail on past it and launch a whole verify for
+        an entry that was torn down -- so the observable is not just "the
+        exception vanished" but "work happened after the cancel".  The links
+        the dispatch reserved are offered again.
         """
         repo = await _fresh_repo(tmp_path, 'cancel-dispatch')
         scene = await _make_deep_scene(
@@ -811,16 +814,23 @@ class TestDeepChainPlacementBuild:
             _make_req('101', '101', scene.config, repo), scene.head,
             _ephemeral_merge_wt(scene.git_ops, 'cancel-dispatch'),
         )
+        offered = scene.worker.chain_snapshot()
+        posted = _spy_post_merge_verify(monkeypatch)
 
-        task = asyncio.ensure_future(scene.worker.verify_dispatch.dispatch(item))
-        await asyncio.wait_for(entered.wait(), timeout=60)
-        task.cancel()
-        await asyncio.wait([task])
-
-        assert task.cancelled() is True, 'the dispatch must not survive its cancel'
-        assert scene.calls == [], (
-            'a cancelled dispatch must never go on to launch a verify'
+        entry = await wait_responsive(
+            scene.worker.verify_dispatch.dispatch(item), label='the dispatch returned',
         )
+        assert isinstance(entry, InflightEntry) and entry.verify_task is not None
+        await asyncio.wait_for(entered.wait(), timeout=60)
+        assert scene.worker.chain_snapshot() == (), 'the dispatch reserved the candidates'
+        entry.verify_task.cancel()
+        await asyncio.wait([entry.verify_task])
+
+        assert entry.verify_task.cancelled() is True, 'the verify task must not survive its cancel'
+        assert posted == [], (
+            'a verify task cancelled during its build must never go on to launch a verify'
+        )
+        assert offered and scene.worker.chain_snapshot() == offered
 
     async def test_zero_link_result_declines_without_double_releasing(
         self, git_repo: Path, monkeypatch,
@@ -847,7 +857,7 @@ class TestDeepChainPlacementBuild:
             links=[], tip=item.merge_result.merge_commit,
             truncated_at='102', truncated_reason='conflict',
         ))
-        assert (await worker._deep_chain_placement(item)).chain is None
+        assert (await place_and_build(worker, item)).chain is None
         assert len(built) == 1, 'the gate must have BUILT — otherwise this passes vacuously'
         assert released == [], 'an empty result holds no lane — releasing would double-free'
 
@@ -877,7 +887,7 @@ class TestDeepChainPlacementBuild:
         worker._event_store = store
         queued_reqs = list(worker._intake.buffered('normal'))
 
-        res = (await worker._deep_chain_placement(item)).chain
+        res = (await place_and_build(worker, item)).chain
 
         assert built[0]['target_depth'] == 3, 'queue_len 4 -> d 4 -> 3 extra links'
         assert res is not None, 'a short chain is useful — do not discard it'
@@ -979,7 +989,7 @@ class TestRunInflightVerifyChainRedirect:
             _make_req('101', '101', config, git_repo), head,
             _ephemeral_merge_wt(git_ops, 'redirect'),
         )
-        placement = await worker._deep_chain_placement(item)
+        placement = await place_and_build(worker, item)
         chain = placement.chain
         assert chain is not None and len(chain.links) == 2, 'fixture must build a chain'
         return git_ops, worker, item, chain, head, _placed_facts(placement)
@@ -1121,7 +1131,7 @@ class TestRunInflightVerifyChainRedirect:
         probe = _make_item(
             _make_req('104', '104', item.request.config, git_repo), 'beef' * 10, git_repo,
         )
-        reason = _asked((await worker._deep_chain_placement(probe)).depth_reason)
+        reason = _asked((await place_and_build(worker, probe)).depth_reason)
         assert reason.basis is ChainDepthBasis.PASS_ESTIMATE
         assert reason.pass_estimate == pytest.approx(estimate)
 
@@ -1154,7 +1164,7 @@ class TestRunInflightVerifyChainRedirect:
         probe = _make_item(
             _make_req('104', '104', item.request.config, git_repo), 'beef' * 10, git_repo,
         )
-        reason = _asked((await worker._deep_chain_placement(probe)).depth_reason)
+        reason = _asked((await place_and_build(worker, probe)).depth_reason)
         assert reason.basis is ChainDepthBasis.NO_ESTIMATE
         # NEW: it is not a resolution either — it is a defer.
         assert not item.request.result.done(), (
@@ -1194,7 +1204,7 @@ class TestRunInflightVerifyChainRedirect:
         await worker.verify_dispatch.run_inflight_verify(item, _local_lease(), chain=chain)
 
         built = _spy_build_chain(monkeypatch, passthrough=True)
-        assert (await worker._deep_chain_placement(item)).chain is None
+        assert (await place_and_build(worker, item)).chain is None
         assert built == [], 'a suppressed task must not pay for a build at all'
 
     async def test_a_returned_verify_does_not_clear_the_mark(
@@ -1219,7 +1229,7 @@ class TestRunInflightVerifyChainRedirect:
             await worker._release_or_cleanup(res.merge_wt, spec_warm=res.spec_warm)
 
         built = _spy_build_chain(monkeypatch, passthrough=True)
-        assert (await worker._deep_chain_placement(item)).chain is None
+        assert (await place_and_build(worker, item)).chain is None
         assert built == [], 'a returned verify is no applied verdict'
 
     async def test_the_ping_pong_terminates_after_exactly_one_deferred_round(
@@ -1255,7 +1265,7 @@ class TestRunInflightVerifyChainRedirect:
 
         # ── The re-dispatch DECLINES to chain, at zero build cost. ──
         built = _spy_build_chain(monkeypatch, passthrough=True)
-        assert (await worker._deep_chain_placement(item)).chain is None
+        assert (await place_and_build(worker, item)).chain is None
         assert built == [], 'a suppressed task pays for no build'
 
         # ── ROUND 2: un-chained, raises too → today's terminal resolution. ──
@@ -1316,7 +1326,7 @@ class TestRunInflightVerifyChainRedirect:
             for tid in (cancelled_tid, verified_tid)
         }
         for member in (item, *members.values()):
-            assert await worker._deep_chain_placement(member) == NO_DEEP_PLACEMENT
+            assert worker._deep_chain_placement(member) == NO_DEEP_PLACEMENT
         assert built == [], 'a member of the red chain pays for no build'
         assert worker.chain_snapshot() == (), 'and none is offered as a link'
 
@@ -1360,7 +1370,7 @@ class TestRunInflightVerifyChainRedirect:
             item, _local_lease(), chain=chain, dispatch_facts=facts,
         )
 
-        placement = await worker._deep_chain_placement(item)
+        placement = worker._deep_chain_placement(item)
         assert placement == NO_DEEP_PLACEMENT
         _spy_post_merge_verify(monkeypatch, outcome=None)
         res = await worker.verify_dispatch.run_inflight_verify(
@@ -1372,7 +1382,7 @@ class TestRunInflightVerifyChainRedirect:
         probe = _make_item(
             _make_req('104', '104', item.request.config, git_repo), 'beef' * 10, git_repo,
         )
-        reason = _asked((await worker._deep_chain_placement(probe)).depth_reason)
+        reason = _asked((await place_and_build(worker, probe)).depth_reason)
         assert reason.pass_estimate == 0.0, 'the red 3-chain alone, not the solo pass'
 
     async def test_lane_is_released_exactly_once_on_a_dispose_exit(
@@ -1615,7 +1625,7 @@ class TestDeepTipVerifyNeverAdopts:
             _make_req('101', '101', config, git_repo), head,
             _ephemeral_merge_wt(git_ops, 'nonadopt'),
         )
-        placement = await worker._deep_chain_placement(item)
+        placement = await place_and_build(worker, item)
         chain = placement.chain
         assert chain is not None and len(chain.links) == 2
 
@@ -1729,7 +1739,7 @@ class TestDeepTipVerifyNeverAdopts:
             'every link of the red chain verifies un-chained before it may be '
             'chained again, so none is offered as a link'
         )
-        assert await worker._deep_chain_placement(item) == NO_DEEP_PLACEMENT, (
+        assert worker._deep_chain_placement(item) == NO_DEEP_PLACEMENT, (
             'and neither does the owner chain again'
         )
 
@@ -1754,7 +1764,7 @@ class TestDeepTipVerifyNeverAdopts:
             'the same request OBJECTS, not fresh ones wearing their task ids'
         )
         _spy_build_chain(monkeypatch)
-        reason = _asked((await worker._deep_chain_placement(item)).depth_reason)
+        reason = _asked((await place_and_build(worker, item)).depth_reason)
         assert reason.pass_estimate == 1.0
 
     @pytest.mark.parametrize(('passed', 'raises'), _NON_ADOPTING_ARMS)
@@ -1967,20 +1977,7 @@ async def _make_deep_scene(
         _seed_frontier(worker, frontier)
     scene = _DeepScene(git_ops, config, worker, head, repo, store)
 
-    # ── the round recorder, installed ONCE ───────────────────────────────────
-    # Once, not per round: re-wrapping `worker.verify_dispatch.run_inflight_verify` each round
-    # would capture the PREVIOUS round's recorder as `real` and nest the
-    # wrappers one deeper every round.
-    real_verify = worker.verify_dispatch.run_inflight_verify
-
-    async def _recording(_item, _lease, **kwargs):
-        rec = dict(kwargs)
-        rec['lease_is_local'] = _lease.is_local
-        scene.calls.append(rec)
-        rec['result'] = await real_verify(_item, _lease, **kwargs)
-        return rec['result']
-
-    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)
+    _record_inflight_verifies(worker, monkeypatch, scene.calls)
     scene.built = _spy_build_chain(monkeypatch, passthrough=True)
     scene.released = _spy_chain_lane_release(monkeypatch)
     scene.lanes = _count_spec_lane_acquires(git_ops, monkeypatch)
@@ -2348,10 +2345,10 @@ class TestDeepDispatchRoundsIntegration:
             'head=False, deep(6)=True, shallower(3)=True, off(adjacent)=False'
         )
         # The nullable companion must agree with the SAME classifier, event for
-        # event: `chain_build_ms` is the per-round DISPATCH STALL, so a
-        # non-None on a round that chained nothing would attribute a build cost
-        # to a build that never happened, and a None on a deep round would hide
-        # the stall η1 reads it for.  Asserted against `verdicts` rather than
+        # event: `chain_build_ms` is the round's build time, so a non-None on
+        # a round that chained nothing would attribute a build cost to a build
+        # that never happened, and a None on a deep round would hide the cost
+        # η1 reads it for.  Asserted against `verdicts` rather than
         # re-derived, so the two fields cannot drift apart.
         stalls = [e['data']['chain_build_ms'] for e in events]
         assert [v is not None for v in stalls] == verdicts, (
@@ -2509,7 +2506,7 @@ class TestChainPolicySeeding:
         worker._event_store = EventStore(tmp_path / 'events.db', run_id='this-run')
         worker.seed_chain_policy()
         item = _make_item(_make_req('101', '101', config, git_repo), 'beef' * 10, git_repo)
-        return _asked((await worker._deep_chain_placement(item)).depth_reason)
+        return _asked((await place_and_build(worker, item)).depth_reason)
 
     async def test_rows_of_an_earlier_run_seed_the_window(self, tmp_path, git_repo):
         reason = await self._reason_after_seeding(tmp_path, git_repo, [
@@ -2537,7 +2534,7 @@ class TestChainPolicySeeding:
         config = _make_config(git_repo, chain_cap=6)
         item = _make_item(_make_req('101', '101', config, git_repo), 'beef' * 10, git_repo)
 
-        reason = _asked((await worker._deep_chain_placement(item)).depth_reason)
+        reason = _asked((await place_and_build(worker, item)).depth_reason)
 
         assert reason.basis is ChainDepthBasis.NO_ESTIMATE
 
