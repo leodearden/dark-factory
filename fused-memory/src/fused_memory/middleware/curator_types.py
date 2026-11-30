@@ -702,6 +702,9 @@ def item_count_of(metadata: Mapping[str, Any]) -> int:
 # tokens whatever it contains.
 EMBEDDING_INPUT_MAX_BYTES: Final = 8_000
 
+# The event a cut embedding input logs: see clip_for_embedding.
+EMBEDDING_INPUT_CLIPPED_EVENT: Final = 'curator_types.embedding_input_clipped'
+
 
 def clip_for_embedding(text: str, *, subject: str | None = None) -> str:
     """Cut *text* to at most ``EMBEDDING_INPUT_MAX_BYTES`` UTF-8 bytes, never splitting a character.
@@ -711,7 +714,7 @@ def clip_for_embedding(text: str, *, subject: str | None = None) -> str:
     always drops a lone surrogate, which UTF-8 cannot encode and the OpenAI
     client refuses before sending, however short the text.
 
-    A cut emits one ``curator_types.embedding_input_clipped`` census fact naming
+    A cut emits one ``EMBEDDING_INPUT_CLIPPED_EVENT`` census fact naming
     *subject*, so the cut population is measurable. It counts bytes, never
     characters: ``utils/clip_disclosure.py::clip_text`` cuts characters and
     would lose the guarantee that the bytes bound the tokens.
@@ -723,7 +726,8 @@ def clip_for_embedding(text: str, *, subject: str | None = None) -> str:
     before = len(encoded)
     kept = len(clipped.encode('utf-8'))
     logger.info(
-        'curator_types.embedding_input_clipped subject=%s bytes_before=%d bytes_kept=%d',
+        '%s subject=%s bytes_before=%d bytes_kept=%d',
+        EMBEDDING_INPUT_CLIPPED_EVENT,
         subject,
         before,
         kept,

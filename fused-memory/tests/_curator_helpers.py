@@ -19,7 +19,9 @@ from shared.cli_invoke import AgentResult
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.backends.task_backend_types import MetadataLookupResult
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig
+from fused_memory.middleware import curator_types
 from fused_memory.middleware.curator_types import (
+    EMBEDDING_INPUT_CLIPPED_EVENT,
     CandidateTask,
     CuratorDecision,
     PoolEntry,
@@ -31,23 +33,25 @@ from fused_memory.middleware.curator_types import (
 from fused_memory.middleware.task_curator import CorpusEmbedder, TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 
-_CURATOR_TYPES_LOGGER = 'fused_memory.middleware.curator_types'
-_EMBEDDING_CUT_EVENT = 'curator_types.embedding_input_clipped'
-
 
 def capture_embedding_cuts(caplog: pytest.LogCaptureFixture) -> None:
     """Make *caplog* capture the curator_types INFO line clip_for_embedding emits per cut input."""
-    caplog.set_level(logging.INFO, logger=_CURATOR_TYPES_LOGGER)
+    caplog.set_level(logging.INFO, logger=curator_types.logger.name)
+
+
+def embedding_cuts(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Every captured embedding-input cut fact, in emission order."""
+    return [
+        record
+        for record in caplog.records
+        if record.name == curator_types.logger.name
+        and record.getMessage().startswith(EMBEDDING_INPUT_CLIPPED_EVENT)
+    ]
 
 
 def embedding_cut_subjects(caplog: pytest.LogCaptureFixture) -> list[str | None]:
     """The subject each captured embedding-input cut fact names, in emission order."""
-    return [
-        record.__dict__['subject']
-        for record in caplog.records
-        if record.name == _CURATOR_TYPES_LOGGER
-        and record.getMessage().startswith(_EMBEDDING_CUT_EVENT)
-    ]
+    return [record.__dict__['subject'] for record in embedding_cuts(caplog)]
 
 
 def make_config() -> FusedMemoryConfig:
