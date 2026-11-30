@@ -1082,8 +1082,8 @@ class TestEphemeralWorktreeNoPrune:
     (run_scoped_verification / run_full_verification -> a passing
     VerifyResult; the preexisting-on-main probe's failing_result carries a
     category/cause_hint UNIQUE to this test so its key can never collide
-    with another test's entry in the process-wide, TTL-cached
-    verify._PROBE_CACHE).
+    with another test's entry in verify's process-wide, TTL-cached
+    signature-probe caches).
 
     RED until step-20 imports verify_failure_is_preexisting_on_main +
     run_main_tip_sweep from orchestrator.verify and WorktreeKind +
@@ -1101,7 +1101,7 @@ class TestEphemeralWorktreeNoPrune:
         # test (pytest-repeat, a rerun-on-failure plugin, etc.) would replay
         # the identical key within the 300s TTL and fail
         # `spied_cm.call_count >= 1` spuriously without this reset.
-        verify._PROBE_CACHE.clear()
+        verify.clear_main_probe_caches()
 
         git_ops.get_main_sha = AsyncMock(return_value=_MAIN_TIP_SHA)
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)

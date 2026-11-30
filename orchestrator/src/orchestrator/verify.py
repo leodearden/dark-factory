@@ -1976,11 +1976,17 @@ def _render_output_section(
 # bug_history: task 2048, one category change required 4 registry edits + 2
 # inline sets); deriving them from one table eliminates that hazard.
 
-# Process-wide cache for main-probe results: avoids redundant worktree-add +
+# Process-wide caches for main-probe results: avoid redundant worktree-add +
 # full-build/test re-runs when the same task retries (helper returned False, debugger
 # ran, verify failed again) or when sibling tasks probe the same unchanged main.
 # Key: (main_sha, category, normalised_cause_hint); Value: (probe_time, is_preexisting).
+# One signature cache per caller role, because the role sets the probe's breadth:
+# under breadth='full' a merge-role probe runs every registered module and a
+# task-role probe only the task-scoped set, so a verdict answers only its own role
+# (_signature_probe_cache picks the cache; PRD §10). _PROBE_CACHE is the merge
+# role's, and also holds the merge-only mu-fork's confirmed reds.
 _PROBE_CACHE: dict[tuple[str, str, str], tuple[float, bool]] = {}
+_TASK_PROBE_CACHE: dict[tuple[str, str, str], tuple[float, bool]] = {}
 _PROBE_CACHE_TTL: float = 300.0  # 5 minutes; main_sha changes on every hotfix merge
 
 
@@ -2024,9 +2030,9 @@ def is_wholly_preexisting(branch: Iterable[str], baseline: Iterable[str]) -> boo
 # verify-scope-inversion-prd.md, B2). An entry is determined by its SHA (and,
 # per module, by that module's registered command), so it stays valid for as
 # long as that SHA can be main's tip; the cache is bounded by recency of
-# write/use instead of by wall-clock (task 5627). _PROBE_CACHE above is not
-# keyed on everything that shapes its value (the requesting task's files scope
-# its probe), so it keeps its TTL. Neither is immune to flakes: each probe is
+# write/use instead of by wall-clock (task 5627). The signature caches above are
+# not keyed on everything that shapes their value (the requesting task's files
+# scope a task-role probe), so they keep their TTL. Neither is immune to flakes: each probe is
 # one unretried run, so a flaky red here stays known until main moves past the
 # SHA or the entry is evicted; known_failing_ids_on_main states what that costs.
 @dataclass(frozen=True)
@@ -2461,11 +2467,13 @@ def describe_new_failing_ids(new_ids: Iterable[str], main_sha: str) -> str:
 def clear_main_probe_caches() -> None:
     """Forget every process-wide main-probe verdict and per-main-SHA baseline.
 
-    The single reset for :data:`_PROBE_CACHE`, :data:`_BASELINE_FAILING_IDS_CACHE`
-    and :data:`_BASELINE_SKIPPED_IDS_CACHE`; a cache added beside them belongs
-    here too, so every caller that resets one resets all of them.
+    The single reset for :data:`_PROBE_CACHE`, :data:`_TASK_PROBE_CACHE`,
+    :data:`_BASELINE_FAILING_IDS_CACHE` and :data:`_BASELINE_SKIPPED_IDS_CACHE`;
+    a cache added beside them belongs here too, so every caller that resets one
+    resets all of them.
     """
     _PROBE_CACHE.clear()
+    _TASK_PROBE_CACHE.clear()
     _BASELINE_FAILING_IDS_CACHE.clear()
     _BASELINE_SKIPPED_IDS_CACHE.clear()
 
@@ -10849,6 +10857,11 @@ FlakeObservationSink = Callable[[FlakeSuppression, str], Awaitable[None]]
 CallerVerifyRole = Literal['merge', 'task']
 
 
+def _signature_probe_cache(role: CallerVerifyRole) -> dict[tuple[str, str, str], tuple[float, bool]]:
+    """The signature verdicts measured at *role*'s probe breadth."""
+    return _PROBE_CACHE if role == 'merge' else _TASK_PROBE_CACHE
+
+
 def _mu_fork_confirmed_red_key(main_sha: str, branch_ids: frozenset[str]) -> tuple[str, str, str]:
     digest = hashlib.sha1('\n'.join(sorted(branch_ids)).encode()).hexdigest()
     return main_sha, 'mu_fork_confirmed_red', digest
@@ -11032,6 +11045,8 @@ async def verify_failure_is_preexisting_on_main(
 
     A process-wide TTL cache (keyed by (main_sha, category, normalised cause_hint))
     avoids redundant probes from the same or sibling tasks against an unchanged main.
+    Each *role* has its own (``_signature_probe_cache``): the role sets the
+    probe's breadth, so a verdict measured at one role never answers the other.
 
     The task worktree is NEVER mutated — all git ops target *config.project_root*
     (for worktree-level commands) and the detached probe path (for probe verify).
@@ -11126,12 +11141,13 @@ async def verify_failure_is_preexisting_on_main(
             # baseline is None (B3), or every new id was unattributable — fall
             # through to the legacy probe below.
 
-        # Check the process-wide probe cache before paying the worktree-add cost.
+        # Check this role's probe cache before paying the worktree-add cost.
         _norm_hint = _normalize(failing_result.cause_hint)
         _cache_key = (main_sha, failing_result.category or '', _norm_hint)
+        _probe_cache = _signature_probe_cache(role)
         _now = time.monotonic()
-        if _cache_key in _PROBE_CACHE:
-            _cached_at, _cached = _PROBE_CACHE[_cache_key]
+        if _cache_key in _probe_cache:
+            _cached_at, _cached = _probe_cache[_cache_key]
             if _now - _cached_at < _PROBE_CACHE_TTL:
                 logger.debug(
                     'verify_failure_is_preexisting_on_main: cache hit '
@@ -11177,7 +11193,7 @@ async def verify_failure_is_preexisting_on_main(
 
             if main_result.passed:
                 # Main is clean — the break is task-own.
-                _PROBE_CACHE[_cache_key] = (time.monotonic(), False)
+                _probe_cache[_cache_key] = (time.monotonic(), False)
                 return False, ''
 
             # Compare (category, normalised cause_hint).
@@ -11233,7 +11249,7 @@ async def verify_failure_is_preexisting_on_main(
                     # hits this cache key within the TTL.
                     return False, ''
 
-            _PROBE_CACHE[_cache_key] = (time.monotonic(), is_preexisting)
+            _probe_cache[_cache_key] = (time.monotonic(), is_preexisting)
             return is_preexisting, (main_sha if is_preexisting else '')
 
     except EphemeralWorktreeError as e:

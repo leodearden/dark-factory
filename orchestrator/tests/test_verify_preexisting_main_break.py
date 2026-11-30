@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -72,15 +73,17 @@ DIFFERENT_RESULT = VerifyResult(
 )
 
 
-def _seed_probe_verdict(failing: VerifyResult, verdict: bool) -> None:
-    """Pre-seed verify's signature-probe cache: *failing* on MAIN_SHA is *verdict*."""
+def _seed_probe_verdict(
+    failing: VerifyResult, verdict: bool, *, role: Literal['merge', 'task'],
+) -> None:
+    """Pre-seed *role*'s signature-probe cache: *failing* on MAIN_SHA is *verdict*."""
     import time as time_module
 
     from orchestrator import verify as verify_module
     from orchestrator.workflow import _normalize_cause_hint as _norm
 
     key = (MAIN_SHA, failing.category or '', _norm(failing.cause_hint))
-    verify_module._PROBE_CACHE[key] = (time_module.monotonic(), verdict)
+    verify_module._signature_probe_cache(role)[key] = (time_module.monotonic(), verdict)
 
 
 def _make_config(tmp_path: Path) -> OrchestratorConfig:
@@ -2120,9 +2123,10 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             assert PROBE_NODE_ID in called_mc.test_command, called_mc.test_command
 
             # (c) part 1: the downgrade must not be cached
-            assert verify_module._PROBE_CACHE == {}, (
+            task_cache = verify_module._signature_probe_cache('task')
+            assert task_cache == {}, (
                 f'Downgraded verdict must NOT be cached (transient host '
-                f'state, not a fact about main); got {verify_module._PROBE_CACHE!r}'
+                f'state, not a fact about main); got {task_cache!r}'
             )
 
             # (d) exactly one new suppressed-flake record, tagged distinctly
@@ -2220,7 +2224,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             f'Expected the preexisting verdict PRESERVED when the isolated '
             f're-run still fails; got {result!r}'
         )
-        assert verify_module._PROBE_CACHE != {}, (
+        assert verify_module._signature_probe_cache('task') != {}, (
             'Expected the (True, main_sha) verdict to be cached, same as pre-3597'
         )
         new_records = verify_module._suppressed_flake_records[pre_run_registry_len:]
@@ -2260,7 +2264,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
             )
 
         assert result == (True, MAIN_SHA), f'Expected (True, {MAIN_SHA!r}), got {result!r}'
-        assert verify_module._PROBE_CACHE != {}, 'Expected the verdict to be cached'
+        assert verify_module._signature_probe_cache('task') != {}, 'Expected the verdict to be cached'
         isolated_rerun_mock.assert_not_awaited()
 
     def test_gate_never_runs_when_main_passes(self, tmp_path: Path) -> None:
@@ -2332,7 +2336,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         isolated_rerun_mock.assert_not_awaited()
 
     def test_cache_hit_path_untouched(self, tmp_path: Path) -> None:
-        """(step-7d) A pre-seeded _PROBE_CACHE True entry short-circuits to
+        """(step-7d) A pre-seeded task-role cache True entry short-circuits to
         (True, MAIN_SHA) without running the probe or the gate."""
         from orchestrator import verify as verify_module
 
@@ -2343,7 +2347,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         mock_git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         mock_git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
-        _seed_probe_verdict(FAILING_RESULT, True)
+        _seed_probe_verdict(FAILING_RESULT, True, role='task')
 
         scoped_probe_mock = AsyncMock(return_value=PASSING_RESULT)
         isolated_rerun_mock = AsyncMock(return_value=PASSING_RESULT)
@@ -2576,12 +2580,12 @@ class TestMainBaselineSkippedIds:
 
 class TestIdDiffFastPathSkippedOnMainGuard:
     """Cases seed BOTH real baselines (so main_baseline_failing_ids is a cache
-    hit and no probe worktree is ever minted) and seed _PROBE_CACHE with a
-    known signature verdict, so "did we fall through?" is observable in the
-    returned tuple rather than inferred."""
+    hit and no probe worktree is ever minted) and seed the merge-role
+    signature cache with a known signature verdict, so "did we fall through?"
+    is observable in the returned tuple rather than inferred."""
 
     # A failing result whose (category, cause_hint) signature is what the
-    # seeded _PROBE_CACHE entries below are keyed on.
+    # seeded signature-cache entries below are keyed on.
     CATEGORY = 'test_failure'
     CAUSE_HINT = 'AssertionError in t::x'
 
@@ -2609,8 +2613,8 @@ class TestIdDiffFastPathSkippedOnMainGuard:
             cause_hint=self.CAUSE_HINT, category=self.CATEGORY,
             failing_test_ids=branch_ids,
         )
-        _seed_probe_verdict(failing_result, signature_verdict)
-        # Would mint a probe worktree if the seeded _PROBE_CACHE entry were
+        _seed_probe_verdict(failing_result, signature_verdict, role='merge')
+        # Would mint a probe worktree if the seeded signature-cache entry were
         # somehow missed — asserted un-awaited so a real probe can't hide.
         legacy_probe_mock = AsyncMock(return_value=DIFFERENT_RESULT)
 
@@ -2650,7 +2654,7 @@ class TestIdDiffFastPathSkippedOnMainGuard:
 
     def test_id_main_ran_and_passed_still_returns_task_fault(self, tmp_path: Path) -> None:
         """Byte-identical to today: an id absent from BOTH baselines means main
-        RAN it and it passed, so the branch broke it.  The seeded _PROBE_CACHE
+        RAN it and it passed, so the branch broke it.  The seeded signature-cache
         entry says (True, MAIN_SHA) — getting (False, '') proves the fast path
         returned directly rather than falling through."""
         result, legacy_probe_mock = self._run(

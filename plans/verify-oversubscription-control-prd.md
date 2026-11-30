@@ -129,7 +129,9 @@ confirm re-runs. The task path (`workflow.py`) passes `task`, so its probe is ga
 merge lane (`merge_lane/main_health_probe.py::_bare_main_fails_alike`) passes `merge`, so its probes never
 wait on task admission. The junit baseline diff runs only for `merge`, since only a merge-role
 full-breadth verify yields the ids it compares. Under `merge_verify_breadth: full` a merge-role signature
-probe measures main at the merge gate's own breadth, which is the like-for-like comparison.
+probe measures main at the merge gate's own breadth, which is the like-for-like comparison. Each role
+therefore caches its signature verdicts apart (`verify.py::_signature_probe_cache`): a task-scoped pass
+says nothing about main at the merge gate's breadth, so it never answers a merge-role probe.
 
 **Detached merge-lane probes are bounded.** `main_probe_turns.py::MainProbeTurns` lets at most
 `deferred_main_probe_max_concurrent` (green tier, default 1) detached probes run at once; the rest wait in

@@ -135,6 +135,36 @@ class TestSignatureProbeRunsAtTheCallersRole:
         assert main.scoped_roles == [role]
 
 
+class TestSignatureVerdictsAnswerOnlyTheirOwnRole:
+    """A role sets the signature probe's breadth, so its cached verdict serves no other role."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('first', 'then'), [('task', 'merge'), ('merge', 'task')])
+    async def test_a_verdict_cached_at_one_role_does_not_answer_the_other(
+        self, tmp_path: Path, first: Role, then: Role,
+    ) -> None:
+        main = _MainSide(tmp_path, scoped=PASSED)
+        assert await main.classify(COMPILE_ERROR, role=first) == (False, '')
+
+        main.scoped = COMPILE_ERROR
+        verdict = await main.classify(COMPILE_ERROR, role=then)
+
+        assert verdict == (True, MAIN_SHA)
+        assert main.scoped_roles == [first, then]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('role', ROLES)
+    async def test_a_verdict_still_answers_its_own_role(self, tmp_path: Path, role: Role) -> None:
+        main = _MainSide(tmp_path, scoped=PASSED)
+        assert await main.classify(COMPILE_ERROR, role=role) == (False, '')
+
+        main.scoped = COMPILE_ERROR
+        verdict = await main.classify(COMPILE_ERROR, role=role)
+
+        assert verdict == (False, ''), 'the cached verdict answers a repeat at the same role'
+        assert main.scoped_roles == [role]
+
+
 class TestBaselineDiffIsMergeOnly:
     @pytest.mark.asyncio
     async def test_a_task_caller_never_launches_a_merge_role_baseline_probe(
