@@ -143,6 +143,7 @@ from fused_memory.middleware.followup_hold import (
     repromote,
     starts_waiting,
 )
+from fused_memory.middleware.followup_parent import with_unfinished_parent_edge
 from fused_memory.middleware.followup_promotion_escalation import file_followup_promotion_failure
 from fused_memory.middleware.live_task_write_guard import (
     FileFindingFn,
@@ -5323,6 +5324,7 @@ class TaskInterceptor:
         tm = await self._ensure_taskmaster()
 
         async with self._write_lock(project_id):
+            kwargs = await with_unfinished_parent_edge(tm, project_root, kwargs, metadata)
             kwargs, metadata, birth_holder = await hold_birth(
                 tm, project_root, self._followup_holders, kwargs, metadata,
             )

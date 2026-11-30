@@ -73,6 +73,7 @@ __all__ = [
     'citation_ref',
     'external_dependencies',
     'external_dependencies_to_promote',
+    'filed_as_followup',
     'held_by',
     'held_count',
     'hold_at_create',
@@ -95,6 +96,7 @@ __all__ = [
     'starts_waiting',
     'unregister_promotion_guard',
     'waits_on_its_dependencies',
+    'with_dependency_edge',
 ]
 
 HELD_PRIORITIES: Final = frozenset({'low', 'polish'})
@@ -169,12 +171,16 @@ def _gate_refusal(fields: Mapping[str, object], priority: object) -> str | None:
     return None
 
 
-def _uncited_followup(fields: Mapping[str, object]) -> bool:
-    filed_as_followup = (
+def filed_as_followup(fields: Mapping[str, object]) -> bool:
+    """An agent follow-up or a reviewer suggestion, read from a filing's metadata fields."""
+    return (
         fields.get('source') == _FOLLOWUP_SOURCE
         or fields.get('spawn_context') == _REVIEW_SUGGESTIONS_CONTEXT
     )
-    return filed_as_followup and not any(fields.get(key) for key in _UNCITED_ARM_EXCLUSIONS)
+
+
+def _uncited_followup(fields: Mapping[str, object]) -> bool:
+    return filed_as_followup(fields) and not any(fields.get(key) for key in _UNCITED_ARM_EXCLUSIONS)
 
 
 def _finding_set_member(fields: Mapping[str, object], gate_refusal: str | None, task_id: object) -> bool:
@@ -213,7 +219,7 @@ def hold_at_create(
         **raw_metadata_dict(metadata, source=_METADATA_SOURCE),
         FOLLOWUP_HOLD_METADATA_KEY: record.model_dump(mode='json', exclude_none=True),
     }
-    held_kwargs = {**kwargs, 'dependencies': _with_holder_edge(kwargs.get('dependencies'), holder_id)}
+    held_kwargs = {**kwargs, 'dependencies': with_dependency_edge(kwargs.get('dependencies'), holder_id)}
     return held_kwargs, held_metadata
 
 
@@ -293,14 +299,15 @@ def citation_ref(metadata: object) -> str | None:
     return next((value for value in candidates if isinstance(value, str) and value), None)
 
 
-def _with_holder_edge(dependencies: object, holder_id: int) -> str:
+def with_dependency_edge(dependencies: object, task_id: int | str) -> str:
+    """The comma-separated ``add_task`` dependencies with *task_id* appended once."""
     if dependencies is not None and not isinstance(dependencies, str):
         raise TypeError(
             f'add_task dependencies must be a comma-separated id string, got {type(dependencies).__name__}'
         )
     named = [part.strip() for part in (dependencies or '').split(',') if part.strip()]
-    if str(holder_id) not in named:
-        named.append(str(holder_id))
+    if str(task_id) not in named:
+        named.append(str(task_id))
     return ','.join(named)
 
 

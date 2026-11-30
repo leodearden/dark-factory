@@ -33,8 +33,8 @@ def _followup(parent: object, **extra: Any) -> dict[str, Any]:
     }
 
 
-async def _parent(stack: Stack, status: str = 'in-progress') -> str:
-    return await stack.seed('Ship the retry budget', {'files': [_FILE]}, status=status)
+async def _parent(stack: Stack, status: str = 'in-progress', *, title: str = 'Ship the retry budget') -> str:
+    return await stack.seed(title, {'files': [_FILE]}, status=status)
 
 
 async def _file(stack: Stack, title: str, metadata: dict[str, Any], *, priority: str = 'medium', **args: Any) -> str:
@@ -139,7 +139,7 @@ async def test_a_caller_edge_on_another_task_is_kept_beside_the_parent_edge(
     stack: Stack, curator_creates: list[PreparedCandidate],
 ) -> None:
     parent = await _parent(stack)
-    other = await _parent(stack, 'pending')
+    other = await _parent(stack, 'pending', title='Name the cache key')
 
     child = await _file(stack, 'The retry loop swallows the timeout', _followup(parent), dependencies=other)
 
