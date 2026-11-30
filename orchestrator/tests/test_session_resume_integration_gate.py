@@ -35,6 +35,7 @@ the invoke-driver's ``TaskArtifacts(cwd)`` uses the legacy ``.task`` root that
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import json
 import logging
@@ -50,6 +51,7 @@ import pytest
 from _code_default_hatch import require_code_default_config
 from _git_fixtures import LIB_FUNCTION_SEED, RepoSeed, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from shared.account_reserve import resolve_work_class
 from shared.cli_invoke import transcript_exists
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.project_id import project_id_for_root
@@ -2432,9 +2434,9 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         Each drive builds its OWN tmp repo and mints its OWN fresh session
         id, so a handful of values differ by construction: the two paths, the
         project id the config derives from the repo's basename, the
-        config-dir handle and the prompt builder (objects with no value
-        equality) and everything derived from the session id, the spawn
-        parent slug included.
+        config-dir handle, the prompt builder and the reserve's work-class
+        function (objects with no value equality) and everything derived from
+        the session id, the spawn parent slug included.
         Neutralised rather than dropped, so every key stays in the comparison
         and a real drift in any of them still shows up.
         """
@@ -2455,6 +2457,9 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         out['spawn_env'] = spawn
         out['session_id'] = '<sid>'
         out['rebuild_prompt'] = callable(out['rebuild_prompt'])
+        out['work_class'] = dataclasses.replace(
+            resolve_work_class(out['work_class']), project_id='<project>',
+        )
         return out
 
     stable, emits = [], []

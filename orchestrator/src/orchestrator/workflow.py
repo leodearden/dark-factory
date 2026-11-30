@@ -212,6 +212,7 @@ from orchestrator.plan_descope import (
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import recut_supersession, ruling_to_enforce
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.reserve_work_class import task_work_class
 from orchestrator.resume_resolution import (
     CarriedResolution,
     render_carried_resolutions,
@@ -15673,6 +15674,13 @@ class TaskWorkflow:
                     # independent of env_overrides (None by default for
                     # merger/judge/reviewer); spawn_env is built for every role.
                     spawn_env=self._build_spawn_env(role),
+                    work_class=task_work_class(
+                        project_id=self.config.fused_memory.project_id,
+                        task_id=str(self.task_id),
+                        role=role.name,
+                        lookup=self._task_priority,
+                        own_priority=self.assignment.task.get('priority'),
+                    ),
                 )
         except asyncio.CancelledError:
             # Cooperative cancellation of the agent invocation itself (a clean
@@ -18995,6 +19003,7 @@ class TaskWorkflow:
                 event_store=getattr(self, 'event_store', None),
                 usage_gate=self.usage_gate,
                 cost_store=self.cost_store,
+                task_priority=self._task_priority,
                 block_class=block_class,
                 reviews_dir=(
                     self.artifacts.artifact_path('reviews') if self.artifacts is not None else None
