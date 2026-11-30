@@ -256,8 +256,7 @@ async def test_a_leg_ending_reaps_roots_older_than_a_day_and_keeps_younger_ones(
     async with private_pytest_temp_root():
         pass
 
-    assert not stale.exists()
-    assert young.is_dir()
+    assert [entry.name for entry in private_roots_dir().iterdir()] == ['young']
 
 
 async def test_reaping_never_follows_a_symlink_in_the_roots_dir(tmp_path: Path, temp_dir: Path) -> None:
@@ -294,3 +293,112 @@ async def test_a_refused_roots_dir_is_never_reaped(
         assert root.path is None
 
     assert aged.is_dir()
+
+
+def _stale_empty_root() -> Path:
+    private_roots_dir().mkdir(mode=0o700, exist_ok=True)
+    stale = private_roots_dir() / 'stale'
+    stale.mkdir()
+    _age(stale, 2 * STALE_ROOT_AGE_SECS)
+    return stale
+
+
+async def test_a_stale_root_one_leg_is_reaping_is_left_to_that_leg(
+    temp_dir: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stale_empty_root()
+    own_roots: list[Path] = []
+
+    async def leg(in_body: asyncio.Event, leave: asyncio.Event) -> None:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            own_roots.append(root.path)
+            in_body.set()
+            await leave.wait()
+
+    first_in_body, first_leaves, second_in_body, second_leaves = (asyncio.Event() for _ in range(4))
+    with (
+        caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'),
+        held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots) as hold,
+    ):
+        first = asyncio.create_task(leg(first_in_body, first_leaves))
+        second = asyncio.create_task(leg(second_in_body, second_leaves))
+        await wait_responsive(first_in_body.wait(), label='the first leg to reach its body')
+        await wait_responsive(second_in_body.wait(), label='the second leg to reach its body')
+        first_leaves.set()
+        await hold.entered()
+
+        second_leaves.set()
+        await wait_responsive(
+            asyncio.wait([second]), label='the second leg to end while the first still reaps the stale root',
+        )
+        second.result()
+        hold.release()
+        await wait_responsive(asyncio.wait([first]), label='the first leg to end once it has reaped the stale root')
+        first.result()
+
+    assert list(private_roots_dir().iterdir()) == []
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+async def test_a_leg_cancelled_while_it_reaps_a_stale_root_ends_without_waiting_and_the_reap_still_finishes(
+    temp_dir: Path,
+) -> None:
+    _stale_empty_root()
+    own_roots: list[Path] = []
+
+    async def leg() -> None:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            own_roots.append(root.path)
+
+    with held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots) as hold:
+        task = asyncio.create_task(leg())
+        await hold.entered()
+        task.cancel()
+        await wait_responsive(asyncio.wait([task]), label='the leg cancelled mid-reap to end')
+        assert task.cancelled()
+        assert list(private_roots_dir().iterdir()), 'the reap finished before it was released'
+        hold.release()
+        await hold.finished()
+
+    assert list(private_roots_dir().iterdir()) == []
+
+
+async def test_a_roots_dir_opened_to_other_users_during_a_leg_is_not_reaped_and_is_named_in_a_warning(
+    temp_dir: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    private_roots_dir().mkdir(mode=0o700)
+    aged = private_roots_dir() / 'aged'
+    aged.mkdir()
+    _age(aged, 2 * STALE_ROOT_AGE_SECS)
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            private_roots_dir().chmod(0o755)
+
+    assert [entry.name for entry in private_roots_dir().iterdir()] == ['aged']
+    assert any(
+        record.levelno == logging.WARNING and str(private_roots_dir()) in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_an_unexpected_failure_removing_the_root_reaches_the_leg(
+    temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Unexpected(Exception):
+        pass
+
+    real_rmdir = os.rmdir
+
+    def rmdir_failing_under_the_roots_dir(target: Any, *args: Any, **kwargs: Any) -> None:
+        if isinstance(target, (str, os.PathLike)) and Path(target).parent == private_roots_dir():
+            raise Unexpected
+        real_rmdir(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'rmdir', rmdir_failing_under_the_roots_dir)
+    with pytest.raises(Unexpected):
+        async with private_pytest_temp_root():
+            pass
