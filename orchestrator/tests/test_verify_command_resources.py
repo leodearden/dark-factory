@@ -710,7 +710,7 @@ def _outcome(proc: subprocess.CompletedProcess[str]) -> tuple[int, str, str]:
 
 
 def _without_line_and_pid(stderr: str) -> str:
-    return re.sub(r'line \d+: \d+ Killed', 'line N: PID Killed', stderr)
+    return re.sub(r'line \d+: +\d+ Killed', 'line N: PID Killed', stderr)
 
 
 HEREDOC_CMD = "cat <<'EOF'\nline one\n  $NOT_EXPANDED\nEOF\necho after"
