@@ -262,6 +262,20 @@ Lead's decisions under those rulings:
     `update_task` replacement `dependencies` list that drops the holder edge, recorded as
     `by=human, ref='update_task'`. A parent edge between two held follow-ups (task 6072's fix)
     never promotes on insert; it promotes through the closure when the parent is promoted.
+
+    *Amended by task 11541 (2026-11-29):* a waiting, unheld task in any known project that names a
+    held task in `metadata.external_deps` promotes it (`by=dependent`, `ref` the citing task's
+    qualified `project:id`). The triggers are a qualified `add_dependency`, an `update_task`
+    writing `external_deps`, a ticket-path filing that is not held, and a landing that starts the
+    citing task waiting (`starts_waiting`). Each such promotion takes the held task's own project
+    write lock after the trigger's lock is released; the closure still does not cross projects. A
+    promotion that fails after its trigger's write has landed still leaves the write standing, and
+    now also files one folded `followup_promotion_failed` escalation in the trigger's project
+    queue. A repromote sweep, at startup and then every `followup_hold.repromote_interval_seconds`,
+    re-drives from the store every dependent promotion, local or cross-project, and every citation
+    promotion except of a `finding_set_hold` member (`followup_hold.py::repromote`). It also
+    promotes the external dependencies of a task promoted by citation, combine or release. A
+    combine or a release leaves nothing to re-derive, so its escalation is its recovery.
 15. **No age-out.** Held means parked. The drains are the packing sweep PRD and the riders PRD
     (together they cover a minority of the held pool: packing about 24% of df's and 35% of reify's
     before the judge, riders about 29% and 36% of those with files); θ reports the held population
@@ -542,9 +556,10 @@ allowlist test greps real imports.
    a `deferred → blocked` landing and a reopen of a `done` or `cancelled` task promote too. The
    second option, (b), was rejected: sharing one definition would narrow the backfill to
    `pending` and newly hold follow-ups that an in-progress or blocked task, or another project's
-   task, waits on. Those would rely on every later landing passing the chokepoint, and the
-   cross-project ones strand until task 11541. The backfill still counts an already-held
-   dependent as waiting. That can only leave a follow-up unheld, never strand one.
+   task, waits on. Those would rely on every later landing passing the chokepoint. The
+   cross-project ones would also have stranded; the external-citation trigger and the repromote
+   sweep now close that strand (decision 14's task 11541 amendment). The backfill still counts
+   an already-held dependent as waiting. That can only leave a follow-up unheld, never strand one.
 8. **The release storm.** Row 15 journals one `followup_promoted` per held task, and
    `storm-escape-required` binds only the backfill. Measured 2026-11-22: df's holder had 2,903
    held follow-ups, and releasing that many on a test SQLite store took 22.6 s under the project

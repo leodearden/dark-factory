@@ -978,7 +978,9 @@ the stamp follows as a second write under the same lock, only once that
 write has landed (`followup_hold.py::promote_after_update`). It never writes
 `metadata.pending_since`, so a promoted task keeps its wait age. The
 contract is `plans/follow-up-filing-shape-prd.md` §3 decision 14 and §4.3.
-Every trigger runs under the project's write lock:
+Every promotion runs under the write lock of the held task's project. For a
+trigger in the same project that is the trigger's own lock; an external
+citation (below) takes it after the trigger's lock is released:
 
 - **An edge from a waiting, unheld task** (waiting: any active status but
   `deferred`, the set the startup backfill uses,
@@ -993,6 +995,17 @@ Every trigger runs under the project's write lock:
   reopen, or a `deferred → blocked` landing), or the deferral-expiry sweep,
   which flips through the same chokepoint. A held task landing back on
   `pending` stays held.
+- **An external citation from a waiting, unheld task in any known project**
+  (`by: dependent`, `ref`: the dependent's qualified `project:id`), naming
+  the held task in its `metadata.external_deps`: a qualified
+  `add_dependency`, an `update_task` that writes `metadata.external_deps`, a
+  ticket-path filing that is not held, or a landing that starts the citing
+  task waiting (`followup_hold.py::starts_waiting`). Each held task it names
+  is promoted under its own project's write lock, after the trigger's write
+  lock is released, so no write holds two locks
+  (`task_interceptor.py::TaskInterceptor._promote_external_dependencies_of`).
+  A project the server does not know promotes nothing and logs a WARNING;
+  the scheduler already escalates an external dependency it cannot resolve.
 - **A citation** (`by: citation`, `ref`: the first finding key, else the PRD
   path): an `update_task` on a held task whose metadata payload carries
   `x_finding_key` or `prd_path`, the keys that keep a filing out of the hold.
@@ -1030,10 +1043,48 @@ Every trigger runs under the project's write lock:
 **When a promotion fails.** A promotion that another write set off runs
 after that write has landed, and its failure never fails the write: the
 error appears in the result's `post_write_warnings` (`post_create_warnings`
-on a filing), and the write's event and reconciliation still run. Every
-trigger is safe to repeat, because a promoted task is skipped. A
+on a filing), and the write's event and reconciliation still run. The
+failure also files one folded `followup_promotion_failed` escalation,
+anchored on `followup-promotion-failure`, in the trigger's project queue; a
+later failure folds into it while it is pending
+(`fused-memory/src/fused_memory/middleware/followup_promotion_escalation.py`).
+Every trigger is safe to repeat, because a promoted task is skipped. A
 `remove_dependency` of the holder edge is different: the promotion is that
 call's own write, so its failure is the call's failure.
+
+**The repromote sweep** re-drives, from the store, every promotion whose
+trigger's write landed without it, whether the promotion failed or the
+server stopped in between (`followup_hold.py::repromote`). It runs at
+startup and then every `followup_hold.repromote_interval_seconds` (default
+900) over every known project
+(`fused-memory/src/fused_memory/server/main.py::start_followup_repromote_sweep`).
+In a project with held tasks it promotes three kinds, each under that
+project's write lock and re-checked there:
+
+- a held task that a waiting, unheld task in the same project depends on;
+- a held task that a waiting, unheld task in any known project names in
+  `metadata.external_deps`;
+- a held task carrying a citation, unless it carries `finding_set_hold`,
+  whose citation stays deferred.
+
+A task a promotion guard defers stays held, and the sweep does not journal
+the deferral again on each pass.
+
+The closure does not cross projects, so the sweep is also how the external
+dependencies of a task promoted by citation, combine or release get
+promoted. A combine or a release leaves nothing in the store to re-derive,
+so its escalation is its recovery. A project with no held task reads no
+other project's store. Each failure files the escalation above and names
+what failed:
+
+- if the project's own store cannot be read, its pass promotes nothing;
+- if another known project's store cannot be read, only the promotions its
+  tasks would drive are skipped, and the escalation names that root;
+- if one promotion fails, the escalation names its task (the waiting local
+  dependent, or the held task), and the pass goes on.
+
+Both keys are restart-only; `followup_hold.repromote_enabled` (default
+`true`) is the kill switch.
 
 **The closure.** Promoting a task also promotes every held task it depends
 on, transitively and each task once, with `by: dependent` and `ref` the id

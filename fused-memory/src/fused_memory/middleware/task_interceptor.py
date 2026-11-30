@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from shared import process_identity
@@ -33,7 +33,7 @@ from shared.followup_items import (
 from shared.git_async import run_git
 from shared.mcp_envelope import write_failure_reason
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
-from shared.task_metadata import DoneProvenance
+from shared.task_metadata import DoneProvenance, ExternalDep
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
@@ -122,8 +122,11 @@ from fused_memory.middleware.followup_hold import (
     HolderEdgeStripRefusedError,
     HolderProtection,
     PromotionDeferredError,
+    PromotionStage,
     backfill,
     carry_hold_record,
+    external_dependencies,
+    external_dependencies_to_promote,
     hold_birth,
     hold_scope,
     is_holder,
@@ -137,8 +140,10 @@ from fused_memory.middleware.followup_hold import (
     release_held,
     releases_holder,
     remove_holder_edge,
+    repromote,
     starts_waiting,
 )
+from fused_memory.middleware.followup_promotion_escalation import file_followup_promotion_failure
 from fused_memory.middleware.live_task_write_guard import (
     FileFindingFn,
     guarded_recon_task_write,
@@ -236,6 +241,8 @@ if TYPE_CHECKING:
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
 
 # The escalation-gate stamp, named once so the writers stay greppably
 # coupled. WRITERS: ``operational_routing_guard.inject_operational_routing``
@@ -2179,12 +2186,13 @@ class TaskInterceptor:
             else:
                 result = dict(await _do_set_task_status_write())
             if interceptor_write_succeeded(result):
-                await self._promote_after_write(
-                    result, 'promote_on_transition',
+                await self._run_promotion(
+                    PromotionStage.ON_TRANSITION,
                     lambda: self._promote_on_transition(
                         tm, project_root, task_id, before,
                         old_status=old_status, status=status, release_holder=release_holder,
                     ),
+                    project_root=project_root, task_id=task_id, result=result,
                 )
 
         # 4b. False-success propagation guard (task 2649 step-11). The
@@ -2268,6 +2276,19 @@ class TaskInterceptor:
             task.add_done_callback(lambda t: self._background_tasks.discard(t))
             task.add_done_callback(self._on_reconciliation_done)
             result['reconciliation'] = {'status': 'async', 'task_id': task_id}
+
+        # 7. Decision 14 across projects, last: it waits on each cited project's write lock, and
+        # the transition's own event and reconciliation must not wait with it. A status write
+        # leaves metadata alone, so the row read before it names the external deps.
+        if (
+            interceptor_write_succeeded(result) and starts_waiting(old_status, status)
+            and external_dependencies(before)
+        ):
+            await self._run_promotion(
+                PromotionStage.EXTERNAL_DEPENDENCIES,
+                lambda: self._promote_external_dependencies_of(tm, project_root, task_id),
+                project_root=project_root, task_id=task_id, result=result,
+            )
 
         return result
 
@@ -2359,24 +2380,100 @@ class TaskInterceptor:
             known_roots=known_roots,
         )
 
-    @staticmethod
-    async def _promote_after_write(
-        result: dict[str, Any],
-        stage: str,
-        promotion: Callable[[], Awaitable[object]],
-        *,
-        warnings_key: str = 'post_write_warnings',
-    ) -> None:
-        """Run a promotion its trigger's landed write set off; its failure is a warning on *result*.
+    async def repromote_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> tuple[int, ...]:
+        """One pass of the repromote sweep over *project_root*; see ``followup_hold.repromote``.
 
-        The trigger's write has committed, so raising would skip its event and reconciliation for
-        a write that happened. Every trigger repeats safely: a task already promoted is skipped.
+        Each step that failed, and a pass that could not read *project_root*, is logged and
+        escalated like a failed trigger promotion, naming the seed or the root; the next pass retries.
+        """
+        tm = await self._ensure_taskmaster()
+        swept = await self._run_promotion(
+            PromotionStage.REPROMOTE_SWEEP,
+            lambda: repromote(
+                tm, project_root,
+                write_lock=self._write_lock(resolve_project_id(project_root)),
+                emit=self.hold_emit(project_root),
+                known_roots=known_roots,
+            ),
+            project_root=project_root, task_id=None,
+        )
+        if swept is None:
+            return ()
+        for failure in swept.failures:
+            task_id = None if failure.task_id is None else str(failure.task_id)
+            logger.warning(
+                'followup promotion (%s) failed for task %s in %s',
+                PromotionStage.REPROMOTE_SWEEP, task_id, project_root, exc_info=failure.error,
+            )
+            await self._file_promotion_failure(
+                PromotionStage.REPROMOTE_SWEEP, failure.error, project_root=project_root, task_id=task_id,
+            )
+        if swept.promoted:
+            logger.info('followup repromote sweep promoted %s in %s', list(swept.promoted), project_root)
+        return swept.promoted
+
+    async def _run_promotion(
+        self,
+        stage: PromotionStage,
+        promotion: Callable[[], Awaitable[_T]],
+        *,
+        project_root: str,
+        task_id: str | None,
+        result: dict[str, Any] | None = None,
+        warnings_key: str = 'post_write_warnings',
+    ) -> _T | None:
+        """Run a follow-up promotion; a failure is noted on *result* and reported, never raised.
+
+        A trigger's write has committed before its promotion runs, so raising would skip its event
+        and reconciliation for a write that happened. Every trigger repeats safely: a task already
+        promoted is skipped. *task_id* is the task whose trigger this serves, None for the
+        repromote sweep. Returns the promotion's value, None when it failed.
         """
         try:
-            await promotion()
+            return await promotion()
         except Exception as exc:
-            logger.warning('followup promotion (%s) failed after its write landed', stage, exc_info=True)
-            result.setdefault(warnings_key, []).append({'stage': stage, 'error': str(exc)})
+            if result is not None:
+                result.setdefault(warnings_key, []).append({'stage': stage.value, 'error': str(exc)})
+            logger.warning(
+                'followup promotion (%s) failed for task %s in %s', stage, task_id, project_root, exc_info=True,
+            )
+            await self._file_promotion_failure(stage, exc, project_root=project_root, task_id=task_id)
+            return None
+
+    @staticmethod
+    async def _file_promotion_failure(
+        stage: PromotionStage, error: Exception, *, project_root: str, task_id: str | None,
+    ) -> None:
+        """File a follow-up promotion that raised to the project's folded escalation."""
+        await asyncio.to_thread(
+            file_followup_promotion_failure, project_root, stage=stage, task_id=task_id, error=error,
+        )
+
+    async def _promote_external_dependencies_of(
+        self, tm: TaskBackendProtocol, project_root: str, task_id: str,
+    ) -> None:
+        """Decision 14 across projects: promote each held task a waiting *task_id* names in ``external_deps``.
+
+        The caller holds no write lock. Each promotion takes the held task's own project lock, so
+        two write locks are never held at once, even when a task names its own project. A project
+        the server does not know promotes nothing: the scheduler already escalates an
+        unresolvable external dependency.
+        """
+        dependent = ExternalDep(project_id=resolve_project_id(project_root), task_id=str(task_id)).render()
+        cited = await external_dependencies_to_promote(tm, project_root, task_id)
+        for project_id, held_ids in sorted(cited.items()):
+            root = self._prefix_registry.root_for_project(project_id)
+            if root is None:
+                logger.warning(
+                    'followup promotion: task %s names project %s in external_deps, which this server '
+                    'does not know; nothing promoted there', dependent, project_id,
+                )
+                continue
+            for held_id in sorted(held_ids):
+                async with self._write_lock(resolve_project_id(root)):
+                    await promote(
+                        tm, root, held_id, by=PromotionCause.DEPENDENT, ref=dependent, emit=self.hold_emit(root),
+                    )
 
     def hold_emit(self, project_root: str) -> HoldEmit:
         """Journal a hold or promotion event for *project_root*; the emitter every ``followup_hold`` call takes."""
@@ -2424,9 +2521,10 @@ class TaskInterceptor:
         It promotes whatever is still held, so a release that stopped partway can be finished.
         """
         if interceptor_write_succeeded(result) and releases_holder(before, status, release_holder=release_holder):
-            await self._promote_after_write(
-                result, 'release_holder',
+            await self._run_promotion(
+                PromotionStage.RELEASE_HOLDER,
                 lambda: release_held(tm, project_root, int(task_id), emit=self.hold_emit(project_root)),
+                project_root=project_root, task_id=task_id, result=result,
             )
         return result
 
@@ -4067,12 +4165,13 @@ class TaskInterceptor:
         carry = await self._carry_combine_defects(tm, project_root, decision.target_id, defect_events)
         if not hold_scope(candidate_metadata, candidate.priority):
             target_id = decision.target_id
-            await self._promote_after_write(
-                combined, 'promote_combined',
+            await self._run_promotion(
+                PromotionStage.COMBINED,
                 lambda: promote(
                     tm, project_root, int(target_id),
                     by=PromotionCause.COMBINE, ref=ticket_id, emit=self.hold_emit(project_root),
                 ),
+                project_root=project_root, task_id=target_id, result=combined,
             )
         await self._advise_text_amendment(
             decision.target_id,
@@ -5300,11 +5399,12 @@ class TaskInterceptor:
                         e,
                     )
             if birth_holder is None and kwargs.get('dependencies'):
-                await self._promote_after_write(
-                    result_dict, 'promote_dependencies',
+                await self._run_promotion(
+                    PromotionStage.DEPENDENCIES,
                     lambda: promote_dependencies_of(
                         tm, project_root, int(task_id_str), emit=self.hold_emit(project_root),
                     ),
+                    project_root=project_root, task_id=task_id_str, result=result_dict,
                     warnings_key='post_create_warnings',
                 )
 
@@ -5340,6 +5440,14 @@ class TaskInterceptor:
                     result_dict.setdefault('post_create_warnings', []).append(
                         {'stage': 'record_task', 'error': str(exc)}
                     )
+
+        if birth_holder is None and external_dependencies({'metadata': metadata}):
+            await self._run_promotion(
+                PromotionStage.EXTERNAL_DEPENDENCIES,
+                lambda: self._promote_external_dependencies_of(tm, project_root, task_id_str),
+                project_root=project_root, task_id=task_id_str, result=result_dict,
+                warnings_key='post_create_warnings',
+            )
 
         if (
             decision is not None and decision.degraded_by_zot
@@ -6336,9 +6444,10 @@ class TaskInterceptor:
                 # direct interceptor callers (task C2).
                 return e.to_error_dict()
             if interceptor_write_succeeded(result):
-                await self._promote_after_write(
-                    result, 'promote_after_update',
+                await self._run_promotion(
+                    PromotionStage.AFTER_UPDATE,
                     lambda: promote_after_update(tm, project_root, promotion, emit=self.hold_emit(project_root)),
+                    project_root=project_root, task_id=task_id, result=result,
                 )
             # Under the lock, before audit-trail rotation: confirms THIS write, not a rewrite.
             if is_recon_stage_write and interceptor_write_succeeded(result):
@@ -6363,6 +6472,13 @@ class TaskInterceptor:
             {'task_id': task_id, 'operation': 'update_task'},
         )
         await self._journal(event)
+        # After the event: it waits on each cited project's write lock.
+        if interceptor_write_succeeded(result) and promotion.external_deps_written:
+            await self._run_promotion(
+                PromotionStage.EXTERNAL_DEPENDENCIES,
+                lambda: self._promote_external_dependencies_of(tm, project_root, task_id),
+                project_root=project_root, task_id=task_id, result=result,
+            )
 
         # Re-embed if any corpus-relevant field changed. Taskmaster's update_task
         # accepts a free-form ``prompt`` for AI-driven edits, so we can't know
@@ -6580,8 +6696,10 @@ class TaskInterceptor:
         :func:`followup_hold.waits_on_its_dependencies` promotes every held
         follow-up it depends on (``by='dependent'``,
         :func:`followup_hold.promote_dependencies_of`; docs/task-authoring.md
-        §3.4).  The journal and ``task_modified`` event are emitted regardless of
-        which branch the backend takes.
+        §3.4).  A qualified edge promotes the held task it names in that task's
+        own project, under that project's write lock, once this one's is
+        released and the event is journaled.  The journal and ``task_modified``
+        event are emitted regardless of which branch the backend takes.
 
         ``client_op_id`` is an optional client idempotency key (task 2712): a
         retry with a recorded key replays the prior outcome and skips the write
@@ -6610,11 +6728,12 @@ class TaskInterceptor:
                     )
                 )
                 if interceptor_write_succeeded(result):
-                    await self._promote_after_write(
-                        result, 'promote_dependencies',
+                    await self._run_promotion(
+                        PromotionStage.DEPENDENCIES,
                         lambda: promote_dependencies_of(
                             tm, project_root, int(task_id), emit=self.hold_emit(project_root),
                         ),
+                        project_root=project_root, task_id=task_id, result=result,
                     )
         except DependencyCycle as e:
             return e.to_error_dict()
@@ -6624,6 +6743,13 @@ class TaskInterceptor:
             {'task_id': task_id, 'depends_on': depends_on, 'operation': 'add_dependency'},
         )
         await self._journal(event)
+        # After the event: it waits on the cited project's write lock.
+        if interceptor_write_succeeded(result) and ':' in depends_on:
+            await self._run_promotion(
+                PromotionStage.EXTERNAL_DEPENDENCIES,
+                lambda: self._promote_external_dependencies_of(tm, project_root, task_id),
+                project_root=project_root, task_id=task_id, result=result,
+            )
         await self._idempotency_record(client_op_id, 'add_dependency', result)
         return result
 

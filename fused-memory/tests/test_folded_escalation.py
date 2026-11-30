@@ -1146,6 +1146,14 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         # L2 on purpose: only Leo can upgrade the ChatGPT plan (task 9944).
         2,
     ),
+    _Filer(
+        'followup_promotion_escalation',
+        'fused_memory.middleware.followup_promotion_escalation',
+        lambda m, root: m.file_followup_promotion_failure(
+            root, stage=m.PromotionStage.DEPENDENCIES, task_id='42', error=RuntimeError('x'),
+        ),
+        1,
+    ),
 )
 
 
@@ -1405,6 +1413,9 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.middleware.entity_mint_storm_escalator import (
         _ANCHOR_TASK_ID as ENTITY_MINT_ANCHOR,
     )
+    from fused_memory.middleware.followup_promotion_escalation import (
+        ANCHOR_TASK_ID as FOLLOWUP_PROMOTION_ANCHOR,
+    )
     from fused_memory.middleware.mem0_update_storm_escalator import (
         _ANCHOR_TASK_ID as MEM0_UPDATE_ANCHOR,
     )
@@ -1487,6 +1498,7 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'mem0_retry_backlog_alarm': MEM0_RETRY_BACKLOG_ANCHOR,
         'billing_exhaustion_alarm': BILLING_EXHAUSTION_ANCHOR,
         'plan_cap_alarm': PLAN_CAP_ANCHOR,
+        'followup_promotion_escalation': FOLLOWUP_PROMOTION_ANCHOR,
         # -- markup_guard, which CALLS the tripwire's filers with anchors of
         #    its own rather than carrying a copy of the skeleton -------------
         'markup_guard storm': GUARD_STORM_ANCHOR,

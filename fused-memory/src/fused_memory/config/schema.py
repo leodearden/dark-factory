@@ -822,6 +822,19 @@ class FollowupHoldConfig(BaseModel):
             'backfill_followup_holds_at_startup). A second start adds nothing.'
         ),
     )
+    repromote_enabled: bool = Field(
+        default=True,
+        description=(
+            'RESTART-ONLY: when True, fused-memory re-drives, in every known project, each '
+            'follow-up promotion whose trigger\'s write landed without it, at startup and then '
+            'every repromote_interval_seconds (server/main.py::start_followup_repromote_sweep).'
+        ),
+    )
+    repromote_interval_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        description='RESTART-ONLY: seconds between two passes of the follow-up repromote sweep.',
+    )
 
 
 # --- Mem0 metadata write-boundary validation (task 3195, leaf β) ---
