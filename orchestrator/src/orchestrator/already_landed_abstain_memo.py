@@ -21,10 +21,10 @@ is held as a reject until the key changes or the task is dispatched.
 
 ``git_error`` IS NEVER MEMOISED. It describes the detector, not the task, and
 ``LANDING_TALLY`` and the landing-detector storm escape must keep seeing it
-repeat. For the same reason a verdict whose ``probe['evidence_source']`` is
-``merge_base_unresolved`` is never memoised, though its reason is
-``no_attribution``. ``MEMOISABLE_REASONS`` is an allowlist, so a reason added
-later is not memoised by default.
+repeat. For the same reason a verdict whose
+``LandingVerdict.fork_point_unresolved`` holds is never memoised, though its
+reason is ``no_attribution``. ``MEMOISABLE_REASONS`` is an allowlist, so a
+reason added later is not memoised by default.
 
 THE BOUND. Entries for one main sha at a time, all dropped when a key names
 another. One entry per task id, dropped when a lookup sees a different tip or
@@ -58,8 +58,6 @@ MEMOISABLE_REASONS: frozenset[LandingReason] = frozenset({
     LandingReason.no_attribution,
 })
 
-_UNRESOLVED_FORK_POINT = 'merge_base_unresolved'
-
 
 @dataclass(frozen=True)
 class SilentAbstainKey:
@@ -89,7 +87,7 @@ def silent_abstain_key(
 
 
 def _is_memoisable(verdict: LandingVerdict) -> bool:
-    if verdict.accepted or verdict.probe.get('evidence_source') == _UNRESOLVED_FORK_POINT:
+    if verdict.accepted or verdict.fork_point_unresolved:
         return False
     try:
         return LandingReason(verdict.reason) in MEMOISABLE_REASONS
