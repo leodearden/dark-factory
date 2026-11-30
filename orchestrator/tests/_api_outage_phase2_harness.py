@@ -18,6 +18,11 @@ The debugfix member runs with ``escalate_preexisting_main_break`` off, so a
 failing verify goes straight to the debugger rather than to a real verify of
 main.
 
+Every member is first dispatched at t=0. Each provider-down member is then
+re-dispatched once the cooldown its last requeue armed has run out, until the
+transient requeue cap blocks it; the members' dispatches interleave on the one
+clock, as they would during a real outage.
+
 Each provider-down member gets a recording steward factory. The workflow calls
 a steward factory only once an L0 is pending, so a recorded call is the
 regression signal; the factory's stewards resolve that L0 rather than hang.
@@ -26,6 +31,8 @@ The control has no steward factory, so its block files its L0 and returns.
 
 from __future__ import annotations
 
+import heapq
+import itertools
 import subprocess
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -73,6 +80,7 @@ __all__ = [
     'Phase2Cast',
     'Phase2Dispatch',
     'Phase2Ledger',
+    'RunSnapshot',
     'run_phase2_outage',
 ]
 
@@ -144,10 +152,18 @@ class Phase2Dispatch:
 
 
 @dataclass(frozen=True)
+class RunSnapshot:
+    pending_escalations: tuple[Escalation, ...]
+    paused: bool
+    parked_live_count: int
+
+
+@dataclass(frozen=True)
 class Phase2Ledger:
     config: OrchestratorConfig
     cast: Phase2Cast
     dispatches: tuple[Phase2Dispatch, ...]
+    end_of_run: RunSnapshot
     steward_factory_calls: Mapping[str, int]
     status_writes: Mapping[str, tuple[str, ...]]
     final_status: Mapping[str, str]
@@ -160,8 +176,7 @@ class Phase2Ledger:
 async def run_phase2_outage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Phase2Ledger:
     """Requires conftest's ``code_default_config`` fixture."""
     simulation = _Simulation(tmp_path, monkeypatch)
-    for member in simulation.members:
-        await simulation.dispatch(member)
+    await simulation.run()
     return simulation.ledger()
 
 
@@ -358,6 +373,31 @@ class _Simulation:
         monkeypatch.setattr('orchestrator.workflow.invoke_with_cap_retry', self.cli)
         self.dispatches: list[Phase2Dispatch] = []
 
+    async def run(self) -> None:
+        sequence = itertools.count()
+        arrivals: list[tuple[float, int, _Member]] = [(0.0, next(sequence), m) for m in self.members]
+        while arrivals:
+            at, _, member = heapq.heappop(arrivals)
+            self.clock.advance_to(at)
+            record = await self.dispatch(member)
+            if member.task_id in self.cast.provider_down and not self._blocked(member.task_id):
+                heapq.heappush(arrivals, (self._redispatch_at(record), next(sequence), member))
+
+    def _blocked(self, task_id: str) -> bool:
+        return self.store.statuses()[task_id] == 'blocked'
+
+    def _redispatch_at(self, record: Phase2Dispatch) -> float:
+        task_id = record.task_id
+        dispatched = sum(1 for d in self.dispatches if d.task_id == task_id)
+        if dispatched > self.config.transient_requeue_cap:
+            raise AssertionError(
+                f'task {task_id} is still {self.store.statuses()[task_id]!r} after {dispatched} '
+                f'dispatches; the transient requeue cap ({self.config.transient_requeue_cap}) never blocked it'
+            )
+        if record.cooldown is None:
+            raise AssertionError(f'task {task_id} requeued with no cooldown armed')
+        return self.clock.now + record.cooldown.armed_secs
+
     async def dispatch(self, member: _Member) -> Phase2Dispatch:
         task_id = member.task_id
         calls_before = self.cli.calls_by_role(task_id)
@@ -389,6 +429,11 @@ class _Simulation:
             config=self.config,
             cast=self.cast,
             dispatches=tuple(self.dispatches),
+            end_of_run=RunSnapshot(
+                pending_escalations=tuple(self.queue.get_pending()),
+                paused=self.scheduler.is_paused,
+                parked_live_count=self.scheduler.parked_live_count,
+            ),
             steward_factory_calls={tid: f.calls for tid, f in self.stewards.items()},
             status_writes=self.store.writes(),
             final_status=self.store.statuses(),

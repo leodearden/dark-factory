@@ -210,14 +210,15 @@ def _assert_row_14(ledger: Phase2Ledger) -> None:
 
 def _assert_row_6(ledger: Phase2Ledger) -> None:
     cap = ledger.config.transient_requeue_cap
-    trip_causes = {
-        ledger.cast.planning: RequeueCause.PROVIDER_SERVER_ERROR,
-        ledger.cast.simple: RequeueCause.PROVIDER_SERVER_ERROR,
-        ledger.cast.review: RequeueCause.REVIEWER_TRANSIENT,
-        ledger.cast.debugfix: RequeueCause.PROVIDER_SERVER_ERROR,
+    server_error_trip = (RequeueCause.PROVIDER_SERVER_ERROR, 'overloaded_error')
+    trips = {
+        ledger.cast.planning: server_error_trip,
+        ledger.cast.simple: server_error_trip,
+        ledger.cast.review: (RequeueCause.REVIEWER_TRANSIENT, 'kind=server_error api_error_status=529'),
+        ledger.cast.debugfix: server_error_trip,
     }
-    assert set(trip_causes) == set(ledger.cast.provider_down), 'row 6: a provider-down member has no expected cause'
-    for tid, cause in trip_causes.items():
+    assert set(trips) == set(ledger.cast.provider_down), 'row 6: a provider-down member has no expected trip'
+    for tid, (cause, provider_error) in trips.items():
         dispatches = ledger.dispatches_of(tid)
         assert len(dispatches) == cap, (
             f'row 6: task {tid} was dispatched {len(dispatches)} times, expected the transient cap {cap}'
@@ -243,7 +244,9 @@ def _assert_row_6(ledger: Phase2Ledger) -> None:
         assert ledger.status_writes[tid][-1] == 'blocked', f'{where}: last write {ledger.status_writes[tid]}'
         assert ledger.final_status[tid] == 'blocked', f'{where}: final status {ledger.final_status[tid]!r}'
         assert len(last.escalations) == 1, f'{where}: escalations {last.escalations}'
-        _assert_cap_escalation(last.escalations[0], cause=cause, cap=cap, where=where)
+        _assert_cap_escalation(
+            last.escalations[0], cause=cause, provider_error=provider_error, cap=cap, where=where,
+        )
         assert ledger.escalations_by_task[tid] == last.escalations, (
             f'{where}: escalations filed after the cap tripped: {ledger.escalations_by_task[tid]}'
         )
@@ -255,7 +258,11 @@ def _assert_row_6(ledger: Phase2Ledger) -> None:
         )
 
 
-def _assert_cap_escalation(esc: Escalation, *, cause: RequeueCause, cap: int, where: str) -> None:
+def _assert_cap_escalation(
+    esc: Escalation, *, cause: RequeueCause, provider_error: str, cap: int, where: str,
+) -> None:
+    """*provider_error* is how the requeue's producer recorded the 529: the CLI's own error
+    text for ``_requeue_on_server_error``, the reviewer failure record for the review arm."""
     assert esc.category == 'retry_cap_exhausted', f'{where}: category {esc.category!r}'
     assert esc.level == 1, f'{where}: level {esc.level}'
     assert f'HTTP 529 x{cap}' in esc.summary, f'{where}: summary does not name the outage: {esc.summary!r}'
@@ -267,8 +274,9 @@ def _assert_cap_escalation(esc: Escalation, *, cause: RequeueCause, cap: int, wh
     assert trip['requeue_cause'] == cause.value, f'{where}: retry_cap_trip {trip}'
     assert trip['requeue_count'] == cap, f'{where}: retry_cap_trip {trip}'
     assert trip['cap'] == cap, f'{where}: retry_cap_trip {trip}'
-    assert 'Last provider error:' in esc.detail, f'{where}: detail {esc.detail!r}'
-    assert 'overloaded_error' in esc.detail, f'{where}: detail does not carry the provider error: {esc.detail!r}'
+    last_error = [line for line in esc.detail.splitlines() if line.startswith('Last provider error: ')]
+    assert len(last_error) == 1, f'{where}: detail does not name the last provider error: {esc.detail!r}'
+    assert provider_error in last_error[0], f'{where}: {last_error[0]!r} does not carry {provider_error!r}'
 
 
 def _assert_end_of_run(ledger: Phase2Ledger) -> None:
@@ -285,15 +293,15 @@ def _assert_end_of_run(ledger: Phase2Ledger) -> None:
         shapes = [(e.category, e.level) for e in pending[tid]]
         assert shapes == [('retry_cap_exhausted', 1)], f'end of run: task {tid} pending escalations {shapes}'
     control = ledger.cast.control
-    control_ids = {e.id for e in pending[control]}
-    filed_ids = {e.id for e in ledger.escalations_by_task[control]}
-    assert control_ids == filed_ids, (
-        f'end of run: control {control} pending {sorted(control_ids)}, filed {sorted(filed_ids)}'
+    shapes = [(e.category, e.level) for e in pending[control]]
+    assert len(shapes) == 1 and shapes[0][1] == 1, (
+        f'end of run: control {control} pending {shapes}, expected the one L1 its stewardless block filed'
     )
-    assert 0 in {e.level for e in pending[control]}, f'end of run: control {control} has no pending L0'
-    assert 'retry_cap_exhausted' not in {e.category for e in pending[control]}, (
-        f'end of run: control {control} hit the retry cap'
-    )
+    assert shapes[0][0] != 'retry_cap_exhausted', f'end of run: control {control} hit the retry cap'
+    filed_l0s = [e.id for e in ledger.escalations_by_task[control] if e.level == 0]
+    assert filed_l0s, f'end of run: control {control} never filed an L0'
+    still_open = sorted(set(filed_l0s) & {e.id for e in pending[control]})
+    assert not still_open, f'end of run: control {control} L0s not covered by its L1: {still_open}'
     assert end.paused is False, 'end of run: scheduler paused'
     assert end.parked_live_count < ledger.config.park_stop_parked_threshold, (
         f'end of run: parked_live_count {end.parked_live_count} reached the park-stop threshold'
