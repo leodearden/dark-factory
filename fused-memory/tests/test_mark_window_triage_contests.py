@@ -9,17 +9,31 @@ archived Claude shape.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import sqlite3
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from _fm_helpers import load_script_module
+from _link_heal_harness import (
+    ALL_LINK_HEAL_PREFIXES,
+    DF,
+    PARENT,
+    REIFY,
+    FailingCensus,
+    LinkHealHarness,
+    assert_store_invariants,
+    build_harness,
+)
 
-from fused_memory.maintenance.link_heal_store import LiveRecord
+from fused_memory.maintenance.link_heal_store import WRITE_TOOL, LinkCensus, LiveRecord, ToolCaller
 from fused_memory.memory_metadata import TRIAGE_CONTESTED_METADATA_KEY
 from fused_memory.server.grouped_read import AMENDMENT_KIND, CONTESTED_METADATA_KEY, PARENT_ID_KEY
 from fused_memory.server.write_triage import (
@@ -38,7 +52,6 @@ mod = load_script_module(SCRIPT_PATH, mod_name='mark_window_triage_contests')
 ADD_MEMORY_TOOL = 'mcp__fused-memory__add_memory'
 SEARCH_TOOL = 'mcp__fused-memory__search'
 
-DF = 'dark_factory'
 WINDOW_SINCE = datetime(2026, 10, 11, 10, 52, 9, tzinfo=UTC)
 IN_WINDOW = '2026-10-12T09:06:14.347Z'
 
@@ -314,3 +327,223 @@ class TestWindowContestProvenance:
     )
     def test_evidence_that_does_not_agree_is_a_conflict(self, record, acks):
         assert mod.classify_window_contest(record, acks) is mod.Provenance.EVIDENCE_CONFLICT
+
+
+WINDOW_SINCE_ARG = '2026-10-11T10:52:09+00:00'
+NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+CREATED_IN_WINDOW = '2026-10-15T08:00:00+00:00'
+CREATED_BEFORE_WINDOW = '2026-10-01T08:00:00+00:00'
+LEDGER_FILENAME = 'link_heal_window_contests.db'
+
+
+@dataclass(frozen=True)
+class WindowChildren:
+    """The children :func:`seed_window` seeded, by what each one is."""
+
+    judge_df: str = 'd0000000-0000-4000-8000-00000000000a'
+    hand_df: str = 'd0000000-0000-4000-8000-00000000000b'
+    unproven_df: str = 'd0000000-0000-4000-8000-00000000000c'
+    marked_df: str = 'd0000000-0000-4000-8000-00000000000d'
+    early_df: str = 'd0000000-0000-4000-8000-00000000000e'
+    amendment_df: str = 'd0000000-0000-4000-8000-00000000000f'
+    judge_reify: str = 'e0000000-0000-4000-8000-00000000000a'
+
+    @property
+    def seeded(self) -> tuple[tuple[str, str], ...]:
+        df = (
+            self.judge_df, self.hand_df, self.unproven_df,
+            self.marked_df, self.early_df, self.amendment_df,
+        )
+        return (*((DF, child) for child in df), (REIFY, self.judge_reify))
+
+
+CHILDREN = WindowChildren()
+HAND_DECLARED_META = {PARENT_ID_KEY: PARENT, 'kind': AMENDMENT_KIND, CONTESTED_METADATA_KEY: True}
+
+
+def seed_window(harness: LinkHealHarness, archive: Path) -> None:
+    """The window population and the session transcript that wrote it."""
+
+    def child(memory_id: str, project: str = DF, created_at: str = CREATED_IN_WINDOW, **kw: Any):
+        harness.seed_link(
+            child=memory_id, child_text=f'the note {memory_id}', project=project,
+            meta={'created_at': created_at}, **kw,
+        )
+
+    child(CHILDREN.judge_df, contested=True)
+    child(CHILDREN.hand_df, contested=True)
+    child(CHILDREN.unproven_df, contested=True)
+    child(CHILDREN.marked_df, contested=True, contested_by_triage=True)
+    child(CHILDREN.early_df, contested=True, created_at=CREATED_BEFORE_WINDOW)
+    child(CHILDREN.amendment_df)
+    child(CHILDREN.judge_reify, project=REIFY, contested=True)
+    write_transcript(archive / 'cwd' / 'session.jsonl', [
+        *add_memory_call('toolu_1', contested_ack(CHILDREN.judge_df, PARENT), metadata={'source': 's'}),
+        *add_memory_call('toolu_2', ack([CHILDREN.hand_df]), metadata=HAND_DECLARED_META),
+        *add_memory_call('toolu_3', contested_ack(CHILDREN.early_df, PARENT)),
+        *add_memory_call('toolu_4', contested_ack(CHILDREN.marked_df, PARENT)),
+        *add_memory_call('toolu_5', contested_ack(CHILDREN.judge_reify, PARENT), project_id=REIFY),
+    ])
+
+
+async def _harness(mock_config, tmp_path: Path, prefixes: list[str]):
+    built = await build_harness(mock_config, tmp_path, metadata_patch_prefixes=prefixes)
+    yield built
+    await built.journal.close()
+    assert_store_invariants(built)
+
+
+@pytest_asyncio.fixture
+async def harness(mock_config, tmp_path):
+    async for built in _harness(mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
+        yield built
+
+
+@dataclass
+class Backfill:
+    """One test's backfill runs: the seeded server, the archive, the ledger dir."""
+
+    harness: LinkHealHarness
+    config: Any
+    root: Path
+    calls: list[tuple[str, dict[str, Any]]]
+
+    @property
+    def archive(self) -> Path:
+        return self.root / 'archive'
+
+    @property
+    def ledger_dir(self) -> Path:
+        return self.root / 'ledger'
+
+    @property
+    def ledger_path(self) -> Path:
+        return self.ledger_dir / LEDGER_FILENAME
+
+    def argv(self, *extra: str) -> list[str]:
+        return [
+            '--project', DF, '--project', REIFY,
+            '--transcripts-root', str(self.archive),
+            '--since', WINDOW_SINCE_ARG,
+            *extra,
+        ]
+
+    def env(self, *, tool_caller: ToolCaller | None = None, census: LinkCensus | None = None):
+        caller = tool_caller or self.harness.recording_tool_caller(self.calls)
+        return mod.BackfillEnv(
+            config_loader=lambda _path: self.config,
+            tool_caller_for=lambda _url: contextlib.nullcontext(caller),
+            census_for=lambda _config: contextlib.nullcontext(census or self.harness.mem0),
+            ledger_dir_for=lambda _config: self.ledger_dir,
+            home_root_for=lambda _config: self.root / 'home',
+            now=lambda: NOW,
+        )
+
+    async def run(self, capsys, *extra: str, **env: Any) -> tuple[int, dict[str, Any] | None]:
+        """The script's exit code and the JSON report it printed, if any."""
+        code = await mod.run(self.argv(*extra), self.env(**env))
+        out = capsys.readouterr().out
+        return code, (json.loads(out) if out.strip() else None)
+
+    def writes(self) -> list[dict[str, Any]]:
+        return [arguments for tool, arguments in self.calls if tool == WRITE_TOOL]
+
+    def ledger_rows(self, table: str) -> list[dict[str, Any]]:
+        if not self.ledger_path.exists():
+            return []
+        conn = sqlite3.connect(f'file:{self.ledger_path}?mode=ro', uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            return [dict(row) for row in conn.execute(f'SELECT * FROM {table} ORDER BY id')]
+        finally:
+            conn.close()
+
+
+@pytest.fixture
+def backfill(harness, mock_config, tmp_path) -> Backfill:
+    made = Backfill(harness=harness, config=mock_config, root=tmp_path / 'backfill', calls=[])
+    seed_window(harness, made.archive)
+    return made
+
+
+class TestDryRun:
+    async def test_the_dry_run_counts_every_class_and_writes_nothing(self, backfill, capsys):
+        code, report = await backfill.run(capsys)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        df, reify = report['projects'][DF], report['projects'][REIFY]
+        assert df['counts'] == {
+            'population': 3,
+            'judge_proven': 1,
+            'hand_declared': 1,
+            'evidence_conflict': 0,
+            'unproven': 1,
+            'already_marked': 1,
+            'read_failed': 0,
+        }
+        assert df['children']['judge_proven'] == [CHILDREN.judge_df]
+        assert df['children']['hand_declared'] == [CHILDREN.hand_df]
+        assert df['children']['unproven'] == [CHILDREN.unproven_df]
+        assert reify['counts']['judge_proven'] == 1
+        assert reify['children']['judge_proven'] == [CHILDREN.judge_reify]
+        printed = json.dumps(report)
+        assert CHILDREN.early_df not in printed
+        assert CHILDREN.amendment_df not in printed
+        assert backfill.writes() == []
+        assert backfill.harness.mem0.write_count == 0
+
+    async def test_the_dry_run_is_ledgered_with_the_reported_counts(self, backfill, capsys):
+        _code, report = await backfill.run(capsys)
+
+        (run,) = backfill.ledger_rows('runs')
+        assert report is not None
+        assert run['run_id'] == report['run_id']
+        assert run['mode'] == 'dry_run'
+        assert run['since'] == WINDOW_SINCE_ARG
+        assert run['until'] == NOW.isoformat()
+        assert json.loads(run['counts_json']) == {
+            project: body['counts'] for project, body in report['projects'].items()
+        }
+        assert backfill.ledger_rows('marks') == []
+
+    async def test_an_unreachable_server_is_refused_before_anything_is_written(
+        self, backfill, capsys,
+    ):
+        async def unreachable(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+            backfill.calls.append((tool, dict(arguments)))
+            raise ConnectionError('connection refused')
+
+        code, report = await backfill.run(capsys, tool_caller=unreachable)
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
+        assert backfill.ledger_rows('runs') == []
+
+    async def test_a_failed_census_is_refused_before_anything_is_written(self, backfill, capsys):
+        code, report = await backfill.run(capsys, census=FailingCensus())
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
+        assert backfill.ledger_rows('runs') == []
+
+    @pytest.mark.parametrize(
+        'extra',
+        [
+            pytest.param(['--until', WINDOW_SINCE_ARG], id='empty-window'),
+            pytest.param(['--until', '2026-10-20T00:00:00'], id='no-utc-offset'),
+        ],
+    )
+    async def test_a_bad_window_is_refused(self, backfill, capsys, extra):
+        code, report = await backfill.run(capsys, *extra)
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.calls == []
+
+    async def test_a_missing_transcripts_root_is_refused(self, backfill, capsys):
+        missing = str(backfill.root / 'no-such-archive')
+
+        code, report = await backfill.run(capsys, '--transcripts-root', missing)
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.calls == []
