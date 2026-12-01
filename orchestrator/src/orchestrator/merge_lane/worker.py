@@ -11951,11 +11951,19 @@ class SpeculativeMergeWorker:
 
         A next head the loop finalized during stop()'s awaits can be parked on
         its own gate re-verify by then (task 6155): that gate's worktree goes
-        first, and the entry's own merge worktree is cold-removed only when it
-        is a different path, so a warm lane is never released and then removed.
+        first.  Then the worktree the entry's verify still holds, as every
+        teardown gives it back (task 11485): a gated head's handle names its
+        gate's worktree, which is taken but not released twice.  The entry's
+        own merge worktree is cold-removed last, only when it is neither path,
+        so a warm lane is never released and then removed.
         """
-        gate_wt = await self._teardown_parked_gate(entry, VerifyCancelCause.SHUTDOWN)
-        if entry.merge_wt is not None and entry.merge_wt != gate_wt:
+        disposed = {await self._teardown_parked_gate(entry, VerifyCancelCause.SHUTDOWN)}
+        held = entry.verify_wt.take() if entry.verify_wt is not None else None
+        if held is not None and held.merge_wt not in disposed:
+            disposed.add(held.merge_wt)
+            with contextlib.suppress(BaseException):
+                await self._release_or_cleanup(held.merge_wt, spec_warm=held.spec_warm)
+        if entry.merge_wt is not None and entry.merge_wt not in disposed:
             with contextlib.suppress(BaseException):
                 await self._cleanup_owned_merge_worktree(entry.merge_wt)
 

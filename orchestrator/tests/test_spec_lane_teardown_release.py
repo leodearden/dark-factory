@@ -202,30 +202,6 @@ async def _s_verifying_in_the_spec_lane(
         yield _Round(lane=lane, reqs=reqs, release_head=release_head)
 
 
-@pytest.mark.asyncio
-class TestCancelledVerifyReturnsItsLane:
-    """A verify cancelled from outside gives back the lane it swapped into."""
-
-    async def test_shutdown_drain_releases_the_running_verifys_spec_lane(
-        self, git_repo: Path,
-    ) -> None:
-        """stop()'s drain cancels S's verify and cleans only S's pre-swap path."""
-        scene = _scene(git_repo)
-        s_entered = asyncio.Event()
-        async with _s_verifying_in_the_spec_lane(
-            scene, s_script=hangs_until(asyncio.Event(), entered=s_entered),
-            s_entered=s_entered,
-        ):
-            pass
-
-        assert scene.assigned_lanes() == [], (
-            'a verify cancelled by the shutdown drain must release its _spec- lane'
-        )
-        assert scene.spec_lane.is_dir(), (
-            f'{scene.spec_lane} must go back to the pool, not be removed'
-        )
-
-
 def _s_first_verify(s_state: SState, entered: asyncio.Event) -> VerifyScript:
     """S's first verify: still running at the teardown, or already passed and
     waiting behind H with its lane handed on."""
@@ -282,6 +258,30 @@ async def _assert_the_lane_comes_back(scene: _Scene, caplog: pytest.LogCaptureFi
 
 
 _S_STATES = pytest.mark.parametrize('s_state', ['running', 'verdict_returned'])
+
+
+@pytest.mark.asyncio
+class TestShutdownDrainReturnsTheSuccessorsLane:
+    """stop()'s drain gives back S's ``_spec-0``, whether it cancels S's
+    verify or S's verdict is already in hand behind H."""
+
+    @_S_STATES
+    async def test_shutdown_drain_releases_the_successors_spec_lane(
+        self, git_repo: Path, s_state: SState,
+    ) -> None:
+        scene = _scene(git_repo)
+        s_entered = asyncio.Event()
+        async with _s_verifying_in_the_spec_lane(
+            scene, s_script=_s_first_verify(s_state, s_entered), s_entered=s_entered,
+        ) as round_:
+            await _settle_s(round_, s_state)
+
+        assert scene.assigned_lanes() == [], (
+            'the shutdown drain must release the _spec- lane S verified in'
+        )
+        assert scene.spec_lane.is_dir(), (
+            f'{scene.spec_lane} must go back to the pool, not be removed'
+        )
 
 
 @pytest.mark.asyncio

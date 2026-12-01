@@ -1808,15 +1808,21 @@ class VerifyWorktreeHandle:
 
     The handle names that worktree until someone takes over its release
     through :meth:`take`, which hands it out once and empties the handle.
-    Every releaser goes through ``take()``: the verify's own disposal and its
-    ``finally``, the head adopted on a green tip's authority (TIP_ADOPTED),
-    and the teardown of an entry a cascade or gate re-anchor tears down.  A
-    verdict or RunnerUnavailable exit hands the worktree on WITHOUT taking it:
-    the verify's result carries the same path for finalize, and the handle
-    keeps naming it so a teardown that pre-empts finalize can still release
-    it.  Take-once is load-bearing: ``WarmLanePool.release`` is not
-    owner-keyed, so a second release of a lane another verify has re-acquired
-    would free it under that verify.
+    Take-once is load-bearing: ``WarmLanePool.release`` is not owner-keyed,
+    so a second release of a lane another verify has re-acquired would free
+    it under that verify.
+
+    Every releaser goes through ``take()`` except finalize: the verify's own
+    disposal and its ``finally``, the head adopted on a green tip's authority
+    (TIP_ADOPTED), and the teardowns of the cascade, the gate re-anchor and
+    the shutdown drain.  A verdict or RunnerUnavailable exit hands the
+    worktree on WITHOUT taking it: the verify's result carries the same path,
+    and finalize releases that copy and leaves the handle naming it.  The
+    guard therefore rests on finalize and teardown being exclusive per entry:
+    the cascade and the gate re-anchor tear down only successors no finalize
+    has reached, and the one finalized entry the shutdown drain reaches, a
+    head parked on its gate, is released path by path, so a handle still
+    naming the gate's worktree never releases it a second time.
 
     A mutable box because ``VerifyDispatcher.dispatch`` creates the verify
     task BEFORE the :class:`InflightEntry` that wraps it, so both are handed
