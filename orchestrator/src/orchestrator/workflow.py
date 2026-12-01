@@ -8305,6 +8305,7 @@ class TaskWorkflow:
             declared_files=_declared_files(metadata),
             delivered_checks=list(declared_checks(metadata).checks),
             delivered_checks_enabled=self.config.delivered_checks.enabled,
+            review_parent_branch=None,
         )
         if not verdict.accepted or verdict.evidence_sha is None:
             return await self._hold_unattributed_already_done(

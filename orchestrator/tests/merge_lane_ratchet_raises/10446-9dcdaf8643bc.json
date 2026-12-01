@@ -1,0 +1,18 @@
+{
+  "task_id": "10446",
+  "reason": "net-additive: review-parent attribution arm in landing_evidence._attribute_reported_commit for review-suggestion follow-ups (declared-files block extracted to _attribute_by_declared_files)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+      "baseline": 189,
+      "current": 192
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5577,
+      "current": 5580
+    }
+  ]
+}
