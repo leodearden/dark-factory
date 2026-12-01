@@ -196,8 +196,19 @@ Restarts today are **clean but wasteful and only accidentally safe**:
       the zero-output-wedge session-clear come free from
       `invoke_with_cap_retry`. A `resume_after_restart` config knob opts a
       deploy out of resume when the deploy changes the recon prompts/tooling
-      themselves (resumed sessions finish under the old system prompt by
-      construction — `--resume` skips it).
+      themselves.
+
+      > **CORRECTION 2026-12-01 (task 3991): the knob's premise was false.**
+      > This bullet originally justified the knob with "(resumed sessions
+      > finish under the old system prompt by construction — `--resume`
+      > skips it)". (i) `shared/src/shared/cli_invoke.py::build_claude_argv`
+      > omitted `--system-prompt-file` on resume, so a resumed recon stage
+      > ran under NO role prompt (the stock Claude Code prompt) until task
+      > 3983, and since then under the CURRENT one, never the old one.
+      > (ii) The `resume_after_restart` knob and the whole adopt-and-resume
+      > pass (σ) were deleted by task 5514 ("delete the resume_* knobs").
+      > (iii) Recon runs therefore no longer resume across a restart: a
+      > cancelled run ends `failed` and restores its drained events.
     - Note: kill-then-resume is the right shape (not detached-child
       survival) because stage agents connect over HTTP to the restarting
       server itself (fused-memory :8002, recon-report :8003) — a resumed CLI
