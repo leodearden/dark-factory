@@ -32,9 +32,10 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
+from shared.git_async import run_git
 
 from orchestrator.config import MergeDeepConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.types import VerifyWorktreeHandle
 from orchestrator.verify import VerifyResult
@@ -202,41 +203,59 @@ async def _s_verifying_in_the_spec_lane(
         yield _Round(lane=lane, reqs=reqs, release_head=release_head)
 
 
-def _s_first_verify(s_state: SState, entered: asyncio.Event) -> VerifyScript:
-    """S's first verify: still running at the teardown, or already passed and
-    waiting behind H with its lane handed on."""
-    if s_state == 'running':
-        return hangs_until(asyncio.Event(), entered=entered)
-    return VerifyScript(result=_GREEN, entered=entered)
+@dataclasses.dataclass(frozen=True)
+class _SFirstVerify:
+    """S's first verify: still running at the teardown, or already answered
+    green and waiting behind H with its lane handed on."""
+
+    state: SState
+    entered: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    answered: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+    def script(self) -> VerifyScript:
+        if self.state == 'running':
+            return hangs_until(asyncio.Event(), entered=self.entered)
+        answered = self.answered
+
+        async def _answer(*_args: Any, **_options: Any) -> VerifyResult:
+            answered.set()
+            return _GREEN
+        return VerifyScript(result=_GREEN, entered=self.entered, delegate=_answer)
+
+    async def settle(self, lane: MergeLane) -> None:
+        """Once S's verify has answered, wait the few steps until its run has
+        taken the verdict and S waits behind H (task 8526)."""
+        if self.state == 'running':
+            return
+        await wait_responsive(self.answered.wait(), label="S's first verify to answer")
+        await _until(
+            lambda: _verdict_in_hand(lane, 'S'),
+            label="S's verdict in hand while it waits behind H",
+        )
 
 
 def _verdict_in_hand(lane: MergeLane, task_id: str) -> bool:
-    """*task_id*'s verify returned while it waits behind the head (task 8526)."""
     return any(
         row['task_id'] == task_id and row['activity'] == 'verified_pending_landing'
         for row in lane.snapshot()['occupancy']['leases']
     )
 
 
-async def _settle_s(round_: _Round, s_state: SState) -> None:
-    if s_state == 'verdict_returned':
-        await _until(
-            lambda: _verdict_in_hand(round_.lane, 'S'),
-            label="S's verdict to come back while it waits behind H",
+async def _land_foreign_commit(repo: Path) -> None:
+    """Move main by a plain non-docs commit, staging only foreign.txt."""
+    (repo / 'foreign.txt').write_text('landed elsewhere\n')
+    for argv in (['git', 'add', 'foreign.txt'], ['git', 'commit', '-m', 'Foreign landing']):
+        await wait_responsive(
+            _past_the_index_lock(repo, argv),
+            label=f'{" ".join(argv[:2])} past the live lane\'s index lock',
         )
 
 
-async def _land_foreign_commit(repo: Path) -> None:
-    """Move main by a plain non-docs commit, staging only foreign.txt, retrying
-    while the live lane holds the repo's index lock."""
-    (repo / 'foreign.txt').write_text('landed elsewhere\n')
-    for argv in (('add', 'foreign.txt'), ('commit', '-m', 'Foreign landing')):
-        while True:
-            rc, _, err = await _run(['git', *argv], cwd=repo)
-            if rc == 0:
-                break
-            assert 'index.lock' in err, err
-            await asyncio.sleep(0)
+async def _past_the_index_lock(repo: Path, argv: list[str]) -> None:
+    """Run *argv* in *repo*, retrying while the live lane holds the repo's index lock."""
+    while not (result := await run_git(argv, cwd=repo)).ok:
+        assert 'index.lock' in result.stderr, result.stderr
+        await asyncio.sleep(0)
 
 
 async def _assert_the_lane_comes_back(scene: _Scene, caplog: pytest.LogCaptureFixture) -> None:
@@ -270,11 +289,11 @@ class TestShutdownDrainReturnsTheSuccessorsLane:
         self, git_repo: Path, s_state: SState,
     ) -> None:
         scene = _scene(git_repo)
-        s_entered = asyncio.Event()
+        s_first = _SFirstVerify(s_state)
         async with _s_verifying_in_the_spec_lane(
-            scene, s_script=_s_first_verify(s_state, s_entered), s_entered=s_entered,
+            scene, s_script=s_first.script(), s_entered=s_first.entered,
         ) as round_:
-            await _settle_s(round_, s_state)
+            await s_first.settle(round_.lane)
 
         assert scene.assigned_lanes() == [], (
             'the shutdown drain must release the _spec- lane S verified in'
@@ -293,12 +312,12 @@ class TestCascadeReturnsTheSuccessorsLane:
         self, git_repo: Path, caplog: pytest.LogCaptureFixture, s_state: SState,
     ) -> None:
         scene = _scene(git_repo)
-        s_entered = asyncio.Event()
+        s_first = _SFirstVerify(s_state)
         async with _s_verifying_in_the_spec_lane(
-            scene, s_script=_s_first_verify(s_state, s_entered), s_entered=s_entered,
+            scene, s_script=s_first.script(), s_entered=s_first.entered,
             head_verdict=_red_with_h,
         ) as round_:
-            await _settle_s(round_, s_state)
+            await s_first.settle(round_.lane)
             round_.release_head.set()
 
             assert (await round_.outcome('H')).status != 'done'
@@ -316,11 +335,11 @@ class TestGateReanchorReturnsTheSuccessorsLane:
         self, git_repo: Path, caplog: pytest.LogCaptureFixture, s_state: SState,
     ) -> None:
         scene = _scene(git_repo)
-        s_entered = asyncio.Event()
+        s_first = _SFirstVerify(s_state)
         async with _s_verifying_in_the_spec_lane(
-            scene, s_script=_s_first_verify(s_state, s_entered), s_entered=s_entered,
+            scene, s_script=s_first.script(), s_entered=s_first.entered,
         ) as round_:
-            await _settle_s(round_, s_state)
+            await s_first.settle(round_.lane)
             await _land_foreign_commit(git_repo)
             round_.release_head.set()
 
