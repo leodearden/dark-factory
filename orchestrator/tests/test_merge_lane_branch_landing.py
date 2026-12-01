@@ -4,28 +4,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from _review_parent_landing_scene import (
-    PARENT_BRANCH,
-    ReviewParentScene,
-    build_review_parent_scene,
-)
+from _review_parent_landing_scene import PARENT_BRANCH, ReviewParentScene
+from _review_parent_landing_scene import scene as scene
+from _workflow_helpers import _make_git_ops
 
-from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, GitQueryFailed
+from orchestrator.git_ops import GitQueryFailed
 from orchestrator.merge_lane.branch_landing import branch_landing_membership
-
-
-def _git_ops(root: Path) -> GitOps:
-    config = GitConfig(
-        main_branch='main', branch_prefix='task/', remote='origin',
-        worktree_dir='.worktrees', push_after_advance=False,
-    )
-    return GitOps(config, root)
-
-
-@pytest.fixture
-def scene(tmp_path: Path) -> ReviewParentScene:
-    return build_review_parent_scene(tmp_path / 'repo')
 
 
 @pytest.mark.asyncio
@@ -34,7 +18,7 @@ class TestBranchLandingMembership:
         self, scene: ReviewParentScene,
     ) -> None:
         membership = await branch_landing_membership(
-            _git_ops(scene.root), scene.parent_amend, PARENT_BRANCH,
+            _make_git_ops(scene.root), scene.parent_amend, PARENT_BRANCH,
         )
 
         assert membership.introduced is True
@@ -46,7 +30,7 @@ class TestBranchLandingMembership:
     ) -> None:
         sha = getattr(scene, commit)
 
-        membership = await branch_landing_membership(_git_ops(scene.root), sha, PARENT_BRANCH)
+        membership = await branch_landing_membership(_make_git_ops(scene.root), sha, PARENT_BRANCH)
 
         assert membership.introduced is True
 
@@ -56,25 +40,27 @@ class TestBranchLandingMembership:
     ) -> None:
         sha = getattr(scene, commit)
 
-        membership = await branch_landing_membership(_git_ops(scene.root), sha, PARENT_BRANCH)
+        membership = await branch_landing_membership(_make_git_ops(scene.root), sha, PARENT_BRANCH)
 
         assert membership.introduced is False
         assert membership.landing_merge == scene.parent_landing
 
-    async def test_another_tasks_landed_work_is_not_introduced(
-        self, scene: ReviewParentScene,
+    @pytest.mark.parametrize('commit', ['unrelated_work', 'unrelated_landing'])
+    async def test_another_tasks_later_landing_is_not_introduced(
+        self, scene: ReviewParentScene, commit: str,
     ) -> None:
-        membership = await branch_landing_membership(
-            _git_ops(scene.root), scene.unrelated_work, PARENT_BRANCH,
-        )
+        sha = getattr(scene, commit)
+
+        membership = await branch_landing_membership(_make_git_ops(scene.root), sha, PARENT_BRANCH)
 
         assert membership.introduced is False
+        assert membership.landing_merge == scene.parent_landing
 
     async def test_a_branch_that_never_landed_has_no_landing_merge(
         self, scene: ReviewParentScene,
     ) -> None:
         membership = await branch_landing_membership(
-            _git_ops(scene.root), scene.parent_amend, 'task/9999',
+            _make_git_ops(scene.root), scene.parent_amend, 'task/9999',
         )
 
         assert membership.landing_merge is None
@@ -86,7 +72,7 @@ class TestBranchLandingMembership:
         scene.restore_branch(PARENT_BRANCH, scene.parent_amend)
 
         membership = await branch_landing_membership(
-            _git_ops(scene.root), scene.parent_amend, PARENT_BRANCH,
+            _make_git_ops(scene.root), scene.parent_amend, PARENT_BRANCH,
         )
 
         assert membership.introduced is True
@@ -99,4 +85,4 @@ class TestBranchLandingMembership:
         plain.mkdir()
 
         with pytest.raises(GitQueryFailed):
-            await branch_landing_membership(_git_ops(plain), scene.parent_amend, PARENT_BRANCH)
+            await branch_landing_membership(_make_git_ops(plain), scene.parent_amend, PARENT_BRANCH)

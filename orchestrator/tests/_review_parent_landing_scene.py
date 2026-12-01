@@ -6,6 +6,10 @@ review ``amend: ...`` commit, and lands as ``Merge task/5494 into main``.
 refs are then deleted, as worktree cleanup does, so only the merge markers on
 main remain.
 
+A consumer imports the ``scene`` fixture by redundant alias
+(``from _review_parent_landing_scene import scene as scene``), because pytest
+finds fixtures only in the requesting module's namespace and its conftests.
+
 Deliberately imports no merge-lane module: it is shared support for real-git
 tests, not a test of the lane seam, and stays out of the merge-lane ratchet.
 """
@@ -15,6 +19,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
 from _git_fixtures import seed_repo
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 
@@ -97,3 +102,8 @@ def build_review_parent_scene(root: Path) -> ReviewParentScene:
         main_only=main_only, parent_landing=parent_landing,
         unrelated_work=unrelated_work, unrelated_landing=unrelated_landing,
     )
+
+
+@pytest.fixture
+def scene(tmp_path: Path) -> ReviewParentScene:
+    return build_review_parent_scene(tmp_path / 'repo')

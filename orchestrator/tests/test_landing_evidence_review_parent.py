@@ -9,15 +9,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from _review_parent_landing_scene import (
-    PARENT_BRANCH,
-    ReviewParentScene,
-    build_review_parent_scene,
-)
+from _review_parent_landing_scene import PARENT_BRANCH, ReviewParentScene
+from _review_parent_landing_scene import scene as scene
+from _workflow_helpers import _make_git_ops
 
-from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.landing_evidence import (
+    DifferentialOutcome,
     LandingMethod,
     LandingReason,
     LandingVerdict,
@@ -27,32 +25,24 @@ from orchestrator.merge_lane.landing_evidence import (
 
 _NOTE = 'architect-reported task already on main; evidence: x'
 
-
-def _git_ops(root: Path) -> GitOps:
-    config = GitConfig(
-        main_branch='main', branch_prefix='task/', remote='origin',
-        worktree_dir='.worktrees', push_after_advance=False,
-    )
-    return GitOps(config, root)
+#: True from the scene's first main commit on, so no commit makes it true.
+_ALWAYS_TRUE_CHECK = {'name': 'base-present', 'kind': 'grep', 'pattern': 'base_0001', 'expect': 'present'}
 
 
 async def _report(
     git_ops: GitOps, sha: str, *,
-    review_parent_branch: str | None, declared_files: list[str] | None = None,
+    review_parent_branch: str | None,
+    declared_files: list[str] | None = None,
+    delivered_checks: list[dict] | None = None,
 ) -> LandingVerdict:
     return await validate_reported_landing(
         git_ops, '9973', 'task/9973',
         reported_sha=sha,
         declared_files=declared_files or [],
-        delivered_checks=[],
+        delivered_checks=delivered_checks or [],
         delivered_checks_enabled=True,
         review_parent_branch=review_parent_branch,
     )
-
-
-@pytest.fixture
-def scene(tmp_path: Path) -> ReviewParentScene:
-    return build_review_parent_scene(tmp_path / 'repo')
 
 
 @pytest.mark.asyncio
@@ -61,7 +51,7 @@ class TestReviewParentAttribution:
         self, scene: ReviewParentScene,
     ) -> None:
         verdict = await _report(
-            _git_ops(scene.root), scene.parent_amend, review_parent_branch=PARENT_BRANCH,
+            _make_git_ops(scene.root), scene.parent_amend, review_parent_branch=PARENT_BRANCH,
         )
 
         assert verdict.accepted is True
@@ -76,12 +66,26 @@ class TestReviewParentAttribution:
         assert PARENT_BRANCH in note
         assert scene.parent_landing[:12] in note
 
+    async def test_unconfirmed_delivered_checks_still_reach_the_parents_landing(
+        self, scene: ReviewParentScene,
+    ) -> None:
+        verdict = await _report(
+            _make_git_ops(scene.root), scene.parent_amend,
+            review_parent_branch=PARENT_BRANCH, delivered_checks=[_ALWAYS_TRUE_CHECK],
+        )
+
+        assert verdict.accepted is True
+        assert verdict.evidence_sha == scene.parent_amend
+        assert verdict.probe['attribution_basis'] == 'review_parent_landing'
+        assert verdict.probe['delivered_checks_outcome'] == DifferentialOutcome.no_signal
+        assert verdict.rescued_by_delivered_checks is False
+
     @pytest.mark.parametrize('commit', ['unrelated_work', 'main_only'])
     async def test_a_commit_the_parent_landing_did_not_bring_in_is_refused_as_before(
         self, scene: ReviewParentScene, commit: str,
     ) -> None:
         verdict = await _report(
-            _git_ops(scene.root), getattr(scene, commit), review_parent_branch=PARENT_BRANCH,
+            _make_git_ops(scene.root), getattr(scene, commit), review_parent_branch=PARENT_BRANCH,
         )
 
         assert verdict.accepted is False
@@ -92,7 +96,7 @@ class TestReviewParentAttribution:
     async def test_a_task_no_review_spawned_keeps_todays_refusal(
         self, scene: ReviewParentScene,
     ) -> None:
-        verdict = await _report(_git_ops(scene.root), scene.parent_amend, review_parent_branch=None)
+        verdict = await _report(_make_git_ops(scene.root), scene.parent_amend, review_parent_branch=None)
 
         assert verdict.reason == LandingReason.no_attribution
         assert verdict.probe['attribution_basis'] == 'nothing_declared'
@@ -102,7 +106,7 @@ class TestReviewParentAttribution:
         self, scene: ReviewParentScene,
     ) -> None:
         verdict = await _report(
-            _git_ops(scene.root), scene.parent_amend,
+            _make_git_ops(scene.root), scene.parent_amend,
             review_parent_branch=None, declared_files=['pkg/review.py'],
         )
 
@@ -114,7 +118,7 @@ class TestReviewParentAttribution:
         self, scene: ReviewParentScene,
     ) -> None:
         verdict = await _report(
-            _git_ops(scene.root), scene.parent_amend,
+            _make_git_ops(scene.root), scene.parent_amend,
             review_parent_branch=PARENT_BRANCH, declared_files=['unrelated/x.py'],
         )
 
@@ -127,7 +131,7 @@ class TestReviewParentAttribution:
         scene.revert_on_main(scene.parent_amend)
 
         verdict = await _report(
-            _git_ops(scene.root), scene.parent_amend, review_parent_branch=PARENT_BRANCH,
+            _make_git_ops(scene.root), scene.parent_amend, review_parent_branch=PARENT_BRANCH,
         )
 
         assert verdict.reason == LandingReason.effect_absent
@@ -139,7 +143,7 @@ class TestReviewParentAttribution:
         plain.mkdir()
 
         verdict = await _report(
-            _git_ops(plain), scene.parent_amend, review_parent_branch=PARENT_BRANCH,
+            _make_git_ops(plain), scene.parent_amend, review_parent_branch=PARENT_BRANCH,
         )
 
         assert verdict.reason == LandingReason.git_error
