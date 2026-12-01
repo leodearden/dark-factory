@@ -6117,26 +6117,22 @@ class MemoryService:
         """Execute a queued Mem0 add operation."""
         envelope = value.envelope
         causation_id = envelope.causation_id
-        write_op_id = envelope.write_op_id
         scope = Scope(
             project_id=envelope.project_id,
             agent_id=envelope.agent_id,
             session_id=envelope.session_id,
         )
         metadata = dict(value.metadata)
-        # Resolved once, outside the try, so every attempt journals against a
-        # stable id when the value carries no write_op_id.
-        journal_write_op_id = write_op_id or str(uuid_mod.uuid4())
 
-        result = None
-        error_msg = None
-        # Set only once the backend await returns, never inferred from a None
-        # error_msg: a BaseException the handler below does not name must not
-        # journal as a success either.
-        succeeded = False
-        try:
+        async with self._journaled_op(
+            'add_memory',
+            {'content': value.content[:200], 'category': metadata.get('category', '')},
+            source='durable_queue', project_id=envelope.project_id,
+            agent_id=envelope.agent_id, session_id=envelope.session_id,
+            causation_id=causation_id, write_op_id=envelope.write_op_id,
+        ) as op:
             result = await self._journaled_backend_call(
-                write_op_id=write_op_id,
+                write_op_id=op.write_op_id,
                 causation_id=causation_id,
                 backend='mem0',
                 operation='add',
@@ -6146,35 +6142,8 @@ class MemoryService:
                 ),
                 on_landed=release_attempt_budget,
             )
-            succeeded = True
-            return result
-        except (Exception, asyncio.CancelledError) as e:
-            error_msg = f'{type(e).__name__}: {e}'
-            raise
-        finally:
-            # Log Layer 1 for the queued write on BOTH paths (task 3582). This
-            # used to run only after a successful await, so a mem0_add that
-            # dead-lettered never produced a write_ops row at all — leaving the
-            # queue's terminal write-back nothing well-formed to land on, and
-            # the failure invisible to the journal. The `finally` mirrors
-            # add_episode's, and log_write_op is an upsert, so the retries of a
-            # single item converge on one row whose last attempt wins.
-            await self._write_journal.log_write_op(
-                write_op_id=journal_write_op_id,
-                causation_id=causation_id,
-                source='durable_queue',
-                operation='add_memory',
-                project_id=envelope.project_id,
-                agent_id=envelope.agent_id,
-                session_id=envelope.session_id,
-                params={
-                    'content': value.content[:200],
-                    'category': metadata.get('category', ''),
-                },
-                result_summary=str(result)[:500] if result else None,
-                success=succeeded,
-                error=error_msg,
-            )
+            op.result_summary = str(result)[:500] if result else None
+        return result
 
     async def _record_classification_fallback(
         self, fallback: ClassificationFallback | None, project_id: str
@@ -6191,7 +6160,6 @@ class MemoryService:
         causation_id = value.envelope.causation_id
         temporal_context = value.temporal_context
         unverified_claim = value.unverified_claim
-        write_op_id = str(uuid_mod.uuid4())
         scope = Scope(
             project_id=value.envelope.project_id,
             agent_id=value.envelope.agent_id,
@@ -6217,37 +6185,30 @@ class MemoryService:
         if unverified_claim:
             metadata['unverified_claim'] = True
 
-        result = await self._journaled_backend_call(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend='mem0',
-            operation='add',
-            payload={'content': fact_text[:200]},
-            coro=self.mem0.add(content=fact_text, scope=scope, metadata=metadata),
-            on_landed=release_attempt_budget,
-        )
-        # Only once the write has landed: a failed write is retried through this
-        # whole executor, and a retry must not count the same fact again.
-        await self._record_classification_fallback(classification.fallback, scope.project_id)
-
-        # Log Layer 1 for the derived write
-        await self._write_journal.log_write_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            source='dual_write',
-            provenance='derived',
-            operation='add_memory',
-            project_id=scope.project_id,
-            agent_id=scope.agent_id,
-            session_id=scope.session_id,
-            params={
+        async with self._journaled_op(
+            'add_memory',
+            {
                 'content': fact_text[:200],
                 'category': classification.primary.value,
                 **journal_params(classification.fallback),
             },
-            result_summary=str(result)[:500] if result else None,
-            success=True,
-        )
+            source='dual_write', provenance='derived', project_id=scope.project_id,
+            agent_id=scope.agent_id, session_id=scope.session_id,
+            causation_id=causation_id, write_op_id=value.envelope.write_op_id,
+        ) as op:
+            result = await self._journaled_backend_call(
+                write_op_id=op.write_op_id,
+                causation_id=causation_id,
+                backend='mem0',
+                operation='add',
+                payload={'content': fact_text[:200]},
+                coro=self.mem0.add(content=fact_text, scope=scope, metadata=metadata),
+                on_landed=release_attempt_budget,
+            )
+            # Only once the write has landed: a failed write is retried through this
+            # whole executor, and a retry must not count the same fact again.
+            await self._record_classification_fallback(classification.fallback, scope.project_id)
+            op.result_summary = str(result)[:500] if result else None
 
         logger.debug(f'Durable dual-wrote fact to Mem0: {fact_text[:80]}')
         return result
@@ -6332,8 +6293,8 @@ class MemoryService:
             # facts ARE the artefacts the incident produced.
             batch = [
                 (
-                    QueuedMem0Fact(
-                        envelope=fact_envelope,
+                    QueuedMem0Fact.extracted(
+                        fact_envelope,
                         fact_text=getattr(edge, 'fact', None) or str(edge),
                         temporal_context=value.temporal_context,
                         unverified_claim=value.unverified_claim,

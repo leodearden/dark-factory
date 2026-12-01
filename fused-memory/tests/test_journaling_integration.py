@@ -164,9 +164,9 @@ async def test_dual_write_callback_enqueues_with_causation(service, write_journa
     await service._dual_write_callback(value, result)
 
     service.durable_queue.enqueue_batch.assert_called_once()
-    facts = [fact for fact, _callback in enqueued(service.durable_queue.enqueue_batch)]
-    assert len(facts) == 2
-    assert all(isinstance(fact, QueuedMem0Fact) for fact in facts)
+    batch = enqueued(service.durable_queue.enqueue_batch)
+    facts = [fact for fact, _callback in batch if isinstance(fact, QueuedMem0Fact)]
+    assert len(facts) == len(batch) == 2
     assert all(fact.envelope.causation_id == cid for fact in facts)
     assert [fact.fact_text for fact in facts] == [
         'Always use type hints in Python', 'Prefer immutable data',
