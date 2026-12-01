@@ -17,6 +17,8 @@ reads as postconditions only.
 
 from __future__ import annotations
 
+import json
+import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -39,7 +41,12 @@ from shared.cli_invoke import AgentResult
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, TaskArtifacts
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.mcp.plan_tools import _add_plan_step, _confirm_plan, _create_plan
+from orchestrator.mcp.plan_tools import (
+    _add_plan_step,
+    _confirm_plan,
+    _create_plan,
+    _record_descoped_step,
+)
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -47,6 +54,8 @@ TASK_ID = '4037'
 TITLE = 'Greet the caller'
 PLAN_FILE = 'greeter/greet.py'
 UNRELATED_FILE = 'elsewhere/notes.txt'
+
+_REPLAYS = Path(__file__).parent / 'fixtures' / 'amendment_delivery' / 'replays.json'
 
 _SEED = RepoSeed(
     files=(
@@ -82,6 +91,30 @@ def confirm() -> Action:
     return lambda scene: _ok(_confirm_plan(scene.artifacts))
 
 
+def wipe_to(*step_ids: str, files: Sequence[str] = (PLAN_FILE,)) -> Action:
+    """``create_plan`` over the existing plan, then each of *step_ids* as a fresh pending impl step."""
+    actions = [create_plan(files), *(add_step(step_id, 'impl') for step_id in step_ids)]
+
+    def act(scene: AmendmentScene) -> None:
+        for action in actions:
+            action(scene)
+    return act
+
+
+def record_drop(
+    step_id: str, commit: str, disposition: str, authority: str, note: str,
+) -> Action:
+    """The descope record, written by the plan tool a revalidating architect calls."""
+    return lambda scene: _ok(
+        _record_descoped_step(scene.artifacts, step_id, commit, disposition, authority, note),
+    )
+
+
+def replay(name: str) -> dict:
+    """A recorded incident shape from ``fixtures/amendment_delivery/replays.json``."""
+    return json.loads(_REPLAYS.read_text())[name]
+
+
 def commit(files: Mapping[str, str], message: str) -> Action:
     """A real commit on the task branch writing *files*."""
     return lambda scene: scene.commit(files, message)
@@ -92,6 +125,15 @@ def mark(step_id: str, sha: str | None = None) -> Action:
     def act(scene: AmendmentScene) -> None:
         assert scene.artifacts.mark_step_committed(step_id, sha or scene.head())
     return act
+
+
+@dataclass(frozen=True)
+class Step:
+    """A plan step to seed: done at *commit* when one is given, else pending."""
+
+    id: str
+    type: str
+    commit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -152,8 +194,31 @@ class AmendmentScene:
         git(self.worktree, 'commit', '-q', '-m', message)
         return self.head()
 
+    def resolves(self, sha: str) -> bool:
+        """Whether *sha* names a commit object in the repo."""
+        probe = subprocess.run(
+            ['git', 'cat-file', '-e', f'{sha}^{{commit}}'], cwd=self.repo, capture_output=True,
+        )
+        return probe.returncode == 0
+
+    def recreate_branch_from_main(self) -> None:
+        """The requeue shape: the task branch reset to main, nothing ahead of it."""
+        git(self.worktree, 'reset', '-q', '--hard', 'main')
+
     def plan(self) -> dict:
         return self.artifacts.read_plan()
+
+    async def seed_plan(
+        self, description: str, steps: Sequence[Step], files: Sequence[str] = (PLAN_FILE,),
+    ) -> None:
+        """An authored, confirmed, stamped plan, written by a real authoring dispatch at *description*."""
+        authoring = await self.dispatch(description, architect=[
+            create_plan(files),
+            *(add_step(step.id, step.type) for step in steps),
+            *(mark(step.id, step.commit) for step in steps if step.commit is not None),
+            confirm(),
+        ])
+        assert authoring.outcome is WorkflowOutcome.PLANNED, authoring.outcome
 
     def strip_fingerprint(self) -> None:
         """The post-migration plan: every key it has, less ``_task_text_fp``."""
@@ -178,16 +243,25 @@ class AmendmentScene:
     def count(self, event_type: EventType, **data: object) -> int:
         return len(self.events(event_type, **data))
 
+    def no_plan_failures(self) -> int:
+        return self.metadata()['retry_ledger']['consecutive_no_plan_failures']
+
     async def dispatch(
         self,
         description: str,
         details: str | None = None,
         architect: Sequence[Action] = (),
+        remedy: Sequence[Action] | None = None,
     ) -> Dispatch:
-        """One PLAN phase of a fresh dispatch at this task text; the architect runs *architect*."""
+        """One PLAN phase of a fresh dispatch at this task text.
+
+        The architect runs *architect*; a second invocation, the done-step
+        integrity remedy pass, runs *remedy*.
+        """
         workflow = self._workflow(description, details)
+        passes = [architect] if remedy is None else [architect, remedy]
         prompts: list[str] = []
-        with self._agent(prompts, architect):
+        with self._agent(prompts, passes):
             outcome = await workflow._plan()
         return Dispatch(outcome=outcome, prompts=prompts)
 
@@ -207,7 +281,7 @@ class AmendmentScene:
         implementer's turn.
         """
         workflow = self._workflow(description, details)
-        with self._agent([], ()):
+        with self._agent([], []):
             planned = await workflow._plan()
         assert planned is WorkflowOutcome.PLANNED, planned
 
@@ -217,18 +291,25 @@ class AmendmentScene:
                 workflow.task.update(self._text)
 
         prompts: list[str] = []
-        with self._agent(prompts, [*implementer, lambda _scene: amend()]):
+        with self._agent(prompts, [[*implementer, lambda _scene: amend()]]):
             outcome = await workflow._execute_iterations()
         return Execution(outcome=outcome, session_id=workflow.session_id, prompts=prompts)
 
     @contextmanager
-    def _agent(self, prompts: list[str], actions: Sequence[Action]) -> Iterator[None]:
-        """Stand in for the agent subprocess: record the prompt, run *actions*, succeed.
+    def _agent(
+        self, prompts: list[str], passes: Sequence[Sequence[Action]],
+    ) -> Iterator[None]:
+        """Stand in for the agent subprocess: record the prompt, run the next pass, succeed.
 
-        A second invocation in one phase fails the row, since no row scripts one.
+        Invocation n runs ``passes[n]``; an invocation no pass was scripted
+        for fails the row.
         """
         async def stand_in_agent(**kwargs: Any) -> AgentResult:
-            assert not prompts, 'the stand-in agent was invoked a second time'
+            assert len(prompts) < len(passes), (
+                f'the stand-in agent was invoked {len(prompts) + 1} times; '
+                f'{len(passes)} pass(es) were scripted'
+            )
+            actions = passes[len(prompts)]
             prompts.append(kwargs['prompt'])
             for action in actions:
                 action(self)
