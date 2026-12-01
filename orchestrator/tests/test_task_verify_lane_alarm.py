@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from escalation.models import Escalation
+from escalation.models import (
+    BORN_AT_L2_SEVERITIES,
+    HARNESS_SENTINEL_ROLE_PREFIXES,
+    Escalation,
+)
 from escalation.queue import EscalationQueue
 
 from orchestrator.task_verify_lane_alarm import (
@@ -35,6 +39,7 @@ def _lane_result(lane: str = '', kept: bool = False, note: str = '') -> VerifyRe
 
 _DEGRADED = _lane_result('', False, 'no_free_lane')
 _KEPT = _lane_result('_task-verify-0', True, '')
+_LANES_OFF = _lane_result('', False, '')
 
 
 def pending(queue: EscalationQueue, host: str) -> list[Escalation]:
@@ -224,3 +229,109 @@ class TestDegradedLaneL1:
             record.name == _ALARM_LOGGER and record.levelno == logging.WARNING
             for record in caplog.records
         )
+
+
+async def _degraded_times(alarm: DegradedLaneAlarm, n: int, host: str = 'laptop') -> None:
+    for _ in range(n):
+        await alarm.observe(host, _DEGRADED)
+
+
+@pytest.mark.asyncio
+class TestDegradedLaneL2:
+    async def test_the_tenth_degraded_result_files_an_l2_that_supersedes_the_l1(
+        self, tmp_path: Path,
+    ) -> None:
+        alarm, queue = _bound(tmp_path)
+        await _degraded_times(alarm, 2)
+        [l1] = pending(queue, 'laptop')
+
+        await _degraded_times(alarm, 8)
+
+        [l2] = pending(queue, 'laptop')
+        assert l2.level == 2
+        assert l2.severity in BORN_AT_L2_SEVERITIES
+        assert l2.agent_role.startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
+        assert l2.task_id == degraded_lane_sentinel('laptop')
+        superseded = queue.get(l1.id)
+        assert superseded is not None
+        assert superseded.status == 'resolved'
+        assert superseded.resolution is not None
+        assert l2.id in superseded.resolution
+
+    async def test_an_l2_closed_while_still_degraded_returns_at_l2(self, tmp_path: Path) -> None:
+        alarm, queue = _bound(tmp_path)
+        await _degraded_times(alarm, 10)
+        [l2] = pending(queue, 'laptop')
+        queue.resolve(l2.id, 'closed by hand', resolution_class='benign')
+
+        await alarm.observe('laptop', _DEGRADED)
+        assert pending(queue, 'laptop') == []
+
+        await alarm.observe('laptop', _DEGRADED)
+        [returned] = pending(queue, 'laptop')
+        assert returned.id != l2.id
+        assert returned.level == 2
+
+    async def test_a_lanes_off_result_resolves_the_l2_and_resets_the_streak(
+        self, tmp_path: Path,
+    ) -> None:
+        alarm, queue = _bound(tmp_path)
+        await _degraded_times(alarm, 10)
+        assert len(pending(queue, 'laptop')) == 1
+
+        await alarm.observe('laptop', _LANES_OFF)
+        assert pending(queue, 'laptop') == []
+
+        await alarm.observe('laptop', _DEGRADED)
+        assert pending(queue, 'laptop') == []
+
+
+@pytest.mark.asyncio
+class TestAcrossARestart:
+    async def test_the_first_healthy_result_after_a_restart_clears_an_alarm_left_open(
+        self, tmp_path: Path,
+    ) -> None:
+        queue = _RecordingQueue(tmp_path / 'esc')
+        before_restart = DegradedLaneAlarm()
+        before_restart.bind_queue(queue)
+        await _degraded_times(before_restart, 2)
+        assert len(pending(queue, 'laptop')) == 1
+
+        after_restart = DegradedLaneAlarm()
+        after_restart.bind_queue(queue)
+        await after_restart.observe('laptop', _KEPT)
+        assert pending(queue, 'laptop') == []
+
+        touches = len(queue.touches)
+        await after_restart.observe('laptop', _KEPT)
+        assert len(queue.touches) == touches
+
+    async def test_a_healthy_result_while_unbound_does_not_use_up_the_restart_check(
+        self, tmp_path: Path,
+    ) -> None:
+        queue = EscalationQueue(tmp_path / 'esc')
+        before_restart = DegradedLaneAlarm()
+        before_restart.bind_queue(queue)
+        await _degraded_times(before_restart, 2)
+        [left_open] = pending(queue, 'laptop')
+
+        after_restart = DegradedLaneAlarm()
+        await after_restart.observe('laptop', _KEPT)
+        after_restart.bind_queue(queue)
+        await after_restart.observe('laptop', _KEPT)
+
+        assert pending(queue, 'laptop') == []
+        resolved = queue.get(left_open.id)
+        assert resolved is not None
+        assert resolved.status == 'resolved'
+
+    async def test_an_unbound_alarm_keeps_counting_toward_the_l2(self, tmp_path: Path) -> None:
+        alarm = DegradedLaneAlarm()
+        await _degraded_times(alarm, 11)
+        queue = EscalationQueue(tmp_path / 'esc')
+        alarm.bind_queue(queue)
+
+        await alarm.observe('laptop', _DEGRADED)
+
+        [record] = pending(queue, 'laptop')
+        assert record.level == 2
