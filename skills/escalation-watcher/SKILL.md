@@ -2844,17 +2844,23 @@ is cannot tell them apart, because in the second cause that belief is the thing 
 the argv of the CLI that launched your Bash shell instead:
 
 ```bash
-ps -ww -o args= -p "$PPID" | grep -o -E -- '--(print|strict-mcp-config|resume)( |$)'; echo "rc=$?"
+ps -o comm= -p "$PPID"; ps -ww -o args= -p "$PPID" | grep -o -E -- '--(print|strict-mcp-config|resume)( |$)'; echo "rc=$?"
 ```
 
-- **Nothing printed, `rc=1`: interactive (cause 1, a leak).** The capped headers reached an
-  interactive connection. The supervised rotation attaches under `--strict-mcp-config`, so suspect a
+The first line names the process the check inspected. After that, `--print` alone decides the
+reading; `--strict-mcp-config` and `--resume` are context.
+
+- **First line is not `claude`: inconclusive.** `$PPID` is not the CLI (a sandbox wrapper, or a
+  launcher that did not exec), so an empty match proves nothing. Walk up with
+  `ps -o ppid=,comm= -p <pid>` to the nearest `claude` ancestor and rerun the match on its pid.
+- **`claude`, no `--print`: interactive (cause 1, a leak).** `--resume` without `--print` is an
+  interactive `claude --resume`, still cause 1. The capped headers reached an interactive
+  connection. The supervised rotation attaches under `--strict-mcp-config`, so suspect a
   hand-injected `--mcp-config` (e.g. a `CLAUDE_SPAWN_CLAUDE_ARGS` passthrough) or a config generator
   writing capped headers into `.mcp.json`.
-- **`--print` printed (with `--strict-mcp-config` beside it): headless — you are a supervised
-  `escalation-watcher-auto` rotation that lost its charter (cause 2, not a leak).** `level_forbidden`
-  is the server correctly enforcing this rotation's `0,1` ceiling. `--resume` beside them means a
-  resumed rotation. Before task 3983 a cap-retry `--resume` dropped `--system-prompt-file`, so a
+- **`claude` with `--print`: headless — you are a supervised `escalation-watcher-auto` rotation
+  that lost its charter (cause 2, not a leak).** `level_forbidden` is the server correctly enforcing
+  this rotation's `0,1` ceiling. `--resume` beside it means a resumed rotation. Before task 3983 a cap-retry `--resume` dropped `--system-prompt-file`, so a
   resumed rotation ran under the stock Claude Code prompt; a 2026-08-08 rotation read this note and
   certified the wrong diagnosis. Since task 4837 a capped rotation retries fresh
   (`resume_on_cap_hit=False` in the watcher invoke in `orchestrator/src/orchestrator/harness.py`),
