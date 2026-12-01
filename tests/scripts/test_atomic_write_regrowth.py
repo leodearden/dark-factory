@@ -176,6 +176,12 @@ _ALLOWED_RENAMERS = {
         'quarantine specimen (task 10991). There is no content to write, and a '
         'rename changes no ref, HEAD, index or working tree, which is why it '
         'is used instead of an abort.',
+    ('orchestrator/src/orchestrator/pytest_temp_root.py', '_claim_if_stale'):
+        'MOVES an existing stale pytest temp-root DIRECTORY to a unique '
+        '.reaping-<uuid> sibling as an atomic CLAIM so exactly one concurrent '
+        'leg removes it (task 12088). No content to write; the rename is the '
+        'operation. Same class as EventQueue.replay_dead_letters / '
+        'GitOps._rename_unregistered.',
     ('escalation/src/escalation/sweep.py', '_atomic_move'):
         'Out of task 3223 enumerated scope; moves an existing file, does not write.',
     ('orchestrator/src/orchestrator/digest.py', 'write_digest_entry'):
