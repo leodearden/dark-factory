@@ -739,3 +739,54 @@ class TestReconcileStats:
         assert {r['edge_uuid'] for r in stats_b.dependency_direction_findings} == set(
             facts_b
         )
+
+
+class TestAbsentTaskBackend:
+    """INV-11: a service built without a task backend says so once, never silently."""
+
+    @staticmethod
+    def _untasked(mock_config, build_memory_service) -> MemoryService:
+        svc = build_memory_service(
+            mock_config,
+            graphiti=MagicMock(),
+            taskmaster=None,
+            known_projects={GROUP: '/srv/dark-factory'},
+        )
+        install_identity_mocks(svc.graphiti)
+        svc.graphiti.update_edge = AsyncMock(return_value={})
+        return svc
+
+    @staticmethod
+    def _skip_records(caplog) -> list[logging.LogRecord]:
+        return [
+            r for r in caplog.records
+            if 'dependency_direction_check_skipped' in r.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_dependency_facts_without_a_task_backend_are_logged_once(
+        self, mock_config, caplog, build_memory_service,
+    ):
+        svc = self._untasked(mock_config, build_memory_service)
+        caplog.set_level(logging.INFO, logger=_MS_LOGGER)
+
+        first = await _reconcile(svc, BAD_FACTS)
+        second = await _reconcile(svc, BAD_FACTS)
+
+        assert first.dependency_direction_findings == []
+        assert second.dependency_direction_findings == []
+        (record,) = self._skip_records(caplog)
+        assert 'no task backend wired' in record.getMessage()
+        _update_edge(svc).assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_episode_without_dependency_facts_logs_nothing(
+        self, mock_config, caplog, build_memory_service,
+    ):
+        svc = self._untasked(mock_config, build_memory_service)
+        caplog.set_level(logging.INFO, logger=_MS_LOGGER)
+
+        stats = await _reconcile(svc, {'e1': 'Task 3727 and task 3619 were both filed today'})
+
+        assert stats.dependency_direction_findings == []
+        assert self._skip_records(caplog) == []
