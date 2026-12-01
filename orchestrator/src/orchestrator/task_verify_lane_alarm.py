@@ -1,0 +1,172 @@
+"""Escalate a remote host whose task-verify lane keeps running without its kept build directory.
+
+PRD ``plans/task-verify-lanes-prd.md`` §5 C9.  Per host, consecutive degraded
+remote results form a streak; at its thresholds the alarm files under the
+host's sentinel, and a healthy result clears it.  The alarm only escalates:
+a degraded lane still returns correct verdicts, so nothing here benches a
+host or changes a verdict.  The escalation queue is bound late, and an
+unbound alarm only counts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation
+
+if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+
+    from orchestrator.verify import VerifyResult
+
+logger = logging.getLogger(__name__)
+
+DEGRADED_LANE_SENTINEL_PREFIX = '__task_verify_lane_degraded__'
+L1_STREAK = 2
+L2_STREAK = 10
+REFILE_EVERY = 2
+_ROLE = 'orchestrator-verify-host-monitor'
+
+
+def degraded_lane_sentinel(host: str) -> str:
+    """The task id every degraded-lane record for *host* is filed under."""
+    return f'{DEGRADED_LANE_SENTINEL_PREFIX}{host}'
+
+
+def lane_degraded(result: VerifyResult) -> bool:
+    """Lane-configured, yet nothing was kept: a throwaway fallback, a dropped or
+    recreated build directory, or the first run in a new lane."""
+    return bool(result.host_lane or result.host_lane_note) and not result.host_lane_kept
+
+
+@dataclass(frozen=True)
+class _Streak:
+    """One host's consecutive degraded results, with the most recent lane notes."""
+
+    count: int = 0
+    notes: tuple[str, ...] = ()
+
+    def extended(self, result: VerifyResult) -> _Streak:
+        note = f'lane={result.host_lane or "throwaway"} note={result.host_lane_note or "none"}'
+        return _Streak(self.count + 1, (*self.notes, note)[-L2_STREAK:])
+
+    def check_due(self) -> bool:
+        return self.count >= L1_STREAK and (self.count - L1_STREAK) % REFILE_EVERY == 0
+
+
+_Section = Callable[['EscalationQueue'], None]
+
+
+class DegradedLaneAlarm:
+    """Per-host degraded-lane streaks, and the escalations they file and clear."""
+
+    def __init__(self) -> None:
+        self._streaks: dict[str, _Streak] = {}
+        self._checked: set[str] = set()
+        self._lock = asyncio.Lock()
+        self._queue: EscalationQueue | None = None
+
+    def bind_queue(self, queue: EscalationQueue) -> None:
+        self._queue = queue
+
+    async def observe(self, host: str, result: VerifyResult) -> None:
+        """Count *result* toward *host*'s streak, and file or clear its alarm when a check is due.
+
+        Never raises: a queue failure is logged, so a verdict is never affected.
+        """
+        if lane_degraded(result):
+            streak = self._streaks.get(host, _Streak()).extended(result)
+            self._streaks[host] = streak
+            if streak.check_due():
+                await self._run(host, functools.partial(_file_unless_pending, host=host, streak=streak))
+            return
+        ended = self._streaks.pop(host, _Streak())
+        if ended.count < L1_STREAK and host in self._checked:
+            return
+        if await self._run(host, functools.partial(_resolve_pending, host=host)):
+            self._checked.add(host)
+
+    async def _run(self, host: str, section: _Section) -> bool:
+        """Run *section* against the bound queue off the event loop, in arrival order;
+        whether it ran to completion."""
+        queue = self._queue
+        if queue is None:
+            return False
+        try:
+            async with self._lock:
+                await asyncio.to_thread(section, queue)
+        except Exception:
+            logger.warning(
+                'Degraded-lane alarm for %s (%s) could not reach the escalation queue',
+                host, degraded_lane_sentinel(host), exc_info=True,
+            )
+            return False
+        return True
+
+
+def _file_unless_pending(queue: EscalationQueue, *, host: str, streak: _Streak) -> None:
+    sentinel = degraded_lane_sentinel(host)
+    if queue.get_by_task(sentinel, status='pending'):
+        return
+    queue.submit(Escalation(
+        id=queue.make_id(sentinel),
+        task_id=sentinel,
+        agent_role=_ROLE,
+        severity='blocking',
+        level=1,
+        category=EscalationCategory.INFRA_ISSUE,
+        summary=_summary(host, streak),
+        detail=_detail(host, streak),
+        suggested_action=_suggested_action(host),
+    ))
+
+
+def _resolve_pending(queue: EscalationQueue, *, host: str) -> None:
+    for record in queue.get_by_task(degraded_lane_sentinel(host), status='pending'):
+        queue.resolve(
+            record.id,
+            f'A remote task verify on {host!r} kept its build directory again, or lanes '
+            'are off there; the degraded-lane alarm has cleared.',
+            resolved_by=_ROLE, resolution_class='benign',
+        )
+
+
+def _summary(host: str, streak: _Streak) -> str:
+    return (
+        f'Task-verify lane on {host!r} degraded for {streak.count} consecutive remote verifies'
+    )
+
+
+def _detail(host: str, streak: _Streak) -> str:
+    notes = '\n'.join(f'  - {note}' for note in streak.notes)
+    return (
+        f'Host: {host}\n'
+        f'Consecutive degraded remote verifies: {streak.count}\n'
+        f'Most recent lane results, oldest first:\n{notes}\n'
+        '\n'
+        f'Task verifies on {host!r} are not keeping their build directory between runs, '
+        'so each one pays a cold build.  Verdicts are still correct: a degraded verify '
+        'runs from a throwaway worktree or a fresh lane.\n'
+        '\n'
+        f'This alarm clears on its own at the next remote verify on {host!r} that keeps '
+        'its build directory, or reports no lane because lanes are off.  Closed while the '
+        f'lane is still degraded, it is filed again within {REFILE_EVERY} further degraded '
+        'results.\n'
+        '\n'
+        f"Inspect the lanes on {host!r}: orchestrator verify-lanes status --config <host yaml>\n"
+        f"Clear their kept state:      orchestrator verify-lanes reset --config <host yaml>"
+    )
+
+
+def _suggested_action(host: str) -> str:
+    return (
+        f'On {host!r}, run `orchestrator verify-lanes status --config <host yaml>` and fix '
+        'what it shows (lane root marker, disk space, a lane held by a live process); '
+        '`orchestrator verify-lanes reset --config <host yaml>` clears kept state.'
+    )

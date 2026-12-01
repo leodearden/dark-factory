@@ -15,12 +15,12 @@ from typing import Any
 import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+
 from orchestrator.task_verify_lane_alarm import (
     DegradedLaneAlarm,
     degraded_lane_sentinel,
     lane_degraded,
 )
-
 from orchestrator.verify import VerifyResult
 
 _ALARM_LOGGER = 'orchestrator.task_verify_lane_alarm'
