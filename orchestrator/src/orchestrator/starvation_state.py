@@ -1,18 +1,22 @@
 """The starvation watchdog's restart-durable per-project state.
 
-Four facts survive a process restart, in their own tables of
-``scheduler_eligibility.db`` beside the eligibility anchors:
+Five facts survive a process restart, in their own tables of
+``scheduler_eligibility.db`` beside the eligibility anchors, and every one is
+restored from this store at construction (INV-15 (a)):
 
 - each task's lock-refusal count (a refusal is a scan that refused the task
   its locks while a lower-ranked candidate dispatched);
 - the tasks whose per-task watchdog escalation was filed (announced);
 - the cap cohort: pin-gate firings the auto-pin cap turned away, each with
   the gate that fired, waiting for a watchdog pin slot;
-- what the auto-pin cap L1 last announced about that cohort (the baseline).
+- what the auto-pin cap L1 last announced about that cohort (the baseline);
+- each task's latest watchdog pin (when it was made, and whether it lapsed
+  with the task still pending), which orders the next pin slot.
 
 Losing them at a restart re-accrued the same refusals and re-announced the
 same cohort about a day later; plans/scheduler-dispatch-scoring-and-lock-layer-prd.md
-C4 "Cap L1" records why each one is kept.  A store fault never stops the
+C4 "Cap L1" records why each one is kept, and C4 "Bounds" why a lapsed pin
+lets the watchdog pin its task again.  A store fault never stops the
 scheduler: the in-memory state stays authoritative for the process and the
 fault is logged, as for the eligibility clock.
 """
@@ -25,6 +29,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar
@@ -59,9 +64,16 @@ CREATE TABLE IF NOT EXISTS cap_announcement (
     modules       TEXT NOT NULL,
     subjects      TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS watchdog_pins (
+    project_root  TEXT NOT NULL,
+    task_id       TEXT NOT NULL,
+    pinned_at     TEXT NOT NULL,
+    lapsed        INTEGER NOT NULL,
+    PRIMARY KEY (project_root, task_id)
+);
 """
 
-_PER_TASK_TABLES = ('lock_refusals', 'watchdog_announced', 'cap_waiting')
+_PER_TASK_TABLES = ('lock_refusals', 'watchdog_announced', 'cap_waiting', 'watchdog_pins')
 
 
 @dataclass(frozen=True)
@@ -79,11 +91,20 @@ CapBaseline.EMPTY = CapBaseline(size=0, modules=frozenset(), subjects=frozenset(
 
 
 @dataclass(frozen=True)
+class WatchdogPin:
+    """A task's latest watchdog pin in its current pending stretch, and whether it lapsed with the task still pending."""
+
+    pinned_at: datetime
+    lapsed: bool
+
+
+@dataclass(frozen=True)
 class StoredWatchdogState:
     refusals: Mapping[str, int]
     announced: frozenset[str]
     waiting: Mapping[str, StarvationGate]
     baseline: CapBaseline
+    pins: Mapping[str, WatchdogPin]
 
 
 class StarvationStateStore:
@@ -130,6 +151,9 @@ class StarvationStateStore:
                 'SELECT cohort_size, modules, subjects FROM cap_announcement '
                 'WHERE project_root=?', key,
             ).fetchone()
+            pins = conn.execute(
+                'SELECT task_id, pinned_at, lapsed FROM watchdog_pins WHERE project_root=?', key,
+            ).fetchall()
         finally:
             conn.close()
         return StoredWatchdogState(
@@ -137,6 +161,7 @@ class StarvationStateStore:
             announced=frozenset(tid for (tid,) in announced),
             waiting=_parse_waiting(waiting),
             baseline=CapBaseline.EMPTY if baseline is None else _parse_baseline(baseline),
+            pins=_parse_pins(pins),
         )
 
     def increment_refusals(self, project_root: str, task_ids: Iterable[str]) -> None:
@@ -192,6 +217,16 @@ class StarvationStateStore:
             )],
         )
 
+    def record_pins(self, project_root: str, pins: Mapping[str, WatchdogPin]) -> None:
+        self._write(
+            'INSERT OR REPLACE INTO watchdog_pins (project_root, task_id, pinned_at, lapsed) '
+            'VALUES (?, ?, ?, ?)',
+            [
+                (project_root, tid, pin.pinned_at.astimezone(UTC).isoformat(), int(pin.lapsed))
+                for tid, pin in pins.items()
+            ],
+        )
+
 
 def _parse_waiting(rows: Iterable[tuple[str, str]]) -> dict[str, StarvationGate]:
     waiting: dict[str, StarvationGate] = {}
@@ -204,6 +239,21 @@ def _parse_waiting(rows: Iterable[tuple[str, str]]) -> dict[str, StarvationGate]
                 'from the cap cohort', tid, gate,
             )
     return waiting
+
+
+def _parse_pins(rows: Iterable[tuple[str, str, int]]) -> dict[str, WatchdogPin]:
+    pins: dict[str, WatchdogPin] = {}
+    for tid, pinned_at, lapsed in rows:
+        try:
+            at = datetime.fromisoformat(pinned_at)
+        except (ValueError, TypeError):
+            logger.warning(
+                'starvation state: task %s has an unreadable watchdog pin time %r; '
+                'dropping its pin record', tid, pinned_at,
+            )
+            continue
+        pins[tid] = WatchdogPin(pinned_at=at.astimezone(UTC), lapsed=bool(lapsed))
+    return pins
 
 
 def _parse_baseline(row: tuple[int, str, str]) -> CapBaseline:
@@ -247,6 +297,7 @@ class WatchdogState:
         self._announced: set[str] = set(stored.announced)
         self._waiting: dict[str, StarvationGate] = dict(stored.waiting)
         self._baseline = stored.baseline
+        self._pins: dict[str, WatchdogPin] = dict(stored.pins)
 
     @classmethod
     def load_from(cls, db_path: Path | None, project_root: str) -> WatchdogState:
@@ -264,7 +315,7 @@ class WatchdogState:
         return cls(store, project_root)
 
     def _load(self) -> StoredWatchdogState:
-        empty = StoredWatchdogState({}, frozenset(), {}, CapBaseline.EMPTY)
+        empty = StoredWatchdogState({}, frozenset(), {}, CapBaseline.EMPTY, pins={})
         if self._store is None:
             return empty
         try:
@@ -325,10 +376,37 @@ class WatchdogState:
             self._refusals.pop(tid, None)
             self._announced.discard(tid)
             self._waiting.pop(tid, None)
+            self._pins.pop(tid, None)
         self._persist(f'forgetting {len(gone)} task(s)', lambda s, r: s.forget(r, gone))
 
     def task_ids(self) -> frozenset[str]:
-        return frozenset(self._refusals) | frozenset(self._announced) | frozenset(self._waiting)
+        return (
+            frozenset(self._refusals) | frozenset(self._announced)
+            | frozenset(self._waiting) | frozenset(self._pins)
+        )
+
+    def pin(self, task_id: str) -> WatchdogPin | None:
+        return self._pins.get(task_id)
+
+    def note_pinned(self, task_id: str, at: datetime) -> None:
+        self._record_pins({task_id: WatchdogPin(pinned_at=at, lapsed=False)})
+
+    def note_lapsed(self, task_ids: Iterable[str], at: datetime) -> None:
+        """Mark each task's pin lapsed; a pin this state never recorded is dated at *at*."""
+        lapsed = {
+            tid: WatchdogPin(
+                pinned_at=at if (pin := self._pins.get(tid)) is None else pin.pinned_at,
+                lapsed=True,
+            )
+            for tid in task_ids
+        }
+        self._record_pins(lapsed)
+
+    def _record_pins(self, pins: Mapping[str, WatchdogPin]) -> None:
+        if not pins:
+            return
+        self._pins.update(pins)
+        self._persist(f'{len(pins)} watchdog pin record(s)', lambda s, r: s.record_pins(r, pins))
 
     def baseline(self) -> CapBaseline:
         return self._baseline
