@@ -24,6 +24,7 @@ from functools import partial
 from pathlib import Path
 
 import pytest
+from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
