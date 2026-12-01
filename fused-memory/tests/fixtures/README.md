@@ -1499,3 +1499,45 @@ These are hand-checkable plain JSONL (< 4 KB each). Edit them directly. A
 change to a record type, its order, a tool name or the `StructuredOutput`
 key set changes what the fixture is evidence of: re-measure it against the
 source, and update the table above in the same commit.
+
+---
+
+## `combine_audit_2951.json`
+
+The recorded combine of a curator candidate into task 2951 while 2951 was
+already `in-progress`: the incident PRD
+`plans/task-amendment-delivery-prd.md` §2.5 measures and §10 row 15 replays.
+Consumed by `fused-memory/tests/test_amendment_delivery_boundary.py` (task
+4037, η), which seeds a target with the recorded `old` text, submits a
+candidate with the recorded `new` text, and stages the same race against the
+live store: the target moves to `in-progress` between the curator's snapshot
+and the combine's execution.
+
+### Record schema
+
+One JSON object with two keys:
+
+| key | meaning |
+|---|---|
+| `provenance` | where `record` was copied from, and when |
+| `record` | the combine-audit line, **verbatim**: `ts`, `project_id`, `target_id`, `curator_decision_id`, `old` (`title`, `description_truncated`, `status`), `new` (`title`, `description_truncated`), `justification_truncated` |
+
+### Provenance
+
+`record` is line 455 of `/home/leo/src/dark-factory/data/combine_audit.jsonl`,
+the only record whose `target_id` is `"2951"` (ts
+`2026-07-22T16:56:08.933690+00:00`), read on 2026-12-01. Its `old.status` is
+`in-progress`, while its `justification_truncated` asserts that "Task 2951 is
+pending, high priority, and combine_eligible=True". That contradiction inside
+one record is the evidence: the curator's snapshot said `pending`, and the
+live target had moved on.
+
+The descriptions are the audit's own truncations, not the task's full text.
+A test that seeds a target from `old.description_truncated` is replaying the
+recorded prefix, which is all the audit kept.
+
+### Regenerating
+
+Do not regenerate. The source line is an append-only audit record of one
+incident. Edit nothing under `record`; a change there would make the fixture
+evidence of something that did not happen.

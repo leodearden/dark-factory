@@ -1,0 +1,147 @@
+{
+  "2971": {
+    "provenance": "Task 2971's human-ratified descope. Before-plan shape from plans/task-amendment-delivery-prd.md section 2.6 (step-1 test done @309c22ab6f, step-2 impl pending); X's subject and path from `git show --stat 309c22ab6f`. After-plan steps, files, _rescoped_by and _rescoped_note copied verbatim from /home/leo/src/dark-factory/.worktrees/.task-meta/2971/plan.json (read 2026-12-01). Descope record (step-1, 309c22ab6f, orphan, esc-2971-6) and its note from the PRD section 9 C4 example; section 2.8 names esc-2971-6 as the escalation that fixed plan.json by hand. c0609049a7 no longer resolves in the dark_factory repo; tests stand in real test-repo commits for both SHAs.",
+    "before_plan": {
+      "steps": [
+        {
+          "id": "step-1",
+          "type": "test",
+          "status": "done",
+          "commit": "309c22ab6f",
+          "commit_subject": "test(sandbox): RED — bwrap ~/.claude narrowing (blanket bind vs fleet extra)",
+          "commit_files": [
+            "orchestrator/tests/test_sandbox.py"
+          ]
+        },
+        {
+          "id": "step-2",
+          "type": "impl",
+          "status": "pending"
+        }
+      ]
+    },
+    "after_plan": {
+      "files": [
+        "orchestrator/src/orchestrator/agents/sandbox.py"
+      ],
+      "steps": [
+        {
+          "id": "step-1",
+          "type": "impl",
+          "status": "done",
+          "commit": "c0609049a7"
+        }
+      ]
+    },
+    "rescoped_by": "claude-task-2971-steward",
+    "rescoped_note": "Regenerated plan.json to match the Leo-ratified code-only scope (option (a), PRD D10/D11) enacted by watcher-df but not previously reflected in plan.json — replaced the stale 2-step TDD plan (step-1 test done @orphaned 309c22ab6f, step-2 impl pending) with a single code-only step marked done @c0609049a7 (the re-applied keeper). Resolves esc-2971-6; subsumes esc-2971-5/esc-2971-7.",
+    "descope": {
+      "step_id": "step-1",
+      "commit": "309c22ab6f",
+      "disposition": "orphan",
+      "authority": "esc-2971-6",
+      "note": "superseded by the Leo-ratified code-only scope"
+    }
+  },
+  "3143": {
+    "provenance": "Task 3143's phantom-done wipe: a requeue recreated the task branch from main with nothing ahead of main, orphaning every recorded done commit, and a revalidation's create_plan() took 19 done steps to 0 (memory 570b1fbc; esc-3143-2; PRD section 2.6). The 19 (step_id, commit) pairs are steps 1-19 of /home/leo/src/dark-factory/.worktrees/.task-meta/3143/plan.json (read 2026-12-01), copied verbatim including step-3's full-length sha. They are NOT esc-3143-4's own list: on 2026-12-01 get_escalation('esc-3143-4') returned not-found and data/escalations/archive starts 2026-10-31, so the on-disk plan is the nearest surviving record of those SHAs. Authority esc-3143-4 and disposition orphan are from PRD section 9 C5.",
+    "done_steps": [
+      {
+        "step_id": "step-1",
+        "commit": "b78dbde97c"
+      },
+      {
+        "step_id": "step-2",
+        "commit": "84f5675be6"
+      },
+      {
+        "step_id": "step-3",
+        "commit": "3e75c7ae5370a4309f2b0844aed90bd69ed8e221"
+      },
+      {
+        "step_id": "step-4",
+        "commit": "c56a66b2c6"
+      },
+      {
+        "step_id": "step-5",
+        "commit": "e31014ed59"
+      },
+      {
+        "step_id": "step-6",
+        "commit": "21b59b51c0"
+      },
+      {
+        "step_id": "step-7",
+        "commit": "44a74f1ab6"
+      },
+      {
+        "step_id": "step-8",
+        "commit": "02bfcb9554"
+      },
+      {
+        "step_id": "step-9",
+        "commit": "efb7207951"
+      },
+      {
+        "step_id": "step-10",
+        "commit": "cd0dba56e4"
+      },
+      {
+        "step_id": "step-11",
+        "commit": "d8587de5aa"
+      },
+      {
+        "step_id": "step-12",
+        "commit": "6cf6f018ef"
+      },
+      {
+        "step_id": "step-13",
+        "commit": "b9185e7c5e"
+      },
+      {
+        "step_id": "step-14",
+        "commit": "9b99242f79"
+      },
+      {
+        "step_id": "step-15",
+        "commit": "377a4adfd2"
+      },
+      {
+        "step_id": "step-16",
+        "commit": "d22dd3e2cb"
+      },
+      {
+        "step_id": "step-17",
+        "commit": "e12644b15e"
+      },
+      {
+        "step_id": "step-18",
+        "commit": "a78006602f"
+      },
+      {
+        "step_id": "step-19",
+        "commit": "08dfd9d050"
+      }
+    ],
+    "authority": "esc-3143-4",
+    "disposition": "orphan",
+    "note": "phantom-done recovery: branch recreated from main with nothing ahead; recorded SHAs unreachable"
+  },
+  "3225_3507": {
+    "provenance": "The 3225/3507 partial hand revert (PRD section 2.8 and section 10 row 12b). X = a7e3bee902 'fix(census): make the regen-command header match the actual invocation' touches the four x_paths. The hand revert 934ce79426 'fix(census): re-render the committed artifacts from frozen data, not a fresh live scroll' touches only the two revert_paths. Measured with git rev-parse on 2026-12-01: the census .json at 934ce79426 is blob b13bce0b51, byte-identical to its blob at a7e3bee902^; the .md at 934ce79426 is 72d50a6da9 against ff23a43651 at a7e3bee902^, re-rendered and NOT matching. Only the paths and this restore pattern are recorded; tests write small synthetic contents.",
+    "x_commit": "a7e3bee902",
+    "x_subject": "fix(census): make the regen-command header match the actual invocation",
+    "x_paths": [
+      "fused-memory/scripts/census_memory_metadata.py",
+      "fused-memory/tests/test_census_memory_metadata.py",
+      "plans/memory-metadata-census-report.json",
+      "plans/memory-metadata-census-report.md"
+    ],
+    "revert_commit": "934ce79426",
+    "revert_subject": "fix(census): re-render the committed artifacts from frozen data, not a fresh live scroll",
+    "revert_paths": {
+      "plans/memory-metadata-census-report.json": "restored_to_pre_x_blob",
+      "plans/memory-metadata-census-report.md": "re_rendered"
+    }
+  }
+}
