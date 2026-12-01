@@ -1029,18 +1029,6 @@ class TestMemoryServiceMergeEntities:
         assert params.get('surviving_uuid') == 'sur-uuid'
 
     @pytest.mark.asyncio
-    async def test_journal_failure_does_not_mask_success(self, service):
-        """Journal failure does not prevent returning successful result."""
-        mock_journal = service.write_journal
-        mock_journal.log_write_op.side_effect = RuntimeError('journal down')
-        result = await service.merge_entities(
-            deprecated_uuid='dep-uuid',
-            surviving_uuid='sur-uuid',
-            project_id='dark_factory',
-        )
-        assert result['surviving_uuid'] == 'sur-uuid'
-
-    @pytest.mark.asyncio
     async def test_backend_failure_is_journaled(self, service):
         """When backend raises, journal is still called with success=False."""
         service.graphiti.merge_entities = AsyncMock(

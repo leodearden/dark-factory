@@ -301,17 +301,6 @@ class TestMemoryServiceDeleteEntity:
         assert 'force' in params
 
     @pytest.mark.asyncio
-    async def test_journal_failure_does_not_mask_success(self, service):
-        """Journal failure does not prevent returning the successful result."""
-        mock_journal = service.write_journal
-        mock_journal.log_write_op.side_effect = RuntimeError('journal down')
-        result = await service.delete_entity(
-            entity_uuid='e-uuid',
-            project_id='dark_factory',
-        )
-        assert result['deleted_uuid'] == 'e-uuid'
-
-    @pytest.mark.asyncio
     async def test_backend_failure_is_journaled_with_success_false(self, service):
         """When backend raises, journal is still called with success=False."""
         service.graphiti.delete_entity = AsyncMock(

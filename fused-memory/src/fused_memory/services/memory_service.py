@@ -10180,45 +10180,22 @@ class MemoryService:
             audit is the backend's dict (uuid, which_end, old/new/unchanged
             endpoint uuids, moved, refreshed_nodes).
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-        try:
+        async with self._journaled_op(
+            'reassign_edge', {
+                'edge_uuid': edge_uuid,
+                'new_endpoint_uuid': new_endpoint_uuid,
+                'which_end': which_end,
+            },
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.reassign_edge(
                 edge_uuid, new_endpoint_uuid, which_end=which_end, group_id=project_id,
             )
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            try:
-                await self._write_journal.log_write_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    source=_source,
-                    operation='reassign_edge',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    params={
-                        'edge_uuid': edge_uuid,
-                        'new_endpoint_uuid': new_endpoint_uuid,
-                        'which_end': which_end,
-                    },
-                    result_summary=result if success else None,
-                    success=success,
-                    error=error_msg,
-                )
-            except Exception as journal_exc:
-                logger.warning(
-                    'reassign_edge: journal log_write_op failed: %s',
-                    journal_exc,
-                )
+            op.result_summary = result
 
         # Reached only on a SUCCESSFUL reassign (a backend failure re-raises
-        # through the finally above, never landing here). Emit the
+        # out of the journaled block above, never landing here). Emit the
         # memory_updated event ONLY when the edge actually moved: a no-op
         # reassign (moved=False — the new endpoint already equals the current
         # one) changed nothing in the graph, so emitting would trigger spurious
@@ -10300,11 +10277,6 @@ class MemoryService:
             ``{'status': 'refused', 'error': str, 'error_type': str, ...}`` on a
             refusal.
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-
         # Read the timeout LIVE off the shared config object on every call.  A
         # value captured at construction could not observe an in-place
         # reload_config mutation, which would leave entity_mint.lock_timeout_seconds
@@ -10316,86 +10288,77 @@ class MemoryService:
             timeout = _ENTITY_MINT_DEFAULT_LOCK_TIMEOUT_SECONDS
 
         lock = self.graphiti._identity_lock_for(project_id)
-        try:
-            await asyncio.wait_for(lock.acquire(), timeout)
-        except TimeoutError:
-            # A VALUE, not a raise: the caller can retry, and the operator can
-            # see from the journal that the mint was refused rather than lost.
-            result = {
-                'status': 'refused',
-                'error_type': 'EntityMintLockBusy',
-                'error': (
-                    f'Could not acquire the write-time-identity lock for '
-                    f'project {project_id!r} within {timeout}s, so '
-                    f'{name!r} was NOT minted. Another write is holding it '
-                    '(the episode-ingest path holds it across a full LLM '
-                    'extraction). Retry, or raise '
-                    'entity_mint.lock_timeout_seconds.'
-                ),
-                'name': name,
-            }
-            await self._journal_entity_mint(
-                write_op_id=write_op_id, causation_id=causation_id,
-                source=_source, project_id=project_id, agent_id=agent_id,
-                session_id=session_id, name=name, summary=summary,
-                result_summary=result, success=False, error=None,
-            )
-            return result
-
-        try:
-            existing = await self.graphiti.get_nodes_by_exact_name(
-                name, group_id=project_id,
-            )
-            if len(existing) >= 2:
-                uuids = [n.get('uuid') for n in existing]
-                success = False
+        async with self._journaled_op(
+            'ensure_entity_node', {'name': name, 'summary': summary},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout)
+            except TimeoutError:
+                # A VALUE, not a raise: the caller can retry, and the operator can
+                # see from the journal that the mint was refused rather than lost.
                 result = {
                     'status': 'refused',
-                    'error_type': 'EntityMintAmbiguousName',
+                    'error_type': 'EntityMintLockBusy',
                     'error': (
-                        f'{len(existing)} Entity nodes already carry the name '
-                        f'{name!r} in project {project_id!r}, so this tool '
-                        'refuses to act. Collapsing them is irreversible and '
-                        'is deliberately NOT done here — adjudicate the '
-                        f'duplicates by hand. Conflicting uuids: {uuids!r}.'
+                        f'Could not acquire the write-time-identity lock for '
+                        f'project {project_id!r} within {timeout}s, so '
+                        f'{name!r} was NOT minted. Another write is holding it '
+                        '(the episode-ingest path holds it across a full LLM '
+                        'extraction). Retry, or raise '
+                        'entity_mint.lock_timeout_seconds.'
                     ),
                     'name': name,
-                    'uuids': uuids,
                 }
-            elif len(existing) == 1:
-                # A pure resolve: no backend call, no write of any kind.
-                result = {
-                    'status': 'resolved',
-                    'store': 'graphiti',
-                    'uuid': existing[0].get('uuid'),
-                    'minted': False,
-                    'name': name,
-                }
-            else:
-                # 0 matches observed under the lock we hold: the primitive's precondition.
-                uuid = await self.graphiti._mint_entity_node(
-                    name, group_id=project_id, summary=summary,
+                op.result_summary = result
+                op.fail(result['error_type'])
+                return result
+
+            try:
+                existing = await self.graphiti.get_nodes_by_exact_name(
+                    name, group_id=project_id,
                 )
-                result = {
-                    'status': 'minted',
-                    'store': 'graphiti',
-                    'uuid': uuid,
-                    'minted': True,
-                    'name': name,
-                }
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            lock.release()
-            await self._journal_entity_mint(
-                write_op_id=write_op_id, causation_id=causation_id,
-                source=_source, project_id=project_id, agent_id=agent_id,
-                session_id=session_id, name=name, summary=summary,
-                result_summary=result if result else None,
-                success=success, error=error_msg,
-            )
+                if len(existing) >= 2:
+                    uuids = [n.get('uuid') for n in existing]
+                    result = {
+                        'status': 'refused',
+                        'error_type': 'EntityMintAmbiguousName',
+                        'error': (
+                            f'{len(existing)} Entity nodes already carry the name '
+                            f'{name!r} in project {project_id!r}, so this tool '
+                            'refuses to act. Collapsing them is irreversible and '
+                            'is deliberately NOT done here — adjudicate the '
+                            f'duplicates by hand. Conflicting uuids: {uuids!r}.'
+                        ),
+                        'name': name,
+                        'uuids': uuids,
+                    }
+                    op.fail(result['error_type'])
+                elif len(existing) == 1:
+                    # A pure resolve: no backend call, no write of any kind.
+                    result = {
+                        'status': 'resolved',
+                        'store': 'graphiti',
+                        'uuid': existing[0].get('uuid'),
+                        'minted': False,
+                        'name': name,
+                    }
+                else:
+                    # 0 matches observed under the lock we hold: the primitive's precondition.
+                    uuid = await self.graphiti._mint_entity_node(
+                        name, group_id=project_id, summary=summary,
+                    )
+                    result = {
+                        'status': 'minted',
+                        'store': 'graphiti',
+                        'uuid': uuid,
+                        'minted': True,
+                        'name': name,
+                    }
+            finally:
+                lock.release()
+            op.result_summary = result
 
         # GUARD 7, the MINT branch only, and only once the lock is released
         # (the `finally` above ran on every path that reaches here). A resolve
@@ -10526,48 +10489,6 @@ class MemoryService:
                 label, project_id, storm['count'],
             )
 
-    async def _journal_entity_mint(
-        self,
-        *,
-        write_op_id: str,
-        causation_id: str | None,
-        source: str,
-        project_id: str,
-        agent_id: str | None,
-        session_id: str | None,
-        name: str,
-        summary: str,
-        result_summary: dict | None,
-        success: bool,
-        error: str | None,
-    ) -> None:
-        """Best-effort journal write for ``ensure_entity_node``.
-
-        Extracted so the lock-busy early return and the main path share ONE
-        spelling of the journal params. Never raises: the journal is the
-        evidence trail an entity_mint_storm escalation points an operator at,
-        and a journal outage must not turn a landed mint into an error.
-        """
-        try:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=source,
-                operation='ensure_entity_node',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={'name': name, 'summary': summary},
-                result_summary=result_summary,
-                success=success,
-                error=error,
-            )
-        except Exception as journal_exc:
-            logger.warning(
-                'ensure_entity_node: journal log_write_op failed: %s',
-                journal_exc,
-            )
-
     async def delete_episode(
         self,
         episode_id: str,
@@ -10692,39 +10613,16 @@ class MemoryService:
                 entity_name, group_id=project_id
             )
 
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
         journal_params: dict = {'entity_uuid': entity_uuid}
         if entity_name is not None:
             journal_params['entity_name'] = entity_name
-        try:
+        async with self._journaled_op(
+            'refresh_entity_summary', journal_params,
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.refresh_entity_summary(entity_uuid, group_id=project_id)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            try:
-                await self._write_journal.log_write_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    source=_source,
-                    operation='refresh_entity_summary',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    params=journal_params,
-                    result_summary=result if success else None,
-                    success=success,
-                    error=error_msg,
-                )
-            except Exception as journal_exc:
-                logger.warning(
-                    'refresh_entity_summary: journal log_write_op failed: %s',
-                    journal_exc,
-                )
+            op.result_summary = result
 
         return result
 
@@ -10780,39 +10678,16 @@ class MemoryService:
                 entity_name, group_id=project_id
             )
 
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
         journal_params: dict = {'entity_uuid': entity_uuid}
         if entity_name is not None:
             journal_params['entity_name'] = entity_name
-        try:
+        async with self._journaled_op(
+            'set_entity_summary', journal_params,
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.set_entity_summary(entity_uuid, summary, group_id=project_id)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            try:
-                await self._write_journal.log_write_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    source=_source,
-                    operation='set_entity_summary',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    params=journal_params,
-                    result_summary=result if success else None,
-                    success=success,
-                    error=error_msg,
-                )
-            except Exception as journal_exc:
-                logger.warning(
-                    'set_entity_summary: journal log_write_op failed: %s',
-                    journal_exc,
-                )
+            op.result_summary = result
 
         return result
 
@@ -10869,39 +10744,16 @@ class MemoryService:
                 entity_name, group_id=project_id
             )
 
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
         journal_params: dict = {'entity_uuid': entity_uuid, 'new_name': new_name}
         if entity_name is not None:
             journal_params['entity_name'] = entity_name
-        try:
+        async with self._journaled_op(
+            'rename_entity', journal_params,
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.rename_entity_node(entity_uuid, new_name, group_id=project_id)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            try:
-                await self._write_journal.log_write_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    source=_source,
-                    operation='rename_entity',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    params=journal_params,
-                    result_summary=result if success else None,
-                    success=success,
-                    error=error_msg,
-                )
-            except Exception as journal_exc:
-                logger.warning(
-                    'rename_entity: journal log_write_op failed: %s',
-                    journal_exc,
-                )
+            op.result_summary = result
 
         return result
 
@@ -10954,11 +10806,11 @@ class MemoryService:
             verdict.  Gate on ``is True``.  The raise/warn split is
             fused-memory/src/fused_memory/backends/graphiti_client.py::apply_incompleteness_policy.
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-        try:
+        async with self._journaled_op(
+            'rebuild_entity_summaries', {'force': force, 'dry_run': dry_run, 'entity_uuids': entity_uuids},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             # --- Target selection ---
             targets: list[dict] = []
             all_edges: dict[str, list] = {}
@@ -11121,38 +10973,13 @@ class MemoryService:
                 'details': details,
                 **completeness,
             }
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            try:
-                await self._write_journal.log_write_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    source=_source,
-                    operation='rebuild_entity_summaries',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    params={'force': force, 'dry_run': dry_run, 'entity_uuids': entity_uuids},
-                    result_summary={
-                        'total_entities': result.get('total_entities', 0),
-                        'stale_entities': result.get('stale_entities', 0),
-                        'rebuilt': result.get('rebuilt', 0),
-                        'skipped': result.get('skipped', 0),
-                        'errors': result.get('errors', 0),
-                        'entities_complete': result.get('entities_complete'),
-                        'edges_complete': result.get('edges_complete'),
-                    } if success else None,
-                    success=success,
-                    error=error_msg,
+            op.result_summary = {
+                key: result[key]
+                for key in (
+                    'total_entities', 'stale_entities', 'rebuilt', 'skipped', 'errors',
+                    'entities_complete', 'edges_complete',
                 )
-            except Exception as journal_exc:
-                logger.warning(
-                    'rebuild_entity_summaries: journal log_write_op failed: %s',
-                    journal_exc,
-                )
+            }
 
         return result
 
@@ -11194,43 +11021,17 @@ class MemoryService:
             node's summary text, which nothing else preserves — is durable in the
             write journal and not only in the backend's log line.
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-        try:
+        async with self._journaled_op(
+            'merge_entities', {'deprecated_uuid': deprecated_uuid, 'surviving_uuid': surviving_uuid},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.merge_entities(deprecated_uuid, surviving_uuid, group_id=project_id)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            try:
-                await self._write_journal.log_write_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    source=_source,
-                    operation='merge_entities',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    params={
-                        'deprecated_uuid': deprecated_uuid,
-                        'surviving_uuid': surviving_uuid,
-                    },
-                    result_summary=result if success else None,
-                    success=success,
-                    error=error_msg,
-                )
-            except Exception as journal_exc:
-                logger.warning(
-                    'merge_entities: journal log_write_op failed: %s',
-                    journal_exc,
-                )
+            op.result_summary = result
 
         # ζ (task 2899) — best-effort standing-decision invalidation. Reached
-        # only on a SUCCESSFUL merge (a backend failure re-raises through the
-        # finally above, never landing here). The post-merge entity is a new
+        # only on a SUCCESSFUL merge (a backend failure re-raises out of the
+        # journaled block above, never landing here). The post-merge entity is a new
         # subject, so any ACTIVE decision on either merged uuid no longer
         # applies and is flipped to expired/merge. merge_entities is the
         # authoritative operation; this secondary consequence must NEVER break
@@ -11347,39 +11148,13 @@ class MemoryService:
             NodeNotFoundError: if the entity does not exist.
             ActiveEdgesError: if the node has valid active edges and force=False.
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-        try:
+        async with self._journaled_op(
+            'delete_entity', {'entity_uuid': entity_uuid, 'force': force},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.delete_entity(entity_uuid, group_id=project_id, force=force)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            try:
-                await self._write_journal.log_write_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    source=_source,
-                    operation='delete_entity',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    params={
-                        'entity_uuid': entity_uuid,
-                        'force': force,
-                    },
-                    result_summary=result if success else None,
-                    success=success,
-                    error=error_msg,
-                )
-            except Exception as journal_exc:
-                logger.warning(
-                    'delete_entity: journal log_write_op failed: %s',
-                    journal_exc,
-                )
+            op.result_summary = result
 
         return result
 
