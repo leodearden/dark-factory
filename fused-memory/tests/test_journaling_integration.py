@@ -924,6 +924,14 @@ RAISING_SITES = [
             svc.graphiti, 'get_nodes_by_exact_name', AsyncMock(return_value=[]),
         ),
     ),
+    RaisingSite(
+        id='add_episode',
+        operation='add_episode',
+        target=('durable_queue', 'enqueue'),
+        call=lambda svc, cid: svc.add_episode(
+            'an episode', project_id='test', causation_id=cid,
+        ),
+    ),
 ]
 
 
@@ -977,5 +985,104 @@ async def test_a_cancelled_op_leaves_exactly_one_failed_row(service, write_journ
     rows = await _write_op_rows(write_journal, cid)
     assert len(rows) == 1
     assert rows[0]['operation'] == site.operation
+    assert rows[0]['success'] == 0
+    assert 'CancelledError' in (rows[0]['error'] or '')
+
+
+@pytest.mark.asyncio
+async def test_a_failed_graphiti_enqueue_journals_add_memory_as_failed(
+    service, write_journal
+):
+    cid = str(uuid.uuid4())
+    service.durable_queue.enqueue = AsyncMock(side_effect=RuntimeError('boom'))
+
+    await service.add_memory(
+        content='a graph fact',
+        category='entities_and_relations',
+        project_id='test',
+        causation_id=cid,
+    )
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'add_memory'
+    assert rows[0]['success'] == 0
+    assert rows[0]['error'] == 'RuntimeError: boom'
+
+
+@pytest.mark.asyncio
+async def test_a_failed_system_record_journals_the_legs_error(service, write_journal):
+    cid = str(uuid.uuid4())
+    service.mem0.add_system_record = AsyncMock(side_effect=ValueError('record rejected'))
+
+    await service.add_system_record(
+        'a system record',
+        project_id='test',
+        agent_id='recon',
+        category='observations_and_summaries',
+        causation_id=cid,
+    )
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'add_system_record'
+    assert rows[0]['success'] == 0
+    assert rows[0]['error'] == 'record rejected'
+
+
+async def _cancel_once_in_flight(service, owner: str, method: str, call) -> None:
+    in_flight = asyncio.Event()
+
+    async def _hang(*_args, **_kwargs):
+        in_flight.set()
+        await asyncio.sleep(30)
+
+    setattr(getattr(service, owner), method, _hang)
+    task = asyncio.create_task(call)
+    try:
+        await asyncio.wait_for(in_flight.wait(), 10)
+    finally:
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_add_memory_cancelled_in_its_mem0_leg_journals_one_failed_row(
+    service, write_journal
+):
+    cid = str(uuid.uuid4())
+
+    await _cancel_once_in_flight(service, 'mem0', 'add', service.add_memory(
+        content='a fact cancelled mid-flight',
+        category='preferences_and_norms',
+        project_id='test',
+        causation_id=cid,
+    ))
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'add_memory'
+    assert rows[0]['success'] == 0
+    assert 'CancelledError' in (rows[0]['error'] or '')
+
+
+@pytest.mark.asyncio
+async def test_add_system_record_cancelled_in_flight_journals_one_failed_row(
+    service, write_journal
+):
+    cid = str(uuid.uuid4())
+
+    await _cancel_once_in_flight(service, 'mem0', 'add_system_record', service.add_system_record(
+        'a system record cancelled mid-flight',
+        project_id='test',
+        agent_id='recon',
+        category='observations_and_summaries',
+        causation_id=cid,
+    ))
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'add_system_record'
     assert rows[0]['success'] == 0
     assert 'CancelledError' in (rows[0]['error'] or '')
