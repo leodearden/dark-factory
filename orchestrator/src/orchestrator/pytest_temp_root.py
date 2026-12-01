@@ -3,7 +3,9 @@
 Without one, every pytest session a leg spawns shares the host's default temp
 root and its exit hook deletes other sessions' leftovers outside any test
 timeout. Why: task 10939 (esc-6986-4,
-plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B).
+plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B). A leg also removes
+the roots that legs killed without unwinding left behind, once they are older
+than STALE_ROOT_AGE_SECS (task 12088).
 """
 
 from __future__ import annotations
@@ -15,13 +17,19 @@ import os
 import shutil
 import stat
 import tempfile
+import time
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from shared.asyncio_tasks import await_all_through_cancels
+
 logger = logging.getLogger(__name__)
 
 PYTEST_TEMP_ROOT_ENV = 'PYTEST_DEBUG_TEMPROOT'
+
+STALE_ROOT_AGE_SECS = 24 * 3600.0
 
 
 def private_roots_dir() -> Path:
@@ -45,6 +53,17 @@ def _allocate() -> Path:
     parent.mkdir(mode=0o700, exist_ok=True)
     _require_private_dir(parent)
     return Path(tempfile.mkdtemp(dir=parent))
+
+
+def _allocate_or_warn() -> Path | None:
+    try:
+        return _allocate()
+    except OSError as exc:
+        logger.warning(
+            "could not allocate a private pytest temp root; running this leg under "
+            "pytest's default temp root: %s", exc,
+        )
+        return None
 
 
 def _require_private_dir(directory: Path) -> None:
@@ -81,20 +100,65 @@ def _remove_tree(path: Path) -> None:
         logger.warning('could not fully remove private pytest temp root %s', path)
 
 
+def _reap_stale_roots(parent: Path) -> None:
+    """Remove each real directory in *parent* older than STALE_ROOT_AGE_SECS; symlinks and files are left alone."""
+    try:
+        _require_private_dir(parent)
+        with os.scandir(parent) as scan:
+            entries = list(scan)
+    except OSError as exc:
+        logger.warning('not reaping stale private pytest temp roots in %s: %s', parent, exc)
+        return
+    cutoff = time.time() - STALE_ROOT_AGE_SECS
+    for entry in entries:
+        claimed = _claim_if_stale(entry, cutoff)
+        if claimed is not None:
+            _remove_tree(claimed)
+
+
+def _claim_if_stale(entry: os.DirEntry[str], cutoff: float) -> Path | None:
+    """Rename a stale root to a name only this call knows, fresh for another day, so exactly one leg removes it."""
+    try:
+        status = entry.stat(follow_symlinks=False)
+        if not (stat.S_ISDIR(status.st_mode) and status.st_mtime < cutoff):
+            return None
+        claimed = Path(entry.path).with_name(f'.reaping-{uuid.uuid4().hex}')
+        os.rename(entry.path, claimed)
+        os.utime(claimed, follow_symlinks=False)
+        return claimed
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.warning('could not claim stale private pytest temp root %s for removal: %s', entry.path, exc)
+        return None
+
+
+async def _remove_through_cancels(loop: asyncio.AbstractEventLoop, path: Path) -> None:
+    removal = loop.run_in_executor(None, _remove_tree, path)
+    try:
+        await await_all_through_cancels([removal])
+    finally:
+        removal.result()
+
+
 @contextlib.asynccontextmanager
 async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
-    """A fresh root under :func:`private_roots_dir`, removed off the event loop on exit."""
-    path: Path | None
+    """A fresh root under :func:`private_roots_dir`, removed off the event loop on exit.
+
+    Cancelling the leg, even repeatedly, cuts short neither the allocation nor
+    the removal, so a cancelled leg ends with its root gone. Both run as plain
+    executor futures, which nothing cancels, not even ``asyncio.run``'s teardown.
+    A leg that leaves without an exception then reaps its stale siblings; a
+    cancel meanwhile ends the leg's wait, not the reap.
+    """
+    loop = asyncio.get_running_loop()
+    allocation = loop.run_in_executor(None, _allocate_or_warn)
     try:
-        path = await asyncio.to_thread(_allocate)
-    except OSError as exc:
-        logger.warning(
-            "could not allocate a private pytest temp root; running this leg under "
-            "pytest's default temp root: %s", exc,
-        )
-        path = None
-    try:
-        yield PytestTempRoot(path)
+        await await_all_through_cancels([allocation])
+        root = PytestTempRoot(allocation.result())
+        yield root
     finally:
-        if path is not None:
-            await asyncio.to_thread(_remove_tree, path)
+        if allocation.done() and (path := allocation.result()) is not None:
+            await _remove_through_cancels(loop, path)
+    if root.path is not None:
+        await loop.run_in_executor(None, _reap_stale_roots, root.path.parent)

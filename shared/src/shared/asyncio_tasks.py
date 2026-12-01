@@ -24,7 +24,9 @@ tasks at once, returning the ones still running for the caller to dispose of
 
 :func:`gather_unwound` is ``asyncio.gather`` for children that own
 subprocesses: an exception, an outer cancel included, propagates only once
-every child has ended (tasks 7977, 8078).
+every child has ended (tasks 7977, 8078). :func:`await_all_through_cancels` is
+the wait it unwinds with, for a caller that must not end before some futures
+have, however often it is cancelled meanwhile (task 12088).
 
 This module is intentionally NOT re-exported from ``shared/__init__.py``.
 Consumers import via the fully-qualified path
@@ -39,7 +41,9 @@ import logging
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import TypeVar
 
-__all__ = ['abandon_task', 'cancel_all_within', 'cancel_bounded', 'gather_unwound', 'track_task']
+__all__ = [
+    'abandon_task', 'await_all_through_cancels', 'cancel_all_within', 'cancel_bounded', 'gather_unwound', 'track_task',
+]
 
 logger = logging.getLogger(__name__)
 
@@ -209,7 +213,7 @@ async def gather_unwound(*aws: Awaitable[_Gathered]) -> list[_Gathered]:
             if not (isinstance(child, asyncio.Task) and child.cancelling()):
                 child.cancel()
         try:
-            await _await_all_through_cancels(children)
+            await await_all_through_cancels(children)
         finally:
             _log_failures_other_than(raised, children)
         raise
@@ -234,10 +238,14 @@ def _log_failures_other_than(raised: BaseException, children: Sequence[asyncio.F
         )
 
 
-async def _await_all_through_cancels(children: Sequence[asyncio.Future]) -> None:
-    """Return once every child is done; re-raise the caller's first cancel then, if any."""
+async def await_all_through_cancels(futures: Sequence[asyncio.Future]) -> None:
+    """Return once every future is done; re-raise the caller's first cancel then, if any.
+
+    It never cancels the futures it waits on, and a cancel of the caller,
+    however often repeated, ends the wait only once all of them are done.
+    """
     first_cancel: asyncio.CancelledError | None = None
-    while pending := [child for child in children if not child.done()]:
+    while pending := [future for future in futures if not future.done()]:
         try:
             await asyncio.wait(pending)
         except asyncio.CancelledError as cancel:

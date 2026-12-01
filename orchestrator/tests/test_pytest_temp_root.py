@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import getpass
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _held_private_root_call import LEG_STEP_TIMEOUT_SECS, held_under_private_roots
+from _orch_helpers import wait_responsive
 
 from orchestrator.pytest_temp_root import (
     PYTEST_TEMP_ROOT_ENV,
+    STALE_ROOT_AGE_SECS,
     PytestTempRoot,
     private_pytest_temp_root,
     private_roots_dir,
@@ -179,3 +184,221 @@ async def test_a_root_that_cannot_be_removed_is_named_in_a_warning(
         )
     finally:
         parent.chmod(0o700)
+
+
+async def _yield_to_the_loop(times: int) -> None:
+    for _ in range(times):
+        await asyncio.sleep(0)
+
+
+async def test_a_leg_cancelled_while_its_root_is_being_allocated_leaves_no_root(temp_dir: Path) -> None:
+    async def leg() -> None:
+        async with private_pytest_temp_root():
+            pytest.fail('the leg body ran although the leg was cancelled while its root was being allocated')
+
+    with held_under_private_roots(os, 'mkdir') as hold:
+        task = asyncio.create_task(leg())
+        await hold.entered()
+        task.cancel()
+        hold.release()
+        await wait_responsive(asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS, label='the cancelled leg to end')
+        await hold.finished()
+
+    assert task.cancelled()
+    assert list(private_roots_dir().iterdir()) == []
+
+
+async def test_a_leg_cancelled_again_while_its_root_is_being_removed_ends_only_once_the_root_is_gone(
+    temp_dir: Path,
+) -> None:
+    roots: list[Path] = []
+    in_body = asyncio.Event()
+
+    async def leg() -> None:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            roots.append(root.path)
+            in_body.set()
+            await asyncio.Event().wait()
+
+    with held_under_private_roots(os, 'rmdir') as hold:
+        task = asyncio.create_task(leg())
+        await wait_responsive(in_body.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='the leg to reach its body')
+        task.cancel()
+        await hold.entered()
+        task.cancel()
+        await _yield_to_the_loop(5)
+
+        assert not task.done(), 'the leg ended while its root was still being removed'
+        hold.release()
+        await wait_responsive(asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS, label='the leg to end once its root is removed')
+
+    assert task.cancelled()
+    [root] = roots
+    assert not root.exists()
+
+
+def _age(path: Path, by_secs: float) -> None:
+    then = time.time() - by_secs
+    os.utime(path, (then, then), follow_symlinks=False)
+
+
+async def test_a_leg_ending_reaps_roots_older_than_a_day_and_keeps_younger_ones(temp_dir: Path) -> None:
+    private_roots_dir().mkdir(mode=0o700)
+    stale = private_roots_dir() / 'stale'
+    stale.mkdir()
+    build_pytest_shaped_tree(stale)
+    _age(stale, 2 * STALE_ROOT_AGE_SECS)
+    young = private_roots_dir() / 'young'
+    young.mkdir()
+    _age(young, 0.5 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root():
+        pass
+
+    assert [entry.name for entry in private_roots_dir().iterdir()] == ['young']
+
+
+async def test_reaping_never_follows_a_symlink_in_the_roots_dir(tmp_path: Path, temp_dir: Path) -> None:
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'kept').write_text('x')
+    private_roots_dir().mkdir(mode=0o700)
+    link = private_roots_dir() / 'link'
+    link.symlink_to(outside)
+    outside.chmod(0o500)
+    try:
+        _age(link, 2 * STALE_ROOT_AGE_SECS)
+        _age(outside, 2 * STALE_ROOT_AGE_SECS)
+
+        async with private_pytest_temp_root():
+            pass
+
+        assert link.is_symlink()
+        assert outside.stat().st_mode & 0o777 == 0o500
+        assert (outside / 'kept').read_text() == 'x'
+    finally:
+        outside.chmod(0o700)
+
+
+async def test_a_refused_roots_dir_is_never_reaped(
+    tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    elsewhere = _symlinked_to_a_dir_elsewhere(private_roots_dir(), tmp_path, monkeypatch)
+    aged = elsewhere / 'aged'
+    aged.mkdir()
+    _age(aged, 2 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root() as root:
+        assert root.path is None
+
+    assert aged.is_dir()
+
+
+def _stale_empty_root() -> Path:
+    private_roots_dir().mkdir(mode=0o700, exist_ok=True)
+    stale = private_roots_dir() / 'stale'
+    stale.mkdir()
+    _age(stale, 2 * STALE_ROOT_AGE_SECS)
+    return stale
+
+
+async def test_a_stale_root_one_leg_is_reaping_is_left_to_that_leg(
+    temp_dir: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stale_empty_root()
+    own_roots: list[Path] = []
+
+    async def leg(in_body: asyncio.Event, leave: asyncio.Event) -> None:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            own_roots.append(root.path)
+            in_body.set()
+            await leave.wait()
+
+    first_in_body, first_leaves, second_in_body, second_leaves = (asyncio.Event() for _ in range(4))
+    with (
+        caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'),
+        held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots) as hold,
+    ):
+        first = asyncio.create_task(leg(first_in_body, first_leaves))
+        second = asyncio.create_task(leg(second_in_body, second_leaves))
+        await wait_responsive(first_in_body.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='the first leg to reach its body')
+        await wait_responsive(second_in_body.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='the second leg to reach its body')
+        first_leaves.set()
+        await hold.entered()
+
+        second_leaves.set()
+        await wait_responsive(
+            asyncio.wait([second]), timeout=LEG_STEP_TIMEOUT_SECS, label='the second leg to end while the first still reaps the stale root',
+        )
+        second.result()
+        hold.release()
+        await wait_responsive(asyncio.wait([first]), timeout=LEG_STEP_TIMEOUT_SECS, label='the first leg to end once it has reaped the stale root')
+        first.result()
+
+    assert list(private_roots_dir().iterdir()) == []
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+async def test_a_leg_cancelled_while_it_reaps_a_stale_root_ends_without_waiting_and_the_reap_still_finishes(
+    temp_dir: Path,
+) -> None:
+    _stale_empty_root()
+    own_roots: list[Path] = []
+
+    async def leg() -> None:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            own_roots.append(root.path)
+
+    with held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots) as hold:
+        task = asyncio.create_task(leg())
+        await hold.entered()
+        task.cancel()
+        await wait_responsive(asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS, label='the leg cancelled mid-reap to end')
+        assert task.cancelled()
+        assert list(private_roots_dir().iterdir()), 'the reap finished before it was released'
+        hold.release()
+        await hold.finished()
+
+    assert list(private_roots_dir().iterdir()) == []
+
+
+async def test_a_roots_dir_opened_to_other_users_during_a_leg_is_not_reaped_and_is_named_in_a_warning(
+    temp_dir: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    private_roots_dir().mkdir(mode=0o700)
+    aged = private_roots_dir() / 'aged'
+    aged.mkdir()
+    _age(aged, 2 * STALE_ROOT_AGE_SECS)
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            private_roots_dir().chmod(0o755)
+
+    assert [entry.name for entry in private_roots_dir().iterdir()] == ['aged']
+    assert any(
+        record.levelno == logging.WARNING and str(private_roots_dir()) in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_an_unexpected_failure_removing_the_root_reaches_the_leg(
+    temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Unexpected(Exception):
+        pass
+
+    real_rmdir = os.rmdir
+
+    def rmdir_failing_under_the_roots_dir(target: Any, *args: Any, **kwargs: Any) -> None:
+        if isinstance(target, (str, os.PathLike)) and Path(target).parent == private_roots_dir():
+            raise Unexpected
+        real_rmdir(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'rmdir', rmdir_failing_under_the_roots_dir)
+    with pytest.raises(Unexpected):
+        async with private_pytest_temp_root():
+            pass
