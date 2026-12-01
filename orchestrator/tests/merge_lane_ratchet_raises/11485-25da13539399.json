@@ -1,0 +1,24 @@
+{
+  "task_id": "11485",
+  "reason": "Defect detection (task 11485 step-8): check (d) in SpeculativeMergeWorker.speculation_accounting_violations (10 -> 13: its fail-safe try/except and the live-InflightEntry filter) feeds the resource audit from the new pure module merge_lane/spec_lane_audit.py (new cluster file, its functions' cognitive enters the total), which reports _spec- pool lanes held ASSIGNED that no live in-flight verify names. Net-additive audit arm, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1493,
+      "current": 1496
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::speculation_accounting_violations",
+      "baseline": 10,
+      "current": 13
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5484,
+      "current": 5503
+    }
+  ]
+}

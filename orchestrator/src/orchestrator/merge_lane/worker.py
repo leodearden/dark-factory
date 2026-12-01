@@ -191,6 +191,7 @@ from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
     _run_cold_shadow_verify,
 )
+from orchestrator.merge_lane.spec_lane_audit import spec_lane_leak_violations
 from orchestrator.merge_lane.speculation_controller import (
     LiveTip,
     PermitLedger,
@@ -7725,6 +7726,9 @@ class SpeculativeMergeWorker:
               item); this check instead walks the actual queue contents —
               independent of the ledger's own bookkeeping — and would catch
               exactly that class of bug even though (b) stays green.
+          (d) spec-lane leak: no ``_spec-`` pool lane stays ASSIGNED without a
+              live in-flight entry accounting for it (task 11485); the rule is
+              :func:`~orchestrator.merge_lane.spec_lane_audit.spec_lane_leak_violations`.
 
         Returns ``[]`` immediately when ``not self._running``: ``stop()``
         deliberately over-releases both semaphores by ``depth + 1`` as a
@@ -7813,6 +7817,17 @@ class SpeculativeMergeWorker:
         except Exception as exc:  # pragma: no cover — defensive
             violations.append(
                 f'speculation_accounting_violations: merge-ahead-cap handoff check raised: {exc}'
+            )
+
+        # ── (d) spec-lane leak ───────────────────────────────────────────────
+        try:
+            violations.extend(spec_lane_leak_violations(
+                self._git_ops.spec_warm_lane_pool,
+                [obj for obj in self._live_items.values() if isinstance(obj, InflightEntry)],
+            ))
+        except Exception as exc:  # pragma: no cover — defensive
+            violations.append(
+                f'speculation_accounting_violations: spec-lane check raised: {exc}'
             )
 
         return violations
