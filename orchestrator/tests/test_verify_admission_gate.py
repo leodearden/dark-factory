@@ -965,14 +965,21 @@ class TestPriorityOrder:
             assert legs.granted == ['H', 'LO', 'HI']
 
 
+def _secs(start: datetime, end: datetime) -> float:
+    return (end - start).total_seconds()
+
+
 @pytest.mark.asyncio
 class TestPriorityGrantFacts:
     async def test_a_task_grant_carries_what_the_pick_read_from_the_anchor(self, tmp_path):
         anchor = datetime.now(UTC) - timedelta(seconds=600)
         answer = TaskPriority(tier='pinned', base_tier='low', pinned=True, pin_order=3, age_anchor=anchor)
         legs = _Legs(tmp_path, _PRIORITY)
+        request = _task_leg('A', _wired(_Lookup({'A': answer})), waited_secs=60.0)
 
-        await legs.hold('A', _task_leg('A', _wired(_Lookup({'A': answer})), waited_secs=60.0))
+        before = datetime.now(UTC)
+        await legs.hold('A', request)
+        after = datetime.now(UTC)
         await legs.finish()
 
         reading = legs.grants['A'].reading
@@ -980,20 +987,25 @@ class TestPriorityGrantFacts:
         assert reading.priority == answer
         assert (reading.priority.tier, reading.priority.base_tier) == ('pinned', 'low')
         assert reading.age.from_anchor is True
-        assert 600.0 <= reading.age.secs < 660.0
+        assert _secs(anchor, before) <= reading.age.secs <= _secs(anchor, after)
 
     async def test_with_no_anchor_the_reading_ages_from_the_plan_stamp(self, tmp_path):
         answer = TaskPriority(tier='high', base_tier='high', pinned=False)
         legs = _Legs(tmp_path, _PRIORITY)
+        request = _task_leg('A', _wired(_Lookup({'A': answer})), waited_secs=300.0)
+        arrived_at = request.plan_arrived_at
+        assert arrived_at is not None
 
-        await legs.hold('A', _task_leg('A', _wired(_Lookup({'A': answer})), waited_secs=300.0))
+        before = datetime.now(UTC)
+        await legs.hold('A', request)
+        after = datetime.now(UTC)
         await legs.finish()
 
         reading = legs.grants['A'].reading
         assert reading is not None
         assert reading.priority == answer
         assert reading.age.from_anchor is False
-        assert 300.0 <= reading.age.secs < 360.0
+        assert _secs(arrived_at, before) <= reading.age.secs <= _secs(arrived_at, after)
 
     async def test_a_background_grant_carries_no_reading(self, tmp_path):
         legs = _Legs(tmp_path, _PRIORITY)

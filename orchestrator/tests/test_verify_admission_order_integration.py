@@ -370,6 +370,11 @@ def _backdated(plan: AdmissionPlan, secs: float) -> AdmissionPlan:
     )
 
 
+def _recorded_age_bounds(anchor: datetime, before: datetime, after: datetime) -> tuple[float, float]:
+    """The ages a leg granted between *before* and *after* records from *anchor*, at the millisecond it keeps."""
+    return round((before - anchor).total_seconds(), 3), round((after - anchor).total_seconds(), 3)
+
+
 async def _one_leg(tmp_path: Path, config: OrchestratorConfig, plan: AdmissionPlan) -> AdmissionLeg:
     result = await run_verification(
         _worktree(tmp_path, 'wt'), config, _module('pkg', _sleep_cmd()), task_id=plan.task_id,
@@ -392,11 +397,14 @@ class TestPriorityLegRecord:
             AdmissionPlan.begin(role='task', task_id='7', priority=_wiring(answer, picks)), 300.0,
         )
 
+        before = datetime.now(UTC)
         leg = await _one_leg(tmp_path, _config(tmp_path, verify_admission_order='priority'), plan)
+        after = datetime.now(UTC)
 
         assert (leg.order, leg.tier, leg.base_tier, leg.age_from) == ('priority', 'low', 'low', 'plan_arrival')
         assert leg.age_secs is not None
-        assert 300.0 <= leg.age_secs < 360.0
+        earliest, latest = _recorded_age_bounds(plan.arrived_at, before, after)
+        assert earliest <= leg.age_secs <= latest
         assert picks == [answer]
 
     async def test_an_anchored_task_records_its_age_from_the_anchor(self, tmp_path):
@@ -405,11 +413,14 @@ class TestPriorityLegRecord:
         answer = TaskPriority(tier='pinned', pinned=True, base_tier='medium', pin_order=2, age_anchor=anchor)
         plan = AdmissionPlan.begin(role='task', task_id='8', priority=_wiring(answer, picks))
 
+        before = datetime.now(UTC)
         leg = await _one_leg(tmp_path, _config(tmp_path, verify_admission_order='priority'), plan)
+        after = datetime.now(UTC)
 
         assert (leg.tier, leg.base_tier, leg.age_from) == ('pinned', 'medium', 'anchor')
         assert leg.age_secs is not None
-        assert 3600.0 <= leg.age_secs < 3660.0
+        earliest, latest = _recorded_age_bounds(anchor, before, after)
+        assert earliest <= leg.age_secs <= latest
         assert picks == [answer]
 
     async def test_an_arrival_grant_records_no_reading_and_reports_no_pick(self, tmp_path):
