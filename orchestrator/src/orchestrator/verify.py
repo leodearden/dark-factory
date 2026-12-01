@@ -88,6 +88,7 @@ from orchestrator.verify_admission_gate import (
     AdmissionPolicy,
     AdmissionRequest,
     gate_for,
+    report_pick,
 )
 from orchestrator.verify_admission_record import (
     AdmissionLeg,
@@ -7720,6 +7721,7 @@ def admission_policy(config: OrchestratorConfig) -> AdmissionPolicy:
         slots=config.verify_admission_task_slots,
         order=config.verify_admission_order,
         promote_after_secs=config.verify_admission_background_promote_secs,
+        priority_age_secs=config.verify_admission_priority_age_secs,
     )
 
 
@@ -7751,6 +7753,7 @@ async def _admission_slot(
     gate = gate_for(Path(config.verify_admission_slots_dir))
     async with gate.admit(request, lambda: admission_policy(config)) as grant:
         _mark_plan_granted(grant.request)
+        report_pick(grant)
         async with _flock_slot(role, config) as held:
             yield replace(grant, slot_held=held)
 
@@ -10102,8 +10105,9 @@ async def run_scoped_verification(
     A gated *role* verifies as ONE admission plan, stamped here so every leg
     and retry keeps the plan's place in the admission gate's order, and
     recorded on *event_store* as a ``verify_admission_plan`` event (task 5628;
-    see :func:`_recorded_admission_plan`). A caller that moves a verify between
-    hosts passes its *admission_plan* so the plan keeps its arrival.
+    see :func:`_recorded_admission_plan`). The task-verify dispatcher passes
+    the *admission_plan* it began, which carries the priority wiring; a verify
+    it moves between hosts keeps that plan's arrival.
 
     Scoping modes (in priority order):
 

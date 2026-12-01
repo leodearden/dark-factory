@@ -194,6 +194,7 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
     'verify_admission_nice_merge': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
     'verify_admission_nice_task': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
     'verify_admission_order': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
+    'verify_admission_priority_age_secs': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
     'verify_admission_pytest_n': Classified(
         Fidelity.MERGE_NEUTRAL, f'{_ADMISSION} It changes xdist parallelism, never test selection.'
     ),

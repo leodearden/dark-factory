@@ -1213,6 +1213,8 @@ class EventType(StrEnum):
     #    outcome,           # 'returned' | 'raised'; a raised plan's legs never came back: []
     #    order,             # the legs' common order; null if a reload changed it mid-plan, or no legs
     #    plan_arrival_at, completed_at,
+    #    priority_at_arrival,  # {tier, base_tier, pinned, age_secs, age_from} read when the plan
+    #                          # began; null for a plan with no priority lookup or no task (task 8261)
     #    legs: [verify_admission_record.py::AdmissionLeg.to_dict()]}
     verify_admission_plan = 'verify_admission_plan'
     # verify_admission_heartbeat — from the harness watch
