@@ -17,7 +17,8 @@ reads as postconditions only.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,7 @@ from _workflow_helpers import (
 from shared.cli_invoke import AgentResult
 
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, TaskArtifacts
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.mcp.plan_tools import _add_plan_step, _confirm_plan, _create_plan
 from orchestrator.scheduler import TaskAssignment
@@ -56,34 +57,54 @@ _SEED = RepoSeed(
     message='base',
 )
 
-ArchitectAction = Callable[[TaskArtifacts], object]
+Action = Callable[['AmendmentScene'], object]
+"""What a stand-in agent does during its turn, against the live scene."""
 
 
 def _ok(envelope: Mapping[str, Any]) -> None:
     assert envelope.get('status') == 'ok', envelope
 
 
-def create_plan(files: Sequence[str] = (PLAN_FILE,)) -> ArchitectAction:
+def create_plan(files: Sequence[str] = (PLAN_FILE,)) -> Action:
     """``create_plan`` over whatever plan exists, as the architect's MCP call makes it."""
-    return lambda artifacts: _ok(
-        _create_plan(artifacts, TASK_ID, TITLE, 'analysis', list(files)),
+    return lambda scene: _ok(
+        _create_plan(scene.artifacts, TASK_ID, TITLE, 'analysis', list(files)),
     )
 
 
-def add_step(step_id: str, step_type: str, description: str | None = None) -> ArchitectAction:
-    return lambda artifacts: _ok(
-        _add_plan_step(artifacts, step_id, step_type, description or f'{step_id} {step_type}'),
+def add_step(step_id: str, step_type: str, description: str | None = None) -> Action:
+    return lambda scene: _ok(
+        _add_plan_step(scene.artifacts, step_id, step_type, description or f'{step_id} {step_type}'),
     )
 
 
-def confirm() -> ArchitectAction:
-    return lambda artifacts: _ok(_confirm_plan(artifacts))
+def confirm() -> Action:
+    return lambda scene: _ok(_confirm_plan(scene.artifacts))
+
+
+def commit(files: Mapping[str, str], message: str) -> Action:
+    """A real commit on the task branch writing *files*."""
+    return lambda scene: scene.commit(files, message)
+
+
+def mark(step_id: str, sha: str | None = None) -> Action:
+    """Mark *step_id* done at *sha*, by default the task branch's HEAD."""
+    def act(scene: AmendmentScene) -> None:
+        assert scene.artifacts.mark_step_committed(step_id, sha or scene.head())
+    return act
 
 
 @dataclass(frozen=True)
 class Dispatch:
     outcome: WorkflowOutcome
     prompts: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Execution:
+    outcome: WorkflowOutcome
+    session_id: str
+    prompts: list[str]
 
 
 class AmendmentScene:
@@ -94,11 +115,13 @@ class AmendmentScene:
         self.git_ops = _make_git_ops(self.repo)
         self.config = _config(
             self.repo, revalidation_skip_enabled=True, plan_text_fp_gate_enabled=True,
+            max_execute_iterations=1,
         )
         self.artifacts = TaskArtifacts(self.worktree)
         self.artifacts.init(TASK_ID, TITLE, '', base_commit=self.main_sha())
         self.event_store = EventStore(tmp_path / 'runs.db', run_id='amendment-delivery')
         self._metadata = FakeMetadataBackend()
+        self._text: dict[str, str | None] = {'description': '', 'details': None}
         self._refused_recall = AsyncMock(side_effect=ConnectionRefusedError('no memory in tests'))
         with memory_transport(self._refused_recall):
             self.briefing = BriefingAssembler(self.config)
@@ -116,8 +139,27 @@ class AmendmentScene:
         git(self.repo, 'commit', '-q', '-m', f'main advances: {", ".join(files)}')
         return self.main_sha()
 
+    def head(self) -> str:
+        return git(self.worktree, 'rev-parse', 'HEAD')
+
+    def commit(self, files: Mapping[str, str], message: str) -> str:
+        """A real commit on the task branch writing *files*; returns its sha."""
+        for rel, text in files.items():
+            path = self.worktree / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        git(self.worktree, 'add', '--', *files)
+        git(self.worktree, 'commit', '-q', '-m', message)
+        return self.head()
+
     def plan(self) -> dict:
         return self.artifacts.read_plan()
+
+    def strip_fingerprint(self) -> None:
+        """The post-migration plan: every key it has, less ``_task_text_fp``."""
+        plan = self.artifacts.read_plan()
+        del plan[PLAN_TASK_TEXT_FP_KEY]
+        self.artifacts.write_plan(plan)
 
     def metadata(self) -> dict:
         return dict(self._metadata.blob)
@@ -133,21 +175,63 @@ class AmendmentScene:
             if all(event['data'].get(key) == value for key, value in data.items())
         ]
 
+    def count(self, event_type: EventType, **data: object) -> int:
+        return len(self.events(event_type, **data))
+
     async def dispatch(
         self,
         description: str,
         details: str | None = None,
-        architect: Sequence[ArchitectAction] = (),
+        architect: Sequence[Action] = (),
     ) -> Dispatch:
         """One PLAN phase of a fresh dispatch at this task text; the architect runs *architect*."""
         workflow = self._workflow(description, details)
         prompts: list[str] = []
+        with self._agent(prompts, architect):
+            outcome = await workflow._plan()
+        return Dispatch(outcome=outcome, prompts=prompts)
 
+    async def execute(
+        self,
+        description: str,
+        details: str | None = None,
+        *,
+        implementer: Sequence[Action],
+        amend_to: tuple[str, str | None] | None = None,
+    ) -> Execution:
+        """A dispatch that takes the plan as it stands, then runs ONE implementer iteration.
+
+        The PLAN phase must take the revalidation skip, which hands the plan to
+        this session as production does. *amend_to* rewrites the task text in
+        the task store AND on this running workflow's own task dict, during the
+        implementer's turn.
+        """
+        workflow = self._workflow(description, details)
+        with self._agent([], ()):
+            planned = await workflow._plan()
+        assert planned is WorkflowOutcome.PLANNED, planned
+
+        def amend() -> None:
+            if amend_to is not None:
+                self._text = {'description': amend_to[0], 'details': amend_to[1]}
+                workflow.task.update(self._text)
+
+        prompts: list[str] = []
+        with self._agent(prompts, [*implementer, lambda _scene: amend()]):
+            outcome = await workflow._execute_iterations()
+        return Execution(outcome=outcome, session_id=workflow.session_id, prompts=prompts)
+
+    @contextmanager
+    def _agent(self, prompts: list[str], actions: Sequence[Action]) -> Iterator[None]:
+        """Stand in for the agent subprocess: record the prompt, run *actions*, succeed.
+
+        A second invocation in one phase fails the row, since no row scripts one.
+        """
         async def stand_in_agent(**kwargs: Any) -> AgentResult:
-            assert not prompts, 'the scripted architect was invoked a second time'
+            assert not prompts, 'the stand-in agent was invoked a second time'
             prompts.append(kwargs['prompt'])
-            for action in architect:
-                action(self.artifacts)
+            for action in actions:
+                action(self)
             return AgentResult(
                 success=True, output='done', cost_usd=0.5, duration_ms=1_000, turns=3,
             )
@@ -156,18 +240,22 @@ class AmendmentScene:
             patch('orchestrator.workflow.invoke_with_cap_retry', side_effect=stand_in_agent),
             memory_transport(self._refused_recall),
         ):
-            outcome = await workflow._plan()
-        return Dispatch(outcome=outcome, prompts=prompts)
+            yield
+
+    def _stored_task(self) -> dict:
+        return {
+            'id': TASK_ID, 'title': TITLE, **self._text,
+            'status': 'in-progress', 'metadata': self.metadata(),
+        }
 
     def _workflow(self, description: str, details: str | None) -> TaskWorkflow:
-        metadata = self.metadata()
-        task = {
-            'id': TASK_ID, 'title': TITLE, 'description': description, 'details': details,
-            'status': 'in-progress', 'metadata': metadata,
-        }
+        """A fresh dispatch, reading this task text and the stored metadata."""
+        self._text = {'description': description, 'details': details}
+        task = self._stored_task()
         scheduler = MagicMock()
         scheduler.set_task_status = AsyncMock()
-        wire_metadata_backend(scheduler, self._metadata, seed=metadata, grants=True)
+        wire_metadata_backend(scheduler, self._metadata, seed=task['metadata'], grants=True)
+        scheduler.get_task = AsyncMock(side_effect=lambda _task_id: self._stored_task())
         workflow = TaskWorkflow(
             assignment=TaskAssignment(task_id=TASK_ID, task=task, modules=[]),
             config=self.config,
