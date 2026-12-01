@@ -231,6 +231,12 @@ async def _wait_for_finalizing_head_mid_advance(
     )
 
 
+def _pending_tasks() -> set[asyncio.Task]:
+    """Every not-done task on the running loop other than the caller's own."""
+    current = asyncio.current_task()
+    return {t for t in asyncio.all_tasks() if t is not current and not t.done()}
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -630,6 +636,11 @@ async def test_cancelled_owned_request_is_kept_in_the_journal(
         worker_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await worker_task
+
+    leftover = _pending_tasks()
+    assert not leftover, (
+        f'tasks outlived the stopped worker: {sorted(map(repr, leftover))}'
+    )
 
 
 # ---------------------------------------------------------------------------
