@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _briefing_helpers import memory_transport
@@ -69,6 +69,11 @@ _SEED = RepoSeed(
 
 Action = Callable[['AmendmentScene'], object]
 """What a stand-in agent does during its turn, against the live scene."""
+
+
+class _TaskText(TypedDict):
+    description: str
+    details: str | None
 
 
 class _Request(Protocol):
@@ -199,7 +204,7 @@ class AmendmentScene:
         self.artifacts.init(TASK_ID, TITLE, '', base_commit=self.main_sha())
         self.event_store = EventStore(tmp_path / 'runs.db', run_id='amendment-delivery')
         self._metadata = FakeMetadataBackend()
-        self._text: dict[str, str | None] = {'description': '', 'details': None}
+        self._text: _TaskText = {'description': '', 'details': None}
         self._refused_recall = AsyncMock(side_effect=ConnectionRefusedError('no memory in tests'))
         with memory_transport(self._refused_recall):
             self.briefing = BriefingAssembler(self.config)
