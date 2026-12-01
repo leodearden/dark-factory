@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _campaign_gate_helpers import eval_base_config
 from _eval_diff_repo import repo_with_commit
+from _eval_workflow_cell import executor_task, stub_workflow_cell
+from shared.vllm_bridge_route import BridgeSettings
 
 from orchestrator.config import ModelsConfig, PriceEntry
+from orchestrator.evals import runner
 from orchestrator.evals.cell_sandbox import CellSandbox
+from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest
+from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import collect_metrics
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.routing import DispatchedRoute, RoutingDecision
@@ -32,6 +39,7 @@ def _workflow() -> MagicMock:
     wf.metrics.total_cost_usd = 0.0
     wf.metrics.judge_cost_usd = 0.0
     wf.metrics.dispatched_routes = []
+    wf.metrics.bridge_settings = None
     wf.config.models = ModelsConfig()
     wf.config.env_overrides = {}
     wf.config.max_execute_iterations = 20
@@ -380,3 +388,89 @@ class TestCollectMetricsRecordsDispatchedModels:
         m = await _collect(repo, base)
 
         assert m.dispatched_models == {}
+
+
+@pytest.mark.asyncio
+class TestBridgeConfoundIsRecorded:
+    """What shared.vllm_bridge did to a cell's claude calls reaches its EvalResult (task 9969)."""
+
+    async def test_a_bridged_cell_records_the_cap_and_the_forced_stream(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _workflow()
+        wf.metrics.bridge_settings = BridgeSettings(stream_forced_off=True, output_cap=8192)
+
+        m = await _collect(repo, base, workflow=wf, endpoint_kind=EndpointKind.SELF_HOSTED_VLLM)
+
+        assert m.bridged is True
+        assert m.stream_forced_off is True
+        assert m.output_cap == 8192
+        record = m.to_dict()
+        assert record['bridged'] is True
+        assert record['stream_forced_off'] is True
+        assert record['output_cap'] == 8192
+
+    async def test_an_unbridged_cell_records_no_bridge(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base)
+
+        assert m.bridged is False
+        assert m.stream_forced_off is False
+        assert m.output_cap is None
+
+    async def test_a_legacy_cell_reads_back_as_not_recorded(self):
+        m = EvalMetrics.from_dict({})
+
+        assert m.bridged is None
+        assert m.stream_forced_off is None
+        assert m.output_cap is None
+
+    async def test_a_cell_whose_collection_raised_still_records_its_bridge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, BridgeSettings(stream_forced_off=True, output_cap=8192),
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.bridged is True
+        assert m.stream_forced_off is True
+        assert m.output_cap == 8192
+
+    async def test_an_unreadable_bridge_record_on_a_failed_collection_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(tmp_path, monkeypatch, object())
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.bridged is None
+        assert m.stream_forced_off is None
+        assert m.output_cap is None
+
+
+async def _raising_collect(_wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind):
+    raise RuntimeError('metric collection exploded')
+
+
+async def _failed_collection_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge_settings: object,
+) -> EvalResult:
+    """The persisted cell of a run whose workflow holds *bridge_settings* and whose metric collection raised."""
+    workflow = MagicMock()
+
+    async def run():
+        return SimpleNamespace(outcome='done')
+
+    workflow.run = run
+    workflow.metrics.dispatched_routes = []
+    workflow.metrics.bridge_settings = bridge_settings
+    stub_workflow_cell(monkeypatch, executor_task(tmp_path), workflow, collect=_raising_collect)
+    store = ResultStore(tmp_path / 'results')
+
+    await runner.run_eval(
+        Path('/fake/task.json'), EvalConfig('qwen-vllm', 'claude', 'qwen', 'max', endpoint_kind=EndpointKind.SELF_HOSTED_VLLM),
+        eval_base_config(tmp_path), usage_gate=None, store=store,
+    )
+
+    [persisted] = store.load_all()
+    return persisted

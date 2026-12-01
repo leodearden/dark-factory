@@ -598,3 +598,64 @@ class TestEndpointSlatePin:
         from orchestrator.evals.configs import get_config_by_name
 
         assert get_config_by_name('deepseek-v4-endpoint') is None
+
+
+class TestEndpointBundlesReachTheVendorDirectly:
+    """Every vendor bundle is an official Anthropic-format endpoint, so no vLLM bridge fronts it (task 9969)."""
+
+    @pytest.fixture(autouse=True)
+    def _vendor_credentials(self, monkeypatch):
+        from orchestrator.evals import configs
+
+        monkeypatch.setenv(configs.MIMO_BASE_URL_ENV, 'https://token-plan-ams.xiaomimimo.com/anthropic')
+        for token_env in (
+            configs.MIMO_AUTH_TOKEN_ENV,
+            configs.GLM_AUTH_TOKEN_ENV,
+            configs.DEEPSEEK_AUTH_TOKEN_ENV,
+            configs.MINIMAX_AUTH_TOKEN_ENV,
+            configs.KIMI_AUTH_TOKEN_ENV,
+        ):
+            monkeypatch.setenv(token_env, 'k')
+
+    @staticmethod
+    def _bundle(name):
+        from orchestrator.evals.configs import claude_endpoint_candidates
+
+        return {c.name: c for c in claude_endpoint_candidates()}[name]
+
+    @pytest.mark.parametrize('name', list(_SLATE_MODELS_BY_NAME))
+    def test_the_bundle_turns_the_bridge_off(self, name):
+        from shared.vllm_bridge_route import bridge_upstream
+
+        assert bridge_upstream(self._bundle(name).env_overrides) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('name', ['glm-5.3-endpoint', 'mimo-v2.6-pro-endpoint'])
+    async def test_the_cli_is_spawned_against_the_vendor_url(self, name, tmp_path, monkeypatch):
+        from shared.testing_cli_runner import (
+            RecordingRunner,
+            canned_claude_result,
+            pin_claude_binary,
+        )
+
+        from orchestrator.agents.invoke import invoke_agent
+
+        bundle = self._bundle(name)
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+
+        result = await invoke_agent(
+            prompt='p',
+            system_prompt='s',
+            cwd=tmp_path,
+            model=bundle.model,
+            backend='claude',
+            sandbox_modules=None,
+            env_overrides=bundle.env_overrides,
+            runner=runner,
+        )
+
+        assert runner.calls
+        for spawn in runner.calls:
+            assert spawn.env['ANTHROPIC_BASE_URL'] == bundle.env_overrides['ANTHROPIC_BASE_URL']
+        assert result.bridge_settings is None

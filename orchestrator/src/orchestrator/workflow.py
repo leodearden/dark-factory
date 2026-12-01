@@ -72,6 +72,7 @@ from shared.transcript_archive import (
     restore_archived_transcript,
 )
 from shared.usage_gate import SessionBudgetExhausted as _SessionBudgetExhausted
+from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 
 from orchestrator import chronic_flake
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
@@ -1308,6 +1309,20 @@ class WorkflowMetrics:
     judge_early_exits: int = 0
     # One entry per returned invocation; read by evals/runner.py::collect_metrics.
     dispatched_routes: list[DispatchedRoute] = field(default_factory=list)
+    bridge_settings: BridgeSettings | None = None
+
+    def record_invocation(self, result: AgentResult, route: DispatchedRoute) -> None:
+        """Fold one returned invocation into the totals."""
+        self.total_cost_usd += result.cost_usd
+        self.total_duration_ms += result.duration_ms
+        self.agent_invocations += 1
+        self.dispatched_routes.append(route)
+        self.total_turns += result.turns
+        self.total_input_tokens += result.input_tokens or 0
+        self.total_output_tokens += result.output_tokens or 0
+        self.total_cache_read_tokens += result.cache_read_tokens or 0
+        self.total_cache_create_tokens += result.cache_create_tokens or 0
+        self.bridge_settings = combine_bridge_settings(self.bridge_settings, result.bridge_settings)
 
 
 class _PriorImplStatus(NamedTuple):
@@ -15883,18 +15898,7 @@ class TaskWorkflow:
         # do not advance either field).
         self._last_completed_role = role.name
 
-        # Track metrics
-        self.metrics.total_cost_usd += result.cost_usd
-        self.metrics.total_duration_ms += result.duration_ms
-        self.metrics.agent_invocations += 1
-        self.metrics.dispatched_routes.append(
-            DispatchedRoute(role.name, decision, result.model_id),
-        )
-        self.metrics.total_turns += result.turns
-        self.metrics.total_input_tokens += result.input_tokens or 0
-        self.metrics.total_output_tokens += result.output_tokens or 0
-        self.metrics.total_cache_read_tokens += result.cache_read_tokens or 0
-        self.metrics.total_cache_create_tokens += result.cache_create_tokens or 0
+        self.metrics.record_invocation(result, DispatchedRoute(role.name, decision, result.model_id))
 
         logger.info(
             'Task %s [%s]: success=%s cost=$%.2f turns=%d timeout=%.0fs',

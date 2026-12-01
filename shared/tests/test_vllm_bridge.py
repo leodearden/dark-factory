@@ -20,6 +20,7 @@ from shared.vllm_bridge import (
     _normalize_tool_use_block,
     _translate_messages_response,
 )
+from shared.vllm_bridge_route import BridgeSettings
 
 
 def _site_port(site: web.TCPSite) -> int:
@@ -426,6 +427,25 @@ async def mock_upstream_models():
 
 
 @pytest.fixture
+async def mock_upstream_models_with_len():
+    """Start a mock upstream whose /v1/models reports a vLLM-style max_model_len."""
+    app = web.Application()
+
+    async def models_handler(request):
+        return web.json_response({'data': [{'id': 'test', 'max_model_len': 131072}]})
+
+    app.router.add_route('*', '/v1/models', models_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0)
+    await site.start()
+    port = _site_port(site)
+    url = f'http://127.0.0.1:{port}'
+    yield url
+    await runner.cleanup()
+
+
+@pytest.fixture
 async def mock_upstream_messages():
     """Start a mock upstream server for /v1/messages with vLLM-style tool_calls response."""
     app = web.Application()
@@ -744,3 +764,56 @@ class TestVllmBridgeUpstreamHeaders:
 
         upstream_headers = _only_request_to(received, path)
         assert 'content-encoding' not in upstream_headers
+
+
+@pytest.mark.asyncio
+class TestVllmBridgeSettings:
+
+    async def test_a_failed_discovery_reports_the_fallback_cap(self):
+        """A vendor endpoint answers /v1/models with no max_model_len: the 32000->8192 clamp."""
+        bridge = VllmBridge(upstream_url='http://127.0.0.1:1')
+        await bridge.start()
+        try:
+            assert bridge.settings == BridgeSettings(stream_forced_off=True, output_cap=8192)
+        finally:
+            await bridge.stop()
+
+    async def test_an_explicit_cap_is_reported(self):
+        bridge = VllmBridge(upstream_url='http://127.0.0.1:1', max_output_tokens=20000)
+        await bridge.start()
+        try:
+            assert bridge.settings.output_cap == 20000
+        finally:
+            await bridge.stop()
+
+    async def test_a_discovered_context_length_sets_the_cap(self, mock_upstream_models_with_len):
+        bridge = VllmBridge(upstream_url=mock_upstream_models_with_len)
+        await bridge.start()
+        try:
+            assert bridge.settings.output_cap == 131072 // 4
+        finally:
+            await bridge.stop()
+
+    async def test_the_reported_settings_are_what_the_upstream_received(
+        self, mock_upstream_stream_capture
+    ):
+        upstream_url, received = mock_upstream_stream_capture
+        bridge = VllmBridge(upstream_url=upstream_url)
+        await bridge.start()
+        try:
+            async with (
+                aiohttp.ClientSession() as session,
+                session.post(
+                    bridge.url + '/v1/messages',
+                    json={'model': 'x', 'stream': True, 'max_tokens': 32000, 'messages': []},
+                ) as resp,
+            ):
+                assert resp.status == 200
+            settings = bridge.settings
+        finally:
+            await bridge.stop()
+
+        [forwarded] = received
+        assert settings.stream_forced_off is True
+        assert forwarded['stream'] is False
+        assert forwarded['max_tokens'] == settings.output_cap

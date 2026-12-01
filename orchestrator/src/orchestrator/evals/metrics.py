@@ -9,6 +9,8 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from shared.vllm_bridge_route import BridgeSettings
+
 # The per-token cost formula and its primitives have a SINGLE home in
 # agents.token_pricing, a leaf module that invoke._estimate_cost prices through
 # too, so runtime and eval figures cannot drift apart.
@@ -148,6 +150,11 @@ class EvalMetrics:
     # architect config on an architect cell. None for a cell recorded before
     # task 9970.
     endpoint_kind: EndpointKind | None = None
+    # What shared.vllm_bridge did to this cell's claude calls (task 9969; bridge_stamps). None:
+    # not recorded (a cell from before these fields, the architect path, or an unreadable record).
+    bridged: bool | None = None
+    stream_forced_off: bool | None = None
+    output_cap: int | None = None
     workflow_duration_ms: int = 0
     turns_used: int = 0
     iterations: int = 0          # implementer re-invocations
@@ -426,6 +433,28 @@ def off_pin_roles(dispatched: Mapping[str, list[DispatchRecord]] | None) -> list
             and record['model'] != record['configured_model']
             for record in records
         )
+    )
+
+
+class BridgeStamps(TypedDict):
+    """The :class:`EvalMetrics` fields that record what shared.vllm_bridge did to a cell."""
+
+    bridged: bool
+    stream_forced_off: bool
+    output_cap: int | None
+
+
+def bridge_stamps(settings: BridgeSettings | None) -> BridgeStamps:
+    """The bridge fields of a cell whose workflow's combined bridge settings are *settings*.
+
+    Raises TypeError for anything that is neither a BridgeSettings nor None.
+    """
+    if settings is None:
+        return BridgeStamps(bridged=False, stream_forced_off=False, output_cap=None)
+    if not isinstance(settings, BridgeSettings):
+        raise TypeError(f'not a BridgeSettings: {settings!r}')
+    return BridgeStamps(
+        bridged=True, stream_forced_off=settings.stream_forced_off, output_cap=settings.output_cap,
     )
 
 
