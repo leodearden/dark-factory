@@ -4003,9 +4003,16 @@ class Scheduler:
         return pin is not None and pin.lapsed and task_id not in overrides
 
     def _awaits_pin_slot(self, finding: Finding, overrides: Mapping[str, OverrideRow]) -> bool:
-        """Whether *finding* is a capped task that only a free watchdog pin slot can serve."""
+        """Whether *finding* is an already-reported task's pin-gate firing that only a free watchdog pin slot can serve."""
         tid = finding.facts.task_id
-        return finding.gate.pins and tid in self._watchdog_state.waiting() and tid not in overrides
+        return finding.gate.pins and self._already_reported(tid) and tid not in overrides
+
+    def _already_reported(self, task_id: str) -> bool:
+        """Whether *task_id* waits in the cap cohort or is escalated: a cap turn-away of it has nothing new to say."""
+        return (
+            task_id in self._watchdog_state.waiting()
+            or self._streak_starvation.is_escalated(task_id)
+        )
 
     def _rehydrate_starvation_escalated(self) -> None:
         """Seed the escalated set, once per process, from open watchdog escalations.
@@ -4033,14 +4040,15 @@ class Scheduler:
     async def _deliver_starvation_findings(
         self, ctx: TickContext, findings: list[Finding], free_slots: int, now: datetime,
     ) -> None:
-        """Deliver this pass's findings oldest first, auto-pinning within *free_slots*.
+        """Deliver this pass's findings in pin-slot order, auto-pinning within *free_slots*.
 
         A pin-gate finding the cap turns away files no escalation of its own:
         it is delivered once and joins the durable waiting cohort until a slot
-        frees, and the cap L1 speaks for the cohort.  A failure on one finding
-        is logged and leaves it undelivered, to retry next tick (PROPERTY 1).
+        frees, and the cap L1 speaks for the cohort; one already reported
+        delivers nothing.  A failure on one finding is logged and leaves it
+        undelivered, to retry next tick (PROPERTY 1).
         """
-        for finding in sorted(findings, key=lambda f: f.facts.eligible_age_secs, reverse=True):
+        for finding in sorted(findings, key=self._pin_slot_order):
             tid = finding.facts.task_id
             row = ctx.overrides.get(tid)
             try:
@@ -4053,7 +4061,7 @@ class Scheduler:
                 if row is None and outcome.auto_pinned:
                     free_slots -= 1
                 capped = outcome.disposition is StarvationDisposition.CAP_REACHED
-                if capped and tid in self._watchdog_state.waiting():
+                if capped and self._already_reported(tid):
                     continue
                 await self._deliver_starvation_finding(finding, outcome)
             except Exception:
@@ -4061,6 +4069,16 @@ class Scheduler:
                     'Starvation watchdog delivery for %s raised; retrying next tick',
                     tid, exc_info=True,
                 )
+
+    def _pin_slot_order(self, finding: Finding) -> tuple[bool, float, float]:
+        """Never pinned first, then least recently pinned, then oldest first.
+
+        No task is pinned again while a waiting task has not been pinned since
+        it became ready (task 12331).
+        """
+        pin = self._watchdog_state.pin(finding.facts.task_id)
+        pinned_at = 0.0 if pin is None else pin.pinned_at.timestamp()
+        return (pin is not None, pinned_at, -finding.facts.eligible_age_secs)
 
     def _starvation_pin(
         self,
