@@ -51,12 +51,14 @@ from shared.cli_invoke import (
 from shared.cost_store import CapReason
 from shared.invocation_outcome import classify_invocation
 from shared.testing import make_gate_mock
+from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.testing_stdin import (
     STDIN_DIGEST_STUB,
     STDIN_STARVATION_STUB,
     make_starving_exec,
 )
+from shared.vllm_bridge_route import VLLM_BRIDGE_ENV, BridgeSettings, bridge_off_env
 
 
 class TestToTokenCount:
@@ -1887,6 +1889,74 @@ class TestVllmBridgeActivation:
         mock_instance.stop.assert_awaited_once()
         # subprocess was never reached (start raised before run_cli_subprocess)
         assert not captured_kwargs
+
+
+@pytest.mark.asyncio
+class TestVllmBridgeRouting:
+    """Whether the child reaches its ANTHROPIC_BASE_URL through the bridge, and what AgentResult records."""
+
+    async def test_an_endpoint_marked_bridge_off_is_reached_directly(self, tmp_path, monkeypatch):
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+
+        result = await invoke_claude_agent(
+            prompt='hello',
+            system_prompt='sys',
+            cwd=tmp_path,
+            env_overrides={
+                'ANTHROPIC_BASE_URL': 'https://vendor.invalid/anthropic',
+                'ANTHROPIC_AUTH_TOKEN': 'k',
+                **bridge_off_env(),
+            },
+            runner=runner,
+        )
+
+        [spawn] = runner.calls
+        assert spawn.env['ANTHROPIC_BASE_URL'] == 'https://vendor.invalid/anthropic'
+        assert result.bridge is None
+
+    async def test_a_bridged_endpoint_records_the_bridge_settings(self, tmp_path, monkeypatch):
+        pytest.importorskip('aiohttp')
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+
+        result = await invoke_claude_agent(
+            prompt='hello',
+            system_prompt='sys',
+            cwd=tmp_path,
+            env_overrides={'ANTHROPIC_BASE_URL': 'http://127.0.0.1:1'},
+            runner=runner,
+        )
+
+        [spawn] = runner.calls
+        assert spawn.env['ANTHROPIC_BASE_URL'].startswith('http://127.0.0.1:')
+        assert spawn.env['ANTHROPIC_BASE_URL'] != 'http://127.0.0.1:1'
+        assert result.bridge == BridgeSettings(stream_forced_off=True, output_cap=8192)
+
+    async def test_no_endpoint_records_no_bridge(self, tmp_path, monkeypatch):
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+
+        result = await invoke_claude_agent(
+            prompt='hello', system_prompt='sys', cwd=tmp_path, env_overrides=None, runner=runner,
+        )
+
+        assert result.bridge is None
+
+    async def test_a_malformed_marker_is_refused_before_spawning(self, tmp_path, monkeypatch):
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+
+        with pytest.raises(ValueError, match='DF_VLLM_BRIDGE'):
+            await invoke_claude_agent(
+                prompt='hello',
+                system_prompt='sys',
+                cwd=tmp_path,
+                env_overrides={'ANTHROPIC_BASE_URL': 'https://x', VLLM_BRIDGE_ENV: 'yes'},
+                runner=runner,
+            )
+
+        assert runner.calls == []
 
 
 # ── run_cli_subprocess timed_out flag ─────────────────────────────────────────
