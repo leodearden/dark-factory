@@ -209,6 +209,12 @@ class DispatchDecision:
     red_confirmed_locally: RedConfirmation | None
     remote_wait_secs: float | None
     """Arrival to the remote turn, when the verify ran remote; else None."""
+    recorded_at: datetime
+    remote_runner: str | None = None
+    """The host whose remote verdict this attempt obtained, even when a local re-run was returned."""
+    host_lane: str = ''
+    host_lane_kept: bool = False
+    host_lane_note: str = ''
 
     def __post_init__(self) -> None:
         if self.reason not in get_args(DispatchReason):
@@ -217,6 +223,14 @@ class DispatchDecision:
             )
         if self.remote_wait_secs is not None and self.remote_wait_secs < 0:
             raise ValueError(f'remote_wait_secs must be >= 0, got {self.remote_wait_secs!r}')
+        if self.remote_runner is None and (
+            self.host_lane or self.host_lane_kept or self.host_lane_note
+        ):
+            raise ValueError(
+                'a dispatch with no remote result carries no lane facts, got '
+                f'host_lane={self.host_lane!r}, host_lane_kept={self.host_lane_kept!r}, '
+                f'host_lane_note={self.host_lane_note!r}'
+            )
 
     @property
     def decision(self) -> Literal['remote', 'local']:
@@ -237,6 +251,11 @@ class DispatchDecision:
                 self.red_confirmed_locally.to_dict() if self.red_confirmed_locally else None
             ),
             'remote_wait_secs': self.remote_wait_secs,
+            'recorded_at': self.recorded_at.isoformat(),
+            'remote_runner': self.remote_runner,
+            'host_lane': self.host_lane,
+            'host_lane_kept': self.host_lane_kept,
+            'host_lane_note': self.host_lane_note,
         }
 
 
@@ -350,8 +369,12 @@ class _DecisionDraft:
     cross_check: CrossCheck | None = None
     red_confirmed_locally: RedConfirmation | None = None
     remote_wait_secs: float | None = None
+    remote_runner: str | None = None
+    host_lane: str = ''
+    host_lane_kept: bool = False
+    host_lane_note: str = ''
 
-    def freeze(self) -> DispatchDecision:
+    def freeze(self, *, recorded_at: datetime) -> DispatchDecision:
         return DispatchDecision(
             runner=self.runner,
             reason=self.reason if self.reason is not None else 'dispatcher_error',
@@ -362,6 +385,11 @@ class _DecisionDraft:
             cross_check=self.cross_check,
             red_confirmed_locally=self.red_confirmed_locally,
             remote_wait_secs=self.remote_wait_secs,
+            recorded_at=recorded_at,
+            remote_runner=self.remote_runner,
+            host_lane=self.host_lane,
+            host_lane_kept=self.host_lane_kept,
+            host_lane_note=self.host_lane_note,
         )
 
 
@@ -545,9 +573,9 @@ class TaskVerifyDispatcher(DispatchRecords):
         try:
             result = await self._dispatch(call, policy, draft)
         except Exception:
-            self._record(call, draft.freeze())
+            self._record(call, draft.freeze(recorded_at=datetime.now(UTC)))
             raise
-        self._record(call, draft.freeze())
+        self._record(call, draft.freeze(recorded_at=datetime.now(UTC)))
         return result
 
     def decision_for(self, task_id: str, attempt_id: int) -> DispatchDecision | None:
@@ -808,7 +836,7 @@ class TaskVerifyDispatcher(DispatchRecords):
 def _write_sidecar(
     archive_root: Path, task_id: str, attempt_id: int, decision: DispatchDecision,
 ) -> None:
-    stamp = datetime.now(UTC).strftime(_SIDECAR_STAMP_FMT)
+    stamp = decision.recorded_at.strftime(_SIDECAR_STAMP_FMT)
     path = archive_root / task_id / f'attempt-{attempt_id}.dispatch-{stamp}.json'
     try:
         atomic_write_text(
