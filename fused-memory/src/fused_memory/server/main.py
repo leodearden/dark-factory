@@ -26,7 +26,7 @@ from functools import partial  # noqa: E402
 from shared.systemd_listeners import take_systemd_listeners  # noqa: E402
 
 from fused_memory.config.checkout_anchor import (  # noqa: E402  # debt: task 10130
-    anchor_at_checkout,
+    resolve_data_dir,
 )
 from fused_memory.config.schema import (  # noqa: E402
     DedupOutageDetectorConfig,
@@ -616,37 +616,29 @@ async def run_server():
     embedder_probe.start()
     systemd_listeners = take_systemd_listeners()
 
-    # Initialize memory service
-    memory_service = MemoryService(config)
-    await memory_service.initialize()
-
-    # Initialize write journal
+    from fused_memory.models.scope import (
+        configured_known_projects_map,
+        configured_primary_root,
+    )
     from fused_memory.services.journal_retention import prune_every_table_at_startup
     from fused_memory.services.write_journal import WriteJournal
     from fused_memory.services.write_ops_retention import run_periodic_write_ops_prune
 
+    # MemoryService is constructed with its collaborators, so they come first.
     write_journal = WriteJournal(resolve_data_dir(config))
     await write_journal.initialize()
-    memory_service.set_write_journal(write_journal)
 
-    # Reconcile any crash-mid-write dual-store mem0 intents (task 2710).
-    # The journal is wired only after memory_service.initialize() (which sets
-    # self.mem0 / self.durable_queue), so this must run here rather than inside
-    # initialize(). Idempotent — no pending intents ⇒ no-op — so it is safe to
-    # run on every startup; a partial dual write is thus never left SILENT.
-    await _recover_mem0_intents_at_startup(memory_service)
-
-    # Must follow mem0 intent recovery, so no still-pending intent is pruned.
-    _pruned = await prune_every_table_at_startup(write_journal, config.write_journal)
-    if any(_pruned.values()):
-        logger.info(f'write journal retention prune at startup: {_pruned}')
+    # The registry's derivation rule lives in
+    # models/scope.py::configured_known_projects_map (GraphitiBackend calls it
+    # too).  This SNAPSHOT is shared with MemoryService, ProjectPrefixRegistry,
+    # ReconciliationHarness and TicketJanitor (task 1164).
+    _known_projects_map = configured_known_projects_map(config.taskmaster)
 
     # Initialize task backend (SqliteTaskBackend).
     taskmaster = None
     task_interceptor = None
     if config.taskmaster:
         taskmaster = await _build_task_backend(config.taskmaster, config.task_metadata)
-        memory_service.taskmaster = taskmaster
         try:
             # start() opens SQLite connections lazily on first project access;
             # returns once the backend is usable.
@@ -657,10 +649,40 @@ async def run_server():
                 '  Task backend: start failed (%s), will retry on next tool call', e,
             )
 
-    # Initialize reconciliation system
-    harness_loop_task = None
     recon_journal = None
     recon_ledger = None
+    if config.reconciliation and config.reconciliation.enabled:
+        from fused_memory.reconciliation.journal import ReconciliationJournal
+
+        recon_journal = ReconciliationJournal(resolve_data_dir(config))
+        await recon_journal.initialize()
+        recon_journal.set_write_journal(write_journal)
+        if config.reconciliation.recon_ledger_enabled:
+            recon_ledger = await _build_recon_ledger_store(resolve_data_dir(config))
+
+    memory_service = MemoryService(
+        config,
+        write_journal=write_journal,
+        known_projects=_known_projects_map,
+        taskmaster=taskmaster,
+        recon_journal=recon_journal,
+        recon_ledger=recon_ledger,
+    )
+    await memory_service.initialize()
+
+    # Reconcile any crash-mid-write dual-store mem0 intents (task 2710) before
+    # any writer runs; the journal is wired at construction. Idempotent — no
+    # pending intents ⇒ no-op — so it is safe to run on every startup; a
+    # partial dual write is thus never left SILENT.
+    await _recover_mem0_intents_at_startup(memory_service)
+
+    # Must follow mem0 intent recovery, so no still-pending intent is pruned.
+    _pruned = await prune_every_table_at_startup(write_journal, config.write_journal)
+    if any(_pruned.values()):
+        logger.info(f'write journal retention prune at startup: {_pruned}')
+
+    # Initialize reconciliation system
+    harness_loop_task = None
     reconciliation_harness = None
     # Single curator escalator shared by both TaskInterceptor construction
     # paths — lazy per-project queue handles live inside it.
@@ -668,10 +690,6 @@ async def run_server():
     from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
     from fused_memory.middleware.scope_violation_escalator import (
         ScopeViolationEscalator,
-    )
-    from fused_memory.models.scope import (
-        configured_known_projects_map,
-        configured_primary_root,
     )
 
     curator_escalator = CuratorEscalator(
@@ -685,29 +703,6 @@ async def run_server():
     # registry (ProjectPrefixRegistry.default(), task 2208) — the guard
     # always runs, just against a smaller registry.
     _primary_root = configured_primary_root(config.taskmaster)
-    # The registry's derivation rule lives in
-    # models/scope.py::configured_known_projects_map (GraphitiBackend calls it
-    # too).  This SNAPSHOT is shared with ProjectPrefixRegistry, MemoryService,
-    # ReconciliationHarness and TicketJanitor (task 1164).
-    _known_projects_map = configured_known_projects_map(config.taskmaster)
-    # Task 3088: the same snapshot, injected into MemoryService so update_memory's
-    # storm escalator can resolve a project_root. Deliberately HERE — before the
-    # `if config.reconciliation ... enabled:` block below — because the alarm is
-    # owned by MemoryService and constructed unconditionally: it has to keep
-    # working with reconciliation off, which is exactly the degraded
-    # configuration where an unattended in-place rewrite loop is least likely to
-    # be noticed any other way. Pure data, no lifetime coupling, same injection
-    # pattern ReconciliationHarness and TicketJanitor already use.
-    #
-    # MemoryService already seeds this registry from DASHBOARD_KNOWN_PROJECT_ROOTS,
-    # so this call adds the primary root rather than enabling the alarm. Tests pin
-    # the seed and set_known_projects' replace-on-set behaviour, but NO test
-    # exercises this call site: deleting or reordering it leaves every test
-    # green while a primary root the env var does not list loses its storm,
-    # dead-letter and entity-mint alarms. Do NOT "cover" it with a grep- or
-    # ast-based meta-test: that shape was deleted from this repo in fb3c47dccf
-    # on a CONFIRMED review finding.
-    memory_service.set_known_projects(_known_projects_map)
     if len(_known_projects_map) > 1:
         prefix_registry: ProjectPrefixRegistry | None = (
             ProjectPrefixRegistry.from_roots(list(_known_projects_map.values()))
@@ -796,26 +791,11 @@ async def run_server():
             ReconciliationHarness,
             build_reconciliation_usage_gate,
         )
-        from fused_memory.reconciliation.journal import ReconciliationJournal
         from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
         from fused_memory.reconciliation.targeted import TargetedReconciler
 
-        recon_journal = ReconciliationJournal(resolve_data_dir(config))
-        await recon_journal.initialize()
-        recon_journal.set_write_journal(write_journal)
-        # Read-only runs-table source for get_cycle_summary_presence (task
-        # 3731). Deliberately wired ABOVE the recon_ledger_enabled gate below:
-        # the journal exists whenever reconciliation does, while the ledger is
-        # feature-gated, so the presence payload reports the two availability
-        # signals separately rather than inferring one from the other.
-        memory_service.set_recon_journal(recon_journal)
-
-        if config.reconciliation.recon_ledger_enabled:
-            recon_ledger = await _build_recon_ledger_store(resolve_data_dir(config))
-            memory_service.set_recon_ledger(recon_ledger)
-
+        assert recon_journal is not None, 'opened before MemoryService whenever reconciliation is enabled'
         db_path = resolve_data_dir(config) / 'reconciliation.db'
-        assert memory_service.durable_queue is not None  # set by initialize()
         event_buffer = EventBuffer(
             db_path=db_path,
             buffer_size_threshold=config.reconciliation.buffer_size_threshold,
@@ -824,7 +804,7 @@ async def run_server():
             burst_window_seconds=config.reconciliation.burst_window_seconds,
             burst_cooldown_seconds=config.reconciliation.burst_cooldown_seconds,
             stale_lock_seconds=config.reconciliation.stale_lock_seconds,
-            queue_stats_fn=memory_service.durable_queue.get_stats if memory_service.durable_queue else None,
+            queue_stats_fn=memory_service.durable_queue.get_stats,
             coalesce_task_events=config.reconciliation.coalesce_task_events,
         )
         await event_buffer.initialize()
@@ -1984,16 +1964,6 @@ async def _build_task_backend(taskmaster_config, task_metadata_config):
     return SqliteTaskBackend(
         taskmaster_config, task_metadata_enforce=task_metadata_config.enforce,
     )
-
-
-def resolve_data_dir(config: FusedMemoryConfig) -> Path:
-    """The server's absolute reconciliation data dir: ``reconciliation.data_dir`` when reconciliation is configured, else ``<checkout>/data``.
-
-    It holds the reconciliation-family stores: journal, ledger, event buffer,
-    tickets, curator and report state, write journal, topic clusters and the
-    markup residue spool.
-    """
-    return Path(anchor_at_checkout(config.reconciliation.data_dir if config.reconciliation else 'data'))
 
 
 async def _build_ticket_store(data_dir: Path) -> TicketStore:

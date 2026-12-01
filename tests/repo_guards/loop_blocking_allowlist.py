@@ -281,6 +281,22 @@ _MAIN_CHECKOUT_COLD_MISS_WHY = (
     'coalesced into 5270; 5270 handed this cluster to 9822 on 2026-11-14.'
 )
 
+#: The shared justification of the two configured_known_projects_map rows:
+#: run_server's and maintenance_service's, each building MemoryService.
+_STARTUP_KNOWN_PROJECTS_MAP_WHY = (
+    'ACCEPTED: a startup-once registry derivation before the process does any '
+    'work. run_server and maintenance_service call configured_known_projects_map '
+    '(models/scope.py -- Path.resolve() of the primary root, then open() and '
+    'yaml.safe_load of each project manifest; the sweep reports whichever the '
+    'walk reaches first) once per process, to construct the MemoryService: '
+    'run_server before the server binds and begins serving traffic, '
+    'maintenance_service before an operator run touches any store. There is no '
+    'concurrent work for it to stall and no request whose latency it can '
+    'affect. This is what an accepted row must say -- what makes the cost '
+    'acceptable, not merely that the call exists. If either ever moves onto a '
+    'request or reload path, the content_hash changes and the gate re-asks.'
+)
+
 #: Task 6089: run_server canonicalising configured paths before it serves.
 _STARTUP_PATH_RESOLVE_WHY = (
     'ROOT CAUSE (one debt, startup only): run_server canonicalises a '
@@ -763,15 +779,15 @@ AUDITED_SITES: list[tuple[str, str, str, str, TaskRef | TicketRef | None, str]] 
         '06814d9a4e68',
         'accepted',
         None,
-        'ACCEPTED: run_server calls configured_known_projects_map '
-        '(models/scope.py -- Path.resolve() of the primary root, then '
-        'open() and yaml.safe_load of each project manifest; the sweep '
-        'reports whichever the walk reaches first) during process STARTUP, before the server binds '
-        'and begins serving traffic, so there is no concurrent work for it '
-        'to stall and no request whose latency it can affect. This is what '
-        'an accepted row must say -- what makes the cost acceptable, not '
-        'merely that the call exists. If this ever moves onto a request or '
-        'reload path, the content_hash changes and the gate re-asks.',
+        _STARTUP_KNOWN_PROJECTS_MAP_WHY,
+    ),
+    (
+        'fused-memory/src/fused_memory/maintenance/_utils.py',
+        'maintenance_service',
+        '06814d9a4e68',
+        'accepted',
+        None,
+        _STARTUP_KNOWN_PROJECTS_MAP_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/main.py',

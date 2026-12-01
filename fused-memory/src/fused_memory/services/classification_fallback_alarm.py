@@ -139,9 +139,10 @@ class ClassificationFallbackAlarm:
         if not project_root:
             logger.warning(
                 '%s: cannot resolve project_root for project_id=%r; NOT escalating '
-                '%d LLM-classifier fallback(s). Wire '
-                'MemoryService.set_known_projects(build_known_projects_map(...)) at '
-                'server startup to restore this alarm.',
+                '%d LLM-classifier fallback(s). Register the project in the '
+                'known_projects map MemoryService is constructed with '
+                '(configured_known_projects_map: taskmaster.project_root or '
+                'DASHBOARD_KNOWN_PROJECT_ROOTS) to restore this alarm.',
                 LOG_EVENT, project_id, storm['count'],
             )
             return None

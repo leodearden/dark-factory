@@ -669,24 +669,16 @@ def build_memory_service(make_backend):
         planned_registry=None,
         **optional,
     ) -> MemoryService:
-        recon_journal = optional.pop('recon_journal', None)
-        recon_ledger = optional.pop('recon_ledger', None)
-        service = MemoryService(config, **optional)
-        service.graphiti = make_backend(config) if graphiti is None else graphiti
-        if mem0 is not None:
-            service.mem0 = mem0
-        service.taskmaster = taskmaster
-        service.set_write_journal(
-            AsyncMock(spec=WriteJournal) if write_journal is None else write_journal,
+        return MemoryService(
+            config,
+            write_journal=AsyncMock(spec=WriteJournal) if write_journal is None else write_journal,
+            known_projects={} if known_projects is None else known_projects,
+            graphiti=make_backend(config) if graphiti is None else graphiti,
+            mem0=mem0,
+            taskmaster=taskmaster,
+            planned_registry=planned_registry,
+            **optional,
         )
-        service.set_known_projects({} if known_projects is None else known_projects)
-        if planned_registry is not None:
-            service.set_planned_registry(planned_registry)
-        if recon_journal is not None:
-            service.set_recon_journal(recon_journal)
-        if recon_ledger is not None:
-            service.set_recon_ledger(recon_ledger)
-        return service
 
     return _factory
 
@@ -884,7 +876,7 @@ def make_fake_maintenance_service():
     """Factory fixture: returns a callable(mock_cfg, mock_service) -> async context manager."""
     def _factory(mock_cfg, mock_service):
         @asynccontextmanager
-        async def fake(config_path=None, *, config=None, open_as=None):
+        async def fake(config_path=None, *, config=None, open_as=None, recon_ledger=None):
             yield mock_cfg, mock_service
 
         return fake

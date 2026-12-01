@@ -320,10 +320,8 @@ class ContextAssembler:
         # If task has memory hints with queries, search for each
         hints = (task.get('metadata') or {}).get('memory_hints', {})
         queries = hints.get('queries', []) if isinstance(hints, dict) else []
-        # Resolved ONCE, not per query, and via the public accessor rather than
-        # MemoryService's private attribute. None means an unwired deployment,
-        # which must journal nothing rather than fail.
-        journal = getattr(self.memory, 'write_journal', None)
+        # Resolved once, not per query.
+        journal = self.memory.write_journal
         _hint_exc_logged = False
         _hint_journal_exc_logged = False
         hint_results: list[MemoryResult] = []
@@ -341,8 +339,6 @@ class ContextAssembler:
                     _hint_exc_logged = True
                 else:
                     logger.warning('memory.search failed for hint query; skipping')
-                continue
-            if journal is None:
                 continue
             try:
                 # The THIRD producer of the shape whose single home is

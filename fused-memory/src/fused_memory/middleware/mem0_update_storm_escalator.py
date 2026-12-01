@@ -35,23 +35,22 @@ keeps decision doc §4's ratified class shape and its state (the queue cache).
 
 RESOLVING ``project_id`` → ``project_root``. ``update_memory`` carries only a
 ``project_id``, so this escalator resolves the root from a
-``{project_id: project_root}`` registry INJECTED via :meth:`set_known_projects`.
-``MemoryService`` constructs it and immediately hands it the service's own
-registry, seeded from ``DASHBOARD_KNOWN_PROJECT_ROOTS`` alone;
-``server/main.py`` later replaces that with the full startup snapshot it builds
-with ``build_known_projects_map`` (and also hands to ``ReconciliationHarness``
-and ``TicketJanitor``). That is pure data with no lifetime coupling to any
+``{project_id: project_root}`` registry INJECTED at construction.
+``MemoryService.__init__`` constructs it with the registry the service itself
+was constructed with: ``configured_known_projects_map`` at server startup and
+in ``maintenance_service``, the same snapshot ``server/main.py`` hands to
+``ReconciliationHarness`` and ``TicketJanitor``. That is pure data with no lifetime coupling to any
 conditionally-constructed component, which is what lets this escalator be built
 unconditionally in ``MemoryService.__init__`` — the alarm must not vanish when
 ``config.reconciliation.enabled`` is false, since that is exactly the degraded
 configuration where an unattended rewrite loop is least likely to be noticed any
 other way.
 
-When the root cannot be resolved (the project is neither in the env registry nor
-wired at startup) this logs a structured WARN carrying the agent, the count and
-the window — so the signal stays recoverable from logs — and submits nothing.
-Falling back to ``config.taskmaster.project_root`` is explicitly FORBIDDEN, both
-here and as a source for the seed: it defaults to ``'.'``, so the fallback would
+When the root cannot be resolved (the project is absent from the registry) this
+logs a structured WARN carrying the agent, the count and the window — so the
+signal stays recoverable from logs — and submits nothing. Falling back to
+``config.taskmaster.project_root`` here is explicitly FORBIDDEN: it defaults to
+``'.'``, so the fallback would
 file into the server's cwd, where no operator is watching, and report success
 while doing it.
 """
@@ -111,11 +110,8 @@ _FINDING_CATEGORY: str = 'content_amend_storm'
 class Mem0UpdateStormEscalator:
     """File ``mem0_in_place_update_storm`` escalations for update_memory bursts.
 
-    Constructed zero-arg (``Mem0UpdateStormEscalator()``) inside
-    ``MemoryService.__init__``, which immediately hands it the service's
-    env-seeded ``{project_id: project_root}`` registry via
-    :meth:`set_known_projects`; server startup replaces that registry with the
-    full snapshot.
+    Constructed inside ``MemoryService.__init__`` with the service's
+    ``{project_id: project_root}`` registry.
 
     Holds one cached :class:`escalation.queue.EscalationQueue` per
     ``project_root``. State is process-local and per-instance, so nothing bleeds
@@ -189,9 +185,10 @@ class Mem0UpdateStormEscalator:
                 'project_id=%r (%d known project(s)); NOT escalating the '
                 'update_memory content-amend storm from agent_id=%r '
                 '(count=%d, threshold=%d, window_seconds=%s). '
-                'Register the project in DASHBOARD_KNOWN_PROJECT_ROOTS, or wire '
-                'MemoryService.set_known_projects(build_known_projects_map(...)) '
-                'at server startup, to restore this alarm.',
+                'Register the project in the known_projects map MemoryService is '
+                'constructed with (configured_known_projects_map: '
+                'taskmaster.project_root or DASHBOARD_KNOWN_PROJECT_ROOTS) '
+                'to restore this alarm.',
                 project_id, len(self._known_projects), agent_id,
                 count, threshold, window_seconds,
             )

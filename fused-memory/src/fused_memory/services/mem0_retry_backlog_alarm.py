@@ -194,9 +194,10 @@ async def _escalate(
     if not project_root:
         logger.warning(
             '%s: cannot resolve project_root for project_id=%r; NOT escalating %d '
-            'Mem0 write(s) retrying since %s. Wire '
-            'MemoryService.set_known_projects(build_known_projects_map(...)) at '
-            'server startup to restore this alarm.',
+            'Mem0 write(s) retrying since %s. Register the project in the '
+            'known_projects map MemoryService is constructed with '
+            '(configured_known_projects_map: taskmaster.project_root or '
+            'DASHBOARD_KNOWN_PROJECT_ROOTS) to restore this alarm.',
             LOG_EVENT, backlog.project_id, backlog.count,
             backlog.oldest_created_at.isoformat(),
         )
