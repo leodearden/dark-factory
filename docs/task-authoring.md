@@ -1942,8 +1942,9 @@ human_curator_adjudicated_at, last_blocked_at, merge_first_enqueued_at,
 merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, pending_since,
 pending_since_backfilled, claimant_exception, audit_trail_rotation,
 plan_text_fp, plan_authored_at,
-main_health_signature, superseded_by, cancel_dispositions, trigger_chain,
-predicate_recheck, predicate_verdict, filed_from_project
+main_health_signature, ptodo_fingerprints, superseded_by,
+cancel_dispositions, trigger_chain, predicate_recheck, predicate_verdict,
+filed_from_project
 ```
 <!-- tier-a-blessed-keys-mirror:end -->
 

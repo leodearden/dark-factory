@@ -1758,6 +1758,10 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # written by orchestrator/src/orchestrator/main_health_fix_owner.py, which
         # also reads it back through find_tasks_by_metadata as its dedupe key.
         'main_health_signature',
+        # The PTODO findings a healing task carries (task 5796): written by
+        # orchestrator/src/orchestrator/ptodo_liveness_sweep.py, which also reads it
+        # back through find_tasks_by_metadata as its dedupe key.
+        'ptodo_fingerprints',
         # The cancelled parent's superseders (plans/cancel-with-children-prd.md
         # §4.8). Writer: the cancel gate, task β; validated there by
         # shared/src/shared/cancel_dispositions.py::parse_superseded_by. Readers:
