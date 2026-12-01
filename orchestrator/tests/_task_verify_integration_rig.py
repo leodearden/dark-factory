@@ -39,7 +39,7 @@ import shlex
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -557,12 +557,15 @@ class Legs:
 # ---------------------------------------------------------------------------
 
 
-def laptop_yaml(tmp_path: Path, repo: Path, provision: str) -> Path:
-    """The laptop's own config: the fixture repo, its own worktree base, admission off."""
+def laptop_yaml(
+    tmp_path: Path, repo: Path, provision: str, git: Mapping[str, Any] | None = None,
+) -> Path:
+    """The laptop's own config: the fixture repo, its own worktree base, admission off;
+    *git* adds keys to its git block."""
     path = tmp_path / 'laptop.yaml'
     path.write_text(yaml.safe_dump({
         'project_root': str(repo),
-        'git': {'main_branch': 'main', 'worktree_dir': LAPTOP_WORKTREE_DIR},
+        'git': {'main_branch': 'main', 'worktree_dir': LAPTOP_WORKTREE_DIR, **(git or {})},
         'verify_cold_preprovision_command': provision,
         'verify_admission_enabled': False,
         'verify_env_probes': [],
@@ -919,6 +922,7 @@ async def _open_harness(
     provision: Callable[[Legs], str],
     laptop_provision: str,
     config_overrides: dict[str, Any],
+    laptop_git: Mapping[str, Any] | None = None,
 ) -> AsyncIterator[Scene]:
     """A Harness over a repo seeded with *files*; task *task_id*'s worktree is not created yet.
 
@@ -928,7 +932,7 @@ async def _open_harness(
     patch_cli_seams(monkeypatch)
     repo = seed_repo(_repo_path(tmp_path), RepoSeed(files=(*files, _IGNORED), message='initial commit'))
     task_checkout, laptop_base = repo / _GIT.worktree_dir / task_id, repo / LAPTOP_WORKTREE_DIR
-    laptop = laptop_yaml(tmp_path, repo, laptop_provision)
+    laptop = laptop_yaml(tmp_path, repo, laptop_provision, laptop_git)
     legs = Legs(tmp_path / 'legs', task_checkout=task_checkout, laptop_base=laptop_base)
     children = ChildCli()
     host = LaptopHost(InProcessCli(laptop), children)
@@ -956,17 +960,20 @@ async def open_scene(
     *,
     provision: str = '',
     laptop_provision: str = '',
+    laptop_git: Mapping[str, Any] | None = None,
     **config_overrides: Any,
 ) -> AsyncIterator[Scene]:
     """A Harness over a seeded repo whose task ``7`` has one commit on ``mod/test_x.py``.
 
     *provision* is the workstation's cold pre-provision command (what a spec
-    carries); *laptop_provision* the laptop yaml's own.
+    carries); *laptop_provision* the laptop yaml's own, and *laptop_git* keys
+    added to the laptop yaml's git block.
     """
     async with _open_harness(
         tmp_path, monkeypatch, files=_MODULE_FILES, task_id=TASK_ID,
         archive_root=tmp_path / 'verify-logs', provision=lambda _legs: provision,
         laptop_provision=laptop_provision, config_overrides=config_overrides,
+        laptop_git=laptop_git,
     ) as scene:
         worktree = (await scene.harness.git_ops.create_worktree(TASK_ID)).path
         assert worktree == scene.worktree, worktree
