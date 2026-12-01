@@ -86,7 +86,7 @@ def _cell(
     return EvalResult(
         task_id=task_id,
         config_name=config_name,
-        outcome='completed',
+        outcome='done',
         metrics=metrics,
         worktree_path='/tmp/eval',
         trial=trial,
