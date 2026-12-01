@@ -740,7 +740,7 @@ tasks:
 - label: μ
   task_id: 9817
   title: Every dark-factory escalation client and every spawned agent sends an identity header
-  note: "Deploy step of sitting ruling S2-2 (names fk-ece88b7661b7). mcp_config_json requires an identity for an escalation entry; spawned agents send their dispatched agent id; .mcp.json, recon-watch/mcp.json and the two watcher skills send X-Escalation-Identity. Every spawned agent's environment also carries ESCALATION_IDENTITY=<its agent id>, so the ambient worktree .mcp.json entry sends the id too; cgl_eta_finalize_gate.py sends a header. Deps: epsilon. Per-file: a stated, measured exception to R54 for its one-line edits, confirmed by the lead 2026-11-13."
+  note: "Deploy step of sitting ruling S2-2 (names fk-ece88b7661b7). mcp_config_json requires an identity for an escalation entry; spawned agents send their dispatched agent id; .mcp.json, recon-watch/mcp.json and the two watcher skills send X-Escalation-Identity. Every spawned agent's environment also carries ESCALATION_IDENTITY=<its agent id>, so the ambient worktree .mcp.json entry sends the id too (cgl_eta_finalize_gate.py was retired by task 6884, so it needs no header). Deps: epsilon. Per-file: a stated, measured exception to R54 for its one-line edits, confirmed by the lead 2026-11-13."
   capabilities:
   - name: spawned-agent-identity
     binding: built here — McpLifecycle.mcp_config_json takes escalation_identity and refuses an escalation entry without one (C6)
@@ -786,15 +786,6 @@ tasks:
       pattern: ESCALATION_IDENTITY
       paths:
       - orchestrator/src/orchestrator/workflow.py
-      expect: present
-  - name: script-client-identity
-    binding: built here — fused-memory/scripts/cgl_eta_finalize_gate.py, the one other dark-factory HTTP caller of resolve_issue, sends X-Escalation-Identity
-    verdict: PASS
-    delivered_check:
-      kind: grep
-      pattern: X-Escalation-Identity
-      paths:
-      - fused-memory/scripts/cgl_eta_finalize_gate.py
       expect: present
   - name: eval-stub-stays-escalation-less
     binding: built here — evals/runner.py _EvalMcpStub accepts the identity and still returns no escalation entry (D13, hermetic evals)
