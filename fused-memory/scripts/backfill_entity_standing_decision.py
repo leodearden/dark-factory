@@ -543,7 +543,7 @@ async def run_backfill(
     # the service, so a missing one would surface here as an opaque
     # ``AttributeError`` on ``None``. Raise β's own typed error rather than
     # minting a second one, so the migration's read and its write report an
-    # absent ledger identically (INV-5).
+    # missing ledger identically (INV-5).
     if ledger is None:
         raise LedgerUnavailable(
             'backfill_entity_standing_decision: no recon ledger was handed to '
@@ -919,20 +919,18 @@ def warn_unreadable_ledger_target(state: LedgerTargetState, db_path: Path) -> No
 
 
 class _AbsentLedger:
-    """The ledger of a database that is not there, for a rehearsal to read.
+    """The reader a rehearsal hands :func:`run_backfill` when nothing readable
+    is at the target.
 
     NOT a test stub standing in for the real thing: ``None`` is the CORRECT
     answer to "is there an active standing decision for this entity" when the
     file that would hold the rows does not exist or was never seeded. Serving
     that answer from here rather than from a ``ReconLedgerStore`` is what makes
-    a dry run non-creating, and it leaves :func:`run_backfill` and its
-    ``LedgerUnavailable`` guard completely untouched — what that guard refuses
-    is an UNWIRED ledger (the attribute is ``None``), which this is not.
+    a dry run non-creating. The service itself is built with no ledger at all,
+    so ``MemoryService``'s own ledger consumers take their unwired branch.
 
-    ONE method, because ``run_backfill`` consults exactly one. If it ever
-    consults a second, this raises ``AttributeError`` rather than answering —
-    the right direction for a rehearsal, whose entire value is that its report
-    is trustworthy.
+    It satisfies :class:`ActiveStandingDecisionReader` and nothing more: it is
+    deliberately NOT a ``ReconLedgerStore``, and is never wired onto a service.
     """
 
     async def get_active_entity_standing_decision(
@@ -1050,17 +1048,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if store is not None:
                 await store.initialize()
-            ledger = store if store is not None else _AbsentLedger()
-            # ``_AbsentLedger`` is deliberately NOT a ``ReconLedgerStore`` (see its
-            # docstring), so the keyword's annotation rejects it. Suppressed at this
-            # one call site rather than widened on ``MemoryService``, which would
-            # license every OTHER caller to wire a partial ledger — the stand-in is
-            # sound only because ``run_backfill`` consults exactly one method.
-            async with maintenance_service(
-                config=config,
-                recon_ledger=ledger,  # pyright: ignore[reportArgumentType]  # debt: ticket tkt_0RXKZGEJD99YYJKK10805NVG3Q
-            ) as (_, memory):
-                report = await run_backfill(memory, ledger=ledger, apply=args.apply)
+            reader = store if store is not None else _AbsentLedger()
+            async with maintenance_service(config=config, recon_ledger=store) as (_, memory):
+                report = await run_backfill(memory, ledger=reader, apply=args.apply)
             # Which file, what was at it, and whether anything reads it —
             # carried in the ARTIFACT, on every run. A report that named none of
             # these could not tell a landed migration from one that seeded an
