@@ -1086,3 +1086,51 @@ async def test_add_system_record_cancelled_in_flight_journals_one_failed_row(
     assert rows[0]['operation'] == 'add_system_record'
     assert rows[0]['success'] == 0
     assert 'CancelledError' in (rows[0]['error'] or '')
+
+
+@pytest.mark.asyncio
+async def test_a_degraded_search_journals_one_failed_read_row(service, write_journal):
+    cid = str(uuid.uuid4())
+    service.graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
+
+    results = await service.search(query='test', project_id='test', causation_id=cid)
+
+    assert results.degraded is True
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row['operation'] == 'search'
+    assert row['kind'] == 'read'
+    assert row['success'] == 0
+    assert 'graphiti' in (row['error'] or '')
+    summary = json.loads(row['result_summary'])
+    assert summary['degraded'] is True
+    assert summary['failed_stores'] == ['graphiti']
+    assert summary['size_unit'] == 'chars'
+    assert 'results' in summary
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_search_journals_one_failed_read_row(service, write_journal):
+    cid = str(uuid.uuid4())
+
+    await _cancel_once_in_flight(service, 'graphiti', 'search', service.search(
+        query='test', project_id='test', causation_id=cid,
+    ))
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'search'
+    assert rows[0]['kind'] == 'read'
+    assert rows[0]['success'] == 0
+    assert 'CancelledError' in (rows[0]['error'] or '')
+
+
+@pytest.mark.asyncio
+async def test_a_search_without_causation_journals_nothing(service, write_journal):
+    service.graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
+
+    results = await service.search(query='test', project_id='test')
+
+    assert results.degraded is True
+    assert await write_journal.get_stored_ops_since('2000-01-01T00:00:00') == []
