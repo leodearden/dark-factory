@@ -17,11 +17,14 @@ from pathlib import Path
 
 import pytest
 from _amendment_delivery_scene import (
+    PLAN_FILE,
     UNRELATED_FILE,
     AmendmentScene,
     add_step,
+    commit,
     confirm,
     create_plan,
+    mark,
 )
 from shared.task_text_fingerprint import task_text_fingerprint
 
@@ -38,6 +41,8 @@ _REFLOWED = 'Greet the caller   by name.  Keep the\nreply under foo words.'
 _CASE_ONLY = 'Greet the caller by name.\nKeep the reply under Foo words.'
 
 _AUTHORING = [create_plan(), add_step('step-1', 'test'), add_step('step-2', 'impl'), confirm()]
+_FP_ORIGINAL = task_text_fingerprint(_ORIGINAL, None)
+_PROVENANCE_KEYS = ('_session_id', '_created_at', '_base_commit', '_finalized_at', '_schema_version')
 
 
 async def _authored(tmp_path: Path) -> AmendmentScene:
@@ -109,3 +114,45 @@ async def test_row_6_a_case_only_edit_is_an_amendment(tmp_path: Path) -> None:
     assert len(scene.events(EventType.plan_revalidated)) == 1
     assert scene.events(EventType.phase_skipped, reason=_SKIP) == []
     assert [event['drift'] for event in scene.events(EventType.plan_text_drift)] == ['amended']
+
+
+async def test_row_3_a_mid_execute_amendment_does_not_self_clear(tmp_path: Path) -> None:
+    scene = AmendmentScene(tmp_path)
+    await scene.dispatch(_ORIGINAL, architect=_AUTHORING)
+    authored = scene.plan()
+
+    execution = await scene.execute(
+        _ORIGINAL,
+        implementer=[commit({PLAN_FILE: 'def greet(name):\n    return f"hi {name}"\n'}, 'step-1'),
+                     mark('step-1')],
+        amend_to=(_AMENDED, None),
+    )
+
+    restamped = scene.plan()
+    assert restamped['_session_id'] == execution.session_id != authored['_session_id']
+    assert restamped['_created_at'] != authored['_created_at']
+    assert restamped['_task_text_fp'] == _FP_ORIGINAL
+    assert scene.metadata()['plan_text_fp'] == _FP_ORIGINAL
+
+    replan = await scene.dispatch(_AMENDED, architect=[confirm()])
+
+    assert len(scene.events(EventType.plan_revalidated)) == 1
+    assert [event['drift'] for event in scene.events(EventType.plan_text_drift)] == ['amended']
+    [prompt] = replan.prompts
+    assert _AMENDED in prompt
+
+
+async def test_row_4_a_missing_fingerprint_is_a_fault_counted_per_dispatch(tmp_path: Path) -> None:
+    scene = await _authored(tmp_path)
+    scene.strip_fingerprint()
+    unstamped = scene.plan()
+    assert '_task_text_fp' not in unstamped
+    assert all(key in unstamped for key in _PROVENANCE_KEYS)
+
+    for dispatches in (1, 2):
+        # The architect leaves the plan as it is, so nothing re-mints the fingerprint.
+        redispatch = await scene.dispatch(_ORIGINAL, architect=[])
+
+        assert len(redispatch.prompts) == 1
+        assert scene.events(EventType.phase_skipped, reason=_SKIP) == []
+        assert scene.count(EventType.plan_text_drift, drift='unstamped') == dispatches
