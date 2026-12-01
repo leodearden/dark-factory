@@ -179,9 +179,11 @@ class FleetCensus:
     hourly row of the odd roots sits one tick early, so each root's row is
     about 578 spans (live: 43 to 525).
 
-    The pending escalations were re-measured live on 2026-11-14, when main's
-    cards had shrunk /escalations to 713,606 bytes: 138 pending, 51 of them in
-    the reconciliation queue (the dual tree adds five to the 46 seeded here).
+    The pending escalations were re-measured live on 2026-12-01 (task 12324):
+    166 pending in 13 queues, 90 of them in the reconciliation queue (the dual
+    tree adds five to the 85 seeded here), with a mean detail of 2,335
+    characters. Live cards also carry dedupe_children and amendments, about
+    12% of the body; the fleet seeds neither.
 
     The quality store was measured live on 2026-11-14 (3,072,421 bytes at
     ``?project=dark-factory&window=all``): 3,736 landings, each a point on
@@ -253,7 +255,7 @@ CENSUS = FleetCensus(
             {TaskStatus.DONE: 5951, TaskStatus.CANCELLED: 601},
             files_per_row=5, modules=4704, deps_per_100_rows=63,
             parked=5, skipped=4, pinned=17, recovery_events=1,
-            pending_escalations=12, resolved_escalations=1968,
+            pending_escalations=19, resolved_escalations=1968,
             completed_hours=1555, claimed_terminal=40, merges=600, trains=50, prds=119,
         ),
         RootCensus(
@@ -261,7 +263,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 2526, TaskStatus.DEFERRED: 218, TaskStatus.IN_PROGRESS: 16},
             {TaskStatus.DONE: 6445, TaskStatus.CANCELLED: 786},
             files_per_row=5, modules=4181, deps_per_100_rows=201, parked=4, skipped=4,
-            pending_escalations=4, resolved_escalations=8658,
+            pending_escalations=20, resolved_escalations=8658,
             completed_hours=2123, claimed_terminal=37, merges=600, trains=4, prds=110,
         ),
         RootCensus(
@@ -269,7 +271,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 563, TaskStatus.BLOCKED: 13},
             {TaskStatus.DONE: 1242, TaskStatus.CANCELLED: 106},
             files_per_row=8, modules=1327, deps_per_100_rows=233,
-            pending_escalations=31, resolved_escalations=1380,
+            pending_escalations=17, resolved_escalations=1380,
             completed_hours=529, merges=400, prds=37,
         ),
         RootCensus(
@@ -277,7 +279,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 165, TaskStatus.BLOCKED: 2},
             {TaskStatus.DONE: 1118, TaskStatus.CANCELLED: 146},
             files_per_row=8, modules=380, deps_per_100_rows=296, recovery_events=6,
-            pending_escalations=8, resolved_escalations=633,
+            pending_escalations=1, resolved_escalations=633,
             completed_hours=397, merges=400, prds=23,
         ),
         RootCensus(
@@ -285,7 +287,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 22},
             {TaskStatus.DONE: 924, TaskStatus.CANCELLED: 15},
             files_per_row=5, modules=46, deps_per_100_rows=455,
-            pending_escalations=0, resolved_escalations=67,
+            pending_escalations=2, resolved_escalations=67,
             completed_hours=32, merges=300, prds=2,
         ),
         RootCensus(
@@ -293,7 +295,7 @@ CENSUS = FleetCensus(
             {TaskStatus.DEFERRED: 10, TaskStatus.BLOCKED: 1},
             {TaskStatus.DONE: 599, TaskStatus.CANCELLED: 2},
             files_per_row=2, modules=14, deps_per_100_rows=273,
-            pending_escalations=14, resolved_escalations=13,
+            pending_escalations=3, resolved_escalations=13,
             completed_hours=113, merges=300,
         ),
         RootCensus(
@@ -301,7 +303,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 54, TaskStatus.BLOCKED: 3},
             {TaskStatus.DONE: 71, TaskStatus.CANCELLED: 2},
             files_per_row=3, modules=61, deps_per_100_rows=44,
-            pending_escalations=11,
+            pending_escalations=4,
             completed_hours=13, merges=70,
         ),
         RootCensus(
@@ -309,20 +311,23 @@ CENSUS = FleetCensus(
             {TaskStatus.DEFERRED: 1},
             {TaskStatus.DONE: 616, TaskStatus.CANCELLED: 37},
             files_per_row=1, modules=2,
-            pending_escalations=4, resolved_escalations=7,
+            pending_escalations=3, resolved_escalations=7,
             completed_hours=58, merges=250,
         ),
-        RootCensus('autotrade', {}, {}, orchestrator_running=False),
-        RootCensus('mission-control', {}, {}, orchestrator_running=False),
+        RootCensus('autotrade', {}, {}, orchestrator_running=False, pending_escalations=1),
+        RootCensus('mission-control', {}, {}, orchestrator_running=False, pending_escalations=1),
         RootCensus(
             'stream-touch',
             {TaskStatus.PENDING: 4, TaskStatus.BLOCKED: 3, TaskStatus.DEFERRED: 9},
             {TaskStatus.DONE: 481, TaskStatus.CANCELLED: 13},
             files_per_row=2, modules=28, deps_per_100_rows=206,
-            pending_escalations=3, resolved_escalations=247,
+            pending_escalations=4, resolved_escalations=247,
             completed_hours=238, merges=250,
         ),
-        RootCensus('market-predictor', {}, {TaskStatus.CANCELLED: 1}, orchestrator_running=False),
+        RootCensus(
+            'market-predictor', {}, {TaskStatus.CANCELLED: 1}, orchestrator_running=False,
+            pending_escalations=1,
+        ),
     ),
     title_len=120,
     description_len=2600,
@@ -336,9 +341,9 @@ CENSUS = FleetCensus(
     skip_events_per_task=10,
     metadata_extra_len=3000,
     escalation=EscalationShape(
-        detail_len=1950, summary_len=150, triage_note_len=250, option_len=110, history_days=30,
+        detail_len=2335, summary_len=150, triage_note_len=250, option_len=110, history_days=30,
     ),
-    reconciliation_escalations=46,
+    reconciliation_escalations=85,
     merge_history_days=196,
     live_queue_depth=5,
     costs=CostShape(
