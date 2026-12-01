@@ -342,7 +342,8 @@ anticipated; decompose re-walks per gate order.
 
 The task 3323 gate (`orchestrator/tests/test_api_outage_phase2_integration_gate.py`) pinned two
 behaviours this PRD did not specify; they are recorded here for a human ruling, and any code
-change needs its own task.
+change needs its own task. The ruling is tracked by the human decision gate filed as ticket
+`tkt_0RXM05Y1C0E2JQF90H69W19ZVX` (spawned from task 12294).
 
 1. A review-arm outage's `retry_cap_exhausted` L1 carries
    `retry_cap_trip.requeue_cause = 'reviewer_transient'`, not `'provider_server_error'`. The
