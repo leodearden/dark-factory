@@ -95,6 +95,14 @@ def service_with_projects(mock_config, build_memory_service):
     return _build
 
 
+@pytest.fixture
+def service_with_journal(mock_config, build_memory_service):
+    """Factory: the ``service`` fixture's service, constructed with *write_journal*."""
+    def _build(write_journal) -> MemoryService:
+        return _mocked_service(mock_config, build_memory_service, write_journal=write_journal)
+    return _build
+
+
 def _mocked_service(config, build_memory_service, **collaborators) -> MemoryService:
     """Build a MemoryService over *config* with mocked backends.
 
@@ -368,20 +376,21 @@ class TestAddMemory:
         )
 
     @pytest.mark.asyncio
-    async def test_success_false_when_only_targeted_store_fails(self, service):
+    async def test_success_false_when_only_targeted_store_fails(self, service_with_journal):
         """success must be False when the only targeted store's direct call fails.
 
         For a Mem0-only write (preferences_and_norms), if mem0.add raises,
         _graphiti_error is None and _mem0_error is set.
         """
-        service.mem0.add = AsyncMock(
-            side_effect=ValueError('qdrant unreachable')
-        )
         mock_journal = MagicMock()
         mock_journal.log_write_op = AsyncMock()
         mock_journal.log_mem0_intent = AsyncMock()
         mock_journal.resolve_mem0_intent = AsyncMock()
-        service._write_journal = mock_journal
+        service = service_with_journal(mock_journal)
+
+        service.mem0.add = AsyncMock(
+            side_effect=ValueError('qdrant unreachable')
+        )
 
         await service.add_memory(
             content='Always use type hints',
@@ -397,14 +406,14 @@ class TestAddMemory:
         )
 
     @pytest.mark.asyncio
-    async def test_memory_ids_logged_to_write_journal(self, service):
+    async def test_memory_ids_logged_to_write_journal(self, service_with_journal):
         """write_journal.log_write_op result_summary must contain the real memory_ids."""
         mock_journal = MagicMock()
         mock_journal.log_write_op = AsyncMock()
         mock_journal.log_backend_op = AsyncMock()
         mock_journal.log_mem0_intent = AsyncMock()
         mock_journal.resolve_mem0_intent = AsyncMock()
-        service._write_journal = mock_journal
+        service = service_with_journal(mock_journal)
 
         await service.add_memory(
             content='Always use type hints',
@@ -1779,15 +1788,16 @@ class TestUpdateMemoryExistenceCheck:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('arm,kwargs', _UPDATE_MEMORY_ARMS, ids=[a for a, _ in _UPDATE_MEMORY_ARMS])
-    async def test_missing_memory_id_writes_nothing(self, service, arm, kwargs):
+    async def test_missing_memory_id_writes_nothing(self, service_with_journal, arm, kwargs):
         """No backend write and no journal row for a rejection.
 
         A journal row claiming a write that never landed is worse than no row:
         it converts an absent record into durable evidence of an edit.
         """
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
+
+        service.mem0.get_point_by_id = AsyncMock(return_value=None)
 
         await service.update_memory(
             memory_id='missing-point-id', project_id='test', **kwargs,
@@ -1802,7 +1812,7 @@ class TestUpdateMemoryExistenceCheck:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('arm,kwargs', _UPDATE_MEMORY_ARMS, ids=[a for a, _ in _UPDATE_MEMORY_ARMS])
-    async def test_read_timeout_is_not_memory_not_found(self, service, arm, kwargs):
+    async def test_read_timeout_is_not_memory_not_found(self, service_with_journal, arm, kwargs):
         """A read TIMEOUT is a distinct transient failure, never a confirmed absence.
 
         ``Mem0Backend.get_point_by_id`` deliberately propagates TimeoutError
@@ -1810,9 +1820,10 @@ class TestUpdateMemoryExistenceCheck:
         service does not erase that distinction by catch-and-flattening the two
         into one outcome.
         """
-        service.mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant read timed out'))
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
+
+        service.mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant read timed out'))
 
         with pytest.raises(TimeoutError):
             await service.update_memory(
@@ -1937,10 +1948,10 @@ class TestUpdateMemoryContentArm:
         service.mem0.overwrite_payload.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_one_journal_row_with_truncated_content(self, service):
+    async def test_one_journal_row_with_truncated_content(self, service_with_journal):
         """One log_write_op row; content truncated like update_edge truncates fact."""
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -1960,7 +1971,7 @@ class TestUpdateMemoryContentArm:
         assert kwargs['params']['reason'] == 'test amend'
 
     @pytest.mark.asyncio
-    async def test_journal_row_carries_the_prior_text(self, service):
+    async def test_journal_row_carries_the_prior_text(self, service_with_journal):
         """The audit row is a before/after, not just an after.
 
         The storm escalation tells an operator to inspect the affected records
@@ -1971,7 +1982,8 @@ class TestUpdateMemoryContentArm:
         alarm exists to make reachable. The read leg already fetched it.
         """
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
+
         service.mem0.get_point_by_id = AsyncMock(
             return_value={**DEFAULT_POINT_PAYLOAD, 'data': 'y' * 500}
         )
@@ -1988,10 +2000,10 @@ class TestUpdateMemoryContentArm:
         assert params['content'] == 'amended text'
 
     @pytest.mark.asyncio
-    async def test_metadata_only_route_journals_no_prior_text(self, service):
+    async def test_metadata_only_route_journals_no_prior_text(self, service_with_journal):
         """A patch does not change the text, so there is no before to record."""
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -2238,14 +2250,14 @@ class TestUpdateMemoryMetadataArm:
         {'metadata_patch': {'topic': 'x'}, 'metadata_delete_keys': ['kind']},
         {'metadata_patch': {'topic': 'x'}, 'metadata_mode': 'replace'},
     ], ids=['patch', 'delete', 'patch_delete', 'replace'])
-    async def test_journal_row_written_on_every_route(self, service, kwargs):
+    async def test_journal_row_written_on_every_route(self, service_with_journal, kwargs):
         """Attribution is never optional at the journal layer.
 
         The lighter authorization bar for metadata patches is an
         argument-validation decision; it buys no exemption from the audit trail.
         """
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -2532,12 +2544,13 @@ class TestUpdateMemoryCombinedArms:
         }
 
     @pytest.mark.asyncio
-    async def test_one_journal_row_and_one_event(self, service):
+    async def test_one_journal_row_and_one_event(self, service_with_journal):
         """One call, one audit row, one announcement — content's event rule wins."""
+        journal = _journal_mock()
+        service = service_with_journal(journal)
+
         from fused_memory.models.reconciliation import EventType
 
-        journal = _journal_mock()
-        service._write_journal = journal
         buffer = MagicMock()
         buffer.push = AsyncMock()
         service._event_buffer = buffer
@@ -3179,16 +3192,17 @@ class TestUpdateEdgeVerification:
         assert result['verified'] is True
 
     @pytest.mark.asyncio
-    async def test_update_edge_logs_verified_in_journal(self, service):
+    async def test_update_edge_logs_verified_in_journal(self, service_with_journal):
         """The verified field must appear in the result_summary logged to the write journal."""
+        journal_mock = MagicMock()
+        journal_mock.log_write_op = AsyncMock()
+        journal_mock.log_backend_op = AsyncMock()
+        service = service_with_journal(journal_mock)
+
         service.graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
         service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
-        journal_mock = MagicMock()
-        journal_mock.log_write_op = AsyncMock()
-        journal_mock.log_backend_op = AsyncMock()
-        service._write_journal = journal_mock
 
         # --- matching readback: verified=True ---
         await service.update_edge(edge_uuid='e-1', fact='new fact', project_id='test')
@@ -11333,13 +11347,13 @@ class TestSearchJournalSuccessFlagOnDegrade:
     """
 
     @pytest.mark.asyncio
-    async def test_journal_logs_failure_when_store_raises(self, service):
+    async def test_journal_logs_failure_when_store_raises(self, service_with_journal):
         """When mem0 raises, journal.log_write_op is called with success=False."""
-        service.mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
-
         mock_journal = AsyncMock()
         mock_journal.log_write_op = AsyncMock()
-        service._write_journal = mock_journal
+        service = service_with_journal(mock_journal)
+
+        service.mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
 
         await service.search(
             query='x', project_id='test', stores=['mem0'],
@@ -11355,11 +11369,11 @@ class TestSearchJournalSuccessFlagOnDegrade:
         )
 
     @pytest.mark.asyncio
-    async def test_journal_logs_success_true_on_clean_search(self, service):
+    async def test_journal_logs_success_true_on_clean_search(self, service_with_journal):
         """When all stores succeed, journal.log_write_op is called with success=True."""
         mock_journal = AsyncMock()
         mock_journal.log_write_op = AsyncMock()
-        service._write_journal = mock_journal
+        service = service_with_journal(mock_journal)
 
         await service.search(
             query='x', project_id='test', stores=['mem0'],

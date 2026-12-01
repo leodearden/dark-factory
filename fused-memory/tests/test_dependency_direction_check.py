@@ -447,6 +447,18 @@ def _service(
     return svc
 
 
+def _untasked_service(mock_config, build_memory_service) -> MemoryService:
+    svc = build_memory_service(
+        mock_config,
+        graphiti=MagicMock(),
+        taskmaster=None,
+        known_projects={GROUP: '/srv/dark-factory'},
+    )
+    install_identity_mocks(svc.graphiti)
+    svc.graphiti.update_edge = AsyncMock(return_value={})
+    return svc
+
+
 def _tm(svc: MemoryService) -> AsyncMock:
     return cast(AsyncMock, svc.taskmaster)
 
@@ -586,8 +598,7 @@ class TestWritePath:
 
     @pytest.mark.asyncio
     async def test_no_taskmaster_leaves_every_edge_alone(self, mock_config, build_memory_service):
-        svc = _service(mock_config, build_memory_service)
-        svc.taskmaster = None
+        svc = _untasked_service(mock_config, build_memory_service)
 
         await _write(svc, BAD_FACTS)
 
@@ -747,18 +758,6 @@ class TestAbsentTaskBackend:
     """INV-11: a service built without a task backend says so once, never silently."""
 
     @staticmethod
-    def _untasked(mock_config, build_memory_service) -> MemoryService:
-        svc = build_memory_service(
-            mock_config,
-            graphiti=MagicMock(),
-            taskmaster=None,
-            known_projects={GROUP: '/srv/dark-factory'},
-        )
-        install_identity_mocks(svc.graphiti)
-        svc.graphiti.update_edge = AsyncMock(return_value={})
-        return svc
-
-    @staticmethod
     def _skip_records(caplog) -> list[logging.LogRecord]:
         return [
             r for r in caplog.records
@@ -769,7 +768,7 @@ class TestAbsentTaskBackend:
     async def test_dependency_facts_without_a_task_backend_are_logged_once(
         self, mock_config, caplog, build_memory_service,
     ):
-        svc = self._untasked(mock_config, build_memory_service)
+        svc = _untasked_service(mock_config, build_memory_service)
         caplog.set_level(logging.INFO, logger=_MS_LOGGER)
 
         first = await _reconcile(svc, BAD_FACTS)
@@ -785,7 +784,7 @@ class TestAbsentTaskBackend:
     async def test_an_episode_without_dependency_facts_logs_nothing(
         self, mock_config, caplog, build_memory_service,
     ):
-        svc = self._untasked(mock_config, build_memory_service)
+        svc = _untasked_service(mock_config, build_memory_service)
         caplog.set_level(logging.INFO, logger=_MS_LOGGER)
 
         stats = await _reconcile(svc, {'e1': 'Task 3727 and task 3619 were both filed today'})
