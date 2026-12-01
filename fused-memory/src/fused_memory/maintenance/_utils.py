@@ -43,7 +43,10 @@ class ServiceOpen(StrEnum):
     * ``READS`` opens the write journal, then awaits ``initialize_for_reads()``:
       the stores a read-only run needs, and no queue store.
     * ``NONE`` opens nothing; only the backends that connect lazily on first
-      use are ever reached, and a write that journals fails loudly.
+      use are ever reached. The write journal stays unopened, so a write still
+      succeeds but its journal rows are dropped with a logged WARNING or ERROR
+      (Layer-1 and backend-op drops are counted in ``journal_drop_stats``),
+      and a journal read raises ``RuntimeError``.
     """
 
     FULL = 'full'
