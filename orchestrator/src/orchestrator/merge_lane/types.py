@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import dataclasses
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -1839,14 +1840,24 @@ class VerifyWorktreeHandle:
                 by ``take()``.
     spec_warm : ``True`` when *merge_wt* is a warm-seeded lane, i.e. it goes
                 back to the POOL instead of being removed.
-    swapped   : ``True`` once the warm swap has published, whatever worktree
-                it chose; before that the verify may hold a pool lane it does
-                not name yet (``spec_lane_audit``).
+    acquiring : ``True`` only inside :meth:`acquiring_window`, while the
+                verify acquires a worktree it has not published yet, so a
+                pool lane it already holds may be named by nothing
+                (``spec_lane_audit``).
     """
 
     merge_wt: Path | None = None
     spec_warm: bool = False
-    swapped: bool = False
+    acquiring: bool = False
+
+    @contextlib.contextmanager
+    def acquiring_window(self) -> Iterator[None]:
+        """Mark the verify as acquiring for the block, which ends once it has published."""
+        self.acquiring = True
+        try:
+            yield
+        finally:
+            self.acquiring = False
 
     def take(self) -> HeldWorktree | None:
         """Hand the held worktree's release to the caller, once; ``None`` when none is held."""

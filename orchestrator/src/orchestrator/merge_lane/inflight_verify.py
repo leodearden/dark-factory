@@ -363,8 +363,11 @@ class InflightVerifyRun:
         planned = self._call.planned_build
         if planned is None:
             return
-        self._chain = await self._lane.chain_planning.build_planned_chain(self._item, planned.plan)
-        planned.publish(self._chain)
+        with self._verify_wt.acquiring_window():
+            self._chain = await self._lane.chain_planning.build_planned_chain(
+                self._item, planned.plan,
+            )
+            planned.publish(self._chain)
         self._dispatch_facts = with_chain_members(self._call.dispatch_facts, self._req, self._chain)
         self._apply_target(self._resolve_target())
 
@@ -382,19 +385,19 @@ class InflightVerifyRun:
         due = _safety_valve_due(
             attempt, req.config.git.persistent_merge_worktree_safety_valve_every_n,
         )
-        merge_wt, self._spec_warm = await _acquire_warm_verify_worktree(
-            lane.git_ops(), req, self._merge_wt, self._merge_commit,
-            safety_valve_due=due,
-            speculative=item.speculative,
-        )
+        with self._verify_wt.acquiring_window():
+            merge_wt, self._spec_warm = await _acquire_warm_verify_worktree(
+                lane.git_ops(), req, self._merge_wt, self._merge_commit,
+                safety_valve_due=due,
+                speculative=item.speculative,
+            )
+            assert merge_wt is not None
+            self._verify_wt.merge_wt = merge_wt
+            self._verify_wt.spec_warm = self._spec_warm
         lane.counters.note_verify_attempt(attempt)
-        assert merge_wt is not None
         self._merge_wt = merge_wt
         if merge_wt is not item.merge_wt:
             lane.worktrees.deregister_owned(item.merge_wt)
-        self._verify_wt.merge_wt = merge_wt
-        self._verify_wt.spec_warm = self._spec_warm
-        self._verify_wt.swapped = True
         self._is_warm_path = (
             (req.config.git.persistent_merge_worktree and not due)
             or (req.config.git.merge_spec_warm_lane_pool and self._spec_warm)

@@ -2,25 +2,26 @@
 
 The rule is checked over a real ``WarmLanePool`` and hand-built entries, then
 end to end: a lane leaked out of a running lane's pool surfaces in that lane's
-resource audit, and stops being reported once it is released.
+resource audit until it is released, and a lane a verify holds through its
+acquire, before it can name it, is never reported.
 """
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-import pytest_asyncio
 from _merge_deep_scene import _make_git_ops
 from _merge_deep_scene import git_repo as git_repo
-from _merge_lane_fakes import lane_scene_config, make_lane, running_lane
+from _merge_lane_fakes import hangs_until, lane_scene_config, make_lane, running_lane
+from _orch_helpers import wait_responsive
+from _spec_lane_scene import s_behind_held_head, spec_lane_scene
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.spec_lane_audit import spec_lane_leak_violations
 from orchestrator.merge_lane.types import (
-    ChainPlan,
     ChainResult,
     InflightEntry,
     LandingCandidate,
@@ -31,12 +32,9 @@ from orchestrator.merge_lane.types import (
     RealMergeItem,
     VerifyWorktreeHandle,
 )
-from orchestrator.verify_runner import HostLease
 from orchestrator.warm_lane_pool import WarmLanePool
 
 _OWN_MERGE_WT = Path('/fake/_merge-own')
-_LOCAL = HostLease(name='local', runner=None, is_local=True)
-_REMOTE = HostLease(name='remote-1', runner=None, is_local=False)
 
 
 @pytest.fixture
@@ -49,28 +47,8 @@ def pool(tmp_path: Path) -> WarmLanePool:
     return WarmLanePool(tmp_path / 'worktrees', size=2, name_prefix='_spec-')
 
 
-async def _wait_forever() -> None:
-    await asyncio.Event().wait()
-
-
 async def _gate_decides() -> MergeOutcome:
     return MergeOutcome('blocked', reason='gate')
-
-
-@pytest_asyncio.fixture
-async def running_verify() -> AsyncIterator[Callable[[], asyncio.Task[None]]]:
-    """Make verify tasks that stay running until the test ends."""
-    tasks: list[asyncio.Task[None]] = []
-
-    def _start() -> asyncio.Task[None]:
-        task = asyncio.create_task(_wait_forever())
-        tasks.append(task)
-        return task
-
-    yield _start
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _item(config: OrchestratorConfig) -> RealMergeItem:
@@ -107,44 +85,12 @@ def _entry(
     )
 
 
-def _acquiring_entry(
-    config: OrchestratorConfig, verify_task: asyncio.Task[None], lease: HostLease,
-) -> InflightEntry:
-    """An entry whose verify is still running and names no pool lane yet."""
+def _acquiring_entry(config: OrchestratorConfig) -> InflightEntry:
+    """An entry whose verify is acquiring the worktree it has not named yet."""
     entry = _entry(config)
-    entry.verify_task = verify_task
-    entry.lease = lease
+    assert entry.verify_wt is not None
+    entry.verify_wt.acquiring = True
     return entry
-
-
-def _published_to(path: Path) -> Callable[[InflightEntry], None]:
-    """The swap published *path*: a cold fallback, the serial lane, or the item's own (safety valve)."""
-    def _publish(entry: InflightEntry) -> None:
-        assert entry.verify_wt is not None
-        entry.verify_wt.merge_wt = path
-        entry.verify_wt.swapped = True
-    return _publish
-
-
-def _not_speculative(entry: InflightEntry) -> None:
-    assert isinstance(entry.item, RealMergeItem)
-    entry.item.speculative = False
-
-
-def _chain_planned(entry: InflightEntry) -> None:
-    entry.chain_plan = ChainPlan(links=(entry.item.request,), base='sha-tip', verify_is_local=True)
-
-
-def _chain_published(entry: InflightEntry) -> None:
-    """The planned build returned a chain: the verify runs in its lane and never swaps."""
-    _chain_planned(entry)
-    entry.chain = ChainResult(links=[], tip='sha-s')
-
-
-def _chain_degraded_to_cold(entry: InflightEntry) -> None:
-    """The planned build returned no chain, so the swap ran and published a cold fallback."""
-    _chain_planned(entry)
-    _published_to(Path('/fake/_merge-cold1234'))(entry)
 
 
 async def _acquire(pool: WarmLanePool) -> Path:
@@ -238,71 +184,28 @@ class TestSpecLaneLeakViolations:
         assert '_spec-0' not in violation
         assert 'no in-flight verify' in violation
 
-    async def test_a_local_verify_still_acquiring_excuses_one_unnamed_lane(
+    async def test_a_verify_still_acquiring_excuses_one_unnamed_lane(
         self, pool: WarmLanePool, config: OrchestratorConfig,
-        running_verify: Callable[[], asyncio.Task[None]],
     ) -> None:
         await _acquire(pool)
 
-        entry = _acquiring_entry(config, running_verify(), _LOCAL)
-
-        assert spec_lane_leak_violations(pool, [entry]) == []
+        assert spec_lane_leak_violations(pool, [_acquiring_entry(config)]) == []
 
     async def test_one_acquiring_verify_excuses_only_one_lane(
         self, pool: WarmLanePool, config: OrchestratorConfig,
-        running_verify: Callable[[], asyncio.Task[None]],
     ) -> None:
         await _acquire(pool)
         await _acquire(pool)
 
-        entry = _acquiring_entry(config, running_verify(), _LOCAL)
+        assert len(spec_lane_leak_violations(pool, [_acquiring_entry(config)])) == 1
 
-        assert len(spec_lane_leak_violations(pool, [entry])) == 1
-
-    async def test_a_running_local_verify_with_an_unbuilt_chain_excuses_one_unnamed_lane(
+    async def test_a_verify_that_published_its_worktree_excuses_nothing(
         self, pool: WarmLanePool, config: OrchestratorConfig,
-        running_verify: Callable[[], asyncio.Task[None]],
     ) -> None:
-        await _acquire(pool)
-        entry = _acquiring_entry(config, running_verify(), _LOCAL)
-        _not_speculative(entry)
-        _chain_planned(entry)
-
-        assert spec_lane_leak_violations(pool, [entry]) == []
-
-    @pytest.mark.parametrize(
-        'published',
-        [
-            _published_to(Path('/fake/_merge-cold1234')),
-            _published_to(Path('/fake/_merge-verify')),
-            _published_to(_OWN_MERGE_WT),
-            _not_speculative,
-            _chain_published,
-            _chain_degraded_to_cold,
-        ],
-        ids=[
-            'cold_fallback', 'serial_lane', 'safety_valve_own_worktree', 'non_speculative',
-            'chain_built', 'chain_build_degraded_to_cold',
-        ],
-    )
-    async def test_a_running_local_verify_that_already_published_excuses_nothing(
-        self, pool: WarmLanePool, config: OrchestratorConfig,
-        running_verify: Callable[[], asyncio.Task[None]],
-        published: Callable[[InflightEntry], None],
-    ) -> None:
-        await _acquire(pool)
-        entry = _acquiring_entry(config, running_verify(), _LOCAL)
-        published(entry)
-
-        assert len(spec_lane_leak_violations(pool, [entry])) == 1
-
-    async def test_a_remote_verify_excuses_nothing(
-        self, pool: WarmLanePool, config: OrchestratorConfig,
-        running_verify: Callable[[], asyncio.Task[None]],
-    ) -> None:
+        """Published, the verify names what it holds: here a cold fallback."""
         await _acquire(pool)
 
-        entry = _acquiring_entry(config, running_verify(), _REMOTE)
+        entry = _entry(config, verify_wt=Path('/fake/_merge-cold1234'))
 
         assert len(spec_lane_leak_violations(pool, [entry])) == 1
 
@@ -325,3 +228,35 @@ class TestLeakReachesTheResourceAudit:
 
         assert any(leaked.name in line for line in leak_report), leak_report
         assert after_release == []
+
+
+@pytest.mark.asyncio
+class TestTheAcquireWindowIsExcused:
+    async def test_a_lane_held_while_the_verify_acquires_it_is_not_reported(
+        self, git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """S's verify holds ``_spec-0`` ASSIGNED, named by nothing, until
+        acquire_spec_lane returns; the verify marks that window itself."""
+        scene = spec_lane_scene(git_repo)
+        holding, release = asyncio.Event(), asyncio.Event()
+        acquire_spec_lane = scene.git_ops.acquire_spec_lane
+
+        async def _acquire_then_hold(merge_commit: str) -> tuple[Path, bool]:
+            held = await acquire_spec_lane(merge_commit)
+            holding.set()
+            await release.wait()
+            return held
+
+        monkeypatch.setattr(scene.git_ops, 'acquire_spec_lane', _acquire_then_hold)
+        s_entered = asyncio.Event()
+        async with s_behind_held_head(
+            scene, s_script=hangs_until(asyncio.Event(), entered=s_entered),
+        ) as round_:
+            await wait_responsive(holding.wait(), label="S's verify holding _spec-0 mid-acquire")
+            named_by_no_entry = spec_lane_leak_violations(scene.pool, [])
+            mid_acquire = round_.lane.snapshot()['resource_audit']['speculation_accounting']
+            release.set()
+            await wait_responsive(s_entered.wait(), label="S's verify entered in _spec-0")
+
+        assert named_by_no_entry, f'no entry names {scene.spec_lane} while S acquires it'
+        assert mid_acquire == []
