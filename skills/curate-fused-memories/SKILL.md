@@ -236,37 +236,34 @@ Practical consequences for the sitting:
 
 ## The procedure
 
-### Phase 0 — Pre-flight: readiness, then authority
+### Phase 0 — Pre-flight: scope, then authority
 
 Run all of this BEFORE forming any per-gate plan. Discovering a missing grant
 mid-sitting, after gates have been closed, is the failure mode this phase exists
 to prevent.
 
-**0a. Readiness.** The sitting is premature until the readiness gate has fired:
+**0a. Scope.** Enumerate the open gates in every project the sitting covers —
+dark-factory at `/home/leo/src/dark-factory`, and each other project against its
+own `project_root` (reify's, for one):
 
 ```
-get_statuses(project_root="/home/leo/src/dark-factory",
-             ids=["3133", "3523", "3623", "3624", "3625", "3524"])
-get_escalation(escalation_id="esc-3524-1")     # expect: still pending
+find_tasks_by_metadata(project_root="<root>", key="x_recon_consolidation_gate")
 ```
 
-- 3133, 3523, 3623, 3624 all `done` (equivalently: 3625 dispatched and its
-  born-at-L2 escalation exists) → proceed. Otherwise **stop**: 3625 exists
-  precisely to convert "wait for the right moment" into an edge that fires once;
-  do not hand-run the sitting ahead of it. (As of 2026-08-11: 3623/3624 done,
-  3133/3523 pending — re-check, don't assume.)
-- esc-3524-1 must still be `pending`. If someone resolved it without a sitting,
-  investigate before proceeding — its pendency is what holds 3524 `blocked`.
+- Page on `has_more`, with `offset += returned`, and keep the non-terminal rows
+  (any `status` other than `done` or `cancelled`). An `error` payload is a
+  failed lookup, never an empty scope.
+- Add any curator-gated task the user names for this sitting.
+- If nothing is open, **stop** and say so; do not invent work.
 
-**0b. Confirm the primitive.** Check whether `consolidate_memories` is present
-in this session's fused-memory MCP tool list and read its landed signature
-(3133's suggested shape: `consolidate_memories(canonical_content, supersedes=[UUIDs
-to delete], retain=[UUIDs to topic-tag], topic, project_id, ...)` — verify
-against the real tool, not this note). If 3133 landed, prefer it: it does the
+**0b. Confirm the primitive.** `consolidate_memories` is the preferred
+primitive. Confirm it is in this session's fused-memory MCP tool list and read
+its landed signature — verify against the real tool, not this note. It does the
 validate → write → retain-tag → delete → **re-query closure** sequence
-transactionally and returns `survivors` so you never claim an unverified
-closure. Without it, you are hand-sequencing `add_memory` + `update_memory` +
-`delete_memory` and must run the closure re-query yourself (Phase 4).
+transactionally and returns `survivors`, so you never claim an unverified
+closure. For the shape it cannot execute (Phase 3 step 1), you hand-sequence
+`add_memory` + `update_memory` + `delete_memory` and must run the closure
+re-query yourself (Phase 4).
 
 **0c. Read the live authority config.**
 
@@ -276,11 +273,13 @@ grep -n "allowed_agent_prefixes" \
 grep -n "^mem0_update:" fused-memory/config/config.yaml || echo "no override"
 ```
 
-Expect `curator-` in BOTH arms' `default_factory` lists and NO active
-`mem0_update:` override in config.yaml (snapshot 2026-08-12 — the grant is the
-schema default; an uncommented YAML block means an operator has overridden it,
-and what the running server holds is whatever config it booted/reloaded with,
-which is exactly why the probe in 0d, not this read, is the ground truth).
+Expect what the Authority section above states the shipped config holds:
+`curator-` in both arms' schema defaults, and config.yaml's `mem0_update:`
+block commented out (re-commented 2026-11-25, commit a852506cb8), so the
+second grep prints "no override". An uncommented block means an operator has
+overridden the defaults. What the running server holds is whatever config it
+booted or reloaded with, which is exactly why the probe in 0d, not this read,
+is the ground truth.
 
 **0d. The cheap authority probe.** Authorization is checked **before** any
 record lookup or mutation (`server/tools.py` `update_memory` step (2), ~:4287 —
