@@ -6425,7 +6425,6 @@ class MemoryService:
         # is recoverable.
         correlation_uuid = str(uuid_mod.uuid4())
         episode_id = f'corr_{correlation_uuid}'
-        write_op_id = str(uuid_mod.uuid4())
 
         # Parse source type name for storage
         try:
@@ -6434,7 +6433,7 @@ class MemoryService:
             source_name = 'text'
 
         # Resolve WHICH referents this episode is about (task 3670, PRD leaf
-        # epsilon) BEFORE the try below, for the same loud-over-silent reason
+        # epsilon) BEFORE the journaled block below, for the same loud-over-silent reason
         # add_memory's call sits outside its own try: gamma raises
         # InputValidationError on a structural wiring bug, and that must not be
         # absorbed by an enqueue-failure handler.
@@ -6462,11 +6461,13 @@ class MemoryService:
             known_project_ids=self._known_projects,
         )
 
-        # Set only once enqueue() commits: `success` on a write_ops row means
-        # "the enqueue was ACCEPTED" (_execute_mem0_write has the same shape).
-        success = False
-        error_msg = None
-        try:
+        # `success` on this write_ops row means "the enqueue was ACCEPTED": a
+        # raised or cancelled enqueue journals as failed.
+        async with self._journaled_op(
+            'add_episode', {'content': content[:200], 'source': source},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             # NO 'uuid' KEY — deliberately (task 3561). graphiti_core
             # (verified against the installed 0.28.2) does, in
             # Graphiti.add_episode:
@@ -6490,7 +6491,7 @@ class MemoryService:
                         agent_id=agent_id,
                         session_id=session_id,
                         causation_id=causation_id,
-                        write_op_id=write_op_id,
+                        write_op_id=op.write_op_id,
                     ),
                     # Off the RAW uuid4, deliberately — NOT off the prefixed
                     # episode_id, so the correlation prefix never leaks into
@@ -6509,24 +6510,7 @@ class MemoryService:
                 ),
                 callback=QueueCallback.DUAL_WRITE_EPISODE,
             )
-            success = True
-        except (Exception, asyncio.CancelledError) as e:
-            error_msg = f'{type(e).__name__}: {e}'
-            raise
-        finally:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='add_episode',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={'content': content[:200], 'source': source},
-                result_summary={'episode_id': episode_id, 'status': 'queued'} if success else None,
-                success=success,
-                error=error_msg,
-            )
+            op.result_summary = {'episode_id': episode_id, 'status': 'queued'}
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -6640,7 +6624,6 @@ class MemoryService:
         ``mem0_write_retry.classify_transient_provider_failure``).
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
-        write_op_id = str(uuid_mod.uuid4())
 
         # Stage-1 flag-record write contract: flag_record_contract.py.
         meta = enforce_flag_record_write_contract(metadata, agent_id=agent_id)
@@ -6720,131 +6703,126 @@ class MemoryService:
         _mem0_pending = None
         _mem0_empty_result: str | None = None
 
-        # Graphiti: enqueue via durable queue (async, but durably persisted)
-        if write_graphiti:
-            # Resolve WHICH referents this write is about (task 3670, PRD leaf
-            # epsilon), so leaf zeta can verify the resulting edges against it.
-            #
-            # Placement is load-bearing at BOTH ends:
-            #   INSIDE `if write_graphiti:` — a Mem0-only write never reaches
-            #   Graphiti, so it pays for no scan;
-            #   OUTSIDE the `try:` below, which degrades to `_graphiti_error`
-            #   and DROPS the Graphiti write. gamma raises InputValidationError
-            #   on structural inputs (a non-str content or group_id) precisely
-            #   so a wiring bug is loud; resolving inside that try would
-            #   convert that loud signal into a silently skipped Graphiti
-            #   write.
-            #
-            # `meta` is read AFTER _normalize_task_id_metadata has coerced
-            # task_id to a scalar str, which is the contract gamma's metadata
-            # bridge documents itself against.
-            #
-            # The seam leaf delta (task 3669) fills: `declared_referents` is
-            # the `entities` parameter on the add_memory MCP tool, forwarded
-            # verbatim. Its `entities_gate` has already rejected any declaration
-            # the content contradicts and any malformed entry, so neither can
-            # reach here FROM THAT PATH — a direct service caller still gets
-            # gamma's raise, which is the intended loud failure.
-            resolution = resolve_referents(
-                declared=declared_referents,
-                metadata=meta,
-                content=content,
-                group_id=scope.graphiti_group_id,
-                known_project_ids=self._known_projects,
-            )
-            try:
-                await self.durable_queue.enqueue(
-                    QueuedGraphitiMemoryWrite(
-                        envelope=WriteEnvelope(
-                            project_id=scope.project_id,
-                            group_id=scope.graphiti_group_id,
-                            agent_id=scope.agent_id,
-                            session_id=scope.session_id,
-                            causation_id=causation_id,
-                            write_op_id=write_op_id,
-                        ),
-                        name=f'memory_{resolved_category.value}',
-                        content=content,
-                        source='text',
-                        source_description=f'add_memory:{resolved_category.value}',
-                        memory_category=resolved_category.value,
-                        referents=DecodedReferents.from_resolution(resolution),
-                        unverified_claim=unverified_claim,
-                    ),
-                    callback=QueueCallback.REFRESH_ENTITY_SUMMARIES,
-                )
-                stores_queued.append(SourceStore.graphiti)
-            except Exception as e:
-                logger.error(f'Graphiti enqueue failed: {e}')
-                _graphiti_error = f'{type(e).__name__}: {e}'
-
-        # Mem0: direct synchronous call so memory_ids are returned to the caller.
-        # The durable-queue path cannot return server-assigned IDs because Mem0
-        # assigns IDs server-side and the queue worker has no path back to the caller.
-        # Durability is retained via write_journal (log_backend_op captures every call).
-        # QueueOperation.MEM0_ADD rows still decode and execute for backward
-        # compat — any in-flight queue items from before this fix still drain correctly.
-        if write_mem0:
-            leg = await self._write_mem0_leg(
-                Mem0WriteMethod.ADD,
-                content=content,
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                category=resolved_category.value,
-                metadata=meta,
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                defer_transient=defer_transient_mem0_failure,
-            )
-            memory_ids.extend(leg.outcome.memory_ids)
-            stores_written.extend(leg.outcome.stores_written)
-            _mem0_empty_result = leg.outcome.empty_result_error
-            _mem0_pending = leg.pending_retry_reason
-            if leg.pending_retry:
-                stores_pending_retry.append(SourceStore.mem0)
-            if leg.error is not None:
-                logger.error(f'Mem0 write failed: {leg.error}')
-                _mem0_error = leg.error
-            if _mem0_empty_result:
-                # mem0.add() did not raise but returned no results — a silent
-                # dedup/infer no-op drop (task 1974). Under the pinned
-                # infer=False, a successful write always returns exactly one
-                # result with an id, so this is always anomalous.
-                logger.warning(
-                    'MemoryService.add_memory: mem0 add returned zero memory_ids '
-                    '(silent empty-result drop; possible dedup/infer no-op)',
-                    extra={
-                        'project_id': project_id,
-                        'category': resolved_category.value,
-                        'causation_id': causation_id,
-                        'kind': meta.get('kind'),
-                    },
-                )
-
-        # Layer 1 journal entry
-        await self._write_journal.log_write_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            source=_source,
-            operation='add_memory',
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            params={
+        async with self._journaled_op(
+            'add_memory',
+            {
                 'content': content[:200],
                 'category': resolved_category.value,
                 **journal_params(classification_fallback),
             },
-            result_summary={
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
+            # Graphiti: enqueue via durable queue (async, but durably persisted)
+            if write_graphiti:
+                # Resolve WHICH referents this write is about (task 3670, PRD leaf
+                # epsilon), so leaf zeta can verify the resulting edges against it.
+                #
+                # Placement is load-bearing at BOTH ends:
+                #   INSIDE `if write_graphiti:` — a Mem0-only write never reaches
+                #   Graphiti, so it pays for no scan;
+                #   OUTSIDE the `try:` below, which degrades to `_graphiti_error`
+                #   and DROPS the Graphiti write. gamma raises InputValidationError
+                #   on structural inputs (a non-str content or group_id) precisely
+                #   so a wiring bug is loud; resolving inside that try would
+                #   convert that loud signal into a silently skipped Graphiti
+                #   write.
+                #
+                # `meta` is read AFTER _normalize_task_id_metadata has coerced
+                # task_id to a scalar str, which is the contract gamma's metadata
+                # bridge documents itself against.
+                #
+                # The seam leaf delta (task 3669) fills: `declared_referents` is
+                # the `entities` parameter on the add_memory MCP tool, forwarded
+                # verbatim. Its `entities_gate` has already rejected any declaration
+                # the content contradicts and any malformed entry, so neither can
+                # reach here FROM THAT PATH — a direct service caller still gets
+                # gamma's raise, which is the intended loud failure.
+                resolution = resolve_referents(
+                    declared=declared_referents,
+                    metadata=meta,
+                    content=content,
+                    group_id=scope.graphiti_group_id,
+                    known_project_ids=self._known_projects,
+                )
+                try:
+                    await self.durable_queue.enqueue(
+                        QueuedGraphitiMemoryWrite(
+                            envelope=WriteEnvelope(
+                                project_id=scope.project_id,
+                                group_id=scope.graphiti_group_id,
+                                agent_id=scope.agent_id,
+                                session_id=scope.session_id,
+                                causation_id=causation_id,
+                                write_op_id=op.write_op_id,
+                            ),
+                            name=f'memory_{resolved_category.value}',
+                            content=content,
+                            source='text',
+                            source_description=f'add_memory:{resolved_category.value}',
+                            memory_category=resolved_category.value,
+                            referents=DecodedReferents.from_resolution(resolution),
+                            unverified_claim=unverified_claim,
+                        ),
+                        callback=QueueCallback.REFRESH_ENTITY_SUMMARIES,
+                    )
+                    stores_queued.append(SourceStore.graphiti)
+                except Exception as e:
+                    logger.error(f'Graphiti enqueue failed: {e}')
+                    _graphiti_error = f'{type(e).__name__}: {e}'
+
+            # Mem0: direct synchronous call so memory_ids are returned to the caller.
+            # The durable-queue path cannot return server-assigned IDs because Mem0
+            # assigns IDs server-side and the queue worker has no path back to the caller.
+            # Durability is retained via write_journal (log_backend_op captures every call).
+            # QueueOperation.MEM0_ADD rows still decode and execute for backward
+            # compat — any in-flight queue items from before this fix still drain correctly.
+            if write_mem0:
+                leg = await self._write_mem0_leg(
+                    Mem0WriteMethod.ADD,
+                    content=content,
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    category=resolved_category.value,
+                    metadata=meta,
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    defer_transient=defer_transient_mem0_failure,
+                )
+                memory_ids.extend(leg.outcome.memory_ids)
+                stores_written.extend(leg.outcome.stores_written)
+                _mem0_empty_result = leg.outcome.empty_result_error
+                _mem0_pending = leg.pending_retry_reason
+                if leg.pending_retry:
+                    stores_pending_retry.append(SourceStore.mem0)
+                if leg.error is not None:
+                    logger.error(f'Mem0 write failed: {leg.error}')
+                    _mem0_error = leg.error
+                if _mem0_empty_result:
+                    # mem0.add() did not raise but returned no results — a silent
+                    # dedup/infer no-op drop (task 1974). Under the pinned
+                    # infer=False, a successful write always returns exactly one
+                    # result with an id, so this is always anomalous.
+                    logger.warning(
+                        'MemoryService.add_memory: mem0 add returned zero memory_ids '
+                        '(silent empty-result drop; possible dedup/infer no-op)',
+                        extra={
+                            'project_id': project_id,
+                            'category': resolved_category.value,
+                            'causation_id': causation_id,
+                            'kind': meta.get('kind'),
+                        },
+                    )
+            op.result_summary = {
                 'memory_ids': memory_ids,
                 'stores': [s.value for s in stores_written],
                 'stores_queued': [s.value for s in stores_queued],
                 'stores_pending': [s.value for s in stores_pending_retry],
-            },
-            success=not (_graphiti_error or _mem0_error or _mem0_empty_result),
-            error=_graphiti_error or _mem0_error or _mem0_empty_result,
-        )
+            }
+            failure = _graphiti_error or _mem0_error or _mem0_empty_result
+            if failure:
+                op.fail(failure)
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -7249,8 +7227,6 @@ class MemoryService:
         transient provider failure is acked ``stores_pending_retry`` and
         re-issued through the same dedup-exempt method.
         """
-        write_op_id = str(uuid_mod.uuid4())
-
         # Stage-1 flag-record write contract: flag_record_contract.py.
         meta = enforce_flag_record_write_contract(metadata, agent_id=agent_id)
 
@@ -7302,66 +7278,64 @@ class MemoryService:
             find_canonical=self.get_memories_by_metadata,
         )
 
-        leg = await self._write_mem0_leg(
-            Mem0WriteMethod.ADD_SYSTEM_RECORD,
-            content=content,
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            category=resolved_category.value,
-            metadata=meta,
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            defer_transient=True,
-        )
-        mem0_outcome = leg.outcome
-        if leg.error is not None:
-            # Without this the raise would leave no audit trail on the
-            # guaranteed-persistence system-write path (task 2222 amendment).
-            logger.error(f'Mem0 system-record write failed: {leg.error}')
-
-        # Mem0Backend.add_system_record pins infer=False LOCALLY and
-        # unconditionally (never inherited from the general add() pin — see
-        # its docstring; MUST NEVER pass infer=True), so a successful write
-        # always returns exactly one result with an id. An empty result is
-        # therefore always a silent-drop anomaly (mirrors the add_memory
-        # empty-result check, task 1974) — and silence is exactly what this
-        # guaranteed-persistence system-write path exists to rule out, so it
-        # must not be journaled as an unconditional success.
-        mem0_ids = list(mem0_outcome.memory_ids)
-        stores_written = mem0_outcome.stores_written
-        stores_pending_retry = [SourceStore.mem0] if leg.pending_retry else []
-        if mem0_outcome.empty_result_error:
-            logger.warning(
-                'MemoryService.add_system_record: mem0 add_system_record '
-                'returned zero memory_ids (silent empty-result drop on the '
-                'dedup-exempt system-write path)',
-                extra={
-                    'project_id': project_id,
-                    'category': resolved_category.value,
-                    'causation_id': causation_id,
-                    'kind': meta.get('kind'),
-                },
+        async with self._journaled_op(
+            'add_system_record', {'content': content[:200], 'category': resolved_category.value},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
+            leg = await self._write_mem0_leg(
+                Mem0WriteMethod.ADD_SYSTEM_RECORD,
+                content=content,
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                category=resolved_category.value,
+                metadata=meta,
+                write_op_id=op.write_op_id,
+                causation_id=causation_id,
+                defer_transient=True,
             )
+            mem0_outcome = leg.outcome
+            if leg.error is not None:
+                # Without this the raise would leave no audit trail on the
+                # guaranteed-persistence system-write path (task 2222 amendment).
+                logger.error(f'Mem0 system-record write failed: {leg.error}')
 
-        await self._write_journal.log_write_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            source=_source,
-            operation='add_system_record',
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            params={'content': content[:200], 'category': resolved_category.value},
-            result_summary={
+            # Mem0Backend.add_system_record pins infer=False LOCALLY and
+            # unconditionally (never inherited from the general add() pin — see
+            # its docstring; MUST NEVER pass infer=True), so a successful write
+            # always returns exactly one result with an id. An empty result is
+            # therefore always a silent-drop anomaly (mirrors the add_memory
+            # empty-result check, task 1974) — and silence is exactly what this
+            # guaranteed-persistence system-write path exists to rule out, so it
+            # must not be journaled as an unconditional success.
+            mem0_ids = list(mem0_outcome.memory_ids)
+            stores_written = mem0_outcome.stores_written
+            stores_pending_retry = [SourceStore.mem0] if leg.pending_retry else []
+            if mem0_outcome.empty_result_error:
+                logger.warning(
+                    'MemoryService.add_system_record: mem0 add_system_record '
+                    'returned zero memory_ids (silent empty-result drop on the '
+                    'dedup-exempt system-write path)',
+                    extra={
+                        'project_id': project_id,
+                        'category': resolved_category.value,
+                        'causation_id': causation_id,
+                        'kind': meta.get('kind'),
+                    },
+                )
+            op.result_summary = {
                 'memory_ids': mem0_ids,
                 'stores': [s.value for s in stores_written],
                 'stores_pending': [s.value for s in stores_pending_retry],
-            },
+            }
             # A write durably queued for retry was accepted, as on add_memory.
-            success=mem0_outcome.landed or leg.pending_retry,
-            error=leg.error or mem0_outcome.empty_result_error,
-        )
+            if not (mem0_outcome.landed or leg.pending_retry):
+                op.fail(
+                    leg.error
+                    or mem0_outcome.empty_result_error
+                    or 'mem0 add_system_record did not land'
+                )
 
         # A write that did not land is tagged on the event payload itself, not
         # just the Layer-1 journal, so a reconciliation consumer keying off
