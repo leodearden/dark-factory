@@ -62,6 +62,15 @@ def _config(tmp_path: Path, **overrides: Any) -> OrchestratorConfig:
     return OrchestratorConfig(**fields)
 
 
+def _background_config(tmp_path: Path, modules: list[str], **overrides: Any) -> OrchestratorConfig:
+    config = _config(tmp_path, **overrides)
+    config._module_configs = {name: _module(name, _sleep_cmd()) for name in modules}
+    return config
+
+
+_HANG_GUARD_SECS = 30.0
+
+
 def _sleep_cmd(secs: float = 0.05) -> str:
     return f'{shlex.quote(sys.executable)} -c "import time; time.sleep({secs})"'
 
@@ -365,7 +374,7 @@ def _backdated(plan: AdmissionPlan, secs: float) -> AdmissionPlan:
 
 
 async def _one_leg(tmp_path: Path, config: OrchestratorConfig, plan: AdmissionPlan) -> AdmissionLeg:
-    async with asyncio.timeout(30):
+    async with asyncio.timeout(_HANG_GUARD_SECS):
         result = await run_verification(
             _worktree(tmp_path, 'wt'), config, _module('pkg', _sleep_cmd()), task_id=plan.task_id,
             admission_request=plan.request(module='pkg', scope_kind=None),
@@ -562,10 +571,7 @@ class TestPlanEvent:
         assert leg.scope_kind == 'file_scoped'
 
     async def test_a_background_full_verification_emits_its_plan(self, tmp_path):
-        config = _config(tmp_path)
-        config._module_configs = {
-            'a': _module('a', _sleep_cmd()), 'b': _module('b', _sleep_cmd()),
-        }
+        config = _background_config(tmp_path, ['a', 'b'])
         store = EventStore(tmp_path / 'runs.db', run_id='t')
 
         async with asyncio.timeout(30):
@@ -585,7 +591,7 @@ class TestPlanEvent:
         plan = AdmissionPlan.begin(role='task', task_id='21', priority=_wiring(answer, []))
         store = EventStore(tmp_path / 'runs.db', run_id='t')
 
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(_HANG_GUARD_SECS):
             result = await run_scoped_verification(
                 _worktree(tmp_path, 'wt'), _config(tmp_path, verify_admission_order='priority'),
                 [_module('a', _sleep_cmd())], task_files=[], task_id='21', role='task',
@@ -604,11 +610,10 @@ class TestPlanEvent:
         assert leg['age_secs'] >= data['priority_at_arrival']['age_secs']
 
     async def test_a_background_plan_records_no_priority(self, tmp_path):
-        config = _config(tmp_path, verify_admission_order='priority')
-        config._module_configs = {'a': _module('a', _sleep_cmd())}
+        config = _background_config(tmp_path, ['a'], verify_admission_order='priority')
         store = EventStore(tmp_path / 'runs.db', run_id='t')
 
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(_HANG_GUARD_SECS):
             result = await run_full_verification(
                 tmp_path, config, role='background', event_store=store,
             )

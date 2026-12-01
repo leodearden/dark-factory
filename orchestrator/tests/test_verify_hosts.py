@@ -261,8 +261,8 @@ class TestReadmission:
 
         quarantine.discard('laptop')
         pool.note_readmitted('laptop', config)
-        async with asyncio.timeout(5):
-            await asyncio.gather(*waiters)
+        await _until(lambda: all(waiter.done() for waiter in waiters))
+        await asyncio.gather(*waiters)
 
         assert granted == ['high', 'low']
 
