@@ -74,10 +74,12 @@ from .hermeticity import (
     writers_held_by,
 )
 from .metrics import (
+    BridgeStamps,
     DispatchRecord,
     EndpointKind,
     EvalMetrics,
     RoleUnderTest,
+    bridge_stamps,
     compute_composite,
     dispatched_models,
     is_false_green,
@@ -797,6 +799,7 @@ async def _cell_metrics(
             'role_under_test': role, 'replay_frame': replay_frame,
             'sandbox_backend': sandbox_backend, 'endpoint_kind': endpoint_kind,
             'dispatched_models': _dispatched_models_or_none(workflow),
+            **_bridge_stamps_or_unrecorded(workflow),
         }
     return metrics.to_dict()
 
@@ -808,6 +811,15 @@ def _dispatched_models_or_none(workflow: TaskWorkflow) -> dict[str, list[Dispatc
     except Exception as e:
         logger.warning(f'Dispatched-model summary failed: {e}')
         return None
+
+
+def _bridge_stamps_or_unrecorded(workflow: TaskWorkflow) -> BridgeStamps | dict[str, Any]:
+    """The workflow's bridge stamps, or none of them (not recorded) when reading its record raised."""
+    try:
+        return bridge_stamps(workflow.metrics.bridge_settings)
+    except Exception as e:
+        logger.warning(f'Bridge-settings record unreadable: {e}')
+        return {}
 
 
 async def collect_metrics(
@@ -877,7 +889,6 @@ async def collect_metrics(
         cli_cost_untrusted=cli_cost_untrusted,
     )
     dispatched = dispatched_models(wf_metrics.dispatched_routes, workflow.config.models)
-    bridge = wf_metrics.bridge_settings
 
     m = EvalMetrics(
         tests_pass=verification.passed if verification else False,
@@ -908,9 +919,7 @@ async def collect_metrics(
         replay_frame=replay_frame,
         sandbox_backend=sandbox_backend,
         endpoint_kind=endpoint_kind,
-        bridged=bridge is not None,
-        stream_forced_off=bridge is not None and bridge.stream_forced_off,
-        output_cap=bridge.output_cap if bridge is not None else None,
+        **bridge_stamps(wf_metrics.bridge_settings),
         dispatched_models=dispatched,
     )
     _warn_off_pin_dispatch(task.get('id', '?'), dispatched)
