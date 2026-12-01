@@ -81,12 +81,10 @@ async def test_row_13_the_mirror_write_itself_is_not_an_amendment(build_stack: B
 
 
 @pytest.mark.parametrize(
-    ('description', 'advised'),
-    [(AMENDED, True), (CASE_ONLY, True), (REFLOWED, False)],
-    ids=['amended', 'case_only_is_an_amendment', 'reflow_is_not'],
+    'description', [AMENDED, CASE_ONLY], ids=['amended', 'case_only_is_an_amendment'],
 )
 async def test_row_13_an_amendment_against_the_mirrored_stamp_is_advised_and_journalled(
-    build_stack: BuildStack, description: str, advised: bool,
+    build_stack: BuildStack, description: str,
 ) -> None:
     stack = await build_stack()
     task_id = await seed_planned(stack)
@@ -94,10 +92,6 @@ async def test_row_13_an_amendment_against_the_mirrored_stamp_is_advised_and_jou
     result = await stack.call('update_task', id=task_id, description=description, agent_id=AGENT)
 
     assert result['updated_task']['description'] == description
-    if not advised:
-        assert 'amendment_advisory' not in result
-        assert await stack.amended_events() == []
-        return
     expected = {
         'task_id': task_id,
         'plan_authored_at': AUTHORED_AT,
@@ -109,6 +103,19 @@ async def test_row_13_an_amendment_against_the_mirrored_stamp_is_advised_and_jou
     assert result['amendment_advisory'] == expected
     [event] = await stack.amended_events()
     assert payload_of(event) == {**expected, 'writer_source': 'update_task', 'agent_id': AGENT}
+
+
+async def test_row_13_a_whitespace_reflow_of_the_mirrored_text_is_not_an_amendment(
+    build_stack: BuildStack,
+) -> None:
+    stack = await build_stack()
+    task_id = await seed_planned(stack)
+
+    result = await stack.call('update_task', id=task_id, description=REFLOWED, agent_id=AGENT)
+
+    assert result['updated_task']['description'] == REFLOWED
+    assert 'amendment_advisory' not in result
+    assert await stack.amended_events() == []
 
 
 @dataclass(frozen=True)
