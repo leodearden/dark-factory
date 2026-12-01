@@ -73,7 +73,7 @@ def _fake_collect_metrics(collect_side_effect: BaseException | None) -> AsyncMoc
 
     async def fake_collect(
         _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend=None, endpoint_kind=None,
-        outcome: str | None = None,
+        outcome,
     ):
         if collect_side_effect is not None:
             raise collect_side_effect
