@@ -1,4 +1,4 @@
-"""The ``submit_task`` arguments that hand one review suggestion to the curator."""
+"""The ``submit_task`` arguments that hand one review suggestion to the curator, and the reader of the spawning-task link they write into the follow-up's metadata."""
 
 from __future__ import annotations
 
