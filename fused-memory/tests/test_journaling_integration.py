@@ -785,6 +785,9 @@ async def test_a_token_probe_that_cannot_open_is_journaled_as_the_backend_failur
 # naming the exception's class (INV-11).
 
 
+_MEMORY_ID = '0b0a8f9e-3c51-4f7e-9d1a-6a2b7c4d5e6f'
+
+
 @dataclass(frozen=True)
 class RaisingSite:
     id: str
@@ -817,6 +820,41 @@ RAISING_SITES = [
         target=('graphiti', 'redact_episode_content'),
         call=lambda svc, cid: svc.redact_episode_content(
             'episode-1', new_content='clean text', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='delete_memory-mem0',
+        operation='delete_memory',
+        target=('mem0', 'delete'),
+        call=lambda svc, cid: svc.delete_memory(
+            _MEMORY_ID, store='mem0', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='delete_memory-graphiti',
+        operation='delete_memory',
+        target=('graphiti', 'remove_edge'),
+        call=lambda svc, cid: svc.delete_memory(
+            _MEMORY_ID, store='graphiti', project_id='test', causation_id=cid,
+        ),
+        arm=lambda svc: setattr(
+            svc.graphiti, 'get_edge_text', AsyncMock(return_value=('edge', 'a fact')),
+        ),
+    ),
+    RaisingSite(
+        id='update_memory-content',
+        operation='update_memory',
+        target=('mem0', 'update'),
+        call=lambda svc, cid: svc.update_memory(
+            _MEMORY_ID, project_id='test', content='new text', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='update_memory-metadata',
+        operation='update_memory',
+        target=('mem0', 'set_payload'),
+        call=lambda svc, cid: svc.update_memory(
+            _MEMORY_ID, project_id='test', metadata_patch={'k': 'v'}, causation_id=cid,
         ),
     ),
 ]
