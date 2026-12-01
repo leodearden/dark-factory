@@ -1074,6 +1074,82 @@ unrecognised stage or cause loads as `(architect, legacy_unclassified, <raw
 string>)`, and a tainted legacy cell with no string gets `(architect,
 legacy_unclassified, '')`. A live run never produces `legacy_unclassified`.
 
+### Workflow cells: refusals and the outcome gate (task 9919)
+
+Code: `orchestrator/src/orchestrator/workflow.py::WorkflowMetrics.record_invocation`
+and `::FailedInvocation`; under `orchestrator/src/orchestrator/evals/`,
+`measurement.py::workflow_invocation_errors`, `metrics.py::workflow_taint_stamps`
+and `::reached_done`, `runner.py::collect_metrics`,
+`cell_admission.py::is_unmeasurable` and
+`composite_report.py::build_composite_report`.
+
+Before task 9919 only the architect cell recorded refusals. A workflow cell
+whose debugger the provider refused with HTTP 429 persisted `cap_tainted:
+false` and `invocation_errors: null`, and a blocked cell whose tree verified
+persisted a composite of 0.85, outranking a done one.
+
+**Recording.** `WorkflowMetrics.record_invocation`, the one place every
+returned invocation is folded, keeps each unsuccessful one as a
+`FailedInvocation`: the role, the backend it ran on and the `AgentResult`.
+These are raw facts; the workflow learns no eval vocabulary.
+
+**Classifying.** `measurement.py::workflow_invocation_errors` runs each one
+through `classify_unmeasured`, the ladder above, and keeps only the transport
+refusals. A record has stage `workflow` and names the role in its reason:
+
+```json
+"invocation_errors": [
+  {"stage": "workflow", "cause": "api_error", "reason": "debugger: HTTP 429"}
+]
+```
+
+There is one stage rather than one per role, because role names are
+open-ended (`reviewer_<name>` comes from config). An ordinary content failure,
+such as a debugger that ran and did not fix the tests, yields no record.
+
+**Stamping.** `metrics.py::workflow_taint_stamps` turns the records into
+`invocation_errors` (the records, or `None`) and `cap_tainted`.
+`collect_metrics` stamps the pair and logs one WARNING for a tainted cell. The
+failed-collection fallback in `runner.py::_cell_metrics` stamps the same pair,
+or neither when the record is unreadable, so an unreadable record reads as
+not recorded, never as untainted.
+
+**Any refusal taints the whole cell.** Once the provider refuses one role, the
+rest of the trajectory (extra debug cycles, an early block) measures its quota
+window, not the candidate: task 3118's invariant, one role over. So
+`cell_admission.py::is_unmeasurable` drops a tainted workflow cell from every
+measured pool of the composite report (composite, quality, cost, latency, CI,
+`tests_pass_rate` and the efficiency floors), and the row counts it in
+`workflow_cap_excluded`, rendered as the trailing `wf_excluded` column. That
+count is disjoint from `plan_quality_cap_excluded`, which stays architect-only.
+A timeout is not a refusal and is not recorded: as above, it is
+candidate-attributable.
+
+**The outcome gate.** `metrics.py::reached_done` is the one predicate. Only
+`done` is a finished run; `blocked`, `cancelled`, `timeout` and any unknown
+string are unfinished. An unfinished workflow cell produced no finished
+answer, so:
+
+- `collect_metrics` persists `composite_score = 0.0` for it, whatever its
+  tree's verify says.
+- `build_composite_report` passes `unfinished=True` to `blend_composite`, a
+  hard gate beside `no_plan`. The read-time gate is needed because the corpus
+  on disk already holds non-done cells with non-zero composites. Zeroing the
+  quality axis alone would not do: the 0.4 of cost and latency credit would
+  still let such a cell outrank a done one, the hole `no_plan` closed in task
+  3302.
+- An unfinished trial does not count as passed for the efficiency floor: it is
+  cheap and fast because it stopped.
+
+A plan-only cell is exempt. An architect cell's outcome says only that the
+architect ran, and its plan score is the measurement.
+
+**ZCode refusals carry their status.** A ZCode run the provider refused exits
+1 with empty stdout and a JavaScript error dump on stderr.
+`agents/zcode_backend.py::_failure` lifts the dump's last `responseStatus: NNN`
+into `AgentResult.api_error_status`, as `agents/mimo_backend.py::_api_error_status`
+does for MiMo, so the classifier sees the 429.
+
 ### Scoring instruments: unmeasured, never a tie or zero (task 6736)
 
 Code: `reviewer_trial/scorer.py::match_issues`, `judge.py::run_judge` and
@@ -1360,8 +1436,8 @@ with a small-sample 95% CI (Open-Q3 / decision 10).
 trials.** `role_group` is `plan_only` for an architect trial and `workflow`
 otherwise. A trial's cost and latency scores are `best / value` against the
 minimum positive cost and latency of its own group, taken over the trials that
-*passed*: `tests_pass` for a workflow trial, a plan-quality score and a plan
-for a plan-only one. A cheap run that was wrong, or that could not be
+*passed*: `tests_pass` and a `done` outcome for a workflow trial, a
+plan-quality score and a plan for a plan-only one. A cheap run that was wrong, or that could not be
 measured, must not set the floor and deflate the runs that were measured. A
 group in which nothing passed falls back to the minima over all its measurable
 trials, so its denominator stays defined. An unmeasurable trial seeds neither
@@ -1421,7 +1497,9 @@ and 0 ms of a run that never happened, so averaging them in *rewarded* the cap
 window: a config read "2x cheaper and 2x faster" than an identically priced
 sibling because one of its trials was refused. `trials`, `fixtures` and the
 `judge` spend totals still count every trial, and `plan_quality_cap_excluded`
-counts the skipped ones.
+counts the skipped ones. A refused workflow trial is unmeasurable too, counted
+in `workflow_cap_excluded`, and a workflow trial that never reached `done` is
+hard-gated: see "Workflow cells: refusals and the outcome gate (task 9919)".
 
 **An empty pool is `None`, never `0.0`.** A config with no measured trial
 reports `None`, rendered `-`, for every value taken over its measured pools.
@@ -1437,7 +1515,8 @@ they are empty together or not at all.
 its absent `tests_pass`. `quality` reports the axis that fed the composite;
 otherwise every architect row would render `quality 0.0000` beside a non-zero
 composite. An all-plan-only config's `tests_pass_rate` is `None`: no test ran,
-so there is no pass rate, not a 0% one.
+so there is no pass rate, not a 0% one. Any other config's rate is taken over
+its measured trials.
 
 **`cost_source` labels the mean actually taken.** `cost_usd` is a mean over
 the measured trials, so when they carry more than one distinct source the row
@@ -1454,7 +1533,8 @@ through. That was defensible only while it was a diagnostic echo, and stopped
 being so when `select_survivors` began ranking on it.
 `plan_quality_cap_excluded` counts architect trials only, so it agrees exactly
 with that table's `cap_excluded`. A tainted non-architect trial has no
-plan-quality score to exclude, and neither surface counts it.
+plan-quality score to exclude, so it is counted in `workflow_cap_excluded`
+instead.
 
 **The ranking surface carries every count that qualifies `plan_quality`.**
 `format_composite_table` is the table `select_survivors` ranks on, and the one

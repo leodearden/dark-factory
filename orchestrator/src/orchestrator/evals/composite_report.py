@@ -24,7 +24,7 @@ from .cell_admission import (
     plan_quality_score,
     plan_rate,
 )
-from .metrics import blend_composite
+from .metrics import blend_composite, reached_done
 from .plan_predicates import produced_a_plan
 from .prices import format_price_table_section
 from .stats import mean_ci95
@@ -76,9 +76,9 @@ def build_composite_report(
     cost and latency of its ``(fixture, role_group)`` group's passing trials, then
     pooled per config into a mean and 95% CI (:func:`mean_ci95`). A plan-only
     (architect) trial's quality axis is its :func:`plan_quality_score`, a workflow
-    trial's is its ``composite_score``. An unmeasurable trial
-    (:func:`is_unmeasurable`) leaves every measured pool, but is still counted in
-    ``trials``, ``fixtures`` and ``judge``. Every cost figure on a row (both
+    trial's is its ``composite_score``, gated to 0.0 unless it :func:`reached_done`.
+    An unmeasurable trial (:func:`is_unmeasurable`) leaves every measured pool, but
+    is still counted in ``trials``, ``fixtures`` and ``judge``. Every cost figure on a row (both
     floors, the cost ratio, ``cost_usd`` / ``ci95.cost`` and the ``cost_per_plan``
     numerator) is the cell's :func:`candidate_cost_usd`, so a plan-only row's cost
     excludes the plan judge, whose spend stays on ``judge.cost_usd``.
@@ -92,11 +92,14 @@ def build_composite_report(
     ``cost_usd``), ``recovery_score``, ``plan_quality``,
     ``plan_quality_cap_excluded``, ``plan_quality_no_plan``,
     ``plan_quality_judged_without_reference`` and its ``_unmeasured`` count,
-    ``plan_quality_n``, ``plan_rate`` and ``cost_per_plan``.
+    ``plan_quality_n``, ``plan_rate``, ``cost_per_plan`` and
+    ``workflow_cap_excluded`` (refused workflow trials, disjoint from
+    ``plan_quality_cap_excluded``).
 
     A row with no measured trial has ``None`` for ``composite``, ``quality``,
     ``cost_usd``, ``latency_secs`` and every ``ci95`` entry. An all-plan-only
-    row's ``tests_pass_rate`` is ``None``. ``plan_quality`` and ``plan_rate`` are
+    row's ``tests_pass_rate`` is ``None``, and otherwise is over measured trials
+    (``None`` when there are none). ``plan_quality`` and ``plan_rate`` are
     ``None`` for an empty θ pool, ``cost_per_plan`` when no admitted cell planned,
     and ``plan_quality_judged_without_reference`` when an admitted cell predates
     its marker.
@@ -122,13 +125,14 @@ def build_composite_report(
         cost = candidate_cost_usd(r.metrics, where=f'{r.task_id} x {r.config_name}')
         latency = float(r.metrics.get('workflow_duration_ms', 0) or 0) / 1000.0
         # A plan-only trial passes when it was scored AND planned: a no-plan cell is
-        # cheap because it failed, so it must not set the floor (task 3302).
+        # cheap because it failed, so it must not set the floor (task 3302). An
+        # unfinished workflow trial is cheap because it stopped (task 9919).
         passed = (
             (
                 has_plan_quality_score(r.metrics)
                 and produced_a_plan(r.metrics)
             ) if is_plan_only(r.metrics)
-            else bool(r.metrics.get('tests_pass'))
+            else bool(r.metrics.get('tests_pass')) and reached_done(r.outcome)
         )
         if cost > 0:
             best_cost_all[key] = min(best_cost_all.get(key, cost), cost)
@@ -149,12 +153,14 @@ def build_composite_report(
     def _acc() -> dict[str, Any]:
         return {
             'composite': [], 'cost': [], 'latency': [], 'quality': [],
-            'passes': 0, 'trials': 0, 'plan_only_trials': 0, 'fixtures': set(),
+            'passes': 0, 'measured_trials': 0, 'trials': 0, 'plan_only_trials': 0,
+            'fixtures': set(),
             'judge_invocations': 0, 'judge_cost_usd': 0.0,
             'cost_sources': set(),
             'first_metrics': None,
             'plan_quality_scores': [],
             'plan_quality_cap_excluded': 0,
+            'workflow_cap_excluded': 0,
             'plan_quality_no_plan': 0,
             'plan_quality_judged_without_reference': 0,
             # Admitted cells with NO marker: they make the count above unknown.
@@ -184,6 +190,7 @@ def build_composite_report(
         # Shared by the hard gate and the no-plan count. Scoped by
         # has_plan_quality_score, so a cap-tainted cell is never a content failure.
         no_plan = has_plan_quality_score(m) and not produced_a_plan(m)
+        unfinished = not plan_only and not reached_done(r.outcome)
         # ONE admission decision for every measured pool. The trial is still counted
         # in ``trials`` and ``plan_quality_cap_excluded``.
         if measured:
@@ -196,12 +203,14 @@ def build_composite_report(
                 tests_pass=tests_pass,
                 plan_only=plan_only,
                 no_plan=no_plan,
+                unfinished=unfinished,
             ))
             acc['quality'].append(quality)
             acc['cost'].append(cost)
             acc['latency'].append(latency)
             acc['cost_sources'].add(str(m.get('cost_source', 'cli')))
-        acc['passes'] += 1 if tests_pass else 0
+            acc['passes'] += 1 if tests_pass else 0
+            acc['measured_trials'] += 1
         acc['plan_only_trials'] += 1 if plan_only else 0
         acc['trials'] += 1
         acc['fixtures'].add(fixture)
@@ -223,6 +232,8 @@ def build_composite_report(
         # Architect trials only, to agree with build_plan_quality_report's count.
         if m.get('cap_tainted') and plan_only:
             acc['plan_quality_cap_excluded'] += 1
+        if m.get('cap_tainted') and not plan_only:
+            acc['workflow_cap_excluded'] += 1
         if no_plan:
             acc['plan_quality_no_plan'] += 1
 
@@ -248,8 +259,8 @@ def build_composite_report(
             'composite': composite_ci['mean'] if measured else None,
             'quality': quality_ci['mean'] if measured else None,
             'tests_pass_rate': (
-                None if all_plan_only
-                else (acc['passes'] / trials) if trials else 0.0
+                None if all_plan_only or not acc['measured_trials']
+                else acc['passes'] / acc['measured_trials']
             ),
             'cost_usd': cost_ci['mean'] if measured else None,
             'cost_source': _summarize_cost_source(acc['cost_sources']),
@@ -268,6 +279,7 @@ def build_composite_report(
             'recovery_score': fm.get('recovery_score'),
             'plan_quality': mean_plan_quality(acc['plan_quality_scores']),
             'plan_quality_cap_excluded': acc['plan_quality_cap_excluded'],
+            'workflow_cap_excluded': acc['workflow_cap_excluded'],
             'plan_quality_no_plan': acc['plan_quality_no_plan'],
             'plan_quality_judged_without_reference': judged_blind_count(
                 acc['plan_quality_judged_without_reference'],
@@ -415,6 +427,7 @@ _COMPOSITE_COLUMNS = (
     'config', 'composite', 'quality', 'plan_quality', 'pq_excluded',
     'pq_no_plan', 'pq_no_ref', 'plan_rate', 'cost_usd', 'cost_per_plan',
     'cost_source', 'latency_secs', 'ci95_composite', 'trials', 'fixtures',
+    'wf_excluded',
 )
 
 
@@ -426,8 +439,8 @@ def format_composite_table(report: dict[str, Any]) -> str:
     wall-clock is rendered, so a report always renders byte-identically.
     ``composite``, ``quality``, ``plan_quality``, ``plan_rate``, ``cost_usd``,
     ``cost_per_plan`` and ``latency_secs`` render ``-`` for ``None``, and so does
-    ``pq_no_ref`` for an unmeasured bound. ``pq_excluded`` and ``pq_no_plan``
-    render a missing count as ``0``. An unpriced config's ``cost_source`` shows its
+    ``pq_no_ref`` for an unmeasured bound. ``pq_excluded``, ``pq_no_plan`` and
+    ``wf_excluded`` (refused workflow trials) render a missing count as ``0``. An unpriced config's ``cost_source`` shows its
     explicit marker (e.g. ``unpriced_proxy``), never a blank.
     """
     configs = sorted(report.get('configs', []), key=lambda r: str(r.get('config', '')))
@@ -455,6 +468,7 @@ def format_composite_table(report: dict[str, Any]) -> str:
             'ci95_composite': ci_cell((r.get('ci95') or {}).get('composite')),
             'trials': str(r.get('trials', 0)),
             'fixtures': str(r.get('fixtures', 0)),
+            'wf_excluded': str(int(r.get('workflow_cap_excluded', 0) or 0)),
         }
         for r in configs
     ]
