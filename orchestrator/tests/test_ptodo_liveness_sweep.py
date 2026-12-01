@@ -10,6 +10,7 @@ Python fingerprint rule against reify's own canonical emitter,
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -20,10 +21,13 @@ from pathlib import Path
 import pytest
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 from escalation.queue import EscalationQueue
+from shared.proc_group import pid_running
 from shared.task_metadata import parse_metadata
 from shared.task_submit import SubmittedTask
 
 from orchestrator.ptodo_liveness_sweep import (
+    ESCALATION_ROLE,
+    ESCALATION_SENTINEL,
     FINGERPRINTS_KEY,
     SPAWN_CONTEXT,
     PtodoFinding,
@@ -282,13 +286,31 @@ class FakeTaskStore:
                 self.tasks[str(task_id)]['status'] = 'pending'
 
 
+def _write_executable(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+def _record_call_line(calls_file: Path) -> str:
+    return (
+        '{ printf "%s" "$(pwd -P)"; for arg in "$@"; do printf "\\t%s" "$arg"; done; printf "\\n"; }'
+        f' >> "{calls_file}"\n'
+    )
+
+
+def _read_calls(calls_file: Path) -> list[list[str]]:
+    if not calls_file.exists():
+        return []
+    return [line.split('\t') for line in calls_file.read_text(encoding='utf-8').splitlines()]
+
+
 @dataclass
 class SweepRig:
     """A project root whose target/release/reify-audit is a fake replaying canned stderr and exit code."""
 
     root: Path
     canned: Path
-    calls_file: Path
     store: FakeTaskStore
     queue: EscalationQueue
 
@@ -296,26 +318,48 @@ class SweepRig:
     def binary(self) -> Path:
         return self.root / 'target' / 'release' / 'reify-audit'
 
-    def install_fake_audit(self) -> None:
-        self.binary.parent.mkdir(parents=True, exist_ok=True)
-        self.binary.write_text(
+    @property
+    def staged_audit(self) -> Path:
+        return self.canned / 'staged-reify-audit'
+
+    def write_fake_audit(self, path: Path) -> None:
+        _write_executable(
+            path,
             '#!/bin/sh\n'
-            f'{{ printf "%s" "$(pwd -P)"; for arg in "$@"; do printf "\\t%s" "$arg"; done; printf "\\n"; }}'
-            f' >> "{self.calls_file}"\n'
-            f'cat "{self.canned / "stderr"}" >&2\n'
-            f'exit "$(cat "{self.canned / "exit_code"}")"\n',
-            encoding='utf-8',
+            + _record_call_line(self.canned / 'audit-calls.tsv')
+            + f'cat "{self.canned / "stderr"}" >&2\n'
+            + f'exit "$(cat "{self.canned / "exit_code"}")"\n',
         )
-        self.binary.chmod(self.binary.stat().st_mode | stat.S_IXUSR)
 
     def set_audit(self, stderr: str, exit_code: int) -> None:
         (self.canned / 'stderr').write_text(stderr, encoding='utf-8')
         (self.canned / 'exit_code').write_text(f'{exit_code}\n', encoding='utf-8')
 
     def audit_calls(self) -> list[list[str]]:
-        if not self.calls_file.exists():
-            return []
-        return [line.split('\t') for line in self.calls_file.read_text(encoding='utf-8').splitlines()]
+        return _read_calls(self.canned / 'audit-calls.tsv')
+
+    def add_crate(self) -> None:
+        crate = self.root / 'crates' / 'reify-audit'
+        crate.mkdir(parents=True)
+        (crate / 'Cargo.toml').write_text('[package]\nname = "reify-audit"\n', encoding='utf-8')
+
+    def install_fake_cargo(self, monkeypatch: pytest.MonkeyPatch, *, exit_code: int = 0, stderr: str = '') -> None:
+        """A `cargo` first on PATH that records its call, then builds the fake audit or fails with *stderr*."""
+        (self.canned / 'cargo-stderr').write_text(stderr, encoding='utf-8')
+        build = (
+            f'mkdir -p target/release && cp "{self.staged_audit}" target/release/reify-audit\n'
+            if exit_code == 0
+            else f'cat "{self.canned / "cargo-stderr"}" >&2\nexit {exit_code}\n'
+        )
+        bin_dir = self.canned / 'bin'
+        _write_executable(bin_dir / 'cargo', '#!/bin/sh\n' + _record_call_line(self.canned / 'cargo-calls.tsv') + build)
+        monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+
+    def cargo_calls(self) -> list[list[str]]:
+        return _read_calls(self.canned / 'cargo-calls.tsv')
+
+    def pending_escalations(self) -> list:
+        return self.queue.get_by_task(ESCALATION_SENTINEL, status='pending')
 
     async def run_pass(self, **kwargs):
         return await run_ptodo_liveness_pass(
@@ -330,11 +374,9 @@ def rig(tmp_path: Path) -> SweepRig:
     canned.mkdir()
     root = tmp_path / 'checkout'
     root.mkdir()
-    built = SweepRig(
-        root=root, canned=canned, calls_file=tmp_path / 'audit-calls.tsv', store=FakeTaskStore(),
-        queue=EscalationQueue(tmp_path / 'escalations'),
-    )
-    built.install_fake_audit()
+    built = SweepRig(root=root, canned=canned, store=FakeTaskStore(), queue=EscalationQueue(tmp_path / 'escalations'))
+    built.write_fake_audit(built.staged_audit)
+    built.write_fake_audit(built.binary)
     built.set_audit('[]\n', 0)
     return built
 
@@ -472,3 +514,141 @@ class TestCompletedRunFilesOneHealingTask:
         [arguments] = rig.store.submitted
         assert arguments['priority'] == 'low'
         assert arguments['metadata']['files'] == ['src/c.rs']
+
+
+TASKS_DB_REFUSED_STDERR = (
+    "reify-audit: --require-tasks-db: task DB unusable at '/x/tasks.db' — unable to open database file: "
+    '/x/tasks.db; refusing rather than letting the DB-backed lanes report a vacuous clean\n'
+)
+SETUP_ERROR_STDERR = (
+    'reify-audit: error loading tasks from fused-memory: MCP protocol error: get_tasks: missing or '
+    'non-array `tasks` field in response: {"code":"unknown_argument"}\n'
+)
+
+
+def _text_of(escalation) -> str:
+    return f'{escalation.summary}\n{escalation.detail}'
+
+
+@pytest.mark.asyncio
+class TestFailedRunsSurfaceOneEscalation:
+    async def test_a_refused_task_db_opens_one_infra_escalation(self, rig: SweepRig):
+        rig.set_audit(TASKS_DB_REFUSED_STDERR, 255)
+
+        report = await rig.run_pass()
+
+        [escalation] = rig.pending_escalations()
+        assert escalation.task_id == ESCALATION_SENTINEL
+        assert escalation.agent_role == ESCALATION_ROLE
+        assert ESCALATION_ROLE.startswith('orchestrator-')
+        assert escalation.category == 'infra_issue'
+        assert escalation.level == 1
+        assert escalation.filing_claimant_run_id == 'run-5796-test'
+        assert len(escalation.summary) <= 200
+        assert '255' in escalation.summary
+        assert '/x/tasks.db' in _text_of(escalation)
+        assert rig.store.submitted == []
+        assert report.exit_code == 255
+
+    async def test_a_setup_error_without_a_findings_array_opens_one_infra_escalation(self, rig: SweepRig):
+        rig.set_audit(SETUP_ERROR_STDERR, 125)
+
+        await rig.run_pass()
+
+        [escalation] = rig.pending_escalations()
+        assert escalation.category == 'infra_issue'
+        assert 'exit 125' in escalation.summary
+        assert rig.store.submitted == []
+
+    async def test_a_persisting_failure_amends_the_same_record(self, rig: SweepRig):
+        rig.set_audit(TASKS_DB_REFUSED_STDERR, 255)
+        await rig.run_pass()
+        rig.set_audit(SETUP_ERROR_STDERR, 125)
+
+        await rig.run_pass()
+
+        [escalation] = rig.pending_escalations()
+        assert '255' in escalation.summary
+        assert 'exit 125' in escalation.amendments[-1]['summary']
+
+    async def test_the_next_completed_run_resolves_the_pending_record(self, rig: SweepRig):
+        rig.set_audit(TASKS_DB_REFUSED_STDERR, 255)
+        await rig.run_pass()
+        [escalation] = rig.pending_escalations()
+        rig.set_audit('[]\n', 0)
+
+        await rig.run_pass()
+
+        assert rig.pending_escalations() == []
+        resolved = rig.queue.get(escalation.id)
+        assert resolved is not None
+        assert resolved.status == 'resolved'
+
+    async def test_without_a_queue_a_failed_run_is_logged(self, rig: SweepRig, caplog: pytest.LogCaptureFixture):
+        rig.set_audit(SETUP_ERROR_STDERR, 125)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.ptodo_liveness_sweep'):
+            report = await run_ptodo_liveness_pass(
+                rig.root, task_client=rig.store, escalation_queue=None, filing_claimant_run_id=None,
+            )
+
+        assert report.exit_code == 125
+        assert any(
+            record.levelno == logging.WARNING and 'exit 125' in record.getMessage() for record in caplog.records
+        )
+
+
+@pytest.mark.asyncio
+class TestBinaryProvisioning:
+    async def test_no_binary_and_no_crate_escalates_and_spawns_nothing(
+        self, rig: SweepRig, monkeypatch: pytest.MonkeyPatch,
+    ):
+        rig.binary.unlink()
+        rig.install_fake_cargo(monkeypatch)
+
+        await rig.run_pass()
+
+        [escalation] = rig.pending_escalations()
+        assert str(rig.binary) in _text_of(escalation)
+        assert rig.cargo_calls() == []
+        assert rig.audit_calls() == []
+        assert rig.store.submitted == []
+
+    async def test_a_missing_binary_is_built_from_the_crate_then_run(
+        self, rig: SweepRig, monkeypatch: pytest.MonkeyPatch,
+    ):
+        rig.binary.unlink()
+        rig.add_crate()
+        rig.install_fake_cargo(monkeypatch)
+        rig.set_audit(_stderr_with([ORPHANED_A]), 1)
+
+        report = await rig.run_pass()
+
+        assert rig.cargo_calls() == [[str(rig.root.resolve()), 'build', '--release', '-p', 'reify-audit']]
+        assert len(rig.audit_calls()) == 1
+        assert report.filed_task_id is not None
+        assert rig.pending_escalations() == []
+
+    async def test_a_failed_build_escalates_quoting_it(self, rig: SweepRig, monkeypatch: pytest.MonkeyPatch):
+        rig.binary.unlink()
+        rig.add_crate()
+        rig.install_fake_cargo(monkeypatch, exit_code=101, stderr='error[E0425]: cannot find value `x` in this scope\n')
+
+        await rig.run_pass()
+
+        [escalation] = rig.pending_escalations()
+        assert 'build failed' in escalation.summary
+        assert 'error[E0425]' in _text_of(escalation)
+        assert rig.audit_calls() == []
+        assert rig.store.submitted == []
+
+    async def test_an_overrunning_audit_is_killed_and_escalated(self, rig: SweepRig, tmp_path: Path):
+        pid_file = tmp_path / 'audit.pid'
+        _write_executable(rig.binary, f'#!/bin/sh\necho $$ > "{pid_file}"\nexec sleep 30\n')
+
+        await rig.run_pass(audit_timeout_secs=0.5)
+
+        [escalation] = rig.pending_escalations()
+        assert 'timed out' in escalation.summary
+        assert not pid_running(int(pid_file.read_text(encoding='utf-8')))
+        assert rig.store.submitted == []
