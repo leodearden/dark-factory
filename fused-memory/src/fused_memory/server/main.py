@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import os
 import signal
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
     from fused_memory.services.journal_growth_alarm import JournalGrowthAlarm
     from fused_memory.services.mem0_retry_backlog_alarm import Mem0RetryBacklogChecker
     from fused_memory.services.mem0_write_retry import Mem0RetryRunner, OnMem0Landed
+    from fused_memory.services.write_journal import WriteJournal
 
     class _Mem0WriteDurabilityService(
         Mem0RetryRunner, Mem0RetryBacklogChecker, MemoryUpdater, Protocol
@@ -649,16 +651,9 @@ async def run_server():
                 '  Task backend: start failed (%s), will retry on next tool call', e,
             )
 
-    recon_journal = None
-    recon_ledger = None
-    if config.reconciliation and config.reconciliation.enabled:
-        from fused_memory.reconciliation.journal import ReconciliationJournal
-
-        recon_journal = ReconciliationJournal(resolve_data_dir(config))
-        await recon_journal.initialize()
-        recon_journal.set_write_journal(write_journal)
-        if config.reconciliation.recon_ledger_enabled:
-            recon_ledger = await _build_recon_ledger_store(resolve_data_dir(config))
+    recon_stores = await _open_recon_stores(config, write_journal)
+    recon_journal = recon_stores.journal if recon_stores is not None else None
+    recon_ledger = recon_stores.ledger if recon_stores is not None else None
 
     memory_service = MemoryService(
         config,
@@ -781,7 +776,7 @@ async def run_server():
     # enabled but the transport cannot host the recon-report MCP server.
     _require_http_transport_for_reconciliation(config)
 
-    if config.reconciliation and config.reconciliation.enabled:
+    if recon_stores is not None:
         from fused_memory.middleware.task_interceptor import TaskInterceptor
         from fused_memory.reconciliation.backlog_policy import BacklogPolicy
         from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
@@ -794,7 +789,6 @@ async def run_server():
         from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
         from fused_memory.reconciliation.targeted import TargetedReconciler
 
-        assert recon_journal is not None, 'opened before MemoryService whenever reconciliation is enabled'
         db_path = resolve_data_dir(config) / 'reconciliation.db'
         event_buffer = EventBuffer(
             db_path=db_path,
@@ -878,7 +872,7 @@ async def run_server():
         targeted = None
         if taskmaster is not None and taskmaster.connected:
             targeted = TargetedReconciler(
-                memory_service, taskmaster, recon_journal, config, event_buffer,
+                memory_service, taskmaster, recon_stores.journal, config, event_buffer,
                 cost_store=invocations_store,
                 usage_gate=recon_usage_gate,
             )
@@ -947,8 +941,8 @@ async def run_server():
             # reach a CLOSED run's findings — recon-report's own in-process
             # state is TTL-evicted (300s) and GC'd at run quiescence, so it
             # cannot serve a repair of a run that completed days ago. Safe to
-            # pass here: recon_journal was constructed and initialize()d above.
-            recon_journal=recon_journal,
+            # pass here: _open_recon_stores opened it before MemoryService.
+            recon_journal=recon_stores.journal,
         )
 
         # Task 2624: wire the code-enforced before/after live-task-write
@@ -981,7 +975,7 @@ async def run_server():
 
         # Full reconciliation harness (background loop)
         reconciliation_harness = ReconciliationHarness(
-            memory_service, taskmaster, recon_journal, event_buffer, config,
+            memory_service, taskmaster, recon_stores.journal, event_buffer, config,
             backlog_policy=backlog_policy,
             known_projects=_known_projects_map,
             recon_report_state=recon_report_state,
@@ -1998,6 +1992,37 @@ def build_topic_cluster_store(data_dir: Path) -> TopicClusterStore:
     store = TopicClusterStore(data_dir / 'topic_clusters.db')
     store.open()
     return store
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ReconStores:
+    """The reconciliation stores MemoryService is constructed with, opened together."""
+
+    journal: ReconciliationJournal
+    ledger: ReconLedgerStore | None
+
+
+async def _open_recon_stores(
+    config: FusedMemoryConfig, write_journal: WriteJournal,
+) -> _ReconStores | None:
+    """Open the reconciliation journal, and the ledger when enabled; ``None`` when reconciliation is off.
+
+    :func:`run_server` opens these before MemoryService and branches its later
+    reconciliation wiring on the returned value, not on the config flag again.
+    """
+    if not config.reconciliation.enabled:
+        return None
+    from fused_memory.reconciliation.journal import ReconciliationJournal
+
+    journal = ReconciliationJournal(resolve_data_dir(config))
+    await journal.initialize()
+    journal.set_write_journal(write_journal)
+    ledger = (
+        await _build_recon_ledger_store(resolve_data_dir(config))
+        if config.reconciliation.recon_ledger_enabled
+        else None
+    )
+    return _ReconStores(journal=journal, ledger=ledger)
 
 
 async def _build_recon_ledger_store(data_dir: Path) -> ReconLedgerStore:
