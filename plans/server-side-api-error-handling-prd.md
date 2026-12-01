@@ -211,8 +211,8 @@ owned by this PRD.
 | 3 | Genuine local wedge ×2 (reify-4429 shape) | two consecutive no-status zero-output timeouts | BLOCKED `infra_issue` at threshold — unchanged |
 | 4 | Transient requeues back off | task requeues transiently n=1..5 | armed cooldowns grow ~30→480s (jittered, within envelope); genuine requeue stays flat 30s |
 | 5 | Burst across M tasks (park-stop protection) | ≥15 tasks hit shape #1 within 1h | park-stop deque stays empty; scheduler never pauses; 0 per-task L1s |
-| 6 | Transient cap exhaust | 10 transient requeues, provider still down | 11th blocks; `retry_cap_exhausted` L1 names HTTP status + n_transient |
-| 7 | Review: all-5xx reviewers | both reviewers return api_error_status=529 | phase REQUEUEs with marker/field; in-phase retry burn skipped |
+| 6 | Transient cap exhaust | provider still down on every dispatch | the 10th transient requeue blocks (dispatches 1-9 re-pend with transient cooldowns); `retry_cap_exhausted` L1 names HTTP status + n_transient |
+| 7 | Review: all-5xx reviewers | every reviewer in `reviewers_for(...)` returns api_error_status=529 | phase REQUEUEs with marker/field; in-phase retry burn skipped |
 | 8 | Review: quality error | reviewer succeeds but emits invalid verdict | blocks exactly as today (no misrouting to transient) |
 | 9 | Fast 529 (<5s, zero cost) | non-timed-out 529 result in cap-retry loop | classified ServerError; account NOT marked capped; no failover |
 | 10 | 429 / 401 regression | cap-body 429; auth 403 | 429 → cap machinery unchanged; 401/403 → auth failover unchanged |
@@ -337,3 +337,25 @@ anticipated; decompose re-walks per gate order.
    Suggested: L1 with the `max_open_before_l2_hours` promotion. Decide in ο.
 5. **Exact kill-context format** appended to the API_ERROR summary when timed_out (α) — keep the
    marker regex-compatible prefix `agent API error: HTTP <N>` verbatim; context suffix free-form.
+
+## Phase-2 gate observations (2026-12-01 — task 12294; esc-3323-1, esc-3323-2)
+
+The task 3323 gate (`orchestrator/tests/test_api_outage_phase2_integration_gate.py`) pinned two
+behaviours this PRD did not specify; they are recorded here for a human ruling, and any code
+change needs its own task.
+
+1. A review-arm outage's `retry_cap_exhausted` L1 carries
+   `retry_cap_trip.requeue_cause = 'reviewer_transient'`, not `'provider_server_error'`. The
+   `triage_reviewer_errors` branch in `orchestrator/src/orchestrator/workflow.py::TaskWorkflow`
+   stamps `RequeueCause.REVIEWER_TRANSIENT` on every requeue-eligible reviewer panel, 5xx
+   included. No production code outside `workflow.py` reads either value. Open question: should
+   review-arm 5xx requeues carry `PROVIDER_SERVER_ERROR`?
+2. That L1's `Last provider error:` line is the reviewer failure record (e.g.
+   `reviewer_comprehensive kind=server_error api_error_status=529 detail=agent API error: HTTP 529 ...`),
+   not the CLI's raw error text, which the planning, simple_task and debugfix arms carry.
+
+Boundary rows 6 and 7 were reworded in place on this date to match
+`orchestrator/src/orchestrator/harness.py::Harness._apply_retry_cap` (the Nth transient requeue
+trips the cap, the same counting as `requeue_cap`) and
+`orchestrator/src/orchestrator/agents/roles.py::reviewers_for` (a one-reviewer roster per
+briefing generation).
