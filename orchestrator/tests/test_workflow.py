@@ -28,6 +28,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _open_l1_fixtures import submit_l1
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
@@ -2916,24 +2917,7 @@ class TestAwaitStewardCompletionDrainsAndGatesOnOpenL1:
         assert outcome == StewardTerminalDecision(new_status=TaskStatus.DONE)
 
 
-def _init_git_repo(path: Path) -> None:
-    """Create a real git repo with one commit so `git rev-parse HEAD` succeeds
-    in the external-worktree branch of `_setup_worktree_and_artifacts`.
-    """
-    path.mkdir(parents=True, exist_ok=True)
-    env = {
-        **os.environ,
-        'GIT_AUTHOR_NAME': 'T', 'GIT_AUTHOR_EMAIL': 't@e',
-        'GIT_COMMITTER_NAME': 'T', 'GIT_COMMITTER_EMAIL': 't@e',
-    }
-    subprocess.run(['git', 'init', '-q'], cwd=path, check=True)
-    subprocess.run(['git', 'config', 'user.email', 't@e'], cwd=path, check=True)
-    subprocess.run(['git', 'config', 'user.name', 'T'], cwd=path, check=True)
-    (path / 'seed.txt').write_text('x')
-    subprocess.run(['git', 'add', '.'], cwd=path, check=True)
-    subprocess.run(
-        ['git', 'commit', '-q', '-m', 'seed'], cwd=path, env=env, check=True,
-    )
+_ONE_COMMIT_SEED = RepoSeed(files=(('seed.txt', 'x'),), message='seed')
 
 
 def _make_rebased_divergent_pair(path: Path) -> tuple[str, str]:
@@ -2945,7 +2929,7 @@ def _make_rebased_divergent_pair(path: Path) -> tuple[str, str]:
     SUBSET.  Building it for real is what lets the DIVERGENT test drop its
     ``merge_queue._run`` patch: ``git cherry`` genuinely reports no '+' lines.
     """
-    _init_git_repo(path)
+    seed_repo(path, _ONE_COMMIT_SEED)
     env = {
         **os.environ,
         'GIT_AUTHOR_NAME': 'T', 'GIT_AUTHOR_EMAIL': 't@e',
@@ -2982,7 +2966,7 @@ class TestSetupWiresLanePlanSymlink:
         self, tmp_path: Path,
     ):
         worktree = tmp_path / 'wt'
-        _init_git_repo(worktree)
+        seed_repo(worktree, _ONE_COMMIT_SEED)
 
         wf = _make_workflow(tmp_path=tmp_path)
         # External-worktree branch: pre-set worktree so create_worktree is
