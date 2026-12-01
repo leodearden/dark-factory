@@ -514,6 +514,29 @@ class TestTaskEntityChannel:
         assert '- Task 3609 landed as commit abc123. (2026-09-14)' in task_section
         assert 'Task 3609 is related to task 3212.' in task_section
 
+    async def test_exact_path_facts_render_newest_first_each_with_its_date(
+        self, briefing: BriefingAssembler,
+    ):
+        """The exact-name path dates its edges ({valid_at, invalid_at}) since
+        fused-memory's memory_service.py::_edge_to_dict maps them through
+        _serialize_temporal, so the reply order no longer decides the order."""
+        context = await self._render(briefing, _entity_envelope(
+            nodes=[_node('Task 3609')],
+            edges=[
+                _edge('Task 3609 was reviewed.', valid_at='2026-09-02T10:00:00+00:00'),
+                _edge('Task 3609 was merged.', valid_at='2026-09-14T07:58:01.179808+00:00'),
+                _edge('Task 3609 was filed.', valid_at='2026-08-30T09:00:00+00:00'),
+            ],
+        ))
+
+        task_section = context.split('## Task Context')[1]
+        facts = [line for line in task_section.splitlines() if line.startswith('- Task 3609 was ')]
+        assert facts == [
+            '- Task 3609 was merged. (2026-09-14)',
+            '- Task 3609 was reviewed. (2026-09-02)',
+            '- Task 3609 was filed. (2026-08-30)',
+        ]
+
     async def test_a_graph_outage_is_named_not_rendered_as_an_empty_graph(
         self, briefing: BriefingAssembler,
     ):
