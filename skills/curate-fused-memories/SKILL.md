@@ -253,12 +253,20 @@ find_tasks_by_metadata(project_root="<root>", key="x_recon_consolidation_gate")
 - Page on `has_more`, with `offset += returned`, and keep the non-terminal rows
   (any `status` other than `done` or `cancelled`). An `error` payload is a
   failed lookup, never an empty scope.
+- Legacy "Human gate: consolidate …" gates filed before the key existed do not
+  carry it, so this lookup does not find them. On 2026-12-01 every one of them
+  was terminal; a reopened one is in scope only when the user names it. Never
+  widen the lookup to a title match: an ordinary task can carry a gate-like
+  title.
 - Add any curator-gated task the user names for this sitting.
 - If nothing is open, **stop** and say so; do not invent work.
 
 **0b. Confirm the primitive.** `consolidate_memories` is the preferred
 primitive. Confirm it is in this session's fused-memory MCP tool list and read
-its landed signature — verify against the real tool, not this note. It does the
+its landed signature — verify against the real tool, not this note. If it is
+missing from the tool list, **stop and ask**: it has landed, so its absence
+means the MCP connection is wrong, not that the sitting should hand-sequence
+everything. It does the
 validate → write → retain-tag → delete → **re-query closure** sequence
 transactionally and returns `survivors`, so you never claim an unverified
 closure. For the shape it cannot execute (Phase 3 step 1), you hand-sequence
@@ -273,10 +281,8 @@ grep -n "allowed_agent_prefixes" \
 grep -n "^mem0_update:" fused-memory/config/config.yaml || echo "no override"
 ```
 
-Expect what the Authority section above states the shipped config holds:
-`curator-` in both arms' schema defaults, and config.yaml's `mem0_update:`
-block commented out (re-commented 2026-11-25, commit a852506cb8), so the
-second grep prints "no override". An uncommented block means an operator has
+Expect what the Authority section above states, and the second grep to print
+"no override". An uncommented block means an operator has
 overridden the defaults. What the running server holds is whatever config it
 booted or reloaded with, which is exactly why the probe in 0d, not this read,
 is the ground truth.
@@ -310,16 +316,12 @@ Read the result by `error_type`:
 - Any other error (a not-found on the nonexistent id) → **both arms held**,
   nothing mutated. Proceed.
 
-### Phase 1 — Derive the scope (read the field, never a number in prose)
+### Phase 1 — Confirm the scope
 
-- **The scope is exactly the gates Phase 0a found**, plus any curator-gated task
-  the user named for this sitting. Never copy a count out of prose — including
-  this skill's.
-- **Re-read each gate before ruling.** Clusters drift, and many reify gates are
-  **stale-claim corrections, not dedups** — a gate's own text can itself be
-  stale.
-- **Re-enumerate reify, and any other project, against its own
-  `project_root`** — never against dark-factory's.
+The scope is exactly the set Phase 0a found, plus user-named curator-gated
+tasks — never a count copied out of prose, this skill's included. Re-read each
+gate before ruling: clusters drift, and many reify gates are **stale-claim
+corrections, not dedups** — a gate's own text can itself be stale.
 
 ### Phase 2 — Adjudicate each gate
 
@@ -354,7 +356,7 @@ For each gate with real work, in this order:
 
 1. **Run the cluster's writes FIRST** — this used to be step 3; see the ordering
    correction in the sequencing-trap section for why it moved.
-   `consolidate_memories` if landed (preferred), else hand-sequence —
+   `consolidate_memories` (preferred); hand-sequence only where it does not fit —
    `add_memory` for the short canonical (stamped `topic` + `canonical: true`),
    `update_memory` `metadata_patch` stamps for each retained peer,
    `delete_memory` for each genuinely absorbed entry. All writes carry
@@ -376,7 +378,12 @@ For each gate with real work, in this order:
    `update_task`'s append semantics resend the whole field, and a transcription
    slip silently loses text.
 3. **Close the gate by RESOLVING ITS ESCALATION — never by `set_task_status`**:
-   first stamp the content-adjudication proof,
+   first confirm the cluster is closed:
+   `python scripts/check_consolidation_closure.py --task-id <gate> --project-root <root>`
+   must exit 0. It is the check the gate's closure paragraph names, and the one
+   its `done` transition re-runs; exit 1 names the ids still malformed, exit 2
+   means it could not check, and neither lets the gate close. Then stamp the
+   content-adjudication proof,
    `update_task(id=<gate>, project_root=<absolute project root>, metadata={'human_curator_adjudicated_at': '<ISO-8601 now>'}, metadata_mode='merge')`;
    without it the runner re-blocks the gate with `curator_adjudication_missing`
    on resume (task 3341). Then
@@ -450,7 +457,7 @@ For each gate with real work, in this order:
   sitting's tracking task if it has one — an escalation record summarizes it,
   it is not its only home.
 - **Each gate closes through its own born-at-L2 escalation**, resolved as
-  Phase 3 step 3 describes and as the gate's own closure paragraph asks.
+  Phase 3 step 3 describes, its closure check included.
 - **A task whose `set_task_status(done)` refuses with
   `done_provenance_required`** is closed by resolving its escalation and letting
   DeterministicRunner stamp the provenance. Never invent a provenance kind.
