@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 
+from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
+
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
@@ -57,7 +59,8 @@ class _Streak:
         return _Streak(self.count + 1, (*self.notes, note)[-L2_STREAK:])
 
     def check_due(self) -> bool:
-        return self.count >= L1_STREAK and (self.count - L1_STREAK) % REFILE_EVERY == 0
+        threshold = L2_STREAK if self.count >= L2_STREAK else L1_STREAK
+        return self.count >= threshold and (self.count - threshold) % REFILE_EVERY == 0
 
 
 _Section = Callable[['EscalationQueue'], None]
@@ -84,7 +87,7 @@ class DegradedLaneAlarm:
             streak = self._streaks.get(host, _Streak()).extended(result)
             self._streaks[host] = streak
             if streak.check_due():
-                await self._run(host, functools.partial(_file_unless_pending, host=host, streak=streak))
+                await self._run(host, functools.partial(_ensure_filed, host=host, streak=streak))
             return
         ended = self._streaks.pop(host, _Streak())
         if ended.count < L1_STREAK and host in self._checked:
@@ -110,10 +113,51 @@ class DegradedLaneAlarm:
         return True
 
 
-def _file_unless_pending(queue: EscalationQueue, *, host: str, streak: _Streak) -> None:
-    sentinel = degraded_lane_sentinel(host)
-    if queue.get_by_task(sentinel, status='pending'):
+def _ensure_filed(queue: EscalationQueue, *, host: str, streak: _Streak) -> None:
+    """Below L2_STREAK, an L1 unless any record is pending; from it, an L2 that supersedes any L1."""
+    pending = queue.get_by_task(degraded_lane_sentinel(host), status='pending')
+    if streak.count >= L2_STREAK:
+        _ensure_l2(queue, host, streak, pending)
+    elif not pending:
+        _file_l1(queue, host, streak)
+
+
+def _ensure_l2(
+    queue: EscalationQueue, host: str, streak: _Streak, pending: list[Escalation],
+) -> None:
+    if any(record.level == 2 for record in pending):
         return
+    l2 = file_deduped_born_at_l2(
+        queue, _l2_alarm(host),
+        summary=_summary(host, streak), detail=_detail(host, streak),
+        event_store=None, filing_claimant_run_id=None,
+    )
+    if l2 is None:
+        return
+    for record in pending:
+        if record.level == 1:
+            queue.resolve(
+                record.id,
+                f'superseded by {l2.id}: lane on {host} degraded for {streak.count} '
+                'consecutive remote verifies',
+                resolved_by=_ROLE, resolution_class='benign',
+            )
+
+
+def _l2_alarm(host: str) -> BornAtL2Alarm:
+    sentinel = degraded_lane_sentinel(host)
+    return BornAtL2Alarm(
+        root_cause=sentinel,
+        task_id=sentinel,
+        role=_ROLE,
+        category=EscalationCategory.INFRA_ISSUE,
+        suggested_action=_suggested_action(host),
+        created_reason='task-verify-lane-degraded',
+    )
+
+
+def _file_l1(queue: EscalationQueue, host: str, streak: _Streak) -> None:
+    sentinel = degraded_lane_sentinel(host)
     queue.submit(Escalation(
         id=queue.make_id(sentinel),
         task_id=sentinel,
@@ -157,7 +201,7 @@ def _detail(host: str, streak: _Streak) -> str:
         f'This alarm clears on its own at the next remote verify on {host!r} that keeps '
         'its build directory, or reports no lane because lanes are off.  Closed while the '
         f'lane is still degraded, it is filed again within {REFILE_EVERY} further degraded '
-        'results.\n'
+        f'results; from {L2_STREAK} consecutive degraded results it is filed at level 2.\n'
         '\n'
         f"Inspect the lanes on {host!r}: orchestrator verify-lanes status --config <host yaml>\n"
         f"Clear their kept state:      orchestrator verify-lanes reset --config <host yaml>"
