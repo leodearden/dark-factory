@@ -9462,24 +9462,12 @@ class MemoryService:
         if not await self.memory_exists(memory_id, store=source, project_id=project_id):
             return memory_not_found(store, memory_id, project_id, nothing_was='deleted')
 
-        write_op_id = str(uuid_mod.uuid4())
+        # Child gate — BEFORE the backend call, the journal row and the
+        # event, so a refused delete leaves no trace claiming a deletion.
+        # `parent_id` is a Mem0 payload key, which is why only the mem0
+        # store is gated.
         cascaded_child_ids: list[str] = []
-
-        if source == SourceStore.graphiti:
-            await self._journaled_backend_call(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend='graphiti',
-                operation='remove_edge',
-                payload={'memory_id': memory_id},
-                coro=self.graphiti.remove_edge(memory_id, group_id=project_id),
-            )
-            result = {'status': 'deleted', 'store': 'graphiti', 'id': memory_id}
-        else:
-            # Child gate — BEFORE the backend call, the journal row and the
-            # event, so a refused delete leaves no trace claiming a
-            # deletion. `parent_id` is a Mem0 payload key, which is why this
-            # is in the mem0 arm only.
+        if source == SourceStore.mem0:
             if cascade:
                 cascaded_child_ids = await self._cascade_delete_children(
                     memory_id,
@@ -9493,39 +9481,43 @@ class MemoryService:
             else:
                 await self.refuse_if_children(memory_id, project_id=project_id)
 
-            del_result = await self._journaled_backend_call(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend='mem0',
-                operation='delete',
-                payload={'memory_id': memory_id},
-                coro=self.mem0.delete(memory_id, scope),
-            )
-            result = {'status': 'deleted', 'store': 'mem0', 'id': memory_id, **del_result}
-            if cascaded_child_ids:
-                result['cascaded_child_ids'] = cascaded_child_ids
-
-        await self._write_journal.log_write_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            source=_source,
-            operation='delete_memory',
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            params={
-                'memory_id': memory_id,
-                'store': store,
-                'cascade': cascade,
-                # Whose cascade took this record. Without it a cascaded
-                # delete is indistinguishable from a direct one in the
-                # journal, and the PRD's "children deleted too,
-                # journalled" signal is only half legible.
-                'cascade_parent_id': _cascade_parent,
-            },
-            result_summary=result,
-            success=True,
-        )
+        params = {
+            'memory_id': memory_id,
+            'store': store,
+            'cascade': cascade,
+            # Whose cascade took this record. Without it a cascaded
+            # delete is indistinguishable from a direct one in the
+            # journal, and the PRD's "children deleted too,
+            # journalled" signal is only half legible.
+            'cascade_parent_id': _cascade_parent,
+        }
+        async with self._journaled_op(
+            'delete_memory', params, source=_source, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            if source == SourceStore.graphiti:
+                await self._journaled_backend_call(
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    backend='graphiti',
+                    operation='remove_edge',
+                    payload={'memory_id': memory_id},
+                    coro=self.graphiti.remove_edge(memory_id, group_id=project_id),
+                )
+                result = {'status': 'deleted', 'store': 'graphiti', 'id': memory_id}
+            else:
+                del_result = await self._journaled_backend_call(
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    backend='mem0',
+                    operation='delete',
+                    payload={'memory_id': memory_id},
+                    coro=self.mem0.delete(memory_id, scope),
+                )
+                result = {'status': 'deleted', 'store': 'mem0', 'id': memory_id, **del_result}
+                if cascaded_child_ids:
+                    result['cascaded_child_ids'] = cascaded_child_ids
+            op.result_summary = result
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -9720,8 +9712,6 @@ class MemoryService:
         unexercised knob on the event channel is one more thing to get wrong.
         A content amend always emits, flag or not.
         """
-        write_op_id = str(uuid_mod.uuid4())
-
         # Journal params: truncated copies for the audit row only. The full
         # values go to the backend — same convention as update_edge's fact.
         params: dict[str, Any] = {'memory_id': memory_id, 'metadata_mode': metadata_mode}
@@ -9843,148 +9833,142 @@ class MemoryService:
             # like `content`, same convention update_edge uses for `fact`.
             params['content_before'] = (existing.get('content') or '')[:200]
 
-            # Content-amend arm, folding in any metadata delta rather than
-            # issuing a second write for it — a combined call must never leave
-            # the record carrying new content with stale metadata.
-            #
-            # Forward ONLY the custom subset as metadata=: mem0's
-            # _update_memory starts a FRESH payload from deepcopy(metadata) and
-            # re-attaches just its own nine keys, so anything custom that is not
-            # forwarded here is destroyed. This is the read-modify-forward dance
-            # tag_cgl_eta_rehome_scope.apply_tags already had to solve; the
-            # mem0-owned keys are deliberately NOT forwarded because mem0
-            # restores or recomputes each of them itself.
-            result_data = await self._journaled_backend_call(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend='mem0',
-                operation='update_memory',
-                payload=params,
-                coro=self.mem0.update(
-                    memory_id, content, scope, metadata=new_custom,
-                ),
-            )
-            result: dict[str, Any] = {
-                'status': 'updated',
-                'store': 'mem0',
-                'id': memory_id,
-                'content_amended': True,
-                'metadata_patched': bool(metadata_patch or metadata_delete_keys),
-            }
-            if isinstance(result_data, dict):
-                result.update(result_data)
-                # Re-stamp the envelope keys the backend response must not be
-                # able to overwrite — 'id' above all, since the whole contract
-                # is that the caller can read identity stability off it.
-                result['status'] = 'updated'
-                result['store'] = 'mem0'
-                result['id'] = memory_id
-        else:
-            # Metadata-only arm — §5(b)'s decision table. Deliberately routes
-            # AROUND mem0's Memory.update, which would re-embed the content,
-            # rewrite updated_at and append a history row for what may be a
-            # purely cosmetic tag.
-            #
-            # The three primitives are not interchangeable: set_payload and
-            # delete_payload are native PARTIAL operations, so the new payload
-            # need not be computed from the old one; overwrite_payload replaces
-            # the ENTIRE point payload and therefore requires the mem0-owned
-            # subset re-attached underneath, or the point loses its own
-            # data/hash/created_at and becomes unreadable by mem0's get/search.
-            wants_replace = metadata_mode == 'replace'
-            if (metadata_patch and metadata_delete_keys) or wants_replace:
-                # One read-modify-overwrite_payload write. Chosen over
-                # set_payload-then-delete_payload because two round-trips have
-                # no ordering guarantee, no atomicity and no rollback: a failed
-                # second call leaves the record half-patched while the journal
-                # row claims the whole edit landed.
+        async with self._journaled_op(
+            'update_memory', params, source=_source, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            if content is not None:
+                # Content-amend arm, folding in any metadata delta rather than
+                # issuing a second write for it — a combined call must never leave
+                # the record carrying new content with stale metadata.
                 #
-                # overwrite_payload replaces the ENTIRE point payload, so the
-                # mem0-owned subset rides along underneath — omit it and the
-                # point loses its own data/hash/created_at and stops being
-                # readable by mem0's own get/search.
-                new_payload = {**managed, **new_custom}
-                operation = 'update_memory_overwrite_payload'
-                coro = self.mem0.overwrite_payload(memory_id, new_payload, scope)
-            elif metadata_patch:
-                # Qdrant merges server-side, so unlisted pre-existing keys
-                # survive without this layer reconstructing the whole payload.
-                #
-                # The VALIDATED values for the patch keys, not the raw patch
-                # (task 3523): the vocabulary seam normalizes in place —
-                # `supersedes` scalar→list, PRD D2 — and writing the raw patch
-                # here would persist the legacy scalar on this route while the
-                # overwrite and content arms persisted a list. Restricted to
-                # the patch keys, so the fast path keeps its whole point:
-                # Qdrant still merges server-side and no pre-image key the
-                # caller did not name is rewritten.
-                #
-                # UNFILTERED on purpose, and LOUD if that ever stops holding.
-                # This branch is reached only for `metadata_mode == 'merge'`
-                # with no delete keys, so `_apply_metadata_delta`'s
-                # `new_custom.update(metadata_patch)` puts every patch key in
-                # and the seam only ever ASSIGNS (`meta['supersedes'] =
-                # members`), never pops — so `missing` is unreachable today.
-                # Were a future normalizer to drop a key, an `if k in
-                # new_custom` filter would silently skip it here while
-                # set_payload merged server-side and LEFT THE OLD VALUE in
-                # Qdrant, whereas the overwrite and content arms would drop
-                # it: the three-route split this whole change closed,
-                # reopened silently. Raising costs the write and names the
-                # divergence, which is the house's loud-over-silent norm; it
-                # happens before the coroutine is built, so no journal row
-                # and no un-awaited coroutine are left behind.
-                missing = [k for k in metadata_patch if k not in new_custom]
-                if missing:
-                    raise RuntimeError(
-                        'update_memory: the metadata vocabulary seam removed '
-                        f'patch key(s) {missing!r} from the effective metadata; '
-                        'the set_payload fast path cannot express a key REMOVAL '
-                        '(Qdrant merges server-side), so this write would leave '
-                        'the stale value in place while the overwrite and '
-                        'content arms would drop it. Route key-removing '
-                        'normalization through the overwrite arm instead.'
-                    )
-                operation = 'update_memory_set_payload'
-                coro = self.mem0.set_payload(
-                    memory_id,
-                    {k: new_custom[k] for k in metadata_patch},
-                    scope,
+                # Forward ONLY the custom subset as metadata=: mem0's
+                # _update_memory starts a FRESH payload from deepcopy(metadata) and
+                # re-attaches just its own nine keys, so anything custom that is not
+                # forwarded here is destroyed. This is the read-modify-forward dance
+                # tag_cgl_eta_rehome_scope.apply_tags already had to solve; the
+                # mem0-owned keys are deliberately NOT forwarded because mem0
+                # restores or recomputes each of them itself.
+                result_data = await self._journaled_backend_call(
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    backend='mem0',
+                    operation='update_memory',
+                    payload=params,
+                    coro=self.mem0.update(
+                        memory_id, content, scope, metadata=new_custom,
+                    ),
                 )
+                result: dict[str, Any] = {
+                    'status': 'updated',
+                    'store': 'mem0',
+                    'id': memory_id,
+                    'content_amended': True,
+                    'metadata_patched': bool(metadata_patch or metadata_delete_keys),
+                }
+                if isinstance(result_data, dict):
+                    result.update(result_data)
+                    # Re-stamp the envelope keys the backend response must not be
+                    # able to overwrite — 'id' above all, since the whole contract
+                    # is that the caller can read identity stability off it.
+                    result['status'] = 'updated'
+                    result['store'] = 'mem0'
+                    result['id'] = memory_id
             else:
-                operation = 'update_memory_delete_payload'
-                coro = self.mem0.delete_payload(
-                    memory_id, list(metadata_delete_keys or ()), scope,
+                # Metadata-only arm — §5(b)'s decision table. Deliberately routes
+                # AROUND mem0's Memory.update, which would re-embed the content,
+                # rewrite updated_at and append a history row for what may be a
+                # purely cosmetic tag.
+                #
+                # The three primitives are not interchangeable: set_payload and
+                # delete_payload are native PARTIAL operations, so the new payload
+                # need not be computed from the old one; overwrite_payload replaces
+                # the ENTIRE point payload and therefore requires the mem0-owned
+                # subset re-attached underneath, or the point loses its own
+                # data/hash/created_at and becomes unreadable by mem0's get/search.
+                wants_replace = metadata_mode == 'replace'
+                if (metadata_patch and metadata_delete_keys) or wants_replace:
+                    # One read-modify-overwrite_payload write. Chosen over
+                    # set_payload-then-delete_payload because two round-trips have
+                    # no ordering guarantee, no atomicity and no rollback: a failed
+                    # second call leaves the record half-patched while the journal
+                    # row claims the whole edit landed.
+                    #
+                    # overwrite_payload replaces the ENTIRE point payload, so the
+                    # mem0-owned subset rides along underneath — omit it and the
+                    # point loses its own data/hash/created_at and stops being
+                    # readable by mem0's own get/search.
+                    new_payload = {**managed, **new_custom}
+                    operation = 'update_memory_overwrite_payload'
+                    coro = self.mem0.overwrite_payload(memory_id, new_payload, scope)
+                elif metadata_patch:
+                    # Qdrant merges server-side, so unlisted pre-existing keys
+                    # survive without this layer reconstructing the whole payload.
+                    #
+                    # The VALIDATED values for the patch keys, not the raw patch
+                    # (task 3523): the vocabulary seam normalizes in place —
+                    # `supersedes` scalar→list, PRD D2 — and writing the raw patch
+                    # here would persist the legacy scalar on this route while the
+                    # overwrite and content arms persisted a list. Restricted to
+                    # the patch keys, so the fast path keeps its whole point:
+                    # Qdrant still merges server-side and no pre-image key the
+                    # caller did not name is rewritten.
+                    #
+                    # UNFILTERED on purpose, and LOUD if that ever stops holding.
+                    # This branch is reached only for `metadata_mode == 'merge'`
+                    # with no delete keys, so `_apply_metadata_delta`'s
+                    # `new_custom.update(metadata_patch)` puts every patch key in
+                    # and the seam only ever ASSIGNS (`meta['supersedes'] =
+                    # members`), never pops — so `missing` is unreachable today.
+                    # Were a future normalizer to drop a key, an `if k in
+                    # new_custom` filter would silently skip it here while
+                    # set_payload merged server-side and LEFT THE OLD VALUE in
+                    # Qdrant, whereas the overwrite and content arms would drop
+                    # it: the three-route split this whole change closed,
+                    # reopened silently. Raising costs the write and names the
+                    # divergence, which is the house's loud-over-silent norm; it
+                    # happens before the coroutine is built, so no un-awaited
+                    # coroutine is left behind, and the write_ops row records
+                    # the write as failed (success=0).
+                    missing = [k for k in metadata_patch if k not in new_custom]
+                    if missing:
+                        raise RuntimeError(
+                            'update_memory: the metadata vocabulary seam removed '
+                            f'patch key(s) {missing!r} from the effective metadata; '
+                            'the set_payload fast path cannot express a key REMOVAL '
+                            '(Qdrant merges server-side), so this write would leave '
+                            'the stale value in place while the overwrite and '
+                            'content arms would drop it. Route key-removing '
+                            'normalization through the overwrite arm instead.'
+                        )
+                    operation = 'update_memory_set_payload'
+                    coro = self.mem0.set_payload(
+                        memory_id,
+                        {k: new_custom[k] for k in metadata_patch},
+                        scope,
+                    )
+                else:
+                    operation = 'update_memory_delete_payload'
+                    coro = self.mem0.delete_payload(
+                        memory_id, list(metadata_delete_keys or ()), scope,
+                    )
+
+                await self._journaled_backend_call(
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    backend='mem0',
+                    operation=operation,
+                    payload=params,
+                    coro=coro,
                 )
-
-            await self._journaled_backend_call(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend='mem0',
-                operation=operation,
-                payload=params,
-                coro=coro,
-            )
-            result = {
-                'status': 'updated',
-                'store': 'mem0',
-                'id': memory_id,
-                'content_amended': False,
-                'metadata_patched': True,
-            }
-
-        await self._write_journal.log_write_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            source=_source,
-            operation='update_memory',
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            params=params,
-            result_summary=result,
-            success=True,
-        )
+                result = {
+                    'status': 'updated',
+                    'store': 'mem0',
+                    'id': memory_id,
+                    'content_amended': False,
+                    'metadata_patched': True,
+                }
+            op.result_summary = result
 
         # Event on the content arm always; on a metadata-only route only when a
         # caller explicitly opts in. A metadata patch leaves the record saying
