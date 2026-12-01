@@ -180,17 +180,20 @@ def build_composite_report(
         tests_pass = m.get('tests_pass')
         plan_only = is_plan_only(m)
         acc = by_config[r.config_name]
+        unfinished = not plan_only and not reached_done(r.outcome)
         # The axis that fed the composite: the θ score for a plan-only cell (floored
         # when it produced no plan), compute_composite's score for a workflow one.
+        # An unfinished cell written before the write-time gate persisted an ungated
+        # composite_score, so the gate is applied again here.
         scored_pq = plan_quality_score(m, where=where)
         quality = (
             scored_pq if plan_only and scored_pq is not None
+            else 0.0 if unfinished
             else float(m.get('composite_score', 0.0) or 0.0)
         )
         # Shared by the hard gate and the no-plan count. Scoped by
         # has_plan_quality_score, so a cap-tainted cell is never a content failure.
         no_plan = has_plan_quality_score(m) and not produced_a_plan(m)
-        unfinished = not plan_only and not reached_done(r.outcome)
         # ONE admission decision for every measured pool. The trial is still counted
         # in ``trials`` and ``plan_quality_cap_excluded``.
         if measured:

@@ -2089,6 +2089,23 @@ class TestWorkflowCellsAreGatedOnTheirOutcome:
 
         assert rows['wf-done']['composite'] == pytest.approx(1.0 * 0.6 * 0.8 + 0.4)
 
+    @pytest.mark.parametrize('outcome', ['blocked', 'cancelled', 'timeout'])
+    def test_a_legacy_unfinished_cell_reports_no_quality(self, outcome):
+        """A cell written before the write-time gate persisted its ungated
+        composite_score, and reads the same as one written after it."""
+        from orchestrator.evals.composite_report import build_composite_report
+
+        rows = _rows_by_config(build_composite_report([
+            _mresult('df_task_12', 'wf-legacy', 1, quality=0.85, cost_usd=0.5,
+                     duration_ms=60000, tests_pass=True, outcome=outcome),
+            _mresult('df_task_12', 'wf-new', 1, quality=0.0, cost_usd=0.5,
+                     duration_ms=60000, tests_pass=True, outcome=outcome),
+        ]))
+
+        assert rows['wf-legacy']['quality'] == 0.0
+        assert rows['wf-legacy']['quality'] == rows['wf-new']['quality']
+        assert rows['wf-legacy']['composite'] == rows['wf-new']['composite']
+
     def test_a_refused_trial_leaves_every_measured_pool(self):
         from orchestrator.evals.composite_report import build_composite_report
 
