@@ -9285,7 +9285,7 @@ def create_mcp_server(
             project_root: Absolute path to project root
             tag: Tag context (optional)
         """
-        _normalized = _normalize_project_root(project_root)
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
         if isinstance(_normalized, dict):
             return _normalized
         counts = await task_interceptor.get_status_counts(
