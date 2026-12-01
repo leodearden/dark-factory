@@ -33,6 +33,7 @@ MAX_ARG_STRLEN = 131072
 PROMPT_FLAG = '--prompt'
 
 _PLAIN_TOOL_NAME = re.compile(r'[A-Za-z0-9_-]+')
+_RESPONSE_STATUS = re.compile(r'\bresponseStatus:\s*(\d{3})\b')
 
 CostOf = Callable[[int, int, int], float]
 
@@ -232,7 +233,14 @@ def _failure(result: SubprocessResult, output: str, subtype: str = 'error') -> A
         duration_ms=result.duration_ms,
         stderr=result.stderr,
         timed_out=result.timed_out,
+        api_error_status=_response_status(result.stderr),
     )
+
+
+def _response_status(stderr: str) -> int | None:
+    """The provider's HTTP status from the last error dump in *stderr*, if any."""
+    statuses = _RESPONSE_STATUS.findall(stderr)
+    return int(statuses[-1]) if statuses else None
 
 
 def _success(result: SubprocessResult, payload: dict[str, Any], cost_of: CostOf) -> AgentResult:
