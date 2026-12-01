@@ -21,6 +21,7 @@ import subprocess
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -95,8 +96,10 @@ from orchestrator.verify_spec_shared import VerifyCommand
 _SIDECAR_KEYS = {
     'decision', 'runner', 'reason', 'tip_sha', 'base_sha',
     'remote_wall_secs', 'lease_held_secs', 'cross_check', 'red_confirmed_locally',
-    'remote_wait_secs',
+    'remote_wait_secs', 'recorded_at', 'remote_runner', 'host_lane', 'host_lane_kept',
+    'host_lane_note',
 }
+_RECORDED_AT = datetime(2026, 12, 1, 9, 30, tzinfo=UTC)
 
 
 def _decision(reason, **overrides) -> DispatchDecision:
@@ -110,6 +113,7 @@ def _decision(reason, **overrides) -> DispatchDecision:
         'cross_check': None,
         'red_confirmed_locally': None,
         'remote_wait_secs': None,
+        'recorded_at': _RECORDED_AT,
     }
     fields.update(overrides)
     return DispatchDecision(**fields)
@@ -225,6 +229,8 @@ class TestDispatchDecision:
     def test_to_dict_has_exactly_the_sidecar_keys(self) -> None:
         rendered = _decision(
             'remote', runner='laptop', remote_wall_secs=1.5, remote_wait_secs=0.25,
+            remote_runner='laptop', host_lane='_task-verify-0', host_lane_kept=True,
+            host_lane_note='lane_recreated',
         ).to_dict()
 
         assert set(rendered) == _SIDECAR_KEYS
@@ -237,6 +243,33 @@ class TestDispatchDecision:
         assert rendered['remote_wait_secs'] == 0.25
         assert rendered['cross_check'] is None
         assert rendered['red_confirmed_locally'] is None
+        assert rendered['remote_runner'] == 'laptop'
+        assert rendered['host_lane'] == '_task-verify-0'
+        assert rendered['host_lane_kept'] is True
+        assert rendered['host_lane_note'] == 'lane_recreated'
+        assert rendered['recorded_at'] == _RECORDED_AT.isoformat()
+        parsed = datetime.fromisoformat(rendered['recorded_at'])
+        assert parsed.tzinfo is not None
+        assert parsed == _RECORDED_AT
+
+    def test_a_decision_with_no_remote_result_renders_the_lane_defaults(self) -> None:
+        rendered = _decision('not_eligible').to_dict()
+
+        assert rendered['remote_runner'] is None
+        assert rendered['host_lane'] == ''
+        assert rendered['host_lane_kept'] is False
+        assert rendered['host_lane_note'] == ''
+
+    @pytest.mark.parametrize(('fact', 'value'), [
+        ('host_lane', '_task-verify-0'),
+        ('host_lane_kept', True),
+        ('host_lane_note', 'no_free_lane'),
+    ])
+    def test_lane_facts_without_a_remote_runner_are_refused(self, fact: str, value: object) -> None:
+        with pytest.raises(ValueError, match=fact) as excinfo:
+            _decision('not_eligible', **{fact: value})
+
+        assert repr(value) in str(excinfo.value)
 
     def test_a_local_decision_renders_no_remote_wait(self) -> None:
         assert _decision('local_granted_first').to_dict()['remote_wait_secs'] is None
