@@ -7,7 +7,11 @@ sub-second transport glitch and a terminally blocked task (task 3143, the
 
 Deliberately EXCLUDED failure kinds, because a second dispatch buys nothing:
 
-- TIMED_OUT: burned the full wall clock; the next attempt would too.
+- TIMED_OUT: a productive timeout burned the full wall clock, and the next
+  attempt would too. A zero-turn timeout IS retried, but by its callers
+  through ``shared.cli_invoke.is_zero_output_timeout`` (the architect ladder
+  in workflow.py and the execute loop's zero-output breaker), not through
+  this predicate.
 - MAX_TURNS: the run saturated its budget doing real work.
 - API_ERROR: provider-side; the scheduler's transient requeue lane owns the
   pacing, and an immediate redispatch multiplies load on a degraded provider.

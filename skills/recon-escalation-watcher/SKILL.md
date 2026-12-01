@@ -612,6 +612,56 @@ check ran in. Single normative statement of the rule:
   run failed or the queue is overflowing. This is **infrastructure**: tell the
   human with full detail, leave pending, do NOT attempt automated fixes. Also
   file a DecisionRecord via `write-decision`.
+- **`recon_cycle_stalled`** (blocking, L1) — a full cycle made no progress for
+  longer than `reconciliation.cycle_progress_stall_threshold_seconds`, while
+  the process stayed responsive. Progress means a stage transition or a write
+  to the executing stage CLI's transcript. Filed by
+  `fused-memory/src/fused_memory/reconciliation/cycle_progress_alarm.py::CycleProgressAlarm`
+  under task id `recon-<run8>`. The detail names `project_id`, `run_id`,
+  `stage`, `stage_run_id`, `last_progress_at` and the stall age.
+  - **verify-fixed** when the run is no longer in flight. Check from the
+    checkout root:
+    `curl -s --max-time 5 http://127.0.0.1:8002/health | python3 scripts/recon_busy_check.py`.
+    It is verified when line 1 is `idle`, or it is `busy` and no
+    `recon_busy_cycle` line names the `run_id`. `unreachable` verifies
+    nothing. Then `resolve_issue(..., action='resume', resolution="Verified
+    fixed: <check> in <context>")`, naming the check and the context it ran in.
+  - Otherwise it is **infrastructure**: tell the human with full detail, leave
+    it pending, and file a DecisionRecord via `write-decision`.
+  - **NEVER restart fused-memory to clear it.** Diagnose, don't guess: a
+    restart destroys the in-flight cycle the record exists to diagnose.
+  - A later stall of the same run, after it advanced, is a new record by design.
+- **`recon_auto_consolidation_refused`** — filed by the auto-consolidation
+  executor
+  (`fused-memory/src/fused_memory/reconciliation/consolidation_auto_executor.py::REFUSED_CATEGORY`).
+  Read the finding from the record's summary: when there is one, its name is
+  an `ExecutorFinding` (same module) or a
+  `fused-memory/src/fused_memory/reconciliation/consolidation_adjudicator_calibration.py::CalibrationFinding`
+  value. Read the ledger row a record is about from the checkout root with
+  `python scripts/report_auto_consolidations.py --project-id <project_id> --run-id <executor_run_id>`,
+  both taken from the detail; add `--json` for what the adjudicator was shown.
+  - *Routine refusal* (info, summary `<topic>: <codes>`, no finding name): the
+    executor declined that topic. Read the row its `ledger_key:` detail line
+    names, then **accept-as-known**. A repeat refusal of the same members files
+    nothing (the executor's memo).
+  - `closure_failed_reverted` (info): the execution left its topic unclosed
+    and has already been reverted. **accept-as-known**.
+  - Blocking findings — `refusal_streak`, `store_inconsistent`,
+    `adjudicator_unreachable`, `closure_failed_revert_failed`,
+    `adjudicator_calibration_failed`, `adjudicator_calibration_stalled` and
+    `adjudicator_eval_set_invalid`: tell the human with the detail, leave the
+    record pending, and file a DecisionRecord via `write-decision`. What each
+    one needs is in OPERATIONS.md §6, the `consolidation_auto.*` bullet under
+    "Fused-memory has its own, separate green tier". For
+    `closure_failed_revert_failed`, name the manual undo in what you tell the
+    human: `python scripts/report_auto_consolidations.py --revert <ledger_key>`,
+    with the key copied from the detail.
+- **`recon_auto_consolidation_backlog`** (info) —
+  `consolidation_auto_executor.py::BACKLOG_CATEGORY`: a project's open
+  proposals exceeded the backlog threshold, the brake tripped, and nothing was
+  executed that cycle. **accept-as-known**, unless it repeats across cycles (a
+  rising `dedupe_count`, or a re-file after you dismissed it): then tell the
+  human.
 - **`infra_issue`** (blocking) — DB/MCP/service problems. **Priority 1 — system
   stability:** tell the human immediately, leave pending, do not auto-fix. Also
   file a DecisionRecord via `write-decision`.

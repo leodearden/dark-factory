@@ -42,14 +42,17 @@ from orchestrator.task_verify_spec import (
     collapsed_module_overrides,
 )
 from orchestrator.verify import VerifyResult, run_scoped_verification
-from orchestrator.verify_admission_gate import AdmissionPlan
+from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriorityWiring, report_pick
+from orchestrator.verify_cache.remote_view import RemoteCache
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_plan import (
+    NO_SCREEN,
     derive_verify_plan,
     executed_module_prefixes,
-    with_artifact_consumer_modules,
+    task_screen,
+    with_demanded_modules,
 )
 from orchestrator.verify_runner import RunnerUnavailable
 
@@ -84,8 +87,9 @@ class TaskVerifyPort(Protocol):
 
 
 class LocalVerifyPort(TaskVerifyPort, Protocol):
-    """``run_scoped_verification``'s shape with the plan a verify moved between hosts keeps,
-    and the verify-result cache a local verdict joins."""
+    """``run_scoped_verification``'s shape with the admission plan the dispatcher began,
+    which carries the priority wiring and whose arrival a verify moved between hosts
+    keeps, and the verify-result cache a local verdict joins."""
 
     async def __call__(
         self,
@@ -291,21 +295,19 @@ class _VerifyCall:
     event_store: EventStore | None
     verify_cache: CacheAccess | None
 
-    async def run(
-        self, port: LocalVerifyPort, *, admission_plan: AdmissionPlan | None = None,
-    ) -> VerifyResult:
-        """Call *port* joined to the dispatcher's task-role verify cache (A3); the plan
-        keyword is passed only when a plan is carried."""
+    async def run(self, port: LocalVerifyPort, *, admission_plan: AdmissionPlan) -> VerifyResult:
+        """Call *port* joined to the dispatcher's task-role verify cache (A3)."""
         return await self._call(port, admission_plan, self.verify_cache)
 
-    async def run_outside_cache(self, port: LocalVerifyPort) -> VerifyResult:
+    async def run_outside_cache(
+        self, port: LocalVerifyPort, *, admission_plan: AdmissionPlan,
+    ) -> VerifyResult:
         """Call *port* with no verify cache, so its verdict is one it ran."""
-        return await self._call(port, None, None)
+        return await self._call(port, admission_plan, None)
 
     async def _call(
-        self, port: LocalVerifyPort, admission_plan: AdmissionPlan | None, verify_cache: CacheAccess | None,
+        self, port: LocalVerifyPort, admission_plan: AdmissionPlan, verify_cache: CacheAccess | None,
     ) -> VerifyResult:
-        plan = {} if admission_plan is None else {'admission_plan': admission_plan}
         return await port(
             self.worktree, self.config, self.module_configs,
             task_files=self.task_files,
@@ -316,14 +318,17 @@ class _VerifyCall:
             role=self.role,
             event_store=self.event_store,
             verify_cache=verify_cache,
-            **plan,
+            admission_plan=admission_plan,
         )
 
 
 @dataclass(frozen=True)
 class _TaskScope:
-    """*module_configs* is the task's set widened by its behavioural-artifact
-    consumers: the one set eligibility and the remote spec both use."""
+    """*module_configs* is the task's set widened by every module its plan
+    demands (``verify_plan.py::with_demanded_modules``): the one set the
+    remote spec ships. *executed_prefixes* are the modules the task's own
+    diff executes, its merge screen ids aside, so a ``remote_modules`` policy
+    keys on the task's own work rather than on the screen every task runs."""
 
     tip_sha: str
     base_sha: str | None
@@ -358,6 +363,22 @@ class _DecisionDraft:
             red_confirmed_locally=self.red_confirmed_locally,
             remote_wait_secs=self.remote_wait_secs,
         )
+
+
+def _planned_scope(
+    call: _VerifyCall, tip_sha: str, base_sha: str | None, files: tuple[str, ...],
+) -> _TaskScope:
+    """*call*'s module set, widened by one merge screen evaluation, and the prefixes its own diff executes.
+
+    Synchronous worktree reads and parsing, so the dispatcher runs it off the
+    event loop.
+    """
+    existing = [f for f in files if (call.worktree / f).is_file()]
+    reader = _worktree_reader(call.worktree)
+    screen = task_screen(call.config, call.module_configs, existing, 'task', reader)
+    modules = tuple(with_demanded_modules(call.config, call.module_configs, existing, 'task', screen))
+    unscreened = derive_verify_plan(existing, list(modules), call.config, reader, role='task', screen=NO_SCREEN)
+    return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(unscreened))
 
 
 def _worktree_reader(worktree: Path) -> Callable[[str], str | None]:
@@ -486,12 +507,14 @@ class TaskVerifyDispatcher(DispatchRecords):
         policy_of: Callable[[OrchestratorConfig], TaskVerifyPolicy],
         run_local: LocalVerifyPort = run_scoped_verification,
         verify_cache: CacheAccess | None = None,
+        priority_wiring: AdmissionPriorityWiring | None = None,
     ) -> None:
         self._pool = pool
         self._git_ops = git_ops
         self._policy_of = policy_of
         self._run_local = run_local
         self._verify_cache = verify_cache
+        self._priority_wiring = priority_wiring
         self._decisions: dict[tuple[str, int], DispatchDecision] = {}
         self._warned_overrides: set[CollapsedOverride] = set()
         self._remote_verdicts = 0
@@ -517,7 +540,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         policy = self._policy_of(config)
         if policy.host_policy == 'local':
             self._decisions.pop((task_id, attempt_id), None)
-            return await call.run(self._run_local)
+            return await call.run(self._run_local, admission_plan=self._begin_plan(task_id))
         draft = _DecisionDraft(runner=self._pool.local_name)
         try:
             result = await self._dispatch(call, policy, draft)
@@ -531,6 +554,10 @@ class TaskVerifyDispatcher(DispatchRecords):
         """The latest decision recorded for this task attempt, if any."""
         return self._decisions.get((task_id, attempt_id))
 
+    def _begin_plan(self, task_id: str) -> AdmissionPlan:
+        """Every task-role plan is born here, so each carries the priority wiring."""
+        return AdmissionPlan.begin(role='task', task_id=task_id, priority_wiring=self._priority_wiring)
+
     async def _dispatch(
         self, call: _VerifyCall, policy: TaskVerifyPolicy, draft: _DecisionDraft,
     ) -> VerifyResult:
@@ -542,7 +569,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             return await self._run_local_because(call, draft, 'not_eligible')
         if not self._pool.hosts:
             return await self._run_local_because(call, draft, 'no_host')
-        race = _Race(plan=AdmissionPlan.begin(role='task', task_id=call.task_id))
+        race = _Race(plan=self._begin_plan(call.task_id))
         outcome = await self._race(race, call, draft)
         return await self._after_race(call, race, outcome, draft)
 
@@ -608,6 +635,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         request = race.plan.request(module=None, scope_kind=None)
         gate_policy = functools.partial(self._pool.policy, host, call.config)
         async with self._pool.gate(host).admit(request, gate_policy) as grant:
+            report_pick(grant)
             policy = self._policy_of(call.config)
             if not race.try_claim(host, policy):
                 return _Left.LEFT
@@ -650,7 +678,9 @@ class TaskVerifyDispatcher(DispatchRecords):
         draft.reason = 'cross_check' if cross else 'red_confirm'
         # Outside the cache: a parity re-run checks the remote verdict by running
         # it, and a replayed green would check nothing.
-        local = await call.run_outside_cache(self._run_local)
+        local = await call.run_outside_cache(
+            self._run_local, admission_plan=self._begin_plan(call.task_id),
+        )
         if cross:
             draft.cross_check = CrossCheck(remote_passed=remote.passed, local_passed=local.passed)
         if confirm:
@@ -662,7 +692,7 @@ class TaskVerifyDispatcher(DispatchRecords):
     ) -> VerifyResult:
         """Run local under a fresh plan, before any remote queueing."""
         draft.reason = reason
-        return await call.run(self._run_local)
+        return await call.run(self._run_local, admission_plan=self._begin_plan(call.task_id))
 
     async def _run_remote(
         self, call: _VerifyCall, scope: _TaskScope, host: str, draft: _DecisionDraft,
@@ -683,6 +713,10 @@ class TaskVerifyDispatcher(DispatchRecords):
             remote = verifying = asyncio.ensure_future(runner.run_task_verify(
                 spec, task_id=call.task_id, archive_root=call.archive_root,
                 event_store=call.event_store,
+                verify_cache=RemoteCache.of(
+                    call.verify_cache.registry if call.verify_cache is not None else None,
+                    call.config.verify_cache,
+                ),
             ))
             return await self._remote_verdict(verifying, host, draft)
         finally:
@@ -729,15 +763,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         tip_sha = tip.stdout.strip()
         base_sha = await self._git_ops.merge_base_with_main(tip_sha)
         files = await self._task_files(call, tip_sha, base_sha)
-        existing = [f for f in files if (call.worktree / f).is_file()]
-        modules = tuple(with_artifact_consumer_modules(
-            call.config, call.module_configs, existing, 'task',
-        ))
-        plan = derive_verify_plan(
-            existing, list(modules), call.config,
-            _worktree_reader(call.worktree), role='task',
-        )
-        return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(plan))
+        return await asyncio.to_thread(_planned_scope, call, tip_sha, base_sha, files)
 
     async def _task_files(
         self, call: _VerifyCall, tip_sha: str, base_sha: str | None,

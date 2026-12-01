@@ -75,6 +75,9 @@ marked exited only after `t3_thread_read` answers that it is gone or
 archived, because the listing omits live side-chat threads (T3 v0.1.6
 `ThreadManagementService.ts::listProjectThreads`). After one unreachable read,
 a sweep reads no further thread and marks none of them.
+The sweep runs on the lane's `launch` and `wait`, and once per orchestrator
+start (`orchestrator/src/orchestrator/harness.py::Harness._sweep_t3_sessions`),
+which uses the stored credential and never self-pairs.
 A hand-claimed record has no `t3_environment_id`: T3 passes a thread's
 processes `T3CODE_THREAD_ID` only (T3 v0.1.6 `ClaudeAdapterV2.ts`), and the
 sweep treats an unset environment as its own. So every environment's lane
@@ -87,7 +90,9 @@ Code: `orchestrator/src/orchestrator/session_hooks.py::hook_session_slug`,
 `orchestrator/src/orchestrator/session_registry.py::resolve_session_slug_for_claude_session_id`,
 `::resolve_session_slug_for_pid`, `::resolve_session_slug_for_t3_thread`,
 `::t3_thread_of`, `::index_unpointed_t3_records`, `::mark_t3_sessions_exited`;
-`orchestrator/src/orchestrator/spawn_t3_lane.py::bind_thread_pointer`.
+`orchestrator/src/orchestrator/spawn_t3_lane.py::bind_thread_pointer`,
+`::sweep_t3_sessions`;
+`orchestrator/src/orchestrator/harness.py::Harness._sweep_t3_sessions`.
 
 ## Owner or inheritor
 

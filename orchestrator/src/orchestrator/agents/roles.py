@@ -1,10 +1,16 @@
 """Agent role definitions — system prompts and tool configurations per stage."""
 
 import textwrap
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Literal, TypeVar
 
+from shared.defects import DefectOrigin, IssueKind, RulingSubject
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.followup_items import (
+    BUNDLE_MINTED_DEFECT_ORIGIN,
     FOLLOWUP_ITEMS_METADATA_KEY,
     FOLLOWUP_ITEMS_REFUSED_ERROR,
     MAX_FOLLOWUP_ITEMS,
@@ -18,6 +24,7 @@ from orchestrator.agents.branch_history_guidance import (
 )
 from orchestrator.agents.briefing import OPEN_INFO_NOTES_HEADING
 from orchestrator.agents.code_quality import guidance
+from orchestrator.agents.defect_filing import DefectFiling, render_defect_filing
 from orchestrator.agents.detector_guidance import (
     IMPLEMENTER_SUPPRESSION_RULES,
     STEWARD_GUARD_INTENT_RULE,
@@ -32,6 +39,7 @@ from orchestrator.agents.harness_guidance import (
     GREP_LOOKAROUND_GUIDANCE_READ_ONLY,
     TOOL_CALL_REJECTION_GUIDANCE,
 )
+from orchestrator.agents.lane_task_guidance import LANE_TASK_LINKS_SECTION
 from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_RULE
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -343,6 +351,34 @@ INFO_ONLY_ESCALATION_INSTRUCTIONS = _ESCALATION_SECTION_OPENING + """
 You hold `escalate_info` only, so nothing you file blocks work or waits on a decision.
 """ + _ESCALATION_CATEGORIES + ESCALATE_INFO_CONTRACT + _OBSERVATIONS_VS_HYPOTHESES
 
+# Rationale: plans/defect-tests-prd.md decision 17; the skills/ and CONTRIBUTING.md excerpts are mirrored by tests/scripts/test_defect_rule_mirror.py.
+DEFECT_TEST_RULE = """
+## Fixing a defect
+
+A defect is wrong runtime behaviour. A defect fix starts from a test that fails
+without the fix and passes with it: write that test first and watch it fail.
+In a pytest project, when the defect is declared, mark that test
+`@pytest.mark.defect("<ref>")` with the defect's ref. A test carrying
+`@pytest.mark.defect` is a defect's reproducing test.
+
+Never weaken a failing test (loosen or delete an assertion, skip it, mark it
+xfail, or delete the test) without stating in the commit message why the test,
+not the code, was wrong.
+"""
+
+
+def splice_defect_test_rule(prompt: str, rule: str) -> str:
+    """The one splice site of the defect-test rule: immediately before the prompt's escalation section."""
+    count = prompt.count(ESCALATION_LADDER_CORE)
+    if count != 1:
+        raise ValueError(
+            f'splice_defect_test_rule needs exactly one ESCALATION_LADDER_CORE in '
+            f'the prompt to anchor on; found {count}'
+        )
+    before, anchor, after = prompt.partition(ESCALATION_LADDER_CORE)
+    return before + rule + anchor + after
+
+
 _MEMORY_TOOLS = [
     'mcp__fused-memory__add_memory',
     'mcp__fused-memory__search',
@@ -369,6 +405,7 @@ _PLAN_CREATOR_TOOLS = [
     'mcp__plan-tools__add_plan_step',
     'mcp__plan-tools__add_prerequisite',
     'mcp__plan-tools__add_design_decision',
+    'mcp__plan-tools__supersede_design_decision',
     'mcp__plan-tools__add_reuse_item',
     # Revalidation tools (blast-radius requeue)
     'mcp__plan-tools__update_plan_metadata',
@@ -644,17 +681,13 @@ MANDATED_STAGING_COMMAND = 'git add -- .'
 
 # The opening of every "## CRITICAL: Git Staging Rules" section below, spliced
 # like SCOPE_BOUNDARY_GUIDANCE. Each role follows it with only its own code
-# block of correct staging commands.
+# block of correct staging commands, and precedes that section with
+# LANE_TASK_LINKS_SECTION, the links this opening refers back to.
 _TASK_DIR_NEVER_COMMITTED = """\
-`.task/` inside this worktree is orchestrator state: the `.task/plan.json` and
-`.task/iterations.jsonl` links into durable task storage that survives
-worktree resets, plus the Claude config dir. Those links are the only task
-state exposed here: `metadata.json` and the `reviews/` and `verdicts/`
-directories stay in orchestrator storage outside this worktree, so a read of
-them under `.task/` fails by design — the task details you need are in your
-briefing. `.task/` must NEVER be committed. It is gitignored at the repo root,
-so an ordinary staging command already excludes it — no exclusion pathspec is
-needed. Never force-add `.task/` (`git add -f .task/...`). As a backstop, a
+`.task/` inside this worktree is orchestrator state: the two links described
+under "The .task/ links", plus the Claude config dir. `.task/` must NEVER be
+committed. It is gitignored at the repo root, so an ordinary staging command
+already excludes it — no exclusion pathspec is needed. Never force-add `.task/` (`git add -f .task/...`). As a backstop, a
 pre-commit hook silently strips any `.task/` path that still ends up staged —
 but that is defense-in-depth, not the only guard.
 
@@ -920,6 +953,9 @@ Build the plan using the plan-tools MCP tools. Do NOT write plan.json directly.
    - `step_type` must be `"test"` or `"impl"`.
    - Steps alternate: write a failing test, then implement to make it pass.
 4. Call `add_design_decision(decision, rationale)` for non-obvious choices.
+   If a recorded decision or its rationale proves wrong, call
+   `supersede_design_decision(decision_index, decision, rationale, reason)`,
+   which keeps the old text as history, instead of appending a correction entry.
 5. Call `add_reuse_item(what, where, how)` for existing code/patterns being reused.
 6. Call `confirm_plan()` as your FINAL plan-tools action, once every step and
    prerequisite has been added. This marks the plan COMPLETE. Call it
@@ -931,9 +967,8 @@ Build the plan using the plan-tools MCP tools. Do NOT write plan.json directly.
 """
 
 
-ARCHITECT = AgentRole(
-    name='architect',
-    system_prompt="""\
+def _architect_system_prompt(defect_test_rule: str) -> str:
+    return splice_defect_test_rule("""\
 You are a TDD architect. Your job is to analyze a task and produce a detailed, structured implementation plan.
 """ + BASH_CAPABLE_ROLE_PREAMBLE + ARCHITECT_PLAN_TOOLS_RECIPE + """
 ## Rules
@@ -1016,7 +1051,12 @@ Then stop.  The orchestrator files a level-1 design_concern escalation; the auto
 - Prerequisites (setup tasks) MUST be dicts — NOT a plain string. Each prerequisite must be a dict with `id`, `description`, and `status` fields.
 - You MUST use the plan-tools MCP tools — do not write .task/plan.json directly.
 - If the task requires touching files beyond what was originally specified, list ALL needed files in the `files` parameter.
-""" + CODE_QUALITY_GUIDANCE + ARCHITECT_CODE_QUALITY_ADDENDUM + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS,
+""" + LANE_TASK_LINKS_SECTION + CODE_QUALITY_GUIDANCE + ARCHITECT_CODE_QUALITY_ADDENDUM + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+
+
+ARCHITECT = AgentRole(
+    name='architect',
+    system_prompt=_architect_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS],
     disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
     default_model='opus',
@@ -1030,9 +1070,8 @@ Then stop.  The orchestrator files a level-1 design_concern escalation; the auto
 IMPLEMENTER_DEVIATION_DOCTRINE = render_deviation_doctrine(_RECORD_STEP_DEVIATION)
 
 
-IMPLEMENTER = AgentRole(
-    name='implementer',
-    system_prompt="""\
+def _implementer_system_prompt(defect_test_rule: str) -> str:
+    return splice_defect_test_rule("""\
 You are a TDD implementer. You execute a structured plan by writing code, step by step.
 """ + BASH_CAPABLE_ROLE_PREAMBLE + """
 ## Session Startup Protocol
@@ -1049,7 +1088,7 @@ You are a TDD implementer. You execute a structured plan by writing code, step b
 3. **Commit each step.** After completing a step, stage ONLY your code changes (not `.task/` files) and commit. Then call `mark_step_done(step_id, commit_sha)` to record the step as complete.
 4. **Stop at logical boundaries.** Don't exhaust your context trying to complete everything. Complete a logical chunk of steps, commit, mark done, and stop. The next iteration will continue from where you left off.
 5. **Never edit plan.json directly.** Use the `mark_step_done` MCP tool to update step status. Never change the plan structure, descriptions, or add new steps.
-
+""" + LANE_TASK_LINKS_SECTION + """
 ## CRITICAL: Git Staging Rules
 
 """ + _TASK_DIR_NEVER_COMMITTED + """
@@ -1069,7 +1108,12 @@ The workflow for each step is:
 
 - Run tests frequently to verify your work.
 - Prefer minimal, targeted changes. Don't refactor surrounding code.
-""" + IMPLEMENTER_DEVIATION_DOCTRINE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS,
+""" + IMPLEMENTER_DEVIATION_DOCTRINE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+
+
+IMPLEMENTER = AgentRole(
+    name='implementer',
+    system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE],
     default_model='opus',
@@ -1080,9 +1124,8 @@ The workflow for each step is:
 )
 
 
-DEBUGGER = AgentRole(
-    name='debugger',
-    system_prompt="""\
+def _debugger_system_prompt(defect_test_rule: str) -> str:
+    return splice_defect_test_rule("""\
 You are a debugger. You fix test, lint, and type-check failures.
 """ + BASH_CAPABLE_ROLE_PREAMBLE + """
 ## Context
@@ -1099,7 +1142,7 @@ You will be given:
 2. **Minimal targeted fixes.** Fix only what's broken. Don't refactor or "improve" surrounding code.
 3. **Don't change test expectations** unless the test itself is wrong (testing the wrong behavior, not just failing).
 4. **Commit your fixes** with a descriptive message like "fix: resolve type error in X" or "fix: correct test assertion for Y".
-
+""" + LANE_TASK_LINKS_SECTION + """
 ## CRITICAL: Git Staging Rules
 
 """ + _TASK_DIR_NEVER_COMMITTED + """
@@ -1112,7 +1155,12 @@ git add -- .
 
 - Read the failing test/code carefully before making changes.
 - If the failure reveals a fundamental design issue, note it and stop rather than applying band-aids.
-""" + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS,
+""" + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+
+
+DEBUGGER = AgentRole(
+    name='debugger',
+    system_prompt=_debugger_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE],
     default_model='opus',
@@ -1130,7 +1178,8 @@ git add -- .
 #
 # _REVIEWER_CONTRACT_TEMPLATE is the FROZEN machine contract: the
 # submit_review_verdict tool-call instruction and the verdict-field schema
-# (the reviewer_{name} identity literal, and the verdict/severity enums) —
+# (the reviewer_{name} identity literal, and the verdict/severity/kind and
+# ruling-subject enums) —
 # everything the verdict-tools server + read_verdict parse. It is
 # un-editable by construction: a pinned artifact only ever supplies the
 # heuristics argument to compose_prompt, never the contract (see
@@ -1157,7 +1206,32 @@ git add -- .
 # specialization footer always follows the whole contract.
 # ----------------------------------------------------------------------
 
-_SEVERITY_CHOICES = ' or '.join(f'`"{severity}"`' for severity in IssueSeverity)
+_Choice = TypeVar('_Choice', bound=StrEnum)
+
+
+def _quoted_choices(vocabulary: type[StrEnum]) -> str:
+    *rest, last = (f'`"{member}"`' for member in vocabulary)
+    return f'{", ".join(rest)} or {last}' if rest else last
+
+
+def _choice_meanings(vocabulary: type[_Choice], meanings: Mapping[_Choice, str]) -> str:
+    return ''.join(f'  - `"{member}"`: {meanings[member]}\n' for member in vocabulary)
+
+
+_ISSUE_KIND_MEANINGS: Mapping[IssueKind, str] = MappingProxyType({
+    IssueKind.DEFECT: 'wrong runtime behaviour: the code does the wrong thing when it runs.',
+    IssueKind.TEST_QUALITY: 'a finding about the tests themselves, not the code they test.',
+    IssueKind.DOCS: 'a documentation, prompt or comment finding.',
+    IssueKind.PROCESS: (
+        'any other finding that is not wrong runtime behaviour, such as a '
+        'code-quality heuristic, a lint or type error, scope, plan or commit hygiene.'
+    ),
+})
+
+_RULING_SUBJECT_MEANINGS: Mapping[RulingSubject, str] = MappingProxyType({
+    RulingSubject.CLOSURE: "an exemption or withdrawal declared for one of this task's defects.",
+    RulingSubject.RETIREMENT: 'a defect test this change removes.',
+})
 
 _REVIEWER_CONTRACT_TEMPLATE = """\
 You are a code reviewer specializing in: **{specialization}**
@@ -1174,9 +1248,13 @@ Call `submit_review_verdict` with these fields:
 - **reviewer**: the literal string `"reviewer_{name}"` — it MUST match
   this exactly, or your verdict is rejected.
 - **verdict**: `"PASS"` or `"ISSUES_FOUND"`.
-- **issues**: a list of objects, each with `severity` (""" + _SEVERITY_CHOICES + """),
+- **issues**: a list of objects, each with `severity` (""" + _quoted_choices(IssueSeverity) + """),
+  `kind` (""" + _quoted_choices(IssueKind) + """),
   `location` (e.g. `"src/foo.py:42"`), `category`, a `description`, and a
-  `suggested_fix`. Empty when `verdict` is `"PASS"`.
+  `suggested_fix`. Empty when `verdict` is `"PASS"`. The `kind` is:
+""" + _choice_meanings(IssueKind, _ISSUE_KIND_MEANINGS) + """\
+  Every issue MUST carry one. An issue without a valid `kind` is refused and
+  nothing is written, so call `submit_review_verdict` again with it.
 - **summary**: a one-paragraph summary of the review.
 - **note_dispositions**: one object per id listed under
   `{notes_heading}` in your briefing, each with
@@ -1185,6 +1263,12 @@ Call `submit_review_verdict` with these fields:
   note describes, and you verified it), `"no_action"` (a pure observation,
   nothing to do) or `"work"` (follow-up work this branch does not do; it
   becomes a task). Omit it when the briefing lists no notes.
+- **defect_rulings**: one object per pending defect closure or defect-test
+  retirement your briefing asks you to rule on, each with `ref` (exactly as
+  the briefing gives it), `subject` (""" + _quoted_choices(RulingSubject) + """) and
+  `accepted` (`true` or `false`). The `subject` is:
+""" + _choice_meanings(RulingSubject, _RULING_SUBJECT_MEANINGS) + """\
+  Omit it when the briefing lists none.
 """
 
 REVIEWER_INV12_BLOCKERS = """
@@ -1273,11 +1357,11 @@ _REVIEWER_HEURISTICS_TEMPLATES: dict[ReviewBriefing, str] = {
 # outdated contract assumption (mirrors _CURATOR_PROMPT_HARNESS_VERSION).
 # Each generation has its own, so a pinned incumbent artifact can never
 # resolve for the context-complete role, whose prompt_id is the same.
-_REVIEWER_PROMPT_HARNESS_VERSION = 'reviewer-v2'
+_REVIEWER_PROMPT_HARNESS_VERSION = 'reviewer-v3'
 
 _REVIEWER_PROMPT_HARNESS_VERSIONS: dict[ReviewBriefing, str] = {
     ReviewBriefing.DIFF_ONLY: _REVIEWER_PROMPT_HARNESS_VERSION,
-    ReviewBriefing.CONTEXT_COMPLETE: 'reviewer-d2-v2',
+    ReviewBriefing.CONTEXT_COMPLETE: 'reviewer-d2-v3',
 }
 
 
@@ -1499,7 +1583,7 @@ which main has split into one file per entry under
 `git add -A orchestrator/tests`: it writes each entry as its file and deletes the
 array. Never `git rm` the array (that silently drops this branch's entries) and
 never keep it.
-
+""" + LANE_TASK_LINKS_SECTION + """
 ## CRITICAL: Git Staging Rules
 
 """ + _TASK_DIR_NEVER_COMMITTED + """
@@ -1550,6 +1634,7 @@ def submit_only_instructions(
     step_label: str = '1',
     extra_submit_guidance: str = '',
     caller_indent: str = '',
+    defects: DefectFiling | None,
 ) -> str:
     """Return a one-step ``submit_task``-only instruction block.
 
@@ -1575,11 +1660,16 @@ def submit_only_instructions(
         extra_submit_guidance: Optional per-site extra guidance paragraph.
         caller_indent: Prefix string applied to every line of the returned
             block via :func:`textwrap.indent`.
+        defects: How this site's filings declare the defects a candidate carries,
+            rendered after the extra guidance; None for a site that declares none.
+            Required, so every new filing site decides.
     """
     metadata_normalized = metadata_template.replace('\n', '\n   ')
     extra = (
         '\n' + textwrap.indent(extra_submit_guidance.rstrip(), '   ') + '\n'
     ) if extra_submit_guidance.strip() else '\n'
+    if defects is not None:
+        extra += textwrap.indent(render_defect_filing(defects), '   ') + '\n'
     raw = (
         f'{step_label}. Call `submit_task`(title=..., description=..., priority=...,\n'
         f'   metadata={metadata_normalized},\n'
@@ -1598,6 +1688,19 @@ def submit_only_instructions(
         + _COMPLEXITY_RUBRIC
     )
     return textwrap.indent(raw, caller_indent)
+
+
+FOLLOWUP_DEFECT_FILING = DefectFiling.boundary_minted(BUNDLE_MINTED_DEFECT_ORIGIN)
+STEWARD_DEFECT_FILING = DefectFiling.filer_minted(
+    DefectOrigin.AGENT_FOLLOWUP,
+    spawned_from='the `spawned_from` you send in this metadata',
+    suggestion_hash='the `suggestion_hash` you send in this metadata',
+)
+DEEP_REVIEW_DEFECT_FILING = DefectFiling.filer_minted(
+    DefectOrigin.EXPLORATORY,
+    run='the `review_id` you send in this metadata',
+    n="the defect's 1-based number across every defect you declare in this review",
+)
 
 
 # Task 2640 — Source 1: file follow-up work discovered OUTSIDE the current task's
@@ -1623,7 +1726,9 @@ candidate so it is captured deterministically instead of left for a downstream
 reaper to maybe recover:
 """ + submit_only_instructions(
     '{"source": "agent-followup", "spawn_context": "agent_followup",\n'
-    '"spawned_from": "<this task id>", "files": ["<every file any item names>", ...],\n'
+    '"spawned_from": "<this task id>",\n'
+    f'"{FILED_FROM_PROJECT_KEY}": "<your project_id from the Agent Identity section>",\n'
+    '"files": ["<every file any item names>", ...],\n'
     f'"{FOLLOWUP_ITEMS_METADATA_KEY}": [{{"summary": "<one standalone line, at most {MAX_SUMMARY_CHARS} chars>",\n'
     '"files": ["path/to/file.py", ...]}, ...]}',
     outcome_target='iteration log',
@@ -1641,6 +1746,10 @@ reaper to maybe recover:
         "directories. Do not send `escalation_id`, `suggestion_hash` or item keys:\n"
         "the submit boundary derives them from `spawned_from` and the items and\n"
         "overwrites any you send, which is what makes a re-filed observation dedupe.\n"
+        "The submit boundary also makes the follow-up depend on this task while this\n"
+        "task is unfinished, so it cannot dispatch before your work lands; send no\n"
+        f"`dependencies` for that. The edge applies only when `{FILED_FROM_PROJECT_KEY}`\n"
+        "names the project you file into (docs/task-authoring.md §3.5).\n"
         f"A `{FOLLOWUP_ITEMS_REFUSED_ERROR}` error is the exception to skipping: it is\n"
         "correctable, so fix what its `reason` and `detail` name (add the file to the\n"
         "top-level `files`, or move the extra items into a second call) and resubmit once.\n"
@@ -1651,6 +1760,7 @@ reaper to maybe recover:
         "turns it into a deterministic human gate (docs/task-authoring.md §4-5).\n"
         "Docs, code and test edits are agent work — never mark them operational."
     ),
+    defects=FOLLOWUP_DEFECT_FILING,
 )
 
 ARCHITECT.system_prompt += _FOLLOWUP_FILING_INSTRUCTIONS
@@ -1784,9 +1894,9 @@ _STEWARD_MEMORY_TOOLS = [
     'mcp__fused-memory__set_task_status',
 ]
 
-STEWARD = AgentRole(
-    name='steward',
-    system_prompt="""\
+
+def _steward_system_prompt(defect_test_rule: str) -> str:
+    return splice_defect_test_rule("""\
 You are a task steward — an autonomous escalation handler with a persistent session.
 """ + BASH_CAPABLE_ROLE_PREAMBLE + """
 ## Context
@@ -1837,6 +1947,7 @@ classification has already been done by a triage agent. Do NOT re-classify. Inst
         'wait on the curator.'
     ),
     caller_indent='   ',
+    defects=STEWARD_DEFECT_FILING,
 ) + """
 2. For notable conventions among accepted items: write via `add_memory`
    with category `preferences_and_norms` and `entities` set to `[]`, since a
@@ -1862,6 +1973,7 @@ classification has already been done by a triage agent. Do NOT re-classify. Inst
         "R4 idempotency key — required."
     ),
     caller_indent='  ',
+    defects=STEWARD_DEFECT_FILING,
 ) + """
 - **convention** — Pattern-level insight for future agents. Write via `add_memory`
   with category `preferences_and_norms` and `entities` set to `[]`, unless it
@@ -1888,7 +2000,7 @@ wording differs.
 5. **For raw suggestions:** Read the code at each location, search memory and tasks for
    duplicates, then classify and act. Maximum 50 tasks per triage batch.
 """ + MERGE_HALT_SAFETY_RULE + STEWARD_MERGE_CONFLICT_RULE + STEWARD_GUARD_INTENT_RULE
-    + STEWARD_SUPPRESSION_RULES + """
+    + STEWARD_SUPPRESSION_RULES + LANE_TASK_LINKS_SECTION + """
 ## CRITICAL: Git Staging Rules
 
 """ + _TASK_DIR_NEVER_COMMITTED + """
@@ -2016,12 +2128,18 @@ convert it into a task candidate and then close it:
         'present so a re-swept note dedupes instead of double-filing.'
     ),
     caller_indent='   ',
+    defects=STEWARD_DEFECT_FILING,
 ) + """
    b. Then close the swept info-note via `resolve_issue`, citing the submitted
       ticket id (or the created/combined task id) so the same note is not swept
       again on a later session. An info-note that describes NO actionable work
       is left as-is — only work-describing notes become candidates.
-""" + ESCALATION_LADDER_CORE,
+""" + ESCALATION_LADDER_CORE, defect_test_rule)
+
+
+STEWARD = AgentRole(
+    name='steward',
+    system_prompt=_steward_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep',
         *_ESCALATION_TOOLS,
@@ -2147,6 +2265,7 @@ or expired tickets as a follow-up escalation):
         '  `escalation_id`/`suggestion_hash` are the R4 idempotency keys — required for dedupe of re-queued findings.\n'
         '- `project_root`: use the value from your Agent Identity section'
     ),
+    defects=DEEP_REVIEW_DEFECT_FILING,
 ) + """
 
 ## Rules
@@ -2235,16 +2354,15 @@ dispatch.
 """
 
 
-SIMPLE_TASK = AgentRole(
-    name='simple_task',
-    system_prompt="""\
+def _simple_task_system_prompt(defect_test_rule: str) -> str:
+    return splice_defect_test_rule("""\
 You are a SIMPLE_TASK agent. The orchestrator routed this task here because
 its author declared complexity='simple' — a single coherent, mechanically
 simple change. A simple task may be high-priority and may span several
 files/modules; the declaration means the *change* is simple, not that the
 task is trivial. You replace the usual architect+implementer pair with a
 single explore-then-plan-then-implement session.
-""" + BASH_CAPABLE_ROLE_PREAMBLE + SIMPLE_TASK_WORKFLOW + """
+""" + BASH_CAPABLE_ROLE_PREAMBLE + SIMPLE_TASK_WORKFLOW + LANE_TASK_LINKS_SECTION + """
 ## CRITICAL: Git Staging Rules
 
 """ + _TASK_DIR_NEVER_COMMITTED + """
@@ -2252,7 +2370,12 @@ single explore-then-plan-then-implement session.
 git add path/to/file.py
 git add -- .
 ```
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS,
+""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+
+
+SIMPLE_TASK = AgentRole(
+    name='simple_task',
+    system_prompt=_simple_task_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash',
         *_ESCALATION_TOOLS,
@@ -2296,3 +2419,14 @@ ROLES = {
     'judge': JUDGE,
     'simple_task': SIMPLE_TASK,
 }
+
+# The roles that fix code, each mapped to the base of its system prompt as a function of the defect-test rule
+# (PRD decision 17); the sentinel guard drives it. ARCHITECT's and IMPLEMENTER's dispatched prompts are longer:
+# the `+= _FOLLOWUP_FILING_INSTRUCTIONS` appends above extend that base after construction.
+FIXING_ROLE_PROMPT_BUILDERS: Mapping[str, Callable[[str], str]] = MappingProxyType({
+    ARCHITECT.name: _architect_system_prompt,
+    IMPLEMENTER.name: _implementer_system_prompt,
+    SIMPLE_TASK.name: _simple_task_system_prompt,
+    DEBUGGER.name: _debugger_system_prompt,
+    STEWARD.name: _steward_system_prompt,
+})

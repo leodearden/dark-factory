@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 import aiosqlite
@@ -60,7 +61,7 @@ from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
 from fused_memory.mcp_tools.scheduler_state import (
     read_scheduler_events,
-    read_scheduler_state,
+    served_scheduler_state,
 )
 from fused_memory.memory_metadata import (
     SUPERSEDED_BY_METADATA_KEY,
@@ -97,6 +98,7 @@ from fused_memory.middleware.operational_suggestion_guard import (
     operational_suggestion_warning,
 )
 from fused_memory.middleware.premise_lint_guard import premise_lint_error
+from fused_memory.middleware.preserved_specimen_gate_guard import preserved_specimen_gate_error
 from fused_memory.middleware.recurring_gate_guard import recurring_gate_guard_error
 from fused_memory.middleware.retired_key_modules_guard import retired_key_modules_error
 from fused_memory.middleware.routing_intent_guard import (
@@ -139,10 +141,9 @@ from fused_memory.reconciliation.flag_record_contract import (
 )
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,
+    victim_from_record,
 )
-from fused_memory.reconciliation.task_filter import (
-    ACTIVE_TASK_STATUSES,
-    INACTIVE_TASK_STATUSES,
+from fused_memory.reconciliation.recon_prose_grammar import (
     find_conflicting_task_status_ids,
     find_present_tense_completion_claim_task_ids,
     frames_live_task_status_as_current_fact,
@@ -151,11 +152,20 @@ from fused_memory.reconciliation.task_filter import (
     is_mixed_temporal_framing,
     is_proposed_resolution_framing,
 )
+from fused_memory.reconciliation.task_filter import (
+    ACTIVE_TASK_STATUSES,
+    INACTIVE_TASK_STATUSES,
+)
 from fused_memory.server.consolidation import (
     ProposalLimits,
     build_consolidation_result,
     validate_consolidate_args,
     validate_proposal_args,
+)
+from fused_memory.server.delete_tombstone import (
+    read_delete_victim,
+    read_record_before_delete,
+    tombstone_confirmed_delete,
 )
 from fused_memory.server.entities_gate import entities_gate
 from fused_memory.server.entity_mint_authz import (
@@ -208,6 +218,12 @@ from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
 )
+from fused_memory.server.task_facts_reply import (
+    entity_task_facts,
+    episode_task_facts,
+    node_task_facts,
+    task_facts_field,
+)
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
 from fused_memory.server.write_triage import (
@@ -254,7 +270,11 @@ from fused_memory.services.consolidation_ops import (
     read_topic_closure,
 )
 from fused_memory.services.id_resolver import IdResolver, is_uuid_prefix
-from fused_memory.services.memory_service import MemoryService, metadata_row_text
+from fused_memory.services.memory_service import (
+    MemoryService,
+    memory_not_found,
+    metadata_row_text,
+)
 from fused_memory.services.read_telemetry import (
     fallback_search_summary,
     summarize_search_query,
@@ -262,6 +282,7 @@ from fused_memory.services.read_telemetry import (
 )
 from fused_memory.services.supersession_mark import mark_superseded
 from fused_memory.utils.clip_disclosure import truncation_fields
+from fused_memory.utils.mem0_content_keys import payload_without_text
 from fused_memory.utils.validation import (
     PathShapedProjectIdError,
     canonicalize_project_id,
@@ -574,6 +595,9 @@ Read operations:
   lowest-ranked result its slot; topics are read from the window you see, never from hits
   that were cut). NOTE this is currently a no-op for almost every search: stamping coverage, not
   ranking, is the binding constraint, and that coverage is still being built out.
+  When a topic_anchored canonical, or any result carrying metadata.topic, covers what you are
+  about to write, write it as a peer stamped with that topic (metadata={'topic': '<slug>'})
+  rather than as a new unstamped entry: unstamped re-emissions regrow the cluster.
 - get_entity: Direct entity lookup in the knowledge graph
 - get_episodes: Retrieve raw episode history
 - scan_memory_content: Literal substring scan over Mem0 memory TEXT (deterministic, not semantic) — use when search cannot find a string because it carries no semantic signal
@@ -582,7 +606,7 @@ Task operations (when Taskmaster is connected):
 - get_tasks / get_task: Read task tree
 - get_statuses: Compact {id: status} mapping (~95% smaller than get_tasks) for status-only callers; pass page_size/offset to paginate (keep page_size <= 2000 — larger pages can exceed the MCP tool-response transport limit and be rejected wholesale), with auto_paginate=True as an opt-in one-page fallback (never automatic — see the tool docstring)
 - search_tasks: Semantic search over already-filed tasks (ranked by similarity, enriched with current status) — use to check if a task like X was already filed
-- find_tasks_by_metadata: Exact lookup of tasks carrying top-level metadata key K (value omitted = presence; a str/int matches a scalar by equality or a list by membership), across every status including deferred and cancelled; paged (limit <= 100; page on has_more with offset += returned); include_value=True adds matched_value
+- find_tasks_by_metadata: Exact lookup of tasks carrying top-level metadata key K (value omitted = presence; a str/int matches a scalar by equality or a list by membership), across every status including deferred and cancelled; paged (limit <= 100; page on has_more with offset += returned); include_value=True adds matched_value; include_rows=True adds metadata and dependencies (echoed as include_rows)
 - set_task_status: Update status (triggers reconciliation for done/blocked/cancelled)
 - update_task / remove_task: Task CRUD
 - add_dependency / remove_dependency: Dependency management
@@ -638,7 +662,9 @@ Conventions:
   harness serialization bug whose specimens are permanent once stored (and which made a task
   parser derive a wrong priority silently), so strip the fragment and resubmit rather than
   rewording around it. Override with metadata={'allow_mcp_markup': True} only when the markup
-  is quoted deliberately (e.g. documenting the leak). The authoritative pattern list and
+  is quoted deliberately. A CLEANUP of a leaked record (amending or redacting it) is not
+  such a case: describe the removed fragment in words (tag kinds and parameter names), never
+  by its literal tags, and do not set the override — the guard scans `reason` too. The authoritative pattern list and
   rationale live in fused_memory/server/markup_guard.py. The guard runs at the
   dispatch boundary, so it covers EVERY tool and EVERY string parameter — including
   add_system_record and update_memory, which never had a write-time check — and its
@@ -1358,10 +1384,13 @@ def _validate_fields(fields: Any) -> dict[str, Any] | None:
     return None
 
 
-# find_tasks_by_metadata's page-size cap, and its include_value page budget in
-# serialized bytes of ``results`` (plans/task-metadata-lookup-prd.md decision 6).
+# find_tasks_by_metadata's page-size cap, and the page budget its include_value
+# and include_rows pages share, in serialized bytes of ``results``
+# (plans/task-metadata-lookup-prd.md decision 6).
 METADATA_LOOKUP_LIMIT_CAP = 100
 RESULT_BYTE_BUDGET = 48_000
+# Each opt-in payload field a lone over-budget row elides, and the flag marking it.
+_ELIDABLE_FIELDS = (('matched_value', 'truncated_value'), ('metadata', 'truncated_row'))
 
 
 def _json_bytes(obj: Any) -> int:
@@ -1370,8 +1399,12 @@ def _json_bytes(obj: Any) -> int:
 
 
 def _elided_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    elided = {'_elided': True, 'bytes': _json_bytes(row['matched_value'])}
-    return {**row, 'matched_value': elided, 'truncated_value': True}
+    elided = dict(row)
+    for field, flag in _ELIDABLE_FIELDS:
+        if field in row:
+            elided[field] = {'_elided': True, 'bytes': _json_bytes(row[field])}
+            elided[flag] = True
+    return elided
 
 
 def _fit_rows_to_budget(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -1379,7 +1412,7 @@ def _fit_rows_to_budget(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, 
 
     Sizes add up exactly as ``json.dumps`` of the list: ``[]`` plus each row
     plus a ``', '`` between rows. A first row too big to fit alone comes back
-    as the only row, with its value elided.
+    as the only row, with every opted-in payload elided.
     """
     size = len('[]')
     for count, row in enumerate(rows):
@@ -1423,6 +1456,37 @@ def _pagination_meta(
     if auto_paginated is not None:
         meta['auto_paginated'] = auto_paginated
     return meta
+
+
+@dataclass(frozen=True)
+class _CitationSnapshot:
+    """One task-tree read's live citers, bucketed per requested memory id.
+
+    *scan_error* is set when the read itself failed: every covered id's
+    citation state is then unknown, and the gate fails closed on each.
+
+    One snapshot is shared by several gate calls, so *citers_by_id* and each
+    citer are stored as read-only views: ``frozen=True`` alone stops only
+    rebinding the field, not writes through it.
+    """
+
+    citers_by_id: Mapping[str, tuple[Mapping[str, Any], ...]]
+    scan_error: Exception | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'citers_by_id', MappingProxyType({
+            memory_id: tuple(MappingProxyType(dict(citer)) for citer in citers)
+            for memory_id, citers in self.citers_by_id.items()
+        }))
+
+    def citers_of(self, memory_id: str) -> list[dict[str, Any]]:
+        if memory_id not in self.citers_by_id:
+            raise ValueError(
+                f'citation snapshot was not read for {memory_id!r}; it covers '
+                f'{sorted(self.citers_by_id)}. A gate may only consult a '
+                'snapshot read for the id it is deciding.'
+            )
+        return [dict(citer) for citer in self.citers_by_id[memory_id]]
 
 
 def create_mcp_server(
@@ -1860,8 +1924,9 @@ def create_mcp_server(
           'escape there strands exactly the live pointers this gate exists to '
           'protect.'
     )
-    # (task 3624) Appended to whichever refusal a caller gets when they DID send
-    # allow_dangling_citations but not as a literal boolean True. Without it the
+    # (task 3624) Appended when a caller DID send allow_dangling_citations but
+    # not as a literal boolean True, and the refusal they got is one the
+    # override clears (_dangling_override_is_the_remedy). Without it the
     # strictness degrades silently into a dead end: the value is dropped, the
     # ordinary refusal comes back, and its hint instructs them to pass the very
     # flag they believe they just passed — a retry loop for an LLM caller.
@@ -1872,6 +1937,23 @@ def create_mcp_server(
         "allow_mcp_markup) — a truthy 'yes', 1 or 'true' must not unlock an "
         'irreversible delete. Resend it as JSON true if you meant to override.'
     )
+    # (task 4859) The same report for every OTHER refusal. The ignored value is
+    # still named, but a resend is not advertised: the override either cannot
+    # clear this refusal or would strand citers the caller has a survivor for.
+    _IGNORED_DANGLING_OVERRIDE_NOT_A_REMEDY_HINT = (
+        'NOTE: allow_dangling_citations was supplied but its value is not the '
+        'literal boolean True, so it was IGNORED. The override is not the way '
+        'past THIS refusal in any case: fix what the refusal above names.'
+    )
+    # (task 4859) The refusals the allow_dangling_citations override exists to
+    # clear. The one home for that policy: both the ignored-override note and
+    # the cascade hint derive their advice from it.
+    _DANGLING_OVERRIDE_REMEDIES = frozenset({'CitationRepointRequired'})
+
+    def _dangling_override_is_the_remedy(rejection: Mapping[str, Any]) -> bool:
+        if rejection.get('error_type') == 'CascadeCitationGateRejected':
+            return rejection.get('escape_offered') is True
+        return rejection.get('error_type') in _DANGLING_OVERRIDE_REMEDIES
     _CITATION_REPLACEMENT_NOT_FOUND_HINT = (
         'replacement_memory_id is well-formed but resolves to nothing, so '
         'repointing to it would rewrite every live citation to address a '
@@ -1900,7 +1982,10 @@ def create_mcp_server(
     # names escapes that apply to the whole subtree — and one that does not
     # require an escape at all. Same vocabulary as the _CITATION_*_HINT
     # constants above, so a caller reading either refusal learns the same
-    # remedies by the same names.
+    # remedies by the same names. The allow_dangling_citations sentence is
+    # CONDITIONAL (task 4859): _cascade_gate_rejection attaches this hint only
+    # when every blocked[] record is one the override clears, and
+    # _CASCADE_GATE_NO_ESCAPE_HINT below otherwise.
     _CASCADE_GATE_HINT = (
         'nothing was deleted and nothing was repointed. Every record listed in '
         'blocked[] carries its own error_type and citing_tasks, so fix them in '
@@ -1911,6 +1996,15 @@ def create_mcp_server(
         'listed citation deliberately. If neither fits, delete or reparent the '
         'named descendants individually first — each then pays its own gate — '
         'and retry the cascade once they are clear.'
+    )
+    _CASCADE_GATE_NO_ESCAPE_HINT = (
+        'nothing was deleted and nothing was repointed. Every record listed in '
+        'blocked[] carries its own error_type and hint, so fix them in one '
+        'pass rather than one refusal at a time. replacement_memory_id is '
+        'applied to the WHOLE cascade set, not just the target, so a wrong one '
+        'is wrong for every record: correct it. If that does not fit, delete '
+        'or reparent the named descendants individually first — each then pays '
+        'its own gate — and retry the cascade once they are clear.'
     )
     # (task 3197) The scan-incomplete refusals need their OWN hint. Reusing
     # _CASCADE_GATE_HINT above told the caller to read blocked[] — a key that
@@ -1997,7 +2091,7 @@ def create_mcp_server(
         registry, get_statuses raises, or a named task's status is unknown/absent.
         Blocking every completion write on a transient status-read failure would
         be worse than the occasional stale claim the manual remediation passes
-        already catch. (nonterminal_completion_claim_task_ids in task_filter.py is
+        already catch. (nonterminal_completion_claim_task_ids in recon_prose_grammar.py is
         the pure, unit-tested twin of the block computation below.)
         """
         named = find_present_tense_completion_claim_task_ids(content)
@@ -2372,6 +2466,24 @@ def create_mcp_server(
         """
         return store == 'mem0' and _taskmaster_configured and project_id in _kp
 
+    async def _missing_target_refusal(
+        memory_id: str, store: str, project_id: str
+    ) -> dict[str, Any] | None:
+        """The service's ``MemoryNotFound`` refusal, asked BEFORE any citation pass.
+
+        The service checks existence itself, but only after this layer's
+        repoint pass has rewritten task metadata and its override arm has
+        logged citations as dangled. A cascade aimed at a missing parent
+        would otherwise repoint and tombstone the citers of its SURVIVING
+        children, then delete nothing. Same envelope builder as the service,
+        so the caller cannot tell which layer refused.
+        """
+        if await memory_service.memory_exists(
+            memory_id, store=SourceStore(store), project_id=project_id
+        ):
+            return None
+        return memory_not_found(store, memory_id, project_id, nothing_was='deleted')
+
     async def _citation_repoint_gate(
         memory_id: str,
         store: str,
@@ -2382,6 +2494,7 @@ def create_mcp_server(
         *,
         scan_only: bool = False,
         replacement_cache: dict[tuple[str, str], Any] | None = None,
+        citation_snapshot: _CitationSnapshot | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Repoint live task-metadata citations BEFORE an irreversible delete.
 
@@ -2491,33 +2604,29 @@ def create_mcp_server(
         write by this operation can change the answer mid-invocation. A
         RAISED lookup is not cached, so the fail-closed arm keeps re-probing
         rather than remembering a failure.
+
+        ``citation_snapshot`` lets the cascade pre-flight answer for a whole
+        set from ONE task-tree read (task 4859). It is accepted in
+        ``scan_only`` mode ONLY: the mutating pass's own live read is the
+        fail-closed guarantee, so supplying a snapshot there raises.
         """
         if not _citation_gate_applies(store, project_id):
             return None, None
+        if citation_snapshot is not None and not scan_only:
+            raise ValueError(
+                'citation_snapshot is accepted in scan_only mode only: the '
+                'mutating pass must read the task tree live before it repoints '
+                'or deletes.'
+            )
 
         project_root = _kp[project_id]
-        try:
-            citers = await _scan_task_citations(project_root, memory_id)
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except Exception as exc:
-            logger.warning(
-                'citation gate: task scan failed for %s; failing closed',
-                memory_id,
-                exc_info=True,
-            )
-            return {
-                'error': (
-                    'Could not determine whether any task still cites '
-                    f'{memory_id}; refusing an irreversible delete on an '
-                    'unknown citation state.'
-                ),
-                'error_type': 'CitationScanFailed',
-                'memory_id': memory_id,
-                'scan_error': str(exc),
-                'scan_error_type': type(exc).__name__,
-                'hint': _CITATION_SCAN_FAILED_HINT,
-            }, None
+        snapshot = (
+            citation_snapshot if citation_snapshot is not None
+            else await _scan_task_citations(project_root, (memory_id,))
+        )
+        if snapshot.scan_error is not None:
+            return _citation_scan_failed(memory_id, snapshot.scan_error), None
+        citers = snapshot.citers_of(memory_id)
 
         live_citers = [c for c in citers if not c['terminal']]
         if not live_citers:
@@ -2775,6 +2884,21 @@ def create_mcp_server(
 
         return None, {'citation_repoint': stats}
 
+    def _citation_scan_failed(memory_id: str, scan_error: Exception) -> dict[str, Any]:
+        """The fail-closed refusal for an id whose citation state is unknown."""
+        return {
+            'error': (
+                'Could not determine whether any task still cites '
+                f'{memory_id}; refusing an irreversible delete on an '
+                'unknown citation state.'
+            ),
+            'error_type': 'CitationScanFailed',
+            'memory_id': memory_id,
+            'scan_error': str(scan_error),
+            'scan_error_type': type(scan_error).__name__,
+            'hint': _CITATION_SCAN_FAILED_HINT,
+        }
+
     async def _cascade_enumerate(
         memory_id: str, project_id: str
     ) -> tuple[dict[str, Any] | None, list[str]]:
@@ -2931,33 +3055,30 @@ def create_mcp_server(
            re-derive the enumeration by hand — the step that found 3 of 8 in
            the incident."
 
-        COST, stated honestly. Every record in the set is scanned against
-        the whole task tree TWICE — once here, once again in
-        ``_cascade_citation_repoint_pass`` — and each
-        ``_citation_repoint_gate`` call runs its own ``_scan_task_citations``,
-        which is one ``task_interceptor.get_tasks`` plus an
-        O(tasks x metadata-nodes) walk. So a cascade of N records costs 2N
-        full task-DB reads and 2N deep metadata walks, not the "one extra
-        read per id" an earlier revision of this docstring claimed.
+        COST. This pass reads the task tree ONCE for the whole set (task
+        4859): one ``_scan_task_citations`` snapshot, bucketed per id through
+        the one ``find_live_citation_occurrences`` definition, handed to every
+        per-id ``scan_only`` gate call. The mutating pass,
+        ``_cascade_citation_repoint_pass``, still costs one LIVE read per id,
+        plus each repoint sweep's own. So a cascade of N records costs N+1
+        task-DB reads, and 2N in-memory metadata walks, because a multi-id
+        walker would be a second implementation of the match rules.
 
-        That is accepted rather than optimised, and the two halves are
-        accepted for DIFFERENT reasons, so neither should be traded away on
-        the other's argument:
+        The two passes are treated differently for DIFFERENT reasons, so
+        neither should be traded away on the other's argument:
 
         * The mutating pass's per-id re-read is the fail-closed guarantee
           itself, for the reason ``_scan_task_citations`` already documents:
           a snapshot cache trades that guarantee for a race on the one
-          operation whose harm motivated the gate. It must stay live.
-        * This pass's per-id read is NOT load-bearing for freshness — the
-          mutating pass re-reads anyway — so it could in principle collapse
-          to a single bucketing walk over the whole id set. It does not,
-          because that means a second implementation of "which tasks cite
-          this id", drifting from the gate's own (tombstone-excluding
-          ``find_live_citation_occurrences``, fail-closed-on-scan-error, and
-          all three ``replacement_memory_id`` preconditions). ``scan_only``
-          is a MODE on the one gate precisely so every rule keeps one home
-          (INV-5); N redundant reads is the price of that, and it is paid
-          only on the ``cascade=True`` path.
+          operation whose harm motivated the gate. It must stay live, which
+          the gate enforces by refusing a snapshot outside ``scan_only``.
+        * This pass's read is NOT load-bearing for freshness — the mutating
+          pass re-reads anyway — so one shared snapshot answers for every id.
+          Only the READ is shared: each id is still decided by the one gate
+          (fail-closed-on-scan-error, the live-citer check, the override arm
+          and all three ``replacement_memory_id`` preconditions), so every
+          rule keeps one home (INV-5). One failed read leaves every id's
+          state unknown, so each is refused as ``CitationScanFailed``.
         * The ``replacement_memory_id`` existence probe IS shared across
           both passes (``replacement_cache``), and is the only read that
           is. It asks the same question of the same id every time, and
@@ -2969,6 +3090,9 @@ def create_mcp_server(
         *cascade_ids* is descendants-first with the target LAST, mirroring
         the children-before-parent order the cascade actually deletes in.
         """
+        if not _citation_gate_applies(store, project_id):
+            return None
+        snapshot = await _scan_task_citations(_kp[project_id], cascade_ids)
         blocked: list[dict[str, Any]] = []
         for target in cascade_ids:
             rejection, _ = await _citation_repoint_gate(
@@ -2980,6 +3104,7 @@ def create_mcp_server(
                 allow_dangling_citations=allow_dangling_citations,
                 scan_only=True,
                 replacement_cache=replacement_cache,
+                citation_snapshot=snapshot,
             )
             if rejection:
                 # Verbatim: the per-id envelope already names the citers,
@@ -3017,14 +3142,24 @@ def create_mcp_server(
         would force every cascade error handler to handle both shapes
         anyway. ``blocked[0]`` still carries the verbatim per-id rejection,
         so nothing the single-record envelope reported is lost.
+
+        The hint is DERIVED from *blocked*, never passed in: it offers the
+        allow_dangling_citations escape only when every blocked record is one
+        the override is meant to clear. ``escape_offered`` carries that same
+        decision as data, and is what ``_dangling_override_is_the_remedy``
+        reads for a cascade refusal.
         """
+        escape_offered = bool(blocked) and all(
+            _dangling_override_is_the_remedy(b) for b in blocked
+        )
         return {
             'error': error,
             'error_type': 'CascadeCitationGateRejected',
             'memory_id': memory_id,
             'cascade_size': cascade_size,
             'blocked': blocked,
-            'hint': _CASCADE_GATE_HINT,
+            'escape_offered': escape_offered,
+            'hint': _CASCADE_GATE_HINT if escape_offered else _CASCADE_GATE_NO_ESCAPE_HINT,
             **extra,
         }
 
@@ -3120,9 +3255,14 @@ def create_mcp_server(
         return None, ({'cascade_citation_repoint': per_id} if per_id else None)
 
     async def _scan_task_citations(
-        project_root: str, memory_id: str
-    ) -> list[dict[str, Any]]:
-        """Return one record per task whose metadata LIVE-cites *memory_id*.
+        project_root: str, memory_ids: Sequence[str]
+    ) -> _CitationSnapshot:
+        """ONE task-tree read, bucketing each task that LIVE-cites each id.
+
+        Every requested id is a key of the snapshot, citers or not. A failed
+        read is caught HERE and carried as ``scan_error`` (logged once at
+        WARNING), so the gate stays the one place a ``CitationScanFailed``
+        refusal is built; a ``BaseException`` such as cancellation propagates.
 
         A read-only pre-pass over the same snapshot semantics
         ``repoint_task_citations`` uses, so the gate can decide whether a
@@ -3151,38 +3291,54 @@ def create_mcp_server(
         the gate. The cost is made OBSERVABLE instead: each scan reports its
         task count and duration at DEBUG, so a project large enough for this to
         matter surfaces as a measurement rather than as a hunch.
+
+        A multi-id snapshot is shared only by the cascade pre-flight's
+        ``scan_only`` gate calls, which mutate nothing; the gate refuses one
+        anywhere else, so the read before a repoint or delete stays live.
         """
+        ids = tuple(dict.fromkeys(memory_ids))
         started = time.perf_counter()
-        tasks_data = await task_interceptor.get_tasks(project_root)  # type: ignore[union-attr]
+        try:
+            tasks_data = await task_interceptor.get_tasks(project_root)  # type: ignore[union-attr]
+        except Exception as exc:
+            logger.warning(
+                'citation gate: task scan failed for %s; failing closed',
+                ', '.join(ids),
+                exc_info=True,
+            )
+            return _CitationSnapshot(citers_by_id={mid: () for mid in ids}, scan_error=exc)
         tasks = (tasks_data or {}).get('tasks') or []
-        found: list[dict[str, Any]] = []
         if not isinstance(tasks, list):
-            return found
+            tasks = []
+        found: dict[str, list[dict[str, Any]]] = {mid: [] for mid in ids}
         for task in tasks:
             if not isinstance(task, dict):
                 continue
-            paths = find_live_citation_occurrences(task.get('metadata'), memory_id)
-            if not paths:
-                continue
             status = task.get('status')
-            found.append({
-                'task_id': str(task.get('id')),
-                'status': status,
-                'paths': paths,
-                'terminal': status in INACTIVE_TASK_STATUSES,
-            })
+            for mid in ids:
+                paths = find_live_citation_occurrences(task.get('metadata'), mid)
+                if paths:
+                    found[mid].append({
+                        'task_id': str(task.get('id')),
+                        'status': status,
+                        'paths': paths,
+                        'terminal': status in INACTIVE_TASK_STATUSES,
+                    })
         # DEBUG, not INFO: this now runs on EVERY mem0 delete, so it is the
         # common path and must not be chatty by default. It is the only place
         # the broadened gate's per-delete cost is measurable.
         logger.debug(
-            'citation gate: scanned %d task(s) for citations of %s in %.1f ms '
-            '(%d citer(s) found)',
+            'citation gate: scanned %d task(s) for citations of %d id(s) (%s) in '
+            '%.1f ms (%d citer(s) found)',
             len(tasks),
-            memory_id,
+            len(ids),
+            ', '.join(ids),
             (time.perf_counter() - started) * 1000,
-            len(found),
+            sum(len(citers) for citers in found.values()),
         )
-        return found
+        return _CitationSnapshot(
+            citers_by_id={mid: tuple(citers) for mid, citers in found.items()},
+        )
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -3220,7 +3376,8 @@ def create_mcp_server(
         fragment removed and any parameter the leak swallowed restored — resubmit
         it verbatim rather than rewording around it. Or set
         metadata={'allow_mcp_markup': True} if you are quoting the markup
-        deliberately. The check runs at the dispatch BOUNDARY, before this tool
+        deliberately; a CLEANUP of a leaked record is not that case — describe
+        the fragment in words instead and do not set the override. The check runs at the dispatch BOUNDARY, before this tool
         body is entered, so it covers every tool and every string parameter;
         :mod:`fused_memory.server.markup_guard` holds it and the rationale, the
         literals themselves are enumerated once, in :mod:`shared.toolcall_markup`,
@@ -3635,9 +3792,11 @@ def create_mcp_server(
         a permanent corpus specimen. A mcp_markup_detected rejection carries
         ``repaired_call``: the COMPLETE argument map with the fragment removed and
         any parameter the leak swallowed restored — resubmit it verbatim rather
-        than rewording around it. If you are quoting such markup DELIBERATELY
-        (documenting the leak itself), set metadata={'allow_mcp_markup': True}.
-        The check runs at the dispatch BOUNDARY, before this tool body is entered,
+        than rewording around it. If you are quoting such markup DELIBERATELY,
+        set metadata={'allow_mcp_markup': True}. A CLEANUP of a leaked record
+        (amending or redacting it) is not that case: describe the removed
+        fragment in words (tag kinds and parameter names) and do not set the
+        override. The check runs at the dispatch BOUNDARY, before this tool body is entered,
         so it covers every tool and every string parameter;
         :mod:`fused_memory.server.markup_guard` holds the boundary guard
         pattern list and the rationale; the literals themselves are enumerated
@@ -4623,6 +4782,20 @@ def create_mcp_server(
             (still PENDING), not this transform's.  No live-corpus recall
             improvement is claimed.  Task 3659 (briefing assembler) is a FUTURE
             consumer, explicitly not a live one.
+
+            LIVE TASK FACTS (plans/live-task-facts-at-recall-prd.md C3).  Every
+            successful reply carries a top-level 'task_facts' field: {'read_at',
+            'tasks': [{'ref' ('project:id'), 'binding' (structural|mentioned),
+            'result_ids', 'lookup' (found|no_such_task|could_not_check), plus
+            'status'/'title'/'waits_on'/'finished' when found and 'reason' when
+            could_not_check}], 'ambiguous', 'omitted_tasks',
+            'results_not_scanned'} for the tasks the search's own hits are
+            about or mention.  Text the grouping adds is not scanned: a parent
+            shown in a child-only match's slot, and amendments that were not
+            themselves hits.  It is {'unavailable': reason} when no task store
+            is configured or the join failed.  Status words inside the memory text
+            are history; 'task_facts' is the live task store.  Nothing is added
+            inside a result.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -4692,6 +4865,9 @@ def create_mcp_server(
                 )
                 grouped_results = [r.model_dump() for r in results]
             response: dict[str, Any] = {'results': grouped_results}
+            response['task_facts'] = await task_facts_field(
+                results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+            )
             # Fault-only loudness: surface degraded/failed_stores only when the
             # search was degraded (a selected store timed out or raised).  Uses
             # getattr so a plain list return (back-compat callers) is harmless.
@@ -4910,7 +5086,7 @@ def create_mcp_server(
         needles: list[str] | None = None,
         filters: dict | None = None,
         exhaustive: bool = False,
-        limit: int | None = None,
+        limit: int | None = 1000,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Scan memory TEXT for literal substrings (deterministic substring match, not semantic).
@@ -4924,24 +5100,31 @@ def create_mcp_server(
         records returned ZERO, and the corpus was structurally unsweepable until this
         tool existed (task 3083).
 
-        Every record returned by the store-side prefilter is RE-VERIFIED in Python
-        with the shared detector (``fused_memory.utils.toolcall_xml_leak``), which is
-        the authoritative verdict — the prefilter is a speed optimisation only.
+        Every walked record is judged in Python, and that is the authoritative
+        verdict: a literal, case-sensitive substring match of your *needles* when
+        given, else the shared tool-call-leak detector
+        (``fused_memory.utils.toolcall_xml_leak``). The store-side prefilter is a
+        speed optimisation only, and it reads only the ``data`` text key. With
+        custom *needles*, a prefiltered scan is complete only while ``data``
+        carries no text index (an index makes the prefilter match whole tokens and
+        skip mid-word needles); ``exhaustive=True`` does not depend on it.
 
         **Mem0/Qdrant-only scope:** This tool scans only memories stored in the
         Mem0/Qdrant backend (categories: observations_and_summaries,
         preferences_and_norms, procedural_knowledge). It does NOT scan Graphiti
         episodes or edges; a leaked episode must be found and remediated separately.
 
-        **No silent caps:** the walk paginates to the end of the collection. When an
-        explicit *limit* stops it early, the response self-discloses this via
-        ``truncated`` (bool) alongside ``scanned`` (the number of records actually
-        examined, and the correct denominator for an incidence rate).
+        **No silent caps:** the walk stops after *limit* records (default 1000,
+        matching ``get_memories_by_metadata``); pass ``limit=null`` to walk to the end
+        of the collection. When the limit stops it early, the response self-discloses
+        this via ``truncated`` (bool) alongside ``scanned`` (the number of records
+        actually examined, and the correct denominator for an incidence rate).
 
-        Example call:
+        Example call (a whole-collection incidence walk):
             scan_memory_content(
                 project_id="dark_factory",
                 exhaustive=True,
+                limit=None,
             )
 
         This tool is intentionally read-only and is NOT included in any DISALLOW_*
@@ -4950,21 +5133,31 @@ def create_mcp_server(
 
         Args:
             project_id: Project scope (required)
-            needles: Literal substrings for the store-side prefilter. Omit (None) to
-                use the shared tool-call-leak sentinels. Ignored when *exhaustive*.
+            needles: Literal substrings to find; a record matches when its text
+                contains one. They also drive the prefilter, which *exhaustive*
+                skips. Omit (None) to scan for the shared tool-call-leak sentinels.
+                An empty-string needle is rejected, since every record contains it.
             filters: Optional exact metadata key-value pairs narrowing the scan
                 (e.g. {'category': 'procedural_knowledge'}). Applies in both modes.
             exhaustive: Skip the prefilter and walk every record. Slower, but the
-                answer then depends on nothing but the Python detector — use this
-                when establishing a true incidence rate.
-            limit: Maximum records to WALK (default: no limit).
+                answer then depends on nothing but the Python verdict, and it also
+                sees text under the ``memory``/``content`` fallback keys — use this
+                when establishing a true incidence rate or a complete literal hunt.
+            limit: Maximum records to WALK (default 1000). ``null`` walks to the end;
+                an early stop is disclosed by ``truncated``.
 
         Returns:
             {'matches': [{'id', 'created_at', 'matched_fragments', 'excerpt',
             'metadata'}, ...], 'scanned': int, 'truncated': bool, 'exhaustive': ...,
             'limit': ..., 'project_id': ...} on success, or {'error': ...,
             'error_type': ...} on failure. An empty ``matches`` list is a SUCCESSFUL
-            scan of a clean corpus, not an error.
+            scan of a clean corpus, not an error. A match's ``excerpt`` is a
+            fixed-width window of its text
+            (``fused_memory/backends/mem0_client.py::_EXCERPT_LEN`` characters)
+            centred where the earliest matched fragment begins, with ``…`` marking
+            each elided side. Its ``metadata``
+            omits the text keys (``data``/``memory``/``content``);
+            ``get_memory_by_id`` returns the full body.
         """
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
@@ -4979,7 +5172,10 @@ def create_mcp_server(
             limit=limit,
         )
         return {
-            'matches': result.get('matches', []),
+            'matches': [
+                {**match, 'metadata': payload_without_text(match.get('metadata') or {})}
+                for match in result.get('matches', [])
+            ],
             'scanned': result.get('scanned', 0),
             'truncated': result.get('truncated', False),
             'exhaustive': exhaustive,
@@ -5116,9 +5312,11 @@ def create_mcp_server(
         its original shape. Absence is NOT proof of the converse: a miss with
         no ``tombstone`` key is not evidence that the record was not
         deliberately deleted, for two independent reasons. (1) Several Mem0
-        delete paths write no tombstone at all;
+        delete paths write no tombstone at all. The maintained enumeration
+        of them is the module docstring of
+        ``reconciliation/mem0_tombstone.py``, and
         ``reconciliation/recon_self_model.py::render_cycle_summary_section``
-        is the maintained enumeration of them. (2) Even a written tombstone
+        restates it for agents. (2) Even a written tombstone
         expires after ``mem0_tombstone.MEM0_TOMBSTONE_TTL_DAYS``. The
         lookup is guarded and never runs on the hit branch, so it can only add
         information to an already-correct answer — a tombstone failure can
@@ -5150,8 +5348,8 @@ def create_mcp_server(
             ``{'found': True, 'memory_id', 'project_id', 'content', 'metadata'}``
             on a hit (``metadata`` is the full raw Qdrant payload); ``{'found':
             False, 'memory_id', 'project_id'}`` on a genuine miss — plus
-            ``'tombstone': {'deleter', 'deleting_run_id', 'deleted_at',
-            'absorbed_by', victim
+            ``'tombstone': {'deleter', 'deleting_run_id', 'deleting_agent_id',
+            'deleted_at', 'absorbed_by', victim
             'kind'/'record_type'/'source'/'recon_pool'/'run_id'/'created_at',
             'tombstone_created_at', 'tombstone_expires_at'}`` when the record
             was deliberately reaped; or ``{'error', 'error_type'}`` on a
@@ -5159,7 +5357,12 @@ def create_mcp_server(
             canonical id that folded this record in — the REVERSE pointer,
             and the field that answers "where did its content go?" from the
             dead id alone. It is ``None`` for a GC/trim sweep, which absorbs
-            nothing into anything.
+            nothing into anything. ``deleting_agent_id`` (task 4861) is the
+            agent that issued the delete, ``None`` for a Python sweep. For
+            the ``mcp_delete_memory`` deleter, ``deleting_run_id`` is the
+            delete's causation id. That is the recon run when the caller
+            passed ``metadata._causation_id``, and otherwise a per-call id
+            that joins only to that delete's write-journal row.
 
             A hit additionally carries an optional ``grouped`` key (task 3129)
             when the record participates in a parent/child group: a CANONICAL
@@ -5322,6 +5525,9 @@ def create_mcp_server(
                 of relevance-ranked edges being dropped)
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
+
+        The reply also carries search's top-level 'task_facts' field (see search)
+        for the tasks the nodes and their edges are about or mention.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -5351,7 +5557,9 @@ def create_mcp_server(
                     'edges': len(result.get('edges', [])),
                 },
             )
-            return result
+            return {**result, 'task_facts': await entity_task_facts(
+                result, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+            )}
         except Exception as e:
             await _log_read(
                 operation='get_entity',
@@ -5390,6 +5598,9 @@ def create_mcp_server(
         gone by read time); any other prefix returns get_memory_by_id's miss
         report, ambiguity refusal or ``resolver_unavailable`` shape instead of
         a NodeNotFoundError.
+
+        A found node's reply also carries search's top-level 'task_facts' field
+        (see search) for the task the node is about or mentions.
 
         Args:
             entity_uuid: UUID of the Entity node to look up, or a prefix of one
@@ -5439,9 +5650,12 @@ def create_mcp_server(
                     'has_summary': bool(result.get('summary')),
                 },
             )
+            task_facts = await node_task_facts(
+                result, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+            )
             if resolved_from_prefix is not None:
-                return {**result, 'resolved_from_prefix': resolved_from_prefix}
-            return result
+                return {**result, 'resolved_from_prefix': resolved_from_prefix, 'task_facts': task_facts}
+            return {**result, 'task_facts': task_facts}
         except NodeNotFoundError as e:
             # Expected diagnostic outcome, not a backend failure — this tool
             # exists specifically to confirm whether a node exists. Log it
@@ -5487,6 +5701,9 @@ def create_mcp_server(
         timestamp, source type, and content. Useful for reviewing interaction history,
         tracing provenance of extracted facts, or auditing what was ingested.
 
+        The reply also carries search's top-level 'task_facts' field (see search)
+        for the tasks the episodes mention.
+
         Args:
             project_id: Project scope (required)
             last_n: Number of most recent episodes to return (default: 10)
@@ -5516,7 +5733,9 @@ def create_mcp_server(
                 params={'last_n': last_n},
                 result_summary={'count': len(episodes)},
             )
-            return {'episodes': episodes}
+            return {'episodes': episodes, 'task_facts': await episode_task_facts(
+                episodes, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+            )}
         except Exception as e:
             await _log_read(
                 operation='get_episodes',
@@ -5561,7 +5780,9 @@ def create_mcp_server(
 
         Accepts either *memory_id* (canonical) or *id* (alias matching the key
         search results and this tool's own response return). Exactly one must
-        be provided; supplying both with conflicting values is an error.
+        be provided; supplying both with conflicting values is an error. A
+        well-formed id that resolves to nothing returns ``MemoryNotFound`` and
+        deletes nothing.
 
         **Every ``store='mem0'`` delete** passes through the citation-repoint
         gate, whoever issues it (task 3624): task metadata still citing the
@@ -5615,7 +5836,8 @@ def create_mcp_server(
                 Forwarding citations to a record the same call destroys
                 reports success while every citation still addresses a
                 destroyed entry. Copy the value from the search/consolidation
-                result rather than reconstructing it.
+                result rather than reconstructing it. Once it resolves after
+                the delete, it becomes the tombstone's ``absorbed_by``.
             cascade: Delete this record's CHILDREN too (default False).
                 ``store='mem0'`` only — ``metadata.parent_id`` is a Mem0
                 payload key, so a graphiti edge has no children and the
@@ -5645,6 +5867,13 @@ def create_mcp_server(
         repoints anything, so a delete refused for having children has not
         rewritten any task's metadata either — nothing happened, in both
         senses.
+
+        A confirmed ``store='mem0'`` delete leaves a deletion tombstone for
+        every record it destroyed, cascaded children included, readable from
+        ``get_memory_by_id`` on the dead id; the result reports
+        ``tombstones_written`` and ``tombstones_expected``. A cascade that
+        fails partway is not confirmed, so the children it had already
+        destroyed get no tombstone.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -5765,9 +5994,11 @@ def create_mcp_server(
             # destroy them in, so the set that is gated and the sequence that
             # runs are read the same way. A set that cannot be fully
             # enumerated refuses here and never reaches the pre-flight.
-            rejection, cascade_ids = await _cascade_enumerate(
-                resolved_id, project_id
-            )
+            rejection = await _missing_target_refusal(resolved_id, store, project_id)
+            if rejection is None:
+                rejection, cascade_ids = await _cascade_enumerate(
+                    resolved_id, project_id
+                )
             if rejection is None:
                 rejection = _cascade_replacement_outside_set(
                     cascade_ids, resolved_id, replacement_memory_id,
@@ -5803,20 +6034,37 @@ def create_mcp_server(
             #
             # Charged only where the gate has something to lose: the mutating
             # arm needs a replacement_memory_id, and the override arm logs a
-            # WARNING naming citations it claims to have dangled on a delete
-            # that then never happened. A plain uncited delete — the common
-            # path, and every one of the six in-repo recon callers — pays
-            # nothing extra.
-            if _citation_gate_applies(store, project_id) and (
+            # WARNING naming citations it claims to have dangled. Either would
+            # misfire on a delete the service then refuses, for children or
+            # for a missing target, so both refusals are asked first, in the
+            # service's own order. A plain uncited delete — the common path,
+            # and every one of the six in-repo recon callers — pays nothing
+            # extra.
+            gate_can_mutate = _citation_gate_applies(store, project_id) and (
                 replacement_memory_id is not None or allow_dangling_citations
-            ):
-                await memory_service.refuse_if_children(
-                    resolved_id, project_id=project_id
-                )
-            rejection, repoint_stats = await _citation_repoint_gate(
-                resolved_id, store, project_id, agent_id, replacement_memory_id,
-                allow_dangling_citations=allow_dangling_citations,
             )
+            if gate_can_mutate:
+                rejection = await _missing_target_refusal(
+                    resolved_id, store, project_id
+                )
+                if rejection is None:
+                    await memory_service.refuse_if_children(
+                        resolved_id, project_id=project_id
+                    )
+            if rejection is None:
+                rejection, repoint_stats = await _citation_repoint_gate(
+                    resolved_id, store, project_id, agent_id, replacement_memory_id,
+                    allow_dangling_citations=allow_dangling_citations,
+                )
+                # A plain delete the gate refused advertises the escapes, and
+                # for a target that does not exist every one of them retries
+                # into MemoryNotFound. So that refusal is given first; the
+                # probe runs on this refusal path only.
+                if rejection is not None and not gate_can_mutate:
+                    rejection = (
+                        await _missing_target_refusal(resolved_id, store, project_id)
+                        or rejection
+                    )
         if rejection:
             # The `is True` strictness above is right, but dropping a
             # non-conforming value in SILENCE is not: the caller would get back
@@ -5824,16 +6072,29 @@ def create_mcp_server(
             # just passed, and would retry into the same wall. Name the value
             # that was ignored instead (loud-over-silent-degradation). A literal
             # False is a deliberate "no", not a malformed yes, so it is honoured
-            # without comment — this fires only for a non-boolean value.
+            # without comment — this fires only for a non-boolean value. The
+            # resend is advertised only where the override is the remedy.
             if override_supplied and not isinstance(raw_override, bool):
+                is_remedy = _dangling_override_is_the_remedy(rejection)
+                note = (
+                    _IGNORED_DANGLING_OVERRIDE_HINT
+                    if is_remedy
+                    else _IGNORED_DANGLING_OVERRIDE_NOT_A_REMEDY_HINT
+                )
                 rejection = {
                     **rejection,
-                    'ignored_override': {'allow_dangling_citations': raw_override},
-                    'hint': ' '.join(
-                        p for p in (rejection.get('hint'), _IGNORED_DANGLING_OVERRIDE_HINT) if p
-                    ),
+                    'ignored_override': {
+                        'allow_dangling_citations': raw_override,
+                        'is_remedy': is_remedy,
+                    },
+                    'hint': ' '.join(p for p in (rejection.get('hint'), note) if p),
                 }
             return rejection
+        victim = (
+            await read_delete_victim(memory_service, project_id, resolved_id)
+            if store == 'mem0'
+            else None
+        )
         result = await memory_service.delete_memory(
             memory_id=resolved_id,
             store=store,
@@ -5846,6 +6107,15 @@ def create_mcp_server(
         )
         if repoint_stats and isinstance(result, dict):
             result = {**result, **repoint_stats}
+        if victim is not None and isinstance(result, dict):
+            result = {
+                **result,
+                **await tombstone_confirmed_delete(
+                    memory_service, project_id, victim, result,
+                    agent_id=agent_id, causation_id=causation_id,
+                    replacement_memory_id=replacement_memory_id,
+                ),
+            }
         return result
 
     @mcp.tool()
@@ -5918,6 +6188,14 @@ def create_mcp_server(
             metadata_mode: "merge" (default) or "replace". Replace swaps the
                 custom-provenance subset only — mem0-owned keys survive.
             reason: Why the record is being amended. Required with `content`.
+                The boundary markup guard scans this argument too: when the
+                amendment removes a leaked tool-call fragment, describe it by
+                structure (e.g. 'removed a leaked serialized tool-call fragment
+                (closing content tag + category parameter)'), never by its
+                literal tags, or the whole call is refused and nothing is
+                written. The neutral house wording is
+                ``fused_memory/reconciliation/prompts/__init__.py::LEAKED_FRAGMENT_CLEANUP_REASON``.
+                Do not reach for metadata={'allow_mcp_markup': True} to quote it.
             agent_id: Which agent is updating (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
@@ -6447,43 +6725,16 @@ def create_mcp_server(
             # the consolidation itself. Unguarded, the propagated TimeoutError
             # would escape to `@mcp_tool_errors` and flatten the whole
             # envelope — losing every other id's disposition too.
-            try:
-                victim_record = await memory_service.get_memory_by_id(
-                    project_id=project_id, memory_id=supersede_id
-                )
-            except Exception:
-                logger.warning(
-                    'consolidate_memories: could not read %s before deleting it; '
-                    'its tombstone will carry the id alone, without metadata or '
-                    'created_at',
-                    supersede_id,
-                    exc_info=True,
-                    extra={'project_id': project_id, 'run_id': run_id},
-                )
-                victim_record = None
-            # `created_at` comes out of the PAYLOAD, not off the top level, and
-            # the two are not interchangeable: `get_memory_by_id` returns
-            # {'id', 'content', 'metadata'} where metadata is the FULL
-            # unprocessed Qdrant payload, whereas `get_memories_by_metadata`
-            # returns a flat `created_at` because `scroll_by_metadata` LIFTS
-            # the field and `get_point_by_id` does not. Reading a top-level key
-            # here records None and silently drops one of the tombstone's three
-            # fields — in the very change whose purpose is making a dead id
-            # answerable. Do NOT "simplify" this back to a top-level `.get()`,
-            # and do NOT widen `get_memory_by_id` to lift the field: its return
-            # contract is documented verbatim and depended on elsewhere, so
-            # fixing one caller there would put the change in the wrong layer.
-            # The two recon sweeps are unaffected — they source victims from
-            # the scroll, which lifts it.
-            victim_payload = (victim_record or {}).get('metadata')
+            victim_record = await read_record_before_delete(
+                memory_service, project_id, supersede_id,
+                deleting_tool='consolidate_memories',
+            )
+            # Where `created_at` lives in this record is the helper's to know:
+            # see `reconciliation/mem0_tombstone.py::victim_from_record`.
             victim_content = (victim_record or {}).get('content')
             if isinstance(victim_content, str) and victim_content:
                 superseded_texts.append(victim_content)
-            victims_by_id[supersede_id] = {
-                'id': supersede_id,
-                'metadata': victim_payload,
-                'created_at': (victim_payload or {}).get('created_at'),
-            }
+            victims_by_id[supersede_id] = victim_from_record(supersede_id, victim_record)
 
             # (5c) RE-HOME THIS SUPERSEDE'S CHILDREN, THEN delete it. The
             # order is not a preference: a child re-pointed AFTER its parent
@@ -6811,6 +7062,7 @@ def create_mcp_server(
                     # that WROTE it. Required at validation time precisely so
                     # this call can never be made without it.
                     deleting_run_id=deleting_run_id,
+                    deleting_agent_id=agent_id,
                     # The REVERSE pointer (task 3133): the survivor id that
                     # absorbed them, which is what makes "where did its
                     # content go?" answerable from the DEAD id alone.
@@ -7837,6 +8089,16 @@ def create_mcp_server(
         When the server runs the startup embedder probe, the top-level
         ``embedder`` block reports the probed endpoint, and ``config_overlay``
         the active config overlay's provenance.
+
+        The top-level ``plan_route`` field is the ChatGPT-plan route's cap
+        latch (task 9944): ``state`` (``ok``, ``capped`` or ``unconfigured``),
+        ``proxy_host``, ``capped_since``, ``resets_at``, ``next_probe_at``,
+        ``parked_items`` (globally parked writes, null when the queue cannot
+        be counted),
+        ``judge_fail_opens_since_latch`` and ``escalation_id``. ``capped``
+        means plan-routed work is parked behind the ``plan_route_capped`` L2
+        that ``escalation_id`` names, re-probing at ``next_probe_at``. A capped
+        plan never falls back onto OPENAI_API_KEY.
 
         Args:
             project_id: Get stats for a specific project (optional)
@@ -9585,6 +9847,23 @@ def create_mcp_server(
             return _exec_err
         metadata = inject_execution_class(metadata)
 
+        # Preserved-specimen reset refusal (task 5456); rationale in its module
+        # docstring. Reads DECLARED metadata, before inject_operational_routing,
+        # and runs ahead of the recurring-gate dedupe so a reset request for a
+        # preserved specimen is refused outright, never steered into amending a
+        # carrier. Covers the curator and planning_mode paths alike. Exempt
+        # callers pay one startswith.
+        _specimen_err = await preserved_specimen_gate_error(
+            metadata,
+            agent_id,
+            project_root,
+            title=title,
+            description=description,
+            memory_service=memory_service,
+        )
+        if _specimen_err is not None:
+            return _specimen_err
+
         # Recurring-human-gate dedupe guard (task 3588) — refuse to mint a
         # SECOND open human gate for a subject that already has one.
         #
@@ -9945,6 +10224,14 @@ def create_mcp_server(
         ``files_to_modify``, ``priority``, ``updated_at``, ``score`` (cosine
         similarity, higher = more similar), and ``status``.
 
+        When the task corpus cannot be searched (an embedder or Qdrant
+        outage), the reply is ``{'results': [], 'degraded': true, 'error':
+        ..., 'error_type': ..., 'billing_exhausted': <a
+        provider_billing.BillingSource value, e.g. 'api_key_credits', or
+        null>}``. That reply means the lookup FAILED, not "nothing similar
+        filed": your duplicate check did not run. What a findings
+        instrument does next is in docs/quality-findings-contract.md §8.
+
         Args:
             project_root: Absolute path to project root.
             query: Free-text query (e.g. a paraphrase of the task you're about to file).
@@ -9981,6 +10268,7 @@ def create_mcp_server(
         offset: int = 0,
         tag: str | None = None,
         include_value: Any = False,
+        include_rows: Any = False,
     ) -> dict[str, Any]:
         """Exact lookup of the tasks whose top-level ``metadata[key]`` matches ``value``.
 
@@ -10000,13 +10288,19 @@ def create_mcp_server(
             offset: Zero-based index into the matches, ordered by task id.
             tag: Tag context (optional).
             include_value: True adds ``matched_value``, the whole ``metadata[key]``.
+            include_rows: True adds ``metadata`` (the whole top-level object) and
+                ``dependencies`` (ids ascending, ``[]`` when none); ``description``
+                is never returned.
 
         Returns ``results`` (``task_id``, ``title``, ``status``, ``priority``,
         ``updated_at``), ``tasks_with_key`` (how many tasks in the searched
         statuses carry ``key``), ``pagination`` (page on ``has_more`` with
         ``offset += returned``), ``malformed_metadata_ids`` when some task's
-        metadata is not a JSON object, and the echoed arguments. An ``error``
-        payload means the lookup failed; it never means "no match".
+        metadata is not a JSON object, and the echoed arguments, ``include_rows``
+        among them. With either opt-in a page fits ``RESULT_BYTE_BUDGET``; a lone
+        over-budget row carries ``truncated_value`` / ``truncated_row`` with its
+        payload elided, so read it with ``get_task``. An ``error`` payload means
+        the lookup failed; it never means "no match".
         """
         paging_error = _validate_paging(limit, offset, size_arg='limit')
         if paging_error is not None:
@@ -10017,7 +10311,8 @@ def create_mcp_server(
         page_size = min(limit, METADATA_LOOKUP_LIMIT_CAP)
         try:
             validate_metadata_query(
-                key=key, value=value, statuses=statuses, include_value=include_value,
+                key=key, value=value, statuses=statuses,
+                include_value=include_value, include_rows=include_rows,
             )
         except InvalidMetadataLookupError as e:
             return {'error': str(e), 'error_type': 'ValidationError'}
@@ -10027,9 +10322,12 @@ def create_mcp_server(
         found = await task_interceptor.find_tasks_by_metadata(
             normalized, key, value,
             statuses=statuses, limit=page_size, offset=offset, tag=tag,
-            include_value=include_value,
+            include_value=include_value, include_rows=include_rows,
         )
-        results = _fit_rows_to_budget(found['results']) if include_value else found['results']
+        results = (
+            _fit_rows_to_budget(found['results'])
+            if include_value or include_rows else found['results']
+        )
         pid = resolve_project_id(normalized)
         response: dict[str, Any] = {
             'project_id': pid,
@@ -10037,6 +10335,7 @@ def create_mcp_server(
             'key': key,
             'value': value,
             'statuses': statuses,
+            'include_rows': include_rows,
             'results': results,
             'tasks_with_key': found['tasks_with_key'],
             'pagination': _pagination_meta(
@@ -10614,8 +10913,13 @@ def create_mcp_server(
                   send back the ``done_provenance`` you just read, unchanged —
                   adding, changing or dropping it is rejected with
                   ``error == 'done_provenance_via_update_task'``. The same
-                  holds for ``defects`` and ``defect_test_retirements``,
-                  refused with ``error == 'defect_records_via_update_task'``:
+                  holds for ``declared_scope`` (refused with
+                  ``error == 'declared_scope_write_authority'``) and
+                  ``deferral`` (``error == 'deferral_write_authority'``): send
+                  each back exactly as read; every mode accepts an unchanged
+                  echo of either. It holds too for ``defects`` and
+                  ``defect_test_retirements``, refused with
+                  ``error == 'defect_records_via_update_task'``:
                   after creation only ``declare_defect`` and
                   ``record_defect_outcome`` write them, and every other mode
                   refuses either key outright, echo included.
@@ -11292,9 +11596,10 @@ def create_mcp_server(
         Returns:
             ``{'pin_queue': [{'task_id': ..., 'boost_tier': ..., 'pinned': ...,
             'pin_order': ..., 'reserve_now': ..., 'ttl_until': ...,
-            'source': ...}, ...]}`` where ``source`` is ``'operator'`` or
+            'source': ...}, ...]}`` where ``source`` is ``'operator'``,
             ``'starvation_watchdog'`` (a watchdog auto-pin, which carries a
-            ``ttl_until``).
+            ``ttl_until``) or ``'main_health_fix'`` (a main-health fix pin at
+            the head, armed with ``reserve_now``).
         """
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
@@ -11332,11 +11637,12 @@ def create_mcp_server(
     async def get_scheduler_state(
         project_root: str,
     ) -> dict[str, Any]:
-        """Return the latest in-memory scheduler state snapshot.
+        """Return the latest scheduler state snapshot, its pause verdict cross-checked.
 
         The snapshot is written atomically by the orchestrator after every
-        ``acquire_next`` tick.  This tool reads the JSON file from disk;
-        it never touches the live scheduler process.
+        ``acquire_next`` tick and at pause, resume, restore and shutdown.
+        This tool reads the JSON file and the runs.db ``scheduler_state``
+        pause row from disk; it never touches the live scheduler process.
 
         Read-only.  Does NOT emit an audit add_memory call.
 
@@ -11344,15 +11650,19 @@ def create_mcp_server(
             project_root: Absolute path to project root.
 
         Returns:
-            Every SchedulerStateSnapshot field. ``snapshot_at`` is
-            null when no orchestrator has written a snapshot yet.
+            Every SchedulerStateSnapshot field plus ``snapshot_age_s``,
+            ``pause_row`` and ``pause_disagreement``. ``is_paused``,
+            ``pause_reason`` and ``pause_class`` are the runs.db row's verdict
+            when that row is readable and disagrees with the snapshot (or the
+            snapshot is unreadable). ``snapshot_at`` is null when no
+            orchestrator has written a snapshot yet.
         """
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
-        snapshot = await asyncio.to_thread(read_scheduler_state, Path(project_root))
-        return snapshot.to_json()
+        served = await asyncio.to_thread(served_scheduler_state, Path(project_root))
+        return served.to_json()
 
     @mcp.tool()
     @mcp_tool_errors()

@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,6 +22,7 @@ from _lane_episode_fakes import (
     _run,
 )
 from escalation.queue import EscalationQueue
+from shared.project_layout import escalation_queue_dir
 
 from orchestrator.config import LaneCommand, OrchestratorConfig
 from orchestrator.offline_lane_confirm import (
@@ -44,19 +45,23 @@ from orchestrator.offline_lane_pass import (
     PassObserver,
     PassOutcomeHook,
     lane_pass_outcome_hooks,
+    never_stopping,
     run_pass,
 )
 from orchestrator.offline_lane_records import (
     LEGACY_INFRA_COMMAND,
     LEGACY_NUMERIC_COMMAND,
     Leg,
+    PassRecord,
     Phase,
+    ProbeKind,
+    ProbeResult,
     RunRecord,
     RunRecordStore,
 )
-from orchestrator.offline_lane_runs import ConfirmRunner
+from orchestrator.offline_lane_runs import ConfirmRunner, ProbeSeam, run_probe
 from orchestrator.verify_cache import keys, registry
-from orchestrator.verify_cache.audit_hook import VerifyCacheAuditHook
+from orchestrator.verify_cache.audit_hook import AUDIT_ESCALATION_SENTINEL, VerifyCacheAuditHook
 from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, AuditNode
 from orchestrator.verify_evidence import UnitTier
 
@@ -67,6 +72,18 @@ EFFECT = PassEffect(
     tests_counted=(A,), episodes_started=(A,), episodes_extended=(), episodes_ended=(),
     threshold_reached=(), stale_heads=(), no_decision=(), tasks_filed=(), escalations_raised=(),
 )
+SIGTERM_ENDED = Unconfirmable(UnconfirmableReason.CONFIRM_SIGNAL_ENDED, '-15')
+PROBED = LaneLeg.generic(LANE_COMMAND.model_copy(update={'outage_probe': 'python probe.py'}))
+SIGTERMED_PROBE = ProbeResult(ProbeKind.BROKEN, -15, None, '', 0.5)
+
+
+def _exited(record: RunRecord) -> RunRecord:
+    return record
+
+
+def _sigtermed(record: RunRecord) -> RunRecord:
+    """*record* as a sub-run SIGTERM ended, the way a unit stop kills the lane's child."""
+    return dataclasses.replace(record, ended_by='signal', returncode=-15)
 
 
 class RecordingEngine:
@@ -87,6 +104,7 @@ class FakeConfirm:
     store: RunRecordStore
     log: list[str]
     outcome: Confirmed | Unconfirmable = REPRODUCED
+    ended: Callable[[RunRecord], RunRecord] = _exited
     calls: list[tuple[ConfirmTarget, RunRecord | None]] = field(default_factory=list)
 
     async def __call__(
@@ -96,7 +114,7 @@ class FakeConfirm:
         self.calls.append((target, detect))
         lane_pass = self.store.current_pass(COMMAND)
         assert lane_pass is not None
-        self.store.write_run(lane_pass, _run('confirm', lane_pass.head, self.store.now(), failing=(A,)))
+        self.store.write_run(lane_pass, self.ended(_run('confirm', lane_pass.head, self.store.now(), failing=(A,))))
         return self.outcome
 
 
@@ -120,17 +138,30 @@ async def _raising_hook(
     raise RuntimeError('hook broke')
 
 
-def _detect(store: RunRecordStore, *, failing: tuple[str, ...] = ()) -> DetectSeam:
+def _detect(
+    store: RunRecordStore,
+    *,
+    failing: tuple[str, ...] = (),
+    ended: Callable[[RunRecord], RunRecord] = _exited,
+) -> DetectSeam:
     """A generic command's detect seam that leaves a real detect record, red when *failing* names tests."""
 
     async def detect() -> tuple[int, str]:
         lane_pass = store.current_pass(COMMAND)
         assert lane_pass is not None
-        record = _run('detect', lane_pass.head, store.now(), failing=failing)
+        record = ended(_run('detect', lane_pass.head, store.now(), failing=failing))
         store.write_run(lane_pass, record)
         return record.returncode, ''
 
     return detect
+
+
+def _probe(log: list[str], answer: ProbeResult) -> ProbeSeam:
+    async def probe(command: LaneCommand, worktree: Path) -> ProbeResult:
+        log.append('probe')
+        return answer
+
+    return probe
 
 
 def _injected(returncode: int) -> DetectSeam:
@@ -158,6 +189,8 @@ class Pass:
         confirm: ConfirmSeam | None = None,
         hooks: Sequence[PassOutcomeHook] = (),
         engine: PassObserver | None = None,
+        probe_runner: ProbeSeam = run_probe,
+        stopping: Callable[[], bool] = never_stopping,
     ) -> bool:
         return await run_pass(
             target,
@@ -168,17 +201,24 @@ class Pass:
             store=self.store,
             engine=engine or self.engine,
             hooks=hooks,
+            probe_runner=probe_runner,
+            stopping=stopping,
+            run_bound=lambda: 3600.0,
         )
 
     def observed(self) -> PassObservation:
         (observation,) = self.engine.observations
         return observation
 
-    def pass_blocks(self, command: str = COMMAND) -> tuple[object, object]:
+    def stored(self, command: str = COMMAND) -> PassRecord:
         lane_pass = self.store.current_pass(command)
         assert lane_pass is not None
         record = self.store.load_pass(command, lane_pass.pass_id)
         assert record is not None
+        return record
+
+    def pass_blocks(self, command: str = COMMAND) -> tuple[object, object]:
+        record = self.stored(command)
         return record.outcome, record.effect
 
 
@@ -296,6 +336,111 @@ async def test_a_generic_command_passes_at_its_own_priority_and_logs_its_sub_run
     assert line.startswith(f'offline-lane: {COMMAND} sub-run head={HEAD1[:12]} status=FAIL ended_by=exit duration=')
 
 
+@pytest.mark.asyncio
+async def test_a_detect_the_lanes_own_stop_killed_leaves_its_pass_with_no_effect(tmp_path, caplog):
+    lane = Pass(tmp_path)
+    confirm_seam = FakeConfirm(lane.store, lane.log)
+    hook = RecordingHook(lane.log)
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.offline_lane_pass'):
+        green = await lane.run(
+            _detect(lane.store, failing=(A,), ended=_sigtermed),
+            confirm=confirm_seam, hooks=(hook,), stopping=lambda: True,
+        )
+
+    killed = lane.store.last_record(COMMAND, Phase.DETECT)
+    assert killed is not None and (killed.ended_by, killed.returncode) == ('signal', -15)
+    assert green is False
+    assert lane.log == []
+    assert (confirm_seam.calls, hook.calls, lane.engine.observations) == ([], [], [])
+    assert (lane.stored().detect, lane.stored().confirm) == (killed, None)
+    assert lane.pass_blocks() == (None, None)
+    assert any('while the lane is stopping' in r.getMessage() for r in caplog.records), caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_confirm_the_lanes_own_stop_killed_leaves_its_pass_with_no_effect(tmp_path):
+    lane = Pass(tmp_path)
+    confirm_seam = FakeConfirm(lane.store, lane.log, outcome=SIGTERM_ENDED, ended=_sigtermed)
+    hook = RecordingHook(lane.log)
+
+    green = await lane.run(
+        _detect(lane.store, failing=(A,)), confirm=confirm_seam, hooks=(hook,), stopping=lambda: True,
+    )
+
+    killed = lane.store.last_record(COMMAND, Phase.CONFIRM)
+    assert killed is not None and killed.ended_by == 'signal'
+    assert green is False
+    assert len(confirm_seam.calls) == 1
+    assert lane.log == ['confirm']
+    assert (hook.calls, lane.engine.observations) == ([], [])
+    assert lane.stored().confirm == killed
+    assert lane.pass_blocks() == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_an_outage_probe_the_lanes_own_stop_killed_leaves_its_pass_with_no_effect(tmp_path, caplog):
+    lane = Pass(tmp_path)
+    confirm_seam = FakeConfirm(lane.store, lane.log)
+    hook = RecordingHook(lane.log)
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.offline_lane_pass'):
+        green = await lane.run(
+            _detect(lane.store, failing=(A,)), target=PROBED, confirm=confirm_seam, hooks=(hook,),
+            probe_runner=_probe(lane.log, SIGTERMED_PROBE), stopping=lambda: True,
+        )
+
+    detect = lane.stored().detect
+    assert green is False
+    assert lane.log == ['probe']
+    assert (confirm_seam.calls, hook.calls, lane.engine.observations) == ([], [], [])
+    assert detect is not None and detect.probe == SIGTERMED_PROBE
+    assert lane.stored().confirm is None
+    assert lane.pass_blocks() == (None, None)
+    assert any('its outage probe' in r.getMessage() for r in caplog.records), caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_signal_ended_outage_probe_outside_a_stop_is_still_broken(tmp_path):
+    lane = Pass(tmp_path)
+    hook = RecordingHook(lane.log)
+
+    await lane.run(
+        _detect(lane.store, failing=(A,)), target=PROBED, hooks=(hook,),
+        probe_runner=_probe(lane.log, SIGTERMED_PROBE), stopping=lambda: False,
+    )
+
+    assert lane.log == ['probe', 'confirm', 'hook', 'observe']
+    assert lane.observed().probe == SIGTERMED_PROBE
+    assert lane.pass_blocks() == (outcome_to_json(REPRODUCED), EFFECT.to_json())
+
+
+@pytest.mark.asyncio
+async def test_a_signal_ended_confirm_outside_a_stop_is_still_unconfirmable(tmp_path):
+    lane = Pass(tmp_path)
+    confirm_seam = FakeConfirm(lane.store, lane.log, outcome=SIGTERM_ENDED, ended=_sigtermed)
+    hook = RecordingHook(lane.log)
+
+    await lane.run(_detect(lane.store, failing=(A,)), confirm=confirm_seam, hooks=(hook,), stopping=lambda: False)
+
+    assert lane.log == ['confirm', 'hook', 'observe']
+    assert lane.observed().outcome == SIGTERM_ENDED
+    assert lane.pass_blocks() == (outcome_to_json(SIGTERM_ENDED), EFFECT.to_json())
+
+
+@pytest.mark.asyncio
+async def test_the_stop_alone_never_drops_an_exit_ended_pass(tmp_path):
+    lane = Pass(tmp_path)
+    hook = RecordingHook(lane.log)
+
+    green = await lane.run(_detect(lane.store, failing=(A,)), hooks=(hook,), stopping=lambda: True)
+
+    assert green is False
+    assert lane.log == ['confirm', 'hook', 'observe']
+    assert lane.observed().outcome == REPRODUCED
+    assert lane.pass_blocks() == (outcome_to_json(REPRODUCED), EFFECT.to_json())
+
+
 def test_production_registers_the_verify_cache_audit_hook(tmp_path):
     (hook,) = lane_pass_outcome_hooks(OrchestratorConfig(project_root=tmp_path), None)
 
@@ -309,6 +454,8 @@ AUDIT_LEG = LaneLeg.generic(LaneCommand(
 ))
 ALPHA_NODE = str(AuditNode('alpha', 'tests/test_a.py::t1'))
 ALPHA_KEY = keys.UnitKey.of('module:alpha:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:alpha', 'a' * 40)))
+BETA_NODE = str(AuditNode('beta', 'tests/test_b.py::t1'))
+BETA_KEY = keys.UnitKey.of('module:beta:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:beta', 'b' * 40)))
 
 
 def _audit_record(store: RunRecordStore, phase: str) -> RunRecord:
@@ -346,15 +493,18 @@ class _Tee:
         return await self.engine.observe(observation)
 
 
-def _seed_alpha_leak(project_root: Path) -> tuple[registry.Registry, registry.Entry]:
+def _seed_leaks(project_root: Path, *unit_keys: keys.UnitKey) -> tuple[registry.Registry, tuple[registry.Entry, ...]]:
+    """The project's registry with a green for each of *unit_keys*, every one consumed by HEAD1's landing."""
     store = registry.Registry(registry.registry_db_path(project_root))
-    entry = asyncio.run(store.record_green(ALPHA_KEY, evidence_event_id=7, run_id='r1', sha='abc'))
-    asyncio.run(store.consume(HEAD1, [entry]))
-    return store, entry
+    entries = tuple(
+        asyncio.run(store.record_green(key, evidence_event_id=7, run_id='r1', sha='abc')) for key in unit_keys
+    )
+    asyncio.run(store.consume(HEAD1, entries))
+    return store, entries
 
 
 def test_a_verify_cache_leak_note_reaches_the_task_the_lane_files(tmp_path):
-    store, entry = _seed_alpha_leak(tmp_path)
+    store, (entry,) = _seed_leaks(tmp_path, ALPHA_KEY)
     config = OrchestratorConfig(project_root=tmp_path)
     hooks = lane_pass_outcome_hooks(config, EscalationQueue(tmp_path / 'escalations'))
     lane = Pass(tmp_path)
@@ -381,6 +531,32 @@ def test_a_verify_cache_leak_note_reaches_the_task_the_lane_files(tmp_path):
     for named in ('module:alpha:test', ALPHA_KEY.key, f'entry {entry.entry_id}', HEAD1):
         assert named in filed['details'], filed['details']
     assert asyncio.run(store.policy_state()).streak == 1
+
+
+def test_without_a_wired_queue_the_audit_files_its_kill_switch_blocker_on_the_projects_queue(tmp_path):
+    _seed_leaks(tmp_path, ALPHA_KEY, BETA_KEY)
+    (hook,) = lane_pass_outcome_hooks(OrchestratorConfig(project_root=tmp_path), None)
+    assert isinstance(hook, VerifyCacheAuditHook)
+
+    asyncio.run(hook(AUDIT_COMMAND, HEAD1, Confirmed(ConfirmMode.INTERSECTED, (ALPHA_NODE, BETA_NODE), (), ()), ()))
+
+    (blocker,) = EscalationQueue(escalation_queue_dir(tmp_path)).get_by_task(
+        AUDIT_ESCALATION_SENTINEL, status='pending',
+    )
+    assert blocker.level == 2
+
+
+def test_a_wired_queue_is_the_one_the_audit_files_its_kill_switch_blocker_on(tmp_path):
+    _seed_leaks(tmp_path, ALPHA_KEY, BETA_KEY)
+    wired = EscalationQueue(tmp_path / 'other-escalations')
+    (hook,) = lane_pass_outcome_hooks(OrchestratorConfig(project_root=tmp_path), wired)
+    assert isinstance(hook, VerifyCacheAuditHook)
+
+    asyncio.run(hook(AUDIT_COMMAND, HEAD1, Confirmed(ConfirmMode.INTERSECTED, (ALPHA_NODE, BETA_NODE), (), ()), ()))
+
+    (blocker,) = wired.get_by_task(AUDIT_ESCALATION_SENTINEL, status='pending')
+    assert blocker.level == 2
+    assert EscalationQueue(escalation_queue_dir(tmp_path)).get_by_task(AUDIT_ESCALATION_SENTINEL) == []
 
 
 @pytest.mark.asyncio

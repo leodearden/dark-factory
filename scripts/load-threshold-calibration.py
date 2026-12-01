@@ -117,12 +117,19 @@ class ArmSpec(NamedTuple):
 _PRESSURE_LADDER = (10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0)
 _PRESSURE_UNIT = '% of wall time stalled (PSI avg10)'
 
+# A "full" line (every runnable task stalled at once) sits an order of
+# magnitude below "some", so the shared 10-80 ladder would evaluate no
+# candidate at or below the shipped io_full threshold
+# (orchestrator/src/orchestrator/config.py::PsiAdmissionConfig.io_full_avg10).
+_FULL_STALL_LADDER = (1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 15.0, 20.0)
+
 # This script's own fact about each gate arm: the thresholds to evaluate it at,
 # and the unit they are in. Its order is the report's arm order. The metric
 # recording the arm, and its readability metric, are sampler.metrics.ARM_METRICS's.
 _ARM_SCALES: dict[str, tuple[tuple[float, ...], str]] = {
     'mem_full_avg10': (_PRESSURE_LADDER, _PRESSURE_UNIT),
     'mem_some_avg10': (_PRESSURE_LADDER, _PRESSURE_UNIT),
+    'io_full_avg10': (_FULL_STALL_LADDER, _PRESSURE_UNIT),
     'io_some_avg10': (_PRESSURE_LADDER, _PRESSURE_UNIT),
     'cpu_some_avg10': (_PRESSURE_LADDER, _PRESSURE_UNIT),
     # A RATIO, not a percentage: procs_running / len(sched_getaffinity(0)).

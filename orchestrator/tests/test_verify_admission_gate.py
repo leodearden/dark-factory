@@ -12,23 +12,29 @@ import asyncio
 import dataclasses
 import itertools
 import logging
+import random
+import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 from shared.verify_admission import acquire_task_slot, is_gated_role
 
+from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
 from orchestrator.verify_admission_gate import (
     ROLE_CLASSES,
     AdmissionGrant,
     AdmissionOrder,
     AdmissionPlan,
     AdmissionPolicy,
+    AdmissionPriorityWiring,
     AdmissionRequest,
     PlanLatch,
+    PriorityReading,
     gate_for,
+    report_pick,
 )
 
 
@@ -117,8 +123,12 @@ class _Legs:
 
 def _policy(
     *, slots: int = 1, order: AdmissionOrder = 'arrival', promote_after_secs: float = 7200.0,
+    priority_age_secs: float | None = None,
 ) -> AdmissionPolicy:
-    return AdmissionPolicy(slots=slots, order=order, promote_after_secs=promote_after_secs)
+    return AdmissionPolicy(
+        slots=slots, order=order, promote_after_secs=promote_after_secs,
+        priority_age_secs=priority_age_secs,
+    )
 
 
 class TestRoleClasses:
@@ -162,6 +172,97 @@ class TestAdmissionPlan:
                 role='merge', plan_id='p', plan_arrival=0.0,
                 task_id=None, module=None, scope_kind=None,
             )
+
+    def test_every_request_carries_its_plan_wall_clock_stamp(self):
+        plan = AdmissionPlan.begin(role='task', task_id='7')
+
+        request = plan.request(module='m', scope_kind=None)
+
+        assert request.plan_arrived_at == plan.arrived_at
+        assert request.plan_arrival == plan.arrival
+
+    def test_a_plan_begun_without_wiring_carries_no_priority(self):
+        plan = AdmissionPlan.begin(role='task', task_id='7')
+
+        assert plan.priority_wiring is None
+        assert plan.arrival_priority is None
+        assert plan.request(module='m', scope_kind=None).priority_wiring is None
+
+
+class _Lookup:
+    """A dict-backed task priority lookup that records every task id it is asked about."""
+
+    def __init__(self, answers: dict[str, TaskPriority] | None = None) -> None:
+        self.answers = dict(answers or {})
+        self.asked: list[str] = []
+
+    def __call__(self, task_id: str, /) -> TaskPriority:
+        self.asked.append(task_id)
+        return self.answers.get(task_id, UNKNOWN_PRIORITY)
+
+
+def _raising_lookup(task_id: str, /) -> TaskPriority:
+    raise RuntimeError(f'the lookup is broken for {task_id}')
+
+
+class TestAdmissionPriorityWiring:
+    def test_the_wiring_is_a_frozen_value(self):
+        wiring = AdmissionPriorityWiring(lookup=_Lookup(), note_pick=[].append)
+
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, wiring, 'lookup', None)
+
+    def test_a_plan_keeps_its_wiring_on_itself_and_every_request(self):
+        wiring = AdmissionPriorityWiring(lookup=_Lookup(), note_pick=[].append)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
+
+        first = plan.request(module='a', scope_kind=None)
+        second = plan.request(module='b', scope_kind='file_scoped')
+
+        assert plan.priority_wiring is wiring
+        assert first.priority_wiring is wiring
+        assert second.priority_wiring is wiring
+
+    def test_the_wiring_is_not_part_of_a_request_value(self):
+        wiring = AdmissionPriorityWiring(lookup=_Lookup(), note_pick=[].append)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
+        request = plan.request(module='m', scope_kind=None)
+
+        assert request == dataclasses.replace(request, priority_wiring=None)
+        assert 'priority' not in repr(request)
+
+    def test_the_wiring_is_not_part_of_a_plan_value(self):
+        wiring = AdmissionPriorityWiring(lookup=_Lookup(), note_pick=[].append)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
+
+        assert plan == dataclasses.replace(plan, priority_wiring=None, arrival_priority=None)
+
+    def test_a_task_plan_reads_its_priority_once_at_begin(self):
+        high = TaskPriority(tier='high', pinned=False, base_tier='high')
+        lookup = _Lookup({'7': high})
+        wiring = AdmissionPriorityWiring(lookup=lookup, note_pick=[].append)
+
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
+        plan.request(module='a', scope_kind=None)
+        plan.request(module='b', scope_kind=None)
+
+        assert plan.arrival_priority == high
+        assert lookup.asked == ['7']
+
+    def test_a_raising_lookup_reads_as_unknown_at_begin(self):
+        wiring = AdmissionPriorityWiring(lookup=_raising_lookup, note_pick=[].append)
+
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
+
+        assert plan.arrival_priority == UNKNOWN_PRIORITY
+
+    def test_a_background_plan_reads_no_priority(self):
+        lookup = _Lookup()
+        wiring = AdmissionPriorityWiring(lookup=lookup, note_pick=[].append)
+
+        plan = AdmissionPlan.begin(role='background', task_id=None, priority_wiring=wiring)
+
+        assert plan.arrival_priority is None
+        assert lookup.asked == []
 
 
 class TestPlanLatch:
@@ -237,6 +338,31 @@ class TestAdmissionPolicy:
     def test_a_negative_promote_age_is_rejected(self):
         with pytest.raises(ValueError, match=r'promote_after_secs.*-1'):
             AdmissionPolicy(slots=1, order='arrival', promote_after_secs=-1.0)
+
+    def test_the_priority_order_is_accepted(self):
+        policy = AdmissionPolicy(slots=1, order='priority', promote_after_secs=1.0)
+
+        assert policy.order == 'priority'
+
+    def test_no_tier_promotion_is_the_default(self):
+        policy = AdmissionPolicy(slots=1, order='priority', promote_after_secs=1.0)
+
+        assert policy.priority_age_secs is None
+
+    def test_a_positive_priority_age_constructs(self):
+        policy = AdmissionPolicy(
+            slots=1, order='priority', promote_after_secs=1.0, priority_age_secs=14400.0,
+        )
+
+        assert policy.priority_age_secs == 14400.0
+
+    @pytest.mark.parametrize('priority_age_secs', [0.0, -1.0])
+    def test_a_non_positive_priority_age_is_rejected(self, priority_age_secs):
+        with pytest.raises(ValueError, match=rf'priority_age_secs.*{priority_age_secs!r}'):
+            AdmissionPolicy(
+                slots=1, order='priority', promote_after_secs=1.0,
+                priority_age_secs=priority_age_secs,
+            )
 
 
 class TestRegistry:
@@ -589,3 +715,346 @@ class TestCancellation:
 def _cancel(task: asyncio.Task) -> asyncio.Task:
     task.cancel()
     return task
+
+
+def _wired(lookup: Callable[[str], TaskPriority], picks: list[TaskPriority] | None = None) -> AdmissionPriorityWiring:
+    return AdmissionPriorityWiring(lookup=lookup, note_pick=(picks if picks is not None else []).append)
+
+
+def _backdated(plan: AdmissionPlan, secs: float) -> AdmissionPlan:
+    """*plan* as if it had begun *secs* ago: both of its public stamps move back together."""
+    return dataclasses.replace(
+        plan,
+        arrival=time.monotonic() - secs,
+        arrived_at=datetime.now(UTC) - timedelta(seconds=secs),
+    )
+
+
+def _plan(
+    task_id: str | None, wiring: AdmissionPriorityWiring | None, *,
+    role: str = 'task', waited_secs: float = 0.0,
+) -> AdmissionPlan:
+    return _backdated(AdmissionPlan.begin(role=role, task_id=task_id, priority_wiring=wiring), waited_secs)
+
+
+def _task_leg(
+    label: str, wiring: AdmissionPriorityWiring | None, *, waited_secs: float = 0.0,
+) -> AdmissionRequest:
+    return _plan(label, wiring, waited_secs=waited_secs).request(module=label, scope_kind=None)
+
+
+def _background_leg(label: str, *, waited_secs: float = 0.0) -> AdmissionRequest:
+    plan = _plan(None, None, role='background', waited_secs=waited_secs)
+    return plan.request(module=label, scope_kind=None)
+
+
+async def _granted_order(
+    tmp_path: Path, policy: AdmissionPolicy, queued: list[tuple[str, AdmissionRequest]],
+) -> list[str]:
+    """Queue *queued* in its order behind a holder, release it, and answer the grant order after it."""
+    legs = _Legs(tmp_path, policy)
+    await legs.hold('H')
+    for label, request in queued:
+        await legs.queue(label, request)
+    legs.release('H')
+    await legs.finish()
+    assert legs.granted[0] == 'H'
+    return legs.granted[1:]
+
+
+_PRIORITY = _policy(order='priority', promote_after_secs=3600.0)
+
+
+@pytest.mark.asyncio
+class TestPriorityOrder:
+    async def test_a_later_high_tier_leg_is_granted_before_an_earlier_low_tier_one(self, tmp_path):
+        wiring = _wired(_Lookup({'LO': TaskPriority(tier='low'), 'HI': TaskPriority(tier='high')}))
+
+        granted = await _granted_order(tmp_path, _PRIORITY, [
+            ('LO', _task_leg('LO', wiring)),
+            ('HI', _task_leg('HI', wiring)),
+        ])
+
+        assert granted == ['HI', 'LO']
+
+    async def test_a_promoted_background_leg_is_the_oldest_high_waiter(self, tmp_path):
+        wiring = _wired(_Lookup({
+            'C': TaskPriority(tier='critical'),
+            'HI': TaskPriority(tier='high'),
+            'M': TaskPriority(tier='medium'),
+        }))
+        queued = [
+            ('C', _task_leg('C', wiring)),
+            ('HI', _task_leg('HI', wiring)),
+            ('M', _task_leg('M', wiring)),
+            ('G', _background_leg('G', waited_secs=3700.0)),
+        ]
+        random.Random(8261).shuffle(queued)
+
+        granted = await _granted_order(tmp_path, _PRIORITY, queued)
+
+        assert granted == ['C', 'G', 'HI', 'M']
+
+    async def test_an_unpromoted_background_leg_goes_after_every_task_leg(self, tmp_path):
+        wiring = _wired(_Lookup({'LO': TaskPriority(tier='low'), 'POL': TaskPriority(tier='polish')}))
+
+        granted = await _granted_order(tmp_path, _PRIORITY, [
+            ('G', _background_leg('G', waited_secs=60.0)),
+            ('LO', _task_leg('LO', wiring)),
+            ('POL', _task_leg('POL', wiring)),
+        ])
+
+        assert granted == ['LO', 'POL', 'G']
+
+    @pytest.mark.parametrize('waited_secs', [(60.0, 120.0), (3700.0, 3800.0)])
+    async def test_background_legs_among_themselves_go_by_plan_arrival(self, tmp_path, waited_secs):
+        younger, older = waited_secs
+
+        granted = await _granted_order(tmp_path, _PRIORITY, [
+            ('G1', _background_leg('G1', waited_secs=younger)),
+            ('G2', _background_leg('G2', waited_secs=older)),
+        ])
+
+        assert granted == ['G2', 'G1']
+
+    async def test_a_low_leg_aged_one_period_ranks_as_an_older_medium(self, tmp_path):
+        wiring = _wired(_Lookup({
+            'M': TaskPriority(tier='medium'),
+            'HI': TaskPriority(tier='high'),
+            'LO': TaskPriority(tier='low'),
+        }))
+        policy = _policy(order='priority', promote_after_secs=36000.0, priority_age_secs=3600.0)
+
+        granted = await _granted_order(tmp_path, policy, [
+            ('M', _task_leg('M', wiring)),
+            ('LO', _task_leg('LO', wiring, waited_secs=3700.0)),
+            ('HI', _task_leg('HI', wiring)),
+        ])
+
+        assert granted == ['HI', 'LO', 'M']
+
+    async def test_promotion_never_lifts_a_leg_past_high(self, tmp_path):
+        wiring = _wired(_Lookup({
+            'P': TaskPriority(tier='pinned', pin_order=1),
+            'C': TaskPriority(tier='critical'),
+            'HI': TaskPriority(tier='high'),
+            'POL': TaskPriority(tier='polish'),
+        }))
+        policy = _policy(order='priority', promote_after_secs=360000.0, priority_age_secs=3600.0)
+
+        granted = await _granted_order(tmp_path, policy, [
+            ('POL', _task_leg('POL', wiring, waited_secs=36000.0)),
+            ('HI', _task_leg('HI', wiring)),
+            ('C', _task_leg('C', wiring)),
+            ('P', _task_leg('P', wiring)),
+        ])
+
+        assert granted == ['P', 'C', 'POL', 'HI']
+
+    async def test_with_no_priority_age_nothing_is_promoted(self, tmp_path):
+        wiring = _wired(_Lookup({'M': TaskPriority(tier='medium'), 'LO': TaskPriority(tier='low')}))
+
+        granted = await _granted_order(tmp_path, _PRIORITY, [
+            ('LO', _task_leg('LO', wiring, waited_secs=37000.0)),
+            ('M', _task_leg('M', wiring)),
+        ])
+
+        assert granted == ['M', 'LO']
+
+    async def test_an_older_age_anchor_goes_first_within_a_tier(self, tmp_path):
+        now = datetime.now(UTC)
+        wiring = _wired(_Lookup({
+            'A': TaskPriority(tier='high', age_anchor=now - timedelta(hours=1)),
+            'B': TaskPriority(tier='high', age_anchor=now - timedelta(hours=5)),
+        }))
+
+        granted = await _granted_order(tmp_path, _PRIORITY, [
+            ('A', _task_leg('A', wiring, waited_secs=600.0)),
+            ('B', _task_leg('B', wiring)),
+        ])
+
+        assert granted == ['B', 'A']
+
+    async def test_with_no_anchor_the_older_plan_goes_first_within_a_tier(self, tmp_path):
+        wiring = _wired(_Lookup({'A': TaskPriority(tier='high'), 'B': TaskPriority(tier='high')}))
+
+        granted = await _granted_order(tmp_path, _PRIORITY, [
+            ('A', _task_leg('A', wiring)),
+            ('B', _task_leg('B', wiring, waited_secs=600.0)),
+        ])
+
+        assert granted == ['B', 'A']
+
+    async def test_a_plans_later_module_keeps_the_plans_place(self, tmp_path):
+        wiring = _wired(_Lookup({'A': TaskPriority(tier='medium'), 'B': TaskPriority(tier='medium')}))
+        plan_a = _plan('A', wiring, waited_secs=10.0)
+
+        granted = await _granted_order(tmp_path, _PRIORITY, [
+            ('B', _task_leg('B', wiring)),
+            ('A2', plan_a.request(module='A2', scope_kind=None)),
+        ])
+
+        assert granted == ['A2', 'B']
+
+    async def test_pinned_legs_go_by_pin_order_ahead_of_critical(self, tmp_path):
+        wiring = _wired(_Lookup({
+            'C': TaskPriority(tier='critical'),
+            'P2': TaskPriority(tier='pinned', pin_order=2),
+            'P1': TaskPriority(tier='pinned', pin_order=1),
+        }))
+
+        granted = await _granted_order(tmp_path, _PRIORITY, [
+            ('C', _task_leg('C', wiring, waited_secs=600.0)),
+            ('P2', _task_leg('P2', wiring, waited_secs=300.0)),
+            ('P1', _task_leg('P1', wiring)),
+        ])
+
+        assert granted == ['P1', 'P2', 'C']
+
+    async def test_the_lookup_is_read_at_each_pick(self, tmp_path):
+        lookup = _Lookup({
+            'A': TaskPriority(tier='high'),
+            'B': TaskPriority(tier='medium'),
+            'C': TaskPriority(tier='low'),
+        })
+        wiring = _wired(lookup)
+        legs = _Legs(tmp_path, _PRIORITY)
+        await legs.hold('H')
+        await legs.queue('A', _task_leg('A', wiring), hold=True)
+        await legs.queue('B', _task_leg('B', wiring))
+        await legs.queue('C', _task_leg('C', wiring))
+
+        legs.release('H')
+        await _until(lambda: 'A' in legs.granted)
+        lookup.answers['C'] = TaskPriority(tier='critical')
+        legs.release('A')
+        await legs.finish()
+
+        assert legs.granted == ['H', 'A', 'C', 'B']
+
+    @pytest.mark.parametrize('broken', ['unknown', 'raising'])
+    async def test_an_unknown_tier_ranks_as_medium(self, tmp_path, broken):
+        known = _wired(_Lookup({'HI': TaskPriority(tier='high'), 'LO': TaskPriority(tier='low')}))
+        unknown = _wired(_Lookup() if broken == 'unknown' else _raising_lookup)
+
+        granted = await _granted_order(tmp_path, _PRIORITY, [
+            ('LO', _task_leg('LO', known)),
+            ('U', _task_leg('U', unknown)),
+            ('HI', _task_leg('HI', known)),
+        ])
+
+        assert granted == ['HI', 'U', 'LO']
+
+    @pytest.mark.parametrize('order', ['arrival', 'unordered'])
+    async def test_other_orders_never_read_the_lookup(self, tmp_path, order):
+        lookup = _Lookup({'LO': TaskPriority(tier='low'), 'HI': TaskPriority(tier='high')})
+        wiring = _wired(lookup)
+        low, high = _task_leg('LO', wiring), _task_leg('HI', wiring)
+        asked_at_begin = list(lookup.asked)
+        legs = _Legs(tmp_path, _policy(order=order))
+        await legs.hold('H')
+        await legs.queue('LO', low)
+        await legs.queue('HI', high)
+
+        legs.release('H')
+        await legs.finish()
+
+        assert lookup.asked == asked_at_begin
+        assert {legs.grants[label].reading for label in legs.granted} == {None}
+        if order == 'arrival':
+            assert legs.granted == ['H', 'LO', 'HI']
+
+
+def _secs(start: datetime, end: datetime) -> float:
+    return (end - start).total_seconds()
+
+
+@pytest.mark.asyncio
+class TestPriorityGrantFacts:
+    async def test_a_task_grant_carries_what_the_pick_read_from_the_anchor(self, tmp_path):
+        anchor = datetime.now(UTC) - timedelta(seconds=600)
+        answer = TaskPriority(tier='pinned', base_tier='low', pinned=True, pin_order=3, age_anchor=anchor)
+        legs = _Legs(tmp_path, _PRIORITY)
+        request = _task_leg('A', _wired(_Lookup({'A': answer})), waited_secs=60.0)
+
+        before = datetime.now(UTC)
+        await legs.hold('A', request)
+        after = datetime.now(UTC)
+        await legs.finish()
+
+        reading = legs.grants['A'].reading
+        assert isinstance(reading, PriorityReading)
+        assert reading.priority == answer
+        assert (reading.priority.tier, reading.priority.base_tier) == ('pinned', 'low')
+        assert reading.age.from_anchor is True
+        assert _secs(anchor, before) <= reading.age.secs <= _secs(anchor, after)
+
+    async def test_with_no_anchor_the_reading_ages_from_the_plan_stamp(self, tmp_path):
+        answer = TaskPriority(tier='high', base_tier='high', pinned=False)
+        legs = _Legs(tmp_path, _PRIORITY)
+        request = _task_leg('A', _wired(_Lookup({'A': answer})), waited_secs=300.0)
+        arrived_at = request.plan_arrived_at
+        assert arrived_at is not None
+
+        before = datetime.now(UTC)
+        await legs.hold('A', request)
+        after = datetime.now(UTC)
+        await legs.finish()
+
+        reading = legs.grants['A'].reading
+        assert reading is not None
+        assert reading.priority == answer
+        assert reading.age.from_anchor is False
+        assert _secs(arrived_at, before) <= reading.age.secs <= _secs(arrived_at, after)
+
+    async def test_a_background_grant_carries_no_reading(self, tmp_path):
+        legs = _Legs(tmp_path, _PRIORITY)
+
+        await legs.hold('G', _background_leg('G', waited_secs=3700.0))
+        await legs.finish()
+
+        assert legs.grants['G'].reading is None
+
+
+@pytest.mark.asyncio
+class TestReportPick:
+    async def test_a_task_grant_under_priority_is_reported_once(self, tmp_path):
+        picks: list[TaskPriority] = []
+        answer = TaskPriority(tier='low')
+        legs = _Legs(tmp_path, _PRIORITY)
+        await legs.hold('A', _task_leg('A', _wired(_Lookup({'A': answer}), picks)))
+        await legs.finish()
+
+        report_pick(legs.grants['A'])
+
+        assert picks == [answer]
+
+    async def test_a_background_grant_is_not_reported(self, tmp_path):
+        picks: list[TaskPriority] = []
+        wiring = _wired(_Lookup(), picks)
+        legs = _Legs(tmp_path, _PRIORITY)
+        await legs.hold('G', _plan(None, wiring, role='background').request(module='G', scope_kind=None))
+        await legs.finish()
+
+        report_pick(legs.grants['G'])
+
+        assert picks == []
+
+    async def test_a_grant_under_arrival_is_not_reported(self, tmp_path):
+        picks: list[TaskPriority] = []
+        legs = _Legs(tmp_path, _policy(order='arrival'))
+        await legs.hold('A', _task_leg('A', _wired(_Lookup({'A': TaskPriority(tier='low')}), picks)))
+        await legs.finish()
+
+        report_pick(legs.grants['A'])
+
+        assert picks == []
+
+    async def test_a_request_with_no_wiring_is_not_reported(self, tmp_path):
+        legs = _Legs(tmp_path, _PRIORITY)
+        await legs.hold('A', _task_leg('A', None))
+        await legs.finish()
+
+        report_pick(legs.grants['A'])
+
+        assert legs.grants['A'].reading is not None

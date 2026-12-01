@@ -1,10 +1,12 @@
 """Base seam types for the Fleet Cockpit focus/arrange backends (PRD §6.2 / C4).
 
-FocusArrangeBackend is the single interface wm/X11 and tmux backends
-implement; DisplayTarget is a local, concrete stand-in for orchestrator's
-session_records.Display (C1) so cockpit never imports orchestrator (PRD
-§5.1/§5.7) — mirrors priority.py's ScoringItem pattern. Backends read
-DisplayTarget's attributes structurally, never isinstance it.
+FocusArrangeBackend is the single interface the wm/X11, tmux and T3
+backends implement. DisplayTarget is a local, concrete stand-in for
+orchestrator's session_records.Display (C1), mirroring its six fields (kind,
+wm_title, wm_window_id, tmux_target, t3_thread_id, t3_environment_id), so
+cockpit never imports orchestrator (PRD §5.1/§5.7) — mirrors priority.py's
+ScoringItem pattern. Backends read DisplayTarget's attributes structurally,
+never isinstance it.
 """
 
 from __future__ import annotations
@@ -25,16 +27,19 @@ class DisplayTarget:
     """Where to find/focus a session's terminal.
 
     Mirrors orchestrator.session_records.Display's field shape (kind,
-    wm_title, wm_window_id, tmux_target). Any object exposing these four
-    attributes works — backends read attributes, not isinstance — so a real
-    orchestrator Display satisfies this structurally with zero import
-    coupling; C5b maps Display -> DisplayTarget at the call site.
+    wm_title, wm_window_id, tmux_target, t3_thread_id, t3_environment_id).
+    Any object exposing these six attributes works — backends read
+    attributes, not isinstance — so a real orchestrator Display satisfies
+    this structurally with zero import coupling; C5b maps Display ->
+    DisplayTarget at the call site.
     """
 
     kind: str
     wm_title: str = ''
     wm_window_id: str | None = None
     tmux_target: str | None = None
+    t3_thread_id: str | None = None
+    t3_environment_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,9 +96,10 @@ def run_command(argv: Sequence[str]) -> CommandResult:
 class FocusArrangeBackend(Protocol):
     """Uniform focus/arrange surface for a session's terminal (PRD §6.2 / C4).
 
-    wm/X11 (WmBackend) and tmux (TmuxBackend) each implement this; a future
-    kdotool/KWin (Wayland) backend only needs to satisfy this Protocol — no
-    cockpit change required (PRD §5.7).
+    wm/X11 (WmBackend), tmux (TmuxBackend) and T3 Code threads (T3Backend)
+    each implement this; a future kdotool/KWin (Wayland) backend only needs
+    to satisfy this Protocol and a row in backends/routing.py's table (PRD
+    §5.7).
     """
 
     def focus(self, target: DisplayTarget) -> FocusResult:

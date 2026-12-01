@@ -11,6 +11,9 @@ fault prints nothing on stdout, a traceback on stderr, and exits 3. ``pair``
 and ``status`` manage this host's credential for T3's ``/mcp``
 (``t3_mcp_client``): ``pair`` prints ``paired`` or ``pair-failed``, and
 ``status`` prints ``paired``, ``expired``, ``unpaired`` or ``status-failed``.
+``sweep_t3_sessions`` is the one entry point that is not a verb: the
+orchestrator calls it at startup, and it returns its verdict instead of
+printing it.
 
 ``launch``, ``provider``, ``await-started`` and ``wait`` reach T3 only through
 ``t3_mcp_client``'s ``/mcp`` client; ``detect`` and ``self-record`` read the
@@ -42,6 +45,7 @@ from orchestrator import (
     session_reaper,
     session_records,
     session_registry,
+    spawn_effort,
     spawn_t3_provider,
     t3_mcp_client,
 )
@@ -435,12 +439,14 @@ def _launch_arguments(
     message: str,
     model: str | None,
     instance_id: str,
+    effort: spawn_effort.EffortLevel | None,
     *,
     skip_permissions: bool,
     strategy: WorkspaceStrategy,
     request_id: str,
 ) -> dict[str, Any]:
-    model_selection = {'modelSelection': {'instanceId': instance_id, 'model': model}} if model else {}
+    options = {'options': [spawn_effort.effort_option(effort)]} if effort else {}
+    model_selection = {'modelSelection': {'instanceId': instance_id, 'model': model, **options}} if model else {}
     return {
         'projectId': project.project_id,
         'title': title,
@@ -457,6 +463,8 @@ class LaunchedThread:
     thread_id: str
     project_id: str | None
     run_id: str | None
+    held_effort: str | None
+    """The effort of the selection T3 answered it stored for the thread; None when it names none."""
 
 
 _LOST_REPLY = frozenset({t3_mcp_client.TransportFault.UNREACHABLE, t3_mcp_client.TransportFault.PROTOCOL})
@@ -483,7 +491,12 @@ def _launch_outcome(reply: t3_mcp_client.CallResult, strategy: WorkspaceStrategy
     thread_id = reply.value.get('threadId')
     if not isinstance(thread_id, str) or not thread_id:
         return LaunchFailed('t3_thread_launch answered no threadId')
-    return LaunchedThread(thread_id, reply.value.get('projectId'), reply.value.get('runId'))
+    return LaunchedThread(
+        thread_id,
+        reply.value.get('projectId'),
+        reply.value.get('runId'),
+        spawn_effort.selection_effort(reply.value.get('modelSelection')),
+    )
 
 
 def _stamp_launched_record(
@@ -547,6 +560,30 @@ def _provider_verdict(choice: spawn_t3_provider.ProviderChoice) -> str:
     return _verdict('instance', **named)
 
 
+def _unoffered_effort(
+    client: t3_mcp_client.T3McpClient, instance_id: str, model: str, effort: spawn_effort.EffortLevel
+) -> LaunchFailed | None:
+    """Why T3's catalogue rules *effort* out for *model*; None when it is offered, or T3 lists no answer.
+
+    ``t3_thread_launch`` validates no option, and at run time T3 swaps a
+    level the model does not offer for the model's default.
+    """
+    reply = client.call('orchestrator_capabilities', {'search': model}, read_timeout=CALL_TIMEOUT_SECS)
+    if not isinstance(reply, t3_mcp_client.ToolOk):
+        logger.warning(f'effort {effort} is unverified before launch: {_incomplete("orchestrator_capabilities", reply).detail}')
+        return None
+    offered = spawn_effort.offered_levels(reply.value, instance_id, model)
+    if offered is None:
+        logger.warning(f'effort {effort} is unverified before launch: T3 lists no effort for {model} on {instance_id}')
+        return None
+    if effort.value in offered:
+        return None
+    levels = ', '.join(spawn_effort.in_level_order(offered))
+    return LaunchFailed(
+        f'T3 offers effort {levels} for model {model} on instance {instance_id}, not {effort} (orchestrator_capabilities)'
+    )
+
+
 def launch(
     cwd: str,
     title: str,
@@ -557,8 +594,11 @@ def launch(
     *,
     provider: str | None = None,
     parent: str | None = None,
+    effort: spawn_effort.EffortLevel | None = None,
     skip_permissions: bool,
 ) -> str:
+    if effort and not model:
+        return _verdict('refused', reason='effort-needs-model', detail='T3 takes options only inside modelSelection')
     client = _connect(env, t3_mcp_client.CliCodeSource())
     if isinstance(client, NoLauncher):
         return client.verdict()
@@ -568,6 +608,9 @@ def launch(
     choice = _provider_for(project, provider, env)
     if model and choice.enabled is False:
         return _provider_verdict(choice)
+    unoffered = _unoffered_effort(client, choice.instance_id, model, effort) if model and effort else None
+    if unoffered is not None:
+        return unoffered.verdict()
 
     _sweep_listed_threads(client, routine=False)
     message = _message_for(Path(prompt_file).read_text(encoding='utf-8'), record_dir)
@@ -578,6 +621,7 @@ def launch(
         message,
         model,
         choice.instance_id,
+        effort,
         skip_permissions=skip_permissions,
         strategy=strategy,
         request_id=str(uuid.uuid4()),
@@ -587,6 +631,8 @@ def launch(
         return launched.verdict()
     if record_dir:
         _stamp_launched_record(record_dir, title, launched, client.environment_id, _usable_parent(parent))
+    if effort and launched.held_effort != effort.value:
+        return _verdict('effort-unconfirmed', thread_id=launched.thread_id, asked=effort.value, got=launched.held_effort)
     return _verdict(
         'started',
         thread_id=launched.thread_id,
@@ -1016,21 +1062,33 @@ def _needs_pause(slice_held: bool, record_dir: str) -> bool:
     return not slice_held and not result_is_final(record_dir)
 
 
-def _sweep_listed_threads(client: t3_mcp_client.T3McpClient, *, routine: bool) -> None:
+def sweep_t3_sessions(env: Mapping[str, str]) -> str:
+    """One sweep for ``orchestrator/src/orchestrator/harness.py::Harness._sweep_t3_sessions``; a daemon never mints a pairing code."""
+    client = _connect(env, None)
+    if isinstance(client, NoLauncher):
+        return client.verdict()
+    marked = _sweep_listed_threads(client, routine=False)
+    if marked is None:
+        return _verdict('sweep-skipped')
+    return _verdict('swept', environment_id=client.environment_id, marked=len(marked))
+
+
+def _sweep_listed_threads(client: t3_mcp_client.T3McpClient, *, routine: bool) -> list[str] | None:
     """Sweep this environment's indexed t3 records against its active threads, only from a complete listing.
 
     An unlisted thread's record is marked only once a read finds the thread
     gone or archived. A *routine* sweep, one pass of ``wait``, logs its index
-    line at DEBUG unless it marked a record.
+    line at DEBUG unless it marked a record. Returns the marked slugs, or
+    None when the sweep was skipped or failed.
     """
     listed_at = datetime.now(UTC)
     threads = _paged(client, 't3_thread_list', {'allProjects': True}, 'threads')
     thread_ids = None if isinstance(threads, Incomplete) else [thread.get('threadId') for thread in threads]
     if thread_ids is None or not all(isinstance(thread_id, str) for thread_id in thread_ids):
         logger.warning('t3 session sweep skipped: no complete thread listing of this environment')
-        return
+        return None
     try:
-        session_reaper.mark_t3_sessions_exited(
+        return session_reaper.mark_t3_sessions_exited(
             client.environment_id,
             frozenset(map(str, thread_ids)),
             listed_at=listed_at,
@@ -1039,6 +1097,7 @@ def _sweep_listed_threads(client: t3_mcp_client.T3McpClient, *, routine: bool) -
         )
     except Exception as exc:
         logger.warning(f't3 session sweep failed: {exc}')
+        return None
 
 
 class _ThreadEndConfirmer:
@@ -1201,6 +1260,9 @@ def _build_parser() -> argparse.ArgumentParser:
     launch_p.add_argument('--record', required=True, help="record dir, '' when none")
     launch_p.add_argument('--model', default=None)
     launch_p.add_argument('--provider', default=None, help='explicit provider instance id')
+    launch_p.add_argument(
+        '--effort', default=None, type=spawn_effort.EffortLevel, choices=list(spawn_effort.EffortLevel)
+    )
     launch_p.add_argument('--parent', default=None, help="the spawner's record slug")
     launch_p.add_argument('--skip-permissions', action='store_true', help='full-access; approval-required without it')
 
@@ -1244,6 +1306,7 @@ def _dispatch(args: argparse.Namespace) -> str:
             os.environ,
             provider=args.provider,
             parent=args.parent,
+            effort=args.effort,
             skip_permissions=args.skip_permissions,
         )
     if args.verb == 'provider':

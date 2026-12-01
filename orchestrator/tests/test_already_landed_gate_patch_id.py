@@ -16,6 +16,8 @@ against must hold one layer up, at the gate:
   recorded at the off-main-tip site.
 * A multi-commit branch SQUASH-landed onto main reads as **B5** too: the
   residual the repoint accepted, pinned so it stays deliberate.
+* A **B5** reject is memoised on real tip and main shas, and the branch is
+  stamped once it lands on a moved main (task 8075).
 
 Every repository is a genuine throwaway one built by ``_landing_git_scenarios``;
 the gate runs over the REAL ``GitOps`` ``Harness.__init__`` builds for it.  Only
@@ -50,6 +52,10 @@ from _landing_git_scenarios import (
     numbered_lines,
 )
 
+from orchestrator.already_landed_tick_view import (
+    AlreadyLandedTickView,
+    read_already_landed_tick_view,
+)
 from orchestrator.config import DeliveredChecksConfig, RecoveryEmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
@@ -116,8 +122,10 @@ class WiredGate:
         self.queue.make_id = MagicMock(return_value=f'esc-{TASK_ID}-1')
         self.harness._escalation_queue = self.queue
 
-    async def run(self) -> bool:
-        return await self.harness._already_landed_dispatch_gate(TASK_ID)
+    async def run(self, *, tick_view: AlreadyLandedTickView | None = None) -> bool:
+        return await self.harness._already_landed_dispatch_gate(
+            TASK_ID, tick_view=tick_view,
+        )
 
     def rejects(self) -> list[dict[str, Any]]:
         """Every ``landing_evidence_rejected`` row's ``data``, oldest first."""
@@ -286,4 +294,31 @@ class TestOffMainTipArmDecidesByPatchId:
         [row] = gate.rejects()
         assert (row['site'], row['reason'], row['method']) == (
             'already_landed_gate_off_main_tip', 'not_landed', 'patch_id',
+        )
+
+
+class TestSilentAbstainMemoOverRealGit:
+    async def test_a_reject_is_memoised_until_main_moves_and_the_landing_flips(
+        self, mock_orch_config: Any, repo: LandingRepo, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        sc = build_unlanded_branch(repo)
+        gate = WiredGate(mock_orch_config, sc, tmp_path)
+        before_landing = await read_already_landed_tick_view(gate.harness.git_ops)
+        ancestry = gate.spy(monkeypatch, 'is_ancestor')
+
+        assert await gate.run(tick_view=before_landing) is False
+        derived = ancestry.await_count
+        assert derived > 0
+        assert await gate.run(tick_view=before_landing) is False
+        assert ancestry.await_count == derived, (
+            'the second consult re-derives nothing: real tip and main shas key consistently'
+        )
+
+        repo.git('merge', '--no-ff', sc.branch, '-m', f'Merge {sc.branch} into main')
+        after_landing = await read_already_landed_tick_view(gate.harness.git_ops)
+
+        assert await gate.run(tick_view=after_landing) is True
+        gate.mark.assert_awaited_once_with(
+            TASK_ID, ANY, ANY, 'dispatch-gate-already-on-main',
         )

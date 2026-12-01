@@ -18,7 +18,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.falkor_read_only import PagedQuery
 from fused_memory.models.enums import MemoryCategory
-from fused_memory.reconciliation import task_filter
+from fused_memory.reconciliation import recon_prose_grammar
 from fused_memory.services import completion_claim_gate, overreach_guard
 from fused_memory.services.overreach_guard import is_guarded_category
 
@@ -315,9 +315,9 @@ class TestOneCopyOfTheClassVocabulary:
 POSITIVE_CONTROLS = {
     # tests/test_completion_claim_gate.py::TestClauseBoundaryIsolation::test_plain_completion_claim_still_extracts
     'completion_claim': 'Task 777 has landed.',
-    # tests/test_task_filter.py::TestIsProposedResolutionFraming::test_positive_proposed_fix_phrase
+    # tests/test_recon_prose_grammar.py::TestIsProposedResolutionFraming::test_positive_proposed_fix_phrase
     'proposed_resolution': 'Proposed fix: move the transition after the await.',
-    # tests/test_task_filter.py::TestIsBatchPlanFraming::test_positive_decompose_and_queue_with_range
+    # tests/test_recon_prose_grammar.py::TestIsBatchPlanFraming::test_positive_decompose_and_queue_with_range
     'batch_plan': 'PRD decomposed into tasks 1985-2002 and queued',
 }
 # tests/test_completion_claim_gate.py::TestClauseBoundaryIsolation::test_plain_pending_statement_is_still_not_a_claim
@@ -326,8 +326,8 @@ NEGATIVE_CONTROL = 'Task 888 is still pending.'
 
 class TestDetectorsAreTheSharedOnes:
     def test_framing_predicates_are_imported_not_copied(self) -> None:
-        assert mod.is_proposed_resolution_framing is task_filter.is_proposed_resolution_framing
-        assert mod.is_batch_plan_framing is task_filter.is_batch_plan_framing
+        assert mod.is_proposed_resolution_framing is recon_prose_grammar.is_proposed_resolution_framing
+        assert mod.is_batch_plan_framing is recon_prose_grammar.is_batch_plan_framing
 
     def test_completion_claim_extraction_is_imported_not_copied(self) -> None:
         assert mod.extract_completion_claims is completion_claim_gate.extract_completion_claims

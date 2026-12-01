@@ -55,5 +55,8 @@
       "project_id": null,
       "topic_anchored": false
     }
-  ]
+  ],
+  "task_facts": {
+    "unavailable": "no task store configured"
+  }
 }

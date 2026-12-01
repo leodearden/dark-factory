@@ -108,6 +108,10 @@ ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
     EXECUTOR_IDENTITY: frozenset({0, 1, 2}),
 }
 
+# Identities refused when they assert ruled_by_human=True: neither seat is a
+# human (plans/instruments-honesty-prd.md decision 9).
+RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+
 # Identities permitted to mint a new L2 via promote_to_l2. Header-less
 # (absent identity) callers are unaffected — this only gates identified
 # callers not in this set. The coordinator is a member because PRD §3
@@ -477,22 +481,28 @@ _MOVED_ROWS: tuple[PolicyRow, ...] = (
     # load-bearing part is the preposition+token STRUCTURE, which the casual
     # phrasing this anchor exists to reject never produces.
     #
-    # This class shares its INTENT with harness._revalidate_open_l2 — a subject
-    # that has gone terminal or moved on moots the escalation — but is NOT a
-    # mirror of it, in three ways (verified against harness.py
-    # _revalidate_open_l2 at main 6ee3eaec25):
+    # This class shares its INTENT with the harness moot sweep
+    # (orchestrator/src/orchestrator/escalation_moot.py::judge, applied by
+    # orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep) — a
+    # subject that has gone terminal or moved on moots the escalation — but is
+    # NOT a mirror of it, in three ways (task 3587):
     #   - Independent mechanism, no shared code: the harness sweep closes
-    #     IN-PROCESS via self._escalation_queue.resolve(...) under the
-    #     'harness-escalation-revalidation-sweep' role. It never issues an HTTP
-    #     resolve_issue, so it never reaches l2_auto_close_class at all.
-    #   - Strictly wider on CATEGORY: since task 2724 landed, the harness sweep
-    #     is ALLOWLIST-gated on config.escalation_revalidation_allowlist
-    #     (default {task_failure, stranded_blocked}); this class is
-    #     category-AGNOSTIC modulo L2_AUTO_CLOSE_DENY_CATEGORIES.
-    #   - Strictly wider on EVIDENCE: the harness closes only on a live batch
-    #     get_statuses read showing the subject 'done'/'cancelled'; this class
-    #     also accepts a cited re-scoped / re-dispatched citation, which the
-    #     harness never checks.
+    #     IN-PROCESS via queue.resolve(...) under the
+    #     'harness-escalation-revalidation-sweep' role, at L1 and L2. It never
+    #     issues an HTTP resolve_issue, so it never reaches
+    #     l2_auto_close_class at all.
+    #   - Strictly wider on CATEGORY: the harness sweep is ALLOWLIST-gated on
+    #     config.escalation_revalidation_allowlist (default {task_failure,
+    #     stranded_blocked, milestone_gate}) plus harness-filed landing-keyed
+    #     infra_issue records and successor-owned or human-ruled info
+    #     records, and closes a cluster L2 only when every pending
+    #     member is moot on its own task; this class is category-AGNOSTIC
+    #     modulo L2_AUTO_CLOSE_DENY_CATEGORIES.
+    #   - Strictly wider on EVIDENCE: the harness closes only on a live
+    #     get_statuses read showing the subject done or cancelled, or on a
+    #     merge marker for a branch no workflow is still finishing; this
+    #     class also accepts a cited re-scoped / re-dispatched citation, which
+    #     the harness never checks.
     # It is therefore the WIDEST auto-close door in the carve-out — weigh any
     # further loosening of it against that.
     #

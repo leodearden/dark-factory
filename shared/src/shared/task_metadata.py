@@ -36,9 +36,13 @@ from pydantic_core import PydanticCustomError
 
 from shared.cancel_dispositions import CancelDispositionEntry
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
+from shared.early_start_mark import EARLY_START_METADATA_KEY, EarlyStartMark
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.followup_hold_records import (
+    FINDING_SET_HOLD_METADATA_KEY,
     FOLLOWUP_HOLD_METADATA_KEY,
     FOLLOWUP_HOLDER_METADATA_KEY,
+    FindingSetHold,
     FollowupHold,
     FollowupHolder,
 )
@@ -870,7 +874,8 @@ class RoutingDecisionMirror(BaseModel):
     so that dataclass can be swapped in as this model's source with no
     schema change (PRD invariant 7). ``extra='allow'`` so any of ε's
     additional fields survive round-trip before this model is updated to
-    know about them by name.
+    know about them by name. ``plan_steps``/``plan_modules`` are the plan
+    shape the resolver saw, null before a plan exists.
     """
 
     model_config = ConfigDict(extra='allow')
@@ -885,6 +890,8 @@ class RoutingDecisionMirror(BaseModel):
     rejected: list[str] = Field(default_factory=list)
     routing_tier: int = 0
     decided_at: str | None = None
+    plan_steps: int | None = None
+    plan_modules: int | None = None
 
 
 # Bounded history length for RoutingState.with_decision (PRD Open-Q 3).
@@ -1217,12 +1224,16 @@ register_metadata_submodel(STRAND_CONVERTED_METADATA_KEY, StrandConverted, cardi
 # declared_scope: plans/follow-up-filing-shape-prd.md §4.2.
 register_metadata_submodel(DECLARED_SCOPE_METADATA_KEY, DeclaredScope, cardinality='dict')
 
-# followup_holder, followup_hold: plans/follow-up-filing-shape-prd.md §4.3.
+# followup_holder, followup_hold, finding_set_hold: plans/follow-up-filing-shape-prd.md §4.3.
 register_metadata_submodel(FOLLOWUP_HOLDER_METADATA_KEY, FollowupHolder, cardinality='dict')
 register_metadata_submodel(FOLLOWUP_HOLD_METADATA_KEY, FollowupHold, cardinality='dict')
+register_metadata_submodel(FINDING_SET_HOLD_METADATA_KEY, FindingSetHold, cardinality='dict')
 
 # trigger_chain: plans/completion-driven-triggers-prd.md C2.
 register_metadata_submodel(TRIGGER_CHAIN_KEY, TriggerChain, cardinality='dict')
+
+# early_start: plans/early-start-on-predecessor-branch-prd.md §5.3.
+register_metadata_submodel(EARLY_START_METADATA_KEY, EarlyStartMark, cardinality='dict')
 
 # The metadata capabilities this schema's submit guard enforces; the running
 # fused-memory reports it through get_status (PRD C2 "Capability report").
@@ -1757,6 +1768,8 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # the cancel gate, task β. Readers: the residue backstop,
         # get_cancel_children (existing_disposition) and /review phase 3.
         'cancel_dispositions',
+        # shared/src/shared/filing_origin.py: the follow-up parent edge reads it.
+        FILED_FROM_PROJECT_KEY,
     }
 )
 

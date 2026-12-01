@@ -28,7 +28,7 @@ from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import AuthFailed, CapHit, InvocationOutcome
 from shared.usage_gate import PoolFrozen, UsageGate
 
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import DeferReason, scrub_defer_error
 from fused_memory.middleware.curator_types import (
     CuratorDecision,
     PreparedCandidate,
@@ -114,6 +114,33 @@ class TestDeferDecision:
         with pytest.raises(ValueError, match='defer_reason'):
             CuratorDecision(action='create', defer_reason=DeferReason.ALL_ACCOUNTS_CAPPED)
 
+    def test_deferred_carries_its_error(self):
+        decision = CuratorDecision.deferred(DeferReason.LLM_FAILED, error='RuntimeError: boom')
+
+        assert decision.defer_error == 'RuntimeError: boom'
+
+    def test_deferred_stores_the_scrubbed_error(self):
+        error = 'HTTPStatusError: Client error for url https://h.invalid/v1/embeddings?api-key=SECRET'
+
+        decision = CuratorDecision.deferred(DeferReason.CORPUS_FAILED, error=error)
+
+        assert decision.defer_error == scrub_defer_error(error)
+        assert 'SECRET' not in (decision.defer_error or '')
+
+    def test_deferred_without_an_error_has_none(self):
+        assert CuratorDecision.deferred(DeferReason.LLM_FAILED).defer_error is None
+
+    def test_defer_error_only_on_a_defer(self):
+        with pytest.raises(ValueError, match='defer_error') as excinfo:
+            CuratorDecision(action='create', defer_error='x')
+
+        assert "'create'" in str(excinfo.value)
+
+    def test_log_fields_carry_the_defer_error(self):
+        decision = CuratorDecision.deferred(DeferReason.LLM_FAILED, error='RuntimeError: boom')
+
+        assert decision.to_log_fields()['defer_error'] == 'RuntimeError: boom'
+
     @pytest.mark.asyncio
     async def test_the_model_cannot_emit_defer(self):
         response = agent_result({'action': 'defer', 'justification': 'pool looks busy'})
@@ -144,6 +171,7 @@ class TestCurateDefersOnUnavailablePool:
 
         assert decision.action == 'defer'
         assert decision.defer_reason is DeferReason.ALL_ACCOUNTS_CAPPED
+        assert (decision.defer_error or '').startswith(type(error()).__name__)
         escalator.report_failure.assert_not_awaited()
         escalator.report_consecutive_degraded.assert_not_awaited()
 
@@ -254,4 +282,5 @@ class TestBatchDefersOnUnavailablePool:
         decisions = await _curate_batch(curator, [prepared('A'), prepared('B')])
 
         assert [d.action for d in decisions] == ['defer', 'defer']
+        assert all((d.defer_error or '').startswith(type(error()).__name__) for d in decisions)
         escalator.report_failure.assert_not_awaited()

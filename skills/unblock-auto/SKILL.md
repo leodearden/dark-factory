@@ -73,8 +73,12 @@ You run with the task worktree as your working directory. The `**Granted tools:*
 git log --oneline -15
 git diff main...HEAD --stat
 git status --porcelain
+git merge-base --is-ancestor <sha> main   # exit 0: <sha> is on main
+git ls-tree -r --name-only main -- <path>   # prints <path> only if main's tree holds it
 ```
 Use the merge-base/three-dot form `main...HEAD`, not two-dot `main..HEAD` — two-dot charges everything that landed on main since the branch base to the task branch.
+
+Run each git command as written. The Bash result already reports a non-zero exit status, so do not append `echo $?`. A `$` expansion or a `$(...)` substitution gets the whole command denied, even when a rule admits every git command in it. So does a backslash-escaped space: quote an argument that holds a space instead, e.g. `--format='%h %s'`.
 
 ### 1c. Task metadata
 ```
@@ -117,14 +121,16 @@ investigation is running on the **merge-stage completion mode** path
 the general risk assessment above: only label `risk_label: "low"` for
 **MECHANICAL** completion classes:
 
-- **Rebase/conflict resolution** confined strictly to files that are
-  already part of the task's own diff (no edits outside the task's
-  declared footprint).
 - **Import/type/lint repairs** against the new `main` tip (e.g. a renamed
   symbol, a moved module, a newly-strict lint rule) — small, mechanical,
   and clearly attributable to the main-tip move.
 - Under a **small line cap** — a handful of lines, not a substantive
   rewrite.
+
+A **rebase conflict against `main` is never `low` in this mode**: the
+low-risk skill aborts on any conflict at its rebase step, so a `low` label
+would only spend an unattended run to end in an abort. Label it `medium` or
+`human-review-required`.
 
 Anything **semantic** — logic edits, a genuinely new test failure unrelated
 to the main-tip move, cross-module changes, or any edit outside the task's

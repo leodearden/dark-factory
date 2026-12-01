@@ -19,7 +19,7 @@ Shape
 -----
 Detection is DETERMINISTIC lexical matching (word-boundary alternation over
 closed vocabularies), never fuzzy or LLM classification — same discipline as
-every sibling detector in :mod:`fused_memory.reconciliation.task_filter`,
+every sibling detector in :mod:`fused_memory.reconciliation.recon_prose_grammar`,
 whose regex vocabulary this module IMPORTS rather than re-derives. Re-deriving
 the negation/aspirational strippers would leave a second, drifting copy of the
 one thing that keeps "has not yet landed" and "will land" from false-firing.
@@ -33,8 +33,10 @@ would tag a large fraction of ordinary agent narration, and a tag that fires
 constantly stops being read.
 
 A claim must also be ASSERTED (task 6677). A marker inside a quotation,
-governed by a modal, inside a conditional/interrogative, present-tense
-temporal or imperative scope, or in attributive position is not a claim. Nor is
+governed by a modal or a bare base-form 'be' (task 11770), inside a
+conditional/interrogative, present-tense temporal or imperative scope, in
+attributive position, or heading a describe verb's as-complement (task 12261),
+is not a claim. Nor is
 a bare participle after a temporal cue ('until merged') a claim about an earlier
 ref (task 7811). A marker predicated of a ref that a contingency, necessity or
 simulation head governs ('depends on task N having landed', 'needs task N merged
@@ -73,7 +75,7 @@ from fused_memory.middleware.recon_claim_verification_guard import (
     _GIT_PROBE_TIMEOUT_SECS,
     _resolve_git_toplevel,
 )
-from fused_memory.reconciliation.task_filter import (
+from fused_memory.reconciliation.recon_prose_grammar import (
     FUTURE_ASPIRATIONAL_RE,
     NEGATED_TERMINAL_RE,
     TASK_REF_RE,
@@ -138,26 +140,26 @@ UNRESOLVABLE: _Unresolvable = _Unresolvable()
 # --------------------------------------------------------------------------- #
 #
 # APPLIED_WORK_RE is written in the same COPULA-GUARDED shape as
-# task_filter.PRESENT_TENSE_COMPLETION_RE, and for the same reason (task 2824
+# recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE, and for the same reason (task 2824
 # review): a transitive-capable verb placed in the bare arm false-fires on an
 # ordinary object-taking sentence. "task N applied the patch to the wrong
 # branch" and "task N patched over the symptom" are NOT completion claims about
 # task N's own work, so `applied`/`patched` match only after a copula
 # ("has been applied"). `landed`/`merged`/`shipped` are intransitive in this
-# register and are safe bare, exactly as task_filter has them.
+# register and are safe bare, exactly as recon_prose_grammar has them.
 #
 # Every BARE marker in the three families carries a (?<!-) guard: a hyphenated
 # compound ('merge-landed', 'auto-filed', 'never-filed') is an adjective, not a
 # completion (sightings esc-unverified-claim-6118-3, -5850-1, -6169-3, -5869-1).
 #
-# THREE verbs here (`applied`/`patched`/`deployed`) are NOT in task_filter's
+# THREE verbs here (`applied`/`patched`/`deployed`) are NOT in recon_prose_grammar's
 # completion vocabulary, so the imported NEGATED_TERMINAL_RE and
 # FUTURE_ASPIRATIONAL_RE strippers have no arm for them — and an unstripped
 # verb reopens exactly the negation hole those strippers exist to close ("the
 # fix has not been applied" would extract as a completion claim). The two
 # supplementary strippers below cover precisely that delta. INVARIANT: every
 # marker verb in the three families (APPLIED_WORK_RE, FILING_DISPATCH_RE,
-# DISPOSITION_RE) that task_filter's vocabulary lacks must also be reachable
+# DISPOSITION_RE) that recon_prose_grammar's vocabulary lacks must also be reachable
 # from _EXTENSION_ANY_FORM, the strippers' (deliberately broader) vocabulary.
 _APPLIED_PARTICIPLES: str = r'applied|patched|deployed'
 _APPLIED_ANY_FORM: str = (
@@ -174,7 +176,7 @@ _APPLIED_ANY_FORM: str = (
 # copula before the verb. The looser guard is affordable here because a filing
 # claim still needs a concrete ref in the same clause to become a claim at all,
 # and "task N filed <ticket>" is a filing claim about that ticket either way —
-# the transitive reading that motivates task_filter's copula guard for
+# the transitive reading that motivates recon_prose_grammar's copula guard for
 # applied/resolved does not produce a WRONG subject here.
 _FILING_ANY_FORM: str = (
     r're[-\s]?fil(?:e|ed|es|ing)|fil(?:e|ed|es|ing)|submit(?:ted|s|ting)?|'
@@ -194,7 +196,7 @@ DISPOSITION_RE: re.Pattern[str] = re.compile(
     r'\b(?<!-)(?:'
     r'cancell?ed|'
     # "closed as <state>" only — a bare "closed" describes non-task things far
-    # too often (task_filter drops it from TERMINAL_OUTCOME_RE for exactly this
+    # too often (recon_prose_grammar drops it from TERMINAL_OUTCOME_RE for exactly this
     # reason), and the "as" is what marks a dispatch outcome.
     r'closed\s+as'
     r')\b',
@@ -246,20 +248,28 @@ _DEPENDENCY_REF_RE: re.Pattern[str] = re.compile(
     r'\bdependency\s+(\d+)\b(?!\.\d)', re.IGNORECASE,
 )
 
+_COMPLETION_FILLER: str = r'been|already|now|fully'
+
 APPLIED_WORK_RE: re.Pattern[str] = re.compile(
     r'\b(?:'
     # bare past-tense/participle completion words that read as a completion of
     # the anchored work even without a copula ("task N landed").
     r'(?<!-)(?:landed|merged|shipped)|'
-    # copula/auxiliary + (been/already/now/fully)* + completion word
-    r'(?:is|are|was|were|has|have|had|been)\s+(?:been\s+|already\s+|now\s+|fully\s+)*'
+    # copula/auxiliary + filler run + completion word
+    r'(?:is|are|was|were|has|have|had|been)\s+(?:(?:' + _COMPLETION_FILLER + r')\s+)*'
     r'(?:landed|merged|shipped|' + _APPLIED_PARTICIPLES + r')'
     r')\b',
     re.IGNORECASE,
 )
 
+_MARKER_FAMILIES: tuple[tuple[re.Pattern[str], ClaimKind], ...] = (
+    (APPLIED_WORK_RE, 'applied_work'),
+    (DISPOSITION_RE, 'disposition'),
+    (FILING_DISPATCH_RE, 'filing_dispatch'),
+)
+
 # Supplementary strippers: the delta vocabulary above (BOTH families), in the
-# SAME shape as the task_filter originals (each swallows the verb it governs, so
+# SAME shape as the recon_prose_grammar originals (each swallows the verb it governs, so
 # removing the span removes the completion evidence).
 _EXTENSION_ANY_FORM: str = _APPLIED_ANY_FORM + r'|' + _FILING_ANY_FORM
 
@@ -272,7 +282,7 @@ _NEGATED_EXTENSION_RE: re.Pattern[str] = re.compile(
 
 # The gate's ONE modal vocabulary: every contracted form in either apostrophe,
 # optionally with "'ve", and the closed filler run that may separate a governor
-# from the verb it governs. task_filter.FUTURE_ASPIRATIONAL_RE keeps its own
+# from the verb it governs. recon_prose_grammar.FUTURE_ASPIRATIONAL_RE keeps its own
 # narrower copy for its soft-block detectors; the gate strips with both, so
 # this wider list is the one in force here.
 _MODAL: str = (
@@ -285,26 +295,59 @@ _FILLER_RUN: str = (
     r'still|yet|soon|finally|eventually|first|only|fully|successfully))*'
 )
 
+_NON_VERIDICAL_CUE: str = r'(?<![-\w])(?:if|whether|unless|in\s+case)'
+_TEMPORAL_CUE: str = (
+    r'(?<![-\w])(?:when(?:ever)?|once|after|before|until|till|as\s+soon\s+as|the\s+day)'
+)
+_PRESENT_AUXILIARY_RE: re.Pattern[str] = re.compile(
+    r'\b(?:has|have|is|are)\b', re.IGNORECASE,
+)
+_DESCRIPTION_CUE: str = r'(?<![-\w])describ(?:e|es|ed|ing)'
+# An 'as' complement whose head is a completion marker, composed from _MARKER_FAMILIES so
+# the gate and the claims it blanks share one vocabulary. Composing by pattern text drops
+# a family's own flags, so every family must be IGNORECASE-only, as the gate is. The
+# closing 'as' of the temporal cue 'as soon as' heads no complement.
+_AS_MARKER_COMPLEMENT_RE: re.Pattern[str] = re.compile(
+    r'(?<!\bsoon\s)\bas\s+(?:(?:having|being|' + _COMPLETION_FILLER + r')\s+)*(?:'
+    + r'|'.join(family.pattern for family, _kind in _MARKER_FAMILIES)
+    + r')',
+    re.IGNORECASE,
+)
+# The (cue, scope gate) rows of _MOOD_SCOPES whose cue can open a scope mid-clause. A
+# governed-verb tail must not swallow one of these cues (_MOOD_CUE), or the scope is lost.
+_MID_CLAUSE_MOOD_CUES: tuple[tuple[str, re.Pattern[str] | None], ...] = (
+    (_NON_VERIDICAL_CUE, None),
+    (_TEMPORAL_CUE, _PRESENT_AUXILIARY_RE),
+    (_DESCRIPTION_CUE, _AS_MARKER_COMPLEMENT_RE),
+)
+_MOOD_CUE: str = r'(?:' + r'|'.join(cue for cue, _gate in _MID_CLAUSE_MOOD_CUES) + r')(?![-\w])'
+
 # A modal or intention phrase, the filler run, then the verb it governs: "must
 # have landed", "won’t be merged", "is supposed to be filed as tkt_X next week".
 # The intention phrases are FUTURE_ASPIRATIONAL_RE's. The governed verb is one
 # word, or a two-word extension form swallowed whole ("re filed").
+# A bare 'be' governs too, since a base-form 'be' never asserts: an infinitive ('to be merged'), a
+# mandative subjunctive ('asked that task N be cancelled', esc-unverified-claim-9007-1, task 11770)
+# or a 'let' complement. Upper-case 'BE' is the acronym ("task N's BE landed"), so it does not
+# govern. The tail stops short of a mood cue: 'it'll be when task N has landed' keeps its
+# 'when' scope.
+# Pinned by tests/test_completion_claim_mood.py::TestModalFormsAreNotClaims.
 _GOVERNED_VERB_RE: re.Pattern[str] = re.compile(
     r'\b(?:going\s+to|plans?\s+to|planned\s+to|intends?\s+to|intended\s+to|'
     r'aims?\s+to|meant\s+to|hopes?\s+to|expects?\s+to|scheduled\s+to|slated\s+to|'
-    r'supposed\s+to|needs?\s+to|to\s+be|' + _MODAL + r')\b'
+    r'supposed\s+to|needs?\s+to|(?-i:[Bb]e)|' + _MODAL + r')\b'
     + _FILLER_RUN
-    + r'\s+(?:(?:' + _EXTENSION_ANY_FORM + r')\b|[\w-]+)',
+    + r'\s+(?!' + _MOOD_CUE + r')(?:(?:' + _EXTENSION_ANY_FORM + r')\b|[\w-]+)',
     re.IGNORECASE,
 )
 
 
-# The clause boundary is task_filter.WIDE_CLAUSE_BOUNDARY_RE, the widened
+# The clause boundary is recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE, the widened
 # alphabet in which a dot followed by a word character ('orchestrator.yaml',
 # 'CLAUDE.md:95') does not end a clause. It is safe here because attribution is
 # per-marker: each completion marker binds to ONE nearest ref (_bind_marker), so
 # a longer clause adds candidate refs without adding claims. The canonical
-# rationale lives at task_filter.WIDE_CLAUSE_BOUNDARY_RE. Pinned by
+# rationale lives at docs/recon-prose-grammar.md §"WIDE_CLAUSE_BOUNDARY_RE". Pinned by
 # tests/test_completion_claim_gate.py::TestClauseBoundaryIsolation.
 # The accepted cost is recall on a coordinated subject: 'task 1985 and task
 # 1986 landed' claims only 1986, the ref nearest the marker (pinned by
@@ -387,17 +430,6 @@ def _blank_quotations(text: str) -> str:
     return _QUOTATION_RE.sub(blank_a_mention, text)
 
 
-_NON_VERIDICAL_CUE_RE: re.Pattern[str] = re.compile(
-    r'(?<![-\w])(?:if|whether|unless|in\s+case)(?![-\w])',
-    re.IGNORECASE,
-)
-_TEMPORAL_CUE: str = (
-    r'(?<![-\w])(?:when(?:ever)?|once|after|before|until|till|as\s+soon\s+as|the\s+day)'
-)
-_TEMPORAL_CUE_RE: re.Pattern[str] = re.compile(_TEMPORAL_CUE + r'(?![-\w])', re.IGNORECASE)
-_PRESENT_AUXILIARY_RE: re.Pattern[str] = re.compile(
-    r'\b(?:has|have|is|are)\b', re.IGNORECASE,
-)
 _IMPERATIVE_HEAD_RE: re.Pattern[str] = re.compile(
     r'(?:^|(?<=\()|(?<=:\s)|(?<=[—–]\s))\s*'
     r'(?:[-*•]\s+|\(?\d+[.)]\s+)?(?:please\s+)?'
@@ -407,30 +439,47 @@ _IMPERATIVE_HEAD_RE: re.Pattern[str] = re.compile(
 )
 
 # A mood scope opens at a cue and runs to the next binding barrier (or clause
-# end); a marker inside it is not asserted. Three cue classes: non-veridical
+# end); a marker inside it is not asserted. Four cue classes: non-veridical
 # (if/whether/unless/in case) and imperative heads (check/verify/confirm...)
 # always blank; a temporal cue blanks only a PRESENT-tense scope, because
 # present tense in a temporal clause is future reference ('once #N has
 # landed') while simple past is narrative and presupposes the event ('after
-# task 5 landed'). Each row is (cue, tense gate); None means always blank.
-# A verbless temporal clause ('holds once merged') has no tense to read; binding
-# handles it instead (_FORWARD_ONLY_LEAD_RE).
+# task 5 landed'); a 'describe' scope blanks only when it holds an 'as' complement
+# headed by a completion marker, because 'describes task N as landed' reports another
+# source's characterisation while 'describes how task N merged' presupposes it, and a
+# bare 'as' ('merged as planned', 'filed as #2228') heads no such complement (pinned by
+# tests/test_completion_claim_mood.py::TestReportedDescriptionsAreNotClaims).
+# Each row is (cue, scope gate): evidence the scope must contain before it is
+# blanked, where None means always blank. A firing gate blanks the WHOLE scope, cue
+# to barrier, not just the evidence it matched: a describe gate also blanks any
+# predicate of the writer's own that sits between the cue and the 'as'.
+# The imperative head is clause-initial, so it is the one row outside
+# _MID_CLAUSE_MOOD_CUES. A verbless temporal clause ('holds once merged') has no
+# tense to read; binding handles it instead (_FORWARD_ONLY_LEAD_RE).
 # Pinned by tests/test_completion_claim_mood.py::TestNonAssertiveScopes.
 _MOOD_SCOPES: tuple[tuple[re.Pattern[str], re.Pattern[str] | None], ...] = (
-    (_NON_VERIDICAL_CUE_RE, None),
+    *(
+        (re.compile(cue + r'(?![-\w])', re.IGNORECASE), scope_gate)
+        for cue, scope_gate in _MID_CLAUSE_MOOD_CUES
+    ),
     (_IMPERATIVE_HEAD_RE, None),
-    (_TEMPORAL_CUE_RE, _PRESENT_AUXILIARY_RE),
 )
 
 
-def _blank_mood_scopes(clause: str) -> str:
-    """*clause* with every non-assertive mood scope blanked, offsets preserved."""
-    chars = list(clause)
-    for cue_re, tense_gate in _MOOD_SCOPES:
-        for cue in cue_re.finditer(clause):
+def _blank_mood_scopes(stripped: str, clause: str) -> str:
+    """*stripped* with every non-assertive mood scope blanked, offsets preserved.
+
+    A scope's cue and gate are read from *stripped*, but the barrier ending it
+    from the unstripped *clause*: a governed-verb tail can swallow the barrier
+    word itself ('if we let it be and task N was merged'), and a scope that ran
+    past it would blank the asserted claim beyond.
+    """
+    chars = list(stripped)
+    for cue_re, scope_gate in _MOOD_SCOPES:
+        for cue in cue_re.finditer(stripped):
             barrier = _BINDING_BARRIER_RE.search(clause, cue.end())
             scope_end = barrier.start() if barrier else len(clause)
-            if tense_gate is None or tense_gate.search(clause, cue.end(), scope_end):
+            if scope_gate is None or scope_gate.search(stripped, cue.end(), scope_end):
                 chars[cue.start():scope_end] = ' ' * (scope_end - cue.start())
     return ''.join(chars)
 
@@ -445,9 +494,10 @@ def _strip_exemptions(clause: str) -> str:
     same number of spaces, so an offset in the result is an offset in
     *clause*, which is what lets a marker found here bind to a ref found there.
     """
+    stripped = clause
     for stripper in _EXEMPTION_STRIPPERS:
-        clause = stripper.sub(_blank, clause)
-    return _blank_mood_scopes(clause)
+        stripped = stripper.sub(_blank, stripped)
+    return _blank_mood_scopes(stripped, clause)
 
 
 @dataclass(frozen=True, slots=True)
@@ -672,13 +722,6 @@ class _Marker:
     start: int
     end: int
     kind: ClaimKind
-
-
-_MARKER_FAMILIES: tuple[tuple[re.Pattern[str], ClaimKind], ...] = (
-    (APPLIED_WORK_RE, 'applied_work'),
-    (DISPOSITION_RE, 'disposition'),
-    (FILING_DISPATCH_RE, 'filing_dispatch'),
-)
 
 
 def _marker_spans(stripped_clause: str) -> list[_Marker]:

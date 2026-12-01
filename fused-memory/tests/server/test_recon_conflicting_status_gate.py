@@ -22,7 +22,7 @@ _PROJECT_ID = 'dark_factory'
 
 # (task 3403) The same conflicting framing, but with a dotted technical token —
 # a config filename — between the ref and its status marker. Byte-identical to
-# the unit fixture in test_task_filter.py, keeping the unit and gate layers in
+# the unit fixture in test_recon_prose_grammar.py, keeping the unit and gate layers in
 # lockstep. Before the clause-splitter widening every dot ended a clause, so
 # this shattered into '...Task 4802 (tracked in dark-factory-orchestrator' +
 # 'yaml) is still pending', divorcing the ref from 'still pending': the

@@ -22,12 +22,13 @@ __all__ = [
     'git_output',
     'landed_lines',
     'module_key',
+    'path_churn',
     'path_class',
 ]
 
 
 class GitUnavailable(Exception):
-    """git is not installed, the directory is not a repository, or git failed for another reason."""
+    """git is missing or cannot be spawned, the directory is not a repository, or git failed."""
 
 
 class GitObjectMissing(Exception):
@@ -119,6 +120,8 @@ def _run_git(
         raise GitTimeout(f'git {args[0]} in {os.fspath(repo)} exceeded {timeout_s}s') from exc
     except FileNotFoundError as exc:
         raise GitUnavailable(f'no git binary to run in {os.fspath(repo)}') from exc
+    except OSError as exc:
+        raise GitUnavailable(f'cannot spawn git in {os.fspath(repo)}: {exc}') from exc
 
 
 def _classify_failure(
@@ -153,9 +156,10 @@ def git_output(
     return result.stdout
 
 
-def _numstat(
+def path_churn(
     repo: str | os.PathLike[str], base_sha: str, sha: str, timeout_s: float
 ) -> list[tuple[str, int]]:
+    """One (path, added + deleted lines) row per path ``base_sha..sha`` changes; binary reads 0."""
     stdout = git_output(
         repo, ['diff', '--numstat', '--no-renames', '-z', base_sha, sha], timeout_s,
         objects=(base_sha, sha),
@@ -179,7 +183,7 @@ def landed_lines(
     """
     by_class: Counter[PathClass] = Counter()
     by_module: Counter[str] = Counter()
-    for path, lines in _numstat(repo, base_sha, sha, timeout_s):
+    for path, lines in path_churn(repo, base_sha, sha, timeout_s):
         if lines == 0:
             continue
         cls = path_class(path)

@@ -1126,7 +1126,6 @@ class TestConsolidationAutoLeavesAreGreenTier:
         'member_max': 12,
         'claim_max_chars': 120,
         'max_auto_per_cycle': 1,
-        'max_gate_filings_per_cycle': 0,
         'backlog_multiplier': 2,
         'canonical_absent_bonus': 3.0,
         'refusal_streak_threshold': 3,
@@ -1149,7 +1148,10 @@ class TestConsolidationAutoLeavesAreGreenTier:
 
     def test_the_schema_actually_declares_the_leaves(self):
         """Guards the derivation itself: an empty set would pass vacuously."""
-        assert len(self.LEAVES) == 22, self.LEAVES
+        assert len(self.LEAVES) == 21, self.LEAVES
+
+    def test_the_retired_gate_filing_cap_is_not_reloadable(self):
+        assert 'consolidation_auto.max_gate_filings_per_cycle' not in RELOADABLE_FIELDS
 
     def test_every_leaf_is_allowlisted(self):
         expected = {f'consolidation_auto.{name}' for name in self.LEAVES}

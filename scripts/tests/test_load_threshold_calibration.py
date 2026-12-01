@@ -615,6 +615,26 @@ def test_the_ladder_lands_in_the_trailing_json(tmp_path: Path):
     assert at_eight['hold_fraction'] == pytest.approx(0.0)
 
 
+def test_the_io_full_arm_reads_its_recorded_metric(tmp_path: Path):
+    """Task 11899: the io "full" arm calibrates from the already-recorded series.
+
+    3, 5 and 8 are the ruling's evaluated candidates, 8 the shipped default.
+    """
+    db = seed_db(tmp_path / 'db.sqlite', {
+        'psi_io_full_avg10': [0.5] * 90 + [9.0] * 10,
+    })
+
+    result = run_script('--db', str(db), '--arm', 'io_full_avg10', '--no-report')
+    assert result.returncode == 0, result.stderr
+
+    payload = trailing_json(result.stdout)
+    assert ('psi_io_full_avg10', None) in series_keys(payload, 'percentiles'), payload
+    candidates = series_entry(payload, 'holds', 'psi_io_full_avg10')['candidates']
+    by_threshold = {c['threshold']: c for c in candidates}
+    assert {3.0, 5.0, 8.0} <= set(by_threshold)
+    assert by_threshold[8.0]['hold_fraction'] == pytest.approx(0.1)
+
+
 def test_a_per_leaf_arm_reports_per_leaf_and_is_never_pooled(tmp_path: Path):
     """Averaging seven unrelated projects' CPU pressure describes nothing."""
     db = seed_db(tmp_path / 'db.sqlite', {
@@ -1913,8 +1933,9 @@ def test_the_real_defaults_shell_answers_on_this_host():
 
     assert degradations == [], degradations
     assert defaults is not None
-    # The three leaves PRD §6.2 writes that are already the shipped default —
-    # the comparison detail (D) exists to make.
+    # Leaves MAIN's model carries on both sides of task 11899's merge
+    # (io_some_avg10 keeps its field, now defaulting to None), so this holds
+    # whichever code MAIN is on.
     assert {'mem_some_avg10', 'mem_full_avg10', 'io_some_avg10'} <= set(defaults)
 
 

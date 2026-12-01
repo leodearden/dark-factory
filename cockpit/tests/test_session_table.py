@@ -543,10 +543,11 @@ class TestFormatVisibleCount:
 class TestFocusMarker:
     """The per-row focusability cue: can Enter raise a terminal for this row?
 
-    `display` is the only thing that makes a row focusable, and
-    session_table restates that rule rather than importing decision_queue
-    (which imports session_table -- a reverse import would be a cycle), so
-    test_agrees_with_resolve_target below is what keeps the two honest.
+    A row is focusable when it has a `display` whose kind a backend serves.
+    session_table restates the display half rather than importing
+    decision_queue (which imports session_table -- a reverse import would be
+    a cycle), so test_agrees_with_resolve_target below is what keeps the two
+    honest.
     """
 
     def test_record_with_display_is_focusable(self):
@@ -581,12 +582,20 @@ class TestFocusMarker:
             assert len(marker) == 1
             assert marker not in status_vocabulary
 
-    def test_unrecognized_display_kind_still_reads_focusable_fail_soft(self):
-        """An unrecognized kind is still a real terminal somewhere, so it
-        must never be mislabelled unactionable (fail-soft, PRD §2)."""
+    def test_an_unrouted_display_kind_reads_unfocusable(self):
+        """Enter reports "no focus backend" for a kind no backend serves, so
+        the cue must not promise a raise."""
         from cockpit.panes.session_table import focus_marker, is_focusable
 
         record = _make_record(display=session_records.Display(kind='weird', wm_title='t'))
+
+        assert is_focusable(record) is False
+        assert focus_marker(record) == '·'
+
+    def test_a_t3_display_reads_focusable(self):
+        from cockpit.panes.session_table import focus_marker, is_focusable
+
+        record = _make_record(display=session_records.Display(kind='t3', t3_thread_id='th-1'))
 
         assert is_focusable(record) is True
         assert focus_marker(record) == '▸'
@@ -596,24 +605,28 @@ class TestFocusMarker:
         [
             session_records.Display(kind='wm', wm_title='t'),
             session_records.Display(kind='tmux', tmux_target='sess:0.1'),
+            session_records.Display(kind='t3', t3_thread_id='th-1'),
             session_records.Display(kind='weird', wm_title='t'),
             None,
         ],
-        ids=['wm', 'tmux', 'unrecognized-kind', 'headless'],
+        ids=['wm', 'tmux', 't3', 'unrecognized-kind', 'headless'],
     )
     def test_agrees_with_resolve_target(self, display):
         """SPOT guard: the cue must mean exactly what Enter does.
 
         resolve_target is imported HERE only -- production session_table
-        must not import decision_queue (import cycle). Every display shape
-        the tests above assert on is checked in BOTH directions, so a kind
-        allowlist appearing on either side (resolve_target delegates to
-        _to_display_target, and app.py routes on target.kind) fails loudly
-        rather than leaving the table quietly lying to the operator.
+        must not import decision_queue (import cycle). Enter resolves the
+        target and routes it on target.kind, so a row is focusable exactly
+        when a target resolves and its kind is routed. Every display shape
+        the tests above assert on is checked in BOTH directions, so the cue
+        and Enter drifting apart fails loudly rather than leaving the table
+        quietly lying to the operator.
         """
+        from cockpit.backends import is_routed_kind
         from cockpit.panes.decision_queue import resolve_target
         from cockpit.panes.session_table import is_focusable
 
         record = _make_record(display=display)
+        target = resolve_target(record, {})
 
-        assert is_focusable(record) == (resolve_target(record, {}) is not None)
+        assert is_focusable(record) == (target is not None and is_routed_kind(target.kind))

@@ -3616,7 +3616,7 @@ class TestOrchestratorConfigPrices:
     """
 
     _SEED_KEYS = {
-        'gpt-5.4', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'o4-mini',
+        'gpt-5.4', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'o4-mini',
         'gemini-3.1-pro-preview', 'gemini-3-flash',
     }
 
@@ -3628,8 +3628,8 @@ class TestOrchestratorConfigPrices:
         assert config.prices['gpt-5.4'].output_per_1m == 10.00
         assert config.prices['gpt-6-astra'].input_per_1m == 10.00
         assert config.prices['gpt-6-astra'].output_per_1m == 50.00
-        assert config.prices['gpt-6.1-sol'].input_per_1m == 2.00
-        assert config.prices['gpt-6.1-sol'].output_per_1m == 10.00
+        assert config.prices['gpt-6.2-sol'].input_per_1m == 2.00
+        assert config.prices['gpt-6.2-sol'].output_per_1m == 10.00
         assert config.prices['gpt-6.1-terra'].input_per_1m == 1.00
         assert config.prices['gpt-6.1-terra'].output_per_1m == 5.00
         assert config.prices['o4-mini'].input_per_1m == 1.10
@@ -3652,7 +3652,7 @@ class TestOrchestratorConfigPrices:
     @pytest.mark.usefixtures("code_default_config")
     def test_sol_and_terra_seed_their_published_cached_input_rates(self):
         prices = OrchestratorConfig().prices
-        assert prices['gpt-6.1-sol'].cached_input_per_1m == 0.10
+        assert prices['gpt-6.2-sol'].cached_input_per_1m == 0.10
         assert prices['gpt-6.1-terra'].cached_input_per_1m == 0.05
 
     def test_default_price_table_matches_defaults_yaml(self):
@@ -3718,6 +3718,7 @@ class TestRoleEnvOverridesConfig:
         config = OrchestratorConfig()
         assert config.role_env_overrides == {}
 
+    @pytest.mark.usefixtures("code_default_config")
     def test_nested_per_role_map_round_trips(self):
         role_map = {
             'judge': {
@@ -3728,6 +3729,7 @@ class TestRoleEnvOverridesConfig:
         config = OrchestratorConfig(role_env_overrides=role_map)
         assert config.role_env_overrides == role_map
 
+    @pytest.mark.usefixtures("code_default_config")
     def test_unknown_role_key_warns_but_does_not_raise(
         self, caplog: pytest.LogCaptureFixture,
     ):
@@ -4718,3 +4720,73 @@ class TestProjectReviewConfig:
         review = project_review_config(tmp_path)
 
         assert review.briefing_path == load_packaged_defaults()['review']['briefing_path']
+
+
+WARM_LANE_WRAPPER_SCRIPTS = (
+    'warm-lane-disk-guard.sh',
+    'warm-lane-audit.sh',
+    'warm-lane-gc.sh',
+    'warm-lane-degenerate-ref-check.sh',
+    'thin-warm-lane.sh',
+)
+
+
+class TestWarmLaneDfPreferredScripts:
+    """``git.warm_lane_df_preferred_scripts`` lists wrapper scripts that resolve
+    dark-factory's copy first (task 7864, PRD D3 as amended)."""
+
+    def test_default_is_empty_and_not_shared(self):
+        from orchestrator.config import GitConfig
+
+        first, second = GitConfig(), GitConfig()
+        assert first.warm_lane_df_preferred_scripts == []
+        assert first.warm_lane_df_preferred_scripts is not second.warm_lane_df_preferred_scripts
+
+    @pytest.mark.parametrize('name', WARM_LANE_WRAPPER_SCRIPTS)
+    def test_every_wrapper_script_name_round_trips(self, name):
+        from orchestrator.config import GitConfig
+
+        cfg = GitConfig.model_validate({'warm_lane_df_preferred_scripts': [name]})
+        assert cfg.warm_lane_df_preferred_scripts == [name]
+
+    @pytest.mark.parametrize('name', [
+        'seed-warm-lane.sh',
+        'refresh-warm-base.sh',
+        'warm-lane-gc-sweep.sh',
+        'provision-warm-lane-fs.sh',
+        'lib_lane_state.sh',
+        'scripts/warm-lane-gc.sh',
+        'warm-lane-gc',
+    ])
+    def test_a_name_no_wrapper_resolves_is_rejected_by_name(self, name):
+        from orchestrator.config import GitConfig
+
+        with pytest.raises(ValidationError) as exc:
+            GitConfig.model_validate({'warm_lane_df_preferred_scripts': [name]})
+        [err] = exc.value.errors()
+        assert err['type'] == 'literal_error'
+        assert err['loc'] == ('warm_lane_df_preferred_scripts', 0)
+        assert err['input'] == name
+
+    def test_the_leaf_is_green_tier_reloadable(self):
+        assert 'git.warm_lane_df_preferred_scripts' in RELOADABLE_FIELDS
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_apply_reload_reaches_the_held_git_config(self):
+        from orchestrator.config import GitConfig
+
+        live = OrchestratorConfig()
+        held = live.git
+        fresh = OrchestratorConfig(
+            git=GitConfig(warm_lane_df_preferred_scripts=['warm-lane-gc.sh']),
+        )
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is True
+        assert report['error'] is None
+        assert report['applied']['git.warm_lane_df_preferred_scripts'] == {
+            'old': [], 'new': ['warm-lane-gc.sh'],
+        }
+        assert report['restart_required'] == {}
+        assert held.warm_lane_df_preferred_scripts == ['warm-lane-gc.sh']

@@ -378,6 +378,8 @@ def _to_display_target(display: Display | None) -> DisplayTarget | None:
         wm_title=display.wm_title,
         wm_window_id=display.wm_window_id,
         tmux_target=display.tmux_target,
+        t3_thread_id=display.t3_thread_id,
+        t3_environment_id=display.t3_environment_id,
     )
 
 

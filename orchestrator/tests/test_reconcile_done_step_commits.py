@@ -16,11 +16,11 @@ fixes that:
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _unreadable_head import make_head_unreadable
 
 from orchestrator.agents.invoke import AgentResult
@@ -38,28 +38,16 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 # git_repo/config/git_ops fixtures.
 
 
+# Ignoring .task/ keeps GitOps.commit's `git add -A` from staging .task/metadata.json,
+# which a reconcile test's `git reset --hard <base>` would wipe, breaking read_base_commit().
+_TASK_IGNORING_LIB_SEED = RepoSeed(
+    files=(('.gitignore', '.task/\n'), ('lib.py', 'x = 1\n')), message='Initial',
+)
+
+
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
-    return repo
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    # Mirror this repo's root .gitignore `.task/` entry (see
-    # GitOps.commit's / GitOps.has_uncommitted_work's docstrings): without
-    # this, `git add -A` in git_ops.commit() would stage .task/metadata.json
-    # into the test's real commits, and the reconcile tests' `git reset
-    # --hard <base>` (simulating a rebase orphaning a commit) would then
-    # wipe .task/ along with it — silently breaking read_base_commit().
-    (repo / '.gitignore').write_text('.task/\n')
-    (repo / 'lib.py').write_text('x = 1\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial'], cwd=repo)
+    return seed_repo(tmp_path / 'repo', _TASK_IGNORING_LIB_SEED)
 
 
 @pytest.fixture
@@ -109,7 +97,7 @@ class TestGetCommitChangedFiles:
         result = await git_ops.get_commit_changed_files(root_sha)
 
         # The root commit ("Initial") introduces both the fixture's
-        # .gitignore and lib.py — see _init_repo.
+        # .gitignore and lib.py — see _TASK_IGNORING_LIB_SEED.
         assert sorted(result) == ['.gitignore', 'lib.py']
 
     async def test_nonexistent_sha_returns_empty_list(self, git_repo, git_ops):

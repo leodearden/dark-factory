@@ -19,6 +19,11 @@ order:
 3. Neither → a WARNING naming **both** tried paths, and the wrapper's
    existing fail-soft sentinel.
 
+A name listed in `git.warm_lane_df_preferred_scripts` swaps steps 1 and 2, so
+dark-factory's copy is tried first; the both-paths WARNING still names both,
+in that order. See
+`orchestrator/src/orchestrator/config.py::GitConfig.warm_lane_df_preferred_scripts`.
+
 Project-first is PRD decision D3: a project that has invested in its own
 warm-lane tooling keeps it, and dark-factory's copy is the floor rather than
 the ceiling. Resolution is repo-relative (`Path(__file__).resolve().parents[2]
@@ -154,6 +159,15 @@ this directory as proof its libs actually travelled along.
 PRD §5 contract: seeding a lane and refreshing the warm base are inherently
 project-specific (what to build, what to prime), so dark-factory names them
 rather than implements them.
+
+What dark-factory does hand `refresh-warm-base.sh` is the commit the
+`_merge-verify` target was built at, as the git ref
+`refs/dark-factory/warm-base/merge-verify-built-at`. It is written at a
+landing whose own verify passed in `_merge-verify`, and deleted at every reset
+of that lane, so it exists only while the target holds that commit's finished
+build. A rebased landing's HEAD is not that commit, so the project script
+should stamp the base with the ref, not with `--landed-commit` (task 6696;
+`orchestrator/src/orchestrator/warm_base_promote.py`).
 
 ## Documented deltas from the reify sources
 
@@ -309,7 +323,7 @@ overlooked, because the deferral was measured; the resolution is appended to it.
   left false). It was deferred with the cost measured, not overlooked:
 
   - The rendered glob
-    `_merge-*,_solo-*,_substrate-gate-*,_merge-verify,_offline-deep,.lane-state,.task-meta,_mainprobe-*,_mainsweep-*,_iact-*`
+    `_merge-*,_solo-*,_substrate-gate-*,_merge-verify,_offline-deep,.lane-state,.task-meta,_mainprobe-*,_mainsweep-*,_driftcheck-*,_iact-*`
     is behaviourally **indistinguishable** from gc.sh's then-current default
     under any black-box test: `_merge-verify` is already covered by `_merge-*`,
     and `.lane-state`/`.task-meta` are dot-prefixed while gc.sh's candidate loop

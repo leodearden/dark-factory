@@ -3,8 +3,8 @@
 Distinct from ``test_startup_completion_fixtures.py``, which is about the
 committed CORPUS.  This module pins the two hygiene contracts of the probe
 itself — the capture-time redaction gate (:func:`startup_completion_probe._gate`
-/ ``_scrub_value``) and the lifecycle of the OAuth-bearing ``TaskConfigDir`` that
-``run_live_probe`` writes a live access token into.
+/ ``_scrub_value``) and the lifecycle of the ``TaskConfigDir`` that
+``run_live_probe`` spawns the CLI against.
 
 MUTATION-CHECKED, because this module has a specific way of going vacuous: the
 probe's own degradation handler returns a ``redaction_failed`` row that is clean
@@ -21,7 +21,7 @@ them did.
 Every test here is fast, OFFLINE and SANDBOXED: the ``run_live_probe`` tests
 inject their failure before ``subprocess.Popen``, monkeypatch
 ``_cli_version``/``_oauth_token`` and pin ``TaskConfigDir`` at ``tmp_path``, so
-nothing spawns a CLI, nothing spends money and no real token is ever written.
+nothing spawns a CLI, nothing spends money and no real token is ever read.
 Sandboxed is the third leg and not automatic: ``run_live_probe`` opens with a
 dead-PID sweep that recursively deletes under the real system tempdir, so the
 autouse ``_confine_stale_dir_sweep`` fixture re-bases it under ``tmp_path``.  No
@@ -1065,7 +1065,7 @@ class TestGateDegradesPerGatedShape:
 
 
 # ---------------------------------------------------------------------------
-# run_live_probe: lifecycle of the OAuth-bearing config dir
+# run_live_probe: lifecycle of the probe's config dir
 # ---------------------------------------------------------------------------
 
 #: Obviously fake, mirroring ``TestCorpusSecretHygiene``'s synthetic payload
@@ -1096,9 +1096,9 @@ def probe_recorder(monkeypatch, tmp_path) -> Iterator[_ProbeRecorder]:
     """Make ``run_live_probe`` offline and record what it allocates.
 
     ``_cli_version`` and ``_oauth_token`` are stubbed so no ``claude --version``
-    subprocess runs and no REAL token is ever written; ``TaskConfigDir`` is the
-    genuine class, only re-based under ``tmp_path`` so the credential write and
-    the cleanup being tested are the real ones.
+    subprocess runs and no REAL token is ever read; ``TaskConfigDir`` is the
+    genuine class, only re-based under ``tmp_path`` so the cleanup being tested
+    is the real one.
 
     Reclaims every stub dir it saw on the way out, so a test that deliberately
     makes the probe's own stub-dir teardown fail cannot litter the system tempdir.
@@ -1182,13 +1182,17 @@ def _inject(kind: str, monkeypatch, recorder: _ProbeRecorder) -> type[Exception]
     """
     if kind == 'build_argv':
         def _boom_build_argv(*args: Any, **kwargs: Any):
-            # Assert the credential-bearing window is REAL before failing in it,
-            # so this test cannot pass vacuously against a probe that (say)
-            # stopped writing credentials at all.
+            # Assert the window is REAL before failing in it: the dir the
+            # teardown must reclaim already exists here, so this test cannot
+            # pass vacuously against a probe that built nothing to leak.
             config = recorder.configs[-1]
-            assert (config.path / '.credentials.json').exists(), (
-                'the OAuth token must already be on disk at this injection point, '
+            assert config.path.is_dir(), (
+                'the config dir must already exist at this injection point, '
                 'or the leak this test defends against would not exist'
+            )
+            assert not (config.path / '.credentials.json').exists(), (
+                'the probe must not put a token at rest in its config dir: the CLI '
+                'authenticates from CLAUDE_CODE_OAUTH_TOKEN in its env alone'
             )
             raise RuntimeError('injected: _build_argv')
 
@@ -1235,19 +1239,19 @@ def injected_failure(request, monkeypatch, probe_recorder) -> type[Exception]:
 
 
 class TestRunLiveProbeCleanup:
-    """An exception before the spawn must not leak the OAuth-bearing config dir.
+    """An exception before the spawn must not leak the probe's config dir.
 
-    ``run_live_probe`` writes a LIVE OAuth access token to
-    ``<tmp>/claude-config-startup-probe-<mode>-<pid>/.credentials.json`` (mode
-    0600) and only ``config.cleanup()`` — reached solely through the ``finally``
-    of a ``try`` that opens several statements LATER — ever removes it.  Any
-    raise in between (a missing ``claude`` binary, a full /tmp, an
-    interpreter-level error in argv/env construction) strands a real token on
-    disk indefinitely: ``TaskConfigDir`` is constructed with the default
-    ``cleanup_at_exit=False``, and no sweep covers this prefix.
+    ``run_live_probe`` creates ``<tmp>/claude-config-startup-probe-<mode>-<pid>/``
+    and only ``config.cleanup()`` — reached solely through the ``finally`` of a
+    ``try`` that opens several statements LATER — ever removes it.  Any raise in
+    between (a missing ``claude`` binary, a full /tmp, an interpreter-level
+    error in argv/env construction) strands that dir on disk indefinitely:
+    ``TaskConfigDir`` is constructed with the default ``cleanup_at_exit=False``,
+    and no sweep covers this prefix.
 
     Every injection point here is BEFORE ``subprocess.Popen``, so these tests
-    spawn nothing, spend nothing and write only an obviously-fake token.
+    spawn nothing and spend nothing, and the token they hand the probe is
+    obviously fake.
     """
 
     def test_config_dir_does_not_survive_the_exception(
@@ -1258,7 +1262,7 @@ class TestRunLiveProbeCleanup:
         assert probe_recorder.configs, 'the probe never built a config dir — bad injection'
         config_path = probe_recorder.configs[-1].path
         assert not config_path.exists(), (
-            f'the OAuth-bearing config dir survived the exception: {config_path}'
+            f'the probe config dir survived the exception: {config_path}'
         )
 
     def test_stub_dir_does_not_survive_the_exception(
@@ -1298,7 +1302,7 @@ class TestConfigDirLifetime:
     cannot cover one that escapes it — a ``SystemExit`` from ``main``, a
     ``KeyboardInterrupt`` on a 30-second live run, a raise in the caller between
     probe and write — and ``TaskConfigDir`` defaults to ``cleanup_at_exit=False``,
-    so today nothing reclaims the token dir in those cases either.
+    so today nothing reclaims the config dir in those cases either.
 
     The negation is load-bearing rather than cosmetic: ``TaskConfigDir.__init__``
     registers ``atexit.register(shutil.rmtree, ...)``, so an unconditional
@@ -1313,7 +1317,7 @@ class TestConfigDirLifetime:
         with pytest.raises(exc_type, match='injected'):
             _run_probe(tmp_path, keep_config_dir=False)
         assert probe_recorder.config_kwargs[-1].get('cleanup_at_exit') is True, (
-            'without cleanup_at_exit the token dir survives any exit that escapes '
+            'without cleanup_at_exit the config dir survives any exit that escapes '
             f'run_live_probe; kwargs were {probe_recorder.config_kwargs[-1]!r}'
         )
 
@@ -1416,8 +1420,8 @@ class TestStaleProbeDirSweep:
     """Nothing reclaims a ``startup-probe-`` dir left behind by a SIGKILLed run.
 
     ``atexit`` covers a clean exit and the ``finally`` covers a raise, but no
-    hook survives SIGKILL — and a killed probe leaves a 0600 ``.credentials.json``
-    holding a live OAuth token in /tmp forever.  ``sweep_stale_pid_dirs`` exists
+    hook survives SIGKILL — and a killed probe leaves its config dir, with
+    whatever session state the CLI wrote, in /tmp forever.  ``sweep_stale_pid_dirs`` exists
     for exactly this and is called in production, but it is PREFIX-SCOPED by
     contract and its only caller (``usage_gate``) sweeps ``usage-gate-probe-``,
     so it never touches this probe's dirs.
@@ -1758,8 +1762,7 @@ class TestTeardownIsFailureIsolated:
     IsADirectoryError), and the consequences are exactly the ones the block's own
     comment says are impossible: the original exception is REPLACED by a
     misleading OSError from tidy-up, the child is never reaped, and
-    ``config.cleanup()`` is skipped — leaving a 0600 ``.credentials.json``
-    holding a live OAuth token on disk.
+    ``config.cleanup()`` is skipped — leaving the config dir on disk.
     """
 
     def test_the_original_exception_is_not_masked(
@@ -1772,17 +1775,16 @@ class TestTeardownIsFailureIsolated:
             'caller is told about tidy-up instead of the actual cause'
         )
 
-    def test_the_credential_dir_is_still_reclaimed(
+    def test_the_config_dir_is_still_reclaimed(
         self, probe_recorder, teardown_failure, tmp_path
     ):
-        # Whatever surfaced, the one piece of teardown with security consequences
-        # must have run.
+        # Whatever surfaced, config.cleanup() must have run.
         with pytest.raises((RuntimeError, OSError)):
             _run_probe(tmp_path, **teardown_failure.probe_kwargs)
         config_path = probe_recorder.configs[-1].path
         assert not config_path.exists(), (
             f'a failure while tidying up skipped config.cleanup(): {config_path} '
-            'still holds a 0600 .credentials.json'
+            'survived'
         )
 
     def test_the_failing_step_is_reported_to_stderr(
@@ -1885,15 +1887,14 @@ class TestTeardownIsFailureIsolated:
     def test_a_config_dir_that_survives_cleanup_is_named_on_stderr(
         self, probe_recorder, monkeypatch, tmp_path, capsys
     ):
-        """A FAILED credential-dir removal must not be silent.
+        """A FAILED config-dir removal must not be silent.
 
         ``TaskConfigDir.cleanup()`` is ``rmtree(ignore_errors=True)``, so it
         returns normally whatever happens — meaning the ``_teardown_step`` around
         it can never report anything and a genuinely failed removal (EACCES on a
-        root-owned child, EBUSY, an immutable inode) would leave a 0600
-        ``.credentials.json`` holding a live OAuth access token in /tmp with zero
-        operator signal.  That is the silent fail-soft this repo rejects, in the
-        one teardown step with security consequences.
+        root-owned child, EBUSY, an immutable inode) would leave the config dir
+        in /tmp with zero operator signal.  That is the silent fail-soft this
+        repo rejects.
         """
         real_rmtree = shutil.rmtree
         config_paths: list[Path] = []
@@ -1920,12 +1921,12 @@ class TestTeardownIsFailureIsolated:
             _run_probe(tmp_path)
 
         config_path = probe_recorder.configs[-1].path
-        assert (config_path / '.credentials.json').exists(), (
+        assert config_path.exists(), (
             'the removal was not actually blocked — this test would pass vacuously'
         )
         err = capsys.readouterr().err
         assert str(config_path) in err, (
-            f'the surviving OAuth-bearing dir was never named on stderr, so an '
+            f'the surviving config dir was never named on stderr, so an '
             f'operator has nothing to reclaim by hand; stderr was {err!r}'
         )
         assert 'WARNING' in err

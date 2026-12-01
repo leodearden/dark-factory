@@ -17,13 +17,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from shared.cli_invoke import (
-    AgentFailureKind,
-    AgentResult,
-    classify_agent_failure,
-    is_server_error_status,
-)
+from shared.cli_invoke import AgentFailureKind, AgentResult, classify_agent_failure
 
+from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.zero_work_failure import is_zero_work_failure
 
 # CLI wire value for a run stopped by --max-budget-usd. Task 5521 owns
@@ -40,6 +36,7 @@ class ReviewerFailureKind(enum.StrEnum):
     NO_VERDICT = 'no_verdict'
     AGENT_FAILURE = 'agent_failure'
     EXCEPTION = 'exception'
+    MISATTRIBUTED = 'misattributed'
     UNCLASSIFIED = 'unclassified'
 
 
@@ -74,6 +71,11 @@ _POLICY: Mapping[ReviewerFailureKind, _KindPolicy] = MappingProxyType({
     ),
     ReviewerFailureKind.EXCEPTION: _KindPolicy(
         'reviewer invocation raised', requeue_eligible=False, retry_in_phase=True,
+    ),
+    ReviewerFailureKind.MISATTRIBUTED: _KindPolicy(
+        'verdict cites no file the change under review touches (suspected cross-task misattribution)',
+        requeue_eligible=False,
+        retry_in_phase=False,
     ),
     ReviewerFailureKind.UNCLASSIFIED: _KindPolicy(
         'unclassified reviewer error', requeue_eligible=False, retry_in_phase=True,
@@ -171,7 +173,7 @@ def classify_reviewer_result(result: AgentResult) -> ReviewerFailure:
 def _reviewer_kind(result: AgentResult, agent_kind: AgentFailureKind) -> ReviewerFailureKind:
     if agent_kind is AgentFailureKind.MAX_TURNS:
         return ReviewerFailureKind.TURN_CAP
-    if agent_kind is AgentFailureKind.API_ERROR and is_server_error_status(result.api_error_status):
+    if is_server_error_failure(result):
         return ReviewerFailureKind.SERVER_ERROR
     if is_zero_work_failure(result):
         return ReviewerFailureKind.ZERO_WORK

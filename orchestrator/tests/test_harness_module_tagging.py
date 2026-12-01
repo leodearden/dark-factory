@@ -9,8 +9,10 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from _orch_helpers import assert_update_wire_mode
 from _recording_event_store import _RecordingEventStore
+from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_invoke import AllAccountsCappedException
 from shared.config_models import UsageCapConfig
+from shared.testing import make_gate_mock
 
 import orchestrator.harness as harness_module
 from orchestrator.agents.invoke import AgentResult
@@ -189,6 +191,24 @@ async def test_tag_task_modules_uses_correct_config(harness, config):
         assert call_kwargs['model'] == config.models.module_tagger
         assert call_kwargs['max_turns'] == config.max_turns.module_tagger
         assert call_kwargs['max_budget_usd'] == config.budgets.module_tagger
+
+
+@pytest.mark.asyncio
+async def test_a_gated_tagging_run_declares_background_work(harness):
+    """The tagger tells the allowance reserve it is background work (task 10430)."""
+    harness.scheduler.get_tasks = AsyncMock(return_value=SAMPLE_TASKS)
+    harness.scheduler.update_task = AsyncMock()
+    harness.usage_gate = make_gate_mock()
+
+    agent_result = AgentResult(
+        success=True, output='{}', structured_output={'tasks': []}, cost_usd=0.01,
+    )
+    with patch('orchestrator.harness.invoke_agent', AsyncMock(return_value=agent_result)):
+        await harness._tag_task_modules()
+
+    declared = resolve_work_class(harness.usage_gate.invoke_slot.call_args.kwargs['work_class'])
+    assert declared.kind is WorkKind.BACKGROUND
+    assert declared.role == 'module_tagger'
 
 
 @pytest.mark.asyncio

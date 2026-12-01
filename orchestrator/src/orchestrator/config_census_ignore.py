@@ -31,7 +31,7 @@ inventing a second taxonomy is deliberate: two near-identical vocabularies for
 
 WHY THE CITATION REGEX DELIBERATELY DIFFERS FROM ``TASK_REF_RE``
 ----------------------------------------------------------------
-``fused_memory.reconciliation.task_filter.TASK_REF_RE`` is deliberately
+``fused_memory.reconciliation.recon_prose_grammar.TASK_REF_RE`` is deliberately
 PERMISSIVE — it matches ``task N``, ``df N`` and ``#N`` alike, because its job
 is to find ANY reference in free prose.  This module's job is the opposite:
 per PTODO §6.4 the canonical form is ``#NNNN`` STRICTLY, and ``task NNNN`` is
@@ -102,7 +102,7 @@ CENSUS_IGNORE_ENTRY_KEYS = frozenset({'path', 'reason'})
 
 # Canonical citation form (PTODO §6.4): a '#' immediately followed by 1-5
 # digits.  Strict BY DESIGN — see the module docstring on why this must not be
-# unified with task_filter.TASK_REF_RE.
+# unified with recon_prose_grammar.TASK_REF_RE.
 _CANONICAL_CITE_RE = re.compile(r'#(\d{1,5})\b')
 
 
@@ -243,7 +243,7 @@ def audit_census_ignore_specs(
 
     *status_probe* is the injected task-liveness view (``None`` = "cannot
     know"), mirroring the shape of
-    ``fused_memory.reconciliation.task_filter.nonterminal_completion_claim_task_ids``.
+    ``fused_memory.reconciliation.recon_prose_grammar.nonterminal_completion_claim_task_ids``.
     All task-store access flows through it, so every kind is unit-testable with
     a dict-backed fake and no sqlite at all.
 

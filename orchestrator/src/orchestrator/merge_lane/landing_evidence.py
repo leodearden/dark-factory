@@ -395,6 +395,7 @@ __all__ = [
     'Containment',
     'DifferentialBaseline',
     'DifferentialOutcome',
+    'EvidenceSource',
     'LandingEvidenceVerdict',
     'LandingMethod',
     'LandingReason',
@@ -552,6 +553,19 @@ class DifferentialBaseline(enum.StrEnum):
     #: main with no trusted record.  Its ``^1`` predates only one side of the
     #: merge, so the differential runs no check and reports no signal.
     unavailable = 'unavailable'
+
+
+class EvidenceSource(enum.StrEnum):
+    """``probe['evidence_source']``: which attribution tier answered, or why none could search."""
+
+    #: A commit on main cites the task.
+    citation = 'citation'
+    #: The tip has no merge base with main, so the patch-id tier had no range to search.
+    merge_base_unresolved = 'merge_base_unresolved'
+    #: A commit on main is the tip's patch-id twin.
+    patch_id_equivalent = 'patch_id_equivalent'
+    #: The patch-id tier searched from the fork point and found no twin.
+    no_equivalent_on_main = 'no_equivalent_on_main'
 
 
 @dataclass(frozen=True)
@@ -945,6 +959,14 @@ class LandingVerdict:
             self.accepted
             and self.probe.get('delivered_checks_outcome') == DifferentialOutcome.confirmed
         )
+
+    @property
+    def fork_point_unresolved(self) -> bool:
+        """The patch-id tier had no fork point to search from.
+
+        A reject carrying it describes the detector, not the task.
+        """
+        return self.probe.get('evidence_source') == EvidenceSource.merge_base_unresolved
 
 
 #: Backward-compatible alias for the pre-rename spelling.  ``harness.py`` and
@@ -1384,7 +1406,7 @@ async def _resolve_main_reachable_evidence(
     )
     if citation:
         probe['citation'] = citation
-        probe['evidence_source'] = 'citation'
+        probe['evidence_source'] = EvidenceSource.citation
         return citation
     return await _patch_id_equivalent_on_main(git_ops, head, probe)
 
@@ -1407,17 +1429,15 @@ async def _patch_id_equivalent_on_main(
     base = await git_ops.merge_base_with_main(head)
     probe['merge_base'] = base
     if base is None:
-        # No fork point means no range to search for a replayed twin. Not an
-        # answer about the task — recorded as its own source so it is not read
-        # as "searched and found nothing".
-        probe['evidence_source'] = 'merge_base_unresolved'
+        probe['evidence_source'] = EvidenceSource.merge_base_unresolved
         return None
 
     equivalent = await git_ops.find_equivalent_commit(
         git_ops.project_root, base, head, patch_id_only=True,
     )
     probe['evidence_source'] = (
-        'patch_id_equivalent' if equivalent else 'no_equivalent_on_main'
+        EvidenceSource.patch_id_equivalent if equivalent
+        else EvidenceSource.no_equivalent_on_main
     )
     return equivalent
 
@@ -1854,8 +1874,8 @@ async def branch_work_landed(
     failure there reads as "not degenerate" and the later arms decide), and
     the evidence-resolution tiers degrade to ``no_attribution`` rather than
     ``git_error`` — a refusal that escalates for a human rather than one that
-    re-dispatches, with ``probe['evidence_source']`` naming which tier
-    declined.
+    re-dispatches, with ``probe['evidence_source']`` (an :class:`EvidenceSource`)
+    naming which tier declined.
 
     It NEVER RAISES.  Whatever happens, a verdict comes back — it never
     accepts on doubt and never propagates.

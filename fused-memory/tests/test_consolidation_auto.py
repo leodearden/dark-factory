@@ -36,6 +36,8 @@ from fused_memory.reconciliation.consolidation_auto import (
     ReasonCodeClass,
     build_auto_canonical,
     evaluate_auto_predicate,
+    is_incumbent,
+    shared_category,
 )
 from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
 
@@ -927,7 +929,7 @@ class TestMemberHazards:
 
         MEASURED before the fix, with the rule scoped to canonical-AND-foreign-
         topic: members {m1, X(canonical=True, no topic)} at canonical_count=0
-        -> PASS, retain_ids=('m1', 'X'). `_is_incumbent` rejects X (its topic is
+        -> PASS, retain_ids=('m1', 'X'). `is_incumbent` rejects X (its topic is
         not this one), so nothing stripped it either, and the executor would
         fold or re-stamp an index entry nobody asked it to touch.
 
@@ -1204,7 +1206,7 @@ class TestCountAndMemberSetContradictions:
 
         A canonical of some other topic is ``member_already_canonical`` — a
         member-level hazard — and says nothing about how many canonicals THIS
-        topic has. ``_is_incumbent`` already draws that line and the new rung
+        topic has. ``is_incumbent`` already draws that line and the new rung
         must not blur it.
         """
         members = _members(
@@ -1284,7 +1286,7 @@ class TestCountAndMemberSetContradictions:
         PRD B2's re-emission — one canonical, named in the member list, count
         of one — is the majority verdict over time, so it must stay reachable.
         `>` rather than `>=` is what keeps `canonical_count_contradicted` off
-        it, and `_is_incumbent` is what keeps the widened
+        it, and `is_incumbent` is what keeps the widened
         `member_already_canonical` off it. Either rule over-firing here would
         send every re-emission to a human and make PASS_TAG_ONLY unreachable.
         """
@@ -1823,3 +1825,60 @@ class TestPredicateWaivers:
 
         with pytest.raises(ValueError, match='not_a_code'):
             _judge(members, waived=frozenset({('not_a_code', 'm1')}))
+
+
+class TestFlowHelpers:
+    """``is_incumbent`` and ``shared_category``: the predicate's own definitions, public.
+
+    The executor's code ruling and request build need both, and re-deriving
+    either there would be a second home that can drift from the one the
+    predicate rules with.
+    """
+
+    def test_a_canonical_of_this_topic_is_the_incumbent(self):
+        assert is_incumbent(_member('c', topic=TOPIC, canonical=True), TOPIC)
+
+    @pytest.mark.parametrize(
+        'record',
+        [
+            _member('c', topic='another-topic', canonical=True),
+            _member('c', canonical=True),
+            _member('m', topic=TOPIC),
+            None,
+            UNREADABLE,
+        ],
+        ids=['other-topic-canonical', 'canonical-without-topic', 'plain-member', 'none', 'unreadable'],
+    )
+    def test_nothing_else_is(self, record):
+        assert not is_incumbent(record, TOPIC)
+
+    def test_the_one_category_every_member_carries(self):
+        members = _members(_member('m1'), _member('m2', category='procedural_knowledge'))
+
+        assert shared_category(_proposal(('m1', 'm2')), members) == 'procedural_knowledge'
+
+    def test_two_categories_share_none(self):
+        members = _members(_member('m1'), _member('m2', category='observations_and_summaries'))
+
+        assert shared_category(_proposal(('m1', 'm2')), members) is None
+
+    def test_no_category_shares_none(self):
+        members = _members(_member('m1', category=None), _member('m2', category=None))
+
+        assert shared_category(_proposal(('m1', 'm2')), members) is None
+
+    def test_the_incumbent_category_is_ignored(self):
+        members = _members(
+            _member('c', topic=TOPIC, canonical=True, category='observations_and_summaries'),
+            _member('m1'),
+            _member('m2'),
+        )
+
+        assert shared_category(_proposal(('c', 'm1', 'm2')), members) == 'procedural_knowledge'
+
+    def test_unreadable_and_missing_members_are_ignored(self):
+        members: dict[str, Any] = _members(_member('m1'))
+        members['m2'] = UNREADABLE
+        members['m3'] = None
+
+        assert shared_category(_proposal(('m1', 'm2', 'm3')), members) == 'procedural_knowledge'

@@ -38,6 +38,7 @@ from orchestrator.delivered_checks import DeliveredCheckResult
 from orchestrator.git_ops import CommitEffectProbe, GitOps
 from orchestrator.merge_lane.landing_evidence import (
     LANDING_TALLY,
+    EvidenceSource,
     LandingEvidenceVerdict,
     LandingMethod,
     LandingReason,
@@ -1825,6 +1826,33 @@ class TestRescuedByDeliveredChecks:
         assert verdict.rescued_by_delivered_checks is True
 
 
+def _unattributed(**probe: Any) -> LandingVerdict:
+    return LandingVerdict(
+        accepted=False, evidence_sha=None, reason=LandingReason.no_attribution,
+        probe=probe,
+    )
+
+
+class TestForkPointUnresolved:
+    """A reject whose patch-id tier had no fork point describes the detector."""
+
+    def test_an_unresolved_merge_base_is_an_unresolved_fork_point(self) -> None:
+        verdict = _unattributed(evidence_source=EvidenceSource.merge_base_unresolved)
+        assert verdict.fork_point_unresolved is True
+
+    @pytest.mark.parametrize(
+        'source',
+        [m for m in EvidenceSource if m is not EvidenceSource.merge_base_unresolved],
+    )
+    def test_every_other_source_searched_from_a_fork_point(
+        self, source: EvidenceSource,
+    ) -> None:
+        assert _unattributed(evidence_source=source).fork_point_unresolved is False
+
+    def test_a_probe_naming_no_source_is_not_unresolved(self) -> None:
+        assert _unattributed().fork_point_unresolved is False
+
+
 # ---------------------------------------------------------------------------
 # task 4647 — validate_landing_evidence re-expressed as a MODE over the shared
 # producer family.
@@ -3073,7 +3101,7 @@ class TestContentEquivalenceFallbackContract:
         assert verdict.evidence_sha == _TWIN
         assert verdict.probe['citation'] is None
         assert verdict.probe['content_fallback'] == 'attributed'
-        assert verdict.probe['evidence_source'] == 'patch_id_equivalent'
+        assert verdict.probe['evidence_source'] is EvidenceSource.patch_id_equivalent
         assert verdict.probe['method'] == LandingMethod.content_equivalence
         # Content and anchor are judged on ONE tip (the task-3103 TOCTOU hazard).
         git_ops.branch_content_in_main.assert_awaited_once_with(_TIP)
@@ -3116,7 +3144,8 @@ class TestContentEquivalenceFallbackContract:
         assert verdict.reason == 'no_citation'
         assert verdict.evidence_sha is None
         assert verdict.probe['content_fallback'] == 'unanchored'
-        assert verdict.probe['evidence_source'] == 'merge_base_unresolved'
+        assert verdict.probe['evidence_source'] is EvidenceSource.merge_base_unresolved
+        assert verdict.fork_point_unresolved is True
         git_ops.find_equivalent_commit.assert_not_awaited()
 
     async def test_content_not_equivalent_rejects_no_citation(self) -> None:
@@ -3368,7 +3397,8 @@ class TestContentEquivalenceFallbackRealGit:
 
         assert verdict.reason == 'no_citation'
         assert verdict.probe['content_fallback'] == 'unanchored'
-        assert verdict.probe['evidence_source'] == 'no_equivalent_on_main'
+        assert verdict.probe['evidence_source'] is EvidenceSource.no_equivalent_on_main
+        assert verdict.fork_point_unresolved is False
         assert verdict.evidence_sha is None
 
 

@@ -76,6 +76,11 @@ can never be misread as health.
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+
 import argparse
 import asyncio
 import contextlib
@@ -83,11 +88,9 @@ import hashlib
 import logging
 import os
 import re
-import sys
 import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger('memory_eval_staleness_sweep')
@@ -529,7 +532,8 @@ def unkeyable_successor_refs(refs: list[PointerRef]) -> list[PointerRef]:
     """The ``supersedes`` refs whose source carries no content to key on.
 
     ``fetch_pointer_records`` normalises ``content`` to ``''`` when none of
-    ``_CONTENT_KEYS`` yields a string, and :func:`content_key` of an empty
+    ``fused_memory/utils/mem0_content_keys.py::MEM0_CONTENT_KEYS`` yields a
+    string, and :func:`content_key` of an empty
     string is a CONSTANT. Every content-less source therefore hashes to the
     same value, so two DIFFERENT sources citing one target would share an
     item_key — which :func:`successor_pointer_items` would then fold with
@@ -891,7 +895,7 @@ def combine_surfacing(observations: list[SurfacingObservation]) -> SurfacingObse
 # Family (3) — entries asserting LIVE task state for a terminal task
 #
 # Every predicate this family needs already has a single home in
-# fused_memory.reconciliation.task_filter. Nothing here re-derives one:
+# fused_memory.reconciliation.recon_prose_grammar. Nothing here re-derives one:
 # TASK_REF_RE decides what a task reference is, and
 # frames_live_task_status_as_current_fact decides what counts as asserting
 # live state. See referenced_task_ids/terminal_staleness for why that matters
@@ -934,7 +938,7 @@ def referenced_task_ids(record: dict) -> set[str]:
     live records carrying ``task_id`` — and is normalised to ``str`` because
     it is written as both an int and a string.
     """
-    from fused_memory.reconciliation.task_filter import TASK_REF_RE
+    from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
 
     ids = set(TASK_REF_RE.findall(record.get('content') or ''))
     raw = (record.get('metadata') or {}).get('task_id')
@@ -951,7 +955,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
     the detail) or a bare set of ids, which reports ``'terminal'``.
 
     The live-state judgement is delegated ENTIRELY to
-    ``task_filter.frames_live_task_status_as_current_fact``. That is INV-5,
+    ``recon_prose_grammar.frames_live_task_status_as_current_fact``. That is INV-5,
     but it is also a performance requirement: ``POINT_IN_TIME_CHECK_RE``'s two
     ``(?=.*...)`` lookaheads under ``re.DOTALL`` are quadratic in content
     length (measured 2.2 ms at 424 characters against 794 ms at 4240), and the
@@ -984,7 +988,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
     only. ``deferred`` is NOT terminal, and an entry asserting live state for
     a deferred task is not making a false claim.
     """
-    from fused_memory.reconciliation import task_filter
+    from fused_memory.reconciliation import recon_prose_grammar
 
     statuses = terminal_task_ids if isinstance(terminal_task_ids, dict) else {}
     terminal = set(terminal_task_ids)
@@ -999,7 +1003,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
         if not hits:
             continue
         exposed += 1
-        if not task_filter.frames_live_task_status_as_current_fact(record.get('content') or ''):
+        if not recon_prose_grammar.frames_live_task_status_as_current_fact(record.get('content') or ''):
             continue
         stale += 1
         record_id = str(record.get('id') or '')
@@ -1367,17 +1371,6 @@ and that the Graphiti-primary ones were not — rather than leaving a near-zero
 count to be misread as an empty graph.
 """
 
-_CONTENT_KEYS: tuple[str, ...] = ('data', 'memory', 'content')
-"""Payload keys tried in order for a scrolled record's text.
-
-``data`` is the canonical scroll-payload key and is tried first; ``memory``
-is a search-layer key that can appear stale on a scroll payload; ``content``
-is a defensive third. Same order and same reasoning as δ's ``fetch_memories``
-— the two runners read the same payloads and must agree about which string is
-the memory.
-"""
-
-
 STORE_READ_CONCURRENCY = 8
 """How many store reads either fetch band keeps in flight at once.
 
@@ -1462,6 +1455,7 @@ async def fetch_pointer_records(
             itself adopted.
     """
     from fused_memory.models.scope import Scope
+    from fused_memory.utils.mem0_content_keys import mem0_payload_text
 
     scope = Scope(project_id=project_id)
     records: list[dict[str, Any]] = []
@@ -1483,15 +1477,9 @@ async def fetch_pointer_records(
         }
         for raw in raw_records:
             payload = raw.get('metadata') or {}
-            content = ''
-            for key in _CONTENT_KEYS:
-                value = payload.get(key)
-                if isinstance(value, str) and value:
-                    content = value
-                    break
             records.append({
                 'id': str(raw.get('id') or ''),
-                'content': content,
+                'content': mem0_payload_text(payload),
                 'metadata': payload,
             })
     return records, scan_stats

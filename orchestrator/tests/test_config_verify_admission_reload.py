@@ -23,6 +23,7 @@ from orchestrator.config import (
     apply_reload,
     diff_config,
 )
+from orchestrator.verify import admission_policy
 
 
 @pytest.mark.usefixtures("code_default_config")
@@ -82,6 +83,7 @@ class TestVerifyAdmissionReloadDisposition:
             'verify_admission_order',
             'verify_admission_background_promote_secs',
             'verify_admission_wait_alarm_secs',
+            'verify_admission_priority_age_secs',
         ],
     )
     def test_every_field_is_reloadable(self, field):
@@ -152,6 +154,7 @@ class TestVerifyAdmissionOrderingKnobs:
         assert cfg.verify_admission_order == 'unordered'
         assert cfg.verify_admission_background_promote_secs == 7200.0
         assert cfg.verify_admission_wait_alarm_secs == 43200.0
+        assert cfg.verify_admission_priority_age_secs == 14400.0
 
     def test_an_unknown_order_is_rejected(self):
         with pytest.raises(ValidationError):
@@ -160,8 +163,16 @@ class TestVerifyAdmissionOrderingKnobs:
     def test_arrival_order_is_accepted(self):
         assert OrchestratorConfig(verify_admission_order='arrival').verify_admission_order == 'arrival'
 
+    def test_priority_order_is_accepted(self):
+        assert OrchestratorConfig(verify_admission_order='priority').verify_admission_order == 'priority'
+
     @pytest.mark.parametrize(
-        'field', ['verify_admission_background_promote_secs', 'verify_admission_wait_alarm_secs'],
+        'field',
+        [
+            'verify_admission_background_promote_secs',
+            'verify_admission_wait_alarm_secs',
+            'verify_admission_priority_age_secs',
+        ],
     )
     @pytest.mark.parametrize('bad_value', [0, -1])
     def test_non_positive_ages_are_rejected(self, field, bad_value):
@@ -169,7 +180,12 @@ class TestVerifyAdmissionOrderingKnobs:
             OrchestratorConfig(**{field: bad_value})
 
     @pytest.mark.parametrize(
-        'field', ['verify_admission_background_promote_secs', 'verify_admission_wait_alarm_secs'],
+        'field',
+        [
+            'verify_admission_background_promote_secs',
+            'verify_admission_wait_alarm_secs',
+            'verify_admission_priority_age_secs',
+        ],
     )
     @pytest.mark.parametrize('good_value', [1.5])
     def test_a_positive_fractional_age_is_accepted(self, field, good_value):
@@ -196,3 +212,28 @@ class TestVerifyAdmissionOrderingKnobs:
         assert live.verify_admission_order == 'arrival'
         assert live.verify_admission_background_promote_secs == 60.0
         assert live.verify_admission_wait_alarm_secs == 600.0
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_apply_reload_applies_the_priority_age_in_place(self):
+        live = OrchestratorConfig()
+        fresh = OrchestratorConfig(verify_admission_priority_age_secs=3600.0)
+
+        report = apply_reload(live, fresh)
+
+        assert report['applied']['verify_admission_priority_age_secs'] == {
+            'old': 14400.0, 'new': 3600.0,
+        }
+        assert 'verify_admission_priority_age_secs' not in report['restart_required']
+        assert live.verify_admission_priority_age_secs == 3600.0
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_the_gate_policy_carries_the_priority_age_and_follows_a_reload(self):
+        live = OrchestratorConfig(verify_admission_order='priority')
+        assert admission_policy(live).order == 'priority'
+        assert admission_policy(live).priority_age_secs == 14400.0
+
+        apply_reload(live, OrchestratorConfig(
+            verify_admission_order='priority', verify_admission_priority_age_secs=900.0,
+        ))
+
+        assert admission_policy(live).priority_age_secs == 900.0

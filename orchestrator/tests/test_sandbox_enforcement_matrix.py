@@ -1,8 +1,9 @@
 """Real-kernel Landlock enforcement-matrix suite (test_sandbox_enforcement_matrix).
 
-Pins the 23 rows of ``plans/os-sandbox-worktree-containment-prd.md``'s
+Pins the 26 rows of ``plans/os-sandbox-worktree-containment-prd.md``'s
 §Enforcement matrix (task alpha4; D9; INV-1 machine-pin of the §Write-set
-contract; rows 15-23 are task 4627's docs-only main grant) against the REAL
+contract; rows 15-23 are task 4627's docs-only main grant; rows 24-26 are
+task 12150's markup-guard journal grant) against the REAL
 production chain: ``compute_write_set()`` ->
 ``build_landlock_command()`` -> ``landlock_exec.py``, driven on a real
 landlock-capable kernel (skip-gated elsewhere).
@@ -35,18 +36,24 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from _markup_helpers import INVOKE_CLOSER, closer, param_opener
+from _markup_journal_reader import journal_lines
+from shared.project_layout import escalation_queue_dir, markup_guard_journal_dir
 
 from orchestrator.agents.landlock import (
     _reset_probe as _landlock_reset_probe,
 )
 from orchestrator.agents.landlock import build_landlock_command, is_landlock_available
-from orchestrator.agents.write_set import compute_write_set
+from orchestrator.agents.write_set import compute_write_set, ensure_sandbox_dirs
+from orchestrator.mcp import markup_journal
+from orchestrator.mcp_lifecycle import plan_tools_mcp_server
 
 # subprocess timeout for each sandboxed inner command — comfortably under
 # this suite's 60s per-test pytest-timeout even accounting for scaffold
@@ -168,6 +175,54 @@ def _git(args: list[str], cwd: Path) -> str:
     return result.stdout.strip()
 
 
+#: A sandboxed agent's plan-tools session, in one child process: the server
+#: production launches (argv[2:]), driven by an in-process client, sent one
+#: record_step_deviation whose ``observed`` (argv[1]) carries a leak.
+#: Prints the refusal payload's JSON.
+_PLAN_TOOLS_LEAK_CHILD = '''
+import asyncio
+import sys
+
+from fastmcp import Client
+
+from orchestrator.mcp.plan_tools import server_from_argv
+
+observed, argv = sys.argv[1], sys.argv[2:]
+
+
+async def main():
+    async with Client(server_from_argv(argv)) as client:
+        result = await client.call_tool(
+            'record_step_deviation',
+            {'step_id': 'step-1', 'kind': 'other', 'observed': observed},
+            raise_on_error=False,
+        )
+    print(result.content[0].text)
+
+
+asyncio.run(main())
+'''
+
+#: ``observed`` closed by its own tag, then swallowing ``expected`` and
+#: ``action_taken`` whole and the call's closer.
+_LEAKED_OBSERVED = (
+    'The census rows live in tests/census, not in the scanner.'
+    + closer('observed') + '\n'
+    + param_opener('expected') + 'The step named the scanner module.' + closer('parameter') + '\n'
+    + param_opener('action_taken') + 'Edited the census rows.' + closer('parameter') + '\n'
+    + INVOKE_CLOSER
+)
+
+#: ``observed`` closed by its own tag, then swallowing a parameter
+#: record_step_deviation does not declare, so no repair can recover it.
+_UNREPAIRABLE_OBSERVED = (
+    'The census rows live in tests/census, not in the scanner.'
+    + closer('observed') + '\n'
+    + param_opener('severity') + 'high' + closer('parameter') + '\n'
+    + INVOKE_CLOSER
+)
+
+
 @dataclass
 class _Scaffold:
     """A realistic linked-worktree environment for one enforcement-matrix row,
@@ -192,6 +247,8 @@ class _Scaffold:
     plan_target: Path
     uv_cache: Path
     uv_data: Path
+    tree_sitter_cache: Path
+    cache_sibling: Path
     claude_fleet: Path
     settings_json: Path
 
@@ -200,18 +257,21 @@ def _run_sandboxed(
     scaffold: _Scaffold, inner_cmd: list[str], *, cwd: Path | None = None,
     declared_files: list[str] | None = None,
 ) -> subprocess.CompletedProcess:
-    """Run ``inner_cmd`` landlock-sandboxed, mirroring
-    ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke``
-    exactly: derive the write-set from the scaffold's worktree/home (and the
-    task's *declared_files*) via the real ``compute_write_set()``, feed its
-    ``writable_paths()`` into ``build_landlock_command()`` as
-    ``writable_extras`` (never a hand-rolled path list — INV-5), and run with
-    ``HOME`` redirected to the scaffold's hermetic fake home.
+    """Run ``inner_cmd`` landlock-sandboxed, through the same write-set steps
+    as ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke``:
+    derive the write-set from the scaffold's worktree/home (and the task's
+    *declared_files*) via the real ``compute_write_set()``, pre-create its
+    must-pre-exist carve-outs OUTSIDE the sandbox via the real
+    ``ensure_sandbox_dirs()``, feed its ``writable_paths()`` into
+    ``build_landlock_command()`` as ``writable_extras`` (never a hand-rolled
+    path list — INV-5), and run with ``HOME`` redirected to the scaffold's
+    hermetic fake home.
     """
     write_set = compute_write_set(
         scaffold.worktree, task_id=scaffold.task_id, home=scaffold.home,
         declared_files=declared_files,
     )
+    assert ensure_sandbox_dirs(write_set) == []
     cmd = build_landlock_command(
         inner_cmd, scaffold.worktree, [],
         writable_extras=[str(p) for p in write_set.writable_paths()],
@@ -247,6 +307,31 @@ def _assert_denied(result: subprocess.CompletedProcess, *, side_effect_verified:
     )
 
 
+def _run_sandboxed_plan_tools_leak(
+    scaffold: _Scaffold, observed: str,
+) -> tuple[dict, subprocess.CompletedProcess]:
+    """Send one leaked record_step_deviation through the plan-tools server
+    production launches for an implementer, inside the sandbox, and return
+    the refusal payload with the run. A plan-tools stdio server is a child of
+    the sandboxed CLI, so it inherits the ruleset."""
+    launch = plan_tools_mcp_server(
+        Path(__file__).resolve().parents[1], scaffold.worktree,
+        python_executable=sys.executable, meta_root=scaffold.task_meta,
+        task_root=scaffold.task_root, granted_tools=('record_step_deviation',),
+        caller_role='implementer',
+    )
+    server_args = launch['args'][launch['args'].index('orchestrator.mcp.plan_tools') + 1:]
+    result = _run_sandboxed(
+        scaffold, [sys.executable, '-c', _PLAN_TOOLS_LEAK_CHILD, observed, *server_args],
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout), result
+
+
+def _journal_identity(line: dict) -> dict:
+    return {key: line.get(key) for key in ('fact', 'tool', 'param', 'outcome')}
+
+
 @pytest.fixture
 def landlock_matrix_scaffold():
     """Build a realistic linked-worktree environment under ``/var/tmp``.
@@ -273,9 +358,12 @@ def landlock_matrix_scaffold():
     real production symlink shape); ``~/.local/share/uv/`` pre-created
     as an empty, non-writable-by-contract sibling of the (writable)
     ``~/.cache/uv/``, so row 8's denial is a true EACCES rather than ENOENT;
-    ``~/.claude/fleet/`` pre-created so the ``claude_fleet`` carve-out is
-    grantable at wrap time (row 10 — an absent fleet/ dir would make
-    landlock_exec's ``_add_path`` skip the grant and wrongly deny); and
+    ``~/.cache/other-tool/`` (a non-writable-by-contract ``~/.cache`` peer of
+    the tree-sitter carve-out) pre-created so row 8b's denial is a true
+    EACCES; the ``tree_sitter_cache`` and ``claude_fleet`` carve-outs
+    deliberately left ABSENT, as on a fresh host, so rows 8b and 10 prove
+    ``_run_sandboxed``'s ``ensure_sandbox_dirs`` call creates them in time
+    for landlock to grant them; and
     ``~/.claude/settings.json`` seeded with known JSON content (row 9 — a
     file directly under ``~/.claude/`` rather than under the ``fleet/``
     carve-out, so the write is denied and the seed content lets the test
@@ -343,16 +431,26 @@ def landlock_matrix_scaffold():
         uv_data = home / '.local' / 'share' / 'uv'
         uv_data.mkdir(parents=True)
 
-        # Row 10: ~/.claude/fleet/ must already EXIST at wrap time — landlock_
-        # exec's _add_path skips granting a non-existent writable dir, which
-        # would silently turn this happy-path row into a wrongful denial.
+        # Rows 08b and 10: the tree-sitter and fleet carve-outs are left
+        # absent, as on a fresh host. landlock_exec's _add_path skips a
+        # nonexistent writable dir, so those rows pass only if
+        # _run_sandboxed's ensure_sandbox_dirs call creates them before the
+        # wrap. cache_sibling, by contrast, must exist, or row 08b's denied
+        # half would be vacuous (ENOENT rather than a true EACCES): it is a
+        # second ~/.cache/<tool> peer that must stay read-only, proving the
+        # grant is scoped to the tree-sitter subdir and was not widened to the
+        # whole ~/.cache parent.
+        tree_sitter_cache = home / '.cache' / 'tree-sitter'
+        cache_sibling = home / '.cache' / 'other-tool'
+        cache_sibling.mkdir(parents=True)
         claude_fleet = home / '.claude' / 'fleet'
-        claude_fleet.mkdir(parents=True)
+
         # Row 9: ~/.claude/settings.json is a file directly under ~/.claude/
         # (NOT under the fleet/ carve-out), so it is outside the write set —
         # seeded with known content so the test can assert it stays
         # byte-unchanged after the denied write.
         settings_json = home / '.claude' / 'settings.json'
+        settings_json.parent.mkdir(parents=True)
         settings_json.write_text(json.dumps({'orig': True}))
 
         # One staged change so a row's `git commit` has something to
@@ -380,6 +478,7 @@ def landlock_matrix_scaffold():
             other_task_root=other_task_root,
             plan_symlink=plan_symlink, plan_target=plan_target,
             uv_cache=uv_cache, uv_data=uv_data,
+            tree_sitter_cache=tree_sitter_cache, cache_sibling=cache_sibling,
             claude_fleet=claude_fleet, settings_json=settings_json,
         )
     finally:
@@ -539,6 +638,43 @@ class TestSandboxEnforcementMatrix:
         assert 'data_denied' in result.stdout, result.stdout
         assert not data_marker.exists()
 
+    def test_row08b_tree_sitter_cache_writable_cache_sibling_ro(
+        self, landlock_matrix_scaffold,
+    ):
+        # Task 3382: ~/.cache/tree-sitter is granted so sandboxed roles can
+        # populate tree-sitter's grammar cache instead of hitting EACCES. Not
+        # one of the PRD's frozen twelve — an extension of the uv-cache group,
+        # same $HOME/.cache boundary shape (hence the 08b suffix).
+        # The derivation-level boundary pin, which runs on every host, is
+        # test_write_set.py::TestComputeWriteSetHappyPath::
+        # test_tree_sitter_grant_covers_no_other_cache_peer.
+        scaffold = landlock_matrix_scaffold
+        # A fresh host: the grant must survive because _run_sandboxed
+        # pre-creates the dir outside the sandbox, as _invoke does.
+        assert not scaffold.tree_sitter_cache.exists()
+
+        probe = uuid.uuid4().hex
+        ts_marker = scaffold.tree_sitter_cache / probe
+        sibling_marker = scaffold.cache_sibling / probe
+        inner = [
+            '/bin/sh', '-c',
+            (
+                f'(touch {ts_marker} 2>/dev/null && echo ts_cache_ok || echo ts_cache_denied) && '
+                f'(touch {sibling_marker} 2>/dev/null && echo sibling_ok || echo sibling_denied) && '
+                'echo end'
+            ),
+        ]
+        result = _run_sandboxed(scaffold, inner)
+        assert result.returncode == 0, result.stderr
+        assert 'end' in result.stdout
+        assert 'ts_cache_ok' in result.stdout, result.stdout
+        assert ts_marker.exists()
+        # The load-bearing half: a second ~/.cache/<tool> peer must stay
+        # read-only, proving the fix granted the tree-sitter SUBDIR and did
+        # not silently hand sandboxed roles every other tool cache.
+        assert 'sibling_denied' in result.stdout, result.stdout
+        assert not sibling_marker.exists()
+
     # -- Group 5: ~/.claude narrowing (rows 9/10) -------------------------
 
     def test_row09_claude_settings_denied(self, landlock_matrix_scaffold):
@@ -554,6 +690,8 @@ class TestSandboxEnforcementMatrix:
 
     def test_row10_claude_fleet_allowed(self, landlock_matrix_scaffold):
         scaffold = landlock_matrix_scaffold
+        # A fresh host, as in row 08b: _run_sandboxed must pre-create fleet/.
+        assert not scaffold.claude_fleet.exists()
         target = scaffold.claude_fleet / 'sessions' / 'x'
         result = _run_sandboxed(
             scaffold,
@@ -561,6 +699,73 @@ class TestSandboxEnforcementMatrix:
         )
         assert result.returncode == 0, result.stderr
         assert target.read_text() == 'X'
+
+    # -- Group 6: main-checkout data/ (rows 24/25/26, task 12150) ----------
+
+    def test_row24_plan_tools_markup_fact_reaches_the_main_checkout_journal(
+        self, landlock_matrix_scaffold,
+    ):
+        # The defect's reproducing row: the markup fact journal lives under
+        # the MAIN checkout's data/, which granted nothing before task 12150.
+        scaffold = landlock_matrix_scaffold
+        # A fresh host, as in row 08b: _run_sandboxed must pre-create it.
+        assert not markup_guard_journal_dir(scaffold.main).exists()
+
+        payload, result = _run_sandboxed_plan_tools_leak(scaffold, _LEAKED_OBSERVED)
+
+        assert payload['error_type'] == 'mcp_markup_detected', payload
+        journal = markup_journal.journal_path(scaffold.main, 'plan-tools')
+        assert journal.exists(), f'nothing journalled at {journal}; stderr={result.stderr!r}'
+        lines = journal_lines(scaffold.main, 'plan-tools')
+        assert [_journal_identity(line) for line in lines] == [{
+            'fact': 'markup_detected',
+            'tool': 'record_step_deviation',
+            'param': 'observed',
+            'outcome': 'rejected',
+        }]
+
+    def test_row25_main_checkout_escalation_queue_denied(self, landlock_matrix_scaffold):
+        # A control: it passes before and after task 12150's journal grant,
+        # pinning that the grant is the journal directory only. The queue is
+        # the escalation control plane, written only through its server.
+        scaffold = landlock_matrix_scaffold
+        queue = escalation_queue_dir(scaffold.main)
+        queue.mkdir(parents=True)
+        target = queue / 'esc-forged.json'
+        result = _run_sandboxed(scaffold, ['/bin/sh', '-c', f'printf X > {target}'])
+        assert not target.exists()
+        _assert_denied(result, side_effect_verified=True)
+
+    def test_row26_unrepairable_leak_journals_the_lost_residue(
+        self, landlock_matrix_scaffold,
+    ):
+        # The residue escalation cannot be filed from inside the sandbox,
+        # because data/escalations is not granted (row 25). The loss is
+        # journalled beside the fact instead of vanishing.
+        scaffold = landlock_matrix_scaffold
+        assert not markup_guard_journal_dir(scaffold.main).exists()
+
+        payload, result = _run_sandboxed_plan_tools_leak(scaffold, _UNREPAIRABLE_OBSERVED)
+
+        assert payload['error_type'] == 'mcp_markup_unrepairable', payload
+        assert payload['escalation_id'] is None, payload
+        lines = journal_lines(scaffold.main, 'plan-tools')
+        assert [_journal_identity(line) for line in lines] == [
+            {
+                'fact': 'markup_detected',
+                'tool': 'record_step_deviation',
+                'param': 'observed',
+                'outcome': 'unrepairable',
+            },
+            {
+                'fact': 'markup_record_lost',
+                'tool': 'record_step_deviation',
+                'param': 'observed',
+                'outcome': 'lost',
+            },
+        ], f'stderr={result.stderr!r}'
+        assert lines[1]['cause'] == 'queue_unopened', lines[1]
+        assert not escalation_queue_dir(scaffold.main).exists()
 
 
 _DOCS_DECLARED = ['docs/existing.md', 'docs/prds/new.md', 'CLAUDE.md']

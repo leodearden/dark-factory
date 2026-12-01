@@ -20,14 +20,17 @@ from typing import Any, Literal
 from shared.verify_admission import is_gated_role
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.task_priority import TaskAge, task_age
 from orchestrator.verify_admission_gate import (
     AdmissionGrant,
     AdmissionOrder,
     AdmissionPlan,
     AdmissionRequest,
+    PriorityReading,
 )
 
 PlanOutcome = Literal['returned', 'raised']
+AgeFrom = Literal['anchor', 'plan_arrival']
 
 
 def begin_plan(role: str, *, task_id: str | None) -> AdmissionPlan | None:
@@ -54,6 +57,12 @@ class AdmissionLeg:
     ``HolderView.held_secs`` does. ``slot_held`` False means the flock failed
     open and the leg ran without cross-process gating.
 
+    ``tier``, ``base_tier``, ``age_secs`` and ``age_from`` are what a
+    ``'priority'`` pick read for a task leg at its grant; ``age_from`` says
+    whether the age ran from the task's anchor or, lacking one, from the
+    plan's arrival. All four are None for any other leg, and for a row
+    written before they existed.
+
     Every field is JSON-native, so the record crosses ``VerifyResult``'s generic
     wire codec and becomes an event payload with no conversion of its own.
     """
@@ -71,13 +80,17 @@ class AdmissionLeg:
     held_secs: float
     rc: int
     timed_out: bool
+    tier: str | None = None
+    base_tier: str | None = None
+    age_secs: float | None = None
+    age_from: AgeFrom | None = None
 
     @classmethod
     def of(
         cls, grant: AdmissionGrant, *, slot_taken: float, released: float, rc: int, timed_out: bool,
     ) -> AdmissionLeg:
         """The leg *grant* admitted. *slot_taken* and *released* are monotonic times."""
-        return cls(
+        leg = cls(
             plan_id=grant.request.plan_id,
             module=grant.request.module,
             scope_kind=grant.request.scope_kind,
@@ -92,9 +105,41 @@ class AdmissionLeg:
             rc=rc,
             timed_out=timed_out,
         )
+        return leg if grant.reading is None else leg._with_reading(grant.reading)
+
+    def _with_reading(self, reading: PriorityReading) -> AdmissionLeg:
+        return dataclasses.replace(
+            self,
+            tier=reading.priority.tier,
+            base_tier=reading.priority.base_tier,
+            age_secs=_rounded_age(reading.age),
+            age_from=_age_from(reading.age),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
+
+
+def _rounded_age(age: TaskAge) -> float:
+    return round(age.secs, 3)
+
+
+def _age_from(age: TaskAge) -> AgeFrom:
+    return 'anchor' if age.from_anchor else 'plan_arrival'
+
+
+def _priority_at_arrival(plan: AdmissionPlan) -> dict[str, Any] | None:
+    priority = plan.arrival_priority
+    if priority is None:
+        return None
+    age = task_age(priority, now=plan.arrived_at, fallback_anchor=plan.arrived_at)
+    return {
+        'tier': priority.tier,
+        'base_tier': priority.base_tier,
+        'pinned': priority.pinned,
+        'age_secs': _rounded_age(age),
+        'age_from': _age_from(age),
+    }
 
 
 def legs_from_wire(legs: Iterable[AdmissionLeg | Mapping[str, Any]]) -> tuple[AdmissionLeg, ...]:
@@ -131,6 +176,7 @@ def emit_admission_plan(
             'outcome': outcome,
             'order': orders.pop() if len(orders) == 1 else None,
             'plan_arrival_at': plan.arrived_at.isoformat(),
+            'priority_at_arrival': _priority_at_arrival(plan),
             'completed_at': datetime.now(UTC).isoformat(),
             'legs': [leg.to_dict() for leg in legs],
         },

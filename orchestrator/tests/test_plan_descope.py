@@ -16,6 +16,7 @@ from orchestrator.plan_descope import (
     RESCOPED_AT_KEY,
     RESCOPED_BY_KEY,
     RESCOPED_NOTE_KEY,
+    DescopeDisposition,
     DescopedStep,
     InvalidDescopeRecord,
     check_done_step_integrity,
@@ -23,6 +24,7 @@ from orchestrator.plan_descope import (
     descope_record_of,
     done_step_items,
     done_step_records,
+    parse_descoped_steps,
     same_done_record,
 )
 
@@ -288,6 +290,7 @@ def test_from_mapping_names_a_missing_field(field):
 
 def test_dispositions_are_the_closed_vocabulary():
     assert frozenset({'orphan', 'revert', 'ride-along'}) == DESCOPE_DISPOSITIONS
+    assert frozenset(DescopeDisposition) == DESCOPE_DISPOSITIONS
 
 
 # --- (j) descope_record_of --------------------------------------------------
@@ -312,3 +315,28 @@ def test_descope_record_of_returns_exactly_the_present_keys():
 
 def test_descope_record_of_a_plan_without_the_keys_is_empty():
     assert descope_record_of(_plan([_step('step-1')])) == {}
+
+
+# --- the public descope-list parser (task 4033, γ) --------------------------
+
+
+def test_parse_descoped_steps_keeps_valid_entries_and_reports_invalid_ones():
+    valid = _descope('step-1', '309c22ab6f')
+    entries, invalid = parse_descoped_steps(
+        [valid, _descope('step-2', 'c0609049a7', disposition='delete')],
+    )
+    assert entries == (DescopedStep.from_mapping(valid),)
+    assert len(invalid) == 1
+    assert 'disposition' in invalid[0]
+
+
+@pytest.mark.parametrize('raw', [None, []])
+def test_parse_descoped_steps_of_an_absent_or_empty_list_is_empty(raw):
+    assert parse_descoped_steps(raw) == ((), ())
+
+
+def test_parse_descoped_steps_of_a_non_list_reports_the_key():
+    entries, invalid = parse_descoped_steps({'step_id': 'x'})
+    assert entries == ()
+    assert len(invalid) == 1
+    assert DESCOPED_STEPS_KEY in invalid[0]

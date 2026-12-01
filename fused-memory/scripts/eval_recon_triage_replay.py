@@ -518,9 +518,9 @@ class StageCliAsker:
     """Asks recon one worklist through the real Stage-1 CLI invocation, read-only.
 
     Each ask runs under a fresh session id and its own config dir under
-    *config_base*, so every transcript is kept; the OAuth token the gate
-    writes there is removed once the ask ends, however it ends. *usage_gate*
-    is the gate recon's harness runs its stages under.
+    *config_base*, so every transcript is kept; the dir holds no credential,
+    since the stage authenticates from ``CLAUDE_CODE_OAUTH_TOKEN``.
+    *usage_gate* is the gate recon's harness runs its stages under.
     """
 
     def __init__(
@@ -554,22 +554,19 @@ class StageCliAsker:
         config_dir = TaskConfigDir(
             task_id=f'recon-replay-{worklist.batch.name}-{session_id}', base_dir=self._config_base,
         )
-        try:
-            result = await self._run_stage(
-                system_prompt=REPLAY_SYSTEM_PROMPT,
-                payload=worklist.payload,
-                disallowed_tools=list(REPLAY_DISALLOWED),
-                config=self._config,
-                mcp_config={'mcpServers': dict(self._servers)},
-                usage_gate=self._usage_gate,
-                model=self._model,
-                cwd=self._cwd,
-                output_schema=dict(REPLAY_OUTPUT_SCHEMA),
-                session_id=session_id,
-                config_dir=config_dir,
-            )
-        finally:
-            config_dir.remove_credentials()
+        result = await self._run_stage(
+            system_prompt=REPLAY_SYSTEM_PROMPT,
+            payload=worklist.payload,
+            disallowed_tools=list(REPLAY_DISALLOWED),
+            config=self._config,
+            mcp_config={'mcpServers': dict(self._servers)},
+            usage_gate=self._usage_gate,
+            model=self._model,
+            cwd=self._cwd,
+            output_schema=dict(REPLAY_OUTPUT_SCHEMA),
+            session_id=session_id,
+            config_dir=config_dir,
+        )
         return AskReply(
             report=result.report, cost_usd=result.cost_usd, error=result.error,
             model=result.model or self._model,

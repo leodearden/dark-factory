@@ -243,16 +243,20 @@ the proposal names as read this cycle (a missing member hashes as missing). It i
 topic and the claim, which the proposer words freshly each time.
 
 **Memo.** Once per cycle the executor loads the project's unexpired proposal rows and
-indexes the **original** decisions (rows without `reused_from`) made in the last `memo_days`
-(30). A row copied from a memo never extends one.
+indexes the **original** decisions made in the last `memo_days` (30): an adjudication that
+was not reused (`adjudication_reused_from` unset), and a refusal or revert whose decision
+was not copied (`reused_from` unset). A row copied from a memo never extends one.
 
 - *Adjudicator decisions.* Before a call, the executor computes
   `context_key = sha256(identity, members_key, excluded member ids, incumbent content
-  hash)`. An original adjudication with the same key is reused with `reused_from`, and no
-  call is made. What is reused is the verdict, not the row's state: a reused `drop` or
-  `unresolved` ends the proposal as before, and a reused `proceed` (from a `dry_run` row)
-  continues through steps 5 to 8 below under the switches as they are now. So a cluster
-  approved while writes were off executes once they are back on, without a second call.
+  hash)`. An original adjudication with the same key is reused with
+  `adjudication_reused_from`, and no call is made; a reused `drop` or `unresolved` also
+  carries `reused_from`, since its decision is the copy. What is reused is the verdict, not
+  the row's state: a reused `drop` or `unresolved` ends the proposal as before, and a
+  reused `proceed` (from a `dry_run` row) continues through steps 5 to 8 below under the
+  switches as they are now. So a cluster approved while writes were off executes once they
+  are back on, without a second call. Every decision code makes after a reused `proceed` is
+  the row's own.
 - *Code refusals.* The predicate and the rules always run; they are free and their inputs
   (categories, canonicals, config) can change while the members do not. When the same codes
   fire for the same `members_key` as in an original refusal, the row is `refused` with
@@ -365,7 +369,8 @@ not adjudicated and is left out of every denominator), then the call, then the k
 - **Ledger row** (`fm/reconciliation/consolidation_proposal.py`): `ProposalState` gains
   `dropped` and `unresolved`. `ProposalOutcome` gains, each read with a default so existing
   rows still decode: `members_key`, `kept_ids`, `repaired` (`{code: [ids]}`),
-  `effective_claim`, `effective_category`, `reused_from`, and `adjudication`
+  `effective_claim`, `effective_category`, `reused_from`, `adjudication_reused_from`, and
+  `adjudication`
   (`{decision, reason_code, reason, waivers, claim_suggestion, identity, context_key,
   resolved_model, input_tokens, output_tokens, cost_usd, latency_s,
   shown: [{id, content_sha256, text}]}`), where `waivers` are the ones the executor derived

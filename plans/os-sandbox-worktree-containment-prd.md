@@ -166,6 +166,7 @@ admin name (`.git` file → `gitdir`), main-repo common `.git` dir, task id,
 | `<main>/.git/worktrees/<name>/` | RW | index, HEAD.lock, logs/HEAD, COMMIT_EDITMSG, MERGE_* (incl. unlink) |
 | `~/.cache/uv/` | RW | uv cache locks (even warm) |
 | `~/.claude/fleet/` | RW | session-registry hooks |
+| `<main>/data/orchestrator/markup-guard/` | RW | the plan-tools/verdict-tools stdio servers' markup fact journal (task 12150); the only grant under the main checkout's data/, and data/escalations stays read-only |
 | `~/.claude/hooks/state/` | RW | hook state (α1 may drop — see D5) |
 | `/tmp/`, `/dev/` | RW | orchestrator temp files, pytest FIFO, verify-slot semaphores, device nodes |
 | *conditional:* `<project_root>/.git/` | RW | docs-only tasks only — the hook-gated direct-main docs commit (§Docs-only main grant) |
@@ -218,6 +219,9 @@ Invariants:
 | 21 | write `<main>/hooks/pre-commit` | docs-only declared files | permission error; the gate script stays tamper-proof |
 | 22 | create declared new top-level `<main>/NEW.md` | docs-only declared files | permission error (documented limitation) |
 | 23 | rows 3 and 6 shapes with `declared_files` holding a non-docs path | mixed declared files | both still denied |
+| 24 | a sandboxed plan-tools child refuses a repairable markup leak | `<main>/data/` has no `markup-guard/` yet | succeeds; one `markup_detected` line appended to `<main>/data/orchestrator/markup-guard/plan-tools.jsonl` (task 12150) |
+| 25 | write `<main>/data/escalations/<x>` | queue dir exists | permission error; the queue is written only through the escalation server |
+| 26 | a sandboxed plan-tools child refuses an unrepairable markup leak | `<main>/data/` has no `markup-guard/` yet | the residue is not filed, and `data/escalations` is never created; the journal holds the `markup_detected` line and a `markup_record_lost` line with cause `queue_unopened` |
 
 Rows 3 and 6 are unconditional for non-docs tasks; see row 23.
 

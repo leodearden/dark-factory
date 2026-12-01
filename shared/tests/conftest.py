@@ -43,6 +43,9 @@ from shared import usage_gate  # noqa: E402
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
+from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    scrub_secret_env as scrub_secret_env,
+)
 
 
 def pytest_configure(config):
@@ -74,7 +77,7 @@ def reload_module_under_env(monkeypatch):
     during fixture SETUP and so dodged the hazard only by accident.
 
     Shared by every test module in this directory (visible via ``conftest.py``):
-    ``test_usage_gate``, ``test_cli_invoke_integration`` and
+    ``test_cli_invoke_integration`` and
     ``test_startup_completion_fixtures`` via ``test_oauth_accounts.py``, and
     ``test_cli_invoke_integration`` via ``test_cross_account_evidence.py``.
 

@@ -22,6 +22,7 @@ from fused_memory.config.schema import (
     CuratorConfig,
     EmbedderConfig,
     EntityMintConfig,
+    ExtractionRouteConfig,
     FusedMemoryConfig,
     GraphitiBackendConfig,
     LLMConfig,
@@ -36,6 +37,7 @@ from fused_memory.config.schema import (
     TaskStatusConfig,
     YamlSettingsSource,
 )
+from fused_memory.models.enums import MemoryCategory
 from fused_memory.server.mem0_update_authz import (
     resolve_mem0_update_allowed_prefixes,
     resolve_mem0_update_sanctioned_uses,
@@ -316,6 +318,125 @@ class TestLLMConfigClientClass:
         cfg2 = FusedMemoryConfig()
         assert cfg2.llm.providers.openai is not None
         assert cfg2.llm.providers.openai.api_url == 'http://127.0.0.1:1234/v1'
+
+
+class TestLLMConfigExtractionRoutes:
+    """llm.extraction_routes: one route leaf per graphiti-routed category (task 9943)."""
+
+    FM_CONFIG_YAML = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
+
+    ROUTE = {
+        'model': 'gpt-6.1-sol', 'reasoning_effort': 'low',
+        'prompt_names': ['extract_nodes.extract_text', 'extract_edges.edge'],
+        'api_url': 'http://127.0.0.1:8317/v1', 'api_key': 'k',
+    }
+
+    def test_no_route_by_default(self):
+        assert LLMConfig().extraction_routes == {}
+
+    def test_a_route_parses_into_its_leaf(self):
+        cfg = LLMConfig.model_validate({'extraction_routes': {'decisions_and_rationale': self.ROUTE}})
+        route = cfg.extraction_routes['decisions_and_rationale']
+        assert isinstance(route, ExtractionRouteConfig)
+        assert (route.model, route.reasoning_effort, route.api_url, route.api_key) == (
+            'gpt-6.1-sol', 'low', 'http://127.0.0.1:8317/v1', 'k',
+        )
+        assert route.prompt_names == frozenset({'extract_nodes.extract_text', 'extract_edges.edge'})
+
+    @pytest.mark.parametrize('missing', ['model', 'reasoning_effort', 'prompt_names'])
+    def test_a_route_missing_a_required_leaf_is_refused(self, missing):
+        route = {k: v for k, v in self.ROUTE.items() if k != missing}
+        with pytest.raises(ValidationError):
+            LLMConfig.model_validate({'extraction_routes': {'decisions_and_rationale': route}})
+
+    def test_a_route_naming_no_prompt_is_refused(self):
+        with pytest.raises(ValidationError):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'prompt_names': []},
+            }})
+
+    @pytest.mark.parametrize('unknown', ['dedupe_edges.resolve_edge', 'extract_nodes.extract_texts'])
+    def test_an_unknown_prompt_name_is_refused_by_name(self, unknown):
+        with pytest.raises(ValidationError, match=re.escape(unknown)):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'prompt_names': [unknown]},
+            }})
+
+    def test_the_summaries_prompt_may_be_routed(self):
+        cfg = LLMConfig.model_validate({'extraction_routes': {
+            'entities_and_relations': self.ROUTE | {
+                'prompt_names': ['extract_nodes.extract_summaries_batch'],
+            },
+        }})
+
+        assert cfg.extraction_routes['entities_and_relations'].prompt_names == frozenset(
+            {'extract_nodes.extract_summaries_batch'},
+        )
+
+    def test_an_unknown_effort_is_refused(self):
+        with pytest.raises(ValidationError):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'reasoning_effort': 'extreme'},
+            }})
+
+    @pytest.mark.parametrize('misspelt', ['base_url', 'key'])
+    def test_an_unknown_route_leaf_is_refused_by_name(self, misspelt):
+        with pytest.raises(ValidationError, match=misspelt):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {misspelt: 'x'},
+            }})
+
+    @pytest.mark.parametrize('blank', ['', '   '])
+    def test_a_blank_url_or_key_reads_as_unset(self, blank):
+        route = ExtractionRouteConfig(
+            model='gpt-6.1-sol', reasoning_effort='low',
+            prompt_names=frozenset({'extract_nodes.extract_text', 'extract_edges.edge'}),
+            api_url=blank, api_key=blank,
+        )
+        assert (route.api_url, route.api_key) == (None, None)
+
+    def test_the_deployed_config_routes_every_add_memory_category_onto_the_plan_proxy(
+        self, monkeypatch,
+    ):
+        monkeypatch.setenv('CONFIG_PATH', str(self.FM_CONFIG_YAML))
+        monkeypatch.setenv('OPENAI_PLAN_PROXY_URL', 'http://127.0.0.1:9999/v1')
+        monkeypatch.setenv('OPENAI_PLAN_PROXY_KEY', 'plan-key')
+
+        routes = FusedMemoryConfig().llm.extraction_routes
+
+        assert set(routes) == {category.value for category in MemoryCategory}
+        leaves = {
+            key: (route.model, route.reasoning_effort, route.prompt_names, route.api_url, route.api_key)
+            for key, route in routes.items()
+        }
+        assert leaves.pop('decisions_and_rationale') == (
+            'gpt-6.1-sol', 'low',
+            frozenset({
+                'extract_nodes.extract_message', 'extract_nodes.extract_text',
+                'extract_nodes.extract_json', 'extract_edges.edge',
+            }),
+            'http://127.0.0.1:9999/v1', 'plan-key',
+        )
+        luna = (
+            'gpt-6-luna', 'low',
+            frozenset({
+                'extract_nodes.extract_text', 'extract_edges.edge',
+                'extract_nodes.extract_summaries_batch',
+            }),
+            'http://127.0.0.1:9999/v1', 'plan-key',
+        )
+        assert leaves == dict.fromkeys(leaves, luna)
+        assert len(leaves) == 5
+
+    def test_the_deployed_route_loads_unset_without_the_plan_env(self, monkeypatch):
+        monkeypatch.setenv('CONFIG_PATH', str(self.FM_CONFIG_YAML))
+        monkeypatch.delenv('OPENAI_PLAN_PROXY_URL', raising=False)
+        monkeypatch.delenv('OPENAI_PLAN_PROXY_KEY', raising=False)
+
+        routes = FusedMemoryConfig().llm.extraction_routes
+
+        assert routes
+        assert {(route.api_url, route.api_key) for route in routes.values()} == {(None, None)}
 
 
 class TestEmbedderConfigProvider:
@@ -928,12 +1049,13 @@ class TestMem0UpdateConfig:
             'recon-stage-', 'curator-',
         ]
 
-    def test_default_metadata_patch_allowlist_is_recon_stage_and_curator(self):
+    def test_default_metadata_patch_allowlist_is_recon_stage_curator_and_link_heal(self):
         """curator- deliberately holds BOTH arms: gate 3200's retain-and-tag
         stamps retained peers via metadata-only patches, so content_amend alone
-        would be the destructive half without the preserving half."""
+        would be the destructive half without the preserving half. link-heal-
+        holds the metadata arm only (plans/write-triage-link-healing-prd.md H1)."""
         assert Mem0UpdateConfig().metadata_patch_allowed_agent_prefixes == [
-            'recon-stage-', 'curator-',
+            'recon-stage-', 'curator-', 'link-heal-',
         ]
 
     def test_default_storm_threshold_is_20(self):
@@ -1038,8 +1160,8 @@ class TestMem0UpdateConfig:
         )
 
     def test_default_sanctioned_use_documents_link_heal(self):
-        """config.yaml grants link-heal- on the metadata arm without overriding
-        the map, so its role text has to ship in the schema default."""
+        """The schema default grants link-heal- on the metadata arm, so its
+        role text ships in the same default."""
         uses = Mem0UpdateConfig().agent_prefix_sanctioned_use
         assert isinstance(uses.get('link-heal-'), str)
         assert uses['link-heal-'].strip()
@@ -1322,10 +1444,8 @@ class TestConsolidationAutoConfig:
     def test_default_claim_max_chars_is_200(self):
         assert ConsolidationAutoConfig().claim_max_chars == 200
 
-    def test_default_per_cycle_caps_are_3(self):
-        cfg = ConsolidationAutoConfig()
-        assert cfg.max_auto_per_cycle == 3
-        assert cfg.max_gate_filings_per_cycle == 3
+    def test_default_execution_cap_is_3(self):
+        assert ConsolidationAutoConfig().max_auto_per_cycle == 3
 
     def test_default_backlog_multiplier_is_5(self):
         assert ConsolidationAutoConfig().backlog_multiplier == 5
@@ -1385,7 +1505,6 @@ class TestConsolidationAutoConfig:
             member_max=8,
             claim_max_chars=120,
             max_auto_per_cycle=1,
-            max_gate_filings_per_cycle=0,
             backlog_multiplier=2,
             refusal_streak_threshold=3,
             slug_collision_jaccard=0.8,
@@ -1397,7 +1516,7 @@ class TestConsolidationAutoConfig:
         assert cfg.predicate_version == '2'
         assert (cfg.member_min, cfg.member_max) == (3, 8)
         assert cfg.claim_max_chars == 120
-        assert (cfg.max_auto_per_cycle, cfg.max_gate_filings_per_cycle) == (1, 0)
+        assert cfg.max_auto_per_cycle == 1
         assert cfg.backlog_multiplier == 2
         assert cfg.refusal_streak_threshold == 3
         assert cfg.slug_collision_jaccard == 0.8
@@ -1468,19 +1587,15 @@ class TestConsolidationAutoConfig:
         with pytest.raises(ValidationError):
             ConsolidationAutoConfig(refusal_streak_threshold=0)
 
-    def test_negative_per_cycle_caps_rejected(self):
+    def test_a_negative_execution_cap_is_rejected(self):
         with pytest.raises(ValidationError):
             ConsolidationAutoConfig(max_auto_per_cycle=-1)
-        with pytest.raises(ValidationError):
-            ConsolidationAutoConfig(max_gate_filings_per_cycle=-1)
 
-    def test_zero_per_cycle_caps_accepted_as_off_switches(self):
-        """0 is a LEGAL value on both caps, not a bounds violation: it is the
-        narrow off switch that stops auto-execution (or gate filing) while
-        leaving the rest of the pipeline observing."""
-        cfg = ConsolidationAutoConfig(max_auto_per_cycle=0, max_gate_filings_per_cycle=0)
-        assert cfg.max_auto_per_cycle == 0
-        assert cfg.max_gate_filings_per_cycle == 0
+    def test_a_zero_execution_cap_is_accepted_as_an_off_switch(self):
+        """0 is a LEGAL value, not a bounds violation: it is the narrow off
+        switch that stops auto-execution while leaving the rest of the
+        pipeline observing."""
+        assert ConsolidationAutoConfig(max_auto_per_cycle=0).max_auto_per_cycle == 0
 
     # --- the adjudicator's leaves (plans/consolidation-adjudicator-prd.md K7) ---
 
@@ -1495,11 +1610,9 @@ class TestConsolidationAutoConfig:
         assert cfg.outcome_retention_days == 90
         assert cfg.memo_days == 30
 
-    def test_gate_filing_cap_survives_until_the_executor_stops_reading_it(self):
-        """K7 retires max_gate_filings_per_cycle together with the executor
-        code that reads it (task γ), not in the change that adds the new
-        leaves."""
-        assert 'max_gate_filings_per_cycle' in ConsolidationAutoConfig.model_fields
+    def test_the_gate_filing_cap_is_retired(self):
+        """K7: the executor files no curator gate, so nothing caps its filings."""
+        assert 'max_gate_filings_per_cycle' not in ConsolidationAutoConfig.model_fields
 
     @pytest.mark.parametrize(
         ('leaf', 'value'),

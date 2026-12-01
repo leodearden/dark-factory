@@ -74,7 +74,7 @@ from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.widgets import DataTable
 
-from cockpit.backends import DisplayTarget, FocusArrangeBackend, TmuxBackend, WmBackend
+from cockpit.backends import BackendRouter, DisplayTarget, FocusArrangeBackend
 from cockpit.clipboard import CopyAttempt, CopyOutcome, copy_feedback, copy_to_system_clipboard
 from cockpit.panes.decision_queue import (
     DecisionQueue,
@@ -265,10 +265,7 @@ class CockpitApp(App):
         self._decisions_reader = decisions_reader if decisions_reader is not None else scan_decisions
         self._now_fn = now_fn if now_fn is not None else lambda: datetime.now(UTC)
         self._backend = backend
-        self._default_backends: dict[str, FocusArrangeBackend] = {
-            'wm': WmBackend(),
-            'tmux': TmuxBackend(),
-        }
+        self._router = BackendRouter()
         self._spawn_runner = spawn_runner if spawn_runner is not None else _default_spawn_runner
         self._spawn_script = spawn_script if spawn_script is not None else _default_spawn_script()
         self._copy_runner = copy_runner if copy_runner is not None else copy_to_system_clipboard
@@ -939,19 +936,29 @@ class CockpitApp(App):
         self._sync_queue_detail(key)
 
     def _backend_for(self, kind: str) -> FocusArrangeBackend:
-        """Resolve the focus/arrange backend for *kind* ('wm'/'tmux').
+        """Resolve the focus/arrange backend for *kind*.
 
         A single injected `backend` (constructor param) overrides routing
         entirely and is used uniformly for every target regardless of kind
         -- this is what lets a test assert against one FakeBackend spy
-        (PRD §2 design decisions). Otherwise routes by kind through the
-        default {'wm': WmBackend(), 'tmux': TmuxBackend()} map, falling
-        back to the wm backend for an unrecognized/foreign kind (fail-soft
-        -- a view must never crash on a target shape it didn't control).
+        (PRD §2 design decisions). Otherwise routes by kind through
+        backends/routing.py's table. There is no wm fallback: a kind no
+        backend serves gets UnsupportedKindBackend, whose focus is an
+        explicit not-focusable result, never a crash.
         """
         if self._backend is not None:
             return self._backend
-        return self._default_backends.get(kind, self._default_backends['wm'])
+        return self._router.backend_for(kind)
+
+    def _focus_target(self, target: DisplayTarget) -> None:
+        """Focus *target* through its backend, and show the operator any failure as a toast."""
+        result = self._backend_for(target.kind).focus(target)
+        if not result.ok:
+            self.notify(
+                f'Could not focus the {target.kind} session: {result.note}',
+                title='Focus',
+                severity='warning',
+            )
 
     def _update_attention(self, queue_items: list[QueueItem]) -> None:
         """Signal (never move) on attention transitions -- PRD B3, this task's leaf signal.
@@ -1030,7 +1037,7 @@ class CockpitApp(App):
         item = self._queue_items_by_key.get(key)
         if item is None or item.target is None:
             return
-        self._backend_for(item.target.kind).focus(item.target)
+        self._focus_target(item.target)
 
     def _reread_decisions(self) -> None:
         """Adopt decisions as they now stand, after one of this app's own sanctioned writes.
@@ -1415,7 +1422,7 @@ class CockpitApp(App):
         target = resolve_target(record, {})
         if target is None:
             return
-        self._backend_for(target.kind).focus(target)
+        self._focus_target(target)
 
     def _show_session_detail(self, slug: str | None) -> None:
         """Render *slug*'s record (or the empty placeholder) into the detail pane.

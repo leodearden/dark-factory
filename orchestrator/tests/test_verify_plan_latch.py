@@ -211,8 +211,9 @@ class TestAdmissionStateReads:
             verify_admission_task_slots=3,
             verify_admission_order='arrival',
             verify_admission_background_promote_secs=42.0,
+            verify_admission_priority_age_secs=900.0,
         )
 
         assert admission_policy(config) == AdmissionPolicy(
-            slots=3, order='arrival', promote_after_secs=42.0,
+            slots=3, order='arrival', promote_after_secs=42.0, priority_age_secs=900.0,
         )

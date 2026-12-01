@@ -1,0 +1,30 @@
+{
+  "task_id": "6696",
+  "reason": "net-additive: truthful-stamp promote gate, task 6696",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1568,
+      "current": 1571
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::reset_persistent_merge_worktree",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 99,
+      "current": 101
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5454,
+      "current": 5457
+    }
+  ]
+}

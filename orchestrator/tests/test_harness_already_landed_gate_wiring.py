@@ -61,6 +61,7 @@ from orchestrator.merge_lane.landing_evidence import (
     validate_landing_evidence,
 )
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.slot_lease import SlotLease
 
 _HARNESS_SRC_PATH = Path(__file__).parent.parent / 'src' / 'orchestrator' / 'harness.py'
 
@@ -1199,7 +1200,7 @@ class TestAlreadyLandedDispatchGateArbitrationHoldIsDurable:
 
         # The operator arbitrates: the hold releases, and the streak state
         # goes with it on the next tick that observes the release.
-        h._escalation_queue.resolve(escalation_id, 'operator arbitrated')
+        h._escalation_queue.resolve(escalation_id, 'operator arbitrated', resolution_class='actionable')
         await h._already_landed_dispatch_gate('42')
 
         assert h._provenance_conflict_sink.note_hold_observed(
@@ -2559,6 +2560,7 @@ class TestAlreadyLandedGateTickView:
         git_ops_double.config = h.git_ops.config
         git_ops_double.list_local_branches = AsyncMock(return_value=frozenset({'main'}))
         git_ops_double.find_merge_marker = AsyncMock(return_value=None)
+        git_ops_double.resolve_branch_sha = AsyncMock(return_value='c' * 40)
         h.git_ops = git_ops_double
 
         gate = _GateProbe(h)
@@ -2569,7 +2571,207 @@ class TestAlreadyLandedGateTickView:
         git_ops_double.find_merge_marker.assert_awaited_once_with(
             branch, gate_on_existing_ref=False,
         )
-        git_ops_double.resolve_branch_sha.assert_not_awaited()
+        git_ops_double.resolve_branch_sha.assert_awaited_once_with(
+            h.git_ops.config.main_branch,
+        )
+
+
+#: A consult's view in which task/42's branch is live and main's tip is known.
+_LIVE_VIEW = AlreadyLandedTickView(
+    local_branches=frozenset({'main', 'task/42'}), main_sha='c' * 40,
+)
+
+
+async def _decide_twice(gate: _GateProbe, **kwargs: Any) -> tuple[bool, bool]:
+    kwargs.setdefault('tick_view', _LIVE_VIEW)
+    kwargs.setdefault('pending_escalations', {})
+    return await gate.decide('42', **kwargs), await gate.decide('42', **kwargs)
+
+
+@pytest.mark.asyncio
+class TestAlreadyLandedGateSilentAbstainMemo:
+    """Task 8075: a silent abstain is not re-derived while tip, main and base hold.
+
+    Everything else (a moved key, git_error, the escalating no_attribution, an
+    accepted verdict, every veto) is re-derived on every consult. The WHY is
+    ``orchestrator/src/orchestrator/already_landed_abstain_memo.py``.
+    """
+
+    async def test_an_off_main_not_landed_reject_is_not_re_derived(
+        self, mock_orch_config, landing_producer: AsyncMock,
+    ) -> None:
+        h = _wired_off_main_tip_harness(mock_orch_config)
+        landing_producer.return_value = _not_contained()
+
+        assert await _decide_twice(_GateProbe(h)) == (False, False)
+
+        landing_producer.assert_awaited_once()
+        cast(AsyncMock, h.git_ops.is_ancestor).assert_awaited_once()
+        assert cast(AsyncMock, h.git_ops.resolve_branch_sha).await_count == 2, (
+            'the tip is re-read fresh on every consult'
+        )
+
+    @pytest.mark.parametrize('reason', [
+        LandingReason.no_op_landing,
+        LandingReason.degenerate_branch,
+        LandingReason.no_attribution,
+    ])
+    async def test_an_ancestry_arm_silent_reject_is_not_re_derived(
+        self, mock_orch_config, landing_producer: AsyncMock, reason: LandingReason,
+    ) -> None:
+        h = _wired_ancestry_harness(mock_orch_config)
+        landing_producer.return_value = _refused_verdict(reason)
+
+        assert await _decide_twice(_GateProbe(h)) == (False, False)
+
+        landing_producer.assert_awaited_once()
+        cast(AsyncMock, h.git_ops.is_ancestor).assert_awaited_once()
+
+    async def test_a_moved_tip_is_re_derived(
+        self, mock_orch_config, landing_producer: AsyncMock,
+    ) -> None:
+        h = _wired_off_main_tip_harness(mock_orch_config)
+        h.git_ops.resolve_branch_sha = AsyncMock(side_effect=[_TIP_SHA, 'e' * 40])
+        landing_producer.return_value = _not_contained()
+
+        assert await _decide_twice(_GateProbe(h)) == (False, False)
+
+        assert landing_producer.await_count == 2
+
+    async def test_a_moved_main_is_re_derived_and_can_flip(
+        self, mock_orch_config, landing_producer: AsyncMock,
+    ) -> None:
+        h = _wired_off_main_tip_harness(mock_orch_config)
+        gate = _GateProbe(h)
+        landing_producer.return_value = _not_contained()
+        assert await gate.decide(
+            '42', tick_view=_LIVE_VIEW, pending_escalations={},
+        ) is False
+
+        landing_producer.return_value = _landed_verdict()
+        moved_main = AlreadyLandedTickView(
+            local_branches=_LIVE_VIEW.local_branches, main_sha='d' * 40,
+        )
+
+        assert await gate.decide(
+            '42', tick_view=moved_main, pending_escalations={},
+        ) is True
+        gate.flips.assert_awaited_once()
+
+    async def test_a_changed_branch_base_sha_is_re_derived(
+        self, mock_orch_config, landing_producer: AsyncMock,
+    ) -> None:
+        h = _wired_off_main_tip_harness(mock_orch_config)
+        gate = _GateProbe(h)
+        landing_producer.return_value = _not_contained()
+
+        for base in ('a' * 40, 'b' * 40):
+            assert await gate.decide(
+                '42', task={'id': '42', 'metadata': {'branch_base_sha': base}},
+                tick_view=_LIVE_VIEW, pending_escalations={},
+            ) is False
+
+        assert landing_producer.await_count == 2
+
+    @pytest.mark.parametrize('wire', [
+        pytest.param(_wired_ancestry_harness, id='ancestry'),
+        pytest.param(_wired_off_main_tip_harness, id='off-main-tip'),
+    ])
+    async def test_a_git_error_reject_is_never_memoised(
+        self, mock_orch_config, landing_producer: AsyncMock, wire: Any,
+    ) -> None:
+        h = wire(mock_orch_config)
+        landing_producer.return_value = _refused_verdict(LandingReason.git_error)
+
+        assert await _decide_twice(_GateProbe(h)) == (False, False)
+
+        assert landing_producer.await_count == 2
+
+    async def test_the_escalating_off_main_no_attribution_is_never_memoised(
+        self, mock_orch_config, landing_producer: AsyncMock,
+    ) -> None:
+        h = _wired_off_main_tip_harness(mock_orch_config)
+        gate = _GateProbe(h)
+        landing_producer.return_value = _refused_verdict(LandingReason.no_attribution)
+
+        assert await _decide_twice(gate) == (False, False)
+
+        assert landing_producer.await_count == 2
+        assert gate.queue.has_open_l1.call_count == 2, (
+            'the unattributed-landing filer is reached on both consults'
+        )
+
+    @pytest.mark.parametrize('tick_view', [
+        pytest.param(None, id='no-view'),
+        pytest.param(
+            AlreadyLandedTickView(local_branches=frozenset({'main', 'task/42'})),
+            id='main-unknown',
+        ),
+    ])
+    async def test_without_a_known_main_nothing_is_memoised(
+        self, mock_orch_config, landing_producer: AsyncMock,
+        tick_view: AlreadyLandedTickView | None,
+    ) -> None:
+        h = _wired_off_main_tip_harness(mock_orch_config)
+        landing_producer.return_value = _not_contained()
+
+        assert await _decide_twice(_GateProbe(h), tick_view=tick_view) == (False, False)
+
+        assert landing_producer.await_count == 2
+
+    async def test_the_vetoes_are_decided_before_the_memo(
+        self, mock_orch_config, tmp_path, landing_producer: AsyncMock,
+    ) -> None:
+        """The harness's own ProvenanceConflictSink decides the hold from the rows."""
+        h = _emitting_harness(mock_orch_config, tmp_path)
+        gate = _GateProbe(h)
+        gate.queue = _queue_with_open()
+        landing_producer.return_value = _not_contained()
+        assert await gate.decide(
+            '42', tick_view=_LIVE_VIEW, pending_escalations={},
+        ) is False
+
+        result = await gate.decide(
+            '42', tick_view=_LIVE_VIEW,
+            pending_escalations={'42': [_conflict_escalation()]},
+        )
+
+        assert result is True, 'the arbitration hold withholds a memoised task'
+        landing_producer.assert_awaited_once()
+
+    async def test_a_dispatch_releases_the_memo_and_the_reject_re_announces(
+        self, mock_orch_config, tmp_path, landing_producer: AsyncMock,
+    ) -> None:
+        h = _emitting_harness(mock_orch_config, tmp_path)
+        gate = _GateProbe(h)
+        landing_producer.return_value = _not_contained()
+        assert await gate.decide(
+            '42', tick_view=_LIVE_VIEW, pending_escalations={},
+        ) is False
+
+        slot = h._launch_slot(
+            TaskAssignment(task_id='42', task={'id': '42'}, modules=[]),
+            SlotLease('42', h.scheduler, asyncio.Semaphore(0)), [],
+        )
+        slot.cancel()
+        await asyncio.gather(slot, return_exceptions=True)
+
+        assert await gate.decide(
+            '42', tick_view=_LIVE_VIEW, pending_escalations={},
+        ) is False
+        assert landing_producer.await_count == 2
+        assert len(landing_reject_rows(h.event_store)) == 2, (
+            'one row per signature per dispatch, memo or not'
+        )
+
+    async def test_an_accepted_verdict_is_never_memoised(
+        self, mock_orch_config, landing_producer: AsyncMock,
+    ) -> None:
+        h = _wired_ancestry_harness(mock_orch_config)
+
+        assert await _decide_twice(_GateProbe(h)) == (True, True)
+
+        assert landing_producer.await_count == 2
 
 
 # ---------------------------------------------------------------------------
@@ -2640,7 +2842,7 @@ class TestAlreadyLandedGateAncestryRejectEmission:
 
         slot = h._launch_slot(
             TaskAssignment(task_id='42', task={'id': '42'}, modules=[]),
-            asyncio.Semaphore(0), [],
+            SlotLease('42', h.scheduler, asyncio.Semaphore(0)), [],
         )
         slot.cancel()
         await asyncio.gather(slot, return_exceptions=True)

@@ -1,0 +1,89 @@
+{
+  "project_id": "dark_factory",
+  "task_facts": {
+    "read_at": "2026-11-13T15:04:05+00:00",
+    "tasks": [
+      {
+        "ref": "dark_factory:3651",
+        "binding": "structural",
+        "result_ids": ["r-1"],
+        "lookup": "found",
+        "status": "done",
+        "title": "Bind recalled results to the tasks they are about",
+        "waits_on": [],
+        "finished": {"how": "merged", "commit": "8ca12d33a1b2c3d4"}
+      },
+      {
+        "ref": "dark_factory:9261",
+        "binding": "structural",
+        "result_ids": ["r-1", "r-2"],
+        "lookup": "found",
+        "status": "pending",
+        "title": "Render the live task status block",
+        "waits_on": [
+          {"ref": "dark_factory:3057", "status": "pending"},
+          {"ref": "reify:12", "status": "in-progress"}
+        ],
+        "finished": null
+      },
+      {
+        "ref": "dark_factory:4725",
+        "binding": "structural",
+        "result_ids": ["r-2"],
+        "lookup": "found",
+        "status": "done",
+        "title": "Date the exact-path graph edges",
+        "waits_on": [],
+        "finished": {"how": "found_on_main", "commit": null}
+      },
+      {
+        "ref": "dark_factory:77",
+        "binding": "structural",
+        "result_ids": ["r-3"],
+        "lookup": "no_such_task"
+      },
+      {
+        "ref": "reify:132",
+        "binding": "structural",
+        "result_ids": ["r-3"],
+        "lookup": "could_not_check",
+        "reason": "project not registered"
+      },
+      {
+        "ref": "dark_factory:3127",
+        "binding": "mentioned",
+        "result_ids": ["r-1"],
+        "lookup": "found",
+        "status": "done",
+        "title": "Move retries into the caller",
+        "waits_on": [],
+        "finished": null
+      },
+      {
+        "ref": "dark_factory:78",
+        "binding": "mentioned",
+        "result_ids": ["r-2"],
+        "lookup": "no_such_task"
+      },
+      {
+        "ref": "dark_factory:79",
+        "binding": "mentioned",
+        "result_ids": ["r-3"],
+        "lookup": "could_not_check",
+        "reason": "task store read failed: OSError: gone"
+      }
+    ],
+    "ambiguous": ["3674", "3675"],
+    "omitted_tasks": 0,
+    "results_not_scanned": 2
+  },
+  "groups": [
+    ["done", ["3651 (merged 8ca12d33a1)", "4725 (found on main)"]],
+    ["pending", ["9261, waits on 3057 (pending), reify:12 (in-progress)"]],
+    ["mentioned in the text only, check the title", ["3127 (done)"]],
+    ["no such task", ["77", "78"]],
+    ["could not check", ["reify:132 (project not registered)", "79 (task store read failed: OSError: gone)"]],
+    ["ambiguous, not looked up", ["3674", "3675"]],
+    ["not shown", ["2 results not scanned"]]
+  ]
+}

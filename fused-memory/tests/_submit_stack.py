@@ -3,21 +3,35 @@
 Import the fixtures in the explicit re-export form so pytest registers them in the importing module
 (the autouse ``passthrough_main_checkout`` included):
 
-    from _submit_stack import Stack
+    from _submit_stack import Stack, TwoProjects
     from _submit_stack import curator_creates as curator_creates
     from _submit_stack import curator_script as curator_script
     from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
     from _submit_stack import stack as stack
+    from _submit_stack import two_projects as two_projects
+
+``two_projects`` is two project roots on one shared stack, whose interceptor knows both, so a
+citation in one project can reach a task in the other.
+
+``pending_promotion_escalations(root)`` reads a project's pending follow-up promotion-failure
+escalations. It is a plain function, not a fixture: import it as ``from _submit_stack import
+pending_promotion_escalations``.
 
 ``curator_creates`` creates every curated candidate as filed; ``curator_script`` answers each one
 with the next scripted ``CuratorDecision`` (create when the script is empty) and never re-embeds.
 A test uses one of the two, never both.
+
+The stack's curator reads the store and an in-memory Qdrant corpus embedded to one constant vector,
+never reaches a network service or the LLM, and takes its decisions from ``curator_creates`` /
+``curator_script``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,18 +39,28 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _curator_helpers import ExhaustibleEmbedder, in_memory_corpus_curator
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
+from shared.project_layout import escalation_queue_dir
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate
+from fused_memory.middleware.followup_promotion_escalation import ANCHOR_TASK_ID
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.middleware.ticket_store import TicketStore
+from fused_memory.middleware.ticket_store import ResolveReason, TicketStatus, TicketStore
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
+
+
+def pending_promotion_escalations(root: str) -> list[Escalation]:
+    return EscalationQueue(escalation_queue_dir(root)).get_by_task(ANCHOR_TASK_ID, status='pending')
 
 
 @pytest.fixture(autouse=True)
@@ -50,6 +74,7 @@ class Stack:
     root: str
     backend: SqliteTaskBackend
     interceptor: TaskInterceptor
+    curator: TaskCurator
     server: Any
     ticket_store: TicketStore
     event_buffer: EventBuffer
@@ -103,8 +128,18 @@ class Stack:
         """File through submit_task and return the ticket with its resolve_ticket answer."""
         submitted = await self.call('submit_task', **args)
         assert 'ticket' in submitted, submitted
-        resolved = await self.call('resolve_ticket', ticket=submitted['ticket'], timeout_seconds=30)
-        return submitted['ticket'], resolved
+        return submitted['ticket'], await self.resolve(submitted['ticket'])
+
+    async def resolve(self, ticket: str, *, wait_seconds: float | None = None) -> dict[str, Any]:
+        """The first resolve_ticket answer that is not an expired wait.
+
+        The caller rule of ``server/tools.py::resolve_ticket``: an expired wait is not a decision, so
+        ask again with the same ticket and never re-submit. ``None`` is the tool's own default wait.
+        """
+        while True:
+            answer = await self.call('resolve_ticket', ticket=ticket, timeout_seconds=wait_seconds)
+            if (answer.get('status'), answer.get('reason')) != (TicketStatus.PENDING, ResolveReason.WAIT_TIMEOUT):
+                return answer
 
     async def file_normal(self, **args: Any) -> str:
         _ticket, resolved = await self.submit(**args)
@@ -124,8 +159,24 @@ class Stack:
         return str(result['task_id'])
 
 
-@pytest_asyncio.fixture
-async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
+@dataclass(frozen=True)
+class TwoProjects:
+    """Two project roots on one stack: every store, the interceptor and the server are shared."""
+
+    home: Stack
+    other: Stack
+
+
+@asynccontextmanager
+async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry | None = None) -> AsyncIterator[Stack]:
+    """A stack at ``tmp_path/'proj'``; with no *prefix_registry* its interceptor knows that root alone.
+
+    The interceptor's own default knows the real dark-factory checkout, so a project id in a
+    test's ``external_deps`` could otherwise open and write the production task store.
+    """
+    root = str(tmp_path / 'proj')
+    if prefix_registry is None:
+        prefix_registry = ProjectPrefixRegistry(project_to_root={resolve_project_id(root): root})
     backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)), task_metadata_enforce=True)
     await backend.start()
     event_buffer = EventBuffer(db_path=tmp_path / 'events.db', buffer_size_threshold=100)
@@ -135,17 +186,40 @@ async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
     config = FusedMemoryConfig()
     config.taskmaster = None
     config.curator = CuratorConfig()
-    interceptor = TaskInterceptor(backend, None, event_buffer, config, ticket_store=ticket_store)
+    curator = in_memory_corpus_curator(
+        ExhaustibleEmbedder(config.embedder.dimensions), config, taskmaster=backend,
+    )
+    interceptor = TaskInterceptor(
+        backend, None, event_buffer, config,
+        ticket_store=ticket_store, curator=curator, prefix_registry=prefix_registry,
+    )
     server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
     try:
         yield Stack(
-            root=str(tmp_path / 'proj'), backend=backend, interceptor=interceptor, server=server,
-            ticket_store=ticket_store, event_buffer=event_buffer,
+            root=root, backend=backend, interceptor=interceptor, curator=curator,
+            server=server, ticket_store=ticket_store, event_buffer=event_buffer,
         )
     finally:
         await interceptor.close()
         await event_buffer.close()
         await backend.close()
+
+
+@pytest_asyncio.fixture
+async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
+    async with _built_stack(tmp_path) as built:
+        yield built
+
+
+@pytest_asyncio.fixture
+async def two_projects(tmp_path: Path) -> AsyncIterator[TwoProjects]:
+    """``home`` at ``tmp_path/'proj'`` and ``other`` at ``tmp_path/'other'``; the interceptor knows both."""
+    home_root, other_root = str(tmp_path / 'proj'), str(tmp_path / 'other')
+    registry = ProjectPrefixRegistry(
+        project_to_root={resolve_project_id(root): root for root in (home_root, other_root)},
+    )
+    async with _built_stack(tmp_path, prefix_registry=registry) as home:
+        yield TwoProjects(home=home, other=dataclasses.replace(home, root=other_root))
 
 
 @pytest.fixture
