@@ -18,8 +18,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import build_usage_gate
+from _zcode_fixture import refused_stderr
 from shared.account_reserve import WorkKind, resolve_work_class
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AgentResult, AllAccountsCappedException, SubprocessResult
 from shared.config_models import AccountConfig
 from shared.invocation_outcome import (
     NON_CAP_CLI_ERROR_MARKERS,
@@ -28,6 +29,7 @@ from shared.invocation_outcome import (
 )
 from shared.testing import make_gate_mock
 
+from orchestrator.agents.zcode_backend import parse_zcode_output
 from orchestrator.evals.measurement import (
     MeasurementStage,
     Scored,
@@ -40,7 +42,9 @@ from orchestrator.evals.measurement import (
     format_invocation_errors,
     json_answer,
     measured_call,
+    workflow_invocation_errors,
 )
+from orchestrator.workflow import FailedInvocation
 
 # The exact payload the Claude CLI emitted during the 2026-07-27 architect-effort
 # campaign (plans/eval-architect-effort-verdict-2026-07-27.md, "Data hygiene").
@@ -114,7 +118,7 @@ class TestVocabulary:
     def test_measurement_stage_values(self):
         assert {s.value for s in MeasurementStage} == {
             'architect', 'judge', 'pairwise_judge', 'matcher', 'assessor',
-            'synthesizer', 'label_proposer',
+            'synthesizer', 'label_proposer', 'workflow',
         }
 
 
@@ -187,6 +191,60 @@ class TestFormatInvocationErrors:
             {'stage': 'architect', 'cause': 'timeout', 'reason': 'r1'},
             {'stage': 'judge', 'cause': 'raised', 'reason': 'r2'},
         ]) == 'architect:timeout: r1; judge:raised: r2'
+
+
+def _refused_429(output: str = 'API Error: Request rejected (429)') -> AgentResult:
+    return AgentResult(success=False, output=output, api_error_status=429)
+
+
+def _refused_zcode_run() -> AgentResult:
+    return parse_zcode_output(
+        SubprocessResult(
+            stdout='', stderr=refused_stderr(429), returncode=1, duration_ms=1234,
+            timed_out=False,
+        ),
+        cost_of=lambda uncached, output, cached: 0.0,
+    )
+
+
+class TestWorkflowInvocationErrors:
+    """A workflow's failed invocations become records only where the transport refused."""
+
+    def test_the_workflow_stage_value(self):
+        assert MeasurementStage.WORKFLOW.value == 'workflow'
+
+    def test_a_refused_claude_debugger_is_an_api_error_named_by_role(self):
+        failures = (FailedInvocation('debugger', 'claude', _refused_429()),)
+
+        assert workflow_invocation_errors(failures) == [
+            {'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'},
+        ]
+
+    def test_a_refused_zcode_debugger_is_an_api_error(self):
+        failures = (FailedInvocation('debugger', 'zcode', _refused_zcode_run()),)
+
+        records = workflow_invocation_errors(failures)
+
+        assert [(r['stage'], r['cause']) for r in records] == [('workflow', 'api_error')]
+
+    def test_an_ordinary_content_failure_is_no_record(self):
+        content_failure = AgentResult(success=False, output='tests still failing')
+        failures = (FailedInvocation('debugger', 'claude', content_failure),)
+
+        assert workflow_invocation_errors(failures) == []
+
+    def test_records_keep_dispatch_order_and_drop_content_failures(self):
+        failures = (
+            FailedInvocation('implementer', 'claude', _refused_429()),
+            FailedInvocation('debugger', 'claude', AgentResult(success=False, output='no')),
+            FailedInvocation('debugger', 'zcode', _refused_zcode_run()),
+        )
+
+        records = workflow_invocation_errors(failures)
+
+        assert [r['reason'] for r in records] == [
+            'implementer: HTTP 429', 'debugger: HTTP 429',
+        ]
 
 
 class TestCoerceCostUsd:
