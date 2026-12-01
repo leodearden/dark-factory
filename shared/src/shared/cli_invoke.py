@@ -36,6 +36,7 @@ from shared.secret_env import (
     is_secret_env_name,
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
+from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
 
 # VllmBridge depends on aiohttp, which is not installed in every consumer
 # environment (e.g. dashboard's venv).  Tolerate ImportError so that callers
@@ -446,6 +447,9 @@ class AgentResult:
       ``invoke_with_cap_retry`` was about to make, so this is the last
       attempt's result returned unretried.  Never a success: every attempt
       that triggers a retry was already judged unusable.
+    - ``bridge``: the vLLM bridge's settings when this invocation went through
+      it (stamped by ``_invoke_claude``); None when the CLI reached its
+      endpoint directly.
     """
 
     success: bool
@@ -497,6 +501,7 @@ class AgentResult:
     cost_delta_clamped: bool = False
     """True when a prior total was supplied for this resume and the delta over
     it was rejected as implausible, so ``cost_usd`` fell back."""
+    bridge: BridgeSettings | None = None
 
 
 # The ``AgentResult.subtype`` the Claude CLI stamps when its own
@@ -3832,9 +3837,10 @@ async def _invoke_claude(
     if config_dir:
         env['CLAUDE_CONFIG_DIR'] = str(config_dir)
 
-    # Start a per-invocation vLLM bridge when ANTHROPIC_BASE_URL is set so that
-    # Claude CLI talks to the local bridge (which translates vLLM tool_use format)
-    # rather than the upstream endpoint directly.
+    # Start a per-invocation vLLM bridge for an ANTHROPIC_BASE_URL in
+    # env_overrides, unless the overrides turn it off, so that Claude CLI talks
+    # to the local bridge (which translates vLLM tool_use format) rather than
+    # the upstream endpoint directly: shared/src/shared/vllm_bridge_route.py::bridge_upstream.
     # NOTE: sentinel must be declared BEFORE the try block so the finally clause
     # has the variable in scope.  Instantiation and start() happen INSIDE the try
     # so that if start() raises mid-init (e.g. AppRunner setup succeeds but
@@ -3842,14 +3848,15 @@ async def _invoke_claude(
     # any partially-initialised AppRunner resources.
     bridge: VllmBridge | None = None
     try:
-        if env_overrides and env_overrides.get(ENDPOINT_BASE_URL_VAR):
+        upstream = bridge_upstream(env_overrides)
+        if upstream is not None:
             BridgeCls = VllmBridge
             if BridgeCls is None:
                 raise RuntimeError(
                     'ANTHROPIC_BASE_URL is set but aiohttp is not installed; '
                     'install dark-factory-shared with the vllm extras to use VllmBridge.'
                 )
-            bridge = BridgeCls(upstream_url=env_overrides[ENDPOINT_BASE_URL_VAR])
+            bridge = BridgeCls(upstream_url=upstream)
             await bridge.start()
             env[ENDPOINT_BASE_URL_VAR] = bridge.url
 
@@ -3873,11 +3880,14 @@ async def _invoke_claude(
                 absolute_cap_secs=absolute_cap_secs,
             ),
         )
-        return parse_claude_output(
+        result = parse_claude_output(
             result,
             resumed=bool(resume_session_id),
             prior_total_cost_usd=resume_prior_total_cost_usd,
         )
+        if bridge is not None:
+            return replace(result, bridge=bridge.settings)
+        return result
     finally:
         for path in temp_files:
             Path(path).unlink(missing_ok=True)
@@ -4957,8 +4967,9 @@ async def invoke_claude_agent(
     with *resume_session_id* — when both are set, *resume_session_id* wins.
 
     *env_overrides*, when set, are merged into the subprocess environment.
-    Used to point Claude Code at a vLLM endpoint via ``ANTHROPIC_BASE_URL``,
-    which routes the child through a ``VllmBridge``.
+    Used to point Claude Code at an endpoint via ``ANTHROPIC_BASE_URL``, which
+    routes the child through a ``VllmBridge`` unless the overrides turn it off
+    (``shared/src/shared/vllm_bridge_route.py::bridge_upstream``).
 
     *endpoint*, when set, sends the child straight to that Anthropic-protocol
     endpoint (e.g. ``shared.cli_proxy.proxy_endpoint``), with no bridge and
