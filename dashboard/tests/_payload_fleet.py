@@ -68,7 +68,7 @@ from _tasks_db_fixture import task_row, write_tasks_db
 from fastapi.testclient import TestClient
 from httpx import Response
 from shared.project_id import normalize_project_id, project_id_for_root
-from shared.quality_series.git_lines import ModuleLines
+from shared.quality_series.git_lines import LandedLines, ModuleLines
 from shared.quality_series.landings import GitCrossCheck
 from shared.quality_series.rows import ReviewRoundsSource
 from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
@@ -180,13 +180,13 @@ class FleetCensus:
     hourly row of the odd roots sits one tick early, so each root's row is
     about 578 spans (live: 43 to 525).
 
-    The pending escalations were re-measured live on 2026-12-01 (task 12324):
+    The pending escalations were re-measured live on 2026-12-01 10:05Z (task 12324):
     166 pending in 13 queues, 90 of them in the reconciliation queue (the dual
     tree adds five to the 85 seeded here), with a mean detail of 2,335
     characters. Live cards also carry dedupe_children and amendments, about
     12% of the body; the fleet seeds neither.
 
-    The quality store was re-measured live on 2026-12-01 (task 12324):
+    The quality store was re-measured live on 2026-12-01 10:05Z (task 12324):
     3,902,351 bytes at ``?project=dark-factory&window=all``, 4,512 landings,
     each a point on 14 metric series, and 420 module rows. Live fills 12 of
     the 14 series (charter_blocked and reverts are all-null), and the fleet
@@ -950,6 +950,7 @@ def _seed_quality(config: DashboardConfig, shape: QualityShape, *, now: datetime
                 if path.name == TERMINAL_WINDOW_ROOT)
     project_id = project_id_for_root(root)
     step = timedelta(hours=2)
+    lines = [_landed_lines(i, shape.modules) for i in range(shape.landings)]
     rows = history(
         shape.landings, start=now - timedelta(hours=1) - step * (shape.landings - 1), step=step,
         project_id=project_id,
@@ -962,9 +963,9 @@ def _seed_quality(config: DashboardConfig, shape: QualityShape, *, now: datetime
                                implementer_invocations=1 + i % 3, turns=40 + i % 11,
                                execute_iterations=1 + i % 4, review_rounds=1 + i % 3,
                                review_rounds_source=ReviewRoundsSource.REVIEW_COMPLETED,
-                               src_lines=40 + i % 97, test_lines=10 + i % 31,
-                               code_lines=(40 + i % 97) + (10 + i % 31)),
-        modules=lambda i: (ModuleLines(f'module-{i % shape.modules:03d}', 40 + i % 97),),
+                               code_lines=lines[i].code_lines, src_lines=lines[i].src_lines,
+                               test_lines=lines[i].test_lines),
+        modules=lambda i: lines[i].modules,
     )
     sample = QualitySample.value(
         project_id, now, cursor_sha=rows[-1].landing.merge_sha, landings_sampled=len(rows),
@@ -973,6 +974,14 @@ def _seed_quality(config: DashboardConfig, shape: QualityShape, *, now: datetime
     asyncio.run(write_quality_db(config.quality_db, rows, [sample]))
     scan = _snapshot_scan(config, root, project_id, shape, now=now)
     asyncio.run(_write_snapshot_scan(config, project_id, scan, now=now))
+
+
+def _landed_lines(i: int, module_pool: int) -> LandedLines:
+    """Landing i's changed lines in production's shape: code_lines is src + test, and its one
+    module carries all of src."""
+    src, test = 40 + i % 97, 10 + i % 31
+    return LandedLines(code_lines=src + test, src_lines=src, test_lines=test,
+                       modules=(ModuleLines(f'module-{i % module_pool:03d}', src),))
 
 
 def _snapshot_scan(
