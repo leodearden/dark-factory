@@ -20,10 +20,6 @@ Pattern: real git + real cargo where observable (B1/B2/B8 via cargo_or_skip);
          real git + no cargo for B3/B4 (selection predicate only).
 Helper functions are folded into this file (used by this file only) to avoid any
 sys.modules['conftest'] collision (repo convention).
-
-Scaffolding helpers (_workspace_seed, make_stacked_member, build_group_merge_request,
-make_train_config, _SpyEventStore, cargo_or_skip, shared_cargo_target) are added in
-step-2.  Until then, calling these helpers raises NameError → step-1 is RED.
 """
 
 from __future__ import annotations
