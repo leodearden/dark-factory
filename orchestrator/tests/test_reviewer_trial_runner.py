@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _eval_refusal import answered, refused_agent_result
 from _orch_helpers import build_usage_gate
+from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE, AgentResult
 from shared.config_models import AccountConfig
 from shared.cost_store import CapReason
@@ -906,6 +907,7 @@ class TestRunnerIsolation:
 
         async def _cap_retry(usage_gate, label, *, invoke_fn, backend, **kwargs):
             captured.update(usage_gate=usage_gate, label=label, invoke_fn=invoke_fn, backend=backend, **kwargs)
+            kwargs.pop('work_class', None)
             return await _make_verdict_writing_invoke(verdict='PASS')(**kwargs)
 
         with (
@@ -919,6 +921,9 @@ class TestRunnerIsolation:
         assert captured['backend'] == 'claude'
         assert captured['strict_mcp_config'] is True
         assert 'oauth_token' not in captured
+        declared = resolve_work_class(captured['work_class'])
+        assert declared.kind is WorkKind.BACKGROUND
+        assert declared.role == 'reviewer_trial'
         assert result.reviews['r1']['verdict'] == 'PASS'
 
 

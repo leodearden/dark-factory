@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import classify_cap_kill, invoke_with_cap_retry
 from shared.cost_store import CapReason
 from shared.project_layout import CheckoutRootError
@@ -59,6 +60,8 @@ from orchestrator.review_payload import ReviewPayload, ReviewPayloadError, Verdi
 from orchestrator.tree_removal import remove_tree
 
 logger = logging.getLogger(__name__)
+
+_RESERVE_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role='reviewer_trial')
 
 # Orchestrator package root (contains src/, tests/, pyproject.toml) — used
 # as verdict_tools_mcp_server's --project fallback arg. runner.py lives at
@@ -246,7 +249,8 @@ async def _dispatch_reviewer(usage_gate: UsageGate | None, label: str, **kwargs)
     backend = kwargs.pop('backend', 'claude')
     kwargs.pop('oauth_token', None)
     return await invoke_with_cap_retry(
-        usage_gate, label, invoke_fn=invoke_agent, backend=backend, **kwargs,
+        usage_gate, label, invoke_fn=invoke_agent, backend=backend,
+        work_class=_RESERVE_CLASS, **kwargs,
     )
 
 

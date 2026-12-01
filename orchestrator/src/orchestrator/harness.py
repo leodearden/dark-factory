@@ -31,6 +31,7 @@ from escalation.grant_delivery import (
 from escalation.models import DeliveredCheckOwner, Escalation, cascade_parent_id
 from escalation.pins import classify_pins
 from shared import delivered_check_polarity
+from shared.account_reserve import WorkClass, WorkKind
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
 from shared.cli_invoke import (
     AllAccountsCappedException,
@@ -2865,9 +2866,9 @@ class Harness:
 
         # Wire cost store into usage gate for cap/failover/resume events
         if self.usage_gate and self.cost_store:
-            self.usage_gate._cost_store = self.cost_store
             self.usage_gate._project_id = self.config.fused_memory.project_id
             self.usage_gate._run_id = run_id
+            self.usage_gate.attach_cost_store(self.cost_store)
 
         # Wire cost store into review checkpoint for review invocation costs
         if self.review_checkpoint and self.cost_store:
@@ -3441,6 +3442,10 @@ class Harness:
                 # fixture in test_digest.py's rollup tests.
                 project_id=self.config.fused_memory.project_id,
                 role='module_tagger',
+                work_class=WorkClass(
+                    kind=WorkKind.BACKGROUND, project_id=self.config.fused_memory.project_id,
+                    role='module_tagger',
+                ),
                 invoke_fn=invoke_agent,
                 prompt=prompt,
                 system_prompt=TAGGER_SYSTEM_PROMPT,
@@ -15386,6 +15391,10 @@ class Harness:
             project_id=cfg.fused_memory.project_id,
             role='escalation-watcher-auto',
             task_id='',
+            work_class=WorkClass(
+                kind=WorkKind.ESSENTIAL, project_id=cfg.fused_memory.project_id,
+                role='escalation-watcher-auto',
+            ),
             # A stateless triage loop over a queue it re-reads every cycle, so a
             # capped rotation retries fresh.
             resume_on_cap_hit=False,

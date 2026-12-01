@@ -26,6 +26,7 @@ from _orch_helpers import (
     stamp_stock_routing_config,
 )
 from _packaged_defaults import load_packaged_defaults
+from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
 from shared.cli_invoke import (
     AgentFailureKind,
     AgentResult,
@@ -44,6 +45,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
 from orchestrator.scheduler import Scheduler
+from orchestrator.task_priority import TaskPriority
 
 # ---------------------------------------------------------------------------
 # step-3: config defaults
@@ -1924,7 +1926,11 @@ class _ForcedCapUsageGate:
     active_account_name = 'forced-cap-account'
     soonest_resets_at = None
 
-    def invoke_slot(self, scope=None, *, park=True, max_wait_secs=None):
+    def __init__(self) -> None:
+        self.work_classes: list = []
+
+    def invoke_slot(self, scope=None, *, park=True, max_wait_secs=None, work_class=None):
+        self.work_classes.append(work_class)
         return _ForcedCapSlot()
 
 
@@ -1956,6 +1962,7 @@ class TestDryRunCapExhaustionRealLoop:
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
 
+        gate = _ForcedCapUsageGate()
         with patch(
             'orchestrator.dry_run_unblock.invoke_agent',
             new=AsyncMock(return_value=agent_result),
@@ -1968,8 +1975,13 @@ class TestDryRunCapExhaustionRealLoop:
                 scheduler=scheduler,
                 mcp=MagicMock(),
                 config=_make_config(),
-                usage_gate=_ForcedCapUsageGate(),
+                usage_gate=gate,
             )
+
+        assert gate.work_classes
+        assert all(
+            resolve_work_class(declared).kind is WorkKind.TASK for declared in gate.work_classes
+        )
 
         _assert_one_proposal_persist(scheduler)
         entry = scheduler.update_task.call_args.args[1]['dry_run_proposals'][0]
@@ -1980,6 +1992,74 @@ class TestDryRunCapExhaustionRealLoop:
         assert entry['risk_label'] == 'human-review-required'
         assert entry['files_referenced'] == []
         assert 'capped' in entry['proposal_text'].lower()
+
+
+def _answering_critical(task_id: str) -> TaskPriority:
+    return TaskPriority(tier='critical', pinned=False, base_tier='critical')
+
+
+def _fetching(task_doc: dict | None) -> AsyncMock:
+    return AsyncMock(return_value=task_doc)
+
+
+def _failing_fetch() -> AsyncMock:
+    return AsyncMock(side_effect=OSError('fused-memory unreachable'))
+
+
+class TestReserveWorkClass:
+    """The investigation declares its task's class to the allowance reserve (task 10430)."""
+
+    async def _declared(self, tmp_path, *, get_task: AsyncMock, **kwargs) -> WorkClass:
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        gate = make_gate_mock()
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+        scheduler.get_task = get_task
+        config = _make_config()
+        config.fused_memory.project_id = 'p'
+        structured = {'proposal_text': 'p', 'risk_label': 'low', 'files_referenced': []}
+
+        with patch(
+            'orchestrator.dry_run_unblock.invoke_agent',
+            new=AsyncMock(return_value=_make_agent_result(structured_output=structured)),
+        ):
+            await run_dry_run_unblock(
+                task_id='42', worktree=str(tmp_path), reason='verify exhausted', detail='',
+                scheduler=scheduler, mcp=MagicMock(), config=config, usage_gate=gate, **kwargs,
+            )
+
+        return resolve_work_class(gate.invoke_slot.call_args.kwargs['work_class'])
+
+    @pytest.mark.asyncio
+    async def test_the_lookups_tier_is_declared(self, tmp_path):
+        declared = await self._declared(
+            tmp_path, get_task=_fetching({'id': '42', 'title': 'T', 'priority': 'low'}),
+            task_priority=_answering_critical,
+        )
+
+        assert declared == WorkClass(
+            kind=WorkKind.TASK, project_id='p', tier='critical', task_id='42', role='unblock_auto',
+        )
+
+    @pytest.mark.asyncio
+    async def test_without_a_lookup_the_records_own_tier_is_declared(self, tmp_path):
+        declared = await self._declared(
+            tmp_path, get_task=_fetching({'id': '42', 'title': 'T', 'priority': 'high'}),
+        )
+
+        assert (declared.kind, declared.tier) == (WorkKind.TASK, 'high')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('get_task', [
+        pytest.param(_fetching({'id': '42', 'title': 'T'}), id='no_priority'),
+        pytest.param(_fetching(None), id='no_record'),
+        pytest.param(_failing_fetch(), id='fetch_raises'),
+    ])
+    async def test_without_a_lookup_or_an_own_tier_medium_is_declared(self, tmp_path, get_task):
+        declared = await self._declared(tmp_path, get_task=get_task)
+
+        assert (declared.kind, declared.tier) == (WorkKind.TASK, 'medium')
 
 
 class TestFrozenPoolInvestigationIsBounded:

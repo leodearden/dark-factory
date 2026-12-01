@@ -50,8 +50,10 @@ from orchestrator.agents.skill_prompt import load_skill_system_prompt
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.completion import merge_completion_eligible
+from orchestrator.reserve_work_class import task_work_class
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
+from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.unblock_types import BlockClass, BlockRecord, classify_block_reason
 from orchestrator.workflow_types import BlockDisposition, WorkflowState, classify_failure
 
@@ -610,6 +612,7 @@ async def run_dry_run_unblock(
     cost_store: Any = None,
     block_class: BlockClass | None = None,
     reviews_dir: Path | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> None:
     """Investigate a blocked task and write a proposal to metadata.
 
@@ -624,6 +627,9 @@ async def run_dry_run_unblock(
 
     *reviews_dir* is where this dispatch's reviewers wrote their verdicts;
     when omitted it is the task root's (see ``_reviews_directory``).
+
+    *task_priority* is the scheduler's tier lookup for the allowance
+    reserve's task class; without it the task's own tier is used.
     """
     import time
 
@@ -759,6 +765,10 @@ async def run_dry_run_unblock(
             cost_store=cost_store,
             phase=WorkflowState.BLOCKED,
         )
+        work_class = task_work_class(
+            project_id=project_id or None, task_id=task_id, role='unblock_auto',
+            lookup=task_priority, own_priority=task_doc.get('priority') if task_doc else None,
+        )
 
         async def _one_attempt(session_id: str) -> Any:
             return await invoke_with_cap_retry(
@@ -770,6 +780,7 @@ async def run_dry_run_unblock(
                 task_id=task_id,
                 project_id=project_id,
                 role='unblock_auto',
+                work_class=work_class,
                 cap_wait_sanity_secs=_DRY_RUN_CAP_WAIT_SANITY_SECS,
                 # A fire-and-forget read-only investigation has no mid-work
                 # state worth resuming.

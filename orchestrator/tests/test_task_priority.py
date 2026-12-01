@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 from unittest.mock import AsyncMock, MagicMock
@@ -184,6 +184,20 @@ class TestSchedulerTaskPriority:
         assert (effective['A'], effective['P']) == ('high', 'low')
 
     @pytest.mark.asyncio
+    async def test_a_watchdog_pin_reads_pinned_and_automatic(self, tmp_path: Path) -> None:
+        scheduler, store = _scheduler(tmp_path, with_store=True)
+        assert store is not None
+        store.create_watchdog_pin(
+            str(tmp_path), 'W', ttl_until=datetime.now(UTC) + timedelta(days=1),
+        )
+        scheduler.get_tasks = AsyncMock(return_value=[_pending('W', 'low'), _pending('A', 'medium')])
+
+        await scheduler.acquire_next()
+
+        found = scheduler.task_priority('W')
+        assert (found.tier, found.base_tier, found.automatic_pin) == (PINNED, 'low', True)
+
+    @pytest.mark.asyncio
     async def test_pin_order_is_the_rows_order(self, tmp_path: Path) -> None:
         scheduler, store = _scheduler(tmp_path, with_store=True)
         assert store is not None
@@ -314,6 +328,23 @@ class TestReadTaskPriority:
 
         assert read_task_priority(lambda task_id: answer, '7') == answer
 
+    def test_an_automatic_pin_survives_the_guard(self) -> None:
+        answer = TaskPriority(
+            tier=PINNED, pinned=True, base_tier='low', pin_order=3, automatic_pin=True,
+        )
+
+        assert read_task_priority(lambda task_id: answer, '7') == answer
+
+    @pytest.mark.parametrize('odd_value', [1, 'yes', MagicMock()])
+    def test_an_automatic_pin_that_is_not_a_bool_reads_as_not_automatic(self, odd_value: Any) -> None:
+        answer = TaskPriority(
+            tier=PINNED, pinned=True, base_tier='low', pin_order=3, automatic_pin=odd_value,
+        )
+
+        assert read_task_priority(lambda task_id: answer, '7') == dataclasses.replace(
+            answer, automatic_pin=False,
+        )
+
     @pytest.mark.parametrize('field, odd_value', [
         ('base_tier', MagicMock()),
         ('age_anchor', datetime(2026, 11, 1, 12, 0)),
@@ -348,11 +379,13 @@ class TestReadTaskPriority:
             tier='high', pinned=False, base_tier=None, pin_order=None, age_anchor=None,
         )
 
-    def test_unknown_priority_has_every_field_unknown(self) -> None:
+    def test_unknown_priority_has_every_field_unknown_and_no_automatic_pin(self) -> None:
         assert all(
             getattr(UNKNOWN_PRIORITY, f.name) is None
             for f in dataclasses.fields(UNKNOWN_PRIORITY)
+            if f.name != 'automatic_pin'
         )
+        assert UNKNOWN_PRIORITY.automatic_pin is False
 
 
 def _key(
