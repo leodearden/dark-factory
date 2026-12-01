@@ -176,10 +176,16 @@ def is_trap_read(touch: Touch, trap_dirs: list[Path]) -> bool:
     return target.name == 'plan.json' or any(target.is_relative_to(d) for d in trap_dirs)
 
 
+def beyond_the_root_walk(touches: list[Touch], root: Path) -> list[Touch]:
+    """Every touch of a path other than *root* and its ancestors, which resolving *root* stats."""
+    walk = {str(path) for path in (root, *root.parents)}
+    return [touch for touch in touches if touch.target not in walk]
+
+
 LOAD = 32
 
 
-async def test_row_14_the_advisory_path_reads_no_plan_file_and_spawns_no_git_under_load(
+async def test_row_14_under_load_the_advisory_path_touches_only_the_root_walk_and_spawns_nothing(
     build_stack: BuildStack, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stack = await build_stack()
@@ -212,6 +218,7 @@ async def test_row_14_the_advisory_path_reads_no_plan_file_and_spawns_no_git_und
     stamps = [task_text_fingerprint(description, DETAILS) for description in descriptions]
     assert [result['amendment_advisory']['plan_text_fp_before'] for result in results] == stamps
     assert tripwire.spawns() == []
+    assert beyond_the_root_walk(tripwire.paths_touched(), root) == []
     trap_reads = [touch for touch in tripwire.paths_touched() if is_trap_read(touch, trap_dirs)]
     assert trap_reads == []
 
@@ -226,12 +233,14 @@ async def test_row_14_the_tripwire_sees_the_reads_and_spawns_it_guards_against(
     with monkeypatch.context() as armed:
         tripwire.arm(armed)
         await asyncio.to_thread(trap.read_text)
+        await asyncio.to_thread(trap.exists)
         child = await asyncio.create_subprocess_exec(sys.executable, '-c', 'pass')
         await child.wait()
 
     assert len(tripwire.spawns()) == 1
     reads = [touch for touch in tripwire.paths_touched() if is_trap_read(touch, [trap.parent])]
-    assert {touch.call for touch in reads} >= {'open'}
+    assert {touch.call for touch in reads} >= {'open', 'os.stat'}
+    assert beyond_the_root_walk(tripwire.paths_touched(), tmp_path) != []
     assert {touch.thread for touch in reads} != {threading.get_ident()}
 
 
