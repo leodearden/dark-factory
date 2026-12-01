@@ -3183,6 +3183,53 @@ class TestNonPoolBackendFailureSkipsHeuristicNet:
         assert gate.active_account_name == 'b'
 
 
+@pytest.mark.asyncio
+class TestNonPoolBackendAuthRejectionIsTerminal:
+    """A 401/403 from a backend that does not spend the leased Claude token
+    rejects that backend's own credential, so it is returned terminally and the
+    pool is untouched. pi spends the token, so its rejection still marks the
+    account and fails over."""
+
+    @staticmethod
+    def _provider_rejected(status: int) -> AgentResult:
+        return make_result(
+            success=False, output='Error: Turn execution failed',
+            api_error_status=status, cost_usd=0.0, turns=0, duration_ms=3000,
+        )
+
+    @pytest.mark.parametrize('status', [401, 403])
+    @pytest.mark.parametrize('backend', ['zcode', 'mimo', 'codex', 'gemini'])
+    async def test_rejection_is_returned_without_touching_the_pool(self, backend, status):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(self._provider_rejected(status), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend=backend,
+                park_on_frozen_pool=False, prompt='hi',
+            )
+
+        assert len(cli.calls) == 1
+        assert got.success is False
+        assert got.api_error_status == status
+        assert gate.auth_failed_account_names == ()
+        assert gate.active_account_name == 'a'
+        assert gate.is_paused is False
+        mock_sleep.assert_not_awaited()
+
+    async def test_pi_rejection_still_marks_the_leased_account_and_fails_over(self):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(self._provider_rejected(401), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='pi',
+                park_on_frozen_pool=False, prompt='hi',
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
+        assert gate.auth_failed_account_names == ('a',)
+
+
 # ===================================================================
 # TestVestigialParamsRemoved  (step-1 regression guard)
 # ===================================================================
