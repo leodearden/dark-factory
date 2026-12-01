@@ -148,6 +148,11 @@ class EvalMetrics:
     # architect config on an architect cell. None for a cell recorded before
     # task 9970.
     endpoint_kind: EndpointKind | None = None
+    # What shared.vllm_bridge did to this cell's claude calls (task 9969). None means
+    # not recorded: a cell persisted before these fields, or the architect path.
+    bridged: bool | None = None
+    stream_forced_off: bool | None = None
+    output_cap: int | None = None
     workflow_duration_ms: int = 0
     turns_used: int = 0
     iterations: int = 0          # implementer re-invocations

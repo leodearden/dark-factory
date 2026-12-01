@@ -877,6 +877,7 @@ async def collect_metrics(
         cli_cost_untrusted=cli_cost_untrusted,
     )
     dispatched = dispatched_models(wf_metrics.dispatched_routes, workflow.config.models)
+    bridge = wf_metrics.bridge
 
     m = EvalMetrics(
         tests_pass=verification.passed if verification else False,
@@ -907,6 +908,9 @@ async def collect_metrics(
         replay_frame=replay_frame,
         sandbox_backend=sandbox_backend,
         endpoint_kind=endpoint_kind,
+        bridged=bridge is not None,
+        stream_forced_off=bridge is not None and bridge.stream_forced_off,
+        output_cap=bridge.output_cap if bridge is not None else None,
         dispatched_models=dispatched,
     )
     _warn_off_pin_dispatch(task.get('id', '?'), dispatched)
