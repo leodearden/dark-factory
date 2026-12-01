@@ -3,7 +3,10 @@
 import asyncio
 import json
 import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -773,3 +776,101 @@ async def test_a_token_probe_that_cannot_open_is_journaled_as_the_backend_failur
     assert row['error'] == 'RuntimeError: token probe unavailable'
     assert isinstance(row['duration_ms'], float)
     service.graphiti.add_episode.assert_not_awaited()
+
+
+# ── S26 boundary row 8: every Layer-1 op that ran and failed is journaled ──
+#
+# One table row per public mutator whose backend call or enqueue can raise.
+# A raised or cancelled op must leave exactly one write_ops row, success=0,
+# naming the exception's class (INV-11).
+
+
+@dataclass(frozen=True)
+class RaisingSite:
+    id: str
+    operation: str
+    target: tuple[str, str]
+    call: Callable[[Any, str], Awaitable[Any]]
+    arm: Callable[[Any], None] | None = None
+
+
+RAISING_SITES = [
+    RaisingSite(
+        id='update_edge',
+        operation='update_edge',
+        target=('graphiti', 'update_edge'),
+        call=lambda svc, cid: svc.update_edge(
+            'edge-1', fact='x', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='delete_episode',
+        operation='delete_episode',
+        target=('graphiti', 'remove_episode'),
+        call=lambda svc, cid: svc.delete_episode(
+            'episode-1', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='redact_episode_content',
+        operation='redact_episode_content',
+        target=('graphiti', 'redact_episode_content'),
+        call=lambda svc, cid: svc.redact_episode_content(
+            'episode-1', new_content='clean text', project_id='test', causation_id=cid,
+        ),
+    ),
+]
+
+
+def _replace_target(service, site: RaisingSite, fake) -> None:
+    if site.arm is not None:
+        site.arm(service)
+    owner, method = site.target
+    setattr(getattr(service, owner), method, fake)
+
+
+async def _write_op_rows(write_journal, cid: str) -> list[dict]:
+    return [o for o in await write_journal.get_ops_by_causation(cid) if o['layer'] == 'write_op']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('site', RAISING_SITES, ids=lambda site: site.id)
+async def test_a_failed_op_leaves_exactly_one_failed_row(service, write_journal, site):
+    cid = str(uuid.uuid4())
+    _replace_target(service, site, AsyncMock(side_effect=RuntimeError('boom')))
+
+    with pytest.raises(RuntimeError, match='boom'):
+        await site.call(service, cid)
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == site.operation
+    assert rows[0]['success'] == 0
+    assert (rows[0]['error'] or '').startswith('RuntimeError: ')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('site', RAISING_SITES, ids=lambda site: site.id)
+async def test_a_cancelled_op_leaves_exactly_one_failed_row(service, write_journal, site):
+    cid = str(uuid.uuid4())
+    in_flight = asyncio.Event()
+
+    async def _hang(*_args, **_kwargs):
+        in_flight.set()
+        await asyncio.sleep(30)
+
+    _replace_target(service, site, _hang)
+
+    call = asyncio.create_task(site.call(service, cid))
+    try:
+        await asyncio.wait_for(in_flight.wait(), 10)
+    finally:
+        call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == site.operation
+    assert rows[0]['success'] == 0
+    assert 'CancelledError' in (rows[0]['error'] or '')
