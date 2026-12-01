@@ -1042,7 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
             # sound only because ``run_backfill`` consults exactly one method.
             async with maintenance_service(
                 config=config,
-                recon_ledger=ledger,  # pyright: ignore[reportArgumentType]
+                recon_ledger=ledger,  # pyright: ignore[reportArgumentType]  # debt: ticket tkt_0RXKZGEJD99YYJKK10805NVG3Q
             ) as (_, memory):
                 report = await run_backfill(memory, apply=args.apply)
             # Which file, what was at it, and whether anything reads it —
