@@ -1116,13 +1116,12 @@ async def _verify_worktree_lifetime(
 
     if is_lane_name(wt.name):
         raise ValueError(f'a task-verify lane is never removed: {wt} reached a throwaway lifetime')
-    recorded = contextlib.ExitStack()
-    try:
-        recorded.enter_context(_worktree_recorded(ctx, wt))
-        yield wt
-    finally:
-        await ctx.git_ops.cleanup_merge_worktree(wt)
-        recorded.close()
+    with contextlib.ExitStack() as recorded:
+        try:
+            recorded.enter_context(_worktree_recorded(ctx, wt))
+            yield wt
+        finally:
+            await ctx.git_ops.cleanup_merge_worktree(wt)
 
 
 async def _verify_merge_body(

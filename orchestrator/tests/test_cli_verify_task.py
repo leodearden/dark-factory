@@ -265,6 +265,49 @@ class TestVerifyTaskRequestId:
         with pytest.raises(ValueError):
             result_from_json(r.stdout)
 
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_a_worktree_record_that_cannot_be_written_still_removes_the_worktree(
+        self, tmp_path, monkeypatch, verify_repo,
+    ) -> None:
+        repo, head_sha = verify_repo
+        config = use_host_config(monkeypatch, repo)
+        fake_dispatch_seams(monkeypatch)
+
+        def unwritable(pgid_path: Path, worktree: Path) -> None:
+            raise OSError('no space left on device')
+
+        monkeypatch.setattr(cli_module, 'write_worktree_path', unwritable)
+
+        r = invoke_verify_task(
+            tmp_path, head_sha, task_spec_to_json(task_verify_spec(head_sha, 'true')),
+            '--request-id', 'req-unrecorded',
+        )
+
+        assert r.exit_code == 1, r.output
+        assert merge_entries(GitOps(config.git, repo).worktree_base) == []
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_a_failed_worktree_cleanup_still_drops_the_record(
+        self, tmp_path, monkeypatch, verify_repo,
+    ) -> None:
+        repo, head_sha = verify_repo
+        config = use_host_config(monkeypatch, repo)
+        fake_dispatch_seams(monkeypatch)
+
+        async def failing_cleanup(self: GitOps, worktree: Path) -> None:
+            raise RuntimeError('cleanup failed')
+
+        monkeypatch.setattr(GitOps, 'cleanup_merge_worktree', failing_cleanup)
+
+        r = invoke_verify_task(
+            tmp_path, head_sha, task_spec_to_json(task_verify_spec(head_sha, 'true')),
+            '--request-id', 'req-cleanup',
+        )
+
+        assert r.exit_code == 1, r.output
+        pgf = pgid_file(GitOps(config.git, repo).worktree_base, 'req-cleanup')
+        assert not worktree_path_file(pgf).exists()
+
 
 class TestVerifyTaskWithLanesOff:
     @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
