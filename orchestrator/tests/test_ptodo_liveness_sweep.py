@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 from escalation.queue import EscalationQueue
-from shared.proc_group import pid_running
+from shared.proc_group import scan_process_groups_under_path
 from shared.task_metadata import parse_metadata
 from shared.task_submit import SubmittedTask
 from shared.testing_own_time import run_on_own_time
@@ -646,15 +646,15 @@ class TestBinaryProvisioning:
         assert rig.audit_calls() == []
         assert rig.store.submitted == []
 
-    async def test_an_overrunning_audit_is_killed_and_escalated(self, rig: SweepRig, tmp_path: Path):
-        pid_file = tmp_path / 'audit.pid'
-        _write_executable(rig.binary, f'#!/bin/sh\necho $$ > "{pid_file}"\nexec sleep 30\n')
+    @pytest.mark.timing(reason='the audit timeout is the behaviour under test')
+    async def test_an_overrunning_audit_is_killed_and_escalated(self, rig: SweepRig):
+        _write_executable(rig.binary, '#!/bin/sh\nexec sleep 30\n')
 
         await rig.run_pass(audit_timeout_secs=0.5)
 
         [escalation] = rig.pending_escalations()
         assert 'timed out' in escalation.summary
-        assert not pid_running(int(pid_file.read_text(encoding='utf-8')))
+        assert scan_process_groups_under_path(rig.root.resolve(), exclude_pgids={os.getpgrp()}) == set()
         assert rig.store.submitted == []
 
 
