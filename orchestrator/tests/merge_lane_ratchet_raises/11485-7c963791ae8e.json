@@ -1,0 +1,18 @@
+{
+  "task_id": "11485",
+  "reason": "Defect fix (task 11485 step-6): new SpeculativeMergeWorker._release_verify_worktree (+2: the None-tolerant take and its held guard) gives back the worktree a finished verify handed on with a verdict when a head-failure cascade or gate re-anchor tears its entry down before finalize, so a _spec- lane no longer leaks ASSIGNED. Net-additive guard, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1491,
+      "current": 1493
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5482,
+      "current": 5484
+    }
+  ]
+}
