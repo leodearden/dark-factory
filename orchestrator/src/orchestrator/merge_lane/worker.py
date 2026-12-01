@@ -7825,7 +7825,7 @@ class SpeculativeMergeWorker:
                 self._git_ops.spec_warm_lane_pool,
                 [obj for obj in self._live_items.values() if isinstance(obj, InflightEntry)],
             ))
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:
             violations.append(
                 f'speculation_accounting_violations: spec-lane check raised: {exc}'
             )
