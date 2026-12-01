@@ -480,6 +480,14 @@ For each gate with real work, in this order:
   Override either with `allow_near_duplicate: True` for genuinely distinct
   content — see CLAUDE.md's Memory Usage section. A curation sitting that
   itself plants a near-duplicate is the ouroboros.
+- **Cleaning a leaked tool-call fragment out of a record: describe it, never
+  quote it.** The MCP boundary markup guard scans EVERY string argument,
+  `reason` included, so a literal closing tag or parameter opener refuses the
+  whole `update_memory` call, writes nothing and files a residue L2. Word the
+  `reason` structurally (e.g. "removed a leaked serialized tool-call fragment
+  (closing content tag + category parameter)"), as the recon stages' shared
+  norm teaches, and do not set `allow_mcp_markup`: that override is for
+  deliberate quoting, not cleanup.
 - **Never run `git stash`** in any dark-factory checkout — `refs/stash` is
   shared across worktrees and the merge worker consumes it (incident
   `13674d3c68`). This sitting should not need git at all; if it somehow does,
