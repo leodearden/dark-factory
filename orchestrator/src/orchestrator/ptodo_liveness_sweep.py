@@ -152,17 +152,6 @@ class HealingTaskStore(Protocol):
 
 
 @dataclass(frozen=True)
-class PassReport:
-    """What one pass saw and did; ``new_findings`` is None when the open healing tasks could not be read."""
-
-    exit_code: int | None
-    total_findings: int = 0
-    db_dependent_findings: int = 0
-    new_findings: int | None = 0
-    filed_task_id: str | None = None
-
-
-@dataclass(frozen=True)
 class _Exited:
     exit_code: int | None
     stderr: str
@@ -200,6 +189,27 @@ class AuditFailed:
 
 
 AuditOutcome = Completed | TasksDbRefused | AuditFailed
+
+
+@dataclass(frozen=True)
+class PassReport:
+    """What one pass saw and did; a count is None when this pass could not know it."""
+
+    outcome: AuditOutcome
+    new_findings: int | None = None
+    filed_task_id: str | None = None
+
+    @property
+    def exit_code(self) -> int | None:
+        return self.outcome.exit_code
+
+    @property
+    def total_findings(self) -> int | None:
+        return self.outcome.total_findings if isinstance(self.outcome, Completed) else None
+
+    @property
+    def db_dependent_findings(self) -> int | None:
+        return len(self.outcome.findings) if isinstance(self.outcome, Completed) else None
 
 
 async def _terminate_group(proc: asyncio.subprocess.Process) -> None:
@@ -368,12 +378,7 @@ async def _file(task_client: HealingTaskStore, arguments: dict) -> str | None:
 
 
 async def _heal(project_root: Path, completed: Completed, task_client: HealingTaskStore) -> PassReport:
-    report = PassReport(
-        exit_code=completed.exit_code,
-        total_findings=completed.total_findings,
-        db_dependent_findings=len(completed.findings),
-        new_findings=None,
-    )
+    report = PassReport(outcome=completed)
     carried = await _carried_fingerprints(task_client)
     if carried is None:
         return report
@@ -459,16 +464,22 @@ def _resolve_pending(queue: EscalationQueue | None) -> None:
 
 
 def _disposition(report: PassReport) -> str:
+    if isinstance(report.outcome, TasksDbRefused | AuditFailed):
+        return f'vacuous ({report.outcome.reason}), nothing filed'
     if report.filed_task_id is not None:
         return f'filed task {report.filed_task_id}'
     return 'nothing new' if report.new_findings == 0 else 'nothing filed'
 
 
-def _log_pass(report: PassReport, outcome: AuditOutcome) -> None:
+def _count(value: int | None) -> int | str:
+    return 'unknown' if value is None else value
+
+
+def _log_pass(report: PassReport) -> None:
     logger.info(
-        'ptodo-liveness-sweep: reify-audit exit=%s outcome=%s findings=%d db_dependent=%d new=%s -> %s',
-        report.exit_code, type(outcome).__name__, report.total_findings, report.db_dependent_findings,
-        'unknown' if report.new_findings is None else report.new_findings, _disposition(report),
+        'ptodo-liveness-sweep: reify-audit exit=%s outcome=%s findings=%s db_dependent=%s new=%s -> %s',
+        report.exit_code, type(report.outcome).__name__, _count(report.total_findings),
+        _count(report.db_dependent_findings), _count(report.new_findings), _disposition(report),
     )
 
 
@@ -493,7 +504,7 @@ async def run_ptodo_liveness_pass(
             report = await _heal(project_root, outcome, task_client)
             _resolve_pending(escalation_queue)
         case TasksDbRefused() | AuditFailed():
-            report = PassReport(exit_code=outcome.exit_code)
+            report = PassReport(outcome=outcome)
             _surface_failure(escalation_queue, outcome, project_root, filing_claimant_run_id)
-    _log_pass(report, outcome)
+    _log_pass(report)
     return report
