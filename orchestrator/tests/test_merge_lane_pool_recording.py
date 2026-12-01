@@ -14,6 +14,7 @@ import asyncio
 import json
 import sqlite3
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from _poll_responsive import poll_responsive
 from shared.scheduler_state import SchedulerStateSnapshot
 
 from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
+from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import (
@@ -265,6 +267,24 @@ class TestSingleRequest:
         assert (row['tier'], row['pinned'], row['base_tier'], row['age_from']) == (
             'pinned', True, 'low', 'enqueue',
         )
+
+    async def test_a_request_for_a_ranked_task_records_its_age_from_the_first_eligible_stamp(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _Scene(tmp_path)
+        req = await scene.request('ranked')
+        req.merge_first_enqueued_at = time.time() - 60
+        store = EligibilityClockStore(tmp_path / 'scheduler_eligibility.db')
+        EligibilityClock(store, str(scene.config.project_root)).observe(
+            {'ranked'}, now=datetime.now(UTC) - timedelta(hours=2),
+        )
+        scheduler = Scheduler(scene.config, eligibility_clock_store=store)
+
+        await scene.submit(req, scheduler.task_priority)
+
+        (row,) = scene.data_of('merge_queued', 'ranked')
+        assert row['age_from'] == 'anchor'
+        assert row['age_secs'] >= 7200
 
 
 class TestLookupFailureLeavesTheLaneAlone:
