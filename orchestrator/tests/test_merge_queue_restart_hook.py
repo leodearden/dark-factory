@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import dataclasses
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -231,7 +232,7 @@ async def _wait_for_finalizing_head_mid_advance(
     )
 
 
-def _pending_tasks() -> set[asyncio.Task]:
+def _pending_tasks() -> set[asyncio.Task[Any]]:
     """Every not-done task on the running loop other than the caller's own."""
     current = asyncio.current_task()
     return {t for t in asyncio.all_tasks() if t is not current and not t.done()}
