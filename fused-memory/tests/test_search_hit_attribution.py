@@ -14,16 +14,15 @@ from _fm_helpers import MockEdge, mock_search_backends
 
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.scope import Scope
-from fused_memory.services.memory_service import MemoryService
 
 _WRITTEN_UNDER = Scope(project_id='dark_factory')
 _ATTRIBUTION_KEYS = ('agent_id', 'task_id', 'project_id')
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """A real MemoryService over mocked Graphiti and Mem0 backends."""
-    return mock_search_backends(MemoryService(mock_config))
+    return mock_search_backends(build_memory_service(mock_config))
 
 
 def _mem0_item(**fields: object) -> dict:

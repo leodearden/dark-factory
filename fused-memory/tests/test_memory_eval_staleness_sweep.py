@@ -2507,7 +2507,9 @@ def _seeded_double(*, search_results=None) -> _ServiceDouble:
     )
 
 
-def _install_run_band(monkeypatch, double, *, taskmaster_statuses=None, project_root='/repo'):
+def _install_run_band(
+    monkeypatch, tmp_path, double, *, taskmaster_statuses=None, project_root='/repo',
+):
     """Point the lazily-imported MemoryService and config at test stand-ins.
 
     No test-only seam in the script: ``_run`` imports both inside the function
@@ -2522,10 +2524,13 @@ def _install_run_band(monkeypatch, double, *, taskmaster_statuses=None, project_
         None if taskmaster_statuses is None
         else types.SimpleNamespace(project_root=project_root)
     )
-    monkeypatch.setattr(ms, 'MemoryService', lambda config: double)
+    monkeypatch.setattr(ms, 'MemoryService', lambda config, **_collaborators: double)
     monkeypatch.setattr(
         schema, 'FusedMemoryConfig',
-        lambda *a, **kw: types.SimpleNamespace(taskmaster=taskmaster),
+        lambda *a, **kw: types.SimpleNamespace(
+            taskmaster=taskmaster,
+            reconciliation=types.SimpleNamespace(data_dir=str(tmp_path / 'recon')),
+        ),
     )
     monkeypatch.setattr(
         sqlite_task_backend, 'SqliteTaskBackend',
@@ -2533,15 +2538,20 @@ def _install_run_band(monkeypatch, double, *, taskmaster_statuses=None, project_
     )
 
 
+def _metrics_root(tmp_path):
+    """The ``--metrics-root`` ``_run_main`` passes; a sibling of the service's reconciliation data dir."""
+    return tmp_path / 'metrics'
+
+
 def _run_main(monkeypatch, tmp_path, double, *extra_argv, taskmaster_statuses=None):
     """Drive the real ``main()`` with the stamp pinned, returning its exit code."""
     from shared.memory_eval_metrics import RUN_STAMP_ENV_VAR
 
-    _install_run_band(monkeypatch, double, taskmaster_statuses=taskmaster_statuses)
+    _install_run_band(monkeypatch, tmp_path, double, taskmaster_statuses=taskmaster_statuses)
     monkeypatch.setenv(RUN_STAMP_ENV_VAR, STAMP)
     return _mod().main([
         '--project-id', 'dark_factory',
-        '--metrics-root', str(tmp_path),
+        '--metrics-root', str(_metrics_root(tmp_path)),
         *extra_argv,
     ])
 
@@ -2655,8 +2665,8 @@ class TestArtifactEmission:
             monkeypatch, tmp_path, _seeded_double(), taskmaster_statuses={'4802': 'done'},
         )
 
-        metrics_path = tmp_path / 'e4-staleness-sweep' / f'metrics-{STAMP}.json'
-        report_path = tmp_path / 'e4-staleness-sweep' / f'report-{STAMP}.txt'
+        metrics_path = _metrics_root(tmp_path) / 'e4-staleness-sweep' / f'metrics-{STAMP}.json'
+        report_path = _metrics_root(tmp_path) / 'e4-staleness-sweep' / f'report-{STAMP}.txt'
         assert metrics_path.exists()
         assert report_path.exists()
 
@@ -2677,8 +2687,8 @@ class TestArtifactEmission:
     def test_eval_id_overrides_the_directory(self, monkeypatch, tmp_path):
         _run_main(monkeypatch, tmp_path, _seeded_double(), '--eval-id', 'e4-scratch')
 
-        assert (tmp_path / 'e4-scratch' / f'metrics-{STAMP}.json').exists()
-        assert not (tmp_path / 'e4-staleness-sweep').exists()
+        assert (_metrics_root(tmp_path) / 'e4-scratch' / f'metrics-{STAMP}.json').exists()
+        assert not (_metrics_root(tmp_path) / 'e4-staleness-sweep').exists()
 
     def test_no_metrics_prints_the_report_and_writes_nothing(
         self, monkeypatch, tmp_path, capsys,
@@ -2687,7 +2697,7 @@ class TestArtifactEmission:
 
         assert code == 0
         assert capsys.readouterr().out
-        assert list(tmp_path.iterdir()) == []
+        assert not _metrics_root(tmp_path).exists()
 
     def test_the_report_on_disk_is_this_runners_text_not_the_shared_table(
         self, monkeypatch, tmp_path,
@@ -3393,14 +3403,15 @@ class TestSeededStalenessSweep:
     )
     async def test_a_superseded_pair_and_a_dangling_pointer_are_both_reported(
         self, sweep_config, sweep_project_id, clean_sweep_collection, tmp_path,
+        build_memory_service,
     ):
         """Seeded through the full open, swept through the read open the CLI takes."""
         from shared.memory_eval_metrics import load_metric_series
 
-        from fused_memory.services.memory_service import MemoryService
+        from fused_memory.backends.graphiti_client import GraphitiBackend
 
         m = _mod()
-        seeder = MemoryService(sweep_config)
+        seeder = build_memory_service(sweep_config, graphiti=GraphitiBackend(sweep_config))
         await seeder.initialize()
         try:
             predecessor = await seeder.add_memory(
@@ -3423,7 +3434,7 @@ class TestSeededStalenessSweep:
         finally:
             await seeder.close()
 
-        memory = MemoryService(sweep_config)
+        memory = build_memory_service(sweep_config, graphiti=GraphitiBackend(sweep_config))
         try:
             await memory.initialize_for_reads()
             outcome = await m.run_sweep(

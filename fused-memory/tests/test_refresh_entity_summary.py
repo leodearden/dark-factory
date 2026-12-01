@@ -850,15 +850,12 @@ class TestMemoryServiceRefreshEntitySummary:
     """MemoryService.refresh_entity_summary() delegates to graphiti backend."""
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, build_memory_service, mock_config):
         """MemoryService with mocked backends (no real DB needed)."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.graphiti.refresh_entity_summary = AsyncMock(
             return_value=make_rebuild_detail('node-1', 'Alice', old_summary='old', new_summary='Alice knows Bob', edge_count=1)
         )
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc
@@ -877,9 +874,7 @@ class TestMemoryServiceRefreshEntitySummary:
     @pytest.mark.asyncio
     async def test_logs_via_write_journal_when_present(self, service):
         """Logs write op via write journal when journal is set."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.refresh_entity_summary(
             entity_uuid='node-1',
             project_id='dark_factory',
@@ -889,17 +884,6 @@ class TestMemoryServiceRefreshEntitySummary:
         call_kwargs = mock_journal.log_write_op.call_args[1]
         assert call_kwargs.get('operation') == 'refresh_entity_summary'
         assert call_kwargs.get('project_id') == 'dark_factory'
-
-    @pytest.mark.asyncio
-    async def test_works_without_journal(self, service):
-        """Works correctly when no write journal is set (journal=None)."""
-        # Ensure no journal is set
-        service._write_journal = None
-        result = await service.refresh_entity_summary(
-            entity_uuid='node-1',
-            project_id='dark_factory',
-        )
-        assert result['uuid'] == 'node-1'
 
     @pytest.mark.asyncio
     async def test_returns_backend_result(self, service):
@@ -952,9 +936,7 @@ class TestMemoryServiceRefreshEntitySummary:
     async def test_journal_includes_entity_name_when_used(self, service):
         """Journal params include entity_name when resolution path is taken."""
         service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.refresh_entity_summary(
             entity_name='Alice',
             project_id='dark_factory',
@@ -1301,17 +1283,15 @@ class TestMemoryServiceRefreshEntitySummaryJournalFix:
     and backend failure is always journaled."""
 
     @pytest.fixture
-    def service_with_journal(self, mock_config):
+    def service_with_journal(self, build_memory_service, mock_config):
         """MemoryService with mocked backends and a write journal."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.mem0 = MagicMock()
-        svc.durable_queue = MagicMock()
-        svc.durable_queue.enqueue = AsyncMock(return_value=1)
         mock_journal = MagicMock()
         mock_journal.log_write_op = AsyncMock()
-        svc.set_write_journal(mock_journal)
+        svc = build_memory_service(
+            mock_config, graphiti=MagicMock(), mem0=MagicMock(), write_journal=mock_journal,
+        )
+        svc.durable_queue = MagicMock()
+        svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc, mock_journal
 
     @pytest.mark.asyncio

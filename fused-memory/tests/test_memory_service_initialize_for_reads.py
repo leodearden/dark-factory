@@ -16,20 +16,31 @@ import pytest_asyncio
 from _fm_helpers import MockEdge
 
 from fused_memory.models.scope import Scope
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 
 
-@pytest_asyncio.fixture
-async def svc(mock_config):
-    service = MemoryService(mock_config)
-    service.graphiti = MagicMock()
+def _service(build_memory_service, config, **collaborators):
+    service = build_memory_service(
+        config, graphiti=MagicMock(), mem0=MagicMock(), **collaborators,
+    )
     service.graphiti.initialize = AsyncMock()
     service.graphiti.close = AsyncMock()
-    service.mem0 = MagicMock()
     service.mem0.close = AsyncMock()
+    return service
+
+
+@pytest_asyncio.fixture
+async def svc(mock_config, build_memory_service):
+    service = _service(build_memory_service, mock_config)
     yield service
     await service.close()
+
+
+async def _assert_the_queue_store_is_unopened(service) -> None:
+    with pytest.raises(RuntimeError):
+        await service.durable_queue.get_stats()
+    with pytest.raises(RuntimeError):
+        await service.start()
 
 
 async def _seed_planned_registry(data_dir: Path) -> None:
@@ -54,7 +65,7 @@ async def test_no_queue_dir_state_is_created_when_none_exists(svc, mock_config, 
     with caplog.at_level(logging.WARNING):
         await svc.initialize_for_reads()
 
-    assert svc.durable_queue is None
+    await _assert_the_queue_store_is_unopened(svc)
     assert svc.overreach_shadow is None
     assert svc.planned_episode_registry is None
     assert not data_dir.exists()
@@ -72,7 +83,7 @@ async def test_a_populated_queue_dir_gains_no_queue_or_sidecar(svc, mock_config)
     await svc.initialize_for_reads()
 
     assert sorted(p.name for p in data_dir.glob('*.db')) == ['planned_episodes.db']
-    assert svc.durable_queue is None
+    await _assert_the_queue_store_is_unopened(svc)
     registry = svc.planned_episode_registry
     assert registry is not None
     assert await registry.get_planned_uuids('proj') == {'ep-1'}
@@ -105,14 +116,16 @@ async def test_search_and_count_run_on_the_read_open(svc, mock_config):
 
 
 @pytest.mark.asyncio
-async def test_a_wired_registry_is_kept(svc, mock_config):
+async def test_an_injected_registry_is_kept(build_memory_service, mock_config):
     data_dir = Path(mock_config.queue.data_dir)
     wired = PlannedEpisodeRegistry(data_dir=data_dir)
     await wired.initialize()
-    svc.set_planned_registry(wired)
+    svc = _service(build_memory_service, mock_config, planned_registry=wired)
+    try:
+        await svc.initialize_for_reads()
 
-    await svc.initialize_for_reads()
-
-    assert svc.planned_episode_registry is wired
-    await wired.register('ep-1', 'proj')
-    assert await wired.get_planned_uuids('proj') == {'ep-1'}
+        assert svc.planned_episode_registry is wired
+        await wired.register('ep-1', 'proj')
+        assert await wired.get_planned_uuids('proj') == {'ep-1'}
+    finally:
+        await svc.close()

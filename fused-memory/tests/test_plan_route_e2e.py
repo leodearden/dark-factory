@@ -296,7 +296,7 @@ async def _extract_off_the_plan_route(svc: MemoryService) -> None:
 @asynccontextmanager
 async def _routed_service(
     config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints, *,
-    clock: FakeClock, graphiti_stand_in: _GraphitiStandIn,
+    clock: FakeClock, graphiti_stand_in: _GraphitiStandIn, build_memory_service: Any,
 ) -> AsyncIterator[MemoryService]:
     """A MemoryService over a real queue and journal on *clock*, whose graphiti
     calls the plan proxy through *graphiti_stand_in*."""
@@ -306,7 +306,14 @@ async def _routed_service(
     config.llm = routed.llm
     config.embedder = routed.embedder
     config.plan_route = PlanRouteConfig(proxy_url=endpoints.proxy.base_url)
-    svc = mock_memory_backends(MemoryService(config, queue_clock=clock))
+    journal = WriteJournal(tmp_path / 'wj_plan_route')
+    await journal.initialize()
+    svc = mock_memory_backends(build_memory_service(
+        config,
+        write_journal=journal,
+        known_projects={'main': str(tmp_path)},
+        queue_clock=clock,
+    ))
     graphiti_initialize = AsyncMock()
     svc.graphiti.initialize = graphiti_initialize
     svc.graphiti.list_graphs = AsyncMock(return_value=[])
@@ -319,15 +326,11 @@ async def _routed_service(
 
     svc.graphiti.add_episode = add_episode
     await svc.initialize()
-    journal = WriteJournal(tmp_path / 'wj_plan_route')
-    await journal.initialize()
-    svc.set_write_journal(journal)
-    svc.set_known_projects({'main': str(tmp_path)})
+    await svc.start()
     try:
         yield svc
     finally:
         await svc.close()
-        await journal.close()
         injected = graphiti_initialize.await_args
         await close_wrapped_sdk_clients([injected.kwargs.get('llm_client') if injected else None])
 
@@ -367,7 +370,6 @@ def _proxy_chats(endpoints: _Endpoints) -> int:
 
 
 async def _counts(svc: MemoryService) -> dict:
-    assert svc.durable_queue is not None
     return (await svc.durable_queue.get_stats())['counts']
 
 
@@ -410,12 +412,14 @@ class TestACappedPlanThroughMemoryService:
     @pytest.mark.asyncio
     async def test_a_capped_write_parks_behind_one_l2_and_drains_when_the_plan_returns(
         self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
+        build_memory_service: Any,
     ) -> None:
         endpoints.cap()
         clock = FakeClock(start=_CLOCK_START)
         async with _routed_service(
             mock_config, tmp_path, endpoints,
             clock=clock, graphiti_stand_in=_extract_on_the_plan_route,
+            build_memory_service=build_memory_service,
         ) as svc:
             await _add_a_graphiti_write(svc)
 
@@ -429,7 +433,6 @@ class TestACappedPlanThroughMemoryService:
             assert parked['next_retry_at'] == _epoch(capped['capped_since']) + _interval(svc)
             assert parked['attempts'] == 0
             assert (await _counts(svc)).get('dead', 0) == 0
-            assert svc.durable_queue is not None
             assert await svc.durable_queue.get_dead_items() == []
             assert _proxy_chats(endpoints) == 1
 
@@ -465,12 +468,14 @@ class TestACappedPlanThroughMemoryService:
     @pytest.mark.asyncio
     async def test_an_ungated_cap_reprobes_once_per_period_and_clears_when_its_write_lands(
         self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
+        build_memory_service: Any,
     ) -> None:
         endpoints.cap()
         clock = FakeClock(start=_CLOCK_START)
         async with _routed_service(
             mock_config, tmp_path, endpoints,
             clock=clock, graphiti_stand_in=_extract_off_the_plan_route,
+            build_memory_service=build_memory_service,
         ) as svc:
             await _add_a_graphiti_write(svc)
 

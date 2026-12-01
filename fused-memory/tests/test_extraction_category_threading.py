@@ -138,9 +138,13 @@ class _QueuedService:
 
 
 @asynccontextmanager
-async def _queued_service(config: FusedMemoryConfig, tmp_path: Path) -> AsyncIterator[_QueuedService]:
+async def _queued_service(
+    config: FusedMemoryConfig, build_memory_service, tmp_path: Path,
+) -> AsyncIterator[_QueuedService]:
     """A MemoryService over a real durable queue whose graphiti backend is an AsyncMock."""
-    svc = mock_memory_backends(MemoryService(config))
+    svc = mock_memory_backends(
+        build_memory_service(config, known_projects={'main': str(tmp_path)}),
+    )
     queued = _QueuedService(svc, AsyncMock(), AsyncMock(return_value=None))
     svc.graphiti.initialize = queued.graphiti_initialize
     svc.graphiti.add_episode = queued.graphiti_add_episode
@@ -149,7 +153,7 @@ async def _queued_service(config: FusedMemoryConfig, tmp_path: Path) -> AsyncIte
         expected_graph_timeout_ms=30000, graph_timeout_ms=30000, appendonly='yes',
     ))
     await svc.initialize()
-    svc.set_known_projects({'main': str(tmp_path)})
+    await svc.start()
     try:
         yield queued
     finally:
@@ -161,9 +165,9 @@ class TestMemoryServicePassesTheWritesCategory:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('category', [_DECISIONS, MemoryCategory.entities_and_relations])
     async def test_an_add_memory_write_carries_its_category(
-        self, mock_config, tmp_path: Path, category: MemoryCategory,
+        self, mock_config, tmp_path: Path, category: MemoryCategory, build_memory_service,
     ) -> None:
-        async with _queued_service(mock_config, tmp_path) as queued:
+        async with _queued_service(mock_config, build_memory_service, tmp_path) as queued:
             await queued.svc.add_memory(
                 content='Leo decided the plan route parks capped writes',
                 category=category.value, project_id='main',
@@ -173,9 +177,9 @@ class TestMemoryServicePassesTheWritesCategory:
 
     @pytest.mark.asyncio
     async def test_a_dual_written_mem0_primary_write_carries_its_category(
-        self, mock_config, tmp_path: Path,
+        self, mock_config, tmp_path: Path, build_memory_service,
     ) -> None:
-        async with _queued_service(mock_config, tmp_path) as queued:
+        async with _queued_service(mock_config, build_memory_service, tmp_path) as queued:
             await queued.svc.add_memory(
                 content='Run uv sync before the first verify in a fresh worktree',
                 category=MemoryCategory.procedural_knowledge.value, project_id='main', dual_write=True,
@@ -184,8 +188,8 @@ class TestMemoryServicePassesTheWritesCategory:
             assert await queued.landed_extraction_category() is MemoryCategory.procedural_knowledge
 
     @pytest.mark.asyncio
-    async def test_an_add_episode_write_carries_none(self, mock_config, tmp_path: Path) -> None:
-        async with _queued_service(mock_config, tmp_path) as queued:
+    async def test_an_add_episode_write_carries_none(self, mock_config, tmp_path: Path, build_memory_service) -> None:
+        async with _queued_service(mock_config, build_memory_service, tmp_path) as queued:
             await queued.svc.add_episode(content='Alice met Bob.', project_id='main')
 
             assert await queued.landed_extraction_category() is None
@@ -203,14 +207,14 @@ def _route_decisions_through(config: FusedMemoryConfig, proxy_url: str) -> None:
 class TestInitializeBuildsTheGatedRoute:
     @pytest.mark.asyncio
     async def test_the_injected_client_routes_decisions_to_the_plan_proxy(
-        self, mock_config, tmp_path: Path, monkeypatch,
+        self, mock_config, tmp_path: Path, monkeypatch, build_memory_service,
     ) -> None:
         scrub_ambient_openai_base_url(monkeypatch)
         with mock_openai_server() as proxy:
             proxy.set_response('/responses', responses_body(json.dumps({'fact': 'f'})))
             _route_decisions_through(mock_config, proxy.base_url)
 
-            async with _queued_service(mock_config, tmp_path) as queued:
+            async with _queued_service(mock_config, build_memory_service, tmp_path) as queued:
                 client = queued.injected_llm_client()
                 assert isinstance(client, CategoryRoutedLLMClient)
                 with extraction_category_scope(_DECISIONS):
@@ -224,14 +228,14 @@ class TestInitializeBuildsTheGatedRoute:
 
     @pytest.mark.asyncio
     async def test_startup_logs_the_active_route_once_and_nothing_off(
-        self, mock_config, tmp_path: Path, monkeypatch, caplog,
+        self, mock_config, tmp_path: Path, monkeypatch, caplog, build_memory_service,
     ) -> None:
         scrub_ambient_openai_base_url(monkeypatch)
         with mock_openai_server() as proxy:
             _route_decisions_through(mock_config, proxy.base_url)
 
             with caplog.at_level(logging.DEBUG):
-                async with _queued_service(mock_config, tmp_path):
+                async with _queued_service(mock_config, build_memory_service, tmp_path):
                     pass
 
         messages = [(r.levelno, r.getMessage()) for r in caplog.records]
@@ -249,7 +253,7 @@ class TestInitializeBuildsTheGatedRoute:
 
     @pytest.mark.asyncio
     async def test_startup_logs_the_luna_route_once_and_nothing_off(
-        self, mock_config, tmp_path: Path, monkeypatch, caplog,
+        self, mock_config, tmp_path: Path, monkeypatch, caplog, build_memory_service,
     ) -> None:
         scrub_ambient_openai_base_url(monkeypatch)
         with mock_openai_server() as proxy:
@@ -257,7 +261,7 @@ class TestInitializeBuildsTheGatedRoute:
             mock_config.llm.extraction_routes |= luna_routed_to(proxy.base_url)
 
             with caplog.at_level(logging.DEBUG):
-                async with _queued_service(mock_config, tmp_path):
+                async with _queued_service(mock_config, build_memory_service, tmp_path):
                     pass
 
         messages = [(r.levelno, r.getMessage()) for r in caplog.records]

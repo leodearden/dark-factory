@@ -1893,13 +1893,12 @@ class TestFingerprintExtractionConvergence:
         return mem0_record(cls._PAYLOAD, memory_id=cls._UUID)
 
     @pytest.mark.asyncio
-    async def test_both_extractions_agree_on_category_and_agent_id(self, mock_config):
+    async def test_both_extractions_agree_on_category_and_agent_id(
+        self, mock_config, build_memory_service
+    ):
         from unittest.mock import MagicMock
 
-        from fused_memory.services.memory_service import MemoryService
-
-        service = MemoryService(mock_config)
-        service.mem0 = MagicMock()
+        service = build_memory_service(mock_config, mem0=MagicMock())
         service.mem0.get = AsyncMock(return_value=self._mem0_record())
 
         from_get_memory = await service.get_memory(self._UUID, 'mem0', 'dark_factory')

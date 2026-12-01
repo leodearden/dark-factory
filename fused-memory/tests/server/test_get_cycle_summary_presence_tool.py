@@ -27,7 +27,6 @@ from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.recon_self_model import MCP_CALL_SIGNATURES
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 _STAGE = 'task_knowledge_sync'
@@ -37,15 +36,14 @@ class TestGetCycleSummaryPresenceTool:
     """Behaviour tests for mcp__fused-memory__get_cycle_summary_presence."""
 
     @pytest.mark.asyncio
-    async def test_present_then_absent_against_real_ledger_store(self, mock_config, tmp_path):
+    async def test_present_then_absent_against_real_ledger_store(self, mock_config, tmp_path, build_memory_service):
         """Real ReconLedgerStore: a written (project_id, run_id, stage) identity
         is reported present=True; a different, never-written run_id against the
         SAME store/server is reported present=False (anti-inversion: both
         directions asserted)."""
-        service = MemoryService(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
-        service.set_recon_ledger(store)
+        service = build_memory_service(mock_config, recon_ledger=store)
 
         run_id = 'run-present-1'
         await store.upsert(
@@ -113,17 +111,16 @@ class TestGetCycleSummaryPresenceTool:
             await store.close()
 
     @pytest.mark.asyncio
-    async def test_stage_disambiguates_rows_sharing_run_id(self, mock_config, tmp_path):
+    async def test_stage_disambiguates_rows_sharing_run_id(self, mock_config, tmp_path, build_memory_service):
         """Stage 1 (memory_consolidator) and Stage 2 (task_knowledge_sync) can
         each write a cycle_summary row under the SAME run_id (identity also
         includes flag_type). A presence query for each stage must return only
         that stage's own row — the exact collision the stage->flag_type
         mapping exists to prevent — and a third, never-written stage under the
         same run_id must independently report present=False."""
-        service = MemoryService(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
-        service.set_recon_ledger(store)
+        service = build_memory_service(mock_config, recon_ledger=store)
 
         run_id = 'run-shared-1'
         written_stages = ('memory_consolidator', 'task_knowledge_sync')
@@ -181,7 +178,7 @@ class TestGetCycleSummaryPresenceTool:
             await store.close()
 
     @pytest.mark.asyncio
-    async def test_remediation_field_reflects_payload_marker(self, mock_config, tmp_path):
+    async def test_remediation_field_reflects_payload_marker(self, mock_config, tmp_path, build_memory_service):
         """The `remediation` field (task 2652) surfaces the ledger row's
         payload_json `remediation` marker written by
         ``summary_pool.write_cycle_summary``: True/False for an explicit
@@ -189,10 +186,9 @@ class TestGetCycleSummaryPresenceTool:
         '{}') or for a never-written run_id — so Stage 3 can disambiguate a
         Stage-2-only remediation run's expected missing Stage 1 summary from
         a genuine Stage 1 write failure."""
-        service = MemoryService(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
-        service.set_recon_ledger(store)
+        service = build_memory_service(mock_config, recon_ledger=store)
 
         rows = {
             'run-remediation-true': '{"remediation": true}',
@@ -259,13 +255,13 @@ class TestGetCycleSummaryPresenceTool:
             await store.close()
 
     @pytest.mark.asyncio
-    async def test_inconclusive_when_ledger_not_wired(self, mock_config):
+    async def test_inconclusive_when_ledger_not_wired(self, mock_config, build_memory_service):
         """A real MemoryService with NO recon_ledger wired reports a clean
         inconclusive dict (present=False, ledger_available=False) — NOT an
         @mcp_tool_errors error dict. Mirrors write_cycle_summary returning
         False when unwired: absence of the ledger is inconclusive, not a
         definitive absent."""
-        service = MemoryService(mock_config)
+        service = build_memory_service(mock_config)
         assert service.recon_ledger is None
 
         server = create_mcp_server(service)
@@ -354,14 +350,14 @@ class TestTypedAbsenceCrossesTheMcpBoundary:
     """
 
     @staticmethod
-    async def _server_with(mock_config, tmp_path, *, stage_ran):
-        service = MemoryService(mock_config)
+    async def _server_with(mock_config, tmp_path, build_memory_service, *, stage_ran):
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         journal = ReconciliationJournal(tmp_path)
         await journal.initialize()
-        service.set_recon_ledger(store)
-        service.set_recon_journal(journal)
+        service = build_memory_service(
+            mock_config, recon_ledger=store, recon_journal=journal
+        )
 
         now = datetime.now(UTC)
         run_id = f'run-{"ran" if stage_ran else "never-ran"}'
@@ -395,10 +391,11 @@ class TestTypedAbsenceCrossesTheMcpBoundary:
         [(False, 'stage_not_run', False), (True, 'missing', True)],
     )
     async def test_wrapper_forwards_the_discriminator(
-        self, mock_config, tmp_path, stage_ran, expected_reason, expected_gate,
+        self, mock_config, tmp_path, build_memory_service, stage_ran, expected_reason,
+        expected_gate,
     ):
         server, store, journal, run_id = await self._server_with(
-            mock_config, tmp_path, stage_ran=stage_ran,
+            mock_config, tmp_path, build_memory_service, stage_ran=stage_ran,
         )
         try:
             result = await server._tool_manager.call_tool(
@@ -418,7 +415,7 @@ class TestTypedAbsenceCrossesTheMcpBoundary:
 
     @pytest.mark.asyncio
     async def test_documented_signature_names_every_returned_key(
-        self, mock_config, tmp_path,
+        self, mock_config, tmp_path, build_memory_service,
     ):
         """DERIVED drift guard — the expectation comes from the live return, so
         it cannot rot the way a hardcoded list would.
@@ -433,7 +430,7 @@ class TestTypedAbsenceCrossesTheMcpBoundary:
         could recur undetected.
         """
         server, store, journal, run_id = await self._server_with(
-            mock_config, tmp_path, stage_ran=True,
+            mock_config, tmp_path, build_memory_service, stage_ran=True,
         )
         try:
             result = await server._tool_manager.call_tool(

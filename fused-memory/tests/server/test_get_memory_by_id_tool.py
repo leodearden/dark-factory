@@ -22,7 +22,6 @@ import pytest
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 _MEMORY_ID = '77a3f6bc-0000-0000-0000-000000000000'
@@ -138,7 +137,7 @@ class TestGetMemoryByIdTool:
         )
 
     @pytest.mark.asyncio
-    async def test_timeout_surfaces_as_error_not_found_false(self, mock_config):
+    async def test_timeout_surfaces_as_error_not_found_false(self, mock_config, build_memory_service):
         """A Qdrant retrieve timeout surfaces as {'error','error_type':'TimeoutError'}
         — it must NOT masquerade as a genuine {'found': False} miss (no-silent-fail
         invariant; the whole reason this tool distinguishes miss from timeout).
@@ -147,8 +146,7 @@ class TestGetMemoryByIdTool:
         Qdrant client is patched) so the full get_point_by_id → get_memory_by_id →
         @mcp_tool_errors chain is genuinely exercised.
         """
-        svc = MemoryService(mock_config)
-        svc.mem0 = Mem0Backend(mock_config)
+        svc = build_memory_service(mock_config, mem0=Mem0Backend(mock_config))
         mock_client = AsyncMock()
         mock_client.retrieve = AsyncMock(side_effect=TimeoutError('qdrant retrieve timed out'))
         server = create_mcp_server(svc)

@@ -15699,7 +15699,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
 
     @pytest.mark.asyncio
     async def test_remediation_mode_stamps_stage2_summary_remediation_true_stage1_absent(
-        self, mock_deps, ledger_store, mock_config,
+        self, build_memory_service, mock_deps, ledger_store, mock_config,
     ):
         """End-to-end disambiguation (task 2652): a Stage-2-only remediation
         pass (``TaskKnowledgeSync.run()`` with ``remediation_mode=True``)
@@ -15711,7 +15711,6 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         report present=True/remediation=True for Stage 2 and present=False
         for Stage 1 — the exact shape Stage 3's Stage-2-only remediation run
         exception must special-case rather than flag as a genuine bug."""
-        from fused_memory.services.memory_service import MemoryService
 
         run_id = 'run-d1-remediation-disambiguation'
         remediation_report = StageReport(
@@ -15734,8 +15733,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=remediation_report)):
             await stage.run(events=[], watermark=watermark, prior_reports=[], run_id=run_id)
 
-        presence_service = MemoryService(mock_config)
-        presence_service.set_recon_ledger(ledger_store)
+        presence_service = build_memory_service(mock_config, recon_ledger=ledger_store)
 
         stage2_presence = await presence_service.get_cycle_summary_presence(
             project_id='reify', run_id=run_id, stage='task_knowledge_sync',
@@ -15755,14 +15753,13 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
 
     @pytest.mark.asyncio
     async def test_full_cycle_stamps_stage2_summary_remediation_false(
-        self, mock_deps, ledger_store, mock_config,
+        self, build_memory_service, mock_deps, ledger_store, mock_config,
     ):
         """Anti-inversion: a full-cycle run (``remediation_mode=False``, the
         default) writes the Stage 2 cycle_summary row with
         ``remediation=False`` — not True and not absent — so a genuinely
         missing Stage 1 summary alongside it is still flagged as a real bug
         by Stage 3, not suppressed."""
-        from fused_memory.services.memory_service import MemoryService
 
         run_id = 'run-d1-full-cycle-remediation-false'
         full_report = StageReport(
@@ -15785,8 +15782,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=full_report)):
             await stage.run(events=[], watermark=watermark, prior_reports=[], run_id=run_id)
 
-        presence_service = MemoryService(mock_config)
-        presence_service.set_recon_ledger(ledger_store)
+        presence_service = build_memory_service(mock_config, recon_ledger=ledger_store)
 
         stage2_presence = await presence_service.get_cycle_summary_presence(
             project_id='reify', run_id=run_id, stage='task_knowledge_sync',

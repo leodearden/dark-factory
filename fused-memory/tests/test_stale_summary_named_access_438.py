@@ -24,12 +24,9 @@ from fused_memory.backends.graphiti_client import (
 )
 
 
-def _make_svc(mock_config):
+def _make_svc(mock_config, build_memory_service):
     """Service with mocked graphiti backend — mirrors helper in test_rebuild_entity_summaries.py."""
-    from fused_memory.services.memory_service import MemoryService
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
-    svc.mem0 = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     return svc
@@ -111,9 +108,9 @@ class TestRebuildEntitySummariesNamedAccess:
     """MemoryService.rebuild_entity_summaries uses named attribute access on StaleSummaryResult."""
 
     @pytest.mark.asyncio
-    async def test_rebuild_entity_summaries_named_access(self, mock_config):
+    async def test_rebuild_entity_summaries_named_access(self, mock_config, build_memory_service):
         """rebuild_entity_summaries routes per-entity edges from result.all_edges correctly."""
-        svc = _make_svc(mock_config)
+        svc = _make_svc(mock_config, build_memory_service)
         stale_list = [{'uuid': 'u1', 'name': 'A', 'summary': 'old', 'duplicate_count': 0, 'stale_line_count': 1, 'valid_fact_count': 1, 'summary_line_count': 1}]
         per_entity_edges: list[EdgeDict] = [{'uuid': 'e-1', 'fact': 'new', 'name': 'knows'}]
         all_edges: dict[str, list[EdgeDict]] = {'u1': per_entity_edges}

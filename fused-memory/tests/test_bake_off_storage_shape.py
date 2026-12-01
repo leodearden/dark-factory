@@ -4434,8 +4434,10 @@ class _FakeConfig(types.SimpleNamespace):
         return copy.deepcopy(self) if deep else copy.copy(self)
 
 
-def _driver_config() -> _FakeConfig:
+def _driver_config(recon_dir: Path) -> _FakeConfig:
     return _FakeConfig(
+        reconciliation=types.SimpleNamespace(data_dir=str(recon_dir)),
+        taskmaster=None,
         mem0=types.SimpleNamespace(
             collection_prefix='fused',  # the DEFAULT — nothing under it is reapable
             qdrant_url='http://localhost:6333',
@@ -4551,8 +4553,9 @@ class _FakeMemoryService:
     add_returns_no_id_on: int | None = None
     add_ticks: int = 1
 
-    def __init__(self, config):
+    def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
+        self.write_journal = write_journal
         self.mem0 = _FakeMem0(
             config=config,
             search_raises_on=type(self).search_raises_on,
@@ -4575,6 +4578,7 @@ class _FakeMemoryService:
 
     async def close(self):
         self.closed = True
+        await self.write_journal.close()
 
 
 class _DropRecorder:
@@ -4593,6 +4597,7 @@ class _DropRecorder:
 
 def _install_driver_doubles(
     monkeypatch,
+    tmp_path,
     *,
     search_raises_on: int | None = None,
     add_returns_no_id_on: int | None = None,
@@ -4614,7 +4619,7 @@ def _install_driver_doubles(
     _FakeMemoryService.search_raises_on = search_raises_on
     _FakeMemoryService.add_returns_no_id_on = add_returns_no_id_on
     _FakeMemoryService.add_ticks = add_ticks
-    monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', _driver_config)
+    monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _driver_config(tmp_path / 'recon'))
     monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
     drops = _DropRecorder()
     monkeypatch.setattr(_mod(), 'drop_collections', drops)
@@ -4684,7 +4689,7 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
     # reaper reads never enter `acquisitions`.
     reaper = mod.load_cleanup_script()
     with lease_isolated_monkeypatch(reaper, directory / 'leases') as (mp, lease_dirs):
-        drops = _install_driver_doubles(mp)
+        drops = _install_driver_doubles(mp, directory)
         resolve, seed_arm, fetch_arm = mod.load_cleanup_script, mod.seed_arm, mod.fetch_arm
         mkdtemp, load_injections = tempfile.mkdtemp, mod.load_regrowth_injections
 
@@ -4722,7 +4727,7 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
         mp.setattr(tempfile, 'mkdtemp', _record_mkdtemp)
         mp.setattr(mod, 'fetch_arm', _capture_probe_hits)
         mp.setattr(mod, 'load_regrowth_injections', _record_injection_load)
-        caller_config = _driver_config()
+        caller_config = _driver_config(directory / 'recon')
 
         report = asyncio.run(mod.run_bake_off(config=caller_config, **run_kwargs))
 
@@ -4953,11 +4958,11 @@ class TestRunBakeOffWiring:
         assert small_run.leases_after == []
 
     @pytest.mark.asyncio
-    async def test_the_lease_is_released_when_the_run_raises(self, monkeypatch):
+    async def test_the_lease_is_released_when_the_run_raises(self, monkeypatch, tmp_path):
         """A failed bake-off must not hold the cron off — the case a TTL
         would exist to bound, and the reason none is needed."""
         mod = _mod()
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         reaper = mod.load_cleanup_script()
 
         async def _initialize_explodes(self):
@@ -5026,7 +5031,7 @@ class TestRunBakeOffWiring:
         assert config.embedder.providers.openai.api_key is None
 
     def test_it_never_attaches_to_the_shared_durable_write_queue(
-        self, small_run, six_arm_run,
+        self, small_run, six_arm_run, tmp_path,
     ):
         """The data-loss guard in bake_off_storage_shape.py::run_bake_off.
 
@@ -5044,7 +5049,7 @@ class TestRunBakeOffWiring:
         one existed, which is what `_driver_config`'s shared queue path was
         put there for.
         """
-        shared = _driver_config().queue.data_dir
+        shared = _driver_config(tmp_path / 'recon').queue.data_dir
         runs = (small_run, six_arm_run)
 
         # Read at `initialize()`, not after the run: the repoint has to have
@@ -5079,7 +5084,7 @@ class TestRunBakeOffWiring:
         assert attached[0] != attached[1]
 
     @pytest.mark.asyncio
-    async def test_a_failed_initialize_still_tears_the_run_down(self, monkeypatch):
+    async def test_a_failed_initialize_still_tears_the_run_down(self, monkeypatch, tmp_path):
         """The queue temp dir and the service were acquired OUTSIDE the
         `try:`/`finally:` that cleans them up, so the one failure mode the
         temp dir exists for — `initialize()` raising, which is exactly what an
@@ -5098,7 +5103,7 @@ class TestRunBakeOffWiring:
         path too.
         """
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
 
         async def _initialize_explodes(self):
             raise RuntimeError('qdrant unreachable')
@@ -5220,7 +5225,7 @@ class TestRunBakeOffWiring:
 
     @pytest.mark.asyncio
     async def test_a_failed_seed_leaves_no_write_in_flight_past_teardown(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """An orphan write can recreate the collection teardown just dropped.
 
@@ -5240,7 +5245,7 @@ class TestRunBakeOffWiring:
         """
         mod = _mod()
         drops = _install_driver_doubles(
-            monkeypatch, add_returns_no_id_on=1, add_ticks=5,
+            monkeypatch, tmp_path, add_returns_no_id_on=1, add_ticks=5,
         )
 
         with pytest.raises(mod.SeedingError):
@@ -5345,12 +5350,12 @@ class TestRunBakeOffWiring:
 
     @pytest.mark.asyncio
     async def test_the_collections_are_dropped_even_when_a_query_raises(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """The failure that leaks is the mid-run one; a `finally` is the only
         thing that reaches it."""
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch, search_raises_on=2)
+        drops = _install_driver_doubles(monkeypatch, tmp_path, search_raises_on=2)
         expected = set(mod.ephemeral_collections(suffix='utest').values())
 
         with pytest.raises(RuntimeError, match='qdrant went away'):
@@ -5381,12 +5386,12 @@ class TestRunBakeOffWiring:
 
     @pytest.mark.asyncio
     async def test_a_second_run_does_not_re_audit_the_same_alpha_fixture(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """cluster_limit does not shrink the audit: it sweeps the whole alpha
         fixture, so every run of the same fixture would otherwise repay it."""
         mod = _mod()
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         calls = _count_detector_calls(monkeypatch, mod)
 
         first = await mod.run_bake_off(**_SIX_ARM_RUN)
@@ -5544,10 +5549,10 @@ class TestRunBakeOffRegrowthWiring:
 
     @pytest.mark.asyncio
     async def test_the_injected_collections_are_dropped_when_a_query_raises(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch, search_raises_on=2)
+        drops = _install_driver_doubles(monkeypatch, tmp_path, search_raises_on=2)
         expected = set(
             mod.ephemeral_collections(suffix='utest').values()
         ) | _regrowth_collection_names(mod, suffix='utest')
@@ -5578,7 +5583,7 @@ class TestRunBakeOffRegrowthWiring:
 
     @pytest.mark.asyncio
     async def test_a_subset_that_retains_no_injection_is_not_published_as_probed(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """The live and replay paths must decide this from the SAME value.
 
@@ -5598,7 +5603,7 @@ class TestRunBakeOffRegrowthWiring:
         test is unreachable through it.
         """
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
         monkeypatch.setattr(mod, 'load_regrowth_injections', lambda *a, **k: [])
         monkeypatch.setattr(
             mod, 'cross_validate_regrowth_injections', lambda **k: None,
@@ -9035,7 +9040,7 @@ def _record_main_leg(extra_argv: tuple[str, ...], directory: Path) -> _MainLeg:
     json_out = directory / 'report.json'
     reaper = mod.load_cleanup_script()
     with lease_isolated_monkeypatch(reaper, directory / 'leases') as (mp, lease_dirs):
-        _install_driver_doubles(mp)
+        _install_driver_doubles(mp, directory)
         real = mod.run_bake_off
 
         async def _spy(**kwargs):
@@ -9086,7 +9091,7 @@ class TestMain:
         """Ordering matters as much as the code: a fixture checked AFTER
         seeding would leave three live collections behind on every typo."""
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
         json_out, md_out = tmp_path / 'report.json', tmp_path / 'report.md'
 
         code = mod.main([
@@ -9108,7 +9113,7 @@ class TestMain:
         a claim pointing at a missing cluster surfaces deep in the metrics as
         a silently-zero recall indistinguishable from a retrieval miss."""
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
         bad_claims = tmp_path / 'claims.jsonl'
         bad_claims.write_text(json.dumps({
             'claim_id': 'ghost-01', 'cluster_id': 'no-such-cluster',
@@ -9131,7 +9136,7 @@ class TestMain:
         self, monkeypatch, tmp_path, capsys,
     ):
         mod = _mod()
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
 
         code = mod.main([
             '--query-set', str(tmp_path / 'absent.jsonl'),

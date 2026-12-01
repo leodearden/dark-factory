@@ -78,6 +78,7 @@ from fused_memory.models.enums import (
     routes_to_graphiti,
     routes_to_mem0,
 )
+from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
 from fused_memory.models.memory import (
     AddEpisodeResponse,
     AddMemoryResponse,
@@ -95,7 +96,6 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.models.scope import (
     Scope,
-    build_known_projects_map,
     configured_primary_root,
 )
 from fused_memory.reconciliation.flag_record_contract import (
@@ -165,6 +165,7 @@ from fused_memory.services.overreach_shadow import (
 )
 from fused_memory.services.plan_cap_alarm import PlanCapAlarm
 from fused_memory.services.plan_route import PlanRoute, PlanRouteParkGuard, PlanRouteSite
+from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.provider_billing import (
     BillingSource,
     billing_source_of,
@@ -231,7 +232,6 @@ if TYPE_CHECKING:
     from fused_memory.reconciliation.event_buffer import EventBuffer
     from fused_memory.reconciliation.journal import ReconciliationJournal
     from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
-    from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
@@ -2166,6 +2166,14 @@ class MemoryService:
         self,
         config: FusedMemoryConfig,
         *,
+        write_journal: WriteJournal,
+        known_projects: Mapping[str, str],
+        graphiti: GraphitiBackend | None = None,
+        mem0: Mem0Backend | None = None,
+        taskmaster: TaskBackendProtocol | None = None,
+        recon_journal: ReconciliationJournal | None = None,
+        recon_ledger: ReconLedgerStore | None = None,
+        planned_registry: PlannedEpisodeRegistry | None = None,
         mem0_retry_policy: Mem0RetryPolicy = DEFAULT_MEM0_RETRY_POLICY,
         queue_clock: Callable[[], float] = time.time,
     ):
@@ -2173,11 +2181,10 @@ class MemoryService:
         self.config = config
         self._mem0_retry_policy = mem0_retry_policy
         self._queue_clock = queue_clock
-        self.graphiti = GraphitiBackend(config)
-        self.mem0 = Mem0Backend(config)
+        self.graphiti = GraphitiBackend(config) if graphiti is None else graphiti
+        self.mem0 = Mem0Backend(config) if mem0 is None else mem0
         self.classifier = WriteClassifier(config)
         self.router = ReadRouter(config)
-        self.durable_queue: DurableWriteQueue | None = None
         self._billing_alarm = BillingExhaustionAlarm(
             resolve_project_root=lambda: configured_primary_root(self.config.taskmaster) or None,
         )
@@ -2192,20 +2199,45 @@ class MemoryService:
         self.plan_route = PlanRoute(
             config.plan_route, listener=self._plan_cap_alarm, clock=queue_moment,
         )
+        qcfg = config.queue
+        self.durable_queue = DurableWriteQueue(
+            data_dir=qcfg.data_dir,
+            execute_write=self._execute_durable_write,
+            workers_per_group=qcfg.workers_per_group,
+            semaphore_limit=qcfg.semaphore_limit,
+            max_attempts=qcfg.max_attempts,
+            retry_base_seconds=qcfg.retry_base_seconds,
+            retry_max_delay_seconds=qcfg.retry_max_delay_seconds,
+            write_timeout_seconds=qcfg.write_timeout_seconds,
+            transient_max_attempts=qcfg.transient_max_attempts,
+            transient_error_names=qcfg.transient_error_names,
+            on_terminal=self._record_queue_terminal_outcome,
+            on_dead_letter=self._report_queue_dead_letter,
+            park_policy=BillingParkPolicy({
+                BillingSource.API_KEY_CREDITS: ApiKeyCreditsParkGuard(self._billing_alarm),
+                BillingSource.PLAN_CAP: PlanRouteParkGuard(self.plan_route),
+            }),
+            clock=self._queue_clock,
+        )
+        self.durable_queue.register_callback(
+            QueueCallback.DUAL_WRITE_EPISODE, self._dual_write_callback
+        )
+        self.durable_queue.register_callback(
+            QueueCallback.REFRESH_ENTITY_SUMMARIES, self._refresh_summaries_callback
+        )
         self._event_buffer: EventBuffer | None = None
-        self._write_journal: WriteJournal | None = None
-        self.taskmaster: TaskBackendProtocol | None = None
-        self.planned_episode_registry: PlannedEpisodeRegistry | None = None
+        self._write_journal = write_journal
+        self.taskmaster = taskmaster
+        self.planned_episode_registry = planned_registry
         # Public: recon's O4 handoff reads flags through it (task 6137).
         self.overreach_shadow: OverreachShadow | None = None
-        self.recon_ledger: ReconLedgerStore | None = None
-        self.recon_journal: ReconciliationJournal | None = None
-        # {project_id: project_root}, seeded below from DASHBOARD_KNOWN_PROJECT_ROOTS
-        # alone, never config.taskmaster.project_root (see the module docstring of
-        # middleware/mem0_update_storm_escalator.py); startup replaces it. The
-        # seed reaches EVERY `_known_projects` consumer, not only the storm
-        # alarm — see `set_known_projects`.
-        self._known_projects: dict[str, str] = {}
+        self.recon_ledger = recon_ledger
+        # Read-only runs-table source for get_cycle_summary_presence; the
+        # harness owns every journal write.
+        self.recon_journal = recon_journal
+        # {project_id: project_root}, copied so a later mutation of the
+        # caller's map cannot change resolution under an in-flight escalation.
+        self._known_projects = dict(known_projects)
         # INV-4 storm escape for update_memory's silent-rewrite primitive (task
         # 3088). Both are constructed UNCONDITIONALLY — never obtained from
         # ReconciliationHarness (built behind `if config.reconciliation ...
@@ -2214,15 +2246,25 @@ class MemoryService:
         # degraded configuration where an unattended rewrite loop is least
         # likely to be noticed any other way.
         self._mem0_update_storm_counters = AgentProjectStormCounters()
-        self._mem0_update_storm_escalator = Mem0UpdateStormEscalator()
-        self.set_known_projects(build_known_projects_map(primary_root=''))
+        self._mem0_update_storm_escalator = Mem0UpdateStormEscalator(
+            known_projects=self._known_projects,
+        )
+        logger.info(
+            'MemoryService constructed: %s. Remedy if unintended: %s.',
+            {
+                'known_project_count': len(self._known_projects),
+                'referent_narrowing': 'active' if self._known_projects else 'permissive',
+                'task_backend': 'absent' if taskmaster is None else 'wired',
+            },
+            KNOWN_PROJECTS_REMEDY,
+        )
         # INV-4 storm escape for the ensure_entity_node MCP tool (task 4932),
         # keyed per `(agent_id, project_id)` for the same attribution reason as
         # the update_memory registry above: one agent's mints in another
         # project cannot inflate the count filed into this project's queue.
         # No escalator OBJECT beside it: `middleware/entity_mint_storm_escalator`
         # is a module FUNCTION taking project_root explicitly, so there is no
-        # queue cache to own and no set_known_projects lifecycle to keep in sync.
+        # queue cache to own.
         self._entity_mint_storm_counters = AgentProjectStormCounters()
         # Warn-ONCE latch for a corrupt/absent `entity_mint.storm_*` leaf. The
         # corrupt-leaf branch of `_record_entity_mint` is reached on EVERY mint
@@ -2232,6 +2274,10 @@ class MemoryService:
         # leaves read back valid, so a green-tier hot reload that fixes and
         # later re-breaks them earns a second line.
         self._entity_mint_storm_config_warned = False
+        # Log-ONCE latch for the dependency-direction sub-pass running with no
+        # task backend: it is reached on every episode that extracts a
+        # dependency fact, so one line says the check is off (INV-11).
+        self._dependency_direction_skip_logged = False
         # INV-4 storm escape for WriteClassifier LLM fallbacks on the unlabelled
         # write path: services/classification_fallback_alarm.py.
         self._classification_fallback_alarm = ClassificationFallbackAlarm()
@@ -2241,9 +2287,8 @@ class MemoryService:
         # telemetry field would be worse — so that degradation MUST be counted
         # rather than silently fallen through. Constructed UNCONDITIONALLY, for
         # the same reason the two counters above are: an alarm that only exists
-        # when `_write_journal` is configured would vanish in exactly the
-        # degraded configuration where a referent-less write storm is least
-        # likely to be noticed any other way.
+        # in some configurations would vanish in exactly the degraded one where
+        # a referent-less write storm is least likely to be noticed any other way.
         #
         # Bucketed by ALL FOUR sources, not just 'none', because leaf iota needs
         # a DENOMINATOR: "sustained 100% none" is a rate, and an absolute
@@ -2258,7 +2303,7 @@ class MemoryService:
         # INV-4 storm escape for the verification sub-pass (task 3671, PRD leaf
         # zeta), and leaf iota's read side. Copies the shape directly above for
         # the same stated reasons: constructed UNCONDITIONALLY — never obtained
-        # from `_write_journal` or the ReconciliationHarness — so it does not go
+        # from the ReconciliationHarness — so it does not go
         # dark in exactly the degraded configuration where a finding storm is
         # least likely to be noticed any other way; and bounded by a closed
         # vocabulary, so unlike the per-agent storm counters above it needs no
@@ -2279,7 +2324,7 @@ class MemoryService:
         # constructed UNCONDITIONALLY, for the reason the two counters above
         # give and which applies with more force here: this is the escape hatch
         # for a pass that WRITES to the graph, and an alarm sourced from
-        # `_write_journal` or the ReconciliationHarness would go dark in exactly
+        # the ReconciliationHarness would go dark in exactly
         # the degraded configuration where a repair storm is least likely to be
         # noticed any other way.
         #
@@ -2329,16 +2374,14 @@ class MemoryService:
         )
 
     def set_event_buffer(self, buffer: EventBuffer) -> None:
-        """Wire the reconciliation event buffer into the service."""
+        """Wire the reconciliation event buffer: the one setter allowed, and only before start()."""
+        if self.durable_queue.started:
+            raise RuntimeError('event_buffer wired after start()')
         self._event_buffer = buffer
 
-    def set_write_journal(self, journal: WriteJournal) -> None:
-        """Wire the write journal for durable auditing."""
-        self._write_journal = journal
-
     @property
-    def write_journal(self) -> WriteJournal | None:
-        """The wired journal, or None — a supported accessor for out-of-package readers.
+    def write_journal(self) -> WriteJournal:
+        """The service's journal — a supported accessor for out-of-package readers.
 
         ``reconciliation/context_assembler.py`` journals its memory_hints
         executions (task 3212 item 3) and has no journal of its own: it receives
@@ -2346,8 +2389,7 @@ class MemoryService:
         fifth constructor parameter would break six
         ``fake_assembler_factory(...)`` stubs in ``tests/test_harness.py``.
         This read-only property is the smallest honest alternative to reaching
-        across the package boundary into ``_write_journal``.  None means
-        unwired, which callers treat as "skip journalling", never as an error.
+        across the package boundary into ``_write_journal``.
         """
         return self._write_journal
 
@@ -2370,91 +2412,14 @@ class MemoryService:
         """
         return self._entity_mint_storm_counters.tracked_agents
 
-    def set_planned_registry(self, registry: PlannedEpisodeRegistry) -> None:
-        """Wire the planned episode registry into the service."""
-        self.planned_episode_registry = registry
-
-    def set_recon_ledger(self, store: ReconLedgerStore) -> None:
-        """Wire the recon ledger store into the service."""
-        self.recon_ledger = store
-
-    def set_recon_journal(self, journal: ReconciliationJournal) -> None:
-        """Wire the reconciliation journal in as a READ-ONLY runs-table source.
-
-        ``get_cycle_summary_presence`` uses it, and only it, to tell a reaped
-        or never-written ``cycle_summary`` row from a genuinely lost one. The
-        service never calls a journal WRITER — the harness owns every write —
-        and it takes the same already-``initialize()``d instance the harness
-        holds rather than opening a second connection: one process, and
-        aiosqlite serialises its own connection.
-
-        Wired UNCONDITIONALLY at startup, above the ``recon_ledger_enabled``
-        gate that guards ``set_recon_ledger``. That asymmetry is the point:
-        journal availability and ledger availability are independent signals,
-        and the presence payload reports them separately as
-        ``run_lookup_available`` and ``ledger_available``.
-        """
-        self.recon_journal = journal
-
-    def set_known_projects(self, known_projects: Mapping[str, str] | None) -> None:
-        """Wire the ``{project_id: project_root}`` registry snapshot (task 3088).
-
-        The ONE injection point for the registry. ``__init__`` seeds it with
-        the ``DASHBOARD_KNOWN_PROJECT_ROOTS`` roots, and ``server/main.py``
-        replaces that seed with the full startup snapshot it builds with
-        ``build_known_projects_map`` and also hands to ``ReconciliationHarness``
-        and ``TicketJanitor``. Pure data with no lifetime coupling to any
-        conditionally-constructed component — the ``update_memory`` storm alarm
-        must keep working with reconciliation disabled, which is exactly the
-        degraded configuration where an unattended rewrite loop is least likely
-        to be noticed.
-
-        The seed deliberately widens EVERY ``_known_projects`` consumer, not
-        only the ``update_memory`` storm alarm. A never-wired service built with
-        ``DASHBOARD_KNOWN_PROJECT_ROOTS`` set already has active producer
-        referent narrowing, a resolvable dead-letter and entity-mint root and an
-        exact-match ``_project_id_from_queue_group_id`` arm. That holds for an
-        operator script that builds a ``MemoryService`` with no startup wiring
-        too, which therefore also pays the seed's path I/O and logs this
-        method's INFO line (and a WARNING per phantom root) at construction.
-
-        Copied on entry so a later mutation of the caller's map cannot change
-        resolution out from under an in-flight escalation.
-        """
-        self._known_projects = dict(known_projects or {})
-        # Forward to the storm escalator, which is where project_id →
-        # project_root resolution actually happens.
-        self._mem0_update_storm_escalator.set_known_projects(self._known_projects)
-        # The PERMISSIVE arm is logged too, not only the populated one. An
-        # empty registry is a real window rather than a hypothetical: with
-        # DASHBOARD_KNOWN_PROJECT_ROOTS unset, the `__init__` seed is empty until
-        # startup wiring, and while it lasts every producer referent scan stays
-        # permissive — junk qualifiers like 'localhost:6379' keep minting
-        # referents — with nothing else in the log to say so. The remedy is the
-        # same one the three existing `_known_projects`-miss messages already
-        # name, so this reads as one idiom with them.
-        logger.info(
-            'Known-project registry wired: %s. Remedy if unintended: '
-            'MemoryService.set_known_projects(build_known_projects_map(...)) '
-            'at server startup.',
-            {
-                'known_project_count': len(self._known_projects),
-                'referent_narrowing': 'active' if self._known_projects else 'permissive',
-            },
-        )
-
     async def _emit_event(self, event: ReconciliationEvent) -> None:
         if self._event_buffer:
             await self._event_buffer.push(event)
 
     async def _count_parked_writes(self) -> int:
-        if self.durable_queue is None:
-            return 0
         return (await self.durable_queue.get_stats())['counts'].get('parked', 0)
 
     async def _count_parked_or_in_flight_writes(self) -> int:
-        if self.durable_queue is None:
-            return 0
         counts = (await self.durable_queue.get_stats())['counts']
         return counts.get('parked', 0) + counts.get('in_flight', 0)
 
@@ -2482,7 +2447,7 @@ class MemoryService:
         )
 
     async def initialize(self) -> None:
-        """Initialize backends and the durable write queue."""
+        """Open the backends, the planned registry, the overreach shadow, the billing alarm's restored state and the queue store's schema; start nothing."""
         await self.graphiti.initialize(
             llm_client=build_llm_client(
                 self.config,
@@ -2492,14 +2457,11 @@ class MemoryService:
             ),
         )
 
-        qcfg = self.config.queue
-
-        # Initialize planned episode registry (co-located with durable queue data).
-        # If set_planned_registry() was called before initialize(), honour the external
-        # registry instead of creating a new one (preventing the lifecycle conflict).
+        # Co-located with the durable queue's data; an injected registry is kept.
         if self.planned_episode_registry is None:
-            from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
-            self.planned_episode_registry = PlannedEpisodeRegistry(data_dir=qcfg.data_dir)
+            self.planned_episode_registry = PlannedEpisodeRegistry(
+                data_dir=self.config.queue.data_dir,
+            )
             await self.planned_episode_registry.initialize()
 
         try:
@@ -2510,31 +2472,6 @@ class MemoryService:
             logger.warning('overreach shadow failed to open; running without it', exc_info=True)
 
         await self._billing_alarm.restore()
-        self.durable_queue = DurableWriteQueue(
-            data_dir=qcfg.data_dir,
-            execute_write=self._execute_durable_write,
-            workers_per_group=qcfg.workers_per_group,
-            semaphore_limit=qcfg.semaphore_limit,
-            max_attempts=qcfg.max_attempts,
-            retry_base_seconds=qcfg.retry_base_seconds,
-            retry_max_delay_seconds=qcfg.retry_max_delay_seconds,
-            write_timeout_seconds=qcfg.write_timeout_seconds,
-            transient_max_attempts=qcfg.transient_max_attempts,
-            transient_error_names=qcfg.transient_error_names,
-            on_terminal=self._record_queue_terminal_outcome,
-            on_dead_letter=self._report_queue_dead_letter,
-            park_policy=BillingParkPolicy({
-                BillingSource.API_KEY_CREDITS: ApiKeyCreditsParkGuard(self._billing_alarm),
-                BillingSource.PLAN_CAP: PlanRouteParkGuard(self.plan_route),
-            }),
-            clock=self._queue_clock,
-        )
-        self.durable_queue.register_callback(
-            QueueCallback.DUAL_WRITE_EPISODE, self._dual_write_callback
-        )
-        self.durable_queue.register_callback(
-            QueueCallback.REFRESH_ENTITY_SUMMARIES, self._refresh_summaries_callback
-        )
         await self.durable_queue.initialize()
 
         logger.info('MemoryService initialized')
@@ -2554,8 +2491,14 @@ class MemoryService:
 
         logger.info('MemoryService initialized for reads')
 
+    async def start(self) -> None:
+        """Start the durable queue's workers once wiring is done; a second call is a no-op."""
+        if self.durable_queue.started:
+            return
+        await self.durable_queue.start()
+        logger.info('MemoryService started')
+
     async def _open_planned_registry_read_only(self) -> PlannedEpisodeRegistry | None:
-        from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
         data_dir = self.config.queue.data_dir
         try:
             return await PlannedEpisodeRegistry.open_read_only(data_dir)
@@ -2699,36 +2642,34 @@ class MemoryService:
         except (Exception, asyncio.CancelledError) as e:
             if asyncio.iscoroutine(coro):
                 coro.close()
-            if self._write_journal:
-                await self._write_journal.log_backend_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    backend=backend,
-                    operation=operation,
-                    payload=payload,
-                    success=False,
-                    error=f'{type(e).__name__}: {e}',
-                    duration_ms=_elapsed_ms_since(started),
-                    llm_tokens=measurement.usage,
-                    llm_tokens_by_model=measurement.by_model,
-                )
-            raise
-        duration_ms = _elapsed_ms_since(started)
-        if on_landed is not None:
-            on_landed()
-        if self._write_journal:
             await self._write_journal.log_backend_op(
                 write_op_id=write_op_id,
                 causation_id=causation_id,
                 backend=backend,
                 operation=operation,
                 payload=payload,
-                result_summary=str(result)[:500] if result else None,
-                success=True,
-                duration_ms=duration_ms,
+                success=False,
+                error=f'{type(e).__name__}: {e}',
+                duration_ms=_elapsed_ms_since(started),
                 llm_tokens=measurement.usage,
                 llm_tokens_by_model=measurement.by_model,
             )
+            raise
+        duration_ms = _elapsed_ms_since(started)
+        if on_landed is not None:
+            on_landed()
+        await self._write_journal.log_backend_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            backend=backend,
+            operation=operation,
+            payload=payload,
+            result_summary=str(result)[:500] if result else None,
+            success=True,
+            duration_ms=duration_ms,
+            llm_tokens=measurement.usage,
+            llm_tokens_by_model=measurement.by_model,
+        )
         return result
 
     async def _record_queue_terminal_outcome(
@@ -2739,22 +2680,12 @@ class MemoryService:
     ) -> None:
         """Write a durable-queue terminal outcome back onto its write_op row.
 
-        Passed to ``DurableWriteQueue(on_terminal=...)`` in ``initialize()``.
+        Passed to ``DurableWriteQueue(on_terminal=...)`` in ``__init__``.
         Because it lives at the queue seam, every enqueue site inherits the
         write-back: ``add_episode``, ``add_memory``'s Graphiti leg, and the
         retained ``mem0_add`` dispatcher alike.
-
-        This is a BOUND METHOD rather than a captured ``WriteJournal``
-        reference so ``self._write_journal`` is resolved at CALL time — the
-        same lazy-collaborator idiom as ``execute_write=self._execute_durable_write``.
-        It has to be: ``server/main.py`` calls ``memory_service.initialize()``
-        (which constructs the queue) BEFORE ``set_write_journal()``, so the
-        journal is still ``None`` when the hook is wired.
         """
-        journal = self._write_journal
-        if journal is None:
-            return
-        await journal.record_terminal_outcome(
+        await self._write_journal.record_terminal_outcome(
             write_op_id=write_op_id,
             terminal_status=terminal_status,
             terminal_error=error,
@@ -2793,20 +2724,12 @@ class MemoryService:
     async def _report_queue_dead_letter(self, event: DeadLetterEvent) -> None:
         """Escalate a permanently-abandoned durable write to the operator queue.
 
-        Passed to ``DurableWriteQueue(on_dead_letter=...)`` in ``initialize()``.
+        Passed to ``DurableWriteQueue(on_dead_letter=...)`` in ``__init__``.
         Because it lives at the queue seam, every enqueue site inherits the
         alarm — ``add_episode``, ``add_memory``'s Graphiti leg, and each derived
         ``mem0_classify_and_add`` alike — including the ones carrying no
         ``_write_op_id``, which the terminal-outcome hook beside this one
         correctly skips.
-
-        A BOUND METHOD for the same call-time-resolution reason
-        ``_record_queue_terminal_outcome``'s docstring gives: ``server/main.py``
-        calls ``initialize()`` (which constructs the queue) BEFORE
-        ``set_known_projects()``, so when the hook is wired ``_known_projects``
-        holds only the ``__init__`` seed (empty when
-        ``DASHBOARD_KNOWN_PROJECT_ROOTS`` is unset) and must be read at call
-        time to see the startup snapshot.
 
         PROJECT ROOT resolution has NO FALLBACK, exactly as in
         ``_record_entity_mint``. Falling back to
@@ -2823,11 +2746,10 @@ class MemoryService:
                 'durable write dead-letter for operation=%r in project_id=%r '
                 '(group_id=%r, queue_item_id=%s, attempts=%s) could NOT be '
                 'escalated: the project is absent from `_known_projects`, so '
-                'no project queue can be resolved. Wire '
-                'MemoryService.set_known_projects(build_known_projects_map(...)) '
-                'at server startup to restore this alarm. error=%r',
+                'no project queue can be resolved. %s to restore this alarm. '
+                'error=%r',
                 event.operation, project_id, event.group_id, event.item_id,
-                event.attempts, event.error,
+                event.attempts, KNOWN_PROJECTS_REMEDY, event.error,
             )
             return
 
@@ -3519,9 +3441,10 @@ class MemoryService:
         - A finding that contradicts ground truth retires its edge with
           ``invalid_at`` only; the fact text is never rewritten. An UNSUPPORTED
           finding is reported and its edge stays valid.
-        - Best-effort: a missing Taskmaster, a failed read or a failed retire
-          never raises. ``CancelledError``, ``KeyboardInterrupt`` and
-          ``SystemExit`` propagate.
+        - Best-effort: a failed read or a failed retire never raises, and a
+          missing Taskmaster is logged once and never raises.
+          ``CancelledError``, ``KeyboardInterrupt`` and ``SystemExit``
+          propagate.
 
         Returns:
             One record (``DependencyDirectionFinding.to_dict()``) per reported
@@ -3536,7 +3459,15 @@ class MemoryService:
             or []
         )
         facts = extract_dependency_facts(edges)
-        if not facts or self.taskmaster is None:
+        if not facts:
+            return []
+        if self.taskmaster is None:
+            if not self._dependency_direction_skip_logged:
+                self._dependency_direction_skip_logged = True
+                logger.info(
+                    'dependency_direction_check_skipped: reason=%s facts=%d',
+                    'no task backend wired (config.taskmaster absent)', len(facts),
+                )
             return []
         project_root = self._known_projects.get(group_id)
         if not project_root:
@@ -3797,7 +3728,7 @@ class MemoryService:
         landed-on number is never named by the fact at all.
 
         This arm carries ONE GUARD of its own: an endpoint whose project
-        qualifier names no project ``set_known_projects`` registered is skipped
+        qualifier names no project the constructor's ``known_projects=`` registered is skipped
         rather than checked, and counted in
         :attr:`ReferentStats.endpoints_unregistered_qualifier` so the skip is
         legible as a skip and never as an agreement. The guard is fail-closed on
@@ -4166,14 +4097,13 @@ class MemoryService:
                         # is prerequisite to that narrowing.
                         #
                         # FAIL-CLOSED ON AN EMPTY REGISTRY, on purpose, matching
-                        # `ReferentFinding.resolvable` defaulting to False: with
-                        # DASHBOARD_KNOWN_PROJECT_ROOTS unset, the `__init__`
-                        # seed is `{}` until startup wiring, so `{}` is a real
-                        # window, and "permissive until populated" would leave
-                        # exactly that window open. Both the seed and the
-                        # startup snapshot arrive via `set_known_projects`,
-                        # which is the injection point to look at if this ever
-                        # skips more than expected.
+                        # `ReferentFinding.resolvable` defaulting to False: a
+                        # service constructed with `known_projects={}` is a real
+                        # configuration, and "permissive until populated" would
+                        # leave it open. The registry arrives through the
+                        # constructor's `known_projects=`, which is the
+                        # injection point to look at if this ever skips more
+                        # than expected.
                         #
                         # CONFINED TO THE MEMBERSHIP ARM. The pairing arm fires
                         # only when the endpoint IS declared, where the write
@@ -4203,7 +4133,7 @@ class MemoryService:
                         # The count carries the one thing a caller cannot
                         # re-derive — whether this guard fired at all, which is
                         # the question whose answer is actionable (an
-                        # under-populated registry; remedy `set_known_projects`).
+                        # under-populated registry; remedy the constructor's `known_projects=`).
                         # The per-endpoint identity rides the INFO line below.
                         # If an operator ever needs to act per ENDPOINT rather
                         # than per registry, widen this stats record; do not
@@ -4345,10 +4275,8 @@ class MemoryService:
             # WARNING below. Widening it is a one-predicate change if phase 5
             # ever wants the operator history.
             #
-            # COLLECTED HERE, COMMITTED ONCE below the loop. The payload is
-            # built only when there is a journal to take it, so the unwired
-            # path allocates nothing.
-            if finding.resolvable and self._write_journal is not None:
+            # COLLECTED HERE, COMMITTED ONCE below the loop.
+            if finding.resolvable:
                 to_journal.append(finding.to_dict())
             # WARNING, not DEBUG — but NOT WARNING for every finding.
             #
@@ -4422,7 +4350,7 @@ class MemoryService:
                     finding.to_dict(),
                 )
 
-        if to_journal and self._write_journal is not None:
+        if to_journal:
             # ONE COMMIT PER EPISODE, not one per finding. Every commit is a
             # `synchronous=FULL` fsync (~1-5 ms, and up to the journal's 5000 ms
             # busy_timeout under contention) taken while the per-group identity
@@ -6203,23 +6131,22 @@ class MemoryService:
             # the failure invisible to the journal. The `finally` mirrors
             # add_episode's, and log_write_op is an upsert, so the retries of a
             # single item converge on one row whose last attempt wins.
-            if self._write_journal:
-                await self._write_journal.log_write_op(
-                    write_op_id=journal_write_op_id,
-                    causation_id=causation_id,
-                    source='durable_queue',
-                    operation='add_memory',
-                    project_id=envelope.project_id,
-                    agent_id=envelope.agent_id,
-                    session_id=envelope.session_id,
-                    params={
-                        'content': value.content[:200],
-                        'category': metadata.get('category', ''),
-                    },
-                    result_summary=str(result)[:500] if result else None,
-                    success=succeeded,
-                    error=error_msg,
-                )
+            await self._write_journal.log_write_op(
+                write_op_id=journal_write_op_id,
+                causation_id=causation_id,
+                source='durable_queue',
+                operation='add_memory',
+                project_id=envelope.project_id,
+                agent_id=envelope.agent_id,
+                session_id=envelope.session_id,
+                params={
+                    'content': value.content[:200],
+                    'category': metadata.get('category', ''),
+                },
+                result_summary=str(result)[:500] if result else None,
+                success=succeeded,
+                error=error_msg,
+            )
 
     async def _record_classification_fallback(
         self, fallback: ClassificationFallback | None, project_id: str
@@ -6276,24 +6203,23 @@ class MemoryService:
         await self._record_classification_fallback(classification.fallback, scope.project_id)
 
         # Log Layer 1 for the derived write
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source='dual_write',
-                provenance='derived',
-                operation='add_memory',
-                project_id=scope.project_id,
-                agent_id=scope.agent_id,
-                session_id=scope.session_id,
-                params={
-                    'content': fact_text[:200],
-                    'category': classification.primary.value,
-                    **journal_params(classification.fallback),
-                },
-                result_summary=str(result)[:500] if result else None,
-                success=True,
-            )
+        await self._write_journal.log_write_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            source='dual_write',
+            provenance='derived',
+            operation='add_memory',
+            project_id=scope.project_id,
+            agent_id=scope.agent_id,
+            session_id=scope.session_id,
+            params={
+                'content': fact_text[:200],
+                'category': classification.primary.value,
+                **journal_params(classification.fallback),
+            },
+            result_summary=str(result)[:500] if result else None,
+            success=True,
+        )
 
         logger.debug(f'Durable dual-wrote fact to Mem0: {fact_text[:80]}')
         return result
@@ -6389,7 +6315,6 @@ class MemoryService:
                 for edge in edges
             ]
 
-            assert self.durable_queue is not None
             await self.durable_queue.enqueue_batch(batch)
 
         await self._refresh_entity_summaries_from_result(result, group_id=envelope.group_id)
@@ -6502,8 +6427,6 @@ class MemoryService:
         except (KeyError, AttributeError):
             source_name = 'text'
 
-        assert self.durable_queue is not None
-
         # Resolve WHICH referents this episode is about (task 3670, PRD leaf
         # epsilon) BEFORE the try below, for the same loud-over-silent reason
         # add_memory's call sits outside its own try: gamma raises
@@ -6585,20 +6508,19 @@ class MemoryService:
             error_msg = f'{type(e).__name__}: {e}'
             raise
         finally:
-            if self._write_journal:
-                await self._write_journal.log_write_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    source=_source,
-                    operation='add_episode',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    params={'content': content[:200], 'source': source},
-                    result_summary={'episode_id': episode_id, 'status': 'queued'} if success else None,
-                    success=success,
-                    error=error_msg,
-                )
+            await self._write_journal.log_write_op(
+                write_op_id=write_op_id,
+                causation_id=causation_id,
+                source=_source,
+                operation='add_episode',
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                params={'content': content[:200], 'source': source},
+                result_summary={'episode_id': episode_id, 'status': 'queued'} if success else None,
+                success=success,
+                error=error_msg,
+            )
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -6778,9 +6700,6 @@ class MemoryService:
             storm_detector=self._metadata_storm_detector,
             taskmaster=self.config.taskmaster,
             reaches_mem0=write_mem0,
-            # Bound methods, not `self`: the module-level helper stays
-            # decoupled from MemoryService and trivially stubbable, matching
-            # how it already takes storm_detector/config as collaborators.
             parent_lookup=self.get_memory_by_id,
             count_canonical=self.count_memories_by_metadata,
             find_canonical=self.get_memories_by_metadata,
@@ -6828,7 +6747,6 @@ class MemoryService:
                 known_project_ids=self._known_projects,
             )
             try:
-                assert self.durable_queue is not None
                 await self.durable_queue.enqueue(
                     QueuedGraphitiMemoryWrite(
                         envelope=WriteEnvelope(
@@ -6899,29 +6817,28 @@ class MemoryService:
                 )
 
         # Layer 1 journal entry
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='add_memory',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={
-                    'content': content[:200],
-                    'category': resolved_category.value,
-                    **journal_params(classification_fallback),
-                },
-                result_summary={
-                    'memory_ids': memory_ids,
-                    'stores': [s.value for s in stores_written],
-                    'stores_queued': [s.value for s in stores_queued],
-                    'stores_pending': [s.value for s in stores_pending_retry],
-                },
-                success=not (_graphiti_error or _mem0_error or _mem0_empty_result),
-                error=_graphiti_error or _mem0_error or _mem0_empty_result,
-            )
+        await self._write_journal.log_write_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            source=_source,
+            operation='add_memory',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            params={
+                'content': content[:200],
+                'category': resolved_category.value,
+                **journal_params(classification_fallback),
+            },
+            result_summary={
+                'memory_ids': memory_ids,
+                'stores': [s.value for s in stores_written],
+                'stores_queued': [s.value for s in stores_queued],
+                'stores_pending': [s.value for s in stores_pending_retry],
+            },
+            success=not (_graphiti_error or _mem0_error or _mem0_empty_result),
+            error=_graphiti_error or _mem0_error or _mem0_empty_result,
+        )
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -6978,24 +6895,22 @@ class MemoryService:
         ``write_op_id``. It journals the caller's raw ``project_id``.
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
-        intent_id: str | None = None
-        if self._write_journal:
-            intent_id = str(uuid_mod.uuid4())
-            await self._write_journal.log_mem0_intent(
-                intent_id=intent_id,
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                category=category,
-                content=content,
-                metadata=metadata,
-                payload_digest=self._mem0_payload_digest(
-                    content, project_id, agent_id, session_id, category, metadata
-                ),
-                write_method=write_method,
-            )
+        intent_id = str(uuid_mod.uuid4())
+        await self._write_journal.log_mem0_intent(
+            intent_id=intent_id,
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            category=category,
+            content=content,
+            metadata=metadata,
+            payload_digest=self._mem0_payload_digest(
+                content, project_id, agent_id, session_id, category, metadata
+            ),
+            write_method=write_method,
+        )
         try:
             outcome = await self._call_mem0_write(
                 write_method,
@@ -7018,24 +6933,22 @@ class MemoryService:
             # The add provably raised, so mem0 did NOT persist: the reconciler
             # treats a failed intent with a failed-only backend_op as safe to
             # re-issue.
-            if self._write_journal and intent_id:
-                await self._write_journal.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.FAILED, reason=str(e)
-                )
+            await self._write_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.FAILED, reason=str(e)
+            )
             return Mem0LegResult(RAISED_MEM0_ADD, error=str(e))
-        if self._write_journal and intent_id:
-            if outcome.empty_result_error:
-                await self._write_journal.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.FAILED, reason=outcome.empty_result_error
-                )
-            else:
-                await self._write_journal.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.COMPLETED
-                )
+        if outcome.empty_result_error:
+            await self._write_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.FAILED, reason=outcome.empty_result_error
+            )
+        else:
+            await self._write_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.COMPLETED
+            )
         return Mem0LegResult(outcome)
 
     async def _defer_mem0_write_for_retry(
-        self, error: Exception, *, intent_id: str | None, write_op_id: str
+        self, error: Exception, *, intent_id: str, write_op_id: str
     ) -> str | None:
         """Queue a transiently failed Mem0 leg for server-side retry; return why, or None.
 
@@ -7044,7 +6957,7 @@ class MemoryService:
         reports the leg failed.
         """
         failure = classify_transient_provider_failure(error)
-        if failure is None or self._write_journal is None or intent_id is None:
+        if failure is None:
             return None
         reason = retry_reason(failure, error)
         deferred = await self._write_journal.schedule_mem0_retry(
@@ -7140,8 +7053,6 @@ class MemoryService:
         on_landed: OnMem0Landed | None = None,
     ) -> Mem0RetryPassSummary:
         """Run one server-side retry pass."""
-        if self._write_journal is None:
-            return Mem0RetryPassSummary()
         return await mem0_write_retry.retry_due_mem0_intents(
             self._write_journal,
             self.reissue_mem0_intent,
@@ -7152,8 +7063,6 @@ class MemoryService:
 
     async def check_mem0_retry_backlog(self, *, now: datetime | None = None) -> list[str]:
         """Escalate each project whose Mem0 retry backlog is older than the policy allows; return the escalation ids."""
-        if self._write_journal is None:
-            return []
         return await mem0_retry_backlog_alarm.alarm_on_stale_mem0_retries(
             self._write_journal,
             now=now or datetime.now(UTC),
@@ -7212,9 +7121,6 @@ class MemoryService:
             'deferred': 0,
             'dead_lettered': 0,
         }
-        if self._write_journal is None:
-            return summary
-
         pending = await self._write_journal.get_incomplete_mem0_intents()
         for intent in pending:
             summary['scanned'] += 1
@@ -7385,9 +7291,6 @@ class MemoryService:
             storm_detector=self._metadata_storm_detector,
             taskmaster=self.config.taskmaster,
             reaches_mem0=True,
-            # Bound methods, not `self`: the module-level helper stays
-            # decoupled from MemoryService and trivially stubbable, matching
-            # how it already takes storm_detector/config as collaborators.
             parent_lookup=self.get_memory_by_id,
             count_canonical=self.count_memories_by_metadata,
             find_canonical=self.get_memories_by_metadata,
@@ -7435,25 +7338,24 @@ class MemoryService:
                 },
             )
 
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='add_system_record',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={'content': content[:200], 'category': resolved_category.value},
-                result_summary={
-                    'memory_ids': mem0_ids,
-                    'stores': [s.value for s in stores_written],
-                    'stores_pending': [s.value for s in stores_pending_retry],
-                },
-                # A write durably queued for retry was accepted, as on add_memory.
-                success=mem0_outcome.landed or leg.pending_retry,
-                error=leg.error or mem0_outcome.empty_result_error,
-            )
+        await self._write_journal.log_write_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            source=_source,
+            operation='add_system_record',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            params={'content': content[:200], 'category': resolved_category.value},
+            result_summary={
+                'memory_ids': mem0_ids,
+                'stores': [s.value for s in stores_written],
+                'stores_pending': [s.value for s in stores_pending_retry],
+            },
+            # A write durably queued for retry was accepted, as on add_memory.
+            success=mem0_outcome.landed or leg.pending_retry,
+            error=leg.error or mem0_outcome.empty_result_error,
+        )
 
         # A write that did not land is tagged on the event payload itself, not
         # just the Layer-1 journal, so a reconciliation consumer keying off
@@ -7520,7 +7422,6 @@ class MemoryService:
         if not memories:
             return 0
 
-        assert self.durable_queue is not None
         batch: list[tuple[QueuedWrite, QueueCallback | None]] = []
         for mem in memories:
             content = mem.get('memory', '')
@@ -7997,7 +7898,7 @@ class MemoryService:
         final = results[:limit]
 
         # Log search when causation_id is present (recon paths)
-        if causation_id and self._write_journal:
+        if causation_id:
             # The SECOND producer of the shape whose single home is
             # fused_memory/services/read_telemetry.py::summarize_search_results
             # (INV-5).  This site summarises the RAW `final` list, unlike the MCP
@@ -8513,8 +8414,6 @@ class MemoryService:
         or after this instant may not be readable yet. mem0 queue writes run on
         their own queue group and are never counted.
         """
-        if self.durable_queue is None:
-            return None
         return self.durable_queue.earliest_executing_start(
             Scope(project_id=project_id).graphiti_group_id
         )
@@ -9600,28 +9499,27 @@ class MemoryService:
             if cascaded_child_ids:
                 result['cascaded_child_ids'] = cascaded_child_ids
 
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='delete_memory',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={
-                    'memory_id': memory_id,
-                    'store': store,
-                    'cascade': cascade,
-                    # Whose cascade took this record. Without it a cascaded
-                    # delete is indistinguishable from a direct one in the
-                    # journal, and the PRD's "children deleted too,
-                    # journalled" signal is only half legible.
-                    'cascade_parent_id': _cascade_parent,
-                },
-                result_summary=result,
-                success=True,
-            )
+        await self._write_journal.log_write_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            source=_source,
+            operation='delete_memory',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            params={
+                'memory_id': memory_id,
+                'store': store,
+                'cascade': cascade,
+                # Whose cascade took this record. Without it a cascaded
+                # delete is indistinguishable from a direct one in the
+                # journal, and the PRD's "children deleted too,
+                # journalled" signal is only half legible.
+                'cascade_parent_id': _cascade_parent,
+            },
+            result_summary=result,
+            success=True,
+        )
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -10069,19 +9967,18 @@ class MemoryService:
                 'metadata_patched': True,
             }
 
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='update_memory',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params=params,
-                result_summary=result,
-                success=True,
-            )
+        await self._write_journal.log_write_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            source=_source,
+            operation='update_memory',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            params=params,
+            result_summary=result,
+            success=True,
+        )
 
         # Event on the content arm always; on a metadata-only route only when a
         # caller explicitly opts in. A metadata patch leaves the record saying
@@ -10242,19 +10139,18 @@ class MemoryService:
                     f'{existing_error}; {error_msg}' if existing_error else error_msg
                 )
 
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='update_edge',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params=params,
-                result_summary=result,
-                success=True,
-            )
+        await self._write_journal.log_write_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            source=_source,
+            operation='update_edge',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            params=params,
+            result_summary=result,
+            success=True,
+        )
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -10316,30 +10212,29 @@ class MemoryService:
             error_msg = str(e)
             raise
         finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='reassign_edge',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params={
-                            'edge_uuid': edge_uuid,
-                            'new_endpoint_uuid': new_endpoint_uuid,
-                            'which_end': which_end,
-                        },
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'reassign_edge: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            try:
+                await self._write_journal.log_write_op(
+                    write_op_id=write_op_id,
+                    causation_id=causation_id,
+                    source=_source,
+                    operation='reassign_edge',
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    params={
+                        'edge_uuid': edge_uuid,
+                        'new_endpoint_uuid': new_endpoint_uuid,
+                        'which_end': which_end,
+                    },
+                    result_summary=result if success else None,
+                    success=success,
+                    error=error_msg,
+                )
+            except Exception as journal_exc:
+                logger.warning(
+                    'reassign_edge: journal log_write_op failed: %s',
+                    journal_exc,
+                )
 
         # Reached only on a SUCCESSFUL reassign (a backend failure re-raises
         # through the finally above, never landing here). Emit the
@@ -10620,11 +10515,10 @@ class MemoryService:
                 'entity mint storm from agent_id=%r in project_id=%r '
                 '(count=%s, threshold=%s, window_seconds=%s) could NOT be '
                 'escalated: the project is absent from `_known_projects`, so '
-                'no project queue can be resolved. Wire '
-                'MemoryService.set_known_projects(build_known_projects_map(...)) '
-                'at server startup to restore this alarm. Minting continues.',
+                'no project queue can be resolved. %s to restore this alarm. '
+                'Minting continues.',
                 label, project_id, storm['count'], storm['threshold'],
-                storm['window_seconds'],
+                storm['window_seconds'], KNOWN_PROJECTS_REMEDY,
             )
             return
 
@@ -10673,8 +10567,6 @@ class MemoryService:
         evidence trail an entity_mint_storm escalation points an operator at,
         and a journal outage must not turn a landed mint into an error.
         """
-        if not self._write_journal:
-            return
         try:
             await self._write_journal.log_write_op(
                 write_op_id=write_op_id,
@@ -10717,19 +10609,18 @@ class MemoryService:
             coro=self.graphiti.remove_episode(episode_id, group_id=project_id),
         )
 
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='delete_episode',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={'episode_id': episode_id, 'cascade': cascade},
-                result_summary={'status': 'deleted'},
-                success=True,
-            )
+        await self._write_journal.log_write_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            source=_source,
+            operation='delete_episode',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            params={'episode_id': episode_id, 'cascade': cascade},
+            result_summary={'status': 'deleted'},
+            success=True,
+        )
 
         return {'status': 'deleted', 'episode_id': episode_id, 'cascade': cascade}
 
@@ -10772,24 +10663,23 @@ class MemoryService:
             ),
         )
 
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='redact_episode_content',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                # Truncated copies for the journal only — the full strings are
-                # returned to the caller for audit.
-                params={
-                    'episode_uuid': episode_uuid,
-                    'new_content': new_content[:200],
-                },
-                result_summary={'status': 'redacted'},
-                success=True,
-            )
+        await self._write_journal.log_write_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            source=_source,
+            operation='redact_episode_content',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            # Truncated copies for the journal only — the full strings are
+            # returned to the caller for audit.
+            params={
+                'episode_uuid': episode_uuid,
+                'new_content': new_content[:200],
+            },
+            result_summary={'status': 'redacted'},
+            success=True,
+        )
 
         return {
             'status': 'redacted',
@@ -10856,26 +10746,25 @@ class MemoryService:
             error_msg = str(e)
             raise
         finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='refresh_entity_summary',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params=journal_params,
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'refresh_entity_summary: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            try:
+                await self._write_journal.log_write_op(
+                    write_op_id=write_op_id,
+                    causation_id=causation_id,
+                    source=_source,
+                    operation='refresh_entity_summary',
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    params=journal_params,
+                    result_summary=result if success else None,
+                    success=success,
+                    error=error_msg,
+                )
+            except Exception as journal_exc:
+                logger.warning(
+                    'refresh_entity_summary: journal log_write_op failed: %s',
+                    journal_exc,
+                )
 
         return result
 
@@ -10945,26 +10834,25 @@ class MemoryService:
             error_msg = str(e)
             raise
         finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='set_entity_summary',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params=journal_params,
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'set_entity_summary: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            try:
+                await self._write_journal.log_write_op(
+                    write_op_id=write_op_id,
+                    causation_id=causation_id,
+                    source=_source,
+                    operation='set_entity_summary',
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    params=journal_params,
+                    result_summary=result if success else None,
+                    success=success,
+                    error=error_msg,
+                )
+            except Exception as journal_exc:
+                logger.warning(
+                    'set_entity_summary: journal log_write_op failed: %s',
+                    journal_exc,
+                )
 
         return result
 
@@ -11035,26 +10923,25 @@ class MemoryService:
             error_msg = str(e)
             raise
         finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='rename_entity',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params=journal_params,
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'rename_entity: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            try:
+                await self._write_journal.log_write_op(
+                    write_op_id=write_op_id,
+                    causation_id=causation_id,
+                    source=_source,
+                    operation='rename_entity',
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    params=journal_params,
+                    result_summary=result if success else None,
+                    success=success,
+                    error=error_msg,
+                )
+            except Exception as journal_exc:
+                logger.warning(
+                    'rename_entity: journal log_write_op failed: %s',
+                    journal_exc,
+                )
 
         return result
 
@@ -11279,34 +11166,33 @@ class MemoryService:
             error_msg = str(e)
             raise
         finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='rebuild_entity_summaries',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params={'force': force, 'dry_run': dry_run, 'entity_uuids': entity_uuids},
-                        result_summary={
-                            'total_entities': result.get('total_entities', 0),
-                            'stale_entities': result.get('stale_entities', 0),
-                            'rebuilt': result.get('rebuilt', 0),
-                            'skipped': result.get('skipped', 0),
-                            'errors': result.get('errors', 0),
-                            'entities_complete': result.get('entities_complete'),
-                            'edges_complete': result.get('edges_complete'),
-                        } if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'rebuild_entity_summaries: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            try:
+                await self._write_journal.log_write_op(
+                    write_op_id=write_op_id,
+                    causation_id=causation_id,
+                    source=_source,
+                    operation='rebuild_entity_summaries',
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    params={'force': force, 'dry_run': dry_run, 'entity_uuids': entity_uuids},
+                    result_summary={
+                        'total_entities': result.get('total_entities', 0),
+                        'stale_entities': result.get('stale_entities', 0),
+                        'rebuilt': result.get('rebuilt', 0),
+                        'skipped': result.get('skipped', 0),
+                        'errors': result.get('errors', 0),
+                        'entities_complete': result.get('entities_complete'),
+                        'edges_complete': result.get('edges_complete'),
+                    } if success else None,
+                    success=success,
+                    error=error_msg,
+                )
+            except Exception as journal_exc:
+                logger.warning(
+                    'rebuild_entity_summaries: journal log_write_op failed: %s',
+                    journal_exc,
+                )
 
         return result
 
@@ -11359,29 +11245,28 @@ class MemoryService:
             error_msg = str(e)
             raise
         finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='merge_entities',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params={
-                            'deprecated_uuid': deprecated_uuid,
-                            'surviving_uuid': surviving_uuid,
-                        },
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'merge_entities: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            try:
+                await self._write_journal.log_write_op(
+                    write_op_id=write_op_id,
+                    causation_id=causation_id,
+                    source=_source,
+                    operation='merge_entities',
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    params={
+                        'deprecated_uuid': deprecated_uuid,
+                        'surviving_uuid': surviving_uuid,
+                    },
+                    result_summary=result if success else None,
+                    success=success,
+                    error=error_msg,
+                )
+            except Exception as journal_exc:
+                logger.warning(
+                    'merge_entities: journal log_write_op failed: %s',
+                    journal_exc,
+                )
 
         # ζ (task 2899) — best-effort standing-decision invalidation. Reached
         # only on a SUCCESSFUL merge (a backend failure re-raises through the
@@ -11513,29 +11398,28 @@ class MemoryService:
             error_msg = str(e)
             raise
         finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='delete_entity',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params={
-                            'entity_uuid': entity_uuid,
-                            'force': force,
-                        },
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'delete_entity: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            try:
+                await self._write_journal.log_write_op(
+                    write_op_id=write_op_id,
+                    causation_id=causation_id,
+                    source=_source,
+                    operation='delete_entity',
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    params={
+                        'entity_uuid': entity_uuid,
+                        'force': force,
+                    },
+                    result_summary=result if success else None,
+                    success=success,
+                    error=error_msg,
+                )
+            except Exception as journal_exc:
+                logger.warning(
+                    'delete_entity: journal log_write_op failed: %s',
+                    journal_exc,
+                )
 
         return result
 
@@ -11591,11 +11475,10 @@ class MemoryService:
 
         # Queue stats — scoped to project_id when given so dead-letter counts
         # reflect only this project's rows, not the global write_queue table.
-        if self.durable_queue:
-            try:
-                status['queue'] = await self.durable_queue.get_stats(group_id=project_id)
-            except Exception as e:
-                status['queue'] = {'error': str(e)}
+        try:
+            status['queue'] = await self.durable_queue.get_stats(group_id=project_id)
+        except Exception as e:
+            status['queue'] = {'error': str(e)}
 
         status['plan_route'] = await self._plan_route_status(status.get('queue'), project_id)
 

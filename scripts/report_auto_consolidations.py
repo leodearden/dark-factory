@@ -58,7 +58,7 @@ import dataclasses
 import json
 import sqlite3
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -595,21 +595,24 @@ def _calibration_lines(listed: ListedCalibration) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
+#: Opens the service --revert writes through, wired with the ledger the row was read from.
+ServiceOpener = Callable[[ReconLedgerStore], contextlib.AbstractAsyncContextManager[Any]]
+
+
 @contextlib.asynccontextmanager
-async def _memory_service(memory: Any) -> AsyncIterator[Any]:
-    """*memory* when injected, else the live service opened FULL for writes and always closed."""
-    if memory is not None:
-        yield memory
-        return
+async def open_live_service(recon_ledger: ReconLedgerStore) -> AsyncIterator[Any]:
+    """The live service over *recon_ledger*, opened FULL for writes and always closed."""
     from fused_memory.config.schema import FusedMemoryConfig
     from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
 
-    async with maintenance_service(config=FusedMemoryConfig(), open_as=ServiceOpen.FULL) as (_, service):
+    async with maintenance_service(
+        config=FusedMemoryConfig(), open_as=ServiceOpen.FULL, recon_ledger=recon_ledger,
+    ) as (_, service):
         yield service
 
 
 async def revert(
-    *, db_path: Path, project_id: str, ref: ProposalRef, memory: Any,
+    *, db_path: Path, project_id: str, ref: ProposalRef, open_service: ServiceOpener,
 ) -> RevertResult:
     """Undo the execution recorded on *ref*'s row; :class:`RevertRefused` when nothing was written.
 
@@ -625,8 +628,7 @@ async def revert(
         )
         if row is None:
             raise RevertRefused(f'no row {ledger_key(ref)} for project {project_id!r} in {db_path}')
-        async with _memory_service(memory) as service:
-            service.set_recon_ledger(store)
+        async with open_service(store) as service:
             retention = timedelta(days=service.config.consolidation_auto.outcome_retention_days)
             try:
                 return await revert_auto_consolidation(
@@ -653,7 +655,7 @@ def _render_revert(ref: ProposalRef, result: RevertResult) -> str:
     return '\n'.join(lines)
 
 
-async def _run_revert(args: argparse.Namespace, memory: Any) -> int:
+async def _run_revert(args: argparse.Namespace, open_service: ServiceOpener) -> int:
     if any(value is not None for value in (args.since, args.until, args.run_id)):
         return _error(EXIT_USAGE, '--revert undoes one row, so it takes no --since, --until or --run-id')
     try:
@@ -661,7 +663,7 @@ async def _run_revert(args: argparse.Namespace, memory: Any) -> int:
         assert_store_mutation_allowed(operation='report_auto_consolidations --revert')
         db_path = resolve_ledger_path(args)
         project_id = resolve_project_id(args)
-        result = await revert(db_path=db_path, project_id=project_id, ref=ref, memory=memory)
+        result = await revert(db_path=db_path, project_id=project_id, ref=ref, open_service=open_service)
     except (RevertRefused, StoreMutationUnavailable) as exc:
         return _error(EXIT_NOT_REVERTED, exc)
     except LedgerUnreadable as exc:
@@ -757,13 +759,12 @@ def _error(code: int, message: object) -> int:
     return code
 
 
-async def run(args: argparse.Namespace, *, now: datetime, memory: Any = None) -> int:
-    """The whole run, with the default window ending at *now*.
-
-    *memory* is injected by tests; --revert otherwise opens the live service.
-    """
+async def run(
+    args: argparse.Namespace, *, now: datetime, open_service: ServiceOpener = open_live_service,
+) -> int:
+    """The whole run, with the default window ending at *now*; --revert writes through *open_service*."""
     if args.revert is not None:
-        return await _run_revert(args, memory)
+        return await _run_revert(args, open_service)
     try:
         selection = parse_selection(args, now=now)
     except UsageError as exc:

@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+import types
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -612,8 +613,10 @@ class _StubConfig:
     be able to construct one and hand it to MemoryService, whose backend
     reads only its queue budgets."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, recon_dir):
         self.queue = QueueConfig()
+        self.reconciliation = types.SimpleNamespace(data_dir=str(recon_dir))
+        self.taskmaster = None
 
 
 class _StubMemoryService:
@@ -621,7 +624,7 @@ class _StubMemoryService:
     one empty 'reify' graph, sufficient for run() to complete end-to-end
     without a live FalkorDB."""
 
-    def __init__(self, config):
+    def __init__(self, config, **_collaborators):
         self.config = config
         self.graphiti = GraphitiBackend.with_driver(
             config, MagicMock(), registered_graph_ids=(),
@@ -642,15 +645,17 @@ class TestMainCliWiring:
     core directly via mocks; main() itself -- the thing an operator
     actually runs -- was previously untested."""
 
-    def _patch_live_deps(self, monkeypatch):
-        monkeypatch.setattr('fused_memory.config.schema.FusedMemoryConfig', _StubConfig)
+    def _patch_live_deps(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(
+            'fused_memory.config.schema.FusedMemoryConfig', lambda: _StubConfig(tmp_path / 'recon'),
+        )
         monkeypatch.setattr('fused_memory.services.memory_service.MemoryService', _StubMemoryService)
 
-    def test_default_uuid_falls_back_to_target_node_uuid_and_prints_json(self, monkeypatch, capsys):
+    def test_default_uuid_falls_back_to_target_node_uuid_and_prints_json(self, monkeypatch, tmp_path, capsys):
         """No --uuid on argv -> argparse's own default (TARGET_NODE_UUID)
         flows through end-to-end, and stdout is valid JSON matching the
         report shape."""
-        self._patch_live_deps(monkeypatch)
+        self._patch_live_deps(monkeypatch, tmp_path)
         monkeypatch.setattr(sys, 'argv', ['investigate_cross_graph_duplication.py'])
 
         rc = _mod.main()
@@ -662,9 +667,9 @@ class TestMainCliWiring:
         assert 'verdict' in report
         assert 'scope' in report
 
-    def test_uuid_flag_overrides_default(self, monkeypatch, capsys):
+    def test_uuid_flag_overrides_default(self, monkeypatch, tmp_path, capsys):
         """--uuid on argv overrides the TARGET_NODE_UUID default end-to-end."""
-        self._patch_live_deps(monkeypatch)
+        self._patch_live_deps(monkeypatch, tmp_path)
         monkeypatch.setattr(
             sys, 'argv',
             ['investigate_cross_graph_duplication.py', '--uuid', 'custom-uuid'],
@@ -675,10 +680,10 @@ class TestMainCliWiring:
         report = json.loads(capsys.readouterr().out)
         assert report['target_uuid'] == 'custom-uuid'
 
-    def test_config_flag_sets_config_path_env_var(self, monkeypatch, capsys):
+    def test_config_flag_sets_config_path_env_var(self, monkeypatch, tmp_path, capsys):
         """--config <path> sets os.environ['CONFIG_PATH'] before the live
         config/MemoryService are constructed."""
-        self._patch_live_deps(monkeypatch)
+        self._patch_live_deps(monkeypatch, tmp_path)
         monkeypatch.delenv('CONFIG_PATH', raising=False)
         monkeypatch.setattr(
             sys, 'argv',
@@ -698,7 +703,7 @@ class _UnopenableMemoryService:
 
     instances: list[_UnopenableMemoryService] = []
 
-    def __init__(self, config):
+    def __init__(self, config, **_collaborators):
         self.closed = False
         type(self).instances.append(self)
 
@@ -716,9 +721,11 @@ class TestAStoreThatCannotBeOpened:
     reported as "cannot write to stdout".
     """
 
-    def test_is_a_run_failure_naming_the_store_not_stdout(self, monkeypatch, capsys, caplog):
+    def test_is_a_run_failure_naming_the_store_not_stdout(self, monkeypatch, tmp_path, capsys, caplog):
         monkeypatch.setattr(_UnopenableMemoryService, 'instances', [])
-        monkeypatch.setattr('fused_memory.config.schema.FusedMemoryConfig', _StubConfig)
+        monkeypatch.setattr(
+            'fused_memory.config.schema.FusedMemoryConfig', lambda: _StubConfig(tmp_path / 'recon'),
+        )
         monkeypatch.setattr(
             'fused_memory.services.memory_service.MemoryService', _UnopenableMemoryService,
         )

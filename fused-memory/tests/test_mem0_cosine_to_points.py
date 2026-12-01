@@ -20,7 +20,6 @@ from qdrant_client import models as qmodels
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.scope import Scope
-from fused_memory.services.memory_service import MemoryService
 
 PROJECT = 'p'
 QUERY_VECTOR = [1.0, 0.5, 0.0]
@@ -156,8 +155,10 @@ class TestCosineToPoints:
 
 class TestCosineToMemories:
     @pytest.mark.asyncio
-    async def test_the_service_scopes_the_lookup_to_the_project(self, mock_config, qdrant, embedder):
-        service = MemoryService(mock_config)
+    async def test_the_service_scopes_the_lookup_to_the_project(
+        self, mock_config, qdrant, embedder, build_memory_service,
+    ):
+        service = build_memory_service(mock_config)
         qdrant_patch, instance_patch = _bind(service.mem0, qdrant, embedder)
         with qdrant_patch, instance_patch:
             scores = await service.cosine_to_memories(

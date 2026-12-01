@@ -374,7 +374,7 @@ def build_world(
     memory.recon_ledger = ledger
     memory.config.consolidation_auto = fake.config.consolidation_auto
     memory.config.mem0_update = fake.config.mem0_update
-    memory.durable_queue = None
+    del memory.durable_queue
     queue = EscalationQueue(tmp_path / 'esc')
     stage._escalation_queue = queue
     tasks = FakeTaskBackend()

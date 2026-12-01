@@ -292,7 +292,7 @@ def _documented_ticket_store_argv(command, doc_name, store):
         f"{argv[3]!r}, which does not end in {'/'.join(_LIVE_TICKET_STORE_TAIL)} "
         f"(task 7438). The live store is in the fused-memory server's "
         f"reconciliation data dir "
-        f"(fused-memory/src/fused_memory/server/main.py::resolve_data_dir); "
+        f"(fused-memory/src/fused_memory/config/checkout_anchor.py::resolve_data_dir); "
         f"fused-memory/data/tickets.db is a 0-byte decoy."
     )
     return [sys.executable, str(REPO_ROOT / argv[1]), "--db", str(store)]

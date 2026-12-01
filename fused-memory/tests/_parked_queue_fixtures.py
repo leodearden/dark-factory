@@ -67,6 +67,7 @@ async def queue_holding_parked_rows(
         park_policy=RecordingParkPolicy(),
     )
     await q.initialize()
+    await q.start()
     try:
         for n in range(rows):
             await q.enqueue(queued(

@@ -446,16 +446,18 @@ def seed_window(harness: LinkHealHarness, archive: Path) -> None:
     ])
 
 
-async def _harness(mock_config, tmp_path: Path, prefixes: list[str]):
-    built = await build_harness(mock_config, tmp_path, metadata_patch_prefixes=prefixes)
+async def _harness(build_memory_service, mock_config, tmp_path: Path, prefixes: list[str]):
+    built = await build_harness(
+        build_memory_service, mock_config, tmp_path, metadata_patch_prefixes=prefixes,
+    )
     yield built
     await built.journal.close()
     assert_store_invariants(built)
 
 
 @pytest_asyncio.fixture
-async def harness(mock_config, tmp_path):
-    async for built in _harness(mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
+async def harness(build_memory_service, mock_config, tmp_path):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
         yield built
 
 
@@ -549,9 +551,9 @@ def backfill(harness, mock_config, tmp_path) -> Backfill:
 
 
 @pytest_asyncio.fixture
-async def unadmitted_backfill(mock_config, tmp_path):
+async def unadmitted_backfill(build_memory_service, mock_config, tmp_path):
     """The seeded window over a server whose metadata allowlist does not admit ``link-heal-``."""
-    async for built in _harness(mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
         yield seeded_backfill(built, mock_config, tmp_path)
 
 

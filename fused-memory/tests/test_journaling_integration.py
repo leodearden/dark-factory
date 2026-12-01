@@ -14,7 +14,6 @@ from fused_memory.backends.llm_token_usage import (
     AttributingTokenUsageTracker,
     measure_llm_tokens,
 )
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.queued_writes import QueuedMem0Fact
 from fused_memory.services.write_journal import WriteJournal
 
@@ -28,12 +27,13 @@ async def write_journal(tmp_path):
 
 
 @pytest.fixture
-def service(mock_config, write_journal):
+def service(build_memory_service, mock_config, write_journal):
     """MemoryService with mocked backends and real WriteJournal."""
     from _fm_helpers import install_identity_mocks
 
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(
+        mock_config, graphiti=MagicMock(), mem0=MagicMock(), write_journal=write_journal,
+    )
     svc.graphiti.search = AsyncMock(return_value=[])
     svc.graphiti.search_nodes = AsyncMock(return_value=[])
     svc.graphiti.add_episode = AsyncMock(return_value=None)
@@ -42,7 +42,6 @@ def service(mock_config, write_journal):
     svc.graphiti.token_probe = lambda: measure_llm_tokens(None)
     install_identity_mocks(svc.graphiti)
 
-    svc.mem0 = MagicMock()
     svc.mem0.search = AsyncMock(return_value={'results': []})
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
@@ -60,7 +59,6 @@ def service(mock_config, write_journal):
     svc.durable_queue.enqueue_batch = AsyncMock(return_value=[1])
     svc.durable_queue.close = AsyncMock()
 
-    svc.set_write_journal(write_journal)
     return svc
 
 
@@ -238,20 +236,6 @@ async def test_record_queue_terminal_outcome_stamps_journal(service, write_journ
     assert 'boom' in row['terminal_error']
     # "Enqueue accepted" is still true and still recorded.
     assert row['success'] == 1
-
-
-@pytest.mark.asyncio
-async def test_record_queue_terminal_outcome_without_journal_is_noop(mock_config):
-    """The hook must resolve self._write_journal at CALL time, not capture it.
-
-    server/main.py calls memory_service.initialize() — where the
-    DurableWriteQueue is constructed — BEFORE set_write_journal(), so the
-    journal is None when the queue (and hence the hook) is wired.
-    """
-    svc = MemoryService(mock_config)
-    assert svc._write_journal is None
-    # Must not raise.
-    await svc._record_queue_terminal_outcome('W-none', 'completed', None)
 
 
 @pytest.mark.asyncio
@@ -477,24 +461,16 @@ def _mem0_hit(memory_id: str, memory: str, score: float) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_write_journal_is_a_public_read_only_accessor(mock_config, write_journal):
+async def test_write_journal_is_a_public_read_only_accessor(
+    mock_config, build_memory_service, write_journal,
+):
     """ContextAssembler must reach the journal without touching a private attribute."""
-    from _fm_helpers import install_identity_mocks
+    svc = build_memory_service(mock_config, write_journal=write_journal)
 
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
-    install_identity_mocks(svc.graphiti)
-
-    assert svc.write_journal is None, (
-        'An unwired service must report None so a caller can skip journalling '
-        f'rather than crash, got {svc.write_journal!r}. RED: accessor missing.'
-    )
-
-    svc.set_write_journal(write_journal)
     assert svc.write_journal is write_journal, (
-        'The public accessor must return the journal wired by set_write_journal — '
+        'The public accessor must return the journal the service was built with — '
         'reaching across a package boundary into _write_journal is what this '
-        f'property exists to avoid. got {svc.write_journal!r}. RED: accessor missing.'
+        f'property exists to avoid. got {svc.write_journal!r}.'
     )
 
 

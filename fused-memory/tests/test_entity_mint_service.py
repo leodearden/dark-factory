@@ -32,7 +32,6 @@ from _fm_helpers import extract_cypher, extract_params, install_identity_mocks
 from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER
 from fused_memory.services.memory_service import (
     _ENTITY_MINT_DEFAULT_LOCK_TIMEOUT_SECONDS,
-    MemoryService,
 )
 
 _PROJECT = 'dark_factory'
@@ -41,7 +40,13 @@ _EXACT_NAME_READ = 'MATCH (n:Entity {name: $name})'
 
 
 @pytest.fixture
-def service(mock_config):
+def known_projects():
+    """The project registry ``service`` is built with: empty by default."""
+    return {}
+
+
+@pytest.fixture
+def service(build_memory_service, mock_config, known_projects):
     """MemoryService with fully-mocked backends.
 
     Copies ``tests/test_referent_verification.py``'s fixture in shape.
@@ -49,8 +54,9 @@ def service(mock_config):
     ``self.graphiti._identity_lock_for(project_id)``, and a bare MagicMock hands
     back a child mock with no ``acquire``.
     """
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(
+        mock_config, graphiti=MagicMock(), known_projects=known_projects,
+    )
     svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
     svc.graphiti._mint_entity_node = AsyncMock(return_value='uuid-new')
     svc.graphiti.ensure_entity_node = AsyncMock(return_value='uuid-unreached')
@@ -147,14 +153,13 @@ class TestMintBranchRoundTrips:
 
     @pytest.mark.asyncio
     async def test_the_mint_branch_reads_the_name_exactly_once_under_the_lock(
-        self, mock_config, make_backend, make_graph_mock,
+        self, build_memory_service, mock_config, make_backend, make_graph_mock,
     ):
-        svc = MemoryService(mock_config)
         backend = make_backend(mock_config)
         graph = make_graph_mock([])
         backend._driver._get_graph = MagicMock(return_value=graph)
         backend.client.embedder.create = AsyncMock(return_value=[0.1])
-        svc.graphiti = backend
+        svc = build_memory_service(mock_config, graphiti=backend)
 
         result = await svc.ensure_entity_node(
             name=_NAME, project_id=_PROJECT, agent_id='curator-x',
@@ -318,15 +323,9 @@ class TestIdentityLock:
 class TestWriteJournal:
     """Every outcome is journalled — the evidence trail a storm alarm points at."""
 
-    @staticmethod
-    def _journal(service) -> AsyncMock:
-        journal = AsyncMock()
-        service.set_write_journal(journal)
-        return journal
-
     @pytest.mark.asyncio
     async def test_a_mint_is_journalled_as_minted(self, service):
-        journal = self._journal(service)
+        journal = service.write_journal
 
         await service.ensure_entity_node(
             name=_NAME, project_id=_PROJECT, agent_id='curator-x',
@@ -345,7 +344,7 @@ class TestWriteJournal:
         service.graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[_node('uuid-existing')],
         )
-        journal = self._journal(service)
+        journal = service.write_journal
 
         await service.ensure_entity_node(
             name=_NAME, project_id=_PROJECT, agent_id='curator-x',
@@ -361,7 +360,7 @@ class TestWriteJournal:
         service.graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[_node('uuid-a'), _node('uuid-b')],
         )
-        journal = self._journal(service)
+        journal = service.write_journal
 
         await service.ensure_entity_node(
             name=_NAME, project_id=_PROJECT, agent_id='curator-x',
@@ -375,7 +374,7 @@ class TestWriteJournal:
     @pytest.mark.asyncio
     async def test_a_lock_busy_refusal_is_journalled_as_refused(self, service):
         service.config.entity_mint.lock_timeout_seconds = 0.05
-        journal = self._journal(service)
+        journal = service.write_journal
         lock = service.graphiti._identity_lock_for(_PROJECT)
         await lock.acquire()
         try:
@@ -392,7 +391,7 @@ class TestWriteJournal:
     @pytest.mark.asyncio
     async def test_a_backend_failure_is_journalled_and_re_raised(self, service):
         service.graphiti._mint_entity_node = AsyncMock(side_effect=RuntimeError('boom'))
-        journal = self._journal(service)
+        journal = service.write_journal
 
         with pytest.raises(RuntimeError, match='boom'):
             await service.ensure_entity_node(
@@ -405,9 +404,8 @@ class TestWriteJournal:
 
     @pytest.mark.asyncio
     async def test_a_failing_journal_never_breaks_the_mint(self, service):
-        journal = AsyncMock()
-        journal.log_write_op = AsyncMock(side_effect=RuntimeError('journal down'))
-        service.set_write_journal(journal)
+        journal = service.write_journal
+        journal.log_write_op.side_effect = RuntimeError('journal down')
 
         result = await service.ensure_entity_node(
             name=_NAME, project_id=_PROJECT, agent_id='curator-x',
@@ -475,14 +473,17 @@ class TestEntityMintStormAlarm:
     """
 
     @pytest.fixture
+    def known_projects(self):
+        """The escalator resolves project_root from `_known_projects` and
+        escalates NOTHING when it cannot (never guessing at cwd), so the
+        registry has to be populated or every leg here would pass vacuously."""
+        return {_PROJECT: '/tmp/df-root'}
+
+    @pytest.fixture
     def stormy(self, service, monkeypatch):
         """Service + fake clock + stubbed emitter."""
         clock = _FakeClock()
         service._entity_mint_storm_time_provider = clock
-        # The escalator resolves project_root from `_known_projects` and
-        # escalates NOTHING when it cannot (never guessing at cwd), so the
-        # registry has to be populated or every leg here would pass vacuously.
-        service.set_known_projects({_PROJECT: '/tmp/df-root'})
         emitter = MagicMock(return_value='esc-entity-mint-storm-1')
         monkeypatch.setattr(
             'fused_memory.services.memory_service.emit_entity_mint_storm_escalation',
@@ -643,6 +644,7 @@ class TestEntityMintStormAlarm:
         assert service.graphiti._mint_entity_node.await_count == threshold
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('known_projects', [{}])
     async def test_an_unregistered_project_escalates_nothing_and_says_so(
         self, stormy, caplog,
     ):
@@ -655,11 +657,10 @@ class TestEntityMintStormAlarm:
         operator watches, and report success doing it, destroying the evidence
         that the alarm ever fired.
 
-        The ``stormy`` fixture always populates the registry, so this branch
-        would otherwise never be exercised.
+        This class's ``known_projects`` fixture always populates the registry,
+        so this branch would otherwise never be exercised.
         """
         service, _clock, emitter = stormy
-        service.set_known_projects({})
 
         with caplog.at_level(
             logging.WARNING, logger='fused_memory.services.memory_service',
@@ -787,6 +788,9 @@ class TestEntityMintStormAlarm:
         }
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('known_projects', [{
+        'proj_a': '/tmp/df-root-a', 'proj_b': '/tmp/df-root-b',
+    }])
     async def test_one_agent_minting_in_two_projects_files_a_per_project_count(
         self, stormy,
     ):
@@ -797,9 +801,6 @@ class TestEntityMintStormAlarm:
         """
         service, _clock, emitter = stormy
         service.config.entity_mint.storm_threshold = 3
-        service.set_known_projects({
-            'proj_a': '/tmp/df-root-a', 'proj_b': '/tmp/df-root-b',
-        })
 
         for project_id in ('proj_a', 'proj_a', 'proj_b', 'proj_b'):
             await self._mint(service, project_id=project_id)

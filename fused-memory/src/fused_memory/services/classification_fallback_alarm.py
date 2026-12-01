@@ -19,6 +19,7 @@ from shared.storm_counter import KeyedStormCounters
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.models.enums import LLM_CLASSIFIER_FAILURES, ClassificationFallback
+from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
 
 logger = logging.getLogger(__name__)
 
@@ -139,10 +140,8 @@ class ClassificationFallbackAlarm:
         if not project_root:
             logger.warning(
                 '%s: cannot resolve project_root for project_id=%r; NOT escalating '
-                '%d LLM-classifier fallback(s). Wire '
-                'MemoryService.set_known_projects(build_known_projects_map(...)) at '
-                'server startup to restore this alarm.',
-                LOG_EVENT, project_id, storm['count'],
+                '%d LLM-classifier fallback(s). %s to restore this alarm.',
+                LOG_EVENT, project_id, storm['count'], KNOWN_PROJECTS_REMEDY,
             )
             return None
         try:

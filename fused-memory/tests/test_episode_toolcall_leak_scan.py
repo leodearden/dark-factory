@@ -33,7 +33,6 @@ from fused_memory.backends.episode_toolcall_leak_scan import (
 from fused_memory.backends.graph_access import BudgetedGraph
 from fused_memory.backends.graphiti_client import IncompleteEnumerationError
 from fused_memory.backends.paged_read import INCOMPLETE_SHORT_READ, RESULTSET_SIZE
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.toolcall_xml_leak import PREFILTER_NEEDLES, find_toolcall_xml_leak
 
 GROUP = 'dark_factory'
@@ -290,12 +289,12 @@ class TestGraphitiBackendScan:
 class TestMemoryServiceScan:
     @pytest.mark.asyncio
     async def test_delegates_to_the_graphiti_backend_for_the_project(
-        self, mock_config, make_backend,
+        self, mock_config, make_backend, build_memory_service,
     ) -> None:
         double = EpisodeGraphDouble(rows=_leak_rows(), population=30)
-        service = MemoryService(mock_config)
-        service.graphiti = make_backend(
-            mock_config, graph_access=FakeGraphAccess({GROUP: double}),
+        service = build_memory_service(
+            mock_config,
+            graphiti=make_backend(mock_config, graph_access=FakeGraphAccess({GROUP: double})),
         )
 
         scan = await service.scan_episode_toolcall_leaks(project_id=GROUP)

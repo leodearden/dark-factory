@@ -80,9 +80,9 @@ SECOND_CHILD = '66666666-6666-4666-8666-666666666666'
 
 
 @pytest_asyncio.fixture
-async def harness(mock_config, tmp_path):
+async def harness(build_memory_service, mock_config, tmp_path):
     built = await build_harness(
-        mock_config, tmp_path, metadata_patch_prefixes=ALL_LINK_HEAL_PREFIXES,
+        build_memory_service, mock_config, tmp_path, metadata_patch_prefixes=ALL_LINK_HEAL_PREFIXES,
     )
     yield built
     await built.journal.close()

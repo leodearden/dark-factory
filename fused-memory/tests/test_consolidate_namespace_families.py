@@ -1205,7 +1205,9 @@ class TestMainWiring:
     this change exists to fix.
     """
 
-    def test_main_forwards_both_budget_knobs_from_the_parsed_args(self, monkeypatch, capsys):
+    def test_main_forwards_both_budget_knobs_from_the_parsed_args(
+        self, monkeypatch, capsys, mock_config,
+    ):
         from fused_memory.config import schema as _schema
         from fused_memory.services import memory_service as _ms
 
@@ -1228,7 +1230,7 @@ class TestMainWiring:
         memory.close = AsyncMock(return_value=None)
 
         monkeypatch.setattr(_mod, 'run', _fake_run)
-        monkeypatch.setattr(_schema, 'FusedMemoryConfig', MagicMock())
+        monkeypatch.setattr(_schema, 'FusedMemoryConfig', lambda: mock_config)
         monkeypatch.setattr(_ms, 'MemoryService', MagicMock(return_value=memory))
         monkeypatch.setattr(
             sys, 'argv',
