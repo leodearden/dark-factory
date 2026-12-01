@@ -191,6 +191,7 @@ from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
     _run_cold_shadow_verify,
 )
+from orchestrator.merge_lane.spec_lane_audit import spec_lane_leak_violations
 from orchestrator.merge_lane.speculation_controller import (
     LiveTip,
     PermitLedger,
@@ -7725,6 +7726,9 @@ class SpeculativeMergeWorker:
               item); this check instead walks the actual queue contents —
               independent of the ledger's own bookkeeping — and would catch
               exactly that class of bug even though (b) stays green.
+          (d) spec-lane leak: no ``_spec-`` pool lane stays ASSIGNED without a
+              live in-flight entry accounting for it (task 11485); the rule is
+              :func:`~orchestrator.merge_lane.spec_lane_audit.spec_lane_leak_violations`.
 
         Returns ``[]`` immediately when ``not self._running``: ``stop()``
         deliberately over-releases both semaphores by ``depth + 1`` as a
@@ -7813,6 +7817,17 @@ class SpeculativeMergeWorker:
         except Exception as exc:  # pragma: no cover — defensive
             violations.append(
                 f'speculation_accounting_violations: merge-ahead-cap handoff check raised: {exc}'
+            )
+
+        # ── (d) spec-lane leak ───────────────────────────────────────────────
+        try:
+            violations.extend(spec_lane_leak_violations(
+                self._git_ops.spec_warm_lane_pool,
+                [obj for obj in self._live_items.values() if isinstance(obj, InflightEntry)],
+            ))
+        except Exception as exc:
+            violations.append(
+                f'speculation_accounting_violations: spec-lane check raised: {exc}'
             )
 
         return violations
@@ -11936,11 +11951,19 @@ class SpeculativeMergeWorker:
 
         A next head the loop finalized during stop()'s awaits can be parked on
         its own gate re-verify by then (task 6155): that gate's worktree goes
-        first, and the entry's own merge worktree is cold-removed only when it
-        is a different path, so a warm lane is never released and then removed.
+        first.  Then the worktree the entry's verify still holds, as every
+        teardown gives it back (task 11485): a gated head's handle names its
+        gate's worktree, which is taken but not released twice.  The entry's
+        own merge worktree is cold-removed last, only when it is neither path,
+        so a warm lane is never released and then removed.
         """
-        gate_wt = await self._teardown_parked_gate(entry, VerifyCancelCause.SHUTDOWN)
-        if entry.merge_wt is not None and entry.merge_wt != gate_wt:
+        disposed = {await self._teardown_parked_gate(entry, VerifyCancelCause.SHUTDOWN)}
+        held = entry.verify_wt.take() if entry.verify_wt is not None else None
+        if held is not None and held.merge_wt not in disposed:
+            disposed.add(held.merge_wt)
+            with contextlib.suppress(BaseException):
+                await self._release_or_cleanup(held.merge_wt, spec_warm=held.spec_warm)
+        if entry.merge_wt is not None and entry.merge_wt not in disposed:
             with contextlib.suppress(BaseException):
                 await self._cleanup_owned_merge_worktree(entry.merge_wt)
 
@@ -13738,23 +13761,18 @@ class SpeculativeMergeWorker:
         head.chain_adopted = True
 
         if not head.verify_task.done():
-            # ── task 3186 (PRD δ), review fix #3: ADOPT THE LIVE WORKTREE ──
-            # `head.merge_wt` is the PRE-verify ephemeral, and on the LOCAL
-            # warm path `_acquire_warm_verify_worktree` already deregistered it
-            # from the liveness ledger and `git worktree remove`d it.  The
-            # cancel below leaves this entry with no `vr`, so `merge_wt` is the
-            # ONLY handle `_finalize_inflight` will have — publish the one the
-            # verify was really sitting in, together with its warmth, or the
-            # head lands from a corpse (see VerifyWorktreeHandle's docstring
-            # for the three concrete harms).
-            #
-            # Written BEFORE the teardown for the same reason `chain_adopted`
-            # is: in topology 2 or the pop race, the cancel resumes a
-            # `_finalize_inflight` parked at `await entry.verify_task`, and
-            # after that point this entry is no longer ours to mutate.
-            if head.verify_wt is not None and head.verify_wt.merge_wt is not None:
-                head.merge_wt = head.verify_wt.merge_wt
-                head.spec_warm = head.verify_wt.spec_warm
+            # ── tasks 3186 (PRD δ) and 11485: TAKE THE LIVE WORKTREE ──
+            # The cancel below leaves this entry with no `vr`, so `merge_wt`
+            # is the ONLY worktree `_finalize_inflight` will land from and
+            # release: publish the one the verify really holds, with its
+            # warmth (VerifyWorktreeHandle).  The take is the hand-off that
+            # stops the cancelled head's verify from releasing the lane it
+            # lands from.  Taken BEFORE the teardown, with no await between,
+            # for the same reason `chain_adopted` is set first.
+            held = head.verify_wt.take() if head.verify_wt is not None else None
+            if held is not None:
+                head.merge_wt = held.merge_wt
+                head.spec_warm = held.spec_warm
             logger.info(
                 'Task %s: deep tip passed — cancelling head task %s\'s '
                 'in-flight verify and landing it on the tip\'s authority '
@@ -15494,7 +15512,9 @@ class SpeculativeMergeWorker:
     async def _tear_down_inflight_entry(
         self, entry: InflightEntry, cause: VerifyCancelCause,
     ) -> InflightStatus | None:
-        """End *entry*'s verify (cancelled for *cause*), its lease and its chain reservation.
+        """End *entry*'s verify (cancelled for *cause*), its lease and its chain reservation,
+        and give back the worktree a finished verify handed on with a verdict
+        no finalize will now consume (task 11485).
 
         Returns the status the verify had already finished with, if any, so
         a caller can see a REQUEUED request that is back on the queue.  The
@@ -15517,9 +15537,16 @@ class SpeculativeMergeWorker:
             if entry.lease is not None and self._host_allocator is not None:
                 await self._cancel_and_release_tracked(entry.lease)
                 entry.lease = None
+            await self._release_verify_worktree(entry)
         finally:
             self._end_chain_reservation(entry.item.request.request_id, all_landed=False)
         return status
+
+    async def _release_verify_worktree(self, entry: InflightEntry) -> None:
+        """Release the worktree *entry*'s verify still holds, once (see VerifyWorktreeHandle)."""
+        held = entry.verify_wt.take() if entry.verify_wt is not None else None
+        if held is not None:
+            await self._release_or_cleanup(held.merge_wt, spec_warm=held.spec_warm)
 
     def _frontier_base_commits(self) -> tuple[set[str], set[str]]:
         """The frozen prefix's merge commits, chain tips and gate-rebased heads a
