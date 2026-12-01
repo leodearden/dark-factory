@@ -732,7 +732,9 @@ class TestApply:
 
         assert code == mod.EXIT_OK
         assert report is not None
-        assert report['marks'] == {'applied': 2, 'skipped_stale': 0, 'failed': 0, 'not_attempted': 0}
+        assert report['marks'] == {
+            'applied': 2, 'skipped_stale': 0, 'unconfirmed': 0, 'failed': 0, 'not_attempted': 0,
+        }
         agent_id = link_heal_agent_id(report['run_id'])
         writes = backfill.writes()
         assert sorted((w['project_id'], w['memory_id']) for w in writes) == sorted(JUDGE_PROVEN)
@@ -830,9 +832,11 @@ class TestApply:
 
         assert code == mod.EXIT_FAILED
         assert report is not None
-        assert report['marks'] == {'applied': 0, 'skipped_stale': 0, 'failed': 1, 'not_attempted': 1}
+        assert report['marks'] == {
+            'applied': 0, 'skipped_stale': 0, 'unconfirmed': 1, 'failed': 0, 'not_attempted': 1,
+        }
         rows = mark_rows(backfill)
-        assert rows[CHILDREN.judge_df] == ('failed', f'verify: {TRIAGE_CONTESTED_METADATA_KEY}')
+        assert rows[CHILDREN.judge_df] == ('unconfirmed', f'verify: {TRIAGE_CONTESTED_METADATA_KEY}')
         assert rows[CHILDREN.judge_reify] == ('not_attempted', None)
         assert written_children(backfill) == [CHILDREN.judge_df]
 
@@ -854,14 +858,16 @@ class TestApply:
 
         assert code == mod.EXIT_FAILED
         assert report is not None
-        assert report['marks'] == {'applied': 0, 'skipped_stale': 0, 'failed': 1, 'not_attempted': 1}
+        assert report['marks'] == {
+            'applied': 0, 'skipped_stale': 0, 'unconfirmed': 1, 'failed': 0, 'not_attempted': 1,
+        }
         assert written_children(backfill) == [CHILDREN.judge_df]
         states = mark_rows(backfill)
         assert states[CHILDREN.judge_reify] == ('not_attempted', None)
-        failed_state, failed_detail = states[CHILDREN.judge_df]
-        assert failed_state == 'failed'
-        assert failed_detail is not None
-        assert 'Mem0UpdateNotAuthorized' in failed_detail
+        refused_state, refused_detail = states[CHILDREN.judge_df]
+        assert refused_state == 'unconfirmed'
+        assert refused_detail is not None
+        assert 'Mem0UpdateNotAuthorized' in refused_detail
         for key in CHILDREN.seeded:
             if key != (DF, CHILDREN.marked_df):
                 assert marker_of(backfill, *key) is None, key
@@ -1076,6 +1082,136 @@ class TestInterruptedApply:
         assert report['marks']['skipped_stale'] == 1
         assert backfill.writes() == []
         assert marker_of(backfill, DF, CHILDREN.judge_df) is None
+
+
+def reads_fail_after_first_write(backfill: Backfill) -> ToolCaller:
+    """The recording caller, whose every read raises once a write has been sent."""
+    inner = backfill.harness.recording_tool_caller(backfill.calls)
+    wrote: list[str] = []
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        if tool == READ_TOOL and wrote:
+            raise ConnectionError('connection reset')
+        if tool == WRITE_TOOL:
+            wrote.append(arguments['memory_id'])
+        return await inner(tool, arguments)
+
+    return call
+
+
+def write_raises(backfill: Backfill, *, after_it_lands: bool) -> ToolCaller:
+    """The recording caller, whose every write raises, after or before the patch lands."""
+    inner = backfill.harness.recording_tool_caller(backfill.calls)
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        if tool != WRITE_TOOL:
+            return await inner(tool, arguments)
+        if after_it_lands:
+            await inner(tool, arguments)
+        raise ConnectionError('read timeout')
+
+    return call
+
+
+def second_read_of_fails(backfill: Backfill, child: str) -> ToolCaller:
+    """The recording caller, whose second read of *child* (the corroborating one) raises."""
+    inner = backfill.harness.recording_tool_caller(backfill.calls)
+    reads: list[str] = []
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        if tool == READ_TOOL and arguments['memory_id'] == child:
+            reads.append(child)
+            if len(reads) == 2:
+                raise ConnectionError('connection reset')
+        return await inner(tool, arguments)
+
+    return call
+
+
+async def failed_apply(backfill: Backfill, capsys, caller: ToolCaller) -> tuple[str, list[str]]:
+    """An --apply its first mark stopped; its run id, and the children it wrote."""
+    code, report = await backfill.run(capsys, '--apply', tool_caller=caller)
+    assert code == mod.EXIT_FAILED
+    assert report is not None
+    written = written_children(backfill)
+    backfill.calls.clear()
+    return report['run_id'], written
+
+
+@pytest.mark.asyncio
+class TestUnconfirmedWrite:
+    async def test_a_landed_write_whose_verify_read_fails_is_unconfirmed_and_undone(
+        self, backfill, capsys,
+    ):
+        apply_run, _written = await failed_apply(
+            backfill, capsys, reads_fail_after_first_write(backfill),
+        )
+
+        rows = mark_rows(backfill)
+        assert rows[CHILDREN.judge_df] == ('unconfirmed', 'verify read: ConnectionError')
+        assert rows[CHILDREN.judge_reify] == ('not_attempted', None)
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is True
+
+        code, report = await backfill.undo(capsys, apply_run)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert report['marks']['applied'] == 1
+        assert written_children(backfill) == [CHILDREN.judge_df]
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is None
+        assert mark_states(backfill, apply_run)[CHILDREN.judge_df] == 'undone'
+
+    async def test_a_write_that_raises_after_landing_is_unconfirmed_and_undone(
+        self, backfill, capsys,
+    ):
+        apply_run, _written = await failed_apply(
+            backfill, capsys, write_raises(backfill, after_it_lands=True),
+        )
+
+        state, detail = mark_rows(backfill)[CHILDREN.judge_df]
+        assert state == 'unconfirmed'
+        assert detail is not None
+        assert detail.startswith('ConnectionError')
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is True
+
+        code, report = await backfill.undo(capsys, apply_run)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is None
+        assert mark_states(backfill, apply_run)[CHILDREN.judge_df] == 'undone'
+
+    async def test_a_write_that_raises_before_landing_is_unconfirmed_and_undo_writes_nothing(
+        self, backfill, capsys,
+    ):
+        apply_run, _written = await failed_apply(
+            backfill, capsys, write_raises(backfill, after_it_lands=False),
+        )
+
+        assert mark_rows(backfill)[CHILDREN.judge_df][0] == 'unconfirmed'
+        assert marker_of(backfill, DF, CHILDREN.judge_df) is None
+
+        code, report = await backfill.undo(capsys, apply_run)
+
+        assert code == mod.EXIT_OK
+        assert report is not None
+        assert report['marks']['skipped_stale'] == 1
+        assert backfill.writes() == []
+
+    async def test_a_corroboration_read_failure_is_failed_and_never_sent(self, backfill, capsys):
+        apply_run, written = await failed_apply(
+            backfill, capsys, second_read_of_fails(backfill, CHILDREN.judge_df),
+        )
+
+        rows = mark_rows(backfill)
+        assert rows[CHILDREN.judge_df] == ('failed', 'ConnectionError')
+        assert rows[CHILDREN.judge_reify][0] == 'not_attempted'
+        assert written == []
+
+        code, report = await backfill.undo(capsys, apply_run)
+
+        assert (code, report) == (mod.EXIT_REFUSED, None)
+        assert backfill.writes() == []
 
 
 class TestRunLockSharedWithLinkHeal:
