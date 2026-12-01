@@ -17,10 +17,12 @@ import os
 import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from itertools import groupby
 from pathlib import Path
 from typing import Protocol
 
+from escalation.amendments import RepeatScope
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.elision import elide_at_word
@@ -38,6 +40,7 @@ FINGERPRINTS_KEY = 'ptodo_fingerprints'
 SPAWN_CONTEXT = 'ptodo_liveness_sweep'
 ESCALATION_SENTINEL = '__ptodo_liveness_sweep__'
 ESCALATION_ROLE = 'orchestrator-ptodo-liveness-sweep'
+FILING_ESCALATION_ROLE = 'orchestrator-ptodo-liveness-sweep-filing'
 AUDIT_TIMEOUT_SECS = 1800.0
 # The reify merge tier's cold-build guard: `timeout --kill-after=60 45m nice -n 5 cargo build --release -p reify-audit`.
 BUILD_TIMEOUT_SECS = 2700.0
@@ -49,6 +52,9 @@ _PTODO_PATTERN = 'PTodo'
 _TITLE_CAP = 100
 _SUMMARY_CAP = 200
 _STDERR_TAIL_LINES = 40
+# fused-memory elides a find_tasks_by_metadata row over 48,000 bytes
+# (fused-memory/src/fused_memory/server/tools.py::RESULT_BYTE_BUDGET), so a carrier's set stays well inside it.
+_CARRIER_FINGERPRINT_BYTES = 32_000
 _ASCII_WHITESPACE = frozenset(' \t\n\x0c\r')
 
 
@@ -79,12 +85,20 @@ def fingerprint(path: str, summary: str) -> str:
     return f'{path} :: {kind.strip()} :: {_fold_whitespace(after_kind)}'
 
 
+class Severity(StrEnum):
+    """reify crates/reify-audit/src/model.rs::Severity."""
+
+    LOW = 'Low'
+    MEDIUM = 'Medium'
+    HIGH = 'High'
+
+
 @dataclass(frozen=True)
 class PtodoFinding:
     """One task-DB-dependent PTodo finding; ``path`` is reify's ``task_id`` (a file, or a task id)."""
 
     path: str
-    severity: str
+    severity: Severity
     summary: str
     located_in_tree: bool
 
@@ -112,29 +126,44 @@ def _first_json_array(stderr: str) -> list | None:
     return None
 
 
-def _is_located_in_tree(entry: dict) -> bool:
+def _is_located_in_tree(path: str, evidence: list) -> bool:
     return any(
-        isinstance(evidence, dict) and evidence.get('File', {}).get('path') == entry['task_id']
-        for evidence in entry.get('evidence', ())
+        isinstance(item, dict) and isinstance(item.get('File'), dict) and item['File'].get('path') == path
+        for item in evidence
     )
 
 
-def _db_dependent(entries: list) -> tuple[PtodoFinding, ...]:
-    findings = (
-        PtodoFinding(
-            path=entry['task_id'],
-            severity=entry['severity'],
-            summary=entry['summary'],
-            located_in_tree=_is_located_in_tree(entry),
-        )
-        for entry in entries
-        if entry.get('pattern') == _PTODO_PATTERN
+def _read_entry(entry: object) -> tuple[str, PtodoFinding] | None:
+    """One findings-array entry as (pattern, finding), or None when it lacks reify's ``model.rs::Finding`` shape."""
+    if not isinstance(entry, dict):
+        return None
+    pattern, path, severity, summary = (entry.get(key) for key in ('pattern', 'task_id', 'severity', 'summary'))
+    evidence = entry.get('evidence', [])
+    if not (
+        isinstance(pattern, str) and isinstance(path, str) and isinstance(summary, str)
+        and isinstance(severity, str) and severity in Severity and isinstance(evidence, list)
+    ):
+        return None
+    return pattern, PtodoFinding(
+        path=path, severity=Severity(severity), summary=summary,
+        located_in_tree=_is_located_in_tree(path, evidence),
     )
-    return tuple(finding for finding in findings if finding.kind not in STRUCTURAL_KINDS)
+
+
+def _db_dependent(entries: list) -> tuple[PtodoFinding, ...] | None:
+    """The array's DB-dependent PTodo findings, or None when any entry is unreadable."""
+    read = [_read_entry(entry) for entry in entries]
+    readable = [pair for pair in read if pair is not None]
+    if len(readable) < len(read):
+        return None
+    return tuple(
+        finding for pattern, finding in readable
+        if pattern == _PTODO_PATTERN and finding.kind not in STRUCTURAL_KINDS
+    )
 
 
 def parse_audit_findings(stderr: str) -> tuple[PtodoFinding, ...] | None:
-    """The DB-dependent PTodo findings on reify-audit's stderr, or None when it carries no findings array."""
+    """The DB-dependent PTodo findings on reify-audit's stderr, or None when it carries no readable findings array."""
     entries = _first_json_array(stderr)
     return None if entries is None else _db_dependent(entries)
 
@@ -188,7 +217,15 @@ class AuditFailed:
     stderr: str
 
 
-AuditOutcome = Completed | TasksDbRefused | AuditFailed
+VacuousOutcome = TasksDbRefused | AuditFailed
+AuditOutcome = Completed | VacuousOutcome
+
+
+@dataclass(frozen=True)
+class FilingFailed:
+    """Why a completed run filed nothing for findings it could not prove carried."""
+
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -198,6 +235,7 @@ class PassReport:
     outcome: AuditOutcome
     new_findings: int | None = None
     filed_task_id: str | None = None
+    filing_failure: FilingFailed | None = None
 
     @property
     def exit_code(self) -> int | None:
@@ -205,11 +243,11 @@ class PassReport:
 
     @property
     def total_findings(self) -> int | None:
-        return self.outcome.total_findings if isinstance(self.outcome, Completed) else None
+        return None if isinstance(self.outcome, VacuousOutcome) else self.outcome.total_findings
 
     @property
     def db_dependent_findings(self) -> int | None:
-        return len(self.outcome.findings) if isinstance(self.outcome, Completed) else None
+        return None if isinstance(self.outcome, VacuousOutcome) else len(self.outcome.findings)
 
 
 async def _terminate_group(proc: asyncio.subprocess.Process) -> None:
@@ -282,7 +320,13 @@ def _classify(exited: _Exited, command: str, timeout_secs: float) -> AuditOutcom
         return AuditFailed(
             command=command, exit_code=exited.exit_code, reason=f'exit {exited.exit_code}', stderr=exited.stderr,
         )
-    return Completed(exit_code=exited.exit_code, total_findings=len(entries), findings=_db_dependent(entries))
+    findings = _db_dependent(entries)
+    if findings is None:
+        return AuditFailed(
+            command=command, exit_code=exited.exit_code,
+            reason=f'exit {exited.exit_code} with an unreadable findings array', stderr=exited.stderr,
+        )
+    return Completed(exit_code=exited.exit_code, total_findings=len(entries), findings=findings)
 
 
 async def _audit(project_root: Path, *, audit_timeout_secs: float, build_timeout_secs: float) -> AuditOutcome:
@@ -294,26 +338,33 @@ async def _audit(project_root: Path, *, audit_timeout_secs: float, build_timeout
     return _classify(exited, shlex.join(argv), audit_timeout_secs)
 
 
-async def _carried_fingerprints(task_client: HealingTaskStore) -> set[str] | None:
-    """Every fingerprint an open healing task carries, releasing any carrier a failed filing left deferred."""
+def _is_fingerprint_set(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(held, str) for held in value)
+
+
+async def _carried_fingerprints(task_client: HealingTaskStore) -> set[str] | FilingFailed:
+    """Every fingerprint an open healing task carries, releasing any carrier a failed filing left deferred.
+
+    One unreadable carrier fails the whole read: taking its set as empty would file its findings again.
+    """
     rows, error = await task_client.find_tasks_by_metadata(
         FINGERPRINTS_KEY, None, sorted(ACTIVE), include_value=True,
     )
     if error is not None:
-        logger.warning(
-            'ptodo-liveness-sweep: could not read the open healing tasks (%s); filing nothing this run', error,
-        )
-        return None
+        return FilingFailed(f'could not read the open healing tasks ({error})')
     deferred = [str(row['task_id']) for row in rows if row.get('status') == TaskStatus.DEFERRED]
     if deferred:
         await task_client.commit_planning(deferred)
-    return {
-        held
-        for row in rows
-        if isinstance(row.get('matched_value'), list)
-        for held in row['matched_value']
-        if isinstance(held, str)
-    }
+    unreadable = [
+        str(row.get('task_id')) for row in rows
+        if row.get('truncated_value') or not _is_fingerprint_set(row.get('matched_value'))
+    ]
+    if unreadable:
+        return FilingFailed(
+            f'could not read the {FINGERPRINTS_KEY} of open healing task {", ".join(unreadable)} '
+            '(elided, or not a list of strings)',
+        )
+    return {held for row in rows for held in row['matched_value']}
 
 
 _RUBRIC = """\
@@ -336,70 +387,100 @@ def _heading(finding: PtodoFinding) -> str:
     return f'### `{finding.path}`' if finding.located_in_tree else f'### task #{finding.path} (metadata.files)'
 
 
-def _healing_task_arguments(findings: Sequence[PtodoFinding], project_root: Path) -> dict:
-    ordered = sorted(findings, key=lambda finding: (not finding.located_in_tree, finding.path))
-    locations = list(dict.fromkeys(_heading(finding).removeprefix('### ') for finding in ordered))
+def _carrier_batch(ordered: Sequence[PtodoFinding]) -> list[PtodoFinding]:
+    """The longest prefix of *ordered* whose fingerprints one carrier's lookup row can return, never less than one."""
+    batch: list[PtodoFinding] = []
+    size = len('[]')
+    for finding in ordered:
+        size += len(json.dumps(finding.fingerprint).encode('utf-8')) + (len(', ') if batch else 0)
+        if batch and size > _CARRIER_FINGERPRINT_BYTES:
+            break
+        batch.append(finding)
+    return batch
+
+
+def _plural(count: int, noun: str) -> str:
+    return f'{count} {noun}{"s" if count != 1 else ""}'
+
+
+def _healing_task_arguments(new: Sequence[PtodoFinding], project_root: Path) -> dict:
+    batch = _carrier_batch(sorted(new, key=lambda finding: (not finding.located_in_tree, finding.path)))
+    locations = list(dict.fromkeys(_heading(finding).removeprefix('### ') for finding in batch))
     sections = [
         '\n'.join([heading, *(f'- [{finding.severity}] {finding.summary}' for finding in group)])
-        for heading, group in groupby(ordered, key=_heading)
+        for heading, group in groupby(batch, key=_heading)
     ]
-    count = len(ordered)
+    count = len(batch)
+    remainder = (
+        f' This task carries {count} of them; the next pass files the rest.' if count < len(new) else ''
+    )
     description = '\n\n'.join([
         f'The PTODO liveness sweep (`reify-audit --pattern PTODO --require-tasks-db` on the main checkout) '
-        f'found {count} task-DB-dependent finding{"s" if count != 1 else ""} that no open healing task carries.',
+        f'found {_plural(len(new), "task-DB-dependent finding")} that no open healing task carries.{remainder}',
         _RUBRIC,
         '## Findings',
         *sections,
     ])
     return {
         'title': elide_at_word(
-            f'Heal {count} PTODO liveness finding{"s" if count != 1 else ""}: {", ".join(locations)}', _TITLE_CAP,
+            f'Heal {_plural(count, "PTODO liveness finding")}: {", ".join(locations)}', _TITLE_CAP,
         ),
         'description': description,
-        'priority': 'medium' if any(finding.severity == 'High' for finding in ordered) else 'low',
+        'priority': 'medium' if any(finding.severity == Severity.HIGH for finding in batch) else 'low',
         'project_root': str(project_root),
         'metadata': {
             'spawn_context': SPAWN_CONTEXT,
-            FINGERPRINTS_KEY: sorted({finding.fingerprint for finding in ordered}),
-            'files': sorted({finding.path for finding in ordered if finding.located_in_tree}),
+            FINGERPRINTS_KEY: sorted({finding.fingerprint for finding in batch}),
+            'files': sorted({finding.path for finding in batch if finding.located_in_tree}),
         },
     }
 
 
-async def _file(task_client: HealingTaskStore, arguments: dict) -> str | None:
+async def _file(task_client: HealingTaskStore, arguments: dict) -> str | FilingFailed:
     """File *arguments* in planning mode and release it; the curator never sees it, so its fingerprints survive."""
     outcome = await task_client.submit_task({**arguments, 'planning_mode': True})
     match outcome:
         case SubmittedTask(task_id=task_id, combined=False):
             await task_client.commit_planning([task_id])
             return task_id
-    logger.warning('ptodo-liveness-sweep: filing the healing task did not yield a new task: %r', outcome)
-    return None
+    return FilingFailed(f'filing the healing task yielded no new task ({outcome!r})')
 
 
 async def _heal(project_root: Path, completed: Completed, task_client: HealingTaskStore) -> PassReport:
     report = PassReport(outcome=completed)
     carried = await _carried_fingerprints(task_client)
-    if carried is None:
-        return report
+    if isinstance(carried, FilingFailed):
+        return replace(report, filing_failure=carried)
     new = [finding for finding in completed.findings if finding.fingerprint not in carried]
     if not new:
         return replace(report, new_findings=0)
     filed = await _file(task_client, _healing_task_arguments(new, project_root))
+    if isinstance(filed, FilingFailed):
+        return replace(report, new_findings=len(new), filing_failure=filed)
     return replace(report, new_findings=len(new), filed_task_id=filed)
 
 
-def _first_stderr_line(failure: TasksDbRefused | AuditFailed) -> str:
+@dataclass(frozen=True)
+class _Alarm:
+    """The one pending escalation *role* holds on the sweep's sentinel while a failure persists."""
+
+    role: str
+    summary: str
+    detail: str
+    suggested_action: str
+
+
+def _first_stderr_line(failure: VacuousOutcome) -> str:
     return next((line.strip() for line in failure.stderr.splitlines() if line.strip()), '')
 
 
-def _failure_summary(failure: TasksDbRefused | AuditFailed) -> str:
+def _failure_summary(failure: VacuousOutcome) -> str:
     first_line = _first_stderr_line(failure)
     summary = f'PTODO liveness sweep ran vacuous: reify-audit {failure.reason}'
-    return elide_at_word(f'{summary}: {first_line}' if first_line else summary, _SUMMARY_CAP)
+    return f'{summary}: {first_line}' if first_line else summary
 
 
-def _failure_detail(failure: TasksDbRefused | AuditFailed, project_root: Path) -> str:
+def _failure_detail(failure: VacuousOutcome, project_root: Path) -> str:
     tail = '\n'.join(failure.stderr.splitlines()[-_STDERR_TAIL_LINES:]) or '(empty)'
     return (
         f'Command: {failure.command}\n'
@@ -410,65 +491,85 @@ def _failure_detail(failure: TasksDbRefused | AuditFailed, project_root: Path) -
     )
 
 
-_SUGGESTED_ACTION = (
+_VACUOUS_ACTION = (
     "See OPERATIONS.md 'The PTODO liveness sweep (reify)'. Exit 255: the quoted stderr names the task DB path "
-    'reify-audit could not use. Exit 125: read the quoted stderr (a known cause is reify task 10211, '
-    'fused-memory refusing get_tasks with_subtasks). A build failure: fix the reify-audit release build on main. '
-    'The next completed run resolves this record by itself.'
+    'reify-audit could not use. Any other exit, or an unreadable findings array: read the quoted stderr. '
+    'A build failure: fix the reify-audit release build on main. The next completed run resolves this record by itself.'
+)
+
+_FILING_ACTION = (
+    "See OPERATIONS.md 'The PTODO liveness sweep (reify)'. The outcome names the task-store read or the "
+    'submit_task refusal that stopped the filing. The next completed run that files what is new, or finds '
+    'nothing new, resolves this record by itself.'
 )
 
 
-def _surface_failure(
-    queue: EscalationQueue | None,
-    failure: TasksDbRefused | AuditFailed,
-    project_root: Path,
-    filing_claimant_run_id: str | None,
-) -> None:
-    """Open, or amend while it persists, the ONE escalation saying the sweep ran vacuous."""
+def _vacuous_alarm(failure: VacuousOutcome, project_root: Path) -> _Alarm:
+    return _Alarm(
+        role=ESCALATION_ROLE,
+        summary=_failure_summary(failure),
+        detail=_failure_detail(failure, project_root),
+        suggested_action=_VACUOUS_ACTION,
+    )
+
+
+def _filing_alarm(report: PassReport, failure: FilingFailed, project_root: Path) -> _Alarm:
+    return _Alarm(
+        role=FILING_ESCALATION_ROLE,
+        summary=f'PTODO liveness sweep filed no healing task: {failure.reason}',
+        detail=(
+            f'Project root: {project_root}\n'
+            f'Outcome: {failure.reason}\n'
+            f'reify-audit completed (exit {report.exit_code}) with {_count(report.db_dependent_findings)} '
+            f'task-DB-dependent findings, {_count(report.new_findings)} of them carried by no open healing task. '
+            'None was filed, so they stay unhealed until a pass files them.'
+        ),
+        suggested_action=_FILING_ACTION,
+    )
+
+
+def _raise_alarm(queue: EscalationQueue | None, alarm: _Alarm, filing_claimant_run_id: str | None) -> None:
+    """Open *alarm*'s escalation, or amend it while it is still pending."""
     if queue is None:
-        logger.warning(
-            'ptodo-liveness-sweep: ran vacuous, reify-audit %s: %s (no escalation queue is wired)',
-            failure.reason, _first_stderr_line(failure),
-        )
+        logger.warning('ptodo-liveness-sweep: %s (no escalation queue is wired)', alarm.summary)
         return
-    summary = _failure_summary(failure)
-    detail = _failure_detail(failure, project_root)
-    pending = queue.get_by_task(ESCALATION_SENTINEL, status='pending', agent_role=ESCALATION_ROLE)
+    summary = elide_at_word(alarm.summary, _SUMMARY_CAP)
+    pending = queue.get_by_task(ESCALATION_SENTINEL, status='pending', agent_role=alarm.role)
     if pending:
-        queue.amend(pending[0].id, summary=summary, detail=detail, agent_role=ESCALATION_ROLE)
+        queue.amend(
+            pending[0].id, summary=summary, detail=alarm.detail, agent_role=alarm.role,
+            repeat_scope=RepeatScope.ROLE_LATEST,
+        )
         return
     queue.submit(Escalation(
         id=queue.make_id(ESCALATION_SENTINEL),
         task_id=ESCALATION_SENTINEL,
-        agent_role=ESCALATION_ROLE,
+        agent_role=alarm.role,
         severity='blocking',
         category='infra_issue',
         summary=summary,
-        detail=detail,
-        suggested_action=_SUGGESTED_ACTION,
+        detail=alarm.detail,
+        suggested_action=alarm.suggested_action,
         level=1,
         filing_claimant_run_id=filing_claimant_run_id,
     ))
 
 
-def _resolve_pending(queue: EscalationQueue | None) -> None:
+def _clear_alarm(queue: EscalationQueue | None, role: str, resolution: str) -> None:
     if queue is None:
         return
-    for escalation in queue.get_by_task(ESCALATION_SENTINEL, status='pending', agent_role=ESCALATION_ROLE):
-        queue.resolve(
-            escalation.id,
-            'auto-resolved: reify-audit completed a PTODO task-DB run',
-            resolved_by=ESCALATION_ROLE,
-            resolution_class='benign',
-        )
+    for escalation in queue.get_by_task(ESCALATION_SENTINEL, status='pending', agent_role=role):
+        queue.resolve(escalation.id, resolution, resolved_by=role, resolution_class='benign')
 
 
 def _disposition(report: PassReport) -> str:
-    if isinstance(report.outcome, TasksDbRefused | AuditFailed):
+    if isinstance(report.outcome, VacuousOutcome):
         return f'vacuous ({report.outcome.reason}), nothing filed'
+    if report.filing_failure is not None:
+        return f'{report.filing_failure.reason}, nothing filed'
     if report.filed_task_id is not None:
         return f'filed task {report.filed_task_id}'
-    return 'nothing new' if report.new_findings == 0 else 'nothing filed'
+    return 'nothing new'
 
 
 def _count(value: int | None) -> int | str:
@@ -494,17 +595,26 @@ async def run_ptodo_liveness_pass(
 ) -> PassReport:
     """One sweep: run the task-DB PTODO lanes on *project_root* and file one healing task for what is new.
 
-    A run that proves nothing files no task and holds the one infra escalation open instead.
+    A run that proves nothing files no task and holds the vacuous-run escalation open instead; a completed run
+    whose new findings could not be filed holds the filing escalation open.
     """
     outcome = await _audit(
         project_root, audit_timeout_secs=audit_timeout_secs, build_timeout_secs=build_timeout_secs,
     )
-    match outcome:
-        case Completed():
-            report = await _heal(project_root, outcome, task_client)
-            _resolve_pending(escalation_queue)
-        case TasksDbRefused() | AuditFailed():
-            report = PassReport(outcome=outcome)
-            _surface_failure(escalation_queue, outcome, project_root, filing_claimant_run_id)
+    if isinstance(outcome, VacuousOutcome):
+        report = PassReport(outcome=outcome)
+        _raise_alarm(escalation_queue, _vacuous_alarm(outcome, project_root), filing_claimant_run_id)
+    else:
+        report = await _heal(project_root, outcome, task_client)
+        _clear_alarm(escalation_queue, ESCALATION_ROLE, 'auto-resolved: reify-audit completed a PTODO task-DB run')
+        if report.filing_failure is None:
+            _clear_alarm(
+                escalation_queue, FILING_ESCALATION_ROLE,
+                'auto-resolved: a completed PTODO liveness pass filed what was new',
+            )
+        else:
+            _raise_alarm(
+                escalation_queue, _filing_alarm(report, report.filing_failure, project_root), filing_claimant_run_id,
+            )
     _log_pass(report)
     return report

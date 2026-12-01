@@ -2,8 +2,10 @@
 
 The sweep runs reify-audit's task-DB-dependent PTODO lanes against a project's
 main checkout and files one deduplicated healing task per run.  These tests
-drive its pure seam (the fingerprint rule and the findings parser) and pin the
-Python fingerprint rule against reify's own canonical emitter,
+drive its public pass, ``run_ptodo_liveness_pass``, end to end against a fake
+reify-audit and an in-memory task store (filing, dedup, escalation,
+provisioning and the pass log line), plus the fingerprint rule and findings
+parser it is built on, pinned against reify's canonical emitter
 ``ptodo-baseline-gen``.
 """
 
@@ -23,15 +25,17 @@ from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 from escalation.queue import EscalationQueue
 from shared.proc_group import scan_process_groups_under_path
 from shared.task_metadata import parse_metadata
-from shared.task_submit import SubmittedTask
+from shared.task_submit import SubmitFailed, SubmittedTask
 from shared.testing_own_time import run_on_own_time
 
 from orchestrator.ptodo_liveness_sweep import (
     ESCALATION_ROLE,
     ESCALATION_SENTINEL,
+    FILING_ESCALATION_ROLE,
     FINGERPRINTS_KEY,
     SPAWN_CONTEXT,
     PtodoFinding,
+    Severity,
     fingerprint,
     parse_audit_findings,
     run_ptodo_liveness_pass,
@@ -99,13 +103,13 @@ class TestParseAuditFindings:
         assert parsed == (
             PtodoFinding(
                 path='src/a.rs',
-                severity='High',
+                severity=Severity.HIGH,
                 summary='orphaned: line 1: #4242 status=done: // TODO(#4242): heal me',
                 located_in_tree=True,
             ),
             PtodoFinding(
                 path='src/a.rs',
-                severity='Medium',
+                severity=Severity.MEDIUM,
                 summary='unknown-id: line 3: #9999: // FIXME(#9999): x',
                 located_in_tree=True,
             ),
@@ -149,6 +153,34 @@ class TestParseAuditFindings:
 
     def test_empty_array(self):
         assert parse_audit_findings('[]\n') == ()
+
+    def test_evidence_without_a_file_path_is_not_located_in_tree(self):
+        stderr = _stderr_with([_finding_json('src/a.rs', 'orphaned: line 1: #1 status=done: x', evidence=[
+            {'File': None}, 'Unit', {'Commit': {'sha': 'abc'}},
+        ])])
+        parsed = parse_audit_findings(stderr)
+        assert parsed is not None
+        assert [f.located_in_tree for f in parsed] == [False]
+
+    @pytest.mark.parametrize(
+        'entry',
+        [
+            'not an object',
+            {'pattern': 'PTodo', 'severity': 'High', 'summary': 'orphaned: x', 'evidence': []},
+            {**_finding_json('src/a.rs', 'orphaned: x'), 'task_id': 7},
+            {**_finding_json('src/a.rs', 'orphaned: x'), 'summary': None},
+            _finding_json('src/a.rs', 'orphaned: x', severity='Critical'),
+            {**_finding_json('src/a.rs', 'orphaned: x'), 'evidence': {'File': {'path': 'src/a.rs'}}},
+            {**_finding_json('77', 'x'), 'pattern': None},
+        ],
+        ids=[
+            'non-object', 'missing-task-id', 'int-task-id', 'null-summary', 'unknown-severity', 'evidence-not-a-list',
+            'null-pattern',
+        ],
+    )
+    def test_an_entry_without_the_finding_shape_makes_the_array_unreadable(self, entry):
+        stderr = _stderr_with([_finding_json('src/b.rs', 'orphaned: line 1: #1 status=done: x'), entry])
+        assert parse_audit_findings(stderr) is None
 
     def test_setup_error_without_an_array_is_none(self):
         stderr = (
@@ -238,14 +270,26 @@ class TestFingerprintMatchesReifyBaselineGen:
         assert {f.fingerprint for f in parsed} == set(baseline.stdout.splitlines())
 
 
+#: fused-memory/src/fused_memory/server/tools.py::RESULT_BYTE_BUDGET: a lookup row over it comes back elided.
+_LOOKUP_ROW_BYTE_BUDGET = 48_000
+
+
+def _json_bytes(value: object) -> int:
+    return len(json.dumps(value).encode('utf-8'))
+
+
 class FakeTaskStore:
-    """An in-memory HealingTaskStore: the SchedulerChronicFlakeTaskClient surface the sweep is handed."""
+    """An in-memory HealingTaskStore: the SchedulerChronicFlakeTaskClient surface the sweep is handed.
+
+    Like fused-memory's find_tasks_by_metadata, it elides a matched_value too big for one lookup row.
+    """
 
     def __init__(self) -> None:
         self.tasks: dict[str, dict] = {}
         self.calls: list[tuple] = []
         self.submitted: list[dict] = []
         self.lookup_error: Exception | None = None
+        self.submit_refusal: str | None = None
         self._next_id = 9000
 
     def seed(self, status: str, fingerprints: list[str]) -> str:
@@ -257,9 +301,11 @@ class FakeTaskStore:
     def set_status(self, task_id: str, status: str) -> None:
         self.tasks[task_id]['status'] = status
 
-    async def submit_task(self, arguments: dict) -> SubmittedTask:
+    async def submit_task(self, arguments: dict) -> SubmittedTask | SubmitFailed:
         self.submitted.append(arguments)
         self.calls.append(('submit_task', arguments.get('planning_mode')))
+        if self.submit_refusal is not None:
+            return SubmitFailed(reason=self.submit_refusal)
         status = 'deferred' if arguments.get('planning_mode') else 'pending'
         task_id = self.seed(status, [])
         self.tasks[task_id]['metadata'] = dict(arguments.get('metadata', {}))
@@ -278,7 +324,9 @@ class FakeTaskStore:
             if value is not None and value != held and not (isinstance(held, list) and value in held):
                 continue
             row = {'task_id': int(task_id), 'status': task['status']}
-            if include_value:
+            if include_value and _json_bytes(held) > _LOOKUP_ROW_BYTE_BUDGET:
+                row.update(matched_value={'_elided': True, 'bytes': _json_bytes(held)}, truncated_value=True)
+            elif include_value:
                 row['matched_value'] = held
             rows.append(row)
         return rows, None
@@ -362,8 +410,8 @@ class SweepRig:
     def cargo_calls(self) -> list[list[str]]:
         return _read_calls(self.canned / 'cargo-calls.tsv')
 
-    def pending_escalations(self) -> list:
-        return self.queue.get_by_task(ESCALATION_SENTINEL, status='pending')
+    def pending_escalations(self, role: str = ESCALATION_ROLE) -> list:
+        return self.queue.get_by_task(ESCALATION_SENTINEL, status='pending', agent_role=role)
 
     async def run_pass(self, **kwargs):
         return await run_ptodo_liveness_pass(
@@ -437,11 +485,12 @@ class TestCompletedRunFilesOneHealingTask:
         for entry in (ORPHANED_A, G_ALLOW_B, DELETED_PATH_123):
             assert entry['summary'] in description
         assert UNTRACKED_A['summary'] not in description
-        for rubric_phrase in (
-            'Delete', 'history', 'LIVE', 'small-id', 'grammar', 'metadata.files', 'baseline',
-            'reify-audit-ptodo-detector.md', '§19',
-        ):
-            assert rubric_phrase in description, rubric_phrase
+        assert '## How to heal each finding' in description.splitlines()
+        rubric = description.partition('## How to heal each finding')[2].partition('## Findings')[0]
+        rubric_bullets = [line for line in rubric.splitlines() if line.startswith('- ')]
+        for kind in ('orphaned', 'g-allow-orphaned', 'task-cites-deleted-path'):
+            assert any(f'`{kind}`' in bullet for bullet in rubric_bullets), kind
+        assert 'docs/prds/reify-audit-ptodo-detector.md §19' in rubric
 
         assert report.exit_code == 2
         assert report.total_findings == 4
@@ -500,6 +549,65 @@ class TestCompletedRunFilesOneHealingTask:
 
         assert rig.store.submitted == []
         assert report.filed_task_id is None
+        [escalation] = rig.pending_escalations(FILING_ESCALATION_ROLE)
+        assert 'fused-memory unreachable' in escalation.summary
+
+    async def test_a_carrier_too_big_for_one_lookup_row_files_nothing(self, rig: SweepRig):
+        oversized = [f'src/z.rs :: orphaned :: #{n} status=done: {"x" * 1000}' for n in range(60)]
+        assert _json_bytes(oversized) > _LOOKUP_ROW_BYTE_BUDGET
+        carrier = rig.store.seed('pending', [*oversized, _fingerprint_of(ORPHANED_A)])
+        rig.set_audit(_stderr_with([ORPHANED_A]), 1)
+
+        report = await rig.run_pass()
+
+        assert rig.store.submitted == []
+        assert report.filed_task_id is None
+        [escalation] = rig.pending_escalations(FILING_ESCALATION_ROLE)
+        assert carrier in escalation.summary
+
+    async def test_many_new_findings_are_filed_across_passes_in_carriers_one_row_can_return(self, rig: SweepRig):
+        findings = [
+            _finding_json(f'src/m{n:02}.rs', f'orphaned: line 1: #{n} status=done: // TODO(#{n}): {"y" * 1000}')
+            for n in range(60)
+        ]
+        rig.set_audit(_stderr_with(findings), 60)
+
+        first = await rig.run_pass()
+        second = await rig.run_pass()
+        third = await rig.run_pass()
+
+        carried = [arguments['metadata'][FINGERPRINTS_KEY] for arguments in rig.store.submitted]
+        assert len(carried) == 2
+        assert all(_json_bytes(fingerprints) < _LOOKUP_ROW_BYTE_BUDGET for fingerprints in carried)
+        assert sorted(carried[0] + carried[1]) == sorted(_fingerprint_of(entry) for entry in findings)
+        assert first.new_findings == 60
+        assert second.new_findings == 60 - len(carried[0])
+        assert third.new_findings == 0
+        assert rig.pending_escalations(FILING_ESCALATION_ROLE) == []
+
+    async def test_a_refused_filing_holds_one_escalation_until_a_pass_files(self, rig: SweepRig):
+        rig.store.submit_refusal = 'path outside project scope'
+        rig.set_audit(_stderr_with([ORPHANED_A]), 1)
+        refused = await rig.run_pass()
+        await rig.run_pass()
+
+        [escalation] = rig.pending_escalations(FILING_ESCALATION_ROLE)
+        assert escalation.category == 'infra_issue'
+        assert escalation.level == 1
+        assert FILING_ESCALATION_ROLE.startswith('orchestrator-')
+        assert 'path outside project scope' in escalation.summary
+        assert refused.filed_task_id is None
+        assert refused.new_findings == 1
+        assert rig.pending_escalations(ESCALATION_ROLE) == []
+
+        rig.store.submit_refusal = None
+        filed = await rig.run_pass()
+
+        assert filed.filed_task_id is not None
+        assert rig.pending_escalations(FILING_ESCALATION_ROLE) == []
+        resolved = rig.queue.get(escalation.id)
+        assert resolved is not None
+        assert resolved.status == 'resolved'
 
     async def test_a_half_filed_deferred_carrier_is_released(self, rig: SweepRig):
         carrier = rig.store.seed('deferred', [_fingerprint_of(ORPHANED_A)])
@@ -575,6 +683,31 @@ class TestFailedRunsSurfaceOneEscalation:
         assert '255' in escalation.summary
         assert 'exit 125' in escalation.amendments[-1]['summary']
 
+    async def test_restating_the_same_failure_after_another_role_amends_adds_nothing(self, rig: SweepRig):
+        rig.set_audit(TASKS_DB_REFUSED_STDERR, 255)
+        await rig.run_pass()
+        rig.set_audit(SETUP_ERROR_STDERR, 125)
+        await rig.run_pass()
+        [escalation] = rig.pending_escalations()
+        rig.queue.amend(escalation.id, summary='steward: waiting on reify 10211', agent_role='steward')
+
+        await rig.run_pass()
+
+        [escalation] = rig.pending_escalations()
+        assert [amendment['agent_role'] for amendment in escalation.amendments] == [ESCALATION_ROLE, 'steward']
+
+    async def test_a_malformed_findings_array_opens_one_infra_escalation(self, rig: SweepRig):
+        rig.set_audit(_stderr_with([ORPHANED_A, {**UNKNOWN_ID_C, 'task_id': None}]), 2)
+
+        report = await rig.run_pass()
+
+        [escalation] = rig.pending_escalations()
+        assert escalation.category == 'infra_issue'
+        assert 'unreadable findings array' in escalation.summary
+        assert rig.store.submitted == []
+        assert report.exit_code == 2
+        assert report.total_findings is None
+
     async def test_the_next_completed_run_resolves_the_pending_record(self, rig: SweepRig):
         rig.set_audit(TASKS_DB_REFUSED_STDERR, 255)
         await rig.run_pass()
@@ -648,7 +781,7 @@ class TestBinaryProvisioning:
 
     @pytest.mark.timing(reason='the audit timeout is the behaviour under test')
     async def test_an_overrunning_audit_is_killed_and_escalated(self, rig: SweepRig):
-        _write_executable(rig.binary, '#!/bin/sh\nexec sleep 30\n')
+        _write_executable(rig.binary, '#!/bin/sh\nsleep 30 &\nsleep 30\n')
 
         await rig.run_pass(audit_timeout_secs=0.5)
 
@@ -705,6 +838,20 @@ class TestPassLogLine:
         assert 'nothing new' not in line
         assert report.exit_code is None
         assert report.total_findings is None
+
+    async def test_a_refused_filing_logs_why_nothing_was_filed(
+        self, rig: SweepRig, caplog: pytest.LogCaptureFixture,
+    ):
+        rig.store.submit_refusal = 'metadata rejected'
+        rig.set_audit(_stderr_with([ORPHANED_A]), 1)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.ptodo_liveness_sweep'):
+            await rig.run_pass()
+
+        line = _pass_line(caplog)
+        assert 'new=1' in line
+        assert 'metadata rejected' in line
+        assert line.endswith('nothing filed')
 
     async def test_a_completed_run_logs_its_counts(self, rig: SweepRig, caplog: pytest.LogCaptureFixture):
         rig.set_audit(_stderr_with([UNTRACKED_A]), 0)
