@@ -20,15 +20,25 @@ from _amendment_delivery_scene import (
     PLAN_FILE,
     UNRELATED_FILE,
     AmendmentScene,
+    Step,
     add_step,
     commit,
     confirm,
     create_plan,
     mark,
+    record_drop,
+    replay,
+    wipe_to,
 )
 from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.event_store import EventType
+from orchestrator.plan_descope import (
+    DESCOPED_STEPS_KEY,
+    RESCOPED_AT_KEY,
+    RESCOPED_BY_KEY,
+    RESCOPED_NOTE_KEY,
+)
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
@@ -156,3 +166,106 @@ async def test_row_4_a_missing_fingerprint_is_a_fault_counted_per_dispatch(tmp_p
         assert len(redispatch.prompts) == 1
         assert scene.events(EventType.phase_skipped, reason=_SKIP) == []
         assert scene.count(EventType.plan_text_drift, drift='unstamped') == dispatches
+
+
+def _step(plan: dict, step_id: str) -> dict:
+    return next(step for step in plan['steps'] if step['id'] == step_id)
+
+
+def _descoped(plan: dict) -> list[tuple[str, str, str, str]]:
+    return [
+        (entry['step_id'], entry['commit'], entry['disposition'], entry['authority'])
+        for entry in plan[DESCOPED_STEPS_KEY]
+    ]
+
+
+async def test_row_7_a_silent_done_step_wipe_is_refused_naming_the_drop(tmp_path: Path) -> None:
+    scene = AmendmentScene(tmp_path)
+    done = scene.commit({PLAN_FILE: 'def test_greet(): ...\n'}, 'step-1: the greeting test')
+    await scene.seed_plan(_ORIGINAL, [Step('step-1', 'test', done), Step('step-2', 'impl')])
+    silent_wipe = [wipe_to('step-1', 'step-2'), confirm()]
+
+    revalidation = await scene.dispatch(_AMENDED, architect=silent_wipe, remedy=silent_wipe)
+
+    assert revalidation.outcome is WorkflowOutcome.BLOCKED
+    assert len(revalidation.prompts) == 2
+    [refusal] = scene.events(EventType.done_step_integrity_refused)
+    assert refusal['undisposed_drops'] == [{'step_id': 'step-1', 'commit': done}]
+    restored = _step(scene.plan(), 'step-1')
+    assert (restored['status'], restored['commit']) == ('done', done)
+    assert scene.no_plan_failures() == 1
+
+
+async def test_row_8_the_2971_recorded_descope_is_accepted(tmp_path: Path) -> None:
+    incident = replay('2971')
+    dropped, _pending = incident['before_plan']['steps']
+    [kept] = incident['after_plan']['steps']
+    after_files = incident['after_plan']['files']
+    record = incident['descope']
+    scene = AmendmentScene(tmp_path)
+    x = scene.commit(
+        {path: 'def test_narrowing(): ...\n' for path in dropped['commit_files']},
+        dropped['commit_subject'],
+    )
+    await scene.seed_plan(
+        _ORIGINAL, [Step('step-1', dropped['type'], x), Step('step-2', _pending['type'])],
+    )
+    keeper = scene.commit({path: 'NARROWED = True\n' for path in after_files}, 'the re-applied keeper')
+
+    revalidation = await scene.dispatch(_AMENDED, architect=[
+        wipe_to(kept['id'], files=after_files),
+        mark(kept['id'], keeper),
+        record_drop(record['step_id'], x, record['disposition'], record['authority'], record['note']),
+        confirm(),
+    ])
+
+    assert revalidation.outcome is WorkflowOutcome.PLANNED
+    plan = scene.plan()
+    assert all(key in plan for key in (RESCOPED_AT_KEY, RESCOPED_BY_KEY, RESCOPED_NOTE_KEY))
+    assert _descoped(plan) == [(record['step_id'], x, record['disposition'], record['authority'])]
+    assert scene.events(EventType.done_step_integrity_refused) == []
+
+
+async def test_row_9_the_3143_phantom_done_wipe_is_accepted(tmp_path: Path) -> None:
+    incident = replay('3143')
+    phantoms = incident['done_steps']
+    scene = AmendmentScene(tmp_path)
+    await scene.seed_plan(
+        _ORIGINAL, [Step(phantom['step_id'], 'impl', phantom['commit']) for phantom in phantoms],
+    )
+    scene.advance_main({UNRELATED_FILE: 'the requeue saw this main\n'})
+    scene.recreate_branch_from_main()
+    assert scene.head() == scene.main_sha()
+    assert not any(scene.resolves(phantom['commit']) for phantom in phantoms)
+
+    revalidation = await scene.dispatch(_AMENDED, architect=[
+        wipe_to('step-1'),
+        *(
+            record_drop(
+                phantom['step_id'], phantom['commit'],
+                incident['disposition'], incident['authority'], incident['note'],
+            )
+            for phantom in phantoms
+        ),
+        confirm(),
+    ])
+
+    assert revalidation.outcome is WorkflowOutcome.PLANNED
+    assert len(scene.plan()[DESCOPED_STEPS_KEY]) == len(phantoms) == 19
+    assert scene.events(EventType.done_step_integrity_refused) == []
+
+
+async def test_row_10_a_duplicate_done_sha_the_revalidation_introduces_is_refused(
+    tmp_path: Path,
+) -> None:
+    scene = AmendmentScene(tmp_path)
+    shared = scene.commit({PLAN_FILE: 'def test_greet(): ...\n'}, 'step-1: the greeting test')
+    await scene.seed_plan(_ORIGINAL, [Step('step-1', 'test', shared), Step('step-2', 'impl')])
+
+    revalidation = await scene.dispatch(
+        _AMENDED, architect=[mark('step-2', shared), confirm()], remedy=[confirm()],
+    )
+
+    assert revalidation.outcome is WorkflowOutcome.BLOCKED
+    [refusal] = scene.events(EventType.done_step_integrity_refused)
+    assert refusal['introduced_duplicates'] == [{'commit': shared, 'step_ids': ['step-1', 'step-2']}]
