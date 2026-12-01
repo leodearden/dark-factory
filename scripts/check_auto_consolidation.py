@@ -8,7 +8,9 @@ read}`` and exiting 0 when the verdict is ``pass``, else 1:
                adjudicator identity the executor publishes on every cycle
   live-clean   the executor summary says mode ``live``, its identity holds a
                ``pass`` calibration, and no watched record is open
-  rejections   the monthly alarm over the project's ruled proposals
+  rejections   the monthly alarm over the project's ruled proposals: it holds
+               while the service is not live or too few were ruled, else
+               every threshold in --thresholds must hold
 
 The "executor summary" is the newest of those five summaries carrying the
 identity: the harness writes a backstop summary without executor stats when
@@ -17,9 +19,10 @@ Stage 1 summary at all fails every check as ``no_producer`` (INV-13), and
 ``reasons`` lists every failed condition, not only the first.
 
 Standard library only: the predicate runner calls it with the system
-interpreter. It reads the fused-memory server's recon ledger read-only, and the
-fused-memory vocabulary it needs is mirrored below, each value pinned against
-its home by scripts/tests/test_check_auto_consolidation.py. The ledger is the
+interpreter. It reads the fused-memory server's recon ledger and recon
+escalation queue read-only, and the fused-memory vocabulary it needs is
+mirrored below, each value pinned against its home by
+scripts/tests/test_check_auto_consolidation.py. The ledger is the
 one file of every project the server serves: ``--project-root`` only finds it,
 and ``--project-id`` picks the project.
 
@@ -45,15 +48,17 @@ import json
 import re
 import sqlite3
 import sys
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
 from escalation.dedupe import compute_content_fingerprint
+from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.project_id import project_id_for_root
@@ -103,6 +108,15 @@ CALIBRATION_STALLED = 'adjudicator_calibration_stalled'
 EVAL_SET_INVALID = 'adjudicator_eval_set_invalid'
 #: fused_memory/reconciliation/consolidation_auto_executor.py::ExecutorFinding.CLOSURE_FAILED_REVERT_FAILED
 CLOSURE_FAILED_REVERT_FAILED = 'closure_failed_revert_failed'
+#: fused_memory/reconciliation/consolidation_adjudicator.py::Decision.proceed
+PROCEED_DECISION = 'proceed'
+#: The severity consolidation_auto_executor.py files a record needing action at.
+BLOCKING_SEVERITY = 'blocking'
+#: fused_memory/reconciliation/consolidation_proposal.py::ProposalState, partitioned for the alarm.
+#: Rejected is PRD rho1's review set; the unruled states record no ruling on the row.
+REJECTED_STATES = frozenset({'refused', 'dropped', 'unresolved', 'reverted'})
+ACCEPTED_STATES = frozenset({'addressed', 'dry_run'})
+UNRULED_STATES = frozenset({'proposed', 'superseded', 'gated'})
 
 
 class Check(StrEnum):
@@ -127,6 +141,12 @@ class Reason(StrEnum):
     OPEN_RECORD = 'open_record'
     LIVE_AND_CLEAN = 'live_and_clean'
     THRESHOLDS_UNREADABLE = 'thresholds_unreadable'
+    TOO_FEW_RULED = 'too_few_ruled'
+    THRESHOLDS_HOLD = 'thresholds_hold'
+    REJECTED_SHARE = 'rejected_share'
+    REASON_CODE_REJECTIONS = 'reason_code_rejections'
+    MEMBERS_KEY_FRESH_REJECTIONS = 'members_key_fresh_rejections'
+    OPEN_BLOCKING_RECORDS = 'open_blocking_records'
 
 
 class SubjectKind(StrEnum):
@@ -312,31 +332,144 @@ def watched_subjects(conn: sqlite3.Connection, project_id: str) -> Mapping[Subje
     }
 
 
+def pending_executor_records(queue_dir: Path) -> tuple[Escalation, ...] | None:
+    """The pending records filed under REFUSED_CATEGORY; None when no queue exists.
+
+    The queue is never opened then, since EscalationQueue creates its directory.
+    """
+    if not queue_dir.is_dir():
+        return None
+    return tuple(esc for esc in EscalationQueue(queue_dir).get_pending() if esc.category == REFUSED_CATEGORY)
+
+
 def open_watched_records(
-    queue_dir: Path, subjects: Mapping[SubjectKind, frozenset[str]],
-) -> tuple[OpenRecord, ...] | None:
-    """The pending executor records of a watched finding about a *subjects* id; None when no queue exists.
+    pending: Sequence[Escalation], subjects: Mapping[SubjectKind, frozenset[str]],
+) -> tuple[OpenRecord, ...]:
+    """The *pending* records of a watched finding about a *subjects* id.
 
     A record is matched by the content fingerprint the executor stamps on it
     (consolidation_auto_executor.py::_escalate), never by its prose.
     """
-    if not queue_dir.is_dir():
-        return None
     expected = {
         compute_content_fingerprint(REFUSED_CATEGORY, watched.name, [subject], ''): (watched.name, subject)
         for watched in WATCHED_FINDINGS
         for subject in subjects[watched.subject_kind]
     }
-    found = (
-        (esc.id, expected.get(esc.dedupe_fingerprint or ''))
-        for esc in EscalationQueue(queue_dir).get_pending()
-        if esc.category == REFUSED_CATEGORY
-    )
+    found = ((esc.id, expected.get(esc.dedupe_fingerprint or '')) for esc in pending)
     return tuple(sorted(
         OpenRecord(id=esc_id, finding=match[0], subject=match[1])
         for esc_id, match in found
         if match is not None
     ))
+
+
+# --------------------------------------------------------------------------- #
+# Reading the rulings
+# --------------------------------------------------------------------------- #
+
+
+class OutcomeUndecodable(ValueError):
+    """A proposal row's outcome is not the shape ProposalOutcome.to_payload writes."""
+
+
+@dataclass(frozen=True)
+class RuledProposal:
+    """One proposal row the executor ruled on, as the alarm counts it."""
+
+    state: str
+    acted_at: datetime
+    original: bool
+    members_key: str | None
+    codes: tuple[str, ...]
+
+    @property
+    def rejected(self) -> bool:
+        return self.state in REJECTED_STATES
+
+
+def _strings(value: object, what: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise OutcomeUndecodable(f'{what} is not a list of strings')
+    return tuple(value)
+
+
+def _optional_str(value: object, what: str) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise OutcomeUndecodable(f'{what} is not a string')
+    return value
+
+
+def _acted_at(value: object) -> datetime:
+    try:
+        acted_at = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        acted_at = None
+    if acted_at is None or acted_at.utcoffset() is None:
+        raise OutcomeUndecodable(f'acted_at {value!r} is not an ISO-8601 time with an offset')
+    return acted_at
+
+
+def _adjudication_code(adjudication: object) -> tuple[str, ...]:
+    """The adjudicator's reason code when it did not proceed."""
+    if adjudication is None:
+        return ()
+    if not isinstance(adjudication, dict):
+        raise OutcomeUndecodable('adjudication is not an object')
+    decision, code = adjudication.get('decision'), adjudication.get('reason_code')
+    if not isinstance(decision, str) or not isinstance(code, str):
+        raise OutcomeUndecodable('adjudication carries no decision and reason_code')
+    return () if decision == PROCEED_DECISION else (code,)
+
+
+def ruled_proposal(payload_json: str) -> RuledProposal | None:
+    """The row's ruling; None while it has none (no outcome, or an unruled state)."""
+    try:
+        payload = json.loads(payload_json)
+    except (TypeError, ValueError) as exc:
+        raise OutcomeUndecodable(f'payload is not JSON: {exc}') from exc
+    outcome = payload.get('outcome') if isinstance(payload, dict) else None
+    if outcome is None:
+        return None
+    if not isinstance(outcome, dict):
+        raise OutcomeUndecodable('outcome is not an object')
+    state = outcome.get('state')
+    if state in UNRULED_STATES:
+        return None
+    if state not in REJECTED_STATES | ACCEPTED_STATES:
+        raise OutcomeUndecodable(f'state {state!r} is no ProposalState this script classifies')
+    return RuledProposal(
+        state=state,
+        acted_at=_acted_at(outcome.get('acted_at')),
+        original=outcome.get('reused_from') is None,
+        members_key=_optional_str(outcome.get('members_key'), 'members_key'),
+        codes=_strings(outcome.get('reason_codes'), 'reason_codes') + _adjudication_code(outcome.get('adjudication')),
+    )
+
+
+@dataclass(frozen=True)
+class Rulings:
+    ruled: tuple[RuledProposal, ...]
+    rows: int
+    undecodable: int
+
+
+def read_rulings(conn: sqlite3.Connection, project_id: str) -> Rulings:
+    """Every retained proposal row of the project that carries a ruling."""
+    rows = conn.execute(
+        'SELECT payload_json FROM recon_ledger WHERE project_id = ? AND record_kind = ?',
+        (project_id, RECORD_KIND_CONSOLIDATION_PROPOSAL),
+    ).fetchall()
+    ruled: list[RuledProposal] = []
+    undecodable = 0
+    for (payload_json,) in rows:
+        try:
+            ruling = ruled_proposal(payload_json)
+        except OutcomeUndecodable:
+            undecodable += 1
+            continue
+        if ruling is not None:
+            ruled.append(ruling)
+    return Rulings(ruled=tuple(ruled), rows=len(rows), undecodable=undecodable)
 
 
 # --------------------------------------------------------------------------- #
@@ -491,7 +624,8 @@ def live_clean(conn: sqlite3.Connection, target: Target, summaries: Sequence[Sta
     mode = found.stats.get(MODE_STAT)
     state = calibration_state(conn, found.identity)
     subjects = watched_subjects(conn, target.project_id)
-    records = open_watched_records(target.queue_dir, subjects)
+    pending = pending_executor_records(target.queue_dir)
+    records = () if pending is None else open_watched_records(pending, subjects)
     failed = tuple(
         reason
         for reason, fails in (
@@ -507,17 +641,97 @@ def live_clean(conn: sqlite3.Connection, target: Target, summaries: Sequence[Sta
         reasons=failed or (Reason.LIVE_AND_CLEAN,),
         producers={
             'calibrations': _written(bool(calibration_identities(conn))),
-            'queue': _written(records is not None),
+            'queue': _written(pending is not None),
         },
         read={
             'mode': mode,
             'calibration_state': state,
-            'open_records': [dataclasses.asdict(record) for record in records or ()],
+            'open_records': [dataclasses.asdict(record) for record in records],
             'queue_dir': str(target.queue_dir),
             'watched_identities': sorted(subjects[SubjectKind.IDENTITY]),
             'watched_topic_count': len(subjects[SubjectKind.TOPIC]),
         },
     )
+
+
+@dataclass(frozen=True)
+class RejectionDigest:
+    """Every figure the alarm compares, over the rulings acted on in the window ending at *now*."""
+
+    window_start: datetime
+    ruled: int
+    rejected: int
+    original_rejections_by_code: Mapping[str, int]
+    members_keys_at_alarm: Mapping[str, int]
+    open_blocking_records: tuple[str, ...]
+
+    @property
+    def rejected_share(self) -> float | None:
+        return self.rejected / self.ruled if self.ruled else None
+
+    @classmethod
+    def of(
+        cls,
+        ruled: Sequence[RuledProposal],
+        *,
+        blocking: Sequence[Escalation],
+        thresholds: Thresholds,
+        now: datetime,
+    ) -> RejectionDigest:
+        """The members_key count spans every retained row: inside one memo window a repeat is a copy."""
+        window_start = now - timedelta(days=thresholds.window_days)
+        windowed = [ruling for ruling in ruled if window_start <= ruling.acted_at <= now]
+        originals = [ruling for ruling in windowed if ruling.rejected and ruling.original]
+        keys = Counter(
+            ruling.members_key for ruling in ruled
+            if ruling.rejected and ruling.original and ruling.members_key is not None
+        )
+        return cls(
+            window_start=window_start,
+            ruled=len(windowed),
+            rejected=sum(ruling.rejected for ruling in windowed),
+            original_rejections_by_code=dict(sorted(Counter(
+                code for ruling in originals for code in ruling.codes
+            ).items())),
+            members_keys_at_alarm={
+                key: count for key, count in sorted(keys.items())
+                if count >= thresholds.members_key_fresh_rejections_alarm
+            },
+            open_blocking_records=tuple(sorted(esc.id for esc in blocking)),
+        )
+
+    def tripped(self, thresholds: Thresholds) -> tuple[Reason, ...]:
+        share = self.rejected_share
+        return tuple(
+            reason
+            for reason, trips in (
+                (Reason.REJECTED_SHARE, share is not None and share >= thresholds.rejected_share_alarm),
+                (
+                    Reason.REASON_CODE_REJECTIONS,
+                    any(
+                        count >= thresholds.reason_code_original_rejections_alarm
+                        for count in self.original_rejections_by_code.values()
+                    ),
+                ),
+                (Reason.MEMBERS_KEY_FRESH_REJECTIONS, bool(self.members_keys_at_alarm)),
+                (
+                    Reason.OPEN_BLOCKING_RECORDS,
+                    len(self.open_blocking_records) >= thresholds.open_blocking_records_alarm,
+                ),
+            )
+            if trips
+        )
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            'window_start': self.window_start.isoformat(),
+            'ruled': self.ruled,
+            'rejected': self.rejected,
+            'rejected_share': self.rejected_share,
+            'original_rejections_by_code': dict(self.original_rejections_by_code),
+            'members_keys_at_alarm': dict(self.members_keys_at_alarm),
+            'open_blocking_records': list(self.open_blocking_records),
+        }
 
 
 def rejections(
@@ -535,7 +749,7 @@ def rejections(
     if mode != LIVE_MODE:
         return CheckResult(check=Check.REJECTIONS, verdict=Verdict.PASS, reasons=(Reason.NOT_LIVE,), read=read)
     try:
-        read_thresholds(thresholds_path)
+        thresholds = read_thresholds(thresholds_path)
     except ThresholdsUnreadable as exc:
         return CheckResult(
             check=Check.REJECTIONS,
@@ -543,7 +757,30 @@ def rejections(
             reasons=(Reason.THRESHOLDS_UNREADABLE,),
             read={**read, 'thresholds_error': str(exc)},
         )
-    raise NotImplementedError(Check.REJECTIONS)
+    rulings = read_rulings(conn, target.project_id)
+    pending = pending_executor_records(target.queue_dir)
+    blocking = [
+        esc for esc in pending or ()
+        if esc.severity == BLOCKING_SEVERITY and esc.project_id == target.project_id
+    ]
+    digest = RejectionDigest.of(rulings.ruled, blocking=blocking, thresholds=thresholds, now=now)
+    too_few = digest.ruled < thresholds.min_ruled_proposals
+    tripped = () if too_few else digest.tripped(thresholds)
+    holding = Reason.TOO_FEW_RULED if too_few else Reason.THRESHOLDS_HOLD
+    return CheckResult(
+        check=Check.REJECTIONS,
+        verdict=Verdict.FAIL if tripped else Verdict.PASS,
+        reasons=tripped or (holding,),
+        producers={'proposals': _written(rulings.rows > 0), 'queue': _written(pending is not None)},
+        read={
+            **read,
+            'digest': {
+                **digest.to_payload(),
+                'undecodable': rulings.undecodable,
+                'thresholds': dataclasses.asdict(thresholds),
+            },
+        },
+    )
 
 
 def evaluate(
