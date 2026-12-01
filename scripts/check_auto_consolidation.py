@@ -15,8 +15,10 @@ read}`` and exiting 0 when the verdict is ``pass``, else 1:
 The "executor summary" is the newest of those five summaries carrying the
 identity: the harness writes a backstop summary without executor stats when
 Stage 1 raised early, so the newest row alone can say nothing. A project with no
-Stage 1 summary at all fails every check as ``no_producer`` (INV-13), and
-``reasons`` lists every failed condition, not only the first.
+Stage 1 summary at all fails every check as ``no_producer`` (INV-13), a window
+with no executor summary fails live-clean and rejections as
+``no_executor_stats``, and ``reasons`` lists every failed condition, not only
+the first.
 
 Standard library only: the predicate runner calls it with the system
 interpreter. It reads the fused-memory server's recon ledger and recon
@@ -617,12 +619,11 @@ def _written(found: bool) -> ProducerState:
     return ProducerState.WRITTEN if found else ProducerState.NO_PRODUCER
 
 
-def live_clean(conn: sqlite3.Connection, target: Target, summaries: Sequence[Stage1Summary]) -> CheckResult:
-    found = executor_summary(summaries)
-    if found is None or found.identity is None:
-        return CheckResult(check=Check.LIVE_CLEAN, verdict=Verdict.FAIL, reasons=(Reason.NO_EXECUTOR_STATS,))
-    mode = found.stats.get(MODE_STAT)
-    state = calibration_state(conn, found.identity)
+def live_clean(conn: sqlite3.Connection, target: Target, executor: Stage1Summary) -> CheckResult:
+    identity = executor.identity
+    assert identity is not None, 'executor_summary returns only a summary carrying an identity'
+    mode = executor.stats.get(MODE_STAT)
+    state = calibration_state(conn, identity)
     subjects = watched_subjects(conn, target.project_id)
     pending = pending_executor_records(target.queue_dir)
     records = () if pending is None else open_watched_records(pending, subjects)
@@ -737,14 +738,13 @@ class RejectionDigest:
 def rejections(
     conn: sqlite3.Connection,
     target: Target,
-    summaries: Sequence[Stage1Summary],
+    executor: Stage1Summary,
     *,
     now: datetime,
     thresholds_path: Path,
 ) -> CheckResult:
-    """The monthly alarm: it holds while the service is not live, else every threshold must hold."""
-    found = executor_summary(summaries)
-    mode = None if found is None else found.stats.get(MODE_STAT)
+    """The monthly alarm: it holds while the executor reports the service not live, else every threshold must hold."""
+    mode = executor.stats.get(MODE_STAT)
     read: dict[str, Any] = {'mode': mode, 'thresholds': str(thresholds_path)}
     if mode != LIVE_MODE:
         return CheckResult(check=Check.REJECTIONS, verdict=Verdict.PASS, reasons=(Reason.NOT_LIVE,), read=read)
@@ -786,7 +786,11 @@ def rejections(
 def evaluate(
     check: Check, conn: sqlite3.Connection, target: Target, *, now: datetime, thresholds_path: Path,
 ) -> CheckResult:
-    """*check* over the open ledger; a project with no Stage 1 summary fails as ``no_producer``."""
+    """*check* over the open ledger.
+
+    A project with no Stage 1 summary fails as ``no_producer``; one whose window
+    holds no executor summary fails live-clean and rejections as ``no_executor_stats``.
+    """
     summaries = read_stage1_summaries(conn, target.project_id)
     base_read = {'ledger': str(target.ledger), 'project_id': target.project_id, **_summaries_read(summaries)}
     if not summaries:
@@ -797,12 +801,15 @@ def evaluate(
             producers={'stage1_summaries': ProducerState.NO_PRODUCER},
             read=base_read,
         )
+    found = executor_summary(summaries)
     if check is Check.CODE_LIVE:
         result = code_live(summaries)
+    elif found is None:
+        result = CheckResult(check=check, verdict=Verdict.FAIL, reasons=(Reason.NO_EXECUTOR_STATS,))
     elif check is Check.LIVE_CLEAN:
-        result = live_clean(conn, target, summaries)
+        result = live_clean(conn, target, found)
     else:
-        result = rejections(conn, target, summaries, now=now, thresholds_path=thresholds_path)
+        result = rejections(conn, target, found, now=now, thresholds_path=thresholds_path)
     return dataclasses.replace(
         result,
         producers={'stage1_summaries': ProducerState.WRITTEN, **result.producers},
