@@ -13,21 +13,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from _fm_helpers import make_retry_budget_queue
+from _fm_helpers import durable_queue_worker_tasks, make_retry_budget_queue, seed_queue_store
 from _fm_polling import poll_until, poll_until_stable
-from _queued_write_fixtures import envelope, episode_write, insert_raw_row
+from _queued_write_fixtures import envelope, episode_write
 
 from fused_memory.services.durable_queue import DurableWriteQueue
 
 GROUP = 'lifecycle'
-
-
-def _row_payload(name: str) -> str:
-    return episode_write(envelope=envelope(group_id=GROUP), name=name).to_json()
-
-
-def _worker_tasks() -> list[asyncio.Task]:
-    return [t for t in asyncio.all_tasks() if t.get_name().startswith('dq-worker-')]
 
 
 async def _counts(queue: DurableWriteQueue) -> dict[str, int]:
@@ -38,24 +30,6 @@ async def _settled_counts(queue: DurableWriteQueue) -> dict[str, int]:
     return await poll_until_stable(lambda: _counts(queue), settle=0.3)
 
 
-async def _seeded_store(tmp_path, *, pending: int, in_flight: int, dead: int = 0) -> None:
-    """Leave a closed store holding rows a previous process wrote."""
-    queue = make_retry_budget_queue(tmp_path, AsyncMock())
-    await queue.initialize()
-    await queue.close()
-    db_path = tmp_path / 'queue' / 'write_queue.db'
-    seeded = (('pending', pending), ('in_flight', in_flight), ('dead', dead))
-    for status, count in seeded:
-        for n in range(count):
-            await insert_raw_row(
-                db_path,
-                group_id=GROUP,
-                operation='add_episode',
-                payload_text=_row_payload(f'{status}-{n}'),
-                status=status,
-            )
-
-
 @pytest.fixture
 def execute() -> AsyncMock:
     return AsyncMock(return_value=None)
@@ -63,7 +37,7 @@ def execute() -> AsyncMock:
 
 @pytest_asyncio.fixture
 async def opened(tmp_path, execute):
-    await _seeded_store(tmp_path, pending=2, in_flight=1, dead=1)
+    await seed_queue_store(tmp_path / 'queue', pending=2, in_flight=1, dead=1, group_id=GROUP)
     queue = make_retry_budget_queue(tmp_path, execute)
     await queue.initialize()
     yield queue
@@ -76,7 +50,7 @@ async def test_initialize_recovers_nothing_and_starts_no_worker(opened, execute)
 
     assert counts == {'pending': 2, 'in_flight': 1, 'dead': 1}
     assert execute.await_count == 0
-    assert _worker_tasks() == []
+    assert durable_queue_worker_tasks() == []
     assert opened.started is False
 
 
@@ -95,7 +69,7 @@ async def test_writes_before_start_only_persist(opened, execute):
     assert await _settled_counts(opened) == {'pending': 6, 'in_flight': 1}
     assert (await opened.get_stats())['oldest_pending_age_seconds'] is not None
     assert execute.await_count == 0
-    assert _worker_tasks() == []
+    assert durable_queue_worker_tasks() == []
 
 
 async def _completed(queue: DurableWriteQueue, rows: int) -> bool:
@@ -119,10 +93,20 @@ async def test_start_recovers_in_flight_rows_and_drains(opened, execute):
 @pytest.mark.asyncio
 async def test_start_is_idempotent(opened, execute):
     await opened.start()
-    workers = set(_worker_tasks())
+    workers = set(durable_queue_worker_tasks())
     await opened.start()
 
-    assert set(_worker_tasks()) == workers
+    assert set(durable_queue_worker_tasks()) == workers
+    await poll_until(lambda: _completed(opened, 3))
+    assert await _settled_counts(opened) == {'completed': 3, 'dead': 1}
+    assert _executed_names(execute) == ['in_flight-0', 'pending-0', 'pending-1']
+
+
+@pytest.mark.asyncio
+async def test_concurrent_starts_recover_and_run_each_row_once(opened, execute):
+    await asyncio.gather(*(opened.start() for _ in range(5)))
+
+    assert len(durable_queue_worker_tasks()) == 1
     await poll_until(lambda: _completed(opened, 3))
     assert await _settled_counts(opened) == {'completed': 3, 'dead': 1}
     assert _executed_names(execute) == ['in_flight-0', 'pending-0', 'pending-1']

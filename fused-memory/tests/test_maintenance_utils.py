@@ -1,12 +1,11 @@
 """Tests for fused_memory.maintenance._utils: override_config_path and maintenance_service."""
 
-import asyncio
 import functools
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _fm_helpers import seed_queue_store
+from _fm_helpers import durable_queue_worker_tasks, seed_queue_store
 from _fm_polling import poll_until_stable
 
 from fused_memory.config.checkout_anchor import resolve_data_dir
@@ -471,10 +470,6 @@ class TestServiceOpen:
 # ---------------------------------------------------------------------------
 
 
-def _worker_tasks() -> list[asyncio.Task]:
-    return [t for t in asyncio.all_tasks() if t.get_name().startswith('dq-worker-')]
-
-
 def _journal_db(config) -> bool:
     return (resolve_data_dir(config) / 'write_journal.db').exists()
 
@@ -509,7 +504,7 @@ class TestEachOpeningOnARealService:
             graphiti.initialize.assert_awaited_once()
             counts = await poll_until_stable(lambda: _queue_counts(service), settle=0.3)
             assert counts == {'pending': 2}
-            assert _worker_tasks() == []
+            assert durable_queue_worker_tasks() == []
 
     @pytest.mark.asyncio
     async def test_reads_opens_no_queue_store_and_cannot_start(self, graphiti, mock_config):
@@ -523,7 +518,7 @@ class TestEachOpeningOnARealService:
                 await service.durable_queue.get_stats()
             with pytest.raises(RuntimeError):
                 await service.start()
-            assert _worker_tasks() == []
+            assert durable_queue_worker_tasks() == []
 
     @pytest.mark.asyncio
     async def test_none_opens_nothing_and_cannot_start(self, graphiti, mock_config):

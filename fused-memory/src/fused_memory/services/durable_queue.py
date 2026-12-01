@@ -52,6 +52,9 @@ logger = logging.getLogger(__name__)
 # placeholder and ensures correctness across all SQLite versions.
 _DELETE_DEAD_BATCH_SIZE = 500
 
+#: Every worker task's asyncio name starts with this, then its group id.
+WORKER_TASK_NAME_PREFIX = 'dq-worker-'
+
 # Exception class names (matched by walking type(exc).__mro__, so subclasses
 # match too) treated as transient and granted the extended
 # transient_max_attempts retry budget instead of the plain max_attempts.
@@ -373,6 +376,7 @@ class DurableWriteQueue:
         # item id -> (group_id, instant the item was handed to execute_write)
         self._executing_started_at: dict[int, tuple[str, datetime]] = {}
         self._started = False
+        self._start_lock = asyncio.Lock()
         self._closed = False
 
     # -- lifecycle ------------------------------------------------------------
@@ -400,19 +404,21 @@ class DurableWriteQueue:
         The one call that flips in_flight rows to pending (INV-6: a row's status
         matches its liveness, so it is reset only under the process that will
         run it) and starts workers.  Before it, enqueue, enqueue_batch and
-        replay_dead only persist and return ids.
+        replay_dead only persist and return ids.  Concurrent calls serialize,
+        so recovery never runs after a worker has claimed a row.
         """
-        if self._closed:
-            raise RuntimeError('DurableWriteQueue.start() after close()')
-        if self._access is None:
-            raise RuntimeError(
-                'DurableWriteQueue.start() requires initialize(): the queue store is not open'
-            )
-        if self._started:
-            return
-        await self._recover_in_flight()
-        self._started = True
-        await self._start_workers_for_pending_groups()
+        async with self._start_lock:
+            if self._closed:
+                raise RuntimeError('DurableWriteQueue.start() after close()')
+            if self._access is None:
+                raise RuntimeError(
+                    'DurableWriteQueue.start() requires initialize(): the queue store is not open'
+                )
+            if self._started:
+                return
+            await self._recover_in_flight()
+            self._started = True
+            await self._start_workers_for_pending_groups()
 
     @property
     def started(self) -> bool:
@@ -537,7 +543,7 @@ class DurableWriteQueue:
         needed = self._workers_per_group - len(alive)
         for _ in range(needed):
             task = asyncio.create_task(
-                self._worker_loop(group_id), name=f'dq-worker-{group_id}'
+                self._worker_loop(group_id), name=f'{WORKER_TASK_NAME_PREFIX}{group_id}'
             )
             alive.append(task)
         self._worker_tasks[group_id] = alive

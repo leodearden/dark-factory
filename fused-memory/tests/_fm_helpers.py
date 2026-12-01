@@ -47,7 +47,7 @@ from fused_memory.backends.graphiti_client import (
     ReadCompleteness,
 )
 from fused_memory.backends.llm_token_usage import measure_llm_tokens
-from fused_memory.services.durable_queue import DurableWriteQueue
+from fused_memory.services.durable_queue import WORKER_TASK_NAME_PREFIX, DurableWriteQueue
 
 if TYPE_CHECKING:
     from fused_memory.services.memory_service import MemoryService
@@ -758,21 +758,38 @@ def make_retry_budget_queue(tmp_path, execute, **overrides) -> DurableWriteQueue
     return DurableWriteQueue(**kwargs)
 
 
-async def seed_queue_store(data_dir, *, pending: int = 0, dead: int = 0) -> None:
-    """Leave the queue store under *data_dir* holding the rows a previous process wrote."""
+async def seed_queue_store(
+    data_dir,
+    *,
+    pending: int = 0,
+    in_flight: int = 0,
+    dead: int = 0,
+    group_id: str = 'test',
+) -> None:
+    """Leave the queue store under *data_dir* holding the rows a previous process wrote.
+
+    Each row is an ``add_episode`` in *group_id* named ``<status>-<n>``.
+    """
     queue = DurableWriteQueue(data_dir=data_dir, execute_write=MagicMock())
     await queue.initialize()
     await queue.close()
     db_path = pathlib.Path(data_dir) / 'write_queue.db'
-    for status, count in (('pending', pending), ('dead', dead)):
+    seeded = (('pending', pending), ('in_flight', in_flight), ('dead', dead))
+    for status, count in seeded:
         for n in range(count):
+            write = episode_write(envelope=envelope(group_id=group_id), name=f'{status}-{n}')
             await insert_raw_row(
                 db_path,
-                group_id='test',
+                group_id=group_id,
                 operation='add_episode',
-                payload_text=episode_write(envelope=envelope(), name=f'{status}-{n}').to_json(),
+                payload_text=write.to_json(),
                 status=status,
             )
+
+
+def durable_queue_worker_tasks() -> list[asyncio.Task]:
+    """The running loop's DurableWriteQueue worker tasks, found by their asyncio name."""
+    return [t for t in asyncio.all_tasks() if t.get_name().startswith(WORKER_TASK_NAME_PREFIX)]
 
 
 # ---------------------------------------------------------------------------

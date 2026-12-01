@@ -7,7 +7,6 @@ event buffer is the one collaborator wired after construction, and only before
 start().  "No worker" is observed through asyncio task names.
 """
 
-import asyncio
 import json
 import logging
 from pathlib import Path
@@ -15,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
-from _fm_helpers import mock_memory_backends, seed_queue_store
+from _fm_helpers import durable_queue_worker_tasks, mock_memory_backends, seed_queue_store
 from _fm_polling import poll_until, poll_until_stable
 from _queued_write_fixtures import envelope, episode_write
 from shared.project_layout import escalation_queue_dir
@@ -31,10 +30,6 @@ SERVICE_LOGGER = 'fused_memory.services.memory_service'
 #: A write escalates only after every retry attempt has failed, so the wait
 #: outlasts poll_until's default before it is scaled for a loaded host.
 _DEAD_LETTER_ESCALATION_BUDGET_S = 20.0 * UNDER_LOAD_HEADROOM_FACTOR
-
-
-def _worker_tasks() -> list[asyncio.Task]:
-    return [t for t in asyncio.all_tasks() if t.get_name().startswith('dq-worker-')]
 
 
 async def _counts(service) -> dict[str, int]:
@@ -56,7 +51,7 @@ async def test_initialize_opens_the_queue_and_starts_no_worker(service, mock_con
 
     counts = await poll_until_stable(lambda: _counts(service), settle=0.3)
     assert counts == {'pending': 3}
-    assert _worker_tasks() == []
+    assert durable_queue_worker_tasks() == []
     service.graphiti.add_episode.assert_not_awaited()
 
 
@@ -76,7 +71,7 @@ async def test_writes_before_start_wait_and_drain_at_start(service, mock_config)
     assert replayed == 1
     counts = await poll_until_stable(lambda: _counts(service), settle=0.3)
     assert counts == {'pending': 2}
-    assert _worker_tasks() == []
+    assert durable_queue_worker_tasks() == []
     service.graphiti.add_episode.assert_not_awaited()
 
     await service.start()
@@ -104,7 +99,7 @@ async def test_event_buffer_is_wired_before_start_only(service):
 async def test_start_before_initialize_refuses(service):
     with pytest.raises(RuntimeError):
         await service.start()
-    assert _worker_tasks() == []
+    assert durable_queue_worker_tasks() == []
 
 
 @pytest.mark.asyncio
@@ -113,7 +108,7 @@ async def test_start_after_initialize_for_reads_refuses(service):
 
     with pytest.raises(RuntimeError):
         await service.start()
-    assert _worker_tasks() == []
+    assert durable_queue_worker_tasks() == []
 
 
 @pytest.mark.asyncio
