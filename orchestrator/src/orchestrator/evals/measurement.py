@@ -11,7 +11,7 @@ import dataclasses
 import json
 import logging
 import math
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar
@@ -31,6 +31,8 @@ from shared.invocation_outcome import (
 if TYPE_CHECKING:
     from shared.cli_invoke import AgentResult
     from shared.usage_gate import UsageGate
+
+    from orchestrator.workflow import FailedInvocation
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,7 @@ class MeasurementStage(StrEnum):
     ASSESSOR = 'assessor'
     SYNTHESIZER = 'synthesizer'
     LABEL_PROPOSER = 'label_proposer'
+    WORKFLOW = 'workflow'
 
 
 def _eval_role(stage: MeasurementStage) -> str:
@@ -209,6 +212,21 @@ def classify_unmeasured(
     return Unmeasured(
         stage, cause, reason, cost_usd=coerce_cost_usd(result.cost_usd),
     )
+
+
+def workflow_invocation_errors(
+    failures: Iterable[FailedInvocation],
+) -> list[UnmeasuredRecord]:
+    """One record per failed workflow invocation the transport layer refused, in
+    dispatch order; an ordinary content failure yields none."""
+    records: list[UnmeasuredRecord] = []
+    for f in failures:
+        u = classify_unmeasured(f.result, stage=MeasurementStage.WORKFLOW, backend=f.backend)
+        if u is not None:
+            records.append(
+                dataclasses.replace(u, reason=clip_reason(f'{f.role}: {u.reason}')).to_record()
+            )
+    return records
 
 
 def _transport_refusal(
