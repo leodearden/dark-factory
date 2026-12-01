@@ -192,6 +192,11 @@
           "budget_bytes": 900000,
           "task": "5824",
           "reason": "Lowered after task 5824's branch merged main. Measured 2026-11-14 against the live dashboard (127.0.0.1:8080): 713,606 bytes with no query. 138 pending escalations at about 5.1 KB a card, down from the 2026-10-15 population; the fleet census was re-measured to match."
+        },
+        {
+          "budget_bytes": 1200000,
+          "task": "12324",
+          "reason": "Measured 2026-12-01 10:15Z against the live dashboard (127.0.0.1:8080): 833,869 bytes with no query. The headroom convention is applied to 922,138 bytes, the peak the chain's own predicate recorded that morning at 09:08Z (esc-12253-1), because the size tracks the pending-card count: it fell from 922,138 through 905,337 to 833,869 within about an hour as cards were resolved. 161 pending in 13 queues, 90 of them in the reconciliation queue, against 138 on 2026-11-14; mean detail is about 2,318 characters, against 1,950. Organic growth since task 5824's 2026-11-14 measurement, with the field mix unchanged. Dominant fields: ESCALATIONS.subsections[].escalations[].detail 45%, .dedupe_children 9%."
         }
       ]
     },
@@ -367,6 +372,11 @@
           "budget_bytes": 3900000,
           "task": "5824",
           "reason": "Measured 2026-11-14 against the live dashboard (127.0.0.1:8080): 3,072,421 bytes at the tab's widest landing window. 3,736 landings on 14 metric series: QUALITY.value.metrics 69%, .axis 28%. On demand, not polled. The route landed on main after the 2026-10-15 measurements. This number GRANDFATHERS an unhealthy size; it is not an endorsement of it."
+        },
+        {
+          "budget_bytes": 4900000,
+          "task": "12324",
+          "reason": "Measured 2026-12-01 10:15Z against the live dashboard (127.0.0.1:8080): 3,902,351 bytes at the tab's widest landing window. 4,512 landings, against 3,736 on 2026-11-14: about 1,070 bytes per added landing, and 420 module rows. Organic growth since task 5824's 2026-11-14 measurement, with the field mix unchanged. Dominant fields: QUALITY.value.metrics 69%, .axis 26%. The window=all body is unbounded by design: it grows with every landing and never falls back on its own. The shrink levers (float precision in the metric series, default-valued axis fields) are filed as follow-up ticket tkt_0RXMCSF4G4RV3NQMZY0DSQ43MB. This number GRANDFATHERS an unhealthy size; it is not an endorsement of it."
         }
       ]
     },
