@@ -15,9 +15,9 @@ Deduplicate a BODY, never a NAME.  Some helpers share a name across consumers
 but not a body, so they stay local to each consumer: ``_make_worker`` (each
 builds a differently-defaulted lane), ``_assert_quiescent`` and
 ``_finalized_rows`` (different surfaces and readers), and the single-consumer
-``_lane_of``.  The invariant gate's ``_setup_repo``, ``git_repo`` and
-``_make_req`` collide by name only (a README-only repo with no recording seed,
-a positional ``lane``), so that module imports nothing from here.
+``_lane_of``.  The invariant gate's ``git_repo`` and ``_make_req`` collide by
+name only (a README-only repo with no recording seed, a positional ``lane``),
+so that module imports nothing from here.
 
 This module follows the flat-helper convention ``_merge_queue_harness.py``
 documents: conftest.py puts the tests dir on ``sys.path``, so consumers import
@@ -35,46 +35,49 @@ the rest) are never patched, so they stay ordinary from-imports.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config
 
-from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
+from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import worker as _mq
 from orchestrator.merge_lane.types import (
     CapPermit,
+    ChainResult,
+    DeepPlacement,
     MergeResult,
     QueuedBranch,
     RealMergeItem,
     SpecPermit,
 )
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
+from orchestrator.merge_verify_facts import ChainDepthReason, MergeVerifyDispatchFacts
 
 # ── repo fixtures ────────────────────────────────────────────────────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Init a repo with a 20-line shared.txt plus disjoint.txt.
+_SHARED_TXT_LINES = tuple(f'line{i}\n' for i in range(1, 21))
 
-    ``shared.txt`` gets **20** numbered lines rather than 3: git's 3-line diff
-    context window makes near-line edits in a tiny file conflict even when they
-    touch different lines (gotcha documented in
-    test_merge_queue_conflict_graph.py).  20 lines makes a line-1 vs line-15
-    edit pair genuinely non-conflicting, so one seed can back both
-    conflicting and non-conflicting chain fixtures.
-    """
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    (repo / 'shared.txt').write_text(''.join(f'line{i}\n' for i in range(1, 21)))
-    (repo / 'disjoint.txt').write_text('aaa\nbbb\nccc\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+#: ``shared.txt`` gets 20 numbered lines rather than 3: git's 3-line diff
+#: context window makes near-line edits in a tiny file conflict even when they
+#: touch different lines (gotcha documented in
+#: test_merge_queue_conflict_graph.py).  20 lines make a line-1 vs line-15 edit
+#: pair genuinely non-conflicting, so one seed backs both conflicting and
+#: non-conflicting chain fixtures.
+DEEP_SCENE_SEED = RepoSeed(
+    files=(
+        ('README.md', '# Test\n'),
+        ('shared.txt', ''.join(_SHARED_TXT_LINES)),
+        ('disjoint.txt', 'aaa\nbbb\nccc\n'),
+    ),
+    message='Initial commit',
+)
 
 
 async def _commit_seed_script(repo: Path, body: str, message: str) -> None:
@@ -108,9 +111,7 @@ async def _add_recording_seed_to_repo(repo: Path) -> None:
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
+    repo = seed_repo(tmp_path / 'repo', DEEP_SCENE_SEED)
     asyncio.run(_add_recording_seed_to_repo(repo))
     return repo
 
@@ -152,13 +153,21 @@ def _make_config(
     """Build an OrchestratorConfig whose ``merge_deep.chain_cap`` is *chain_cap*.
 
     ``chain_cap`` defaults to 0 — α's shipped kill switch — so a test that wants
-    the deep path must opt in explicitly, exactly as an operator would.
+    the deep path must opt in explicitly, exactly as an operator would.  The cap
+    is only the switch; a *chain_cap* of 2 or more also pins the one-row depth
+    table ``[(0.0, chain_cap)]``, which bounds every chain at *chain_cap* items.
     """
     return lane_scene_config(
         repo,
         git_config or _make_spec_git_config(),
-        merge_deep=MergeDeepConfig(chain_cap=chain_cap),
+        merge_deep=_deep_config(chain_cap),
     )
+
+
+def _deep_config(chain_cap: int) -> MergeDeepConfig:
+    if chain_cap < 2:
+        return MergeDeepConfig(chain_cap=chain_cap)
+    return MergeDeepConfig(chain_cap=chain_cap, depth_table=[DepthRow(0.0, chain_cap)])
 
 
 # ── MergeRequest / item helpers ──────────────────────────────────────────────
@@ -307,8 +316,8 @@ async def _worktree_names(git_ops: GitOps) -> set[str]:
 
 
 def _shared_txt_with(line_no: int, text: str) -> str:
-    """Return a 20-line shared.txt body with line *line_no* replaced by *text*."""
-    lines = [f'line{i}\n' for i in range(1, 21)]
+    """Return :data:`DEEP_SCENE_SEED`'s shared.txt with line *line_no* replaced by *text*."""
+    lines = list(_SHARED_TXT_LINES)
     lines[line_no - 1] = f'{text}\n'
     return ''.join(lines)
 
@@ -402,6 +411,84 @@ def _abort_hook_at(call_no: int, *, outcome=None, raises=None, bump_repo=None):
 # ── verify-lease / runner helpers ────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class BuiltPlacement:
+    """A deep placement as the dispatch's verify task leaves it: the chain it
+    built, if any, and the depth reason the policy placed it with."""
+
+    chain: ChainResult | None
+    depth_reason: ChainDepthReason | None
+
+
+async def place_and_build(
+    worker: SpeculativeMergeWorker, item: RealMergeItem, *,
+    frontier_depth: int | None = None, verify_is_local: bool = True,
+) -> BuiltPlacement:
+    """Plan *item*'s chain as its dispatch does, then build the plan as its
+    verify task does (task 7824)."""
+    placement = worker._deep_chain_placement(
+        item, frontier_depth=frontier_depth, verify_is_local=verify_is_local,
+    )
+    plan = placement.plan
+    chain = None if plan is None else await worker._build_planned_chain(item, plan)
+    return BuiltPlacement(chain=chain, depth_reason=placement.depth_reason)
+
+
+def _chain_verified(kwargs: dict) -> object:
+    """The chain a recorded verify ran on: the prebuilt chain it was handed,
+    else the one its verify task built and published on its entry (task 7824).
+    A call takes one or the other, never both."""
+    chain = kwargs.get('chain')
+    if chain is not None:
+        return chain
+    slot = kwargs.get('entry_slot')
+    return None if slot is None or slot.entry is None else slot.entry.chain
+
+
+def _record_inflight_verifies(
+    worker: SpeculativeMergeWorker, monkeypatch: pytest.MonkeyPatch, calls: list[dict],
+) -> None:
+    """Record each ``run_inflight_verify`` call into *calls*: its keywords, its
+    lease's locality, its result and the chain it verified.
+
+    Install it ONCE per worker: re-wrapping it per round would capture the
+    previous round's recorder as ``real_verify`` and nest one wrapper deeper
+    each round.
+    """
+    real_verify = worker.verify_dispatch.run_inflight_verify
+
+    async def _recording(item: RealMergeItem, lease: Any, **kwargs: Any) -> Any:
+        rec = dict(kwargs)
+        rec['lease_is_local'] = lease.is_local
+        rec['chain'] = kwargs.get('chain')
+        calls.append(rec)
+        try:
+            rec['result'] = await real_verify(item, lease, **kwargs)
+        finally:
+            rec['chain'] = _chain_verified(kwargs)
+        return rec['result']
+
+    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)
+
+
+def _placed_facts(placement: DeepPlacement | BuiltPlacement) -> MergeVerifyDispatchFacts:
+    """The dispatch facts a real dispatch hands ``_run_inflight_verify``
+    beside *placement*'s chain: the depth reason the policy placed it with."""
+    return MergeVerifyDispatchFacts().with_chain_depth_reason(placement.depth_reason)
+
+
+def _verify_row(passed: bool, *, merge_sha: str, basis: str | None = 'no_estimate',
+                attempt: int = 0, chain_items: int = 1) -> dict:
+    """``merge_verify`` row data as the verify runner writes it."""
+    reason = None if basis is None else {
+        'basis': basis, 'pass_estimate': None, 'row': None, 'queue_depth': 1,
+    }
+    return {
+        'passed': passed, 'merge_sha': merge_sha, 'attempt': attempt,
+        'chain_items': chain_items, 'chain_depth_reason': reason,
+    }
+
+
 def _local_lease():
     """A LOCAL :class:`HostLease` whose runner is never actually driven.
 
@@ -454,10 +541,10 @@ def _fail_verify_result():
 class _StubRemoteAllocator:
     """Minimal HostAllocator stand-in handing out ONE remote lease at a time.
 
-    REMOTE deliberately: a remote lease makes ``_run_post_merge_verify`` build
+    REMOTE deliberately: a remote lease makes ``run_post_merge_verify`` build
     its pool from the injected runner instead of a real ``LocalRunner``, so
     ``VerifyRunnerPool.dispatch`` — the single ``merge_verify`` emission site —
-    genuinely runs and genuinely emits.  Replacing ``_run_post_merge_verify``
+    genuinely runs and genuinely emits.  Replacing ``run_post_merge_verify``
     wholesale (:func:`_spy_post_merge_verify`) emits no event at all, which
     would make every ``chain_items`` telemetry assertion vacuous.
     """
@@ -506,7 +593,7 @@ class _StubRemoteAllocator:
 
 
 def _spy_post_merge_verify(monkeypatch, outcome=None, *, raises=None) -> list[dict]:
-    """Replace ``_run_post_merge_verify`` with a recorder returning *outcome*.
+    """Replace ``run_post_merge_verify`` with a recorder returning *outcome*.
 
     Returns the recorded call list — each entry carries the positional
     ``merge_wt`` plus every keyword argument the worker passed (``merge_sha``,
@@ -524,7 +611,7 @@ def _spy_post_merge_verify(monkeypatch, outcome=None, *, raises=None) -> list[di
         return outcome
 
     monkeypatch.setattr(
-        'orchestrator.merge_lane.worker._run_post_merge_verify', _recording,
+        'orchestrator.merge_lane.verify_dispatch.run_post_merge_verify', _recording,
     )
     return calls
 
@@ -563,6 +650,9 @@ def _spy_chain_lane_release(monkeypatch) -> list[tuple]:
 
     monkeypatch.setattr(
         'orchestrator.merge_lane.worker.release_chain_build_lane', _recording,
+    )
+    monkeypatch.setattr(
+        'orchestrator.merge_lane.inflight_verify.release_chain_build_lane', _recording,
     )
     return calls
 

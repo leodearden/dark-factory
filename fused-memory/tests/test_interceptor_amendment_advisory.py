@@ -7,32 +7,21 @@ real SQLite store, event buffer, write journal and ticket store; only the LLM is
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
-from pathlib import Path
+from collections.abc import Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-import pytest_asyncio
 from _curator_helpers import answer_each_with, curator_returning
-from _fm_git_repos import _init_git_repo
 from _fm_helpers import submit_and_resolve
+from _task_write_stack import BuildStack, Stack, payload_of
+from _task_write_stack import build_stack as build_stack
 from shared.task_text_fingerprint import task_text_fingerprint
 
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.curator_types import CuratorDecision, RewrittenTask
-from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.models.reconciliation import ReconciliationEvent
-from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.write_journal import WriteJournal
 
 ORIG = 'Add a retry loop around the flush.'
 NEW = 'Add a bounded retry loop around the flush, capped at three attempts.'
@@ -47,86 +36,16 @@ AUDIT_TRAIL = '\n\n'.join(
 )
 
 
-@dataclass
-class Stack:
-    root: str
-    backend: SqliteTaskBackend
-    interceptor: TaskInterceptor
-    event_buffer: EventBuffer
-    server: Any
-
-    async def call(self, tool: str, **args: Any) -> Any:
-        return await self.server._tool_manager.call_tool(
-            tool, {'project_root': self.root, **args},
-        )
-
-    async def seed(
-        self,
-        *,
-        title: str = 'Planned task',
-        description: str = ORIG,
-        status: str = 'pending',
-        stamped: bool = True,
-    ) -> str:
-        metadata = (
-            json.dumps({'plan_text_fp': STAMP, 'plan_authored_at': AUTHORED_AT})
-            if stamped else None
-        )
-        created = await self.backend.add_task(
-            project_root=self.root,
-            title=title,
-            description=description,
-            details=DETAILS,
-            status=status,
-            metadata=metadata,
-        )
-        return str(created['id'])
-
-    async def amended_events(self) -> list[ReconciliationEvent]:
-        buffered = await self.event_buffer.peek_buffered(resolve_project_id(self.root), 1000)
-        return [event for event in buffered if event.type == 'task_text_amended']
-
-
-BuildStack = Callable[..., Awaitable[Stack]]
-
-
-@pytest_asyncio.fixture
-async def build_stack(tmp_path: Path) -> AsyncIterator[BuildStack]:
-    closers: list[Callable[[], Awaitable[object]]] = []
-
-    async def _build(*, curator: Any = None, event_queue: Any = None) -> Stack:
-        _init_git_repo(tmp_path / 'proj')
-        root = str((tmp_path / 'proj').resolve())
-        backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
-        await backend.start()
-        closers.append(backend.close)
-        event_buffer = EventBuffer(db_path=tmp_path / 'events.db', buffer_size_threshold=100)
-        await event_buffer.initialize()
-        closers.append(event_buffer.close)
-        journal = WriteJournal(tmp_path / 'wj')
-        await journal.initialize()
-        closers.append(journal.close)
-        ticket_store = TicketStore(tmp_path / 'tickets.db')
-        await ticket_store.initialize()
-        closers.append(ticket_store.close)
-        interceptor = TaskInterceptor(
-            backend, None, event_buffer,
-            ticket_store=ticket_store, curator=curator, event_queue=event_queue,
-        )
-        interceptor.set_write_journal(journal)
-        closers.append(interceptor.close)
-        server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
-        return Stack(
-            root=root,
-            backend=backend,
-            interceptor=interceptor,
-            event_buffer=event_buffer,
-            server=server,
-        )
-
-    yield _build
-    for close in reversed(closers):
-        await close()
+async def seed(
+    stack: Stack, *, description: str = ORIG, status: str = 'pending', stamped: bool = True,
+) -> str:
+    return await stack.seed(
+        title='Planned task',
+        description=description,
+        details=DETAILS,
+        status=status,
+        metadata={'plan_text_fp': STAMP, 'plan_authored_at': AUTHORED_AT} if stamped else None,
+    )
 
 
 def advisory_for(
@@ -147,14 +66,10 @@ def advisory_for(
     }
 
 
-def payload_of(event: ReconciliationEvent) -> dict[str, Any]:
-    return {key: value for key, value in event.payload.items() if key != '_project_root'}
-
-
 @pytest.mark.asyncio
 async def test_a_description_amendment_is_advised_and_journalled(build_stack: BuildStack) -> None:
     stack = await build_stack()
-    task_id = await stack.seed()
+    task_id = await seed(stack)
 
     result = await stack.call('update_task', id=task_id, description=NEW, agent_id=AGENT)
 
@@ -168,7 +83,7 @@ async def test_a_description_amendment_is_advised_and_journalled(build_stack: Bu
 @pytest.mark.asyncio
 async def test_description_and_details_together_are_both_reported(build_stack: BuildStack) -> None:
     stack = await build_stack()
-    task_id = await stack.seed()
+    task_id = await seed(stack)
 
     result = await stack.call(
         'update_task', id=task_id, description=NEW, details=NEW_DETAILS, agent_id=AGENT,
@@ -184,7 +99,7 @@ async def test_a_metadata_write_on_an_already_drifted_task_is_not_advised(
     build_stack: BuildStack,
 ) -> None:
     stack = await build_stack()
-    task_id = await stack.seed(description=NEW)
+    task_id = await seed(stack, description=NEW)
 
     result = await stack.call(
         'update_task', id=task_id, metadata={'x_note': 'metadata only'}, agent_id=AGENT,
@@ -219,7 +134,7 @@ async def test_a_recon_metadata_write_whose_rotation_rewrote_the_description_is_
 ) -> None:
     stack = await build_stack()
     stack.interceptor.set_audit_trail_archive(VerbatimArchive())
-    task_id = await stack.seed(description=AUDIT_TRAIL)
+    task_id = await seed(stack, description=AUDIT_TRAIL)
 
     result = await stack.call(
         'update_task', id=task_id, metadata={'x_note': 'cycle 21'}, agent_id=RECON_AGENT,
@@ -240,7 +155,7 @@ async def test_a_recon_metadata_write_whose_rotation_rewrote_the_description_is_
 @pytest.mark.asyncio
 async def test_an_unstamped_task_is_not_advised(build_stack: BuildStack) -> None:
     stack = await build_stack()
-    task_id = await stack.seed(stamped=False)
+    task_id = await seed(stack, stamped=False)
 
     result = await stack.call('update_task', id=task_id, description=NEW, agent_id=AGENT)
 
@@ -252,7 +167,7 @@ async def test_an_unstamped_task_is_not_advised(build_stack: BuildStack) -> None
 @pytest.mark.asyncio
 async def test_a_whitespace_only_reflow_is_not_advised(build_stack: BuildStack) -> None:
     stack = await build_stack()
-    task_id = await stack.seed()
+    task_id = await seed(stack)
     reflowed = '  Add a retry\n loop around   the flush.  '
 
     result = await stack.call('update_task', id=task_id, description=reflowed, agent_id=AGENT)
@@ -265,7 +180,7 @@ async def test_a_whitespace_only_reflow_is_not_advised(build_stack: BuildStack) 
 @pytest.mark.asyncio
 async def test_amending_a_done_task_says_it_will_not_replan(build_stack: BuildStack) -> None:
     stack = await build_stack()
-    task_id = await stack.seed(status='done')
+    task_id = await seed(stack, status='done')
 
     result = await stack.call('update_task', id=task_id, description=NEW, agent_id=AGENT)
 
@@ -279,7 +194,7 @@ async def test_a_replayed_write_returns_the_advisory_without_re_journalling(
     build_stack: BuildStack,
 ) -> None:
     stack = await build_stack()
-    task_id = await stack.seed()
+    task_id = await seed(stack)
 
     first = await stack.call(
         'update_task', id=task_id, description=NEW, agent_id=AGENT, client_op_id='op-1',
@@ -318,7 +233,7 @@ async def combine_a_duplicate_into_a_new_stack(
 ) -> tuple[Stack, str, dict[str, Any]]:
     curator = curator_returning()
     stack = await build_stack(curator=curator, event_queue=event_queue)
-    target_id = await stack.seed(stamped=stamped)
+    target_id = await seed(stack, stamped=stamped)
     answer_each_with(curator, AsyncMock(return_value=combine_into(target_id)))
     result = await submit_and_resolve(
         stack.interceptor, stack.root,
@@ -377,7 +292,7 @@ class AmendmentJournalOutage:
 
 async def amend_through_update_task(build_stack: BuildStack, queue: AmendmentJournalOutage) -> str:
     stack = await build_stack(event_queue=queue)
-    task_id = await stack.seed()
+    task_id = await seed(stack)
 
     result = await stack.call('update_task', id=task_id, description=NEW, agent_id=AGENT)
 

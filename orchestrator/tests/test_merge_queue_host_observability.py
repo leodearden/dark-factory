@@ -13,10 +13,11 @@ Three related surfaces, all additive and backward-compatible:
                                         the log line and in the structured
                                         merge_heartbeat event.
 
-Fixture block (_setup_repo, git_repo/git_config/git_ops/config, _make_req,
-_make_item, _make_entry, _make_mock_allocator) is ported from
-test_merge_queue_finalize_head_visibility.py:44-137 so these snapshot tests
-build InflightEntry state exactly the way the existing ones do.
+Fixture block (git_config/git_ops/config, _make_req, _make_item,
+_make_entry, _make_mock_allocator) is ported from
+test_merge_queue_finalize_head_visibility.py so these snapshot tests build
+InflightEntry state exactly the way the existing ones do; git_repo seeds
+through _git_fixtures.py::seed_repo instead.
 
 Steps covered:
   3275/step-3 RED — snapshot()['hosts'] block
@@ -39,18 +40,20 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA
+from _git_fixtures import seed_repo
 from _merge_lane_fakes import lane_scene_config
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, MergeResult, _run
+from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.types import (
     InflightStatus,
     LandingCandidate,
     PendingGate,
     QueuedBranch,
     RealMergeItem,
+    RecoveryEvidence,
 )
 from orchestrator.merge_lane.worker import (
     DecidedItem,
@@ -59,28 +62,15 @@ from orchestrator.merge_lane.worker import (
     MergeOutcome,
     MergeRequest,
     SpeculativeMergeWorker,
-    _HostUnavailability,
 )
 from orchestrator.verify_runner import HostAllocator, HostLease, RunnerUnavailable
 
-# ── fixtures (ported verbatim from test_merge_queue_finalize_head_visibility) ──
-
-
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+# ── fixtures (ported from test_merge_queue_finalize_head_visibility) ──────────
 
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -185,6 +175,7 @@ class _FakeRemoteRunner:
     def __init__(self, name: str, *, healthy: bool = True) -> None:
         self.name = name
         self.health = AsyncMock(return_value=healthy)
+        self.reap_idle_gates = AsyncMock(return_value=None)
 
 
 class _FakeRemoteRunnerCancelFails(_FakeRemoteRunner):
@@ -230,7 +221,7 @@ def _real_worker(
     remotes: list[str] | None = None,
     escalation_queue: _FakeEscalationQueue | EscalationQueue | None = None,
 ):
-    """Bare worker + a REAL HostAllocator sharing worker._runner_quarantine.
+    """Bare worker + a REAL HostAllocator sharing its HostQuarantine's set.
 
     Deliberately NOT a MagicMock: slot state and quarantine membership must be
     genuine for these tests to mean anything.
@@ -238,7 +229,7 @@ def _real_worker(
     q: asyncio.Queue[MergeRequest] = asyncio.Queue()
     worker = SpeculativeMergeWorker(git_ops, q, escalation_queue=escalation_queue)
     runners = [_FakeRemoteRunner(n) for n in (remotes if remotes is not None else ['laptop'])]
-    alloc = HostAllocator(runners, quarantine=worker._runner_quarantine)
+    alloc = worker._host_quarantine.allocator_over(runners)
     worker._host_allocator = alloc
     return worker, alloc, {r.name: r for r in runners}
 
@@ -263,12 +254,19 @@ def _seed_ru(
     first_unavailable_at: float = 1000.0,
     reason: str = 'ssh: connect timed out',
 ) -> None:
-    """Seed the RunnerUnavailable streak tracker directly."""
-    worker._runner_unavailable[host] = _HostUnavailability(
-        streak=streak,
-        first_unavailable_at=first_unavailable_at,
-        reason=reason,
-    )
+    """Bench *host* *streak* times at *first_unavailable_at*: one episode of that streak."""
+    quarantine = worker._host_quarantine
+    for _ in range(streak):
+        quarantine.quarantine_unreachable(host, reason, first_unavailable_at)
+
+
+def _adopt_alarm_thresholds(worker, git_ops: GitOps, *, after_n: int, after_secs: float) -> None:
+    """Hand *worker* the bench-alarm thresholds an operator config would."""
+    worker._host_quarantine.adopt_config(OrchestratorConfig(
+        project_root=Path(git_ops.project_root),
+        verify_host_unreachable_escalate_after_n=after_n,
+        verify_host_unreachable_escalate_after_secs=after_secs,
+    ))
 
 
 def _by_name(snap: dict) -> dict:
@@ -383,6 +381,7 @@ class TestSnapshotHostsBlock:
         worker, alloc, _ = _real_worker(git_ops)
         _seed_ru(worker, 'laptop', streak=2, first_unavailable_at=555.0,
                  reason='ssh: connection reset')
+        alloc.clear_quarantine('laptop')  # lifted from the set, the episode still open
         assert not any(alloc.is_quarantined(h) for h in alloc.host_names), (
             'nothing quarantined yet, on ANY managed host'
         )
@@ -463,8 +462,7 @@ class TestSnapshotHostsBlock:
         worker, alloc, runners = _real_worker(
             git_ops, escalation_queue=_FakeEscalationQueue(),
         )
-        worker._unreachable_escalate_after_secs = 5.0
-        worker._unreachable_escalate_after_n = 3
+        _adopt_alarm_thresholds(worker, git_ops, after_n=3, after_secs=5.0)
 
         now = 2000.0
         lease = alloc.acquire_remote()
@@ -481,7 +479,7 @@ class TestSnapshotHostsBlock:
 
         # Host comes back: health() → True.
         runners['laptop'].health = AsyncMock(return_value=True)
-        await worker._reprobe_quarantined_hosts(now)
+        await worker._host_quarantine.sweep(now)
 
         after = _by_name(worker.snapshot())['laptop']
         assert after['quarantined'] is False
@@ -523,7 +521,7 @@ class TestSnapshotHostsBlock:
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, q)
         runner = _FakeRemoteRunnerCancelFails('laptop')
-        alloc = HostAllocator([runner], quarantine=worker._runner_quarantine)
+        alloc = worker._host_quarantine.allocator_over([runner])
         worker._host_allocator = alloc
 
         lease = alloc.acquire_remote()
@@ -603,6 +601,7 @@ class TestSnapshotHostsBlock:
         assert _by_name(worker.snapshot())['local']['unavailable_secs'] is None
 
         # Clock stepped backwards (or a future-stamped entry): clamped, never negative.
+        worker._host_quarantine.readmit_host('laptop', now=time.time(), evidence=RecoveryEvidence.SSH_HEALTH_PROBE)
         _seed_ru(worker, 'laptop', streak=2, first_unavailable_at=time.time() + 3600.0)
         assert _by_name(worker.snapshot())['laptop']['unavailable_secs'] == 0.0
 
@@ -785,7 +784,7 @@ def _logged_heartbeat(worker: SpeculativeMergeWorker, caplog) -> str:
 
 async def _reprobe(worker: SpeculativeMergeWorker) -> None:
     """Run one reprobe sweep of *worker*'s benched hosts now."""
-    await worker._reprobe_quarantined_hosts(time.time())
+    await worker._host_quarantine.sweep(time.time())
 
 
 def _worker_with_events(
@@ -804,7 +803,7 @@ def _worker_with_events(
     )
     worker._heartbeat_interval_s = _HEARTBEAT_INTERVAL_S
     runners = [_FakeRemoteRunner('laptop')]
-    alloc = HostAllocator(runners, quarantine=worker._runner_quarantine)
+    alloc = worker._host_quarantine.allocator_over(runners)
     worker._host_allocator = alloc
     return worker, alloc, runners[0], tmp_path / f'{name}.db'
 
@@ -956,8 +955,7 @@ class TestHeartbeatDegradation:
         worker, alloc, runner, db_path = _worker_with_events(
             git_ops, tmp_path, 'deg7', escalation_queue=_FakeEscalationQueue(),
         )
-        worker._unreachable_escalate_after_secs = 5.0
-        worker._unreachable_escalate_after_n = 3
+        _adopt_alarm_thresholds(worker, git_ops, after_n=3, after_secs=5.0)
         self._add_local_inflight(worker, config, git_repo)
 
         now = 3000.0
@@ -971,7 +969,7 @@ class TestHeartbeatDegradation:
         assert 'DEGRADED' in _hb_message(caplog)
 
         runner.health = AsyncMock(return_value=True)
-        await worker._reprobe_quarantined_hosts(now)
+        await worker._host_quarantine.sweep(now)
 
         caplog.clear()
         # The rate limit is `now - _last_heartbeat_at < _heartbeat_interval_s`,

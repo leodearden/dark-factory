@@ -28,6 +28,26 @@ def _unit(stratum: str, numerator: float, denominator: float = 1.0) -> Any:
     return _mod().StratumUnit(stratum=stratum, numerator=numerator, denominator=denominator)
 
 
+def _oracle_interval95(
+    units: list[Any], weights: dict[str, float], *, resamples: int, seed: int,
+) -> list[float]:
+    names = sorted({unit.stratum for unit in units})
+    members = {name: [unit for unit in units if unit.stratum == name] for name in names}
+    draws = random.Random(seed)
+    ratios = []
+    for _ in range(resamples):
+        picked = [
+            unit for name in names
+            for unit in draws.choices(members[name], k=len(members[name]))
+        ]
+        ratios.append(
+            sum(weights[unit.stratum] * unit.numerator for unit in picked)
+            / sum(weights[unit.stratum] * unit.denominator for unit in picked)
+        )
+    ratios.sort()
+    return [round(ratios[math.ceil(percent * resamples / 100) - 1], 4) for percent in (2.5, 97.5)]
+
+
 class TestRate:
     def test_is_hits_over_total_to_four_places(self) -> None:
         assert _mod().rate(1, 3) == 0.3333
@@ -50,6 +70,49 @@ class TestWilson95:
 
     def test_an_empty_sample_has_no_interval(self) -> None:
         assert _mod().wilson95(0, 0) is None
+
+
+class TestWilsonBounds:
+    @pytest.mark.parametrize(('share', 'n', 'expected'), [
+        (9 / 15, 15, (0.357464427565077, 0.8017577191740534)),
+        (13 / 15, 15, (0.6211750079348376, 0.9626395301086407)),
+    ])
+    def test_is_the_unrounded_textbook_interval(
+        self, share: float, n: int, expected: tuple[float, float],
+    ) -> None:
+        assert _mod().wilson_bounds(share, n) == expected
+
+    def test_is_a_pair_of_floats(self) -> None:
+        bounds = _mod().wilson_bounds(0.5, 10)
+        assert isinstance(bounds, tuple)
+        assert [type(bound) for bound in bounds] == [float, float]
+
+    def test_is_clamped_to_the_unit_interval(self) -> None:
+        assert _mod().wilson_bounds(0.0, 20)[0] == 0.0
+        assert _mod().wilson_bounds(1.0, 10)[1] == 1.0
+
+    def test_takes_a_non_integer_n_and_an_explicit_z(self) -> None:
+        low, high = _mod().wilson_bounds(0.125, 6.4, z=1.959963984540054)
+        assert (round(low, 4), round(high, 4)) == (0.0191, 0.5123)
+
+    @pytest.mark.parametrize(('share', 'n'), [(0.0, 0), (0.5, -1)])
+    def test_a_non_positive_n_is_refused(self, share: float, n: int) -> None:
+        with pytest.raises(ValueError, match=f'n={n}'):
+            _mod().wilson_bounds(share, n)
+
+    @pytest.mark.parametrize('share', [-0.1, 1.5])
+    def test_a_share_outside_the_unit_interval_is_refused(self, share: float) -> None:
+        with pytest.raises(ValueError, match=f'share={share}, n=10'):
+            _mod().wilson_bounds(share, 10)
+
+
+class TestNearestRank95:
+    def test_is_the_2_5th_and_97_5th_nearest_rank_to_four_places(self) -> None:
+        assert _mod().nearest_rank95([k / 7 for k in range(40)]) == [0.0, 5.4286]
+
+    def test_an_empty_input_is_refused(self) -> None:
+        with pytest.raises(ValueError):
+            _mod().nearest_rank95([])
 
 
 class TestNearestRank:
@@ -145,21 +208,76 @@ class TestStratifiedBootstrap95:
     def test_draws_each_stratum_in_name_order_from_one_seeded_generator(self) -> None:
         units = self._units()
         weights = {'a': 2.0, 'b': 1.0}
-        members = {name: [unit for unit in units if unit.stratum == name] for name in ('a', 'b')}
-        draws = random.Random(9)
-        ratios = []
-        for _ in range(400):
-            picked = [
-                unit for name in ('a', 'b')
-                for unit in draws.choices(members[name], k=len(members[name]))
-            ]
-            ratios.append(
-                sum(weights[unit.stratum] * unit.numerator for unit in picked)
-                / sum(weights[unit.stratum] * unit.denominator for unit in picked)
-            )
-        ratios.sort()
-        expected = [round(ratios[math.ceil(percent * 4) - 1], 4) for percent in (2.5, 97.5)]
+        expected = _oracle_interval95(units, weights, resamples=400, seed=9)
         assert _mod().stratified_bootstrap95(units, weights, resamples=400, seed=9) == expected
+
+    def test_a_second_interval_over_a_drawn_layout_draws_nothing_more(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        stats = _mod()
+        draws = 0
+        original = random.Random.random
+
+        def counting(generator: random.Random) -> float:
+            nonlocal draws
+            draws += 1
+            return original(generator)
+
+        monkeypatch.setattr(random.Random, 'random', counting)
+        random.Random(1).choices(range(3), k=3)
+        assert draws == 3
+
+        weights = {'a': 1.0, 'b': 2.0}
+        first = (
+            [_unit('a', num) for num in (1, 0, 1, 1, 0, 0, 1)]
+            + [_unit('b', num) for num in (0, 1, 1, 0)]
+        )
+        second = (
+            [_unit('a', num) for num in (0, 0, 1, 0, 1, 0, 0)]
+            + [_unit('b', 1) for _ in range(4)]
+        )
+        stats.stratified_bootstrap95(first, weights, resamples=50, seed=20261128)
+        draws = 0
+        stats.stratified_bootstrap95(second, weights, resamples=50, seed=20261128)
+        assert draws == 0
+
+    def test_another_seed_over_a_drawn_layout_gives_that_seeds_interval(self) -> None:
+        stats = _mod()
+        units = self._units()
+        weights = {'a': 1.0, 'b': 2.0}
+        expected = {
+            seed: _oracle_interval95(units, weights, resamples=300, seed=seed)
+            for seed in (17, 18)
+        }
+        assert expected[17] != expected[18]
+
+        for seed in (17, 18):
+            assert stats.stratified_bootstrap95(
+                units, weights, resamples=300, seed=seed,
+            ) == expected[seed]
+
+    def test_a_second_interval_over_a_drawn_layout_reads_its_own_terms(self) -> None:
+        stats = _mod()
+        weights = {'a': 1.0, 'b': 3.0}
+        first = (
+            [_unit('a', num) for num in (1, 0, 1, 0, 1, 1, 0, 0, 1)]
+            + [_unit('b', num) for num in (1, 0, 0, 0, 1, 0)]
+        )
+        second = (
+            [_unit('a', num, 2) for num in (2, 0, 0, 1, 0, 0, 2, 1, 0)]
+            + [_unit('b', num) for num in (0, 1, 0, 1, 0, 1)]
+        )
+        first_expected = _oracle_interval95(first, weights, resamples=300, seed=13)
+        second_expected = _oracle_interval95(second, weights, resamples=300, seed=13)
+        assert first_expected != second_expected
+
+        assert stats.stratified_bootstrap95(first, weights, resamples=300, seed=13) == first_expected
+        assert stats.stratified_bootstrap95(second, weights, resamples=300, seed=13) == second_expected
+
+    def test_a_single_unit_has_a_point_interval(self) -> None:
+        assert _mod().stratified_bootstrap95(
+            [_unit('a', 1, 2)], {'a': 1.0}, resamples=50, seed=1,
+        ) == [0.5, 0.5]
 
     def test_no_units_has_no_interval(self) -> None:
         assert _mod().stratified_bootstrap95([], {'a': 1.0}, resamples=100, seed=1) is None

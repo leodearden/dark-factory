@@ -112,6 +112,12 @@ class EventType(StrEnum):
     cap_hit = 'cap_hit'
     lock_acquired = 'lock_acquired'
     lock_released = 'lock_released'
+    # A recovered merge request's task holds less than its journalled keys after
+    # orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds.restore.
+    # data: {request_id, cause (HoldShortfall there), restored: [keys],
+    # unheld: [keys] (empty when underivable), blockers: [{module, owner, kind}],
+    # error: repr of what failed, or None}
+    recovered_merge_hold_incomplete = 'recovered_merge_hold_incomplete'
     # Durable persist of the plan-tightened lock set on the success branch of
     # handle_blast_radius_expansion. Payload: {files, released, acquired,
     # persisted: bool}. Complements lock_released (reason='plan_refinement')
@@ -137,6 +143,16 @@ class EventType(StrEnum):
     # orchestrator/src/orchestrator/merge_lane/gates.py::declaration_coverage
     # (no rename arm).  Reading the series: docs/landed-scope-diff.md.
     landed_scope_diff = 'landed_scope_diff'
+    # A task's declared scope against what its merge landed, from
+    # orchestrator/src/orchestrator/declared_scope_outcome.py.  One row per
+    # done-time reconcile of a MEASURED merge diff, beside landed_scope_diff.
+    # data: {band, files_at_stamp, files_post_plan, files_landed, lines_total,
+    # lines_nontest}.  band/files_at_stamp: metadata.declared_scope, null when
+    # unstamped or unparseable (never 'undeclared').  files_post_plan: the
+    # metadata.files count this reconcile overwrites, null when the backend
+    # read failed.  lines_*: added+deleted lines of merge_sha^1..merge_sha,
+    # null (never 0) when git fails.  Reader: θ.
+    declared_scope_outcome = 'declared_scope_outcome'
     merge_attempt = 'merge_attempt'
     # The merge worker's POST-rebase verify verdict (task_id-keyed).  data:
     # {runner, merge_sha, passed, duration_ms, attempt, depth, speculative}
@@ -207,18 +223,16 @@ class EventType(StrEnum):
     #                genuine "absent" state here and 0 would be a lie rather
     #                than an absence (whereas every verify exercises at least
     #                one item, so chain_items has no absent state at all).
-    #                WHY IT EXISTS: the chain build is awaited INLINE on the
-    #                merge worker's dispatch path, so for its whole duration
-    #                _verifier_loop cannot run FINALIZE-HEAD -- an
-    #                already-green head verify can neither finalize nor land,
-    #                and nothing else can dispatch.  That is a per-round
-    #                DISPATCH STALL, not verify time, and the PRD's whole
-    #                justification for deep merge-ahead is throughput, so the
-    #                cost must be measurable before ζ raises the cap.  η1 reads
-    #                it alongside drain-time for exactly that attribution.
-    #                Measured by _deep_chain_placement, not by build_chain, so
-    #                it covers the FULL stall: lane acquisition, the sequential
-    #                merges, and the asyncio.timeout wrapper's overhead.
+    #                WHY IT EXISTS: the chain is built inside the dispatched
+    #                item's verify task (task 7824), on that verify's host
+    #                lease, before its tip verify starts.  That is BUILD time,
+    #                not verify time, and the PRD's whole justification for
+    #                deep merge-ahead is throughput, so the cost must be
+    #                measurable on its own; η1 reads it alongside drain-time
+    #                for exactly that attribution.  Measured by
+    #                _build_deep_chain, not by build_chain, so it covers the
+    #                whole build: lane acquisition, the sequential merges, and
+    #                the asyncio.timeout wrapper's overhead.
     # PLUS three always-present, nullable keys (task 5651): plan_hash,
     # cache_mode and units, defined by
     # orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields.
@@ -230,6 +244,12 @@ class EventType(StrEnum):
     # verify covers as built, dispatching one first; absent where unknown
     # (trains, shadow and solo-attribution verifies). Built by
     # orchestrator/src/orchestrator/merge_pool_facts.py::with_chain_members.
+    # PLUS chain_depth_reason (task 8528): always present, null when the
+    # dispatch never consulted the deep policy (kill switch, not
+    # chain-eligible, a task marked to verify un-chained, or a non-dispatch
+    # emitter such as shadow, the history leg or a train re-verify);
+    # otherwise the wire shape of
+    # orchestrator/src/orchestrator/merge_verify_facts.py::ChainDepthReason.wire.
     merge_verify = 'merge_verify'
     # The merge lane cancelled a still-running merge verify (task 8523).
     # task_id-keyed, phase='merge'; emitted by
@@ -247,9 +267,14 @@ class EventType(StrEnum):
     # measured_at: ISO-8601 str} — the suppressed pytest node-ids, the merge
     # commit whose verify was suppressed, and when the suppression was decided.
     merge_flake_suppressed = 'merge_flake_suppressed'
+    # One row per flake-debt resolution pass, zero-row passes included, so an hour
+    # with no row means the service is not running.  Producer:
+    # harness.py::Harness._run_flake_debt_resolution_pass; data:
+    # flake_debt_drain.py::ResolutionPassReport.event_data.
+    flake_debt_resolution_pass = 'flake_debt_resolution_pass'
     # One firing of Abort trigger 3 (no in-flight verify progress for a full
-    # budget) in orchestrator/src/orchestrator/merge_lane/worker.py::
-    # SpeculativeMergeWorker._run_inflight_verify, requeue and cap-out alike.
+    # budget) in orchestrator/src/orchestrator/merge_lane/inflight_verify.py::
+    # InflightVerifyRun._abort_no_progress, requeue and cap-out alike.
     # task_id-keyed, phase='merge'; data is defined by
     # orchestrator/src/orchestrator/merge_lane/no_progress_abort.py::
     # NoProgressAbort.event_data.
@@ -293,9 +318,12 @@ class EventType(StrEnum):
     #     {merge_commit, shadow_compare, warm_test_count, cold_test_count}.
     verdict_parity_ok = 'verdict_parity_ok'
     # A due drift check could not acquire both host slots within its settle
-    # window, so it ran nothing and re-arms for the next landing.  Producer:
+    # window, or a warm lane where a pool is configured, so it ran nothing and
+    # re-arms for the next landing.  Producer:
     # merge_lane/drift.py::_run_drift_check.  Payload {merge_sha,
-    # consecutive_deferrals, hosts}, hosts being HostAllocator.host_states().
+    # consecutive_deferrals, hosts, cause, detail}, hosts being
+    # HostAllocator.host_states(), cause a DriftDeferralCause value and detail
+    # the cause's own report (why no warm lane could be seeded), else null.
     drift_check_deferred = 'drift_check_deferred'
     # Land-time remote-green cross-check (task 2822, fix b) telemetry. The
     # AGREE case reuses verdict_parity_ok above; these two give the divergence
@@ -376,6 +404,18 @@ class EventType(StrEnum):
     # escalation (task 2757; Reify 5120 RCA RC-2).  task_id-keyed; payload shape:
     # {reason, category, failure_category, cause_hint}.
     merge_blocked = 'merge_blocked'
+    # One merge pre-verify screen run (task 7919); payload: merge_lane/screen.py::MergeScreen.
+    merge_screen = 'merge_screen'
+    # A resumed task branch whose HEAD does not merge cleanly onto main, found at
+    # dispatch start before planning (task 7736).  Sole emit site:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._settle_conflicting_base,
+    # once per such dispatch.  task_id-keyed.  data, written by
+    # orchestrator/src/orchestrator/dispatch_base.py::BaseConflict.to_event_payload:
+    #   {main_sha, head_sha, conflicted_paths, conflicted_paths_total,
+    #    counterpart_task_ids}
+    # in task 7302's ConflictEvidence spelling; counterpart_task_ids is [] because
+    # the conflict is against main itself.
+    dispatch_base_conflict = 'dispatch_base_conflict'
     # PRD merge-worktree-lifecycle-integrity §4 C4 (task 2930/η): the serial-lane
     # TRIPWIRE — a second concurrent LOCAL merge verify was dispatched while the
     # _MERGE_AHEAD_BOUND-derived per-host in-flight bound is 1.  DETECTION ONLY:
@@ -405,6 +445,10 @@ class EventType(StrEnum):
     # in-worktree path is None-safe (correctness fix still applies; only the
     # event is dispatch-local, mirroring merge_flake_suppressed).
     trivial_pass_escalated = 'trivial_pass_escalated'
+    # Task 5411: the merge gate a post-merge verify took, narrow or full, and what it ran
+    # (docs/narrow-merge-gate.md). task_id-keyed; data carries {resolution, miss_reason,
+    # miss_path, changed_paths, commands (None on the full gate), passed, base_sha, merge_sha}.
+    merge_gate_resolution = 'merge_gate_resolution'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -418,10 +462,13 @@ class EventType(StrEnum):
     #
     # runner_synced: emitted when the remote was brought current with the
     # dispatcher — a gate checkout built for the deployed sha (right after
-    # runner_stale, kind='gate_checkout'), or the project checkout's main ref
-    # mirror-forced after a non-fast-forward (kind='project_main_mirror').  data
-    # carries {runner, kind, from_head, to_head, forced}; forced is True only on
-    # the project-main mirror arm.
+    # runner_stale, kind='gate_checkout'), the project checkout's main ref
+    # mirror-forced after a non-fast-forward (kind='project_main_mirror'), or
+    # the project checkout's tags force-mirrored after a plain tag push was
+    # refused twice, the retry ruling out a ref-lock race between roles
+    # (kind='project_tag_mirror'; from_head/to_head null, a tag set has no
+    # single head).  data carries {runner, kind, from_head, to_head, forced};
+    # forced is True on both project mirror arms and False on gate_checkout.
     runner_stale = 'runner_stale'
     runner_synced = 'runner_synced'
     # Task 6565 (design D1): the process's deployed sha is flagged — HEAD moved
@@ -729,6 +776,11 @@ class EventType(StrEnum):
     # when the pin becomes blocked, then at most once per
     # pin_blocked_emit_interval_secs while it stays blocked.
     pin_blocked = 'pin_blocked'
+    # A dispatch candidate was refused its locks by parks alone, none of which
+    # outranks it (task 6328).  Producer, and the one statement of the payload:
+    # scheduler.py::Scheduler._note_park_refusal.  Emitted once the refusal has
+    # lasted park_refused_emit_interval_secs, then at most once per that interval.
+    park_refused = 'park_refused'
     # The starvation watchdog fired on a task (task 3821).  Producer, and the
     # one statement of the payload: scheduler.py::Scheduler._deliver_starvation_finding,
     # whose pin fields come from starvation_watchdog.py::PinOutcome.as_payload;
@@ -1048,10 +1100,13 @@ class EventType(StrEnum):
     #   (landlock/bwrap) OR the explicit ``backend=none`` operator escape hatch
     #   (still emitted — data.backend lets γ1 distinguish deliberately-
     #   unsandboxed from real containment without a third event type).
-    #   role/task_id are first-class columns. Payload: {backend, digest} —
+    #   role/task_id are first-class columns. Payload:
+    #   {backend, digest[, docs_main_paths]} —
     #   ``digest`` is WriteSet.digest(), the STABLE sha256 of the resolved
     #   writable set so an operator can diff exactly what a given invocation
-    #   could touch (INV-2 structured facts). Consumed by γ1's soak predicate.
+    #   could touch (INV-2 structured facts). ``docs_main_paths`` is present
+    #   only when the docs-only project_root grant fired. Consumed by γ1's
+    #   soak predicate.
     sandbox_applied = 'sandbox_applied'
 
     # Recovery-decision emission (PRD plans/task-escalation-state-graph-prd.md
@@ -1158,6 +1213,8 @@ class EventType(StrEnum):
     #    outcome,           # 'returned' | 'raised'; a raised plan's legs never came back: []
     #    order,             # the legs' common order; null if a reload changed it mid-plan, or no legs
     #    plan_arrival_at, completed_at,
+    #    priority_at_arrival,  # {tier, base_tier, pinned, age_secs, age_from} read when the plan
+    #                          # began; null for a plan with no priority lookup or no task (task 8261)
     #    legs: [verify_admission_record.py::AdmissionLeg.to_dict()]}
     verify_admission_plan = 'verify_admission_plan'
     # verify_admission_heartbeat — from the harness watch
@@ -1307,6 +1364,25 @@ class MergeFinalizedKey(Enum):
 _MERGE_FINALIZED_INDEXES = '\n'.join(key.index_ddl for key in MergeFinalizedKey)
 
 
+
+def _event_row_dict(row: tuple) -> dict:
+    """One ``events`` row selected as the fetch readers select it, ``data`` parsed."""
+    (row_id, timestamp, run_id, task_id, evt_type, phase,
+     role, raw_data, cost_usd, duration_ms) = row
+    return {
+        'id': row_id,
+        'timestamp': timestamp,
+        'run_id': run_id,
+        'task_id': task_id,
+        'event_type': evt_type,
+        'phase': phase,
+        'role': role,
+        'data': json.loads(raw_data) if raw_data else {},
+        'cost_usd': cost_usd,
+        'duration_ms': duration_ms,
+    }
+
+
 class EventStore:
     """Append-only SQLite event store.
 
@@ -1362,12 +1438,15 @@ class EventStore:
         data: dict | None = None,
         cost_usd: float | None = None,
         duration_ms: int | None = None,
-    ) -> None:
-        """Write a single event row.  Never raises."""
+    ) -> int | None:
+        """Write a single event row.  Never raises.
+
+        Returns the inserted row's id, or None when the write failed.
+        """
         try:
             conn = self._connect()
             try:
-                conn.execute(
+                cursor = conn.execute(
                     'INSERT INTO events '
                     '(timestamp, run_id, task_id, event_type, phase, role, '
                     ' data, cost_usd, duration_ms) '
@@ -1385,10 +1464,12 @@ class EventStore:
                     ),
                 )
                 conn.commit()
+                return cursor.lastrowid
             finally:
                 conn.close()
         except Exception:
             logger.warning('event_store.emit failed', exc_info=True)
+            return None
 
     def latest_merge_finalized(
         self,
@@ -1575,6 +1656,31 @@ class EventStore:
             logger.warning('event_store.fetch_events_by_type failed', exc_info=True)
             return []
 
+    def fetch_recent_events_by_type(self, event_type: str | EventType, *, limit: int) -> list[dict]:
+        """Return the newest *limit* events of *event_type* across ALL runs, oldest first.
+
+        Rows are shaped as :meth:`fetch_events_by_type_all_runs` returns them.
+        Errors are logged and return [] (read path is fire-safe).
+        """
+        try:
+            type_str = event_type.value if isinstance(event_type, EventType) else str(event_type)
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    'SELECT id, timestamp, run_id, task_id, event_type, phase, role, '
+                    '       data, cost_usd, duration_ms '
+                    'FROM events '
+                    'WHERE event_type = ? '
+                    'ORDER BY id DESC LIMIT ?',
+                    (type_str, limit),
+                ).fetchall()
+            finally:
+                conn.close()
+            return [_event_row_dict(row) for row in reversed(rows)]
+        except Exception:
+            logger.warning('event_store.fetch_recent_events_by_type failed', exc_info=True)
+            return []
+
     def fetch_events_by_type_all_runs(
         self, event_type: str | EventType, *, task_id: str | None = None,
     ) -> list[dict]:
@@ -1611,23 +1717,7 @@ class EventStore:
                 rows = conn.execute(sql, tuple(params)).fetchall()
             finally:
                 conn.close()
-            result = []
-            for row in rows:
-                (row_id, timestamp, run_id, row_task_id, evt_type, phase,
-                 role, raw_data, cost_usd, duration_ms) = row
-                result.append({
-                    'id': row_id,
-                    'timestamp': timestamp,
-                    'run_id': run_id,
-                    'task_id': row_task_id,
-                    'event_type': evt_type,
-                    'phase': phase,
-                    'role': role,
-                    'data': json.loads(raw_data) if raw_data else {},
-                    'cost_usd': cost_usd,
-                    'duration_ms': duration_ms,
-                })
-            return result
+            return [_event_row_dict(row) for row in rows]
         except Exception:
             logger.warning(
                 'event_store.fetch_events_by_type_all_runs failed', exc_info=True

@@ -1,7 +1,13 @@
 """Where a relative fused-memory data path is anchored: the checkout this package was imported from, never the process CWD (task 5462)."""
 
+from __future__ import annotations
+
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from fused_memory.config.schema import FusedMemoryConfig
 
 
 def holds_fused_memory_checkout(root: Path) -> bool:
@@ -23,3 +29,13 @@ def anchor_at_checkout(path: str) -> str:
             'fused-memory/ checkout (a non-editable install?); configure it as an absolute path'
         )
     return str(CHECKOUT_ROOT / path)
+
+
+def resolve_data_dir(config: FusedMemoryConfig) -> Path:
+    """The server's absolute reconciliation data dir: ``reconciliation.data_dir`` when reconciliation is configured, else ``<checkout>/data``.
+
+    It holds the reconciliation-family stores: journal, ledger, event buffer,
+    tickets, curator and report state, write journal, topic clusters and the
+    markup residue spool.
+    """
+    return Path(anchor_at_checkout(config.reconciliation.data_dir if config.reconciliation else 'data'))

@@ -179,7 +179,7 @@ class TestBeforeDoneRunsUnderConfiguredProjectRoot:
 
         assert outcome == WorkflowOutcome.DONE
         assert marker.read_text().strip() == str(project_root.resolve())
-        assert _done_provenance_kind(scheduler) == 'deterministic-deploy'
+        assert _done_provenance_kind(scheduler) == 'deterministic-deploy-unverified'
 
     async def test_predicate_runs_relative_script_in_project_root(
         self, project_root: Path, elsewhere: Path, marker: Path, queue: EscalationQueue,
@@ -332,7 +332,10 @@ class TestSelfTargetRefusesUnrunnableScript:
         assert "action='resume' marks the task done without one" in esc.detail, esc.detail
         assert f'restart {own_unit} by hand before resuming' in esc.detail, esc.detail
         _write_self_restart_script(project_root, 0o755)
-        queue.resolve(esc.id, 'script reinstalled, unit restarted by hand', resolved_by='human')
+        queue.resolve(
+            esc.id, 'script reinstalled, unit restarted by hand', resolved_by='human',
+            resolution_class='actionable',
+        )
 
         scheduler = _scheduler(task, project_root)
         runner = DeterministicRunner(
@@ -637,7 +640,9 @@ class TestRefusedBeforeDoneIsANamedInfraIssue:
         )
         assert await runner.run(_assignment(refused_task)) == WorkflowOutcome.BLOCKED
         [esc] = queue.get_by_task('9117', status='pending')
-        queue.resolve(esc.id, 'cwd fixed via update_task', resolved_by='human')
+        queue.resolve(
+            esc.id, 'cwd fixed via update_task', resolved_by='human', resolution_class='actionable',
+        )
 
         fixed_task = _task('9117', fixed)
         scheduler = _scheduler(fixed_task, project_root)
@@ -646,4 +651,4 @@ class TestRefusedBeforeDoneIsANamedInfraIssue:
 
         assert outcome == WorkflowOutcome.DONE
         assert marker.read_text().strip() == str(project_root.resolve())
-        assert _done_provenance_kind(scheduler) == 'deterministic-deploy'
+        assert _done_provenance_kind(scheduler) == 'deterministic-deploy-unverified'

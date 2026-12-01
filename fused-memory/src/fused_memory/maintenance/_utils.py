@@ -14,15 +14,22 @@ changes every operator script.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
 from collections.abc import AsyncIterator, Generator
 from enum import StrEnum
-from typing import assert_never
+from typing import TYPE_CHECKING, assert_never
 
+from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.models.scope import configured_known_projects_map
 from fused_memory.services import memory_service
+from fused_memory.services.write_journal import WriteJournal
+
+if TYPE_CHECKING:
+    from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
 
 logger = logging.getLogger(__name__)
 
@@ -30,12 +37,16 @@ logger = logging.getLogger(__name__)
 class ServiceOpen(StrEnum):
     """How :func:`maintenance_service` opens the service it yields.
 
-    * ``FULL`` awaits ``initialize()``: every backend, startup maintenance and
-      the durable queue.
-    * ``READS`` awaits ``initialize_for_reads()``: the stores a read-only run
-      needs, and nothing that writes.
-    * ``NONE`` awaits nothing; only the backends that connect lazily on first
-      use are ever reached.
+    * ``FULL`` opens the write journal, then awaits ``initialize()``: every
+      backend, startup maintenance and the durable queue's store, which is
+      opened but runs no worker.
+    * ``READS`` opens the write journal, then awaits ``initialize_for_reads()``:
+      the stores a read-only run needs, and no queue store.
+    * ``NONE`` opens nothing; only the backends that connect lazily on first
+      use are ever reached. The write journal stays unopened, so a write still
+      succeeds but its journal rows are dropped with a logged WARNING or ERROR
+      (Layer-1 and backend-op drops are counted in ``journal_drop_stats``),
+      and a journal read raises ``RuntimeError``.
     """
 
     FULL = 'full'
@@ -77,11 +88,15 @@ def override_config_path(config_path: str | None) -> Generator[None, None, None]
             os.environ['CONFIG_PATH'] = old_value
 
 
-async def _open(service: memory_service.MemoryService, open_as: ServiceOpen) -> None:
+async def _open(
+    service: memory_service.MemoryService, journal: WriteJournal, open_as: ServiceOpen,
+) -> None:
     match open_as:
         case ServiceOpen.FULL:
+            await journal.initialize()
             await service.initialize()
         case ServiceOpen.READS:
+            await journal.initialize()
             await service.initialize_for_reads()
         case ServiceOpen.NONE:
             pass
@@ -95,6 +110,7 @@ async def maintenance_service(
     *,
     config: FusedMemoryConfig | None = None,
     open_as: ServiceOpen = ServiceOpen.FULL,
+    recon_ledger: ReconLedgerStore | None = None,
 ) -> AsyncIterator[tuple[FusedMemoryConfig, memory_service.MemoryService]]:
     """Construct, open and always close the one MemoryService an operator run uses.
 
@@ -109,6 +125,13 @@ async def maintenance_service(
     ValueError, raised before anything is constructed, as is an *open_as* that
     is not a :class:`ServiceOpen`.
 
+    The service is built with the live collaborators (S26-4): the write
+    journal under the server's data dir (``resolve_data_dir``) and the project
+    registry ``configured_known_projects_map`` derives, so a script journals
+    and escalates where the server does.  *recon_ledger*, when given, is the
+    already-opened ledger the service reads; its caller owns its close.  The
+    service's own close() closes the journal.
+
     *open_as* picks the opening (see :class:`ServiceOpen`).  The service is
     closed on every exit once it exists, including after a failed opening, so
     a caller never holds a half-open service.  A close error is logged, never
@@ -116,6 +139,10 @@ async def maintenance_service(
 
     The class is looked up on ``fused_memory.services.memory_service`` at call
     time, which is the seam tests replace it on.
+
+    The service is never started.  A script's queued Graphiti leg lands when
+    the server next starts workers for that group, and ``get_queue_stats``'
+    ``oldest_pending_age_seconds`` reports the hold.
 
     A caller that turns a failed opening into its own error maps the entry
     alone, never the body. Enter the factory on a ``contextlib.AsyncExitStack``
@@ -151,8 +178,15 @@ async def maintenance_service(
         try:
             if config is None:
                 config = FusedMemoryConfig()
-            service = memory_service.MemoryService(config)
-            await _open(service, open_as)
+            journal = WriteJournal(resolve_data_dir(config))
+            known_projects = await asyncio.to_thread(configured_known_projects_map, config.taskmaster)
+            service = memory_service.MemoryService(
+                config,
+                write_journal=journal,
+                known_projects=known_projects,
+                recon_ledger=recon_ledger,
+            )
+            await _open(service, journal, open_as)
             yield config, service
         finally:
             if service is not None:

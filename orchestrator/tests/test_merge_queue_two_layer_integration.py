@@ -62,6 +62,7 @@ from typing import Literal
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config
 from escalation.queue import EscalationQueue
 
@@ -106,16 +107,14 @@ _BREAKER_SENTINEL = '__no_landings_breaker__'
 # ── Repo seeding ──────────────────────────────────────────────────────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a git repo with README.md + shared.txt + disjoint.txt on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    (repo / 'shared.txt').write_text('line1\nline2\nline3\n')
-    (repo / 'disjoint.txt').write_text('disjoint-line1\ndisjoint-line2\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+_REPO_SEED = RepoSeed(
+    files=(
+        ('README.md', '# Test\n'),
+        ('shared.txt', 'line1\nline2\nline3\n'),
+        ('disjoint.txt', 'disjoint-line1\ndisjoint-line2\n'),
+    ),
+    message='Initial commit',
+)
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -123,10 +122,7 @@ async def _setup_repo(repo: Path) -> None:
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo', _REPO_SEED)
 
 
 @pytest.fixture
@@ -338,7 +334,7 @@ async def _create_frozen_tip_commit(
 ) -> str:
     """Commit a change directly on main (simulates a frozen-prefix merge commit).
 
-    Assumes the current branch is already 'main' (left by _setup_repo).
+    Assumes the current branch is already 'main' (left by seed_repo).
     Returns the resulting commit SHA.
     """
     (repo / filename).write_text(content)

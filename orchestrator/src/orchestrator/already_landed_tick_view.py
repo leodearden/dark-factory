@@ -13,6 +13,12 @@ main, can only cost a missed auto-done, never cause a false one (task 4900; see
 ``orchestrator/src/orchestrator/git_ops.py::GitOps.find_merge_marker``'s
 branch-existence gate).
 
+The view's ``main_sha`` is main's tip when the view was read. The gate keys its
+silent-abstain memo on it
+(``orchestrator/src/orchestrator/already_landed_abstain_memo.py``). Like the
+branch list it can only make the gate abstain: a main move during a consult is
+seen at the next consult.
+
 ``PendingEscalationsByTask`` is one read of the pending escalation store per
 consult, grouped by task id (task 8073). For a task id it lists exactly the rows
 ``escalation/src/escalation/queue.py::EscalationQueue.get_by_task`` returns with
@@ -48,13 +54,21 @@ PendingEscalationsByTask: TypeAlias = 'Mapping[str, Sequence[Escalation]]'
 
 @dataclass(frozen=True)
 class AlreadyLandedTickView:
-    """Local branch names at read time; ``None`` when git could not enumerate them."""
+    """Local branch names and main's tip at read time.
+
+    ``local_branches`` is ``None`` when git could not enumerate them;
+    ``main_sha`` is ``None`` when main's ref could not be resolved.
+    """
 
     local_branches: frozenset[str] | None
+    main_sha: str | None = None
 
 
 async def read_already_landed_tick_view(git_ops: GitOps) -> AlreadyLandedTickView:
-    return AlreadyLandedTickView(local_branches=await git_ops.list_local_branches())
+    return AlreadyLandedTickView(
+        local_branches=await git_ops.list_local_branches(),
+        main_sha=await git_ops.resolve_branch_sha(git_ops.config.main_branch),
+    )
 
 
 async def branch_absent_and_unmarked(

@@ -1,15 +1,23 @@
 """Per-task isolated Claude Code config directory.
 
-Each task gets its own ``CLAUDE_CONFIG_DIR`` so that:
-- ``.credentials.json`` can be rewritten per-account without races
-- ``--resume`` reads the correct credential (not the global one)
-- Sessions are stored per-task, avoiding cross-task contamination
+Each task (or investigation, or process) gets its own ``CLAUDE_CONFIG_DIR`` so
+that:
+- the CLI's session JSONL lands at
+  ``<dir>/projects/<cwd-slug>/<session_id>.jsonl``, where ``--resume`` and
+  session lookup by session_id find it and :mod:`shared.transcript_archive`
+  can collect it;
+- sessions stay per-task, avoiding cross-task contamination;
+- ``~/.claude`` settings are shared through symlinks.
+
+The dir holds no credential: each call authenticates from the
+``CLAUDE_CODE_OAUTH_TOKEN`` its caller sets.  The CLI also ignores a
+``.credentials.json`` of the shape this module used to write (task 3995,
+CLI 2.1.284).
 """
 
 from __future__ import annotations
 
 import atexit
-import json
 import logging
 import os
 import re
@@ -40,7 +48,6 @@ def ambient_config_dir(environ: Mapping[str, str] = os.environ) -> Path:
 # Do NOT include projects/, sessions/, telemetry/ — those must be per-task.
 _SYMLINK_FILES = ['settings.json', 'settings.local.json']
 
-_CREDENTIALS_FILE = '.credentials.json'
 
 # Single source of truth for the config-dir naming template. Both
 # TaskConfigDir.__init__ (which constructs the names) and
@@ -70,6 +77,7 @@ def sweep_stale_pid_dirs(
     min_age_secs: float = 300.0,
     deadline_secs: float = 5.0,
     reclaim: Callable[[Path], object] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
     """Remove ``{prefix}*`` directories whose embedded trailing PID is dead.
 
@@ -83,8 +91,9 @@ def sweep_stale_pid_dirs(
     WARNING and excluded from the count, so the operator-visible tally can
     never overstate the drain.
 
-    Best-effort by contract: a glob matching nothing is a silent no-op and the
-    function never raises.
+    Best-effort by contract: a missing base directory, or one with no matching
+    entry, is a silent no-op; one that cannot be listed is logged at WARNING;
+    the function never raises.
 
     Safety — three independent conservative guards, all of which must pass
     before anything is deleted:
@@ -107,11 +116,17 @@ def sweep_stale_pid_dirs(
     synchronously on the event-loop thread at startup, and the pathological
     /tmp this guards against has a 40 MB directory inode — a full readdir plus
     hundreds of thousands of ``rmtree`` calls could stall startup for minutes.
-    A wall-clock deadline is the right bound because the population still
-    drains fully across successive process starts, whereas a hard removal cap
-    would leave a permanent residue. A bounded stop is logged at WARNING with
-    examined/removed counts and says so explicitly — it must never read as
-    "swept everything".
+    The bound covers the directory READ itself: the walk is a lazy
+    ``os.scandir`` checked against the deadline on every entry, never
+    ``Path.glob``, which lists the whole directory before its first yield
+    (``shared/tests/test_config_dir.py::TestSweepStalePidDirsBounding::test_deadline_bounds_the_directory_read_not_only_the_matches``).
+    The deadline is measured on *clock*. Bounding time rather than removals has
+    a price: successive process starts drain the population fully only while
+    some start reads the whole directory inside the deadline. Under sustained
+    overload every sweep stops at about the same point of the directory's
+    stable readdir order, and the dirs past that point are left in place. A
+    bounded stop is logged at WARNING with examined/removed counts and says so
+    explicitly — it must never read as "swept everything".
 
     Blast radius is *prefix-scoped* — the caller passes the full prefix (e.g.
     ``CONFIG_DIR_PREFIX + 'usage-gate-probe-'``), never the bare
@@ -136,57 +151,80 @@ def sweep_stale_pid_dirs(
     is documented here rather than defended in code.
     """
     base = base_dir or Path(tempfile.gettempdir())
-    deadline = time.monotonic() + deadline_secs
+    deadline = clock() + deadline_secs
     now = time.time()
     removed = 0
     examined = 0
     try:
-        for path in base.glob(f'{prefix}*'):
-            if time.monotonic() >= deadline:
-                logger.warning(
-                    'sweep_stale_pid_dirs(%s): stopped on the %.1fs deadline — this sweep '
-                    'is INCOMPLETE (examined %d, removed %d). Remaining stale dirs are '
-                    'reclaimed by subsequent sweeps.',
-                    prefix, deadline_secs, examined, removed,
-                )
-                break
-            examined += 1
-            if path.is_symlink() or not path.is_dir():
-                continue
-            match = _PID_SUFFIX_RE.search(path.name)
-            if match is None:
-                continue
-            if pid_alive(int(match.group(1))):
-                continue
-            try:
-                if now - path.stat().st_mtime < min_age_secs:
-                    continue
-                # Deliberately NOT ignore_errors=True. A genuinely unremovable
-                # dir (EACCES, EBUSY, an immutable inode, a partially-removed
-                # tree) must raise so the handler below is live: with errors
-                # ignored, `removed` would count a removal that never happened
-                # and the operator-visible "reclaimed N" INFO would report a
-                # drain that did not occur.
-                (shutil.rmtree if reclaim is None else reclaim)(path)
-            except FileNotFoundError:
-                # Raced by a concurrent sweeper — the fleet restarts its units
-                # together, so several gates can sweep at once — or by the OS
-                # tmp reaper. Already reclaimed: not ours to count, and not a
-                # failure worth a WARNING either.
-                continue
-            except OSError:
-                logger.warning(
-                    'sweep_stale_pid_dirs(%s): failed to reclaim %s — skipping it and '
-                    'continuing the sweep', prefix, path, exc_info=True,
-                )
-                continue
-            removed += 1
+        with os.scandir(base) as entries:
+            for entry in entries:
+                if clock() >= deadline:
+                    _warn_sweep_incomplete(prefix, deadline_secs, examined, removed)
+                    break
+                examined += 1
+                path = _dead_pid_dir(entry, prefix)
+                if path is not None and _reclaim_if_aged(path, prefix, now, min_age_secs, reclaim):
+                    removed += 1
+    except FileNotFoundError:
+        pass
     except OSError:
         logger.warning(
             'sweep_stale_pid_dirs(%s): could not scan %s — skipping the sweep',
             prefix, base, exc_info=True,
         )
     return removed
+
+
+def _dead_pid_dir(entry: os.DirEntry[str], prefix: str) -> Path | None:
+    """*entry*'s path when it is a real directory under *prefix* whose trailing PID is dead."""
+    if not entry.name.startswith(prefix) or not entry.is_dir(follow_symlinks=False):
+        return None
+    match = _PID_SUFFIX_RE.search(entry.name)
+    if match is None or pid_alive(int(match.group(1))):
+        return None
+    return Path(entry.path)
+
+
+def _reclaim_if_aged(
+    path: Path,
+    prefix: str,
+    now: float,
+    min_age_secs: float,
+    reclaim: Callable[[Path], object] | None,
+) -> bool:
+    """Reclaim *path* once it is past the mtime floor; return whether this call removed it."""
+    try:
+        if now - path.stat().st_mtime < min_age_secs:
+            return False
+        # Deliberately NOT ignore_errors=True. A genuinely unremovable
+        # dir (EACCES, EBUSY, an immutable inode, a partially-removed
+        # tree) must raise so the handler below is live: with errors
+        # ignored, the sweep would count a removal that never happened
+        # and the operator-visible "reclaimed N" INFO would report a
+        # drain that did not occur.
+        (shutil.rmtree if reclaim is None else reclaim)(path)
+    except FileNotFoundError:
+        # Raced by a concurrent sweeper — the fleet restarts its units
+        # together, so several gates can sweep at once — or by the OS
+        # tmp reaper. Already reclaimed: not ours to count, and not a
+        # failure worth a WARNING either.
+        return False
+    except OSError:
+        logger.warning(
+            'sweep_stale_pid_dirs(%s): failed to reclaim %s — skipping it and '
+            'continuing the sweep', prefix, path, exc_info=True,
+        )
+        return False
+    return True
+
+
+def _warn_sweep_incomplete(prefix: str, deadline_secs: float, examined: int, removed: int) -> None:
+    logger.warning(
+        'sweep_stale_pid_dirs(%s): stopped on the %.1fs deadline — this sweep '
+        'is INCOMPLETE (examined %d, removed %d). Remaining stale dirs are left '
+        'for subsequent sweeps.',
+        prefix, deadline_secs, examined, removed,
+    )
 
 
 #: Prefixes already swept in this process, by :func:`sweep_stale_pid_dirs_once`.
@@ -300,8 +338,9 @@ def reset_sweep_once_state(prefix: str | None = None) -> None:
 class TaskConfigDir:
     """Manages an isolated ``CLAUDE_CONFIG_DIR`` for a single task.
 
-    On creation, symlinks shared config from ``~/.claude/`` and provides
-    a ``write_credentials()`` method to set per-invocation OAuth tokens.
+    On creation, symlinks shared settings from ``~/.claude/``.  The dir holds
+    session state only; the caller authenticates each invocation by setting
+    ``CLAUDE_CODE_OAUTH_TOKEN``.
     """
 
     def __init__(
@@ -352,28 +391,17 @@ class TaskConfigDir:
                 except OSError as e:
                     logger.warning('Failed to symlink %s → %s: %s', src, dst, e)
 
-    def write_credentials(self, oauth_token: str) -> None:
-        """Write ``.credentials.json`` with the given OAuth token."""
-        # Recreate dir if a previous `claude` CLI process removed it.
-        # Diagnosed 2026-04-13: reviewer_comprehensive hit FileNotFoundError
-        # on the second review cycle — root cause unclear, but defensive
-        # mkdir prevents the failure.
-        if not self._dir.exists():
-            logger.warning('Config dir %s was deleted — recreating', self._dir)
-        self._dir.mkdir(parents=True, exist_ok=True)
-        creds = {
-            'claudeAiOauth': {
-                'accessToken': oauth_token,
-            },
-        }
-        creds_path = self._dir / _CREDENTIALS_FILE
-        creds_path.write_text(json.dumps(creds))
-        # Restrict permissions (token is sensitive)
-        creds_path.chmod(0o600)
+    def recreate_if_missing(self) -> None:
+        """Restore the dir as construction left it if something removed it since.
 
-    def remove_credentials(self) -> None:
-        """Delete the written OAuth token, keeping the session transcripts."""
-        (self._dir / _CREDENTIALS_FILE).unlink(missing_ok=True)
+        Callers run this before each CLI spawn: neither the CLI nor a sandbox
+        grant for the dir can be relied on to supply a missing one.
+        """
+        if self._dir.exists():
+            return
+        logger.warning('Config dir %s was deleted — recreating', self._dir)
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._setup_symlinks()
 
     @property
     def path(self) -> Path:

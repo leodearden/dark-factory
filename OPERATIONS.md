@@ -272,11 +272,11 @@ project that has none, and it will not add the flake tables to a
 `runs.db` that lacks them — it prints `NO LEDGER` / `NO FLAKE TABLES`
 and exits 0 instead. On a ledger that predates the due list, its first read adds that one empty table, as every ledger entry point does.
 
-**The due list and `filing pending`.** A suppressed test no longer gets its de-flake task during the merge. The merge writes the test's occurrence row and one item on the ledger's due list (`flake_debt_due`, in the same `runs.db`) in one local transaction, and the orchestrator's `flake-debt-drain` background service files the owner afterwards, every 30 seconds, through the same `open_debt` rule as before. Until that filing completes, an open debt row with no owner and an item on the due list reads `filing pending since <time>` (its oldest item's enqueue time): expected, and normally gone within a minute. An ownerless row with no item still reads `*** NO OWNER (invariant breach) ***`. The `due list:` line gives the list's size and the age of its oldest item, and says `PAST THE 30-MINUTE BOUND` once that item has waited longer. A failed filing is retried after 5 minutes, then 10, 20, 40, and hourly after that; nothing is dropped, and nothing caps how many de-flake tasks a burst files. A suppression at a merge sha that does not contain a finished de-flake task's fix closes that task's cycle without a regression escalation.
+**The due list and `filing pending`.** A suppressed test no longer gets its de-flake task during the merge. The merge writes the test's occurrence row and one item on the ledger's due list (`flake_debt_due`, in the same `runs.db`) in one local transaction, and the orchestrator's `flake-debt-drain` background service files the owner afterwards, every 30 seconds, through the same `open_debt` rule as before. Beside it, the `flake-debt-resolution` service closes, hourly, the cycle of every open row whose owner reads back done (see `OWNER DONE` below). Until that filing completes, an open debt row with no owner and an item on the due list reads `filing pending since <time>` (its oldest item's enqueue time): expected, and normally gone within a minute. An ownerless row with no item still reads `*** NO OWNER (invariant breach) ***`. The `due list:` line gives the list's size and the age of its oldest item, and says `PAST THE 30-MINUTE BOUND` once that item has waited longer. A failed filing is retried after 5 minutes, then 10, 20, 40, and hourly after that; nothing is dropped, and nothing caps how many de-flake tasks a burst files. A suppression at a merge sha that does not contain a finished de-flake task's fix closes that task's cycle without a regression escalation.
 
 **Owner markers.** A stored owner is only a pointer, so the report reads every open row's owner live and marks the row when no live task owns the test. Each marker is a §5.9 breach, and the non-convergence line counts them as `owner_done=` and `owner_closed=`.
 
-- `OWNER DONE, DEBT CYCLE NOT CLOSED`: the de-flake task finished, but the ledger never closed its cycle. Closing is lazy today: the test's next suppression closes it, and θ's sweep will once task 3792 lands. If the marker is still there after a later suppression, the orchestrator log's `could not read owner` warning says why `get_task` keeps failing.
+- `OWNER DONE, DEBT CYCLE NOT CLOSED`: the de-flake task finished, but the ledger has not closed its cycle yet. The orchestrator's `flake-debt-resolution` background service closes such cycles hourly, as does the test's next suppression. Each pass writes one `flake_debt_resolution_pass` event (`examined`, `resolved`, `owner_unreadable`, `stop`), an empty pass included, so an hour with no event means the service is not running. A pass reads at most 50 owned rows, resuming where the last pass stopped, so a larger backlog takes more than one pass. It stops at the first owner it cannot read, so `owner_unreadable` is 0 or 1, never a count, and `stop` is then `task_client_failed`; `stop` is `ledger_unreadable` when `runs.db` could not be read, which is not an empty backlog. The first pass runs an hour after the orchestrator starts, and the resume point lives in memory, so a restart starts the walk again from the first row. A marker that survives a pass that reached its row means `get_task` kept failing, and the orchestrator log's `could not read owner` warning says why.
 - `OWNER CANCELLED OR GONE`: the next suppression files a replacement.
 - `(deferred: filed, never released)` is a note, not a breach.
 - `owner liveness: READ FAILED`: no row carries a marker because nothing could be read, not because the owners are healthy, and both counts read `n/a`.
@@ -341,6 +341,28 @@ pass as well as on the poll tick.
   unextended before it expires, and how long after a fix task was filed a
   still-red test counts as unlanded.
 
+**A run that hangs.** Every detect and confirm run is bounded by
+`git.offline_lane_run_timeout_secs` (28800, 8 h; hot-reloadable like the knobs
+above, read when each run starts). A run past it has its whole process group
+killed, and so does every other process group still at work under the run's
+working directory: a child that started its own session (as
+`verify-cache-audit`'s per-module pytest runs do) escapes the group kill, so
+the lane finds it by path. A group killed that way gets one WARNING naming
+its processes. The journal then carries one WARNING:
+`offline-lane: <command> <phase> run head=<head> timed out after <N>s; its process group was killed`.
+If a group outlives its SIGKILL, an ERROR names each pgid and its
+`reap_process_groups` outcome, and the WARNING ends `not every process it
+left could be killed` instead. A child that started its own session and works
+outside the run's directory is not found.
+Its run block in `record.json` says `ended_by: timeout`, and the pass outcome
+is unconfirmable with reason `detect_timed_out` or `confirm_timed_out`
+(`orchestrator/src/orchestrator/offline_lane_confirm.py::UnconfirmableReason`),
+so a held hang counts against the command's `::unconfirmable` pseudo-test, never
+against the tests its partial output named. That holds even when the cut-off
+shell exits 0, as one that traps SIGTERM can: the pass reads a cut-off
+detection as red, whatever its exit code. The next command in the pass
+still runs.
+
 **Escalations.** The lane files them as role `orchestrator-offline-lane`,
 level 1, against a per-command sentinel task id `__offline_lane__<command-slug>`
 (look them up with `mcp__escalation__get_task_escalations`). Category
@@ -376,10 +398,9 @@ cost and scope with a red-conditioned sample.
 
 Three things a census must not assume:
 
-- **Junit exists only under `merge_verify_breadth: full`.** The shipped
-  default (`config.py`) is `scoped`; this repo's
-  `dark-factory-orchestrator.yaml` opts in. A project on the default
-  archives plans and logs but no junit at all.
+- **Junit exists only under `merge_verify_breadth: full`.** That is the
+  shipped default (`orchestrator/src/orchestrator/defaults.yaml`). A project
+  that opts down to `scoped` archives plans and logs but no junit at all.
 - **The stem joins per-ATTEMPT, not per-module.** Merge verifies carry no
   attempt id, so their files stem at `attempt-1`. Logs and junit carry a
   `.<module>` infix; the plan does not — under per-module fan-out one plan
@@ -398,6 +419,45 @@ Retention is one policy for the whole tree: `.log`, `.json` and `.gz` are
 deleted past 30 days, then oldest-first until the tree is under 500MB
 (`verify.py::_prune_archive`). `flaky-ledger.jsonl` sits one level up, in
 `data/verify-logs/` itself, and is deliberately outside that sweep.
+
+### Per-leg pytest temp roots (task 10939)
+
+- **Where they live.** Every verify leg and every offline-lane sub-run runs
+  pytest with `PYTEST_DEBUG_TEMPROOT` set to its own directory under
+  `<tmp>/df-pytest-temproots-<uid>/`, one per running leg, created at leg
+  start. `<tmp>` is Python's `tempfile.gettempdir()`, normally `/tmp`. The
+  code is `orchestrator/src/orchestrator/pytest_temp_root.py::private_pytest_temp_root`.
+- **When they go.** A leg's directory is removed when the leg ends, so verify
+  legs and lane sub-runs no longer write to or clean `/tmp/pytest-of-<user>`.
+  Only pytest runs outside verify still use that root: agent shells and
+  interactive sessions.
+- **Inside one leg, sessions still share.** Every pytest session in a leg
+  uses the leg's one directory. A later session's exit can still delete an
+  earlier session's finished tree, most often on the unsegmented merge chain,
+  and that delete counts toward the later session's duration. The strict xfail
+  `orchestrator/tests/test_verify_pytest_temp_root.py::test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends`
+  pins this and names its follow-up.
+- **Leaks.** A cancelled leg does not leak: it ends only once its directory
+  is gone. A directory leaks only when its process dies without unwinding: a
+  SIGKILL from cancel-verify's tree kill, the stdin watchdog's `os._exit`, or
+  a host crash. The next leg to end normally on that host removes it once its
+  mtime is older than
+  `orchestrator/src/orchestrator/pytest_temp_root.py::STALE_ROOT_AGE_SECS`;
+  on a host where no leg ends, the systemd-tmpfiles rule for `/tmp`
+  (`D /tmp 1777 root root 30d`) still ages it out. Measure them with
+  `du -sh /tmp/df-pytest-temproots-$(id -u)`.
+- **Reaping.** Legs reap stale roots on exit (task 12088); there is no
+  periodic reaper. A leg first renames each stale root to `.reaping-<hex>`,
+  so exactly one leg removes it. A leftover `.reaping-*` entry is a reap
+  whose process died; it is reaped a day later like any other root. A
+  cancelled leg, or one that leaves by an exception, skips the reap, and a
+  cancel during the reap ends the leg without stopping the removal.
+- **Suspend caveat.** Age is wall-clock mtime age. A leg still running
+  across a host suspend longer than `STALE_ROOT_AGE_SECS` looks stale on
+  resume, because leg timeouts run on monotonic time, which stops during
+  suspend. The next leg to end then removes the live leg's root, and that
+  leg's pytest session loses its `tmp_path` dirs. Only hosts that suspend,
+  such as laptops, are exposed.
 
 ### Reading a task-verify admission wait
 
@@ -500,8 +560,11 @@ window before treating a p90 or a max as complete.
 Each scheduler tick, the dispatch-admission gate reads one load sample. It
 holds new HEAVY agent dispatch while any configured arm is at or over its
 threshold and this orchestrator already has at least `min_inflight_floor`
-tasks in flight. Deterministic tasks are exempt. The floor is per
-orchestrator, so the gate never holds with nothing running. Design:
+tasks in flight. Deterministic tasks and main-health fixes (tasks carrying
+`metadata.main_health_signature`) are exempt, so a `dispatch_deferred` event
+never names a fix (DA-D10 of `docs/prds/dispatch-admission-load-cap.md`).
+The floor is per orchestrator, so the gate never holds with nothing running.
+Design:
 `docs/prds/dispatch-admission-load-cap.md`, amended by
 `plans/load-throttle-harmonisation-prd.md`.
 
@@ -584,9 +647,9 @@ one tally. A root whose store is missing or unreadable is reported as a
 named per-project error with **empty** sections (never a bundle of
 zeros), the remaining projects still print, and the exit code is 1.
 
-Prints six sections per project — landings/day, the four-segment
-lead-time split (queue wait → verify → finalize+CAS residual), verify
-duration by runner, host occupancy, heartbeat queue depth, and the
+Prints six sections per project — landings/day, the lead-time split
+(queue wait → re-queued → verify → finalize+CAS residual, plus a
+non-additive verify->land row), verify duration by runner, host occupancy, heartbeat queue depth, and the
 `merge_attempt`/`merge_finalized` outcome mixes — plus two behind flags:
 `--speculation` (depth distributions, the chain-dead void rate, and a
 cross-project void-rate block) and `--chains` (deep merge-ahead chain
@@ -622,7 +685,7 @@ writes nothing, files nothing, escalates nothing and emits no events, so
 it is safe to run against a live store while the orchestrator is
 merging.
 
-**Four caveats, all of which change how you read the output.**
+**Five caveats, all of which change how you read the output.**
 *(a) Match the window to the row you are reading.* The
 `plans/merge-lane-throughput-prd.md` § Background table is not
 single-windowed: most rows are a 14-day window, but four are explicitly
@@ -653,7 +716,22 @@ verifies but appeared in no heartbeat is still listed, with `0 sample(s)`
 and both sample-based estimators `n/a`, rather than dropped; and if the
 lead-time split fails to decompose for some landing, a `WARNING …
 NEGATIVE finalize+CAS residual` line names the count instead of letting
-it average away inside the residual percentile.
+it average away inside the residual percentile. *(e) Reading the
+lead-time split.* For every landing with an in-span dequeue, lead =
+queue wait + re-queued + verify + finalize+CAS. An internal re-queue
+(`orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._requeue_request`,
+reached from the dead-verify no-progress abort among its other callers)
+emits no `merge_queued`, so it shows as a further `merge_dequeued` under
+the same joined queue row. The time from the first to the last in-span
+dequeue, the aborted attempts plus their re-queue waits, is reported as
+re-queued, and verify counts only the landing attempt's `merge_verify`
+rows. A dequeue stamped after the landing (a stale duplicate request
+later found `already_merged`) belongs to no segment. Finalize+CAS still
+holds the gap between the final dispatch and the start of its verify, so
+read verify->land (the landing minus the landing attempt's last
+`merge_verify`) for finalize time alone. Reports produced before task
+5195 put the re-queue time inside finalize+CAS, so compare a dated
+report's residual row only with one produced by the same script version.
 
 ### Stopping gracefully
 
@@ -782,6 +860,149 @@ exists, which bounces the server behind every orchestrator, the dashboard and
 MCP sessions. A clean stop exits 0. A refusal exits 1, and systemd
 retries it with a 5s→60s backoff until the cause is fixed.
 
+#### The defect filer
+
+One `client-feed file-defects --config <policy>` per client project, run as
+`client-feed-filer@<name>.service`. It reads the project's `in/inbox.jsonl`
+and files each portal `defect_reported` line in that project, through
+fused-memory, as a fix task plus the human gate it waits on
+(`plans/client-feed-prd.md` §14). What it may open, connect to and write is
+its isolation invariant, §14.5. `scripts/setup-host.sh` renders the unit from
+`scripts/client-feed-filer.service.template` beside the publisher's, and never
+enables it.
+
+It reads the same policy file as the publisher. That file must carry a
+`filer:` block, whose schema and defaults live in
+`client-feed/src/client_feed/policy.py::FilerPolicy`:
+
+- `state_dir` is required and has no default. Use
+  `~/.local/state/client-feed/<name>/filer/`, owned by Leo. It must lie
+  outside `out_dir`, `in_dir` and `project_root`. That rule is checked again at
+  start with every symlink resolved, before the directory is made (mode 0700)
+  and after. The directory holds only `filer.lock` and `cursor.json`. The
+  cursor is an optimisation: every report is re-derived from the task store,
+  so a deleted cursor re-reads the inbox from its start and files nothing
+  twice.
+- `auto_dispatch` stays `false` until gate σ5 flips it. While it is false,
+  every fix waits on a gate.
+
+The filer runs no git, so unlike the publisher it does not check the
+`project_root` git work tree or `out_dir`. It refuses a policy without a
+`filer:` block, and a `state_dir` that reaches one of the three directories.
+Each refusal exits 1.
+
+One filer holds a state dir at a time, through an exclusive lock on
+`filer.lock`. A second filer on the same policy, the unit or a hand run,
+exits 3 (`client-feed/src/client_feed/cli.py::EXIT_LOCK_HELD`) before it makes
+any request. To run one by hand, stop the instance first.
+
+- `--once` runs one pass and prints its report as JSON. It exits 0 even when
+  a report could not be filed. Such a report is named under `unconverged`, by
+  the refusing tool and its code, and is retried on the next pass. Each entry
+  there also carries its record's `attempts`, `last_tool` and `last_code`, and
+  `stalled` (see "A stalled ref" below). An
+  unreachable fused-memory exits 1. The loop instead counts it as a
+  transient pass and backs off.
+- `--check` is σ4's install check. It takes the lock and handshakes with
+  `fused_memory_url`. It names any tool of the closed set
+  (`client-feed/src/client_feed/filer_tools.py::CLOSED_TOOLS`) the server does
+  not list. It looks up `portal:<project_id>:check:1`, a ref the portal never
+  mints. Then it prints the calls one pass would make over the inbox: reads
+  performed, writes withheld. It writes nothing but the lock file, and stores
+  no cursor. It exits 0 only when every tool is listed, nothing refused, and
+  no stored ref is stalled.
+
+Inbox lines that fail the inbox contract are logged as a WARNING with their
+byte offsets, never their text: such a line may carry raw client text.
+
+Before enabling the filer for a live client, Leo confirms σ4's six checks
+(`plans/client-feed-prd.md` §14.8, row σ4):
+
+1. The portal runs as its dedicated account.
+2. P2's check passes on this host.
+3. A probe from the portal account to the fused-memory URL, and to every
+   escalation port named in the registered projects'
+   `dark-factory-orchestrator.yaml`, is refused.
+4. The client project's orchestrator is running and its L2 queue is watched.
+5. Its feed declares criteria.
+6. `client-feed file-defects --config <policy> --check` passes.
+
+Then, from inside the main checkout, as for the publisher:
+
+```bash
+# render client-feed-filer@.service with the arguments setup-host.sh §7a passes; enables nothing.
+# Writes nothing if uv is not on PATH (an empty --uv-path renders an ExecStart systemd rejects):
+command -v uv >/dev/null || { echo 'uv is not on PATH' >&2; false; } \
+  && repo="$(git rev-parse --show-toplevel)" \
+  && python3 "$repo/scripts/render_systemd_unit.py" --unit client-feed-filer \
+       --template "$repo/scripts/client-feed-filer.service.template" \
+       --repo-root "$repo" --uv-path "$(command -v uv)" \
+       --output ~/.config/systemd/user/client-feed-filer@.service \
+  && systemctl --user daemon-reload
+# check the install; it prints its report as JSON and exits 1 on any problem:
+uv run --no-sync --project client-feed client-feed file-defects --config ~/.config/client-feed/<name>.yaml --check
+systemctl --user enable --now client-feed-filer@<name>.service
+journalctl --user -u client-feed-filer@<name>.service
+```
+
+A report Leo rules on in the portal arrives as a `defect_ruled` line
+(decision 14). The filer then acts on its own fix and gate only. What it writes
+on the fix's defect depends on where that defect stands:
+
+- A defect still open is withdrawn as not a defect, and Leo's acceptance is
+  recorded.
+- A defect already proven is not withdrawn, and neither is one already exempted
+  or pending on another closure. The state machine lets a closure leave only an
+  open defect, and no closure may follow a proof
+  (`shared/src/shared/defects.py::DEFECT_TRANSITIONS`). So the filer makes no
+  defect write and logs a WARNING naming the ref.
+
+In every case a pending fix is still cancelled, a started fix is left running,
+and a done fix is left untouched. The gate is cancelled after the fix's step,
+because cancelling a gate first would release the fix.
+
+**A stalled ref.** Every refusal that a retry alone will not clear counts an
+attempt against the ref in `cursor.json`'s `refs`, at whichever step it came,
+filing or ruling. Transport, HTTP-status and reconciliation-backlog refusals
+do not count; the loop backs off for those instead. The record names the
+refusing tool (`last_tool`) and its code (`last_code`), and is dropped once
+the ref converges. Its `restatements` counts only the refusals of the fix's
+restatement: the typed-facts fallback is taken once those reach
+`client-feed/src/client_feed/filer.py::FALLBACK_AFTER_RESTATEMENTS`, or at
+once for a fallback-class code. Refusals at any other step move `attempts` and
+the stall, never the fallback. At
+`client-feed/src/client_feed/filer_state.py::STALLED_AFTER_ATTEMPTS` attempts
+the ref is stalled. Each pass then logs it at ERROR rather than WARNING, and
+still retries it at the normal interval, so it converges on the pass after its
+cause is cleared. The ERROR line names that cause, the record's `last_tool` and
+`last_code`, before the refusal of the pass itself: a transient refusal of a
+stalled ref leaves its record, and so its cause, unchanged.
+
+```bash
+journalctl --user -u client-feed-filer@<name>.service -p err
+```
+
+With the instance stopped, `--check` names the stored stalled refs under
+`stalled`, each with its last tool and code, and exits 1.
+
+`FALLBACK_AFTER_RESTATEMENTS` and `STALLED_AFTER_ATTEMPTS` are equal, so a ref
+refused only at its restatement reaches the stall on the pass that first takes
+the fallback. If a later step of that pass is refused too, the ref is logged
+as stalled before its fallback has had a pass of its own.
+
+Two refusals stall a ref until an operator acts:
+
+- `commit_planning` refused `deferral_invalid`: another hold, not the filer's
+  planning hold, sits on the fix or its gate, and `commit_planning` releases
+  only a planning hold. Check who holds it. Once it may go, release it with a
+  plain `set_task_status pending`.
+- `set_task_status` refused `FollowupHolderProtectedError`: the fix or gate is
+  its project's follow-up holder. Cancelling it releases every held follow-up,
+  which is a human act made with `release_holder`.
+
+A report the filer has not filed in time shows as the `filer` source under
+"Reading the heartbeat's degraded list" below.
+
 #### Reading the heartbeat's degraded list
 
 ```bash
@@ -796,7 +1017,21 @@ What a degraded source holds back is stated in `plans/client-feed-prd.md`
 §12:
 
 - `engagement`: reveals are disabled for the pass (δ entry (d)).
-- `inbox`: the inbox offset is held (δ entry (e)).
+- `inbox`: the inbox offset is held (δ entry (e)), and so is the defect
+  scan's `defect_scan_offset`. `pending_reports` gains no new report, but it
+  still loses any report whose carrier appears.
+- `filer`: a `defect_reported` line older than `filer_grace_seconds`
+  (`client-feed/src/client_feed/policy.py::Policy`, default 600) still has no
+  non-deferred carrier. The reason names each such ref, and the report waits
+  in `cursor.json`'s `pending_reports` until its carrier appears or a
+  `defect_ruled` line rules it. It is raised while the engagement is unusable,
+  and while `tasks` is degraded, too. A second reason, `… waiting on a deferred
+  gate past …`, names a filed report whose unfinished fix depends on its gate
+  while that gate is still `deferred`, so the gate is never dispatched to Leo's
+  L2 queue. Such a ref waits in `cursor.json`'s `deferred_gate_reports` from
+  the first pass that saw it so, until the gate leaves `deferred` or the fix
+  finishes. It too is kept while `tasks` is degraded (PRD §12, 2026-11-26,
+  task 11885).
 - `git`: a merge commit git cannot read holds the landing batch (γ entry (f)).
   Unparseable git output and a timed-out `git cat-file --batch` read degrade
   `git` too (task 7484 entry (c)).
@@ -805,6 +1040,39 @@ What a degraded source holds back is stated in `plans/client-feed-prd.md`
   `skipped N rows: …` (γ entry (f)).
 
 The same failures are WARNING lines in the unit's journal.
+
+#### Rolling back the publisher
+
+1.0 code refuses a 1.1 `cursor.json`, because `Cursor` is `extra='forbid'`
+(`client-feed/src/client_feed/feed_io.py::Cursor`), and then restarts every
+source from the beginning. So before starting 1.0 code, stop the instance and
+delete the `defect_scan_offset`, `pending_reports` and `deferred_gate_reports`
+keys from `out/cursor.json`, keeping the file 0640. Rewriting it in place keeps
+its mode and owner:
+
+```bash
+systemctl --user stop client-feed@<name>.service
+python3 -c 'import json, sys; p = sys.argv[1]; c = json.load(open(p)); c.pop("defect_scan_offset", None); c.pop("pending_reports", None); c.pop("deferred_gate_reports", None); open(p, "w").write(json.dumps(c))' <out>/cursor.json
+```
+
+1.0 code refolds the `state.json` a 1.1 publisher wrote from the feed. A
+`defect_filed` line is an unknown type to it and is skipped. A heartbeat whose
+`degraded` names `filer` is not skipped: `filer` is not a 1.0 `Source`, so 1.0
+code refuses to open a feed holding one, with a contract violation at that
+line. Roll back only while `grep -c '"source":"filer"' <out>/feed.jsonl`
+prints 0; once a heartbeat has named `filer`, fix forward instead.
+
+Rolling back to a feed 1.1 build from before task 11885 needs the same stop and
+one key popped. Every cursor a later build writes carries
+`deferred_gate_reports`, as `{}` when nothing is held, and the earlier build's
+`Cursor` refuses that key whatever it holds. The other two keys are 1.1 keys,
+so they stay. The `filer` caveat above does not apply: `filer` is a `Source` in
+every 1.1 build.
+
+```bash
+systemctl --user stop client-feed@<name>.service
+python3 -c 'import json, sys; p = sys.argv[1]; c = json.load(open(p)); c.pop("deferred_gate_reports", None); open(p, "w").write(json.dumps(c))' <out>/cursor.json
+```
 
 #### The isolation check
 
@@ -817,9 +1085,10 @@ list `/home/leo`) and step 7 (the canary feed).
 
 - Test and criteria evidence exists for pytest projects only: junit
   injection is pytest-only (PRD §2).
-- Per-test results for merge runs exist only when the client project's
-  `dark-factory-orchestrator.yaml` sets `merge_verify_breadth: full`.
-  Otherwise only task legs carry `test_results`.
+- Per-test results for merge runs exist unless the client project's
+  `dark-factory-orchestrator.yaml` opts down to
+  `merge_verify_breadth: scoped`. On such a project only task legs carry
+  `test_results`.
 
 ---
 
@@ -885,7 +1154,7 @@ pid path: from a shared `claude agents` host, whose pid outlives every session
 it hosts and so cannot vouch for one, or with `$CLAUDE_PID` unset, which since
 4248 also needs an explicit `--slug` to claim at all. The CLI records 0, a
 never-alive sentinel, and logs a WARNING
-(`orchestrator/src/orchestrator/session_registry.py::lease_liveness_pid`).
+(`orchestrator/src/orchestrator/session_identity.py::lease_liveness_pid`).
 Such a lease is protected only by its heartbeat and always reads `orphaned`;
 that is deliberate, because recording some other durable pid (the shell)
 instead would make it unreapable forever.
@@ -894,7 +1163,7 @@ instead would make it unreapable forever.
 **refuse** anyone else (`result=refused`, nothing touched), so no session can
 evict another's lease or keep a stranger's alive. The holder is identified by a
 slug the CLI derives afresh on every lease verb
-(`orchestrator/src/orchestrator/session_registry.py::default_lease_slug`;
+(`orchestrator/src/orchestrator/session_leases.py::default_lease_slug`;
 `watcher-df-1430433` is a typical one, and `lease-claim`'s `slug=` line shows
 yours). Pass `--slug` only as an operator override. When the slug cannot be
 derived and no `--slug` is given, all three lease verbs exit 2 naming the
@@ -1147,7 +1416,10 @@ session:
 | Tool | Use for |
 |---|---|
 | `mcp__escalation__get_pending_escalations` | List open escalations (filter by `level`) |
+| `mcp__escalation__get_escalation` | One full escalation record by id, archive included |
+| `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included; its `count: 0` is attributable to the query, and it answers for this server's queue only |
 | `mcp__escalation__get_merge_queue` | Live merge-queue snapshot: in-flight/queued items, conflict graph, frozen verify prefix |
+| `mcp__escalation__merge_status` | One merge request's state, by `request_id` / `task_id` / `branch` |
 | `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted, and by which escalation |
 | `mcp__escalation__get_task_runtime_state` | Live per-task phase/loop/attempt projection (what a task is doing *right now*) |
 | `mcp__fused-memory__get_tasks` / `get_task` | Full task tree, or one task's full record |
@@ -1155,6 +1427,11 @@ session:
 | `mcp__fused-memory__find_tasks_by_metadata` | Which tasks carry metadata key K (with value V), every status incl. deferred/cancelled — paged |
 | `mcp__fused-memory__get_status` | Backend health, plus `reconciliation_halt` — whether reconciliation is halted, why, since when, and whether the cooldown has expired. Pass no `project_id` for the fleet-wide `halted_projects` list |
 | `mcp__fused-memory__get_queue_stats` | Durable-write-queue counts, plus (per-project) `reconciliation_backlog` **and** `reconciliation_halt` — read both together, see below |
+
+An orchestrator-spawned agent's escalation tools are the ones its grant
+names: the steward's in
+`orchestrator/src/orchestrator/agents/roles.py::STEWARD`, the L1
+rotation's in `orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS`.
 
 ### Is reconciliation halted, or just behind?
 
@@ -1264,7 +1541,13 @@ That latency is faster than any real model call.
   A missing CLI binary raises before any call is recorded. So no
   `invocations` rows next to a steady ticket rate is itself the signal. The
   ledger is written only while `usage_cap.enabled`; without it the table
-  stays empty whatever the curator does, so skip this check.
+  stays empty whatever the curator does, so skip this check. The same table
+  also carries `recon_stage_memory_consolidator`,
+  `recon_stage_task_knowledge_sync`, `recon_stage_integrity_check`,
+  `recon_judge`, `recon_verify` and `link_adjudicator` rows (task 10414). The
+  recon roles are written by the server, under the same `usage_cap.enabled`
+  caveat; `link_adjudicator` rows come from the operator-run
+  `fused-memory/scripts/link_heal.py`, which opens the file itself.
 - **It does not fire during an all-accounts-capped period, by design.** Capped
   tickets park as `awaiting_curation` (outside the window), and a later
   verdict's latency includes the parked time. Caps show in `get_curator_state` and on
@@ -1275,6 +1558,69 @@ That latency is faster than any real model call.
 
 Incident, back-test and residual risks:
 [`plans/curator-dedup-outage-2026-08-15-rca.md`](plans/curator-dedup-outage-2026-08-15-rca.md).
+
+### Is a curator guard registry loaded?
+
+The curator's three pre-LLM guards (the cancelled-premise `blocklist`, the
+`recon-premise` registry and the `operational-ask` registry) each read a YAML
+list named by a `curator.*_path` setting. `get_curator_state`'s `registries`
+list gives each one's `state`, with `path`, `entry_count`, `error` and
+`failures`:
+
+- `failed` means that guard fails open: its curations look exactly like a
+  healthy curator with an empty registry. While an orchestrator is running
+  for the project, the curator's startup self-check also files a
+  `curator_registry_load_failed` escalation from `fused-memory/task-curator`,
+  one pending record per project and registry label that folds across
+  restarts
+  (`fused-memory/src/fused_memory/middleware/curator_escalator.py::CuratorEscalator.report_registry_load_failed`).
+  With no orchestrator running it only logs an ERROR, so a missing
+  escalation does not prove the registries loaded.
+- A fix to the file at the reported `path` is picked up, with no restart, by
+  the first curation at least `curator.registry_load_retry_seconds`
+  (default 300) after the failed attempt. A change to the configured path
+  itself needs a fused-memory restart.
+- `loaded` with `entry_count: 0` is a registry that loaded empty, not a
+  failure. `unconfigured` means its path is unset, which disables that
+  guard on purpose. `not_loaded` means it has not been used yet.
+
+The load contract lives in
+`fused-memory/src/fused_memory/middleware/curator_registry.py::CuratorRegistry`.
+
+### Which resolutions are absorbing refiles?
+
+A resolved or dismissed escalation gains one `refiles_suppressed` each time its
+resolution suppresses an identical refile. What the counter means, and why it
+never escalates, is in
+`escalation/src/escalation/queue.py::EscalationQueue.note_suppressed_refile`.
+Two producers bump it, both on the per-project orchestrator queue
+`<project_root>/data/escalations`, not the reconciliation queue:
+
+- `orchestrator/src/orchestrator/merge_lane/landing_evidence.py::file_unattributed_landing_escalation`:
+  `provenance_unattributed`, keyed on `citation_sha`.
+- `fused-memory/src/fused_memory/reconciliation/harness.py::ReconciliationHarness._file_finding_task_escalation`:
+  `recon_task_finding`, with no `citation_sha`.
+
+List them from the repo root. The command is read-only; add `--json` for
+machine output:
+
+    uv run --directory escalation python -m escalation.refile_absorption --queue-dir <project_root>/data/escalations
+
+Each project has its own queue, so for the fleet:
+
+    for q in /home/leo/src/*/data/escalations; do echo "== $q"; uv run --directory escalation python -m escalation.refile_absorption --queue-dir "$q"; done
+
+- **Reading it.** Rows come largest count first. The last line,
+  `total_absorbed=… records=… scanned=… skipped_vanished=… skipped_unreadable=… skipped_unparsable=…`,
+  always prints. A non-zero `skipped_*` is records the scan lost, not noise;
+  stderr names each unreadable or unparsable file. Open a row with
+  `mcp__escalation__get_escalation(<id>)` for the full record. Exit 2 means
+  `--queue-dir` is not a directory.
+- **Limits.** The counter is a lifetime total per record, not windowed. It is
+  deliberately unthresholded, so nothing pages on it and this query is how you
+  hear about it. A record whose dated archive subdir has been pruned
+  (`escalation/src/escalation/archive.py::prune_archive`) is gone, so the
+  listing covers only what the archive still holds.
 
 ---
 
@@ -1304,6 +1650,60 @@ Incident, back-test and residual risks:
 5. Ends with a mandatory `/reflect` — decisions and discoveries from the
    unblock session get written to memory before the session closes.
 
+### A task waiting on a peer's park (`park_refused`, task 6328)
+
+Only the scored scan's top candidate earns skips and fairness parks. A task
+below it that is refused its locks by a same-tier (or lower-tier) park earns
+nothing and waits as long as that park's owner does, which can be days when
+the owner itself waits on a holder. The scheduler reports that wait as
+`park_refused`: a dispatch candidate refused by parks alone, none of which
+outranks it. The first event comes once the refusal has lasted
+`park_refused_emit_interval_secs` (default 1800 s, green tier, hot-reloadable),
+then at most once per interval. A dispatch, a refusal by anything else, or the
+task leaving the dispatch candidates ends the episode.
+
+Read it with
+`mcp__fused-memory__get_scheduler_events(project_root=..., event_types=['park_refused'])`.
+The payload is `{task_id, priority, episode_secs, blockers, park_owners}`:
+
+- `blockers` — `[{module, owner, kind: 'parked'}]`, every park that refused
+  the acquire;
+- `park_owners` — one entry per blocking owner: `owner`, its park priority
+  (`source` plus `tier`, or `pin_order`), `park_age_secs`, and `waiting_on`,
+  the owner's own blockers (`null` when the owner is not in the tick's task
+  list).
+
+The lever is to pin the waiting task B:
+
+1. `set_task_priority_override(project_root, task_id=<B>, pinned=True, ttl_secs=<a few hours>)`.
+2. If other pins exist, `reorder_pin_queue` with B first. Only the first
+   `pin_reservation_max_active` (default 1) eligible lock-blocked pins
+   reserve; `get_pin_queue` shows the order.
+3. On the next tick B's pin reservation shadows the peer's park on the shared
+   keys and B dispatches.
+
+What the lever leaves alone: the peer's park comes back the moment B
+dispatches, its park on keys B does not need is never touched, and a held lock
+is never taken. So pinning does not help while any blocker reads
+`kind: 'held'`: B then waits on that holder, and `park_refused` stops naming
+it. Clear the pin afterwards with
+`clear_task_priority_override(project_root, task_id=<B>, field='pinned')` if
+you set no ttl.
+
+The heavier alternative is to defer the park owner. Since task 6518 a deferred
+owner drops its whole footprint, including keys B never needed.
+
+The automatic backstop is the starvation watchdog's `lock_refused` gate (knobs
+`starvation_watchdog.skip_threshold` and `starvation_watchdog.idle_only_secs`;
+`dark-factory-orchestrator.yaml` overrides them). It auto-pins the starving
+task, but only while an auto-pin slot (`starvation_watchdog.auto_pin_max_concurrent`)
+is free.
+
+While the `fairness.skip_threshold` TRIAL block in
+`dark-factory-orchestrator.yaml` is in force (review: gate task 10128),
+skip-earned fairness parks are effectively off, but `reserve_now` still
+installs tier-ranked parks, and those can produce this event.
+
 ### Merging: the submit → poll protocol
 
 **Never** `git merge --no-ff` directly into a project's main while its
@@ -1326,11 +1726,25 @@ worker for the same ref. Always go through `/merge-queue`:
    ```
    `wait_secs=100` is always passed explicitly — it's the server's maximum
    bounded wait, so a fast or idle-queue merge often resolves terminally in
-   this same call. A **terminal** result (`done`, `already_merged`,
-   `conflict`, `blocked`, `unknown_branch`, `failed`, `superseded`) needs no
-   further polling (except `superseded` — see below). A **non-terminal**
-   result (`queued`, `attached`) means the request was accepted as durable
-   intent; poll for it.
+   this same call. The result is one of two kinds:
+
+   <!-- merge-state-vocab:begin partition=SUBMIT_TERMINAL
+        Mirrors shared/src/shared/merge_state.py::SUBMIT_TERMINAL. Pinned by
+        scripts/tests/test_merge_state_vocabulary_consistency.py. -->
+   - A **terminal** result (`done`, `already_merged`, `done_wip_recovery`,
+     `conflict`, `blocked`, `unknown_branch`, `unmerged_state`,
+     `stash_failed`, `wip_halted`, `wip_recovery_no_advance`, `error`,
+     `superseded`) needs no further polling (except `superseded` — see below).
+   <!-- merge-state-vocab:end -->
+     The worker-internal outcomes among them are rare; handle all of them
+     but `done_wip_recovery` (which landed — treat it as `done`) as
+     `blocked`, per `/merge-queue` step 3.
+   <!-- merge-state-vocab:begin partition=SUBMIT_NON_TERMINAL
+        Mirrors shared/src/shared/merge_state.py::SUBMIT_NON_TERMINAL. Pinned by
+        scripts/tests/test_merge_state_vocabulary_consistency.py. -->
+   - A **non-terminal** result (`queued`, `attached`) means the request was
+     accepted as durable intent; poll for it.
+   <!-- merge-state-vocab:end -->
 4. Poll `merge_status(request_id)` on a 15s→60s backoff (or the server's
    `eta_seconds` if given) until terminal. `state: "superseded"` means your
    request was absorbed into an in-flight coalesced train — poll
@@ -1352,46 +1766,51 @@ order. One passing verify can therefore land k items — and it is not a
 statistical bet, because the suite that passed ran on the exact cumulative
 tree being landed.
 
-**The knob.** `merge_deep.chain_cap` bounds how many queued items one chain
-may contain. The shipped default is **`0`**, which is the **kill switch**:
-the gate can never open, so no chain code executes on any dispatch path and
-merging is byte-identical to pre-feature behaviour. Every `merge_deep` leaf
-is green-tier hot-reloadable (see [§6](#6-config-reload-vs-restart)), so
-enabling, retuning and killing the feature are each one `reload_config`
-away — no restart, no drained queue.
+**The knob.** `merge_deep.chain_cap` is the **kill switch** and nothing
+more: `0` is off, and any positive value is on. It no longer bounds how deep
+a chain goes. The stock default is `0`. At `0` the gate can never open, so
+no chain code executes on any dispatch path and merging is byte-identical to
+pre-feature behaviour.
+Every `merge_deep` leaf, `depth_table` included, is green-tier
+hot-reloadable (see [§6](#6-config-reload-vs-restart)), so enabling,
+retuning and killing the feature are each one `reload_config` away — no
+restart, no drained queue.
 
-**Cap staging is a plan, not a live value.** `plans/deep-merge-ahead-prd.md`
-decision 6 stages the cap `6` → `32` (the study-validated depth, then
-"uncapped in practice"), but that rollout is owned by tasks ζ (reify canary
-at 6), η1 (the 7-day predicate) and η2 (promote to 32), and the cap is
-per-project config. The stock default is still `0` everywhere. To learn
-whether chains are live on a unit, read that project's
-`dark-factory-orchestrator.yaml` — do not infer `6` from the PRD.
+**Depth comes from the pass estimate, not a cap.** Cap staging is retired:
+task 3191 (promote the cap to 32) is cancelled, and task 3190 was superseded
+on 2026-11-17. Each round's depth is read off `merge_deep.depth_table`
+(shipped: one row per depth from 12, at an estimate of 0.992, down to 3, at 0.75; below the
+last row, one item; the rows and their derivation are in `plans/merge-lane-policy-prd.md` D7)
+against the rolling per-item pass estimate over the last 30 tip verdicts of
+the rounds the policy sized, and is never more than the queue holds. The
+window lives in memory and is seeded at worker start from the newest
+`merge_verify` rows.
+To learn whether chains are live on a unit, read that project's
+`dark-factory-orchestrator.yaml`.
 
-**Failure policy: halve on fail, reset on pass.** A tip failure says nothing
-about *which* item broke, so the next round targets `max(1, ⌊d/2⌋)` against
-the depth actually built, and consecutive failures log-bisect (6 → 3 → 1)
-toward the bad item. **Any** pass resets the state. Each round recomputes
-`target_depth = min(queue_len, chain_cap, halving_state)` afresh, so a reset
-re-derives the target from the queue as it is *now* rather than replaying a
-stale length. At the `d=1` floor no chain is built at all and the round
-takes today's adjacent verify — the floor is byte-identical **by
-construction**, not by careful mimicry. A failed tip lands nothing *via the
-chain* and mutates the queue not at all: its items stay queued and take
-their normal sequential path. The round is not therefore a zero-landing
-round — the head is never chained, so its own verify proceeds untouched and
-can still land in that same round; the head's verdict is discarded only on a
-tip **pass**, where the tip's tree strictly contains it.
+**Failure policy: each member verifies alone.** A tip failure says nothing
+about *which* item broke, so the failed tip lands nothing, its owner is
+requeued, and the owner and every link are marked. A marked task is neither
+chained nor offered as a link: its next verify covers its own tree alone. A
+passer lands and the bad item is blocked with its findings. The mark lasts
+until the task's request leaves the lane (landed, blocked or dropped), so a
+verify the cascade cancels or voids does not clear it. Requests that are not
+marked keep chaining at the table's depth. A chain verify that RAISES is not
+a verdict: it marks its owner the same way (task 3185). Each `merge_verify`
+row's `chain_depth_reason` records the basis, the estimate, the table row
+and the queue depth; it is null when the policy did not size the round (a
+marked task, a dispatch that may not chain, the kill switch), and such a
+round does not feed the pass estimate.
 
 **What you do with it.** To stop chains on a live unit, set `chain_cap: 0`
 and `reload_config`; that is the whole intervention, and it takes effect on
-the next dispatch round. To judge whether to raise it, read the `--chains`
-report (see
+the next dispatch round. To judge whether to deepen or shallow the table,
+read the `--chains` report (see
 [§"Reading the merge-lane throughput baseline"](#reading-the-merge-lane-throughput-baseline)).
-The authoritative contract — the dispatch and landing invariants,
-truncate-at-conflict semantics, and the stale-CAS abort — is
-`plans/deep-merge-ahead-prd.md`; this section is the operator's summary of
-it, not a second copy.
+The authoritative contracts are `plans/merge-lane-policy-prd.md` D6/D7 for
+depth and the failure policy, and `plans/deep-merge-ahead-prd.md` for the dispatch and
+landing invariants, truncate-at-conflict semantics and the stale-CAS abort;
+this section is the operator's summary of them, not a second copy.
 
 **Deploying a knob flip.** `scripts/merge-deep-set-cap.sh`, like its sibling
 `scripts/merge-pytest-n-ab-switch.sh`, lands its yaml edit through the
@@ -1540,6 +1959,20 @@ if unsure which one owns it) — `resolve_issue` on it un-halts the whole
 queue. If the log shows the halt cleared but the escalation record still
 shows `pending`, that's a genuine bug, not something to dismiss.
 
+**Across a restart.** A pending halt-owner record survives an orchestrator
+restart, but its halt is re-asserted only while `project_root` still has
+tracked uncommitted WIP or unmerged (`UU`/`AA`/`DD`) entries, or while that
+predicate cannot be measured
+(`orchestrator/src/orchestrator/merge_halt_rehydration.py::rehydrate_merge_halt`,
+task 3876). A record measured clean does **not** halt the queue: the journal
+carries a WARNING beginning `Merge halt NOT rehydrated`, and the record is
+stamped `halt_released_at` / `halt_release_note`, so it never re-owns a halt at
+any later restart. A conflict confined to a task worktree does not by itself
+re-halt the queue; such a record re-owns the halt only if `project_root` is
+itself dirty, unmerged or unmeasurable at the restart. A released record still
+needs its human disposition (for example, a WIP recovery branch to reapply),
+but it no longer appears as `owner_esc_id` in `get_merge_halt_status`.
+
 #### `park_lock_contended` — a blocked merge, **not** a halt
 
 Contrast the two categories above, and `stash_failed` (which *does* halt:
@@ -1575,46 +2008,84 @@ That clause is absent on the ordinary gate path, where the dirty snapshot
 has not been taken yet and no WIP is known to be at risk.
 
 A normal `git commit --only` whose pre-commit hook outlives the 300s
-grace produces exactly that: a blocked merge, **no** recovery advice, and
-**nothing for you to do** — it is retried on re-dispatch.
+grace produces exactly that: a blocked merge, **no** destructive advice,
+and **nothing for you to do** — it is retried on re-dispatch.
 
-There is exactly one genuine operator action, and it is triggered by the
-lock having **already been older, the moment the merge worker first
-observed it, than the staleness floor** — not by the age in the line
-above. That post-wait age necessarily exceeds the grace whenever we
-waited the grace out (it is the initial age *plus* the wait), so it says
-nothing about staleness; the 301s example above is a perfectly live
-commit. The distinguishing sentence is spelled out in the reason and
-simply does not appear otherwise:
+The reason's last sentence comes from a holder check on the lock
+(`orchestrator/src/orchestrator/index_lock_liveness.py::diagnose_index_lock`),
+which has three outcomes:
 
-> `… The lock was ALREADY 3600s old when the merge worker FIRST observed
-> it — older than the 300s staleness floor (max of the configured 300s
-> grace and the 300s pre-commit budget) — so it is likely a crashed-git
-> leftover rather than a live commit: confirm no git process is running
-> in project_root, then clear it with rm -f /…/.git/index.lock.`
+- **A live git process may hold it.** The merge worker looks for
+  processes named `git` whose cwd is in `project_root`'s own work tree
+  (nested worktrees excluded) **and** which started before the lock was
+  last written, and the reason names each one by pid and command:
 
-The floor is `max(git.merge_park_lock_grace_seconds, 300s)`, **not** the
-configured grace alone. Tuning the grace *down* (including to `0`, the
-probe-only fail-fast off-switch) shortens how long the worker **waits**;
-it must never widen what counts as a crashed leftover, or a live
-half-second-old `git commit --only` would be reported as one. Tuning the
-grace *up* does raise the bar — an operator who allows longer hooks has
-declared locks that old to be normal.
+  > … A live git process that started before the lock was written is
+  > running in project_root's work tree and may hold it: pid 728900
+  > (`git commit --only plans/x.md -m …`). A long pre-commit hook is
+  > normal, so do NOT remove the lock: wait for that process to exit,
+  > then re-submit the merge.
 
-Only when you see that sentence should you clear the lock by hand, and
-only after confirming no git process is running in `project_root`. The
-advice is gated this narrowly because `rm -f` on a **live** commit's
-index lock corrupts that in-flight commit — the same reason
-`advance_main` never removes the lock itself.
+  When it names several processes it says "wait for those processes to
+  exit".
 
-A lock that is *already* past the staleness floor when first observed
-**skips the wait entirely** — it is reported immediately, with the same
-recovery sentence. Waiting cannot change a verdict that is already
-"crashed leftover", and the merge worker is serialized, so burning the
+  A `git` that started *after* the lock was written cannot have created
+  it and is ignored. The common case is the merge worker's own read-only
+  `git cherry` / `git log` children, which sit in `project_root` much of
+  the time; they never mask a crashed leftover.
+
+  A listed process wins **whatever the lock's age**: it may hold the
+  lock, so wait and re-submit; never `rm -f` it. A reify pre-commit runs
+  `verify.sh` for 10-60+ minutes, so a lock an hour old with a live
+  holder is a healthy commit, not a crash (task 5229).
+- **A complete scan found no live git process, and the lock was already
+  older than the staleness floor when the merge worker first observed
+  it.** This is the only case that gets the `rm -f` sentence:
+
+  > `… The lock was ALREADY 3600s old when the merge worker FIRST
+  > observed it, past the 300s staleness floor, and a complete /proc scan
+  > found no git process in project_root's work tree, so it is likely a
+  > crashed-git leftover: confirm no git process is running in
+  > project_root, then clear it with rm -f /…/.git/index.lock and
+  > re-submit the merge.`
+- **Anything else** gets no recovery sentence: a young lock, or a scan
+  that could not place a `git` that started before the lock was written
+  (another user's, say, whose cwd it may not read). Unknown is never read
+  as "nobody holds it". A `git` it cannot place that started *after* the
+  lock cannot have written it, so it does not block the proof.
+
+The age that counts is the one at the merge worker's **first
+observation**, not the age in the line above. That post-wait age
+necessarily exceeds the grace whenever we waited the grace out (it is the
+initial age *plus* the wait), so the 301s example above is a perfectly
+live commit. The floor is `max(git.merge_park_lock_grace_seconds, 300s)`,
+**not** the configured grace alone. Tuning the grace *down* (including to
+`0`, the probe-only fail-fast off-switch) shortens how long the worker
+**waits**; it must never widen what counts as a crashed leftover. Tuning
+the grace *up* does raise the bar. And the floor is only the second
+condition: age alone never earns `rm -f`.
+
+Do not check for a holder with `lsof` or `fuser` on the lock. git closes
+the lockfile's descriptor before it runs hooks, so for the whole of a
+pre-commit hook **no process has `index.lock` open**, and those tools
+report nobody for a perfectly live commit. Look for the `git` process
+itself: the pid the reason names, or any `git` whose cwd is
+`project_root`. A candidate must also have started before the lock's
+mtime: compare `ps -o lstart= -p <pid>` with `stat -c %y <lock>`. Removing a live commit's index lock corrupts that
+in-flight commit, which is also why `advance_main` never removes the lock
+itself.
+
+A proven crashed leftover **skips the wait entirely**: it is reported
+immediately, with the same `rm -f` sentence, and its reason reads
+`waited 0s`, which is correct, not a mis-report. That reason is rendered
+from the same scan that skipped the wait, so a `git` that appears a moment
+later cannot turn it into "wait for that process". After a full wait, the
+reason instead names whoever held the lock at the deadline. Waiting cannot clear a
+lock nobody holds, and the merge worker is serialized, so burning the
 full grace on every queued task until you clear the file would just be a
-slow-motion version of the stall this whole mechanism removes. So the
-blocked reason for a leftover reads `waited 0s`; that is correct, not a
-mis-report.
+slow-motion version of the stall this whole mechanism removes. A lock
+with a live holder, or one the scan cannot prove unowned, always gets the
+full wait, however old it is.
 
 One window the gate cannot cover: it is a *probe*, so a foreign process
 can still grab the index between it and the post-advance
@@ -1710,6 +2181,51 @@ held for as long as its request is live. The two-pass count starts only once
 the request resolves without landing (blocked, cancelled, or superseded into
 a train that derailed). Re-read the task after any non-landed outcome.
 
+### Bringing up or checking a verify host (roster file, task 11733)
+
+The roster file, the contract and both scripts are described in SETUP.md §12;
+this is the order to run them in. `<host>` is the host's name in the roster.
+
+1. **Write its roster entry** in `~/.config/orchestrator/verify-hosts.yaml`
+   (or the file `ORCH_VERIFY_HOSTS_FILE` names), shaped like
+   `config/verify-hosts.example.yaml`. Add the ssh alias first: the scripts
+   reach the host only through it. A project's hosts have one home, so before
+   the entry names a project under `projects:`, remove that project's inline
+   `verify_runners` block and any `ORCH_VERIFY_RUNNERS` entry. In the other
+   order every load of its config fails and names both: its orchestrator's
+   start, restart and reload, and the pre-commit hook in each of its
+   checkouts. Removing the inline list first costs at most a restart that
+   verifies locally.
+2. **Provision:** `scripts/deploy/provision_verify_host.sh <host>`. Run it
+   with `--dry-run` first to see each step and the parameters it resolved
+   without touching the host. A full run ends with the checker and returns
+   its exit code.
+3. **Check:** `scripts/deploy/check_verify_host.py <host>` on its own, at any
+   later time; `--json` for a record.
+4. **Restart the project's orchestrator.** The roster entry is its runner
+   list, and the roster is restart-tier.
+5. **Preflight** with `orchestrator verify-host-preflight --runner <host>`
+   once task β has landed: it runs the project's full gate on the host
+   through the production dispatch path.
+6. **After a `host_config` edit**, run
+   `provision_verify_host.sh <host> --sync-config`, which installs only the
+   re-rendered per-host YAML files. Never edit them on the host: the next
+   sync overwrites the edit, and the checker fails it until then.
+
+**Reading a row.** `observed` says what was found and `needed` what the
+contract wants. A `fail` makes the check exit 1. Most are fixed by
+re-running the provisioning script, whose steps are idempotent and named
+after the rows. Three rows have no step that can fix them, so fix those on
+the host by hand: `kernel` (Landlock off in the host's kernel), `disk` (too
+little free space) and `no_credentials` (a credential file in the verify
+user's home, which no script deletes). A `network` fail means the dispatcher
+could not reach the host either: add or repair the ssh alias and pin its host
+key. An `observed` of `not observed: <reason>` means the observation itself
+failed, not the requirement. A `warn` does not fail the check: `memory` warns
+when no project states `verify_cgroup_memory.max_gib`, and `disk` when no
+project states `disk_footprint_gib` or a synchronous write is slower than
+the contract's provisional threshold.
+
 ### Reading a verify-host bench (`quarantine_class`, task 6565)
 
 A remote verify host leaves the pool in one of three classes, shown per host
@@ -1776,6 +2292,52 @@ unit: the commit each unit's verify wire path was imported from, read from
 its fleet heartbeat. Units at different commits build different gate
 directories; they never share or overwrite one.
 
+### The remote gate reaper and its `gate_reaper_stale` L1 (task 8520)
+
+The merge lane's reprobe sweep launches
+`orchestrator/src/orchestrator/remote_gate/reap-gates.sh` over ssh on each
+in-pool remote, at most hourly
+(`orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine._reap_idle_gates`);
+a benched host is skipped. No systemd timer or cron runs it on the host, and
+none should be installed: the dispatcher sends the script text inline, and the
+host keeps no copy of it.
+
+The rule: a sha dir idle more than 7 days by mtime, measured to the minute, is
+reaped; every ensure refreshes that mtime. A reaped sha's `.build-<sha>.lock`
+is unlinked with it, under that lock, by the protocol whose one home is the
+`reap-gates.sh` header. `.trash-*` older than a day is removed too. A run that
+completes touches `<gate_checkouts_path>/.last-reap` as its last step. To check
+it on leo-laptop:
+
+```bash
+ssh leo-laptop stat -c %y /home/leo/src/dark-factory-gate/.last-reap
+```
+
+Each launch first reads that stamp in the same ssh round trip
+(`orchestrator/src/orchestrator/remote_gate/reap-stamp.sh`), so each reading
+judges the run the previous launch started
+(`orchestrator/src/orchestrator/merge_lane/gate_reaper_watch.py::GateReaperWatch`).
+After two consecutive launches whose previous run never completed, it files one
+L1: category `gate_reaper_stale`, sentinel `__gate_reaper_stale__<host>`. The
+L1 resolves itself at the next completed run. A reply the host gave but that
+does not parse counts as a launch with no completed run, so a probe that keeps
+failing raises the same L1; its detail carries the parse error and ssh's
+stderr, since ssh exits with the launch's status rather than the probe's. A
+launch that failed to reach the host neither counts nor resets the streak (an
+unreachable host has its own `verify_host_unreachable` alarm), and the first
+reading after an orchestrator restart is not judged. A failure of the
+escalation queue itself is logged and retried at the next launch; it never
+stops another host's reaper launch.
+
+To see why a run fails, run the script in the foreground, from a dark-factory
+checkout, with the `bash -s <` recipe the L1's detail gives:
+
+```bash
+ssh leo-laptop env GATE_ROOT=/home/leo/src/dark-factory-gate bash -s < orchestrator/src/orchestrator/remote_gate/reap-gates.sh
+```
+
+Never delete sha dirs or lock files by hand.
+
 ### Remote task verifies (`verify_task_*`, task 6670)
 
 An implement-phase task verify can run on a `verify_runners` host instead of
@@ -1814,6 +2376,352 @@ is one edit, `verify_task_host_policy: local`, then
 `mcp__escalation__reload_config`. The next dispatch runs locally, and a leg
 already running finishes where it is.
 
+### Verify-host disk hygiene (leo-laptop, task 7269)
+
+A remote verify host keeps DF-owned leftovers whenever a verify dies before its
+cleanup. What bounds each class:
+
+| Class | Generated by | Bounded by |
+|---|---|---|
+| `_merge-<8hex>` worktrees and `.merge_verify_pgids` records on a remote host | a `verify-merge`/`verify-task` killed before its `finally` | task 4196 (pending); until it lands, `scripts/verify_host_hygiene.py`. `orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.reap_orphaned_merge_worktrees` runs only where a merge worker runs |
+| `df-verify-*.scope` on a remote host | a verify controller that died while its scope ran | nothing automatic: this tool, or a reboot. 2829's `orchestrator/src/orchestrator/verify.py::reap_leftover_verify_scopes` sweeps only the orchestrator's own host (follow-up ticket `tkt_0RX7YZB882KPFAWE04DKAKQ81X`) |
+| gate checkouts under `dark-factory-gate/` | one per gate sha | 6565's `orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.reap_idle_gates`, 7 days idle. A reaped sha's `.build-<sha>.lock` is unlinked with it, under that lock, and a failed ensure unlinks its own (task 8519). Only an ensure killed before its clone creates the sha dir leaves an orphan lock; the protocol is in the header of `orchestrator/src/orchestrator/remote_gate/reap-gates.sh`. |
+| reify `_merge-verify/target` | reify merge verifies | the 7042 trim timer (reify-owned) |
+| `_mainsweep-*` / `_mainprobe-*` | main-tip sweeps and probes | 5584 / 6794, on the workstation warm-lanes pool, not the laptop |
+| numeric task worktrees from 2026-03..04 | one-time residue; no orchestrator runs on the laptop | this tool; no live generator. The tool refuses any repo holding a task store, so it cannot reach a live orchestrator's task worktrees; `--class verify-scope` alone still runs on an orchestrator host |
+
+The tool never touches a checkout's untracked paths (SETUP.md §12), which
+include `fused-memory/data`, mounted by the laptop's running `docker-qdrant-1`
+and `docker-falkordb-1`. It never touches `_merge-verify` or any other `_`/`.`
+band except `_merge-<8hex>`, nor sccache. It leaves `.merge_verify_pgids`
+records alone and only counts them (`total=`, `dead=`), because they are task
+4196's to collect and their leftover count is its self-kill signal.
+
+    scripts/verify_host_hygiene.py --host leo-laptop --repo /home/leo/src/dark-factory --repo /home/leo/src/reify [--apply]
+
+It is report-only unless `--apply` is given. `--class merge-worktree`,
+`task-worktree` or `verify-scope` (repeatable) narrows it, and
+`--min-age-hours` moves the age floor (default 24). Each verdict is one
+tab-separated line, `kind action reason bytes target`. `action` is `reclaim` or
+`keep` in a report, and `reclaimed`, `failed` or `keep` under `--apply`.
+`bytes` is counted only for reclaims. Each repo then gets a `pgid-records` line
+and a `free` line (`now=`, or `before=`/`after=`), and each controller-less
+scope gets one `scope-member pid comm` line per process it held. Exit codes: 0 ok, 1 some
+reclaim failed, 2 usage (a `--repo` that is not a checkout top level, or,
+whenever a worktree class is requested, one holding
+`.taskmaster/tasks/tasks.db`, in report mode too), otherwise ssh's own code.
+Under `--apply`, a store that appears mid-run turns the pending removals into
+`failed` (exit 1).
+
+A worktree is kept by the first of these that holds: git `locked`; a live
+`.merge_verify_pgids` record naming it; a process cwd inside it; a touch within
+the age floor; a held `<dir>.lock`; and, for task worktrees only, being
+unregistered or dirty. A signal that cannot be read keeps the dir as
+`unreadable`, with one stderr line naming the path and the error. `--apply`
+takes `<dir>.lock` only for a dir that reads stale, then re-checks and removes
+it under that lock, so a kept dir never gains a `.lock` file, and a dir any
+earlier signal keeps never has its lock touched. Dirty means `git status --porcelain` output, so ignored files such as
+`.task/` do not count, and a non-force `git worktree remove` deletes them. That
+is why both worktree classes refuse a repo holding `.taskmaster/tasks/tasks.db`,
+an orchestrator's project root: there a clean, idle task worktree can still
+belong to a blocked, queued or in-review task, and a `_merge-*` dir belongs to
+that host's merge worker and its
+`orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.reap_orphaned_merge_worktrees`. A scope
+is reclaimed only when it is `failed`, or `active` with no member whose
+out-of-scope parent is anything but PID 1 or a systemd instance. An unreadable
+cgroup or parent keeps the scope, and so does any other state
+(`unit-transitioning`, `unit-inactive`, `unit-state-unknown`). A controller-less
+scope still holding an `sccache` process is kept as `shared-daemon`: reify's
+`verify_env` sets `RUSTC_WRAPPER=sccache`, so a verify can leave the server it
+started in its scope, other live verifies use that server, and it exits on its
+own idle timeout. A failed unit is `reset-failed`; an orphaned one is
+SIGKILLed, stopped, and confirmed `inactive` or `failed` by `is-active`. Human
+gate task 11145 runs the first `--apply` on leo-laptop.
+
+---
+
+## 5a. Reify's canonical build path and shared build cache
+
+Reify builds at one canonical path, `/opt/reify-canon/ws` (CANON), so that one
+compiler cache, a WebDAV store on the workstation, serves both hosts. The design
+and its rationale are in `plans/canonical-build-path-shared-cache-prd.md`; C13
+there specifies the tools below. This section is the runbook.
+
+### Provisioning `/opt/reify-canon/ws`
+
+Once per host, as root. It stays root-owned and empty; nothing ever populates it.
+
+```bash
+sudo install -d -o root -g root -m 0755 /opt/reify-canon /opt/reify-canon/ws
+```
+
+### The store (workstation)
+
+```bash
+scripts/deploy/install_build_cache_store.sh          # idempotent apply
+scripts/deploy/install_build_cache_store.sh --check  # read-only; exit 0 = healthy
+```
+
+It installs, as user units in `~/.config/systemd/user`:
+
+- `~/.cache/build-cache-store`, with its 4,368 directories down to the 4,096
+  `<k0>/<k1>/<k2>` leaves pre-created;
+- `build-cache-store.service`: `rclone serve webdav` on port **4227**, bound to
+  127.0.0.1 and the tailscale address only, `Restart=always`;
+- `~/.config/build-cache-store/credentials` (mode 0600, `RCLONE_USER=` and
+  `RCLONE_PASS=`), the unit's `EnvironmentFile`, so the password is in neither
+  argv nor the unit;
+- `build-cache-store-prune.service` and its daily `.timer`, running a copy of
+  the pruner in `~/.local/lib/build-cache-store/`.
+
+Preflight writes nothing and refuses when lingering is off, when
+`tailscale ip -4` gives no address or `0.0.0.0`, or when rclone is not on
+`PATH`. A re-run writes only what differs. It restarts the store only when its
+unit changed, when the credentials differ from those it was last started with
+(their digest is kept in `~/.local/state/build-cache-store/`), or when it is
+not running, so a re-run that changes nothing never cuts in-flight builds. To rotate the
+password, edit `RCLONE_PASS=` in the credentials file and re-run the
+installer. Re-copy the credentials file to every other host (the `scp` and
+`chmod 600` of the laptop steps below), then re-run `--host-config` and
+`--check --host-config` on each host. `--check` also reports a
+hand-edited unit as drift. Overrides: `BUILD_CACHE_STORE_PORT`,
+`BUILD_CACHE_STORE_CAP_BYTES`, `BUILD_CACHE_STORE_DIR`,
+`BUILD_CACHE_STORE_CREDENTIALS`.
+
+Boot order rests on `Restart=always`, not on unit ordering. A user manager
+cannot see `tailscaled.service` or `network-online.target`, so the unit has no
+`After=`. Until tailscaled assigns its address, rclone fails to bind it, and
+that failure takes the loopback address down too. The unit retries every 2 s,
+and `StartLimitIntervalSec=0` keeps a slow tailscale start from tripping the
+start limit. Why one process serves both addresses: PRD open question 10.
+
+### The host configuration file
+
+`~/.config/reify-canon/host.toml`, mode 0600, is read by reify's primitive
+(`REIFY_CANON_HOST_CONFIG` overrides the path). Its seven keys are C13's:
+`enabled`, `store_url`, `store_user`, `store_password`, `fallback_dir`,
+`fallback_cap` and `policy`. The keys, their defaults and their value rules
+have one home, `scripts/deploy/reify_canon_host_config.py`. The installer's
+`--host-config` mode calls it to write the file, and installs no store:
+
+```bash
+REIFY_CANON_ENABLED=true REIFY_CANON_POLICY=shared \
+  scripts/deploy/install_build_cache_store.sh --host-config
+scripts/deploy/install_build_cache_store.sh --check --host-config
+```
+
+| Variable | Key |
+|---|---|
+| `REIFY_CANON_ENABLED` | `enabled` |
+| `REIFY_CANON_POLICY` | `policy` |
+| `BUILD_CACHE_STORE_URL` | `store_url` |
+| `REIFY_CANON_FALLBACK_DIR` | `fallback_dir` |
+| `REIFY_CANON_FALLBACK_CAP` | `fallback_cap` |
+| `BUILD_CACHE_STORE_CREDENTIALS` | the file `store_user` and `store_password` are always read from |
+
+An unset variable keeps the existing file's value, so a re-run changes only
+what you pass, and each change is logged old -> new. Defaults apply only where
+there is no file yet. Among them, `enabled = false` and a loopback `store_url`,
+which is why the laptop passes `BUILD_CACHE_STORE_URL`. `--check --host-config`
+checks the file's mode, keys and values under the same rules. It then proves
+the store accepts this host's credentials over `store_url`: 404 for a missing
+key with them, 401 without.
+
+On the laptop, copy the workstation's credentials file, then point at the
+workstation's tailscale address:
+
+```bash
+install -d -m 0700 ~/.config/build-cache-store
+scp <workstation>:.config/build-cache-store/credentials ~/.config/build-cache-store/credentials
+chmod 600 ~/.config/build-cache-store/credentials
+REIFY_CANON_ENABLED=true BUILD_CACHE_STORE_URL=http://<workstation tailscale address>:4227 \
+  scripts/deploy/install_build_cache_store.sh --host-config
+```
+
+### Enabling, disabling and rolling back a host
+
+To enable:
+
+1. Provision `/opt/reify-canon/ws`.
+2. Write host.toml with `REIFY_CANON_ENABLED=true` and pass
+   `--check --host-config`.
+3. Set `build_canon.root: /opt/reify-canon/ws` and
+   `build_canon.shim_dir: ~/.local/share/reify-canon/bin` (absolute) in the
+   host's own reify orchestrator yaml, never in `verify_env`. Apply with
+   `mcp__escalation__reload_config`; the section is hot-reloadable.
+4. Reset the host's task-verify lanes so their build directories are
+   recreated at CANON. `orchestrator verify-lanes reset --config <host yaml>`
+   does this (exit 3 means a busy lane was skipped, so re-run it), but it is
+   delivered by the task-verify-lanes PRD (`plans/task-verify-lanes-prd.md`
+   C10, tasks 10736–10739) and does not exist until those land. Until then,
+   halt the merge queue, wait for in-flight verifies to finish, and remove
+   the lanes' build directories by hand. Then drop the merge lane's build directory, as in
+   [Rebuilding the warm base](#rebuilding-the-warm-base).
+5. Once verifies have run, compare the drift probe on both hosts and run the
+   in-service check. Only when it exits 0, set `build_canon.expect_canon: true`.
+
+To disable or roll back, follow PRD decision 22's order:
+
+1. Write host.toml with `enabled = false` (`--host-config` with
+   `REIFY_CANON_ENABLED=false`). New build directories are then real-path.
+2. Rebuild the warm base ([below](#rebuilding-the-warm-base)).
+3. Only then unset `build_canon.root` and `expect_canon`, and reload.
+
+Existing CANON directories keep working throughout. A leg about to run
+unprefixed in a CANON-stamped directory gets a fresh build directory (C8).
+
+### Changing a host's policy
+
+1. Re-run `--host-config` with the new `REIFY_CANON_POLICY`; every other value
+   is kept.
+2. [Rebuild the warm base](#rebuilding-the-warm-base) under the new policy.
+
+Every workspace unit's identity changes with the policy (C12). Old units are
+never reused, which is why the base is dropped.
+
+### Rebuilding the warm base
+
+The persistent merge lane's build directory is what the warm base is refreshed
+from, so dropping it rebuilds the base under the host's current host.toml:
+
+1. Halt the merge queue (`mcp__escalation__halt_merge_queue`) and wait for it
+   to be idle.
+2. In reify's main checkout, `rm -rf .worktrees/_merge-verify/target`.
+3. Release the queue (`mcp__escalation__unhalt_merge_queue`).
+
+The next merge verify builds it cold, through `canon_run.py exec` (C12). On
+landing, reify's `scripts/refresh-warm-base.sh` refreshes
+`$REIFY_WARM_LANE_MOUNT/base/target` from it. To rebuild before the next
+merge, run reify's `scripts/seed-warm-base-initial.sh` between steps 2 and 3.
+
+### Reading observations
+
+- `<project>/data/verify-logs/build-cache-observations.jsonl` holds one row per
+  verify result that carried a `build_cache` fact. Its keys are `time`, `host`,
+  `role`, the task id or merge commit, and `build_cache` (C9: `mode`,
+  `backend`, `policy`, `reason`, the counters, `wall_secs` and `cpu_secs`).
+  The in-service check reads only `time`, `host` and `build_cache`; the names'
+  home is its `ROW_*` constants
+  (`scripts/deploy/check_build_cache_in_service.py::ROW_TIME` and siblings).
+- `<build dir>/.reify-canon-journal.jsonl` holds the same record plus the cargo
+  subcommand for every outermost invocation. That includes agent and
+  interactive builds, which emit no event (C6).
+
+### The in-service check
+
+```bash
+scripts/deploy/check_build_cache_in_service.py \
+  --observations <project>/data/verify-logs/build-cache-observations.jsonl \
+  --host leo-laptop --since 2026-11-20T00:00:00Z --min-runs 5 \
+  --canon-root /opt/reify-canon/ws --status-json <file holding canon_run.py status output>
+```
+
+Exit 0 means in service. PRD C13 specifies the exit table.
+`check_build_cache_in_service.py --help` prints it, with the order it is
+evaluated in and the tool's own codes for a usage error and an unreadable
+observations file. Stdout is one JSON line carrying `verdict`, the counts,
+`latest` and `per_policy` sums of runs, hits, misses and cpu_secs.
+
+### The alarm
+
+Each executing host has the sentinel `__build_cache_degraded__<host>`, category
+`infra_issue`. Its ladder is PRD decision 18's, and "degraded" is defined by
+C10. When it fires: run `--check` on the workstation and
+`--check --host-config` on the host, then read that host's latest rows.
+
+When the store is unreachable on the workstation, check `tailscale ip -4`
+first. The store is one rclone process bound to both addresses, so with no
+tailscale address it serves neither, and the workstation's own builds fall
+back too (PRD open question 10).
+
+### Pruning
+
+`build-cache-store-prune.timer` runs daily, delayed at random by up to an hour,
+and catches up after downtime. It prunes to `BUILD_CACHE_STORE_CAP_BYTES`
+(default 300 GiB, PRD open question 5):
+
+- least recently used first, by the later of atime and mtime;
+- never a file modified in the last ten minutes, and never a directory.
+
+After removing anything it sends the store's main process SIGHUP, so rclone
+drops its directory cache. Without it, rclone serves a removed object as a
+truncated 200. To change the cap, re-run the installer with
+`BUILD_CACHE_STORE_CAP_BYTES`. A dry run, and the last real one:
+
+```bash
+~/.local/lib/build-cache-store/build_cache_store_prune.py ~/.cache/build-cache-store \
+  --cap-bytes $((300 << 30)) --check
+journalctl --user -u build-cache-store-prune.service -n 20
+```
+
+It exits 0 even when still over cap: the young files age out, and the JSON
+says `over_cap`.
+
+### The drift probe
+
+On each host, against its reify checkout, then diff the two outputs:
+
+```bash
+scripts/deploy/build_cache_drift_probe.sh ~/src/reify > /tmp/drift-$(hostname).tsv
+diff /tmp/drift-<workstation>.tsv /tmp/drift-leo-laptop.tsv
+```
+
+Zero differences outside `#info` lines are required before gates ι and κ.
+When `#info.cargo.registry-sources-missing` names a crate on one host only, run
+`cargo fetch` in that host's reify checkout and probe again.
+
+It exits 0 when it printed every line, 1 when deriving the pkg-config module
+lines from `Cargo.lock` failed, and 2 when the checkout is not a directory or
+has no `Cargo.lock`. `REIFY_PROBE_DEEP=1` adds the digests of the C++
+wrappers' header closures. PRD C13 says what each line covers and why.
+
+### Shrinking the old host sccache cache
+
+The workstation's host sccache, the `sccache.service` user unit on port 4226
+with `SCCACHE_CACHE_SIZE=500G` over `~/.cache/sccache`, still serves real-path
+builds. Lower its cap once the store holds a week of builds:
+
+```bash
+systemctl --user edit sccache.service   # [Service] Environment=SCCACHE_CACHE_SIZE=<new>
+```
+
+Restart it only with the merge queue halted and idle. The home filesystem was
+91% full when this was planned, and the store replaces that cache rather than
+adding to it.
+
+---
+
+## 5b. Warm-lane script resolution
+
+Each warm-lane wrapper in `GitOps` runs the project's `scripts/<name>` if it
+exists, else dark-factory's `orchestrator/scripts/warm-lane/<name>`. The
+order, and the WARNING when neither exists, are described in
+`orchestrator/scripts/warm-lane/README.md` "Resolution order"; the design is
+PRD `plans/warm-lane-infra-repatriation-prd.md` D3.
+
+`git.warm_lane_df_preferred_scripts` reverses the order per script, so a
+project can run dark-factory's copy without deleting its own. It accepts
+`warm-lane-disk-guard.sh` (both the hard and the soft guard),
+`warm-lane-audit.sh`, `warm-lane-gc.sh`, `warm-lane-degenerate-ref-check.sh`
+and `thin-warm-lane.sh`; any other name fails config load. Default `[]`.
+
+```yaml
+git:
+  warm_lane_df_preferred_scripts: [warm-lane-gc.sh]
+```
+
+- **Confirm it.** Every invocation logs the resolved copy at INFO. Grep the
+  orchestrator journal for `resolved warm-lane-gc.sh -> ... (dark-factory)`.
+  If dark-factory's copy is absent, the project copy runs and the line reads
+  `(project)`.
+- **Revert it.** Delete the line and call `mcp__escalation__reload_config`.
+  The knob is green tier: check that `applied` names
+  `git.warm_lane_df_preferred_scripts`. The next wrapper invocation resolves
+  project-first again; a script already running is unaffected.
+- **The systemd sweep is not governed by this knob.** Repointing reify's
+  `reify-warm-lane-gc.service` at dark-factory's sweep (PRD leaf η) also needs
+  `REIFY_WARM_LANE_GC_SEED_SCRIPT` in the unit's environment.
+
 ---
 
 ## 6. Config reload vs restart
@@ -1824,14 +2732,68 @@ process — no restart, no dropped in-flight agents or verify suites. It
 takes no arguments: it always re-reads that process's own
 `ORCH_CONFIG_PATH`, never another project's.
 
+### Is it a key, and which tier?
+
+Before you plan around a config name, ask the schema whether it is a key:
+
+```bash
+uv run --project orchestrator orchestrator describe-config-key <dotted.path>
+```
+
+`<dotted.path>` is the key's YAML path, e.g. `git.spare_warm_lanes`. Matching
+is exact, as YAML loading is: `case_sensitive=False` applies only to `ORCH_*`
+env overrides. So a spelling that differs only in case is not a key (a YAML
+file that sets it has it ignored, or rejected in an `extra='forbid'` section),
+and the output names the declared spelling. The command reads the
+`OrchestratorConfig` schema and no config file, so it gives the same answer
+from any project's session. It exits
+**0** for a key or section and prints the type, accepted values, a deprecation
+flag, the description, and the reload tier: `green`, `restart`, or `mixed` for
+a section whose keys differ (describe a child key for its own tier). The tier
+comes from `orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS`, the
+allowlist `reload_config` applies. It exits **1** when the path is not a key,
+and says what a config file setting it would get: silently ignored, rejected
+by validation (sections declared `extra='forbid'`, such as `verify_cache`), or
+data inside a field's value (e.g. `verify_env.FOO`). Up to four hints follow:
+
+- **keys are case-sensitive; declared as** — the name differs from a declared
+  path only in case, e.g. `VERIFY_HOST_POLICY` → `verify_host_policy`.
+- **accepted as a VALUE of** — the name is one of a field's allowed values.
+  Worked example (task 5973, refiling reify #7931): a session planned around
+  a `prefer_local` key that does not exist. `prefer_local` is a value of
+  `verify_host_policy`, and the lookup says so.
+- **a key of that name exists at** — the same leaf name under another parent,
+  as with the 2026-07-22 top-level `spare_warm_lanes`, whose home is
+  `git.spare_warm_lanes`.
+- **nearest existing key** — the longest prefix that resolves, for a typo under
+  a real section (`git.bogus` → `git`).
+
+`check-config` ([§6a](#6a-unknown-config-key-census)) lints a whole file
+after it is written. `describe-config-key` answers for one name before you
+write it.
+
 **Green tier (hot-reloadable):**
 
 - Per-role `models` / `budgets` / `max_turns` / `effort` / `timeouts` /
   `backends`
 - `routing.*` (`allowed_models`, `ladder`, `per_model_daily_ceiling_usd`,
   `rules` — see [§7](#7-model-routing))
-- Steward grace (`steward_completion_timeout`, `steward_lifetime_budget`)
+- Steward (`steward_completion_timeout`, `steward_lifetime_budget`,
+  `steward_session_mode`: `fresh_per_l0` | `resume`, applies from the next L0
+  a steward handles)
 - Scheduler and watcher tuning knobs
+- `digest_enabled`, `digest_every_n_escalations`, `digest_dir`,
+  `digest_ewa_alpha` and `digest_ewa_threshold` (task 4559): the
+  per-N-escalation digest, and the EWA breaker that pauses the scheduler
+  (reason `ewa_trip_<value>`) when the EWA of escalation submissions per
+  done task exceeds `digest_ewa_threshold`. Read fresh at each digest check.
+  Green-tier on purpose: a breaker that halts fleet-wide dispatch must be
+  retunable without a fleet restart, the argument
+  `orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS` records for
+  `zero_progress_requeue` and `recovery_emission`. This is a tier statement,
+  not an invitation to retune: the threshold's default stays 24.6, which the
+  field's own comment in that file calls a held constant, not an empirical
+  number (task 4559 deliberately declined a retune).
 - `review.*` checkpoint knobs
 - `unblock_auto.*`
 - `session_resume.*` (whole submodel, including the `restore_from_archive`
@@ -1855,6 +2817,11 @@ takes no arguments: it always re-reads that process's own
   homes: `orchestrator/src/orchestrator/config.py::DeterministicConfig` and
   `plans/completion-driven-triggers-prd.md` C1.
 - `verify_env`
+- `verify_allow_no_tests_ran` (default false). It applies when a task's diff
+  matches no module config and the fallback's test slot runs nothing (bare
+  `pytest` default, task role, no test touched): the verify then fails as
+  `no_tests_ran` unless this is true. Green-tier because it is read fresh per
+  verify. Rationale: `docs/fallback-test-floor.md`.
 - `verify_cgroup_cpu_weight_merge` / `_task` / `_background` (the per-role
   cgroup `CPUWeight` a verify scope is spawned with when
   `verify_use_cgroup_scope` is on; read at each scope spawn, so a reload
@@ -1869,6 +2836,9 @@ takes no arguments: it always re-reads that process's own
 - `git.merge_park_lock_grace_seconds` (the `advance_main` index-lock
   stand-off budget — re-read per advance, see
   [§"Merge-halt semantics"](#merge-halt-semantics-wip_conflict--unmerged_state))
+- `git.warm_lane_df_preferred_scripts` (warm-lane scripts that resolve
+  dark-factory's copy first — read per wrapper invocation, see
+  [§5b](#5b-warm-lane-script-resolution))
 - The `git.offline_lane_*` leaf tunables
 - `config_key_census.*` (the unknown-key census escape hatch — see
   [§6a](#6a-unknown-config-key-census); green-tier on purpose, so a
@@ -1913,17 +2883,32 @@ takes no arguments: it always re-reads that process's own
   `tests/scripts/test_merge_gate_history_leg.py::test_every_test_file_importing_a_history_helper_is_accounted_for`
   on an unmarked test file importing a history-reading helper, and
   `tests/scripts/test_merge_gate_history_leg.py::test_the_leg_runs_exactly_the_roots_that_own_marked_tests`
-  keeps the leg's segments on the packages that own marked tests. Green-tier
+  keeps the leg's segments on the packages that own marked tests. Every
+  module's `lint_command` also runs `tests/scripts/git_history_census.py` over
+  that module's gate test roots, so an unaccounted history reader, or a
+  registry entry under those roots that is stale or doubles another
+  accounting, fails at task verify and in the pre-commit hook rather than
+  first at the merge gate;
+  the throwaway-repo registry now lives at
+  `tests/scripts/git_history_census.py::READS_ONLY_THROWAWAY_REPOS`. Green-tier
   for the same reason as `merge_gate_history_pure`.
-- `merge_deep.chain_cap` (the deep merge-ahead chain cap — see
+- `merge_deep.*`, including `chain_cap` and `depth_table` (deep merge-ahead
+  chains — see
   [§"Deep merge-ahead chains"](#deep-merge-ahead-chains-merge_deepchain_cap);
-  `0` is the shipped default and the feature's kill switch). Green-tier on
+  `chain_cap` is the feature's kill switch, `0` off). Green-tier on
   purpose, for the reason the `config_key_census.*` bullet above and the
   `mem0_update.enabled` bullet below both give: a kill switch you can only
   pull by restarting the unit is not a kill switch. Enable, retune and
   kill all land on the next dispatch round.
 - `plan_text_fp_gate_enabled` (task 4031 amendment gate; OFF = pre-4031
   Lever-B skip).
+- `defect_tests.*` (whole submodel: `mode`, `max_plan_repairs`,
+  `max_proof_replans`, `proof_timeout_secs`, `streak_threshold`,
+  `test_file_pattern`). `mode` (`off` / `shadow` / `enforce`, shipped
+  `shadow`) governs only the plan, proof and merge gates
+  (`plans/defect-tests-prd.md` I5); `mode: off` also stops the verify test
+  legs injecting `-p _df_defect_plugin`, from the next verify leg. Normative
+  home: `orchestrator/src/orchestrator/defect_tests_config.py::DefectTestsConfig`.
 - `verify_task_host_policy`, `verify_task_remote_modules`,
   `verify_task_remote_red_confirms_locally` and
   `verify_task_remote_cross_check_every_n` (task 6670; default `local`, which
@@ -1949,6 +2934,7 @@ takes no arguments: it always re-reads that process's own
 effect until a full restart):**
 
 - `max_concurrent_tasks`
+- `main_health_fix_reserved_slots`
 - Pool sizes / `verify_runners`
 - `escalation` bind host/port
 - `sandbox.backend`
@@ -1971,7 +2957,8 @@ allowlist over `fused-memory/config/config.yaml`, applied by
 process, different file. Do not look for one config's leaves in the
 other's list. Its green tier currently covers several `reconciliation.*`
 leaves (the near-dup/topic-guard knobs and `stale_run_recovery_seconds`),
-`write_triage.*`, and the in-place-update leaves below — read
+`write_triage.*`, and the in-place-update (`mem0_update.*`) and entity-mint
+(`entity_mint.*`) leaves below — read
 `RELOADABLE_FIELDS` in `fused-memory/src/fused_memory/config/reload.py` as
 the authoritative list rather than treating this enumeration as exhaustive.
 `server.*` (the bind host, the port and `recon_report_port`) is not in it, so
@@ -1987,13 +2974,24 @@ a bind change is restart-only in both processes (the orchestrator's
   the next call, allowlisted or not.
 - `mem0_update.content_amend_allowed_agent_prefixes` and
   `mem0_update.metadata_patch_allowed_agent_prefixes` — two independently
-  configurable `agent_id`-prefix allowlists, both shipping as
-  `['recon-stage-', 'curator-']`: `recon-stage-` admits every
+  configurable `agent_id`-prefix allowlists. The content-amend list ships
+  as `['recon-stage-', 'curator-']` and the metadata-patch list as
+  `['recon-stage-', 'curator-', 'link-heal-']`: `recon-stage-` admits every
   reconciliation stage agent, and `curator-` admits the interactive
   memory-consolidation sitting defined by `skills/curate-fused-memories`
   (esc-3524-1 ruling (b), promoted to an all-deployments schema default on
   2026-08-12; it deliberately holds both arms because retain-and-tag
-  stamps retained peers via metadata-only patches). The lists are separate
+  stamps retained peers via metadata-only patches). `link-heal-` admits the
+  link-heal executor's metadata-only heals
+  (`plans/write-triage-link-healing-prd.md` H1) and never content amends.
+  Task 6431 (2026-11-25) moved `link-heal-` out of `config.yaml` into this
+  schema default, so that change takes effect on a fused-memory restart
+  (`scripts/restart-fused-memory.sh`); do not run
+  `mcp__fused-memory__reload_config` between its merge and that restart. A
+  reload in that window rebuilds the old in-memory two-item default, applies
+  it green-tier, and drops `link-heal-` from the live metadata arm until the
+  next restart (fail-closed: link-heal writes are refused with
+  `Mem0UpdateNotAuthorized`). The lists are separate
   because the arms carry different risk: widening
   **`metadata_patch_allowed_agent_prefixes` alone** remains the supported
   way to admit a new interactive tagging flow without granting anyone
@@ -2019,6 +3017,64 @@ a bind change is restart-only in both processes (the orchestrator's
   calls do not count toward it). Genuinely reload-safe because the shared
   `StormCounter` takes both values per `record()` call rather than
   capturing them at construction.
+- `entity_mint.enabled` — **the kill switch for `ensure_entity_node`**, the
+  MCP tool that mints a Graphiti Entity node (task 4932). Green-tier for the
+  reason the `mem0_update.enabled` bullet above gives. Flipping it to
+  `false` denies EVERY caller on the very next call, allowlisted prefix or
+  not, with no restart: this is the knob for a runaway-mint incident.
+  Shipped default `true`.
+- `entity_mint.allowed_agent_prefixes` — the `agent_id`-prefix allowlist
+  for minting, shipped as `['recon-stage-', 'curator-']`. Widening it on a
+  running server is the supported way to admit a new repair flow.
+  (`agent_id` is self-reported, so this is a misuse deterrent for
+  cooperating callers, not a security boundary.)
+- `entity_mint.storm_threshold` and `entity_mint.storm_window_seconds` —
+  the mint burst alarm (defaults: 10 mints by one `agent_id` in one project
+  within 3600 s). It escalates and never blocks: crossing it files an
+  `entity_mint_storm` escalation, and minting is not halted while that
+  escalation is open. Resolves and refusals do not count toward it.
+  Reload-safe for the same per-`record()` reason as the `mem0_update` storm
+  leaves above.
+- `entity_mint.lock_timeout_seconds` — the bound (default 5.0 s) on the
+  wait for the per-`group_id` write-identity lock. On expiry the tool
+  returns an `EntityMintLockBusy` refusal and mints nothing. Read per call,
+  so a reload applies from the next mint.
+- `consolidation_auto.*` — the adjudicated auto-consolidation executor
+  (`plans/consolidation-adjudicator-prd.md`). `enabled` is **the kill
+  switch**: `false` stops its writes within one cycle. Removing a project
+  from `enabled_projects` also stops its adjudicator calls. Both are green
+  tier through `mcp__fused-memory__reload_config`; read `applied`.
+  - The newest Stage 1 cycle summary reports the project's mode as
+    `auto_consolidation_mode`: `unstaged`, `uncalibrated`, `dry_run` or
+    `live`. The switches are
+    `fused-memory/src/fused_memory/reconciliation/consolidation_auto_switches.py::resolve_switches`
+    and the PRD's K4 table; read them there.
+  - To read what it did or refused:
+    `python scripts/report_auto_consolidations.py [--run-id R | --since T] [--json]`.
+    It runs read-only from any worktree. Exit 0 means rows were listed, 2
+    none, 3 an unreadable ledger. "no producer has written here" means the
+    executor or calibration has never written for that project. `--json`
+    adds what the adjudicator was shown.
+  - `--revert <ledger_key>` undoes one execution, with the key copied from
+    the watcher record's detail. It works while `enabled` is false.
+  - `adjudicator_calibration_failed`: the executor is off for every project
+    until the adjudicator identity changes. Someone with model access revises
+    the prompt on the dev split and ships a new identity, which calibrates
+    afresh (PRD K5).
+  - `adjudicator_calibration_stalled`: three runs in a row ended inconclusive
+    or crashed, so calibration backs off for 24 h. Check provider
+    reachability; it retries by itself.
+  - The other blocking findings the recon watcher hands you.
+    `adjudicator_unreachable`: three Stage 1 cycles tried the adjudicator
+    and got no verdict, so check provider reachability.
+    `adjudicator_eval_set_invalid`: the packaged eval set differs from its
+    pinned sha, and the executor is skipped until it matches.
+    `store_inconsistent`: the store, not the proposal, is wrong about the
+    topic's canonicals; repair them in a `/curate-fused-memories` sitting.
+    `refusal_streak`: one topic was refused `refusal_streak_threshold` times
+    in a row; read its rows to judge whether the cluster or Stage 1's
+    re-proposal is wrong. `closure_failed_revert_failed`: run `--revert`
+    on the record's `ledger_key`.
 
 A full restart is expensive by comparison: a graceful stop (SIGTERM, up to
 90s before SIGKILL) cancels in-flight agent tasks and verify suites, then
@@ -2294,6 +3350,7 @@ time, rather than silently matching nothing (or everything).
 | `min_routing_tier` | The task's persisted routing-tier counter is at least this value |
 | `min_dispatch_count` | The task's dispatch count is at least this value |
 | `simple_saturated` | The task's routing metadata's `simple_saturated` flag equals this bool |
+| `split` | `{salt, buckets, bucket}`: the task is in arm `bucket` of a `buckets`-way split keyed on a salted sha256 of its task id (`shared/src/shared/routing_split.py::split_bucket`); an invocation with no task id is in no arm. `buckets >= 2` and `0 <= bucket < buckets` are checked at load and reload. The arm is not recorded on the event: it is recomputed from (salt, task id) |
 
 `set` (all optional — a rule may set any subset; unset fields fall through
 to the next-lower layer):
@@ -2363,21 +3420,56 @@ Every resolved invocation emits a `routing_decision` event (model, effort,
 budget, turns, which layer set the model, which rule matched, any
 rejections) and mirrors the latest decision onto the task's own
 `metadata.routing` — a bounded history (last 5), a routing-tier counter,
-and a `simple_saturated` flag. Today this is what you read directly
-(`routing_decision` events, `metadata.routing` per task) — there is not
-yet an auto-escalating retry ladder or a rendered rollup panel; see below.
+and a `simple_saturated` flag. The event row's `phase` column carries the
+workflow phase the invocation ran in (the live phase inside a task
+workflow, `escalated` for steward and triage, `blocked` for unblock_auto),
+so a per-role cap or cost cohort splits by phase from `runs.db` alone; it
+is NULL for the project-level deep_reviewer and the batch module_tagger.
+In-workflow roles, the steward and unblock_auto also emit an
+`invocation_end` row with the same phase. Triage emits none, and its
+`routing_decision` row is written before the lifetime-budget check, so the
+row also exists when that check skips the triage. Today this is
+what you read directly (`routing_decision` events, `metadata.routing` per
+task), alongside the per-(model×role) rollup described below.
 
-### Adaptive-routing substrate (not yet active)
+### Adaptive-routing and experiment substrate
 
-The resolver already supports the `min_routing_tier` and
-`simple_saturated` match conditions and ladder-relative bumps, and the
-`metadata.routing` mirror already stores the counters — this is
-substrate for a later automated fleet rule (retry-tier escalation,
-saturation → full-path). **Not yet live on main:** automatic retry-tier
-increment, an automatic "simple-task saturated" stamp, admission of any
-model beyond the stock `haiku`/`sonnet`/`opus` set, and a per-(model×role)
-rollup panel (done/blocked/cap-hit rates, cost-per-done) in the digest or
-dashboard.
+The resolver's `min_routing_tier` and `simple_saturated` match conditions,
+ladder-relative bumps and the `metadata.routing` counters are all driven
+automatically on main:
+
+- **Retry-tier increment.** A terminal failure bumps the task's routing tier
+  (`orchestrator/src/orchestrator/harness.py::_maybe_bump_routing_tier`), and
+  the `retry-tier-up` rule, kept last in the rule list, moves the retry of an
+  implementer, debugger or architect up the ladder.
+- **Simple-saturated stamp.** A `complexity=simple` task whose SIMPLE_TASK dispatch
+  exhausts its turn cap is stamped `simple_saturated` automatically
+  (`orchestrator/src/orchestrator/workflow.py::_stamp_simple_saturated`); its
+  later dispatches take the full architect path, and the
+  `simple-saturated-full-path` rule routes that architect to `opus`.
+- **Models beyond `haiku`/`sonnet`/`opus`.** dark-factory's `allowed_models`
+  admits `claude-fable-5-1`, capped by a `per_model_daily_ceiling_usd`.
+- **Per-(model×role) rollup.**
+  `orchestrator/src/orchestrator/digest.py::model_role_rollup` aggregates
+  invocation count, done, blocked and cap-hit rates, cost and cost-per-done
+  for each (model, role) cell, plus per-role turn-cap saturation. The digest
+  renders it, and the dashboard serves it as the `by_model_role` block of
+  `GET /api/v2/dashboard/costs`, drawn on the overview tab.
+
+**What the rollup does and does not attribute.** It counts per invocation: one
+row per invocation, joined to its run's `task_results` outcome, so a task's
+done or blocked outcome is credited to every role (and model) that touched
+that run, not only the one that decided it. It carries no plan-size covariate:
+a cell holding mostly large plans reads worse than one holding small ones
+regardless of the model. Read it as a descriptive cost and outcome table, not
+as a causal comparison of models.
+
+The `split` condition (see the condition table above) is the experiment
+substrate on main: it assigns tasks to arms deterministically. Its reader,
+`scripts/routing_experiment_readout.py`, is not on main yet; task 8374 adds
+it. That script computes per-task, per-arm metrics (with the plan-size
+covariates the rollup lacks) across every project ledger. Once it lands,
+compare arms with the readout, not the rollup.
 
 ---
 
@@ -2439,8 +3531,9 @@ restart:
   passes its own deadline (a per-unit cap and a sweep-wide ceiling bound the
   wait). Units still on pre-5371 code, and units that refuse the request, keep
   the legacy merge-idle gate: defer while busy, then force-restart after
-  `ORCH_RESTART_FORCE_FIRE_AFTER_SECS` (10 minutes since 2026-08-26, 75
-  minutes before that). The script stamps the clock only
+  `ORCH_RESTART_FORCE_FIRE_AFTER_SECS` (10 minutes, the settled default of
+  that legacy gate; it was 75 minutes until 2026-08-26, and the script's
+  sweep-wide verify ceiling is derived counting it). The script stamps the clock only
   once the restart is fully verified (the script exits 0). Note this env
   knob is a *different* setting from the coordinator's
   `orchestrator_restart_force_fire_after_secs` config field below, despite
@@ -2826,12 +3919,17 @@ and a revive rate cap — described below.
 `scripts/orchestrator-watchdog.py::_fused_memory_liveness_verdict`, which
 classifies fm three ways: `port-down` (the port probe fails), `healthy`
 (the zero-I/O `/alive` route answers within 15s), or `wedged` (the port is
-up but `/alive` does not answer — the asyncio loop is hung). Under socket
-activation `port-down` does **not** mean the process is gone: the probe sees
+up but `/alive` does not answer — the asyncio loop is hung). Under
+[socket activation](#socket-activation-mcp-ports-survive-restarts)
+`port-down` does **not** mean the process is gone: the probe sees
 `fused-memory.socket`, which stays bound through a restart or a crash awaiting
-auto-restart and closes only on a deliberate stop or disable. A dead process
-behind a live socket is restarted by the next connection, and one that does
-not answer in time reads as `wedged`. `/health` is deliberately not
+auto-restart. It closes only on a deliberate stop or disable, or when a crash
+loop exhausts the service's `StartLimitBurst`
+(`scripts/fused-memory.service.template`): systemd then fails the socket with
+result `service-start-limit-hit`. That second case is the
+permanently-unstartable unit the revive cap below exists to bound. A dead process behind a live socket is
+restarted by the next connection, and one that does not answer in time reads
+as `wedged`. `/health` is deliberately not
 consulted for the verdict: it awaits two sequential backing-store
 round-trips, which would make a slow FalkorDB/Qdrant read as a wedge and
 get the shared MCP server restarted for nothing. `/health` is still the
@@ -2845,10 +3943,12 @@ persisted to `data/fused-memory/fm_liveness_streak.json` rather than held
 in memory because `orchestrator-watchdog.service` is `Type=oneshot` — the
 process exits between probes, so an in-memory counter could never
 accumulate. The streak is **shared across both non-healthy classes** on
-purpose: an fm instance dying mid-probe can legitimately alternate
-`port-down`/`wedged` from tick to tick, and per-class counters would each
-keep resetting, so a genuinely broken process would reach neither
-threshold.
+purpose: on a host without `fused-memory.socket`, an fm instance dying
+mid-probe can legitimately alternate `port-down`/`wedged` from tick to
+tick, and per-class counters would each keep resetting, so a genuinely
+broken process would reach neither threshold. Socket activation changes
+what each class means (see **The verdict** above), not the case for one
+shared streak.
 
 **Layer 2 — a revive cap**, on its own clock file
 `data/fused-memory/last_liveness_restart_fused_memory.json`. That is
@@ -2881,12 +3981,59 @@ which defeats systemd's own `StartLimitBurst` backstop, so an uncapped
 lane would re-restart a permanently-unstartable unit (bad config, missing
 dependency, corrupt venv) every ~180s forever.
 
-A shorter, port-down-specific lane was designed under task 4131 and
-DELIBERATELY NOT SHIPPED — see esc-4131-9 (Leo's 2026-09-21 ruling) and
-task 5739, which revisits it once task 5550 has removed the wedge cause.
-Measured 2026-08-23..2026-09-21: 57 `wedged` threshold-crossings against
-exactly 1 `port-down` crossing, and that one was a race with an external
-restart already in flight.
+**No port-down fast lane — closed (task 5739).** A shorter, 600s
+port-down-specific lane was designed under task 4131 and dropped by Leo's
+2026-09-21 ruling on esc-4131-9. Task 5739 re-measured after task 5550 and
+closed it: the single shared `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` window
+is the permanent answer. The pre-5550 baseline, syslog 2026-08-23..09-21,
+had 57 `wedged` threshold-crossings against 1 `port-down` crossing, and
+that one was a race with an external restart already in flight. The
+post-5550 window, the whole syslog rotation set from 2026-10-18 to
+2026-11-15 (28 days, starting 23 days after the 2026-09-25 merge), had 0
+crossings of either class, 0 capped ticks, 0 `restart issued` lines and 0
+`port-down` verdicts at any streak; its 21 sub-threshold `wedged` ticks (20
+at 1/3, 1 at 2/3) never reached threshold. So the cap was never armed in the
+window and hid nothing, and `port-down` did not occur even below threshold.
+The lane's target class is also gone. The lane was built to revive a
+crashed process sooner, and since `fused-memory.socket` (2026-09-29) a crash
+no longer reads `port-down`. Both of the causes **The verdict** above gives
+for a socket-era `port-down` argue against a lane. A deliberate stop needs
+no revive. A crash loop that exhausted `StartLimitBurst` is the
+permanently-unstartable unit the cap exists to bound, and a faster lane
+would only make it worse. Reopen only if either holds:
+
+- fm runs on a host without its socket unit, so `port-down` again means
+  "process gone";
+- a syslog re-measure over >=4 weeks finds more than ~1 `port-down`
+  crossing per week that is not a crash loop. A crossing that coincides with
+  `fused-memory.socket` failing with result `service-start-limit-hit` in
+  `journalctl --user -u fused-memory.socket` is one: it calls for fixing the
+  crash, not for a lane. Count each episode once, at its threshold tick,
+  whether it revived or was capped:
+  `for f in /var/log/syslog*; do echo "$f $(zgrep -cE "verdict 'port-down' \(streak ([0-9]+)/\1\)(; restarting| but a liveness restart is capped)" "$f")"; done`
+  The backreference matches only a streak equal to its threshold, so a
+  capped episode's later revive is not counted twice and a non-default
+  `FM_LIVENESS_STREAK_THRESHOLD` still works. zgrep reads plain and `.gz`
+  files alike. Unlike the literal `(streak 3/3); restarting` form used to
+  compare against the esc-4131-9 baseline, it also counts a capped episode
+  that recovered before its window expired.
+
+A reopened lane must also meet task 5739's constraints:
+
+- Detection stays class-blind: the shared streak above, pinned by
+  `tests/scripts/test_orchestrator_watchdog.py::test_liveness_pass_mixed_non_healthy_verdicts_reach_threshold`.
+- The lane is resolved from the WHOLE streak, via a sticky "saw a wedge"
+  bit in the streak file (the esc-4131-7 shape), so a mixed streak always
+  arms the 3600s window and no class's cap is ever left un-armed.
+- The true aggregate revive bound is stated here and on the constant's
+  comment. Separate clocks ADD: the 4131 design silently moved <=24/day to
+  <=168/day.
+- It is justified on probe semantics, not on the 3180s figure (READ THAT
+  FIGURE CORRECTLY, above).
+- `--report` shows a revive COUNT, not just an age.
+- `NRestarts` is not evidence of quiet: watchdog revives are manual
+  restarts, which it never counts (the crash-loop paragraph in
+  [§8](#8-fleet-redeploy--watchdog)).
 
 **A failed — or raising — restart still arms the cap.** `restart_unit`
 passes `check=False`, so a non-zero `systemctl` exit has always armed it;
@@ -2930,6 +4077,20 @@ when `TIMEOUT` is below `graphiti.falkordb.expected_graph_timeout_ms` or
 `appendonly` is not `yes`. `get_status` reports the live values on every call
 under `graphiti.server_settings` (`ok`, `shortfalls`, `read_errors`). It never
 sets them.
+
+While running, fused-memory re-reads both settings and `INFO server` every
+`graphiti.falkordb.server_alarm.check_interval_seconds` (60 s) and files ONE
+escalation, never one per project, into the primary project's queue (L1,
+`risk_identified`, `blocking`) in three cases (task 7797). First, FalkorDB's
+uptime is shorter than fused-memory's: anchor `falkordb-restart`, one record
+per restart, keyed on `run_id`. The gate's recreate runs in `ExecStartPre`,
+before fused-memory starts, so a firing is a crash or a manual restart; the
+next step is `docker logs docker-falkordb-1 | grep -a 'crashed by signal'`.
+Second, a settings shortfall: anchor `falkordb-settings-shortfall`, once per
+distinct shortfall text. Third, reads failing for longer than
+`unreadable_alarm_after_seconds` (600 s; a restart's LOADING window answered
+errors for 165 s on 2026-10-30): anchor `falkordb-unreadable`. A transient
+failure or a LOADING window only logs a WARNING. It never sets anything.
 
 The unit's `ExecStartPre` (and `scripts/setup-host.sh`) runs
 `scripts/falkordb_aof_gate.py` instead of a bare compose-up, and the
@@ -2975,6 +4136,10 @@ python3 /home/leo/src/dark-factory/scripts/falkordb_aof_gate.py \
   --compose-file /home/leo/src/dark-factory/fused-memory/docker/docker-compose.yml --check-only
 ```
 
+The recovery dumps under `fused-memory/data/{cgl-eta,cgl-iota,solar-ns-merge}`
+and `data/backups/2026-07-02-ops-purge-prune` are retained under a ruling:
+[docs/falkordb-recovery-dumps.md](docs/falkordb-recovery-dumps.md).
+
 #### Experiments never touch production FalkorDB
 
 Production has segfaulted three times, and two of the crashes were ad-hoc
@@ -3002,8 +4167,9 @@ So:
    covers hand-run access. It does not cover this section's own remedy and
    recovery procedures, or committed tooling, whose access to production is
    settled when it is reviewed. The eval harness and
-   `seed_scratch_reference_graph.py` in "The scratch FalkorDB" below are
-   committed tooling of that kind.
+   `seed_scratch_reference_graph.py` in "The scratch FalkorDB" below, and
+   `fused-memory/scripts/cleanup_litter_graphs.py` in "Deleting test litter
+   from production" below, are committed tooling of that kind.
 3. **Never clone a graph on production.** That means no `RESTORE` onto it and
    no `EVAL`. The one sanctioned `DUMP` is
    `fused-memory/scripts/seed_scratch_reference_graph.py`, and its `RESTORE`
@@ -3069,6 +4235,87 @@ for g in $(docker exec $C redis-cli GRAPH.LIST); do
   printf '%s %s\n' "$g" "$(docker exec $C redis-cli GRAPH.RO_QUERY "$g" 'MATCH (n) RETURN count(n)' | sed -n 2p)"
 done > /tmp/falkordb-graph-counts-$(date +%s).txt
 ```
+
+#### Deleting test litter from production
+
+`fused-memory/scripts/cleanup_litter_graphs.py` deletes test and probe graphs
+from the FalkorDB the config names, which is production. An operator runs it,
+never an agent. Its `LITTER_PATTERNS` allowlist is its whole blast radius: a
+graph is deleted only if its name fully matches a pattern and the reviewed
+listing names it. Registered project graphs, `evalmem_lme_ref_incumbent_a`
+(the graph `seed_scratch_reference_graph.py` copies to scratch), `default_db`
+and every other name stay, and the listing shows them under `keep`.
+
+1. **Halt the merge queue** (`mcp__escalation__halt_merge_queue`) and wait for
+   it to be idle.
+2. **Confirm no offline-lane pass is running**: the newest
+   `data/orchestrator/offline-lane/qdrant-integration/*/record.json` has a
+   non-null `effect` (see "The offline lane's red path"):
+
+   ```bash
+   R=$(ls -td /home/leo/src/dark-factory/data/orchestrator/offline-lane/qdrant-integration/*/ | head -1)
+   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["effect"] is not None)' "${R}record.json"
+   ```
+
+3. **Set aside a copy.** Once `docker exec docker-falkordb-1 redis-cli INFO
+   persistence` reads `aof_rewrite_in_progress:0`, run step 1 of "Deciding
+   which FalkorDB copy is newest" above with the suffix `.pre-litter-cleanup`
+   in place of `.pre-bootstrap`.
+4. **List**, from `fused-memory/` in the main checkout, with `FALKORDB_URI`
+   unset. This deletes nothing:
+
+   ```bash
+   uv run python scripts/cleanup_litter_graphs.py list --out ~/litter-listing.json
+   ```
+
+   Check that the printed `target` is production (port 6379), then review the
+   listing's `delete` and `keep` sections.
+5. **Delete** what was reviewed:
+
+   ```bash
+   uv run python scripts/cleanup_litter_graphs.py delete \
+     --reviewed ~/litter-listing.json --record ~/litter-record.json
+   ```
+
+   It refuses a listing whose `delete` section names a graph that is not on
+   `LITTER_PATTERNS`. Otherwise it deletes one graph at a time,
+   `--pace-seconds` apart (default 10), and only graphs in that section that
+   are still present. Litter that appeared after the listing is reported in the
+   record's `unreviewed`, not deleted, and reviewed graphs already gone in its
+   `already_absent`. The record also holds every graph's node count before the
+   run and each kept graph's count after it.
+6. **Read the exit code**:
+
+   | Exit | Meaning | Next |
+   |---|---|---|
+   | 0 `ok` | Every reviewed graph still present was deleted, and no kept graph shrank. | Step 7. |
+   | 1 `failed` | No connection, a Redis or file error, or an interrupt (Ctrl-C). A record written before the error has `outcome: failed` and names what was deleted. The `deleted N graphs` count on stderr is right even when the last record write failed. | If the record exists, first compare the server's current `run_id` (`docker exec docker-falkordb-1 redis-cli INFO server \| grep run_id`) with the record's `run_id_before`. If they differ, or the server does not answer, treat the run as row 4 (a crash), not as a cause to fix and list again. Otherwise fix the cause, then list again. If no record was written, nothing was deleted. |
+   | 2 | A usage error. | Fix the arguments. |
+   | 3 `refused` | The listing is unreadable, was taken on another target, or names under `delete` a graph that is not on `LITTER_PATTERNS` (stderr names it). Nothing was deleted. | List again against this target. A graph off the allowlist, such as `default_db`, is deleted only after a reviewed change adds it to `LITTER_PATTERNS`. |
+   | 4 `server_restarted` | The server's `run_id` changed during the run, so the run stopped. The record's `run_id_after` is the new id, and its `after` is empty when the restarted server could not yet be counted. | Treat it as a crash: read `docker logs --tail 50 docker-falkordb-1`, then, once `docker exec docker-falkordb-1 redis-cli INFO persistence` reads `loading:0`, take the counts with `list` and compare them with the record's `before`. Do not run `delete` again until the crash is understood. |
+   | 5 `kept_graph_shrank` | A kept graph's node count fell during the run; the record's `shrank` names it. With no restart, `GRAPH.DELETE` of a litter graph cannot touch another graph, so the likely cause is live fused-memory work: entity merges and deletes remove nodes. | Count the nodes fused-memory removed since `delete` started (below). If they cover the drop, the shrink is that work. Otherwise treat it as damage. Either way, investigate before unhalting. |
+
+   Each entity merge or delete logs one `delete_entity_node: deleted node=`
+   line, which does not name the graph. To count them for row 5:
+
+   ```bash
+   journalctl --user -u fused-memory --since '<when delete started>' --no-pager -o cat -q \
+     --grep 'delete_entity_node: deleted node=' | wc -l
+   ```
+
+   A record whose `outcome` is `null` comes from a run that was killed before
+   it finished, for example by a closed terminal. Its `deleted` names what was
+   removed, but may miss the last delete. Treat it as row 1.
+
+7. **Unhalt the merge queue** (`mcp__escalation__unhalt_merge_queue`).
+8. **Remove the set-aside copy** once a `list` run after two lane passes shows
+   no delete candidates, with `D` and `IMG` from step 1 of "Deciding which
+   FalkorDB copy is newest":
+
+   ```bash
+   docker run --rm --entrypoint sh -v "$D":/d "$IMG" -c \
+     'rm -rf /d/appendonlydir.pre-litter-cleanup /d/dump.rdb.pre-litter-cleanup'
+   ```
 
 #### Bootstrapping FalkorDB's AOF from dump.rdb
 
@@ -3639,23 +4886,49 @@ directly, not just interactive sessions. Treat it accordingly:
 
 dark-factory and the sibling **reify** repo each carry a copy of the
 lock-charter file-path allowlist (`FILE_EXTENSIONS` /
-`EXTENSIONLESS_FILENAMES`). They must agree, and that agreement is checked
-*live, in-suite*, on the merge-verify critical path. That is why the
-2026-07-29 incident happened: reify widened its allowlist 36 → 58 with no
-dark-factory change involved, and every dark-factory worktree's full suite
-went red.
+`EXTENSIONLESS_FILENAMES`). They must agree. Until task 11623 that agreement
+was checked *live, in-suite*, on the merge-verify critical path, so a verdict
+depended on whichever reify HEAD the verifying host had checked out. That is
+why the 2026-07-29 incident happened (reify widened its allowlist 36 → 58 with
+no dark-factory change involved, and every dark-factory worktree's full suite
+went red), and why reify's 2026-11-23 `sccache` addition reddened unchanged
+main on one host and a correct mirror fix on another.
 
-That in-suite check is **still live**, and this section does not retire it:
-the Tier-2 guard in `fused-memory/tests/test_lock_charter_guard.py` still
-shells out to reify's `scripts/lock-charter-guard.sh` and hard-asserts the
-two vectors match, on the merge-verify path. Re-run the 2026-07-29 shape
-today and it reds again — that guard is what you will actually see fail.
-The script below does not replace it. It **adds** an off-critical-path way
-to run the same comparison, so you can answer "did reify move?"
-deliberately: without a suite run, and without attributing the red to
-whatever branch happened to be in the lane (see the attribution contract
-below). Run it whenever either repo's allowlist changes, and before
-believing an in-suite drift failure:
+**The merge gate no longer reads any reify checkout.** The lock-charter suites
+pin committed data only: each vector copy against the literals in its own test
+file (`shared/tests/test_locking.py`,
+`fused-memory/tests/test_lock_charter_guard.py`), fused-memory's copy against
+`shared.locking` (`test_gamma_vectors_match_shared_locking`), and this
+checkout's own tracked corpus
+(`tests/repo_guards/test_lock_charter_tracked_corpus.py`). A reify-side change
+to its extension or extension-less list no longer reds any dark-factory merge,
+on any host.
+
+The cross-repo comparison runs **nightly at 01:45** instead, through
+`lock-charter-drift-check.timer` ([§12](#12-nightly-maintenance-timers)). Its
+wrapper, `scripts/lock-charter-drift-check.sh`, runs
+`scripts/lock_charter_drift_heal.py` against `/home/leo/src/reify`
+(`REIFY_REPO` overrides that path), which routes the outcome:
+
+- **`drift`** files **one** heal task, deduped on metadata
+  `x_lock_charter_drift`. It names every drifted name, split into
+  only-in-reify and only-in-dark-factory, and the four files a mirror edit
+  touches (`HEAL_SITES`: both vector copies and both test vectors). While that
+  task is open, a persisting drift adopts it instead of filing again; once it
+  is done or cancelled, renewed drift files a fresh one.
+- **`unavailable`** files one `escalate_info` (category `infra_issue`) in slot
+  `lock-charter-drift:unavailable`, skipped while one is pending there.
+- **`ok`** calls nothing.
+
+To see what the nightly run would route, without calling either MCP server:
+
+```bash
+uv run --project shared python scripts/lock_charter_drift_heal.py --dry-run
+```
+
+The comparison itself still runs by hand. Run it whenever either repo's
+allowlist changes, and to confirm a heal task's mirror edit is complete (it
+exits 0):
 
 ```bash
 uv run --project shared python scripts/check_lock_charter_drift.py
@@ -3664,10 +4937,9 @@ uv run --project shared python scripts/check_lock_charter_drift.py \
     --reify-repo /path/to/reify
 ```
 
-The reify checkout is located by `--reify-repo`, then `$REIFY_ROOT`, then a
-marker-bound nearest-ancestor walk — the same single-sourced resolution
-(`shared/src/shared/reify_checkout.py`) the in-suite guards use, so the
-script and the suite can never disagree about *which* checkout they mean.
+Both scripts locate the reify checkout by `--reify-repo`, then `$REIFY_ROOT`,
+then a marker-bound nearest-ancestor walk — the single-sourced resolution in
+`shared/src/shared/reify_checkout.py`.
 
 ### The three exit codes
 
@@ -3678,7 +4950,7 @@ never read as a pass.
 | Exit | Status | Meaning |
 |---|---|---|
 | `0` | `ok` | Both vectors agree and reify's tracked corpus is fully covered by the allowlist. |
-| `1` | `drift` | The two repos disagree, or a tracked reify path has an extension the allowlist rejects. |
+| `1` | `drift` | The two repos disagree, a tracked reify path has an extension the allowlist rejects, or (the `extensionless` part) a tracked reify file with no extension is not allowlisted or an allowlisted name is also a reify directory. |
 | `2` | `unavailable` | The comparison **did not happen** — no reify checkout found, no guard script, the guard exited non-zero, it timed out, or the corpus sweep could not run. |
 
 ### Attribution contract
@@ -3686,10 +4958,10 @@ never read as a pass.
 Read the outcome as a statement about the *pair of repos*, not about
 whatever dark-factory branch happens to be under test:
 
-- **`drift` is a cross-repo MIRROR gap, owned by a mirror task. It is NEVER
-  a fault in the dark-factory branch under test.** Do not debug, revert, or
-  re-dispatch a task on the strength of a drift result; file/advance the
-  mirror work instead.
+- **`drift` is a cross-repo MIRROR gap, owned by the heal task the nightly
+  run files. It is NEVER a fault in any dark-factory branch.** Do not debug,
+  revert, or re-dispatch a task on the strength of a drift result; advance the
+  heal task instead.
 - **`unavailable` is not a pass.** Nothing was compared. Fix the
   availability problem (check out the sibling, correct `$REIFY_ROOT`, repair
   the guard script) and re-run before drawing any conclusion.
@@ -3738,17 +5010,18 @@ critical path — so a cold cache degrades to the previous behaviour exactly.
 | A fused-memory offline-lane pass is recorded as an outage on a line starting `falkordb: ` (with the container stopped, measured: `falkordb: connect: ConnectionError`), or a fused-memory test session under the lane exits 4 at start with `the scratch FalkorDB at redis://localhost:6380 is not reachable` | The scratch FalkorDB (compose service `falkordb-scratch`, `127.0.0.1:6380`) is not running. Docker restarts it on its own unless someone stopped it, and nothing else starts it; see [§8 The scratch FalkorDB](#the-scratch-falkordb) | `docker compose -f /home/leo/src/dark-factory/fused-memory/docker/docker-compose.yml up -d --no-deps falkordb-scratch`, then `docker exec docker-falkordb-scratch-1 redis-cli ping`. If `GRAPH.LIST` there lacks `evalmem_lme_ref_incumbent_a`, seed it with `scripts/seed_scratch_reference_graph.py`. The next lane pass runs normally |
 | All work across the fleet stalls; every account shows capped | The multi-account usage gate is **all-or-nothing per scope**: capacity in a scope only frees up once at least one account is uncapped for it | Check account-level cap/reset times; this self-heals once any single account resets — it is not a per-request failure to retry individually |
 | A burst of zero-output invocations across many tasks at once | Usually a transient upstream 5xx (529 overloaded), not a real failure. Since task 3316 an execute-phase zero-output result carrying a 5xx requeues through the scheduler's transient lane instead of blocking | Read the task's `zero_output_evidence-iter<N>.json` under its TASK root, `<worktree base>/.task-meta/task-<id>/` (for this repo `.worktrees/.task-meta/task-<id>/`; path owner `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path`). A `ZERO_OUTPUT_HANG_REASON` block's detail names the exact glob. `api_error_status` in 500-599, with the provider's error in `output_tail`, is a provider outage: wait it out, and do not switch accounts or treat it as a code regression. `api_error_status: null` with `transcript_turns: 0` is a local wedge: read `proc_tree` and `stderr_tail`. Check host health via PSI (`full` pressure), not load average |
-| Every open Claude session's fused-memory MCP calls fail at once, each within a second, with the harness's `Unable to connect. Is the computer able to access the url?`; on Claude Code ≥2.1.280 the server's tools can then be withdrawn from the session until a manual `/mcp` | Port 8002 is **closed**: the request never reaches the server, so no backing store is involved, and nothing is worktree-specific (8002 is host-global). Under socket activation a `restart`, a watchdog revive (`scripts/orchestrator-watchdog.py::restart_unit`) or a crash keeps 8002 bound, and a client waits rather than being refused. The port closes only on a deliberate `systemctl --user stop`/`disable` of `fused-memory.service` (its `ExecStopPost` stops the socket), on the port-change stop-then-start, or on a host where `fused-memory.socket` is not installed — see [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts) and [§8 fused-memory liveness revive](#fused-memory-liveness-revive). Before 2026-09-29 every restart closed it for the whole restart; the 2026-09-19 sighting (codebook `entry-cand-20260919-3`) was two calls refused during a watchdog revive's 40s start | Check that `systemctl --user show fused-memory.service -p TriggeredBy` prints `TriggeredBy=fused-memory.socket`; if it does not, install the socket per [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts). Prefer `restart` over `stop` then `start`. Run `/mcp` in any session whose fused-memory tools were withdrawn, then retry the failed call: its payload never left the client. A **manual** stop or restart of fused-memory still needs explicit operator sign-off, because it is one shared process and affects the whole fleet, not one project |
+| Every open Claude session's fused-memory MCP calls fail at once, each within a second, with the harness's `Unable to connect. Is the computer able to access the url?`; on Claude Code ≥2.1.280 the server's tools can then be withdrawn from the session until a manual `/mcp` | Port 8002 is **closed**: the request never reaches the server, so no backing store is involved, and nothing is worktree-specific (8002 is host-global). Under socket activation a `restart`, a watchdog revive (`scripts/orchestrator-watchdog.py::restart_unit`) or a crash keeps 8002 bound, and a client waits rather than being refused. The port closes only on a deliberate `systemctl --user stop`/`disable` of `fused-memory.service` (its `ExecStopPost` stops the socket), on the port-change stop-then-start, when a crash loop exhausts the service's `StartLimitBurst` (systemd fails the socket with result `service-start-limit-hit`; the crash is in `journalctl --user -u fused-memory.service`), or on a host where `fused-memory.socket` is not installed — see [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts) and [§8 fused-memory liveness revive](#fused-memory-liveness-revive). Before 2026-09-29 every restart closed it for the whole restart; the 2026-09-19 sighting (codebook `entry-cand-20260919-3`) was two calls refused during a watchdog revive's 40s start | Check that `systemctl --user show fused-memory.service -p TriggeredBy` prints `TriggeredBy=fused-memory.socket`; if it does not, install the socket per [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts). Prefer `restart` over `stop` then `start`. Run `/mcp` in any session whose fused-memory tools were withdrawn, then retry the failed call: its payload never left the client. A **manual** stop or restart of fused-memory still needs explicit operator sign-off, because it is one shared process and affects the whole fleet, not one project |
 | `Permission denied` reading `/proc/<pid>/environ` while diagnosing a systemd --user unit's `PATH` or environment, or a unit failing `ENOENT` on a binary that `which` finds | That pid is the user manager, whose environ is readable or not depending on its capabilities, and is the wrong layer anyway. Or the unit is `DRIFTED`: it still has the environment of its last start | [§3 Inspecting a unit's live environment](#inspecting-a-units-live-environment) |
 | `escalation-watcher-auto` rotations respawn continuously while the L1 queue shows only `esc-task-path-guard*` records, and each rotation resolves nothing | The path-scope guard files its rejection / advisory audit records at `level=1` under a **synthetic anchor** `task_id` — no such task exists. Until the record reaches a terminal state it stays `pending`, and the supervisor's pre-boot precheck (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) counts any pending un-promoted L1 as actionable, so it keeps spawning rotations. A `stamp_triage` does **not** clear it: that precheck reads `status`/`level` only, never `triaged_at` | Expected, and clears on the first rotation that actually reaches the record — the watcher's `scope_violation` recipe has an audit-only branch that closes these `close_only`/`benign` (see `skills/escalation-watcher-auto/SKILL.md`). **Do not `stamp_triage` these records**: a stamp reaches no terminal state, so it cannot clear the precheck, but its fresh `triaged_at` makes the next rotation drop the record at the drain filter before the auto-close branch is consulted — the loop then persists for as long as the stamp stays fresh (~6h). The recipe carves these out of that skip; a rotation running an older copy will not. If they persist beyond that, check the drain-filter carve-out is present, then compare the branch's tokens against `_ANCHOR_TASK_ID` / `_AGENT_ROLE` in `fused-memory/src/fused_memory/middleware/scope_violation_escalator.py` for producer drift. Do **not** "fix" this by re-gating the producer — the guard is the census, and the one deliberate bypass (`routing_override_reason`) already returns before any verdict or escalation fires (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._path_guard_or_skip`), so there is nothing left to gate |
 | Two branches that each moved `orchestrator/tests/merge_lane_ratchet_baseline.json` conflict on it (a probe bounce or a stopped merge), although they moved different code | The structured merge driver `.gitattributes` names (`merge=ratchet-baseline`) is not installed in this host's `.git/config`, so git falls back to its line merge, which conflicts whenever two branches touch one baseline row; or the driver REFUSED this pair (it says why on stderr: two different changes to one scalar, a row deleted on one side and changed on the other, two insertions at one place in a path list) and wrote git's own text merge with markers. The probe (`git merge-tree` at `project_root`) reads attributes from `project_root`'s working tree, so it composes only once `.gitattributes` is on main and `project_root` has re-synced | `git config --get merge.ratchet-baseline.driver` on the host: empty means run `python3 scripts/merge_lane_ratchet_merge.py install` from the main checkout (it writes the shared `.git/config`, so it covers every linked worktree; `scripts/setup-host.sh` step 9 does the same on a new host). A merge or probe that instead DIES with `fatal: custom merge driver ratchet-baseline lacks command line` (exit 128) means a `merge.ratchet-baseline` section without its `driver` key: `git config --remove-section merge.ratchet-baseline`, then install. A refusal is an ordinary conflict: resolve the code, then regenerate the baseline with `python scripts/merge_lane_metrics.py --write-baseline orchestrator/tests/merge_lane_ratchet_baseline.json`. While a driver merge runs under the probe, git leaves transient `.merge_file_*` files in `project_root`; they are untracked and gone when the probe returns. A raise is never authorized in the baseline file itself: it is one new file under `orchestrator/tests/merge_lane_ratchet_raises/`, which never conflicts |
 | `git commit` finishing a merge (one stopped on another file) is refused by the ratchet commit gate for a baseline raise over its 3-way bound, and `--write-baseline --authorize-raise` then prints `no measure rose; nothing recorded` | The staged baseline holds more than merging both parents can (`scripts/merge_lane_ratchet.py::_both_moved_bound`; two raises of one measure compose, so the ratchet-baseline merge driver's own `ours + theirs - base` passes), and the excess is the merge's own raise; but the file on disk already holds that value, so the write gate sees nothing rising | `git checkout HEAD -- orchestrator/tests/merge_lane_ratchet_baseline.json` (ours; `--ours` does nothing once the driver resolved the file), then `python scripts/merge_lane_metrics.py --write-baseline orchestrator/tests/merge_lane_ratchet_baseline.json --authorize-raise <task-id> --reason "<why>"`: it measures from ours, records the merge's own entry file, and the commit passes. The gate's refusal prints the same recipe |
 | `scripts/setup-host.sh` §11 prints a `Network exposure:` FAIL, or `python3 scripts/check_network_exposure.py` exits 1 | Read the kind on each tagged line. `[exposed]`: a listener is bound to a wildcard address. That is `fused-memory.socket`'s `ListenStream` (`scripts/fused-memory.socket.template`), fused-memory's `server.host`, which binds `:8003` itself (`fused-memory/config/config.yaml`), or a compose `ports` entry without a `127.0.0.1:` prefix (`fused-memory/docker/docker-compose.yml`). `[not-listening]`: the named owner is down, or bound somewhere other than `127.0.0.1`. `[timed-out]`: an off-loopback connect was neither accepted nor refused, typically because a DROP rule hides whatever listens there; a timeout counts as a failure. `[unverified]`: an off-loopback connect failed with the errno the line names, so that address was not checked. `[source-error]`: `systemctl`, `ip` or the `docker container ls` query could not be read, usually because there is no user bus for `systemctl --user`, no `ip` binary, or no reachable docker daemon; every port it could still find was probed, and when the docker query failed, the port it asked about stays a `[not-listening]` failure. `[no-container]` is informational and never the cause of exit 1: an optional compose service has no container on this host, so nothing is expected on its port yet ([§8 Network exposure check](#network-exposure-check)) | Bind the named owner to `127.0.0.1` in its committed home and restart it. A socket's `ListenStream` change needs the stop-then-start in [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts); for fused-memory that is `scripts/restart-fused-memory.sh --rebind-socket`. `plans/mcp-network-exposure-prd.md` tracks the loopback flip of today's known wildcard binds. Start a not-listening owner. For an unverified address, read the errno (a link going down, say) and rerun once the link has settled. For a source error, run the check as the login user with `XDG_RUNTIME_DIR` set; for the docker query, also check that this user can run `docker ps`. How to run the check: [§8 Network exposure check](#network-exposure-check) |
 | A `recon_missing_index` escalation appears on the reconciliation queue (port 8103, `task_id` `graph:<group_id>`) | A registered graph lacks indices in the expected set, typically because a provisioning statement failed or the graph was born after the last restart and its first-write provisioning did not complete. `index_health.missing` names the specs | Read the `Index provisioning statement failed on graph` (or `did not complete`) journal line for that graph in `journalctl --user -u fused-memory`, fix what it names, then restart fused-memory (`scripts/restart-fused-memory.sh`, with operator sign-off): startup provisioning creates only what is missing. That restart is how the escalation's `ensure_indices(group_id=...)` suggestion is carried out, since no tool exposes it. The next reconciliation cycle re-checks it. See [§8 FalkorDB index provisioning](#falkordb-index-provisioning-expected-set-drift-the-bm25-canary-the-composite-trap) |
+| A `recon_cycle_stalled` escalation appears on the reconciliation queue (port 8103, `task_id` `recon-<run8>`) | A reconciliation full cycle stopped advancing (no stage transition and no stage-CLI transcript write for longer than `reconciliation.cycle_progress_stall_threshold_seconds`) while `/alive` and `/health` stay green: a half-wedge. The detail names `project_id`, `run_id`, `stage`, `stage_run_id` and `last_progress_at` | First record whether the run is still in flight: from the checkout root, `curl -s --max-time 5 http://127.0.0.1:8002/health | python3 scripts/recon_busy_check.py` prints `busy` with one `recon_busy_cycle` line per run, or `idle`. Then read the journal (`journalctl --user -u fused-memory`) around `last_progress_at` for that `run_id`. A `cycle_progress_alarm: a check is still running` WARNING there means the alarm's own worker thread is blocked on transcript or queue I/O. No tool on this host shows the stuck coroutine's await chain: `py-spy dump --pid <pid>` shows thread stacks only, which helps when a worker thread is blocked, not when a coroutine awaits forever. Do not send SIGUSR1 for a stack dump: in fused-memory it starts a harness drain (`fused-memory/src/fused_memory/server/main.py::_register_drain_signal_handler`), which changes the state you are diagnosing. Do not restart without a diagnosis: a restart destroys the in-flight cycle and the evidence. The alarm never resolves its own record; `/recon-escalation-watcher` closes it once the run has advanced or ended. See `fused-memory/src/fused_memory/reconciliation/cycle_progress_alarm.py::CycleProgressAlarm` |
 | A `durable_write_dead_letter` escalation appears (`esc-durable-write-dead-letter-N`, agent_role `fused-memory/dead-letter-guard`) | A durably-queued memory write exhausted its attempts and was **permanently abandoned** — `add_episode`, `add_memory`'s Graphiti leg, or a derived `mem0_classify_and_add` fact. The caller was already told it succeeded: the record's `reported_to_caller=` line says exactly what it was told (`add_episode` returned `status='queued'`; `add_memory` returned `stores_queued` containing graphiti), or says plainly that no synchronous claim was made — an `add_memory_graphiti` death carrying that neutral line came from `replay_from_store`, the operation's second producer, which has no caller and mints no `write_op_id`, so there is nobody to warn. One record folds every death sharing `(project_id, operation, error class)` — deliberately keyed on the error CLASS, not its message, because the esc-3561-3 errors carried a different uuid per write — so `dedupe_count` is the VOLUME, not the record count: 28 lost writes page once | Read **`post_execute` first**; it decides the remedy and the two are opposites. `True` means the backend write LANDED and only the post-write callback kept failing (`durable_queue.py::POST_EXECUTE_DEAD_PREFIX`), so a blind replay **duplicates** it — check `backend_ops` joined on `write_op_id`, never on `backend_ops.operation`, which is the literal `'add_episode'` for both the add_episode and add_memory_graphiti paths, before acting. `False` means the write never landed: `replay_dead_letters` is the safe default once the cause is fixed, `delete_dead_letters` only when the item is known unrecoverable. The escalation is self-sufficient for triage by design — corroborating PULL surfaces exist but are not substitutes: `dead_by_operation` on `get_queue_stats` / `memory_service.py::MemoryService.get_status`, and `reconciliation/queue_health.py::summarize_graphiti_queue_health`'s aggregate `dead_count`, both read the LIVE `write_queue` table and go to zero once `delete_dead_letters` sweeps the rows (that sweep had already erased 26 of the 28 rows in esc-3561-3). `dead_by_operation` is also GROUP-scoped, so a `project_id`-scoped call covers that project's Graphiti group only: a dead `mem0_classify_and_add` for the same project appears under group `mem0_<project_id>` or in the unscoped call, and `{}` from the scoped probe does not contradict the alarm. Anyone holding a `write_op_id` can read the durable per-write record via `write_journal.py::WriteJournal.get_write_op` (`terminal_status`/`terminal_error`, task 3582) |
 | A reviewer verdict carried `note_dispositions` that were not applied: the info note is still pending after the review, or was later closed by the router or promoted instead of carrying the reviewer's class | One of four mechanisms. (i) The workflow rejected the entry: `orchestrator/src/orchestrator/escalation_router.py::reviewer_note_refusal` admits only a pending, router-owned info L0 of the reviewed task that is agent-filed, not mechanical, and not already held on a curator ticket, so an unknown id, another task's record, a non-info or eval-lane record, a harness or mechanical notice, or a router-disabled config is refused; a refusal logs the WARNING `info-l0-router: rejected the reviewer disposition` with the reason and emits `info_l0_dispositioned` with class `rejected_disposition`. (ii) `work` never closes a note, by design: it stamps the reviewer mark (triaged_by `reviewer-comprehensive/workflow`) and the exit router converts the note. (iii) The verdict was lost or errored, so nothing was applied: `TaskWorkflow._salvageable_verdict_payload` drops a malformed payload whole, and an ERROR verdict carries no dispositions (`orchestrator/src/orchestrator/review_payload.py::normalize_review`). (iv) Applying raised, which logs an exception and emits class `router-error` | Read the task's `info_l0_dispositioned` events (`class`, `reason`) and the journal WARNING to see which case applied. Nothing needs repairing, and a pending note must not be hand-closed: the exit finalizer, or the orphan reaper or startup amnesty, routes it, which is the designed backstop (`plans/info-l0-disposition-router-prd.md` boundary row 17). A `convert_to_task` L1 under `harness-info-l0-router` with reason `router_error` means the router already dismissed the note (`orchestrator/src/orchestrator/escalation_router.py::_promote` dismisses before it files the L1), so act on that L1, not the note. If the journal shows the ERROR `could not file its fallback L1`, the note is dismissed and its text survives only in that log line. A recurring (i) for the reviewer's own notes points at a briefing/eligibility mismatch; file it against `reviewer_notes` / `reviewer_note_refusal` |
 | A `legibility census commit did not land`, `legibility census refused by its landing gate` or `legibility trickle codebook commit failed` escalation, or one that repeats nightly | The target's pre-commit hook or the census landing gate refused a machine-written legibility write, which was quarantined and rolled back | [§12 Unlanded legibility writes and the quarantine](#unlanded-legibility-writes-and-the-quarantine) |
-| An orchestrator unit restarts every ~100 s | A startup step, or a crash site between steps, raises a process-killing fault on every start (a `BaseException` such as `SystemExit`, or a fatal step's refusal), so systemd's `Restart=` loops the unit. A non-fatal step that raises an ordinary `Exception` is reported on `orchestrator-startup-<step>` and skipped instead, and does not loop | `journalctl --user -u orchestrator-<name>.service` for the traceback. Then `sqlite3 <project_root>/data/orchestrator/runs.db "SELECT run_id, started_at, startup_completed_at, exit_reason FROM runs ORDER BY rowid DESC LIMIT 10"`: `startup_crash:<site>` names the step, or `before-first-step` / `after-<step>` for a crash between steps; `cancelled` is a SIGTERM; a NULL `exit_reason` with `startup_completed_at` set is a start that came up. `cat <project_root>/data/orchestrator/startup_failures.json` shows the current streak. After 3 consecutive crashes at one non-fatal step, the next start skips that step and files the born-at-L2 `orchestrator-startup-crash-loop` (`orchestrator/src/orchestrator/startup_steps.py::page_crash_loop`); a fatal step, or a crash outside any step, still runs and pages the same way. The `finish_startup` of a start that comes up clears the journal, so fix the cause before the next restart. A crash the process cannot record itself (SIGKILL, an import error) is the [§8](#8-fleet-redeploy--watchdog) watchdog's `orchestrator-crash-loop-<unit>` page instead |
+| An orchestrator unit restarts every ~100 s | A startup step, or a crash site between steps, raises a process-killing fault on every start (a `BaseException` such as `SystemExit`, or a fatal step's refusal), so systemd's `Restart=` loops the unit. A non-fatal step that raises an ordinary `Exception` is reported on `orchestrator-startup-<step>` and skipped instead, and does not loop | `journalctl --user -u orchestrator-<name>.service` for the traceback. Then `sqlite3 <project_root>/data/orchestrator/runs.db "SELECT run_id, started_at, startup_completed_at, exit_reason FROM runs ORDER BY rowid DESC LIMIT 10"`: `startup_crash:<site>` names the step, or `before-first-step` / `after-<step>` for a crash between steps; `cancelled` is a SIGTERM; `startup_completed_at` is written the moment startup finishes (`orchestrator/src/orchestrator/run_store.py::RunStore.mark_startup_completed`), so a NULL `exit_reason` with it set is a start that came up: still live, returned cleanly, or killed later (SIGKILL included). Both NULL is a start still in startup, or one killed before it came up, unless the journal shows the WARNING `Failed to record startup completion for run <run_id>`: that start came up but its stamp failed (`orchestrator/src/orchestrator/harness.py::Harness._stamp_startup_completed`). `cat <project_root>/data/orchestrator/startup_failures.json` shows the current streak. After 3 consecutive crashes at one non-fatal step, the next start skips that step and files the born-at-L2 `orchestrator-startup-crash-loop` (`orchestrator/src/orchestrator/startup_steps.py::page_crash_loop`); a fatal step, or a crash outside any step, still runs and pages the same way. The `finish_startup` of a start that comes up clears the journal, so fix the cause before the next restart. A crash the process cannot record itself (SIGKILL, an import error) is the [§8](#8-fleet-redeploy--watchdog) watchdog's `orchestrator-crash-loop-<unit>` page instead |
 
 ---
 
@@ -3763,8 +5036,8 @@ check `applied`/`restart_required` on your reload call, per
 
 | Knob | Default | Scope |
 |---|---|---|
-| `watcher_daily_cost_ceiling_usd` | `50.0` | All `escalation-watcher` (L1 auto-triage) invocations for the day |
-| `orch_daily_cost_ceiling_usd` | `200.0` | All orchestrator invocations (every role) for the day |
+| `watcher_daily_cost_ceiling_usd` | `150.0` | All `escalation-watcher` (L1 auto-triage) invocations for the day |
+| `orch_daily_cost_ceiling_usd` | `10000.0` | All orchestrator invocations (every role) for the day |
 
 **Multi-account failover (`usage_cap.*`)** is on in every shipped config. A
 pool whose roster resolves no token is EMPTY, and every invocation then raises
@@ -3836,6 +5109,211 @@ How to read the columns:
 
 ---
 
+## 11a. Verify-result cache
+
+The verify-result cache replays a unit's recorded green instead of re-running
+it, when the unit's spec hash and every keyed input are identical. It never
+narrows a plan: the plan is computed exactly as without the cache, and the
+cache only decides whether a planned unit executes or replays. Design, keys,
+registry and amendments A1–A6 are in
+[`plans/verify-result-cache-prd.md`](plans/verify-result-cache-prd.md); this
+section is the operator surface only.
+
+**Rulings.** R-cache-1 (Leo, 2026-09-19): a per-unit green replay is evidence,
+not a skipped gate. R-cache-2 (Leo, 2026-11-14): greens serve across hosts. The
+ruling text has one home, the PRD's § "Pre-conditions for activating"; read the
+conditions there.
+
+### Modes
+
+`verify_cache` in `dark-factory-orchestrator.yaml`
+(`orchestrator/src/orchestrator/config.py::VerifyCacheConfig`) holds one mode
+per verify role. Each is its own green-tier reload leaf, so
+`mcp__escalation__reload_config` applies a change without a restart.
+
+| Key | Values | Default |
+|---|---|---|
+| `verify_cache.task_mode` | `off` \| `log` \| `on` | `off` |
+| `verify_cache.merge_mode` | `off` \| `log` \| `on` | `off` |
+| `verify_cache.remote_task_mode`, `verify_cache.remote_merge_mode` | `off` \| `log` \| `on` | `off` (arrive with task 9123, γ2) |
+| `verify_cache.remote_candidates_per_unit` | int cap on shipped candidates per unit | arrives with task 9123 |
+
+- `off`: no decision, no recording.
+- `log`: every unit still runs and its green is recorded; a unit whose key
+  matched a recorded green is stamped `would_hit`. A matched unit that then
+  runs red is stamped `ran_red` with the matched green's `evidence_event_id`:
+  a red the cache would have landed
+  (`orchestrator/src/orchestrator/verify_evidence.py::VerifyUnit.would_have_leaked`).
+  Nothing is replayed.
+- `on`: a matching unit is replayed and not run.
+
+Each mode rolls out `off` → `log` for three days → `on`, per role and (once
+γ2 lands) per remote mode, each with its own three-day `log` window.
+
+**Task and merge are independent values.** The task role may go `on` before the
+audit (task 5655) lands while the project's merge gate runs
+`merge_verify_breadth: "full"` (the default): that gate still runs every unit a
+task-role replay skipped, so a task-role false hit cannot land a red on main. A
+project set to `scoped` keeps `task_mode` behind the audit too. The merge role (and `remote_merge_mode`) stays
+behind the audit: `merge_mode: on` waits for task 5655 and task 9094. The audit
+runs test legs only, and
+`orchestrator/src/orchestrator/merge_lane/gates.py::_type_covered_modules`
+counts a `cache_hit` type unit as coverage, so a replayed pyright unit would be
+neither audited nor re-checked by the pre-advance unscoped type gate. Before flipping a role
+to `on`, check its `log` window for a `ran_red` unit carrying an
+`evidence_event_id` for a cause the branch's own diff explains; spurious reds (infra kill, worker crash,
+deploy clock, known load flake) do not block the flip.
+
+A remote dispatch (verify on a `verify_runners` host) runs under the more
+conservative of the role's mode and the remote mode, so a runner never replays
+while the role is still in `log`. A runner's own config cannot turn replay on:
+the mode and the kill-switch state ride the dispatch. The runner decides against
+a view of recorded greens the dispatcher ships; the dispatcher re-reads the
+registry before it uses a returned hit. These keys arrive with task 9123; until
+it lands, a remote dispatch carries no view and every cacheable remote unit
+reports `unavailable` (see "Reading a verify event" for the units that do not).
+
+Current state: `orchestrator verify-cache status --config <path>` prints each
+role's mode, the registry's recorded greens by tier, and the kill switch. It is
+read-only and never creates a registry.
+
+### Reading a verify event
+
+`merge_verify` and `workflow_verify` events carry `plan_hash`, `cache_mode` and
+`units: [{unit, tier, key, outcome, evidence_event_id, reason}]` (shape:
+`orchestrator/src/orchestrator/verify_evidence.py::VerifyUnit.to_dict`). A unit's
+`key`, `evidence_event_id` and `reason` can be null. `plan_hash`, `cache_mode`
+and `units` are all null on a verify with no verdict
+(`orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields`);
+`plan_hash` is also null when no plan ran, and `units` when the result recorded
+none (an older remote's). The pre-merge re-verify emits its own
+`workflow_verify` row, distinguished by its site.
+
+| Unit outcome | Meaning |
+|---|---|
+| `ran_green` / `ran_red` | The unit executed; nothing was replayed. Without an `evidence_event_id` there was no cache involvement (`off` mode, a miss, or a never-cache class), or the red ran under an `unavailable` or `disabled` decision, which the unit's `reason` names. In `log` mode a `ran_red` may carry `evidence_event_id`, naming the green a replay would have served: that unit is a leak the cache would have landed (`VerifyUnit.would_have_leaked`) |
+| `cache_hit` | Replayed, not run. `evidence_event_id` names the verify event whose green it replays; that event names the host that ran it, so a cross-host replay is traceable through it |
+| `would_hit` | `log` mode: the key matched a recorded green, and the unit ran anyway and passed. A matched unit that ran red is a `ran_red` with `evidence_event_id` (row above) |
+| `unavailable` | The cache could not decide, and the unit ran and passed. Causes include no registry on this host, an unreadable registry, a code identity its keys need was missing, a working copy that differed from HEAD, a toolchain (venv, lockfile) that could not be read, and a decision that itself failed (`orchestrator/src/orchestrator/verify_cache/replay.py::plan_replay`, `orchestrator/src/orchestrator/verify_cache/policy.py::decide`). The unit's `reason` names the actual cause and is the authority. A red is `ran_red`, with no `evidence_event_id`. It is never an error |
+| `disabled` | A decision, never an event value. Under the kill switch every unit runs, and a cacheable unit shows as `unavailable` if green or `ran_red` if red, the unit's `reason` naming the disable deadline (`orchestrator/src/orchestrator/verify_cache/policy.py::_decide`) |
+
+Some units are settled before the registry or the kill switch is read, so they
+show plain `ran_green`/`ran_red` under the kill switch and on a host with no
+registry alike:
+
+- every unit of a role in `off`, which decides nothing
+  (`orchestrator/src/orchestrator/verify_cache/replay.py::plan_replay`);
+- a never-cache module's units, settled as misses
+  (`orchestrator/src/orchestrator/verify_cache/policy.py::_decide`);
+- a unit with no planned run, whose `reason` begins `not keyed:`
+  (`orchestrator/src/orchestrator/verify_cache/replay.py::ReplayPlan.settle`).
+
+The last two show `unavailable` only when the whole verify could not be keyed
+(a dirty working copy, an unreadable toolchain, a missing code identity).
+Elsewhere in this section a "cacheable unit" is any other unit.
+
+A **no-verdict naming an unbacked cache hit** (γ2) means a remote runner
+returned a `cache_hit` for a `(unit_id, key)` the dispatcher's registry does
+not hold. The dispatcher refuses the whole result as a no-verdict
+(`orchestrator/src/orchestrator/verify_runner.py::RunnerUnavailable`) and the
+existing re-dispatch path runs it again with a fresh view, so the same unbacked
+hit cannot recur. It needs no action; repeated no-verdicts on one runner are the
+signal to look at that runner's toolchain or registry sync. Arrives with task
+9123 (γ2); until then no green crosses hosts.
+
+### Cross-host replay
+
+A green recorded on any host serves any host whose own computed key is equal
+(R-cache-2, Leo 2026-11-14; PRD § Amendment — 2026-11-14, A6). The runner's name
+is not a keyed input. Each runner computes its keys from its own worktree and
+toolchain, so a host whose interpreter, lockfile, pyright, ruff or `verify_env`
+overlay differs has a different toolchain fingerprint and misses. Whether the
+two hosts' fingerprints are equal today has not been measured; the remote `log`
+window shows it, as a remote `would_hit` unit whose evidence event ran on another
+host. Arrives with task 9123 (γ2); until then no green crosses hosts: a runner
+reaches no registry, so its cacheable units report `unavailable` and nothing it
+runs is recorded.
+
+### Audit and recording lanes
+
+Both are `LaneCommand` entries on `git.offline_lane_commands`, run by the
+offline lane at idle nice against the latest landed head. The lane coalesces:
+heads that land while a pass runs collapse into one re-run at the then-current
+head, so an intermediate head gets no pass of its own
+(`orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker`). Both
+commands arrive with the tasks named.
+
+| Lane command | Task | What it does |
+|---|---|---|
+| `verify-cache-audit` | 5655 (ε) | Runs every module's test leg uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). Lint and type legs are not audited until task 9094. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once |
+| the separate recording lane command | 5656 (ζ1) | Records per-test input sets from green runs for the per-test tier. It consumes green runs' coverage only, so it does not wait for the audit |
+
+The audit plugs into the offline lane's red path through the `on_pass_outcome`
+hook ([`plans/offline-lane-red-path-prd.md`](plans/offline-lane-red-path-prd.md)
+§5.7). When the lane files a fix task and when it escalates are decided in that
+PRD (D5, D11); the runbook is "The offline lane's red path" above. A red not
+attributable to a replay (main was red anyway) returns no notes and takes that
+path untouched. The blocker the audit files itself when it trips the kill switch
+is under "Kill switch and re-enabling".
+
+### Kill switch and re-enabling
+
+Two attributable leaks within seven days set `policy_state.disabled_until` (14
+days from the second leak, with a reason and the leak evidence) and file an L2
+blocker naming both. If that filing fails, every later reproduced audit red
+files it from the policy row
+(`orchestrator/src/orchestrator/verify_cache/audit_hook.py::VerifyCacheAuditHook`);
+a green pass asks no hook, so a queue still broken when the audit goes green
+leaves the blocker unfiled until the audit's next reproduced red. An audit with
+no escalation queue wired files on the project's on-disk queue
+(`orchestrator/src/orchestrator/offline_lane_pass.py::lane_pass_outcome_hooks`).
+While `disabled_until` is in the future **both roles run every unit**,
+whatever the modes say, and remote dispatches carry it. A cacheable unit shows
+as `unavailable` (or `ran_red`; see the `disabled` row above). The units settled
+before the switch is read (listed under "Reading a verify event") show plain
+`ran_green`/`ran_red`; seeing them does not mean the switch failed to take
+effect. The switch lives in the
+registry, not in config, so a reload does not clear it.
+
+To re-enable once the leaks are fixed, an operator runs `orchestrator
+verify-cache enable --reason "<why the cache is safe again>" --config <path>`,
+which clears `disabled_until` with that reason and resolves the pending
+blocker. Resolving the blocker by hand (`resolve_issue`) does **not** re-enable
+the cache: while `disabled_until` is in the future, the audit re-files a
+hand-resolved blocker at its next reproduced red. Waiting out `disabled_until`
+also re-enables, and the audit's next reproduced red resolves that disable's
+blocker. `orchestrator verify-cache status` shows the switch meanwhile
+(`policy: DISABLED until …` with the reason and leaks).
+
+### Never cached
+
+- Flake-suppressed greens, truncated sessions and TRIVIAL runs: refused at
+  recording, so they can never serve.
+- Units of a module flagged `verify_cache: never` in the module table: the
+  repo-wide guard module, which runs at every gate.
+- A red: the registry stores and serves greens only.
+- A remote dispatch that carries no view decides nothing; its cacheable units
+  report `unavailable`.
+- An entry recorded under a different spec hash never serves another spec's unit.
+- Per-test tier (arrives with tasks 5656 and 5657, ζ1/ζ2; neither the tier nor
+  the `repo_state` marker exists yet):
+  - Tests marked `repo_state`.
+  - A test whose file or conftest chain differs in object id from the one it
+    was recorded against has no recording and runs.
+
+The registry is derived state in its own sqlite file; deleting it is a cold
+start, not a data loss.
+
+### Pointer table
+
+| Item | Disposition |
+|---|---|
+| R-cache-1 (2026-09-19), R-cache-2 (2026-11-14) | Rulings; text in the PRD § "Pre-conditions for activating" |
+| Task 5294 (duplicate pyright leg) | Superseded by γ (task 5653): γ's unscoped-typecheck consult, `orchestrator/src/orchestrator/merge_lane/gates.py::_type_covered_modules`, is its dedupe. Closing 5294 as superseded is an operator action; its status lives in the task store |
+| Task 5410 (task-leg disjoint-rebase skip) | Cancelled 2026-10-09 (Leo) as superseded: task 6580 removed the merge-phase verify it targeted, and its predicate never fired (0/40 DF, 0/20 reify). The per-test tier (task 5657, ζ2) remains the long-run owner of green reuse. No retirement action remains; the reasoning is in task 5410's `details` |
+
+---
+
 ## 12. Nightly maintenance timers
 
 Recurring maintenance runs as systemd **user** timers, not as orchestrator
@@ -3882,9 +5360,11 @@ declared registry and its `LoadState`-aware detector).
 
 | Slot | Job | Units |
 |---|---|---|
+| 01:30 | Timeout-headroom self-check (per-test ceiling anchors and family leg budgets against the verify archive; files `escalate_info`) | `timeout-headroom-selfcheck.timer` |
+| 01:45 | Cross-repo lock-charter drift check (reify vs dark-factory allowlists; files one heal task / escalate_info) | `lock-charter-drift-check.timer` |
 | 02:00 | Shared-repo incremental repack + commit-graph (every orchestrator root, one at a time) | `shared-repo-git-maintenance.timer` |
 | 02:15 | link-heal sweep (adjudicate new triage children; records + report; writes gated) | `fused-memory-link-heal.timer` |
-| 02:30 | Transcript secret sweep | `transcript-secret-sweep.timer` |
+| 02:30 | Transcript secret sweep (leo-laptop runs its own copy) | `transcript-secret-sweep.timer` |
 | 03:00 | Legibility trickle coder | `legibility-trickle@.timer` |
 | 03:15 | Scheduled memory evals (produce, judge, file `eval_regression`); runs for hours because of e6, see its section | `fused-memory-memory-eval.timer` |
 | 03:30 | fused-memory flag-marker drain | `fused-memory-flag-marker-sweep.timer` |
@@ -3901,7 +5381,9 @@ All timers carry `Persistent=true` (a night missed to a sleeping laptop is
 caught up on next boot/login rather than silently skipped) and
 `RandomizedDelaySec=300`.
 
-Per-job docs: [docs/shared-repo-git-maintenance.md](docs/shared-repo-git-maintenance.md)
+Per-job docs: [Timeout headroom self-check (01:30)](#timeout-headroom-self-check-0130)
+for the 01:30 job; [§9a Cross-repo lock-charter reconciliation](#9a-cross-repo-lock-charter-reconciliation)
+for the 01:45 job; [docs/shared-repo-git-maintenance.md](docs/shared-repo-git-maintenance.md)
 for the 02:00 job; [docs/flag-marker-sweep-recurring.md](docs/flag-marker-sweep-recurring.md)
 for the 03:30 job; [Nightly link-heal sweep (02:15)](#nightly-link-heal-sweep-0215) for the
 02:15 one; the sections below for the 02:30, 03:00, 03:15, 03:45, 04:00 and 05:00 ones,
@@ -3948,6 +5430,72 @@ reconciliation. Those residual units do **not** collide with the new 04:30 job:
 they carry a different unit name, and a re-armed sweep would merely fail
 `203/EXEC` alongside it rather than contend for anything.
 
+### Timeout headroom self-check (01:30)
+
+Each night this job re-measures the figures that the per-test timeout ceilings
+and the family verify-leg budgets were sized from (task 10940). The script is
+`scripts/timeout_headroom_selfcheck.py`. Its four files are
+`scripts/timeout-headroom-selfcheck.{sh,service,timer}` and
+`scripts/install-timeout-headroom-selfcheck-timer.sh`, which kicks no immediate
+run. Arming it is a separate deploy step: the deterministic `before_done` deploy
+or `scripts/user_timers.py arm`, as described above. This section does not
+claim the timer is armed; `scripts/user_timers.py check` answers that.
+
+- **What it reads.** The main checkout's verify archive,
+  `data/verify-logs/<task>/`: the archived junits, the attempt summaries and
+  the dispatch records. Each junit row is judged at its own run's tree, which
+  is the dispatch's `tip_sha`, else its `base_sha`, else `HEAD`. An xdist
+  worker-crash row and a row pytest-timeout killed carry no duration of their
+  own, so each anchor lists them as `censored` and `timed_out` and never judges
+  them: a hung test's junit time says where the timeout fired, not how long the
+  test takes. A judged worst row names its outcome. Nothing is kept between runs. The archive holds about seven
+  days, so the nightly scan sees every run about seven times before it ages
+  out.
+- **Check 1, per-test headroom.** Each anchor in
+  `shared/src/shared/testing_ceiling_anchors.py::registered_anchors` has a
+  population: the tests whose closest `timeout` mark is spelled through the
+  anchor's constant, or the unmarked tests for the ini default. The worst
+  member's per-test total must not exceed the ceiling divided by
+  `shared/src/shared/testing_timeout_headroom.py::UNDER_LOAD_HEADROOM_FACTOR`.
+- **Check 2, leg budget.** A registered verify leg whose tracked tree holds a
+  whole-tree guard family member must declare a `verify_command_timeout_secs`
+  of at least
+  `shared/src/shared/whole_tree_guard_family.py::min_leg_budget_for_family(W)`.
+  W is the leg's longest green `test` command in the archived summaries. A leg
+  with no green run is reported `no_run` and is not judged.
+- **Where findings go.** Each breach is one `escalate_info` (`risk_identified`,
+  agent role `timeout-headroom-selfcheck`). Its opaque `task_id` slot is
+  `timeout-headroom:<kind>:<subject>:<bound>`, where `<kind>` is
+  `per_test_headroom` or `leg_budget`. `<subject>` is the anchor id or the
+  leg's archive infix (`tests/scripts` files as `tests_scripts`), because the
+  escalation server mints `esc-<slot>` files from the slot, so it must be one
+  file-name component. A run skips any slot that has escalation
+  history (archive-inclusive), so an unresized breach is filed once however
+  its 7-day window worst drifts, up or down; the required value travels in the
+  record. A re-size changes `<bound>` and re-arms the check. The info-L0 router turns each record
+  into owned work. Ceiling re-sizing belongs to task 9396; the ini default and
+  the headroom factor belong to task 7013.
+- **The stamp.** A real run writes `data/timeout-headroom-selfcheck/state.json`
+  in the main checkout. It holds `ok`, `measured_at`, `failure`, `findings`,
+  `filed`, `skipped` and the full report of every anchor and leg. A run that
+  could not measure or act records `ok` false with the stage that failed
+  (`config`, `tree`, `archive` or `escalation`, or `unexpected` for an
+  exception none of those anticipated) and exits 2. The wrapper still
+  exits 0, for the reason every §12 job shares, and narrates `selfcheck=<rc>`
+  in `journalctl --user -u timeout-headroom-selfcheck.service`. Nothing
+  watches the stamp's age.
+
+To look now, without filing or stamping anything:
+
+```bash
+cd /home/leo/src/dark-factory
+uv run --no-sync --project shared python scripts/timeout_headroom_selfcheck.py --dry-run          # one line per anchor and leg
+uv run --no-sync --project shared python scripts/timeout_headroom_selfcheck.py --dry-run --json   # the structured report
+```
+
+The default `--project-root` is the main checkout even from a task worktree,
+so a dry run always reads the host's archive.
+
 ### Nightly link-heal sweep (02:15)
 
 The sweep asks the link adjudicator about the write-triage links made since
@@ -3981,6 +5529,12 @@ check.
   same texts, no longer supports is recorded `superseded` and never written:
   the newest ruling stands. Only the heals in `link_heal.sweep_actions` (default `detach`,
   `relabel`) are staged; every other heal is recorded as `not_enabled`.
+  A run asks the adjudicator about at most `link_heal.max_adjudications_per_run`
+  (200) pairs it has no verdict for; verdicts it reuses do not count. The pairs
+  are taken from each project in turn, so one project's backlog cannot starve
+  the others. The rest are recorded `unexamined`, the run is partial
+  (`adjudication_capped`, exit 0) and does not move the window, so later runs
+  drain a backlog a batch at a time (task 6188).
 - **When it writes.** It writes only when `link_heal.writes: true` is set, no
   `--dry-run` is given, and the latest calibration of the adjudicator's exact
   model and prompt version passed. The prompt version is the sha256 of the
@@ -4039,8 +5593,8 @@ check.
 - **Run it by hand.** `link_heal.py sweep [--dry-run] [--project P ...]`. The
   one-off backlog run, covering everything since triage went live, is
   `link_heal.py sweep --since 2026-10-11T00:00:00+00:00`. `--since` needs a UTC
-  offset. The cap drains a large backlog over several nights. To drain it at
-  once, review the latest sweep plan document that `status` lists, then run
+  offset. The write cap, `link_heal.max_actions_per_run`, drains a large
+  backlog over several nights. To drain it at once, review the latest sweep plan document that `status` lists, then run
   `link_heal.py apply --sweep --approved-plan-sha <its sha>`. `apply --sweep`
   is refused (exit 2) while `link_heal.writes` is off, and applies the same
   write-time calibration gate.
@@ -4066,15 +5620,60 @@ check.
     each write's before and after snapshots. An undone heal keeps its action
     and after-state and names the undo run that took it back. The records are
     append-only and never pruned.
-- **Exit codes.** 0 when the run is complete, or partial only by the cap or
-  stale skips. 1 on a read, adjudication or write failure, a stopped run, or a
-  report it could not write.
+  - The run's M1 metric series, through `shared.memory_eval_metrics`, in the
+    main checkout's `fused-memory/data/memory-evals/link-heal/metrics-<STAMP>.json`
+    (with `report-<STAMP>.txt`), its `limits-current.json` and the rolling
+    `summary.json` beside it. Every metric is a reported scalar, so the limits
+    artifact never alarms; it is there because the dashboard reads a
+    memory-eval directory with runs and no limits as a failed evaluator. The
+    summary holds eight contract numbers over the runs stamped in the last 7
+    days: `runs_7d`, `run_days_7d`, `writing_runs_7d`, `would_escape_7d`,
+    `would_escape_non_backlog_7d`, `adjudication_failure_rate_7d`,
+    `actions_planned_7d` and `skipped_cap_7d`, plus `would_escape_backlog_7d`,
+    `adjudications_asked_7d`, `adjudication_failed_7d` and
+    `adjudication_capped_7d`. Gate θ (task 6191) reads `run_days_7d`,
+    `would_escape_non_backlog_7d` and `adjudication_failure_rate_7d`.
+    `would_escape_non_backlog_7d` is `would_escape_7d` less the count of the
+    backlog anchor (`link-heal-backlog`), so a series written before task 10218
+    counts all its would-escapes as non-backlog until it leaves the 7-day
+    window. Every sweep run counts,
+    `--dry-run` and `--since` runs included, so a burst of hand runs raises
+    `runs_7d`; `run_days_7d`, the distinct UTC days with a run, does not.
+    `skipped_cap_7d` stays 0 while writes are off. The rate is 0.0 when nothing
+    was asked, and `adjudications_asked_7d` shows the denominator. The run-report
+    escalation names `summary.json`, and its summary line also names the failure
+    when the metrics could not be written (`metrics_unwritten`). The summary
+    also carries `expires_at`, 28 h after its window ends
+    (`fused-memory/src/fused_memory/maintenance/link_heal_metrics.py::SUMMARY_TTL`).
+    That is the longest gap between two 02:15 runs (25 h, at the autumn clock
+    change) plus the 5-minute jitter, and leaves a run just under 3 h to write
+    its summary. `scripts/check_write_triage_readiness_gate.py` fails any gate
+    on a report past its `expires_at`, so θ's own predicate run fails closed on
+    a summary no run has replaced, whether the run was refused (exit 2),
+    crashed, or the timer stopped firing; one missed night is enough. θ's
+    delivered-checks re-run fails closed only once main next advances: the
+    scheduler caches a passing delivered check per main SHA
+    (`orchestrator/src/orchestrator/scheduler.py::Scheduler._compute_delivered_check_cache`).
+    A summary without `expires_at`, as written before task 11287, never
+    expires; the first run that writes its metrics replaces it. A run whose metrics could
+    not be written also removes the previous `summary.json`, because it no
+    longer counts tonight. If even that removal fails, the run-report
+    escalation's detail (not its summary line) and the sweep's JSON output
+    name the failure as `stale_summary_unremoved`.
+- **Exit codes.** 0 when the run is complete, or partial only by the write or
+  adjudication cap or stale skips. 1 on a read, adjudication or write failure,
+  a stopped run, or a report or metrics it could not write.
   2 when the run was refused before it started.
 
 ### Transcript secret sweep (02:30)
 
-Agent subprocesses inherit no secret-bearing variable except their own
-`CLAUDE_CODE_OAUTH_TOKEN` (`shared/src/shared/secret_env.py`). Verify and
+Agent subprocesses inherit no secret-bearing variable except the credentials
+their backend names (`shared/src/shared/secret_env.py::agent_subprocess_env`).
+A Claude child keeps only its own `CLAUDE_CODE_OAUTH_TOKEN`. codex, gemini and
+pi keep only their provider keys
+(`orchestrator/src/orchestrator/agents/invoke.py::CODEX_CREDENTIAL_VARS`,
+`GEMINI_CREDENTIAL_VARS`, `PI_CREDENTIAL_VARS`). The `CLAUDE_OAUTH_TOKEN_*`
+pool never reaches any agent child. Verify and
 offline-lane children, a target project's build and test runs, inherit every
 credential except the `CLAUDE_OAUTH_TOKEN_*` account pool
 (`shared/src/shared/secret_env.py::without_account_pool`, task 6828); that
@@ -4094,13 +5693,30 @@ everything already on disk.
   `*.xml.gz`. A `*.xml.gz` is redacted by decompressing it, replacing the
   value and recompressing it, with mode and mtime kept. These logs were added
   after failing pytest env assertions printed live tokens into them (task
-  10144). `~/.claude/projects` is still scanned for transcripts only. The
-  full tree list is `scripts/transcript_secret_sweep.py::swept_trees`.
+  10144). `~/.claude/projects` is still scanned for transcripts only. Last,
+  it scans pytest's per-user base temp (`/tmp/pytest-of-<user>`,
+  `--pytest-tmp-dir`), where env-capturing tests leave raw environment
+  dumps, but only files named like one
+  (`scripts/transcript_secret_sweep.py::PYTEST_ENV_DUMP_SUFFIXES`). Reading
+  every file there is not cheap: the 2026-11-15 run read 821,808 files, and
+  every one of its hits had one of those names. A file or directory pytest
+  prunes mid-walk is passed over, not reported unreadable. An orchestrated
+  project's transcript archive and `~/.claude/projects` are required roots;
+  `data/verify-logs`, `data/orchestrator/offline-lane` and the pytest base
+  temp are optional, because most projects have no offline lane, a project
+  has no verify logs before its first verify, and a host that has not run
+  pytest has no base temp. The full tree list, with each root's required
+  flag, is `scripts/transcript_secret_sweep.py::swept_trees`.
 - **What it matches.** Only the live values the sweep's own environment holds.
   The wrapper sources the repo `.env` for them. It never matches a token-shaped
   pattern. A value is matched in the form the file holds it: JSON-escaped in
-  `*.jsonl` and `*.json`, raw or JSON-escaped in a `*.log`, and entity-escaped
-  in junit text and attribute values. Each hit is replaced in place, by the
+  `*.jsonl` and `*.json`, raw or JSON-escaped in a `*.log`, a `*.bin` or an
+  `env-dump`, and entity-escaped in junit text and attribute values. A value a
+  log cut short is matched too: at least
+  `shared/src/shared/secret_redaction.py::MIN_TRUNCATED_PREFIX_LEN` leading
+  characters of it, followed by `...`, `…` or a closing quote or bracket (in
+  the file's escaped form), are replaced by a placeholder of the same length.
+  Each hit is replaced in place, by the
   2026-10-11 method: a
   `<redacted:VAR>` placeholder padded with `x` to the same length, mode and
   mtime kept, no backup. In XML the placeholder is entity-escaped
@@ -4114,20 +5730,74 @@ everything already on disk.
   dark-factory's `.env` alone, so such a value is never matched. Task 6820
   filed this gap as a follow-up.
 - **What it files.** One `risk_identified` info escalation per sweep that
-  redacted or refused anything, naming each path with its per-variable counts.
+  redacted or refused anything. Its detail lists each refused line first
+  (path, line number, variable), then one line per directory group: the first
+  directory under the swept root (an archive or verify-logs task dir, an
+  offline-lane lane, a `~/.claude/projects` session dir, a pytest `pytest-N`
+  session dir), with its file count, occurrence count and variable names. The
+  detail is bounded at `scripts/transcript_secret_sweep.py::MAX_DETAIL_BYTES`
+  UTF-8 bytes and `MAX_DETAIL_LINES` lines. When it overflows, its last line
+  gives the `journalctl ... -o json | jq ... | head -n 1` command that rejoins
+  the run's full record and prints it alone, even when the next night's run
+  falls in the same window: journald splits that line into 48 KB entries and
+  keeps it about three weeks. The record line names each path with its per-variable counts.
   It prints one JSON record line to the journal, and never prints a value.
   A `*.xml.gz` that does not decompress is listed under `unreadable` in that
   record line and left as found.
+- **What it files when it cannot cover its roots.** When the sweep cannot run
+  (no secret-bearing values in its environment, e.g. `.env` moved or its
+  variables renamed), cannot find a required root, cannot read an
+  orchestrator unit, or finds no unit naming a project root (a renamed or
+  moved unit), it files one `infra_issue` info escalation (task_id
+  `transcript-secret-sweep-shortfall`) naming each shortfall, and exits 2.
+  The wrapper still exits 0, as every §12 job does, so the escalation is the
+  signal. A failing night re-files: one escalation per night until it is
+  fixed. The archive directory is created when a project archives its first
+  transcript, so a newly onboarded project reports its archive missing until
+  then; that shortfall clears itself. A root a host config names
+  (`--host-configs-dir`, the laptop) has no archive requirement: a verify host
+  archives no agent transcripts, and none of the laptop's four roots had an
+  archive when measured on 2026-11-19. Under `--dry-run` or `--no-escalation`
+  a shortfall is printed and exits 2 but is not filed. The wrapper resolves
+  `uv` via `scripts/lib/resolve_uv.sh`, so a boot catch-up run without the
+  login PATH still finds it.
 - **What it skips.** Files modified in the last 15 minutes, which a live
   session or test run may still be appending to. The next night picks them up.
+- **A dry run.** `--dry-run` rewrites nothing and files nothing. Its record
+  line lists under `matched` every file a real run would redact, with
+  per-variable counts. The wrapper forwards its arguments and sources `.env`,
+  so on the workstation run
+  `/home/leo/src/dark-factory/scripts/transcript-secret-sweep.sh --dry-run`.
+  After a real run, a dry run should list nothing.
 
 Installing it is a post-merge deterministic deploy
 (`scripts/install-transcript-secret-sweep-timer.sh`, which kicks no immediate
 run). For a run now: `systemctl --user start transcript-secret-sweep.service`.
+
 At archive time a refused redaction is counted like any other archival
 failure (`transcript_archive: failed to redact` WARNING), and the transcript is
 held rather than archived with its value. At teardown, its other lines are
 still redacted in place.
+
+**On leo-laptop.** The laptop runs the same timer, service and wrapper from
+its own checkout. They are installed from the workstation by
+`scripts/deploy/install_laptop_transcript_secret_sweep.sh`, a post-merge
+deterministic deploy (run it with `--check` first). The laptop sweep sources
+the laptop's own `.env`, which holds a different slice of the pool, so no
+value crosses the wire. A drop-in (`scripts/transcript-secret-sweep.laptop.conf`)
+adds two flags:
+
+- `--host-configs-dir /home/leo/.config/orchestrator`, because the laptop has
+  no orchestrator units. Its verify configs there name its project roots.
+- `--no-escalation`, because the escalation server binds 127.0.0.1 on the
+  workstation. Laptop findings are therefore in the laptop journal only:
+  `ssh leo-laptop journalctl --user -u transcript-secret-sweep.service`.
+
+It is a user timer, so it fires only while leo's user manager runs. Lingering
+was off on the laptop when measured on 2026-11-16, and `Persistent=true`
+catches up a missed night. A laptop dry run:
+`ssh leo-laptop 'PATH=$HOME/.local/bin:$PATH /home/leo/src/dark-factory/scripts/transcript-secret-sweep.sh --host-configs-dir /home/leo/.config/orchestrator --no-escalation --dry-run'`
+(uv is not on a non-login ssh PATH).
 
 ### Legibility trickle accounts (03:00)
 
@@ -4244,7 +5914,8 @@ exhaustions, each prefixed with the label:
   loud `legibility account pool resolved NO usable accounts` warning naming the
   roster, or with `legibility account pool could not load its roster` when the
   file is unreadable or malformed. The night is still recorded as DEFERRED
-  rather than crashing (task 5635).
+  rather than crashing (task 5635), so after a week of it the trickle health
+  probe's deferred-streak verdict fires.
 - `<label>: no account completed this invocation in one pass over the
   7-account pool and the gate still considers max-c usable — so this is not a
   capacity limit ...`. This is neither weather nor a missing token: every
@@ -4386,13 +6057,17 @@ file the Memory tab misreads.
 
 ### Nightly quality snapshot (03:45)
 
-**What it does.** Measures each Python project's `main` once a night with the
-factory's quality-metrics instrument, through
-`scripts/quality_snapshot_cadence.py` (its module docstring and `--help`). The
-skip of a sha already measured at the same identity, and the pinned tree the
-measurement runs in, are `plans/quality-dashboard-prd.md` decisions 18-19. It
-is pure CPU: no LLM, and it never commits. It is deliberately not coupled to
-the legibility trickle.
+**What it does.** Measures each project's `main` once a night, through
+`scripts/quality_snapshot_cadence.py` (its module docstring and `--help`), with
+the factory instrument the tree's structure selects
+(`scripts/quality_snapshot_cadence.py::_instrument_for`). A root
+`pyproject.toml` means `scripts/quality_metrics_snapshot.py`. Otherwise a root
+`Cargo.toml` means `scripts/rust_metrics_snapshot.py` under the rules file
+`scripts/rust_metrics_rules/<project_id>.toml`. A tree with neither fails the
+run. The skip of a sha already measured at the same identity, and the pinned
+tree the measurement runs in, are `plans/quality-dashboard-prd.md` decisions
+18-19. It is pure CPU: no LLM, and it never commits. It is deliberately not
+coupled to the legibility trickle.
 
 | File | Role |
 |---|---|
@@ -4402,9 +6077,27 @@ the legibility trickle.
 | `scripts/quality_snapshot_alarm.py` | files the failure escalation |
 | `scripts/install-quality-snapshot-timer.sh` | installs one project's instance |
 
-**Instances.** `dark_factory`, `solar_challenge`, `solar_challenge_platform`
-and `scoping_intake`. reify is out of scope until the Rust snapshot variant's
-gaps are owned.
+**Instances.** The Python projects `dark_factory`, `solar_challenge`,
+`solar_challenge_platform` and `scoping_intake`, and the Cargo project `reify`,
+whose install is task 11691, the operator gate filed from task 10131.
+
+**What the Rust path needs.**
+- tokei and cargo on the systemd user manager's PATH.
+  `~/.config/environment.d/995-user-path.conf` puts `~/.cargo/bin` there from
+  boot (Linger=yes), so both resolve at 03:45 even after an unattended
+  reboot. A missing tokei fails the run naming `cargo install --locked tokei`.
+- rustup resolves cargo per tree, from the project's `rust-toolchain.toml`.
+  Its version is not part of the identity: cargo supplies only package names
+  and manifest paths.
+- lizard from the factory `.venv`. It is in orchestrator's dev group, so
+  `uv sync --all-packages` installs it, and it runs as `python -m lizard`
+  under the measuring interpreter, whose lizard version params record.
+- A rules file per Cargo project. A missing one fails the run naming the path;
+  write it from the project's `/review-all` overlay, as
+  `scripts/rust_metrics_rules/reify.toml` was.
+
+A reify point costs about 10 minutes of wall clock (9m51s measured on a shared
+clone, 2026-11-25), well inside the unit's `TimeoutStartSec=2h`.
 
 **Where snapshots land.**
 `/home/leo/src/dark-factory/data/quality-metrics/<project_id>/<as_of_sha>.json`,
@@ -4414,14 +6107,19 @@ after each run, but a run killed by `TimeoutStartSec` can leave one there:
 remove the directory, then run `git -C <project_root> worktree prune`. Nothing
 is committed by machine. `/review-all` copies its own baseline to
 `plans/quality-metrics/` in its Phase 5, and its Phase 1 reads both homes
-(`skills/review-all/SKILL.md`).
+(`skills/review-all/SKILL.md`). The dashboard charts Python snapshots only. It
+lists a Rust snapshot under "Not placed", with the Python instrument's refusal
+naming the `rust-metrics-snapshot` instrument, until the Rust series of task
+11692 lands. Until then reify's list grows one line per night.
 
 **Deploy.** From the main checkout after landing, once per project:
 `scripts/install-quality-snapshot-timer.sh <project_root>`. The project id
 derives from the root, and the instance's root lives in
 `~/.config/dark-factory/quality-snapshot/<project_id>.env`. An agent cannot
 run it (see "The nightly ladder" above); this landing's deploy is task 9986.
-It is done when `systemctl --user list-timers --all` lists
+reify's is `scripts/install-quality-snapshot-timer.sh /home/leo/src/reify`,
+after `uv sync --all-packages` in the main checkout installs lizard (task
+11691). It is done when `systemctl --user list-timers --all` lists
 `quality-snapshot@<project_id>.timer`.
 
 **When it fails.** The wrapper's `quality_snapshot_cadence:` line is in
@@ -4559,6 +6257,29 @@ is how an operator ends up tuning the sampler for a crashed coder:
   at zero the night is simply unfinished and where signal stopped is
   **unknown** (the nightly records its crash sentinel before the digest
   stage, so a `failed` night with nothing selected is ordinary).
+- **owed date past recovery** — the retry backlog holds an owed date that the
+  next night will abandon as older than `RETRY_MAX_AGE_DAYS` (7) days
+  (`scripts/legibility/trickle_state.py::unrecoverable_owed_date`); the verdict
+  names it. Retries run only after a finished pass, one per night, so it takes
+  about a week of passes that did not finish. A pure deferral reaches it on its
+  seventh consecutive night. The check reads the backlog, not a streak count,
+  so one failed night inside the deferral counts the same, as does a finished
+  night whose retry was itself capped, and a manual `nightly.py run --date`
+  pass moves it only through what it does to the backlog. One deferred night
+  is weather; a week has outlasted a
+  weekly cap reset, and each further night that does not finish loses one more
+  date. The verdict reports `consecutive_deferred_runs`,
+  `consecutive_failed_runs` and the last recorded outcome and exit code. Read
+  the DEFERRED reason in `journalctl --user -u legibility-trickle@<project>`
+  (the verdict prints the `--since` window), and for a failed run its error.
+  `no pool accounts resolved` is a config fault that never clears on its own
+  (task 5635), and accounts named with credentials rejected need operator
+  action; see the pool exhaustions under "Legibility trickle accounts
+  (03:00)". Only an all-capped pool is weather, and then there is nothing to
+  do. The abandoned dates' sessions stay minable by the census within
+  `census.ledger_retention_days`. A failed streak takes precedence over this
+  verdict, and this verdict takes precedence over the barren ones; it names no
+  door and reports the carried `consecutive_barren_runs`.
 - **`barren` streak** — the run completed and the sampler's doors dropped
   everything. Compare `budgets.max_daily_digest_bytes` against
   `sampling.top_fraction` / `per_stratum_min`; the verdict names which door
@@ -4575,14 +6296,19 @@ is how an operator ends up tuning the sampler for a crashed coder:
   but the last recorded run was `deferred`: the usage cap deferred its
   coding, so it re-observed neither door. The streak is still unresolved.
   There is no crash to clear and no door to name; the deferral clears at the
-  cap reset, so re-read the probe once a run has completed.
+  cap reset, so re-read the probe once a run has completed. This applies only
+  while no owed date is past recovery; once one is, the owed-date verdict
+  above replaces it.
 - **`missing` / `malformed` / stale** — the recorder itself stopped. The
   nightly is not writing state at all, so neither streak means anything yet.
 - **`quiet`** — a legitimately quiet night. Never alarms, by construction.
 - **`deferred`** — a usage-cap night (`coder.is_cap_deferral`): its digests
   were selected and the cap deferred their coding. No action; it self-clears
-  at the reset. It keeps `last_productive_at` and both streaks unchanged and
-  owes its date a retry (see "Retried nights").
+  at the reset. It keeps `last_productive_at`, the barren streak and the
+  failed streak unchanged, adds one to `consecutive_deferred_runs`, and owes
+  its date a retry (see "Retried nights"). A finished night resets
+  `consecutive_deferred_runs` and a failed one carries it. No verdict reads
+  that count; the OK line reports it.
 - **census fired without advancing** — the census trigger FIREd on at least N
   (default 3) consecutive recorded trickle nights while `last_census_at`
   stayed put, and every such night launches a paid census. A census deferred
@@ -4621,6 +6347,22 @@ mistaken for a gap. When every later night finishes, an outage of up to
 each later night that does not finish costs the oldest owed date. Never-run
 dates already past the window are abandoned in one WARNING,
 `abandoning <n> never-run date(s) <first>..<last>`.
+The 03:00 scheduled pass after a post-midnight catch-up re-targets the date
+the catch-up already ran. Because the schedule cursor has already reached
+that date, that pass draws the night's full sample again and codes only the
+selected sessions the session ledger does not hold, so it never re-codes a
+session the catch-up ledgered (task 7025;
+`scripts/legibility/nightly.py::_ledger_skips`). Its journal says how many
+it left out: `<k> of <n> selected session(s) already-coded, not re-coded`.
+The sample is not guaranteed to be the catch-up's: a session that was still
+running at the catch-up has grown by 03:00, which can change its stratum,
+its dedupe representative or the budget cut, so the pass may code a session
+the catch-up did not select. A manual `--date` pass still re-codes
+everything.
+The progress probe's OK line prints `consecutive_deferred_runs=<n>` and
+`retry_backlog=<n> owed (oldest <date>, window 7 days)` (`retry_backlog=0 owed`
+when nothing is owed), so a growing deferral or backlog is visible before any
+verdict fires.
 
 **The escalation it files.** `task_id=legibility-trickle-health-<project_id>`
 (deliberately distinct from the nightly's own
@@ -4640,7 +6382,9 @@ info escalation, on the first night after deploy, and its detail says why.
 Those silence cases apply to the progress and liveness probes only: a
 census-probe failure **always** posts, because nothing else escalates an
 unadvanced-fire streak. A non-zero exit is the authoritative signal whether or
-not the POST landed.
+not the POST landed. The owed-date-past-recovery verdict posts like any other
+failing progress verdict. When its last night was deferred or failed, that
+night recorded `barren_escalated: false`, so nothing suppresses it.
 
 The nightly escalates when the barren streak reaches its threshold
 (`trickle_state.DEFAULT_MAX_BARREN_RUNS` (3), or
@@ -4815,7 +6559,14 @@ means a lost-transcript finding; the detector also best-effort POSTs an
 `escalate_info`, but the non-zero exit is the authoritative signal, since a
 down escalation server is swallowed. So a night with a finding leaves the
 unit `failed`. That is the alarm, not a broken unit, and the liveness probe
-below tells the two apart.
+below tells the two apart. A record the session reaper marked orphaned
+(exit_code 200, `orchestrator/src/orchestrator/session_reaper.py::ORPHAN_EXIT_CODE`)
+that no session hook ever bound (no `claude_session_id` or
+`claude_launch_session_id`) is not checked, because nothing shows its
+session started. The unit's output line counts such records ("N unbound
+orphan record(s) not checked") without changing the exit code. A sudden rise
+in that count means hooks stopped binding session ids, which would also hide
+lost transcripts from sibling-mode spawns.
 
 **Why no `--check-preventer`.** With the flag, the detector also exits 1 when `skills/spawn/spawn-claude.sh` stops
 exporting `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1`. Task 5859 decided to
@@ -4925,6 +6676,23 @@ the file** rather than silently truncated. Measured on the committed file
 run, so ~470 KiB once the retention window is full** — the bound the cap
 buys, worth knowing before reading the per-night figure below, because the
 file is rewritten whole every night rather than appended to in place.
+
+**Reading the `kind` vocabulary drift block.** The JSON's top-level
+`kind_registry_drift` (schema 6) and the markdown's `## Kind vocabulary drift`
+score the live `kind` population against the frozen
+`memory_metadata.KIND_REGISTRY`. `unregistered` lists live values that are not
+in the registry; `absent_from_corpus` lists registry values with no live
+record. A growing unregistered count is the **expected** steady state: PRD §10
+open question 1 was ruled option (b), so `kind` membership only warns (a
+non-str `kind` is still a fatal type defect under `memory_metadata.enforce`).
+Do not top up the registry, regenerate the frozen oracle fixture, or file a
+"registry is stale" task. What is worth a look is a step change in `unregistered_records`
+concentrated on a few values. That means a first-party writer started emitting
+an unregistered kind, as `fused-memory/scripts/cleanup_pin_queue_edges.py` does
+with `pin_queue_edge_cleanup_audit`. The trend is
+`git log -p plans/memory-metadata-census-report.md`. The old
+`memory_metadata.enforce_kind_registry` key is retired: a fused-memory config
+still carrying it loads with a `retired key(s)` WARNING, so delete the line.
 
 **What landing all three nightly costs, stated rather than assumed.** The
 two report artifacts are full rewrites every run (measured: JSON 1.04 MiB /
@@ -5191,8 +6959,9 @@ supersedes `data/afk-digest.md`, which was last written 2026-08-19.
    rejected (401/403), hands the run to the next seat, and a capped session
    that had made progress resumes there. It never parks: after one pass
    over the pool it gives up. Its `CLAUDE_CONFIG_DIR` is a per-run directory
-   under `data/sitting/config/` holding the current seat's token, which is
-   removed on every exit short of a SIGKILL. With no pool account resolved
+   under `data/sitting/config/` holding the session transcript; the current
+   seat's token reaches the CLI only as `CLAUDE_CODE_OAUTH_TOKEN` and is never
+   written to disk. With no pool account resolved
    the night is skipped (`prepare=1`, `no pool account resolved; skipping`):
    the run never uses the host's own login. It stops itself after 2700s,
    failovers and the cooldowns between them included.
@@ -5277,12 +7046,49 @@ an off-cadence run would spend a Fable budget nobody scheduled.
 scripts/install-return-brief-timer.sh
 ```
 
-**Adding a project.** The brief scans every project root that
-`_task_db_scan.discover_project_roots` returns, plus every queue the decision
-registry has recorded. For a project the registry has never seen (e.g.
-know-live), set `DASHBOARD_KNOWN_PROJECT_ROOTS` (comma-separated) in the
-unit's environment. It replaces the default root rather than adding to it,
-so list dark-factory too.
+**Which projects sections 2–5 list.** Every measured project that is active.
+A project is active when its orchestrator unit is running, or when anything
+landed or was escalated in the window. The render finds a root's unit from
+the unit files in `--units-dir` (default `~/.config/systemd/user`, read
+through `scripts/orchestrator_projects.py`) and reads its state with
+`systemctl --user show`. A signal the render cannot read keeps the project
+listed, so an unreadable store never hides one. A paused project keeps its
+rows, each flagged `scheduler paused: <reason>` from its runs.db
+`scheduler_state`. One line closing the page, `Inactive projects (not in
+sections 2–5): ...`, names every other project with its root and reason.
+Section 3, "Landed", counts landings on main per
+`shared/src/shared/quality_series/landings.py::landings` (merge commits and
+fast-forwards, each train member counted), not orchestrator runs that
+finished done. Beside that count it states the unit's state and the window's
+new escalations. So the render runs one `git rev-list` per measured root and
+one `systemctl --user show` per orchestrator unit naming one. It makes no
+network call.
+
+**The preparer trial line.** The header carries one trial line per measured
+project, of the form `<project>: 14-day agreement a/b (r%) over n=N prepared
+(...); lifetime agreement ...; resolution_turns ... in the window`.
+Agreement counts Leo choosing the prepared recommendation, read from the
+`x_prepared` and `x_agreed` markers (`skills/escalation-watcher/SKILL.md`,
+"Sitting markers"). The 14-day figure covers records resolved in the
+trailing 14 days, whatever `--window-days` is
+(`scripts/sitting/fleet_state.py::TRIAL_WINDOW_DAYS`). Lifetime covers every
+resolved record the project's queues still hold, in the root tier and the
+archive. It therefore reaches back only as far as
+`escalation/src/escalation/archive.py::prune_archive` keeps archive subdirs.
+`resolution_turns` stays on the page window. The trial's exit criterion reads
+its agreement from this line (`skills/escalation-watcher/SKILL.md`, "Trial
+and kill criteria").
+
+**Adding a project.** The brief measures every project root that holds a
+queue the night scanned: each configured root's own queues, plus every queue
+the decision registry has recorded. So a project appears once the registry
+has seen it. The configured list is what
+`_task_db_scan.discover_project_roots` returns. Set
+`DASHBOARD_KNOWN_PROJECT_ROOTS` (comma-separated) in the unit's environment
+only for a project the registry has never seen and whose root holds no
+queue. The header names those roots on its `configured roots holding no
+scanned queue` line. The variable replaces the default root rather than
+adding to it, so list dark-factory too.
 
 **The apply half is agent work, not timer work.** Leo's answers are applied
 by a watcher session, following `skills/escalation-watcher/SKILL.md`,
@@ -5328,11 +7134,12 @@ checkout that ran the job:
 
 **What the report is for.** It measures regrowth. Re-emissions are
 near-verbatim, and the detector catches those. The report is
-`authoritative: false`. **Gate filing from it is blocked**: the detector's
-paraphrase recall is far below what enumerating a gate's members needs.
-Task 4916 owns that wiring and the precondition it waits on. The measured
-numbers are `recall_caveat` in `duplicate-audit.yaml`, and every report
-carries a copy. Read them there.
+`authoritative: false`. **Gate filing from it is descoped** by Leo's
+2026-11-17 ruling (esc-10244-1), and nothing is waiting to wire it.
+Duplicate detection stays with reconciliation Stage 1
+(`plans/memory-auto-consolidation-prd.md` D1). The measured numbers and the
+ruling (`gate_filing_ruling`) are `recall_caveat` in `duplicate-audit.yaml`,
+and every report carries a copy. Read them there.
 
 **Reading the diff.** Each cluster carries a `cluster_key` and a `lineage`
 status: `baseline`, `new`, `unchanged`, `grew`, `shrank` or `split`. A key is
@@ -5764,6 +7571,15 @@ Every path that deletes a per-task config dir now goes through
 deletes only what it has made durable. The three sites are
 `TaskWorkflow._cleanup_config_dir`, `_recycle_config_dir`, and the
 `GitOps.cleanup_worktree` backstop.
+
+Reconciliation runs are covered too (task 3972):
+`fused-memory/src/fused_memory/reconciliation/cli_stage_runner.py::gc_run_config_dir`
+archives each recon stage transcript to
+`data/orchestrator/agent-transcripts/recon-<run_id>/<enc>/<sid>.jsonl` before it
+removes `data/reconciliation/recon-config/claude-config-<run_id>/`, unless
+`transcript_archive_enabled` is off. To list a day's archived runs, use
+`python scripts/legibility/inventory.py --cwd-prefix <root> --date <d> --agent-transcript-root data/orchestrator/agent-transcripts`;
+each line's path names its `recon-<run_id>`.
 
 The call is **synchronous** on purpose. It used to be
 `await asyncio.to_thread(...)`, which meant a SIGTERM arriving mid-teardown

@@ -7,6 +7,7 @@ import logging
 import shutil
 import time
 from dataclasses import InitVar, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
@@ -19,8 +20,18 @@ from shared.cli_invoke import (
 from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.transcript_archive import archive_before_delete, resolve_archive_root
 
+from fused_memory.models.invocation_ledger import (
+    InvocationLedger,
+    input_output_tokens,
+    ledger_invoke_kwargs,
+)
 from fused_memory.models.reconciliation import FINDING_SEVERITY_VALUES, StageAgentOutcome
-from fused_memory.reconciliation import _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+from fused_memory.reconciliation import (
+    RECONCILIATION_CLI_ENV_OVERRIDES,
+    RECONCILIATION_CLI_SETTING_SOURCES,
+    RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
+)
+from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 from fused_memory.reconciliation.sandbox_guard import (
     RemediationSandboxUnavailable,
     resolve_recon_sandbox_wrap,
@@ -39,8 +50,15 @@ logger = logging.getLogger(__name__)
 
 # ── Disallowed tool lists ──────────────────────────────────────────────
 
-# Non-MCP built-in tools that stages should never use
-DISALLOW_BUILTIN = ['Bash', 'Edit', 'Write', 'NotebookEdit']
+# Non-MCP built-in tools no stage calls. Skill and Workflow go together: with Skill denied
+# alone, Workflow's description inlines a ~17,400-char reference (task 10451).
+DISALLOW_BUILTIN = [
+    'Bash', 'Edit', 'Write', 'NotebookEdit',
+    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
+    'CronCreate', 'CronDelete', 'CronList', 'DesignSync', 'EnterWorktree', 'ExitWorktree',
+    'Monitor', 'PushNotification', 'RemoteTrigger', 'SendMessage', 'TaskStop', 'WebFetch',
+    'WebSearch',
+]
 
 # Task write tools (disallowed in Stage 1 and Stage 3; Stage 2 files tasks).
 DISALLOW_TASK_WRITES = [
@@ -558,11 +576,18 @@ class StageResult:
 
     ``outcome`` is ``declared_outcome`` when one is given, else derived from
     ``success``; only a successful agent is ever ``completed``.
+
+    ``tokens_used`` is the input plus output tokens of the stage's one CLI
+    invocation (``models/invocation_ledger.py::input_output_tokens``). Cache
+    reads and cache creations are carried in their own fields, never in that
+    sum. All three are 0 when the CLI reported none or no model ran.
     """
 
     report: dict = field(default_factory=dict)
     llm_calls: int = 0
     tokens_used: int = 0
+    cache_read_tokens: int = 0
+    cache_create_tokens: int = 0
     cost_usd: float = 0.0
     duration_ms: int = 0
     model: str = ''
@@ -653,7 +678,7 @@ def recon_config_base_dir(data_dir: Path) -> Path:
     ``data_dir`` is used AS GIVEN rather than re-wrapped in ``Path(...)``, which
     honours the annotation instead of widening it to "anything os.PathLike".
     Both production construction sites already pass a real ``Path``
-    (``fused-memory/src/fused_memory/server/main.py::resolve_data_dir`` returns
+    (``fused-memory/src/fused_memory/config/checkout_anchor.py::resolve_data_dir`` returns
     one, and ``fused-memory/scripts/repair_recon_citation.py`` builds
     ``Path(config.reconciliation.data_dir)`` before handing it to
     ``ReconciliationJournal``), so the wrap would buy nothing there — while
@@ -701,6 +726,33 @@ def run_config_dir_path(data_dir: Path, run_id: str) -> Path:
     created — would resurrect the very directory it is acting on.
     """
     return recon_config_base_dir(data_dir) / f'{CONFIG_DIR_PREFIX}{run_id}'
+
+
+def newest_transcript_write(data_dir: Path, run_id: str) -> datetime | None:
+    """Newest session-transcript write under *run_id*'s per-run config dir.
+
+    The max mtime of ``projects/**/*.jsonl`` under ``run_config_dir_path``,
+    as a UTC datetime, or ``None`` when there is none. Derives the path
+    without constructing a ``TaskConfigDir`` (which would mkdir), and never
+    raises: an ``OSError`` mid-walk, such as a transcript archived away
+    between the glob and its stat, is logged at DEBUG and skipped.
+
+    Blocking filesystem I/O: coroutine callers run it under
+    ``asyncio.to_thread``.
+    """
+    newest: float | None = None
+    try:
+        for path in run_config_dir_path(data_dir, run_id).glob('projects/**/*.jsonl'):
+            try:
+                mtime = path.stat().st_mtime
+            except OSError as exc:
+                logger.debug('transcript stat skipped for %s: %s', path, exc)
+                continue
+            newest = mtime if newest is None else max(newest, mtime)
+    except OSError as exc:
+        logger.debug('transcript walk failed for run %s: %s', run_id, exc)
+        return None
+    return None if newest is None else datetime.fromtimestamp(newest, UTC)
 
 
 def recon_transcript_archive_key(run_id: str) -> str:
@@ -833,6 +885,7 @@ async def run_stage_via_cli(
     output_schema: dict | None = None,
     session_id: str | None = None,
     config_dir: TaskConfigDir | None = None,
+    ledger: InvocationLedger | None = None,
 ) -> StageResult:
     """Invoke a reconciliation stage via Claude CLI with MCP tools.
 
@@ -851,6 +904,8 @@ async def run_stage_via_cli(
     extras so the CLI can actually write the transcript inside it. Setting
     ``config_dir`` without that grant is the 2026-07-18 defect — the CLI is told
     where to write and then denied the write, silently.
+
+    ``ledger`` is where the stage's invocations-ledger row lands; None writes none.
     """
     effective_model = model or config.agent_llm_model
     # Task 1989 (sweep verdict): kept at explore_codebase_root, NOT switched to
@@ -950,14 +1005,20 @@ async def run_stage_via_cli(
             max_budget_usd=5.0,
             disallowed_tools=disallowed_tools,
             mcp_config=mcp_config,
+            # Only the servers BaseStage._build_mcp_config names, never the checkout's .mcp.json.
+            strict_mcp_config=True,
+            setting_sources=list(RECONCILIATION_CLI_SETTING_SOURCES),
+            env_overrides=dict(RECONCILIATION_CLI_ENV_OVERRIDES),
+            work_class=RECONCILIATION_WORK_CLASS,
             output_schema=output_schema,  # PRD γ: pass None straight through when caller opts out
             permission_mode='bypassPermissions',
             timeout_seconds=float(config.stage_timeout_seconds),
             startup_grace_secs=config.stage_startup_grace_secs,
-            cap_wait_sanity_secs=_RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
+            cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
             sandbox_wrap=sandbox_wrap,
             session_id=session_id,
             config_dir=config_dir,
+            **ledger_invoke_kwargs(ledger),
         )
     except AllAccountsCappedException:
         logger.warning(
@@ -982,7 +1043,9 @@ async def run_stage_via_cli(
     return StageResult(
         report=report,
         llm_calls=agent_result.turns,
-        tokens_used=0,  # CLI doesn't expose token counts
+        tokens_used=input_output_tokens(agent_result),
+        cache_read_tokens=agent_result.cache_read_tokens or 0,
+        cache_create_tokens=agent_result.cache_create_tokens or 0,
         cost_usd=agent_result.cost_usd,
         duration_ms=duration_ms,
         model=effective_model,

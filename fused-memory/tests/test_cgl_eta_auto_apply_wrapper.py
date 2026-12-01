@@ -2,9 +2,8 @@
 that is wired as the CGL-eta bulk-apply task's before_done predicate action.
 
 Its Python siblings already have coverage (test_cgl_eta_auto_apply_impl.py,
-test_cgl_eta_scheduler_gate.py, test_cgl_eta_finalize_gate.py); the wrapper
-itself had none, so the shell logic that decides WHICH interpreter runs them
-was unpinned. Task 4591 amendment (review suggestion 1): the same task added
+test_cgl_eta_scheduler_gate.py); the wrapper itself had none, so the shell
+logic that decides WHICH interpreter runs them was unpinned. Task 4591 amendment (review suggestion 1): the same task added
 342 lines of uv-resolution coverage to the sibling
 scripts/fused-memory-flag-marker-check.sh while giving the identical
 resolve_uv_bin() block here zero -- and this is the higher-consequence copy,
@@ -50,8 +49,8 @@ WRAPPER = _FM / "scripts" / "cgl_eta_auto_apply.sh"
 # unfindable for reasons that have nothing to do with the wrapper.
 BASH = shutil.which("bash") or "/bin/bash"
 
-# The wrapper's four call sites: halt, impl, finalize, and the EXIT-trap resume.
-_EXPECTED_UV_CALLS = 4
+# The wrapper's three call sites: halt, impl, and the EXIT-trap resume.
+_EXPECTED_UV_CALLS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +94,7 @@ def _fake_uv(tmp_path):
     JSON state file. Returns (uv_path, state_path).
 
     The SPACE in the directory name is deliberate: it pins the quoting of
-    "$UV_BIN_RESOLVED" at the wrapper's four call sites. Unquoted, the path
+    "$UV_BIN_RESOLVED" at the wrapper's three call sites. Unquoted, the path
     word-splits and the wrapper tries to exec a directory prefix -- a
     regression a space-free tmp path would never catch.
     """
@@ -179,22 +178,21 @@ def test_wrapper_resolves_uv_by_absolute_path_when_path_omits_it(tmp_path):
     calls = _recorded_calls(state_path)
     assert len(calls) == _EXPECTED_UV_CALLS, (
         f"Expected {_EXPECTED_UV_CALLS} uv invocations (scheduler halt, impl, "
-        f"finalize gate, and the EXIT-trap resume); calls={calls!r} "
+        f"and the EXIT-trap resume); calls={calls!r} "
         f"stderr={result.stderr!r}"
     )
-    # Every call must carry the `run --project <FM> python <script>` shape --
+    # Every call must carry the `run --no-sync --project <FM> python <script>` shape --
     # i.e. it is the resolved absolute uv being invoked, not a shell builtin
     # or some other binary that happened to be reachable.
     for argv in calls:
-        assert argv[:2] == ["run", "--project"], f"argv={argv!r}"
-        assert argv[3] == "python", f"argv={argv!r}"
-        assert argv[4].endswith(".py"), f"argv={argv!r}"
+        assert argv[:3] == ["run", "--no-sync", "--project"], f"argv={argv!r}"
+        assert argv[4] == "python", f"argv={argv!r}"
+        assert argv[5].endswith(".py"), f"argv={argv!r}"
 
-    scripts_invoked = [Path(argv[4]).name for argv in calls]
+    scripts_invoked = [Path(argv[5]).name for argv in calls]
     assert scripts_invoked == [
         "cgl_eta_scheduler_gate.py",     # halt
         "cgl_eta_auto_apply_impl.py",    # the apply itself
-        "cgl_eta_finalize_gate.py",      # best-effort gate close
         "cgl_eta_scheduler_gate.py",     # EXIT-trap resume
     ], f"scripts_invoked={scripts_invoked!r}"
 

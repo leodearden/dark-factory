@@ -570,111 +570,6 @@ class TestBudgetExhaustionDuringFailover:
 
 
 # ---------------------------------------------------------------------------
-# TestCredentialIsolation
-# ---------------------------------------------------------------------------
-
-
-class TestCredentialIsolation:
-
-    def test_two_config_dirs_different_tokens(self, tmp_path):
-        """Two TaskConfigDirs for different task IDs have correct credentials."""
-        dir1 = TaskConfigDir('task-1', base_dir=tmp_path)
-        dir2 = TaskConfigDir('task-2', base_dir=tmp_path)
-
-        dir1.write_credentials('token-alpha')
-        dir2.write_credentials('token-beta')
-
-        creds1 = json.loads((dir1.path / '.credentials.json').read_text())
-        creds2 = json.loads((dir2.path / '.credentials.json').read_text())
-
-        assert creds1['claudeAiOauth']['accessToken'] == 'token-alpha'
-        assert creds2['claudeAiOauth']['accessToken'] == 'token-beta'
-
-        dir1.cleanup()
-        dir2.cleanup()
-
-    def test_overwrite_credentials(self, tmp_path):
-        """Write token-A then token-B -> file contains token-B."""
-        d = TaskConfigDir('overwrite-test', base_dir=tmp_path)
-        d.write_credentials('token-A')
-        d.write_credentials('token-B')
-
-        creds = json.loads((d.path / '.credentials.json').read_text())
-        assert creds['claudeAiOauth']['accessToken'] == 'token-B'
-        d.cleanup()
-
-    def test_cleanup_removes_directory(self, tmp_path):
-        """Cleanup removes the config directory."""
-        d = TaskConfigDir('cleanup-test', base_dir=tmp_path)
-        d.write_credentials('token')
-        assert d.path.exists()
-        d.cleanup()
-        assert not d.path.exists()
-
-
-# ---------------------------------------------------------------------------
-# TestConfigDirLifecycle
-# ---------------------------------------------------------------------------
-
-
-class TestConfigDirLifecycle:
-
-    def test_directory_exists_on_creation(self, tmp_path):
-        """TaskConfigDir creates the directory on init."""
-        d = TaskConfigDir('lifecycle-test', base_dir=tmp_path)
-        assert d.path.exists()
-        assert d.path.is_dir()
-        d.cleanup()
-
-    def test_credentials_json_structure(self, tmp_path):
-        """Credentials file has correct JSON structure."""
-        d = TaskConfigDir('json-test', base_dir=tmp_path)
-        d.write_credentials('my-token-123')
-
-        creds_path = d.path / '.credentials.json'
-        assert creds_path.exists()
-
-        data = json.loads(creds_path.read_text())
-        assert data == {'claudeAiOauth': {'accessToken': 'my-token-123'}}
-        d.cleanup()
-
-    def test_credentials_file_permissions(self, tmp_path):
-        """Credentials file has 0o600 permissions."""
-        d = TaskConfigDir('perm-test', base_dir=tmp_path)
-        d.write_credentials('token')
-
-        creds_path = d.path / '.credentials.json'
-        mode = creds_path.stat().st_mode & 0o777
-        assert mode == 0o600, f'Expected 0o600, got {oct(mode)}'
-        d.cleanup()
-
-    def test_cleanup_removes_everything(self, tmp_path):
-        """Cleanup removes the directory and all contents."""
-        d = TaskConfigDir('full-cleanup', base_dir=tmp_path)
-        d.write_credentials('token')
-        path = d.path
-        d.cleanup()
-        assert not path.exists()
-
-    def test_symlinks_created_for_settings(self, tmp_path):
-        """Symlinks created for settings.json if source exists."""
-        # Create a mock ~/.claude/settings.json
-        fake_home_claude = tmp_path / 'home_claude'
-        fake_home_claude.mkdir()
-        settings = fake_home_claude / 'settings.json'
-        settings.write_text('{}')
-
-        with patch('shared.config_dir._HOME_CLAUDE', fake_home_claude):
-            d = TaskConfigDir('symlink-test', base_dir=tmp_path)
-
-        link = d.path / 'settings.json'
-        assert link.exists()
-        assert link.is_symlink()
-        assert link.resolve() == settings.resolve()
-        d.cleanup()
-
-
-# ---------------------------------------------------------------------------
 # TestMixedBackends
 # ---------------------------------------------------------------------------
 
@@ -1039,7 +934,7 @@ class TestCapHitHasOneWriter:
 class TestEdgeCases:
 
     async def test_no_config_dir_no_crash(self):
-        """invoke_with_cap_retry with no config_dir -> write_credentials never called."""
+        """invoke_with_cap_retry with no config_dir -> no crash."""
         gate = make_gate(['A'])
 
         ok = make_result(success=True, output='ok')
@@ -1175,28 +1070,28 @@ class TestEdgeCases:
 @pytest.mark.asyncio
 class TestConfigDirIntegrationWithFailover:
 
-    async def test_credentials_written_on_each_attempt(self, tmp_path):
-        """TaskConfigDir.write_credentials called with each account's token."""
+    async def test_each_attempt_dispatches_its_own_token_with_no_credentials_file(
+        self, tmp_path,
+    ):
+        """Each rotation hands the CLI its account token as the per-call token;
+        no ``.credentials.json`` is in the config dir when the CLI would start."""
         gate = make_gate(['A', 'B'])
         config_dir = TaskConfigDir('failover-cred-test', base_dir=tmp_path)
 
-        capped = make_cap_result(stderr=_cap_stderr('A'))
-        ok = make_result(success=True, output='ok')
+        results = iter([
+            make_cap_result(stderr=_cap_stderr('A')),
+            make_result(success=True, output='ok'),
+        ])
+        seen_at_dispatch = []
 
-        tokens_written = []
-        original_write = config_dir.write_credentials
-
-        def tracking_write(token):
-            tokens_written.append(token)
-            original_write(token)
-
-        # Monkeypatch write_credentials to observe which token the retry loop
-        # persists; pyright flags the method-assign because it breaks LSP.
-        config_dir.write_credentials = tracking_write  # type: ignore[method-assign]
+        async def record_dispatch(**kwargs):
+            credentials_file = kwargs['config_dir'] / '.credentials.json'
+            seen_at_dispatch.append((kwargs['oauth_token'], credentials_file.exists()))
+            return next(results)
 
         with (
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[capped, ok]),
+                  side_effect=record_dispatch),
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
         ):
             await invoke_with_cap_retry(
@@ -1205,14 +1100,58 @@ class TestConfigDirIntegrationWithFailover:
                 prompt='work', system_prompt='sys', cwd=Path('/tmp'),
             )
 
-        # Both tokens written (A then B)
-        assert tokens_written == ['fake-token-A', 'fake-token-B']
-
-        # Final credential file has B's token
-        creds = json.loads((config_dir.path / '.credentials.json').read_text())
-        assert creds['claudeAiOauth']['accessToken'] == 'fake-token-B'
+        assert seen_at_dispatch == [('fake-token-A', False), ('fake-token-B', False)]
 
         config_dir.cleanup()
+
+    async def test_a_config_dir_removed_between_attempts_is_back_before_the_next(
+        self, tmp_path,
+    ):
+        gate = make_gate(['A', 'B'])
+        config_dir = TaskConfigDir('reaped-mid-run', base_dir=tmp_path)
+
+        results = iter([
+            make_cap_result(stderr=_cap_stderr('A')),
+            make_result(success=True, output='ok'),
+        ])
+        dir_present_at_dispatch = []
+
+        async def reap_after_dispatch(**kwargs):
+            dir_present_at_dispatch.append(kwargs['config_dir'].is_dir())
+            config_dir.cleanup()
+            return next(results)
+
+        with (
+            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
+                  side_effect=reap_after_dispatch),
+            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
+        ):
+            await invoke_with_cap_retry(
+                gate, 'test-reaped-config-dir',
+                config_dir=config_dir,
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            )
+
+        assert dir_present_at_dispatch == [True, True]
+
+    async def test_a_removed_config_dir_is_back_before_an_ungated_dispatch(self, tmp_path):
+        config_dir = TaskConfigDir('reaped-ungated', base_dir=tmp_path)
+        config_dir.cleanup()
+        dir_present_at_dispatch = []
+
+        async def record_dispatch(**kwargs):
+            dir_present_at_dispatch.append(kwargs['config_dir'].is_dir())
+            return make_result(success=True, output='ok')
+
+        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
+                   side_effect=record_dispatch):
+            await invoke_with_cap_retry(
+                None, 'test-reaped-ungated',
+                config_dir=config_dir,
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            )
+
+        assert dir_present_at_dispatch == [True]
 
     async def test_config_dir_path_passed_to_invoke(self, tmp_path):
         """config_dir.path passed to invoke_claude_agent."""

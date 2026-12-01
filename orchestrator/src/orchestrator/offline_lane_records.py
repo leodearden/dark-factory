@@ -54,6 +54,7 @@ class Leg(StrEnum):
 class EndedBy(StrEnum):
     EXIT = 'exit'
     SIGNAL = 'signal'
+    TIMEOUT = 'timeout'
 
 
 class ProbeKind(StrEnum):

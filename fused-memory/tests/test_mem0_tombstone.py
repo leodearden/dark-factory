@@ -38,6 +38,7 @@ from fused_memory.reconciliation.mem0_tombstone import (
     is_protected_mirror_record,
     record_mem0_deletion_tombstone,
     record_mem0_deletion_tombstones,
+    victim_from_record,
 )
 
 _LOGGER = 'fused_memory.reconciliation.mem0_tombstone'
@@ -737,6 +738,180 @@ class TestTheReversePointer:
         )
 
 
+class TestTheDeletingAgent:
+    """`deleting_agent_id` — WHO issued the delete (task 4861).
+
+    `deleter` is a closed vocabulary of delete-PATH tags (enumerated by
+    `recon_self_model.MEM0_TOMBSTONE_DELETERS`), so an agent-issued delete
+    records its issuing agent in a separate top-level field rather than in
+    `deleter`. Like `absorbed_by`, it is not part of the victim identity
+    projection: it describes the deletion, not the victim.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_issuing_agent_is_recorded_beside_every_existing_field(self):
+        memory_service, ledger = _svc_with_ledger()
+
+        await record_mem0_deletion_tombstone(
+            memory_service,
+            'dark_factory',
+            'mem-victim-uuid',
+            victim_metadata=_VICTIM_METADATA,
+            victim_created_at='2026-07-28T00:00:00+00:00',
+            deleter='consolidate_memories',
+            deleting_run_id='run-deleter',
+            deleting_agent_id='recon-stage-memory_consolidator',
+            absorbed_by='canonical-uuid',
+            now=_NOW,
+        )
+
+        payload = json.loads(ledger.upsert.await_args.args[0].payload_json)
+        assert payload['deleting_agent_id'] == 'recon-stage-memory_consolidator'
+        assert payload['deleter'] == 'consolidate_memories'
+        assert payload['deleting_run_id'] == 'run-deleter'
+        assert payload['absorbed_by'] == 'canonical-uuid'
+        assert payload['created_at'] == '2026-07-28T00:00:00+00:00'
+        assert {key: payload[key] for key in ('kind', 'record_type', 'source', 'recon_pool', 'run_id')} == {
+            'kind': 'cycle_summary',
+            'record_type': 'ledger_stamp',
+            'source': 'cycle_summary_mirror',
+            'recon_pool': 'stage1_cycle_summary',
+            'run_id': 'run-victim',
+        }
+
+    @pytest.mark.asyncio
+    async def test_absent_is_written_as_an_explicit_none(self):
+        """PRESENT-with-None, the same posture `absorbed_by` takes: only
+        presence distinguishes "no agent recorded" (a Python sweep) from a
+        tombstone written before the field existed."""
+        memory_service, ledger = _svc_with_ledger()
+
+        await record_mem0_deletion_tombstone(
+            memory_service,
+            'dark_factory',
+            'mem-victim-uuid',
+            victim_metadata=_VICTIM_METADATA,
+            victim_created_at='2026-07-28T00:00:00+00:00',
+            deleter='stage1_cycle_summary_trim',
+            deleting_run_id='run-deleter',
+            now=_NOW,
+        )
+
+        payload = json.loads(ledger.upsert.await_args.args[0].payload_json)
+        assert 'deleting_agent_id' in payload
+        assert payload['deleting_agent_id'] is None
+
+    @pytest.mark.asyncio
+    async def test_the_batch_form_stamps_every_victim_with_the_same_agent(self):
+        memory_service, ledger = _svc_with_ledger()
+        victims = [
+            {
+                'id': f'victim-{i}',
+                'metadata': _VICTIM_METADATA,
+                'created_at': '2026-07-28T00:00:00+00:00',
+            }
+            for i in range(3)
+        ]
+
+        written = await record_mem0_deletion_tombstones(
+            memory_service,
+            'dark_factory',
+            victims,
+            deleter='mcp_delete_memory',
+            deleting_run_id='run-deleter',
+            deleting_agent_id='claude-interactive',
+            now=_NOW,
+        )
+
+        assert written == 3
+        payloads = [json.loads(r.payload_json) for r in ledger.upsert_many.await_args.args[0]]
+        assert [p['deleting_agent_id'] for p in payloads] == ['claude-interactive'] * 3
+
+
+class TestVictimFromRecord:
+    """`victim_from_record` maps a `get_memory_by_id` result onto the
+    writers' victim mapping (task 4861).
+
+    `get_memory_by_id` returns the RAW Qdrant payload as `metadata` and does
+    not lift `created_at` to the top level, so the helper reads it from
+    inside the payload.
+    """
+
+    _PAYLOAD = {**_VICTIM_METADATA, 'created_at': '2026-07-28T00:00:00+00:00'}
+
+    def test_created_at_is_read_from_inside_the_payload(self):
+        record = {'id': 'mem-victim-uuid', 'content': 'text', 'metadata': self._PAYLOAD}
+
+        assert victim_from_record('mem-victim-uuid', record) == {
+            'id': 'mem-victim-uuid',
+            'metadata': self._PAYLOAD,
+            'created_at': '2026-07-28T00:00:00+00:00',
+        }
+
+    def test_a_top_level_created_at_does_not_displace_the_payloads(self):
+        record = {
+            'id': 'mem-victim-uuid',
+            'content': 'text',
+            'metadata': self._PAYLOAD,
+            'created_at': '1999-01-01T00:00:00+00:00',
+        }
+
+        assert victim_from_record('mem-victim-uuid', record)['created_at'] == (
+            '2026-07-28T00:00:00+00:00'
+        )
+
+    def test_no_record_yields_an_id_only_victim(self):
+        assert victim_from_record('mem-victim-uuid', None) == {
+            'id': 'mem-victim-uuid',
+            'metadata': None,
+            'created_at': None,
+        }
+
+    @pytest.mark.parametrize(
+        'record',
+        [
+            'not a record',
+            ['metadata'],
+            {'id': 'mem-victim-uuid', 'metadata': 'not a payload'},
+            {'id': 'mem-victim-uuid', 'metadata': ['kind', 'cycle_summary']},
+        ],
+    )
+    def test_a_malformed_record_or_payload_yields_no_metadata(self, record):
+        victim = victim_from_record('mem-victim-uuid', record)
+
+        assert victim == {'id': 'mem-victim-uuid', 'metadata': None, 'created_at': None}
+
+    @pytest.mark.parametrize('created_at', [1722124800, None, ['2026-07-28'], {'at': 'x'}])
+    def test_a_non_string_created_at_yields_none(self, created_at):
+        payload = {**_VICTIM_METADATA, 'created_at': created_at}
+
+        victim = victim_from_record('mem-victim-uuid', {'metadata': payload})
+
+        assert victim['metadata'] == payload
+        assert victim['created_at'] is None
+
+    @pytest.mark.asyncio
+    async def test_the_batch_writer_accepts_it_end_to_end(self):
+        memory_service, ledger = _svc_with_ledger()
+        record = {'id': 'mem-victim-uuid', 'content': 'text', 'metadata': self._PAYLOAD}
+
+        written = await record_mem0_deletion_tombstones(
+            memory_service,
+            'dark_factory',
+            [victim_from_record('mem-victim-uuid', record)],
+            deleter='mcp_delete_memory',
+            deleting_run_id='run-deleter',
+            now=_NOW,
+        )
+
+        assert written == 1
+        row = ledger.upsert_many.await_args.args[0][0]
+        payload = json.loads(row.payload_json)
+        assert row.task_id == 'mem-victim-uuid'
+        assert payload['created_at'] == '2026-07-28T00:00:00+00:00'
+        assert payload['kind'] == 'cycle_summary'
+
+
 class TestSweepDeletionGuardReadsRealTombstones:
     """The sweep-deletion guard against the REAL tombstone substrate (task 5271).
 
@@ -776,19 +951,16 @@ class TestSweepDeletionGuardReadsRealTombstones:
 
     @pytest.mark.asyncio
     async def test_trim_tombstone_clears_and_unregistered_deleter_keeps(
-        self, tmp_path, mock_config,
+        self, tmp_path, mock_config, build_memory_service,
     ):
         from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
         from fused_memory.reconciliation.sweep_deletion_guard import (
             filter_benign_sweep_deletion_flags,
         )
-        from fused_memory.services.memory_service import MemoryService
-
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         try:
-            service = MemoryService(mock_config)
-            service.set_recon_ledger(store)
+            service = build_memory_service(mock_config, recon_ledger=store)
             for memory_id, deleter in (
                 (self._TRIMMED, 'stage1_cycle_summary_trim'),
                 (self._HAND_SWEPT, 'unregistered_manual_sweep'),
@@ -833,6 +1005,46 @@ class TestSweepDeletionGuardReadsRealTombstones:
             'classification': 'undocumented_deleter',
         }]
 
+    @pytest.mark.defect('followup:4861:c877d93508a48788')
+    @pytest.mark.asyncio
+    async def test_agent_mcp_delete_of_a_mirror_keeps_the_flag_through_the_real_ledger(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.reconciliation.sweep_deletion_guard import (
+            filter_benign_sweep_deletion_flags,
+        )
+        from fused_memory.server import delete_tombstone
+        store = ReconLedgerStore(tmp_path / 'reconciliation.db')
+        await store.initialize()
+        try:
+            service = build_memory_service(mock_config, recon_ledger=store)
+            written = await record_mem0_deletion_tombstones(
+                service,
+                self._PROJECT,
+                [{'id': self._HAND_SWEPT, 'metadata': _VICTIM_METADATA, 'created_at': None}],
+                deleter=delete_tombstone.MCP_DELETE_MEMORY_DELETER,
+                deleting_run_id='run-agent',
+                deleting_agent_id='claude-interactive',
+            )
+            assert written == 1
+
+            flag = self._flag(self._HAND_SWEPT)
+            kept = await filter_benign_sweep_deletion_flags(
+                service,
+                self._PROJECT,
+                [flag],
+                events=[self._deleted(self._HAND_SWEPT)],
+            )
+        finally:
+            await store.close()
+
+        assert kept == [flag], (
+            "an agent's MCP delete of a cycle_summary mirror must keep the flag"
+        )
+        swept = flag['sweep_deletion_provenance']['swept']
+        assert [s['classification'] for s in swept] == ['agent_deleted_protected_record']
+
 
 class TestFindMem0DeletionTombstones:
     """Tombstones reachable from a uuid PREFIX, over the real ledger (task 5323).
@@ -850,16 +1062,13 @@ class TestFindMem0DeletionTombstones:
 
     @pytest.mark.asyncio
     async def test_each_match_is_the_exact_id_decode_plus_its_memory_id(
-        self, tmp_path, mock_config, monkeypatch,
+        self, tmp_path, mock_config, build_memory_service, monkeypatch,
     ):
         from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
-        from fused_memory.services.memory_service import MemoryService
-
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         try:
-            service = MemoryService(mock_config)
-            service.set_recon_ledger(store)
+            service = build_memory_service(mock_config, recon_ledger=store)
             written = await record_mem0_deletion_tombstones(
                 service,
                 self._PROJECT,
@@ -889,22 +1098,17 @@ class TestFindMem0DeletionTombstones:
         exact_reads.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_no_ledger_wired_is_unchecked(self, mock_config):
-        from fused_memory.services.memory_service import MemoryService
-
-        service = MemoryService(mock_config)
+    async def test_no_ledger_wired_is_unchecked(self, mock_config, build_memory_service):
+        service = build_memory_service(mock_config)
 
         assert await service.find_mem0_deletion_tombstones(self._PROJECT, 'bff81530') is None
 
     @pytest.mark.asyncio
-    async def test_a_raising_listing_is_unchecked_and_warns_once(self, mock_config, caplog):
+    async def test_a_raising_listing_is_unchecked_and_warns_once(self, mock_config, build_memory_service, caplog):
         """INV-11: an unreadable tombstone store is never reported as holding none."""
-        from fused_memory.services.memory_service import MemoryService
-
-        service = MemoryService(mock_config)
         ledger = AsyncMock()
         ledger.mem0_tombstones_with_prefix = AsyncMock(side_effect=RuntimeError('sqlite locked'))
-        service.set_recon_ledger(ledger)
+        service = build_memory_service(mock_config, recon_ledger=ledger)
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
             found = await service.find_mem0_deletion_tombstones(self._PROJECT, 'bff81530')

@@ -2375,6 +2375,7 @@ class TestExtractTestIdsFromJunit:
         assert ids == (
             ['tests.test_sample::test_error', 'tests.test_sample::test_fail'],
             ['tests.test_sample::test_skip'],
+            4,
         ), ids
         assert ids is not None
         assert verify._extract_failing_test_ids_from_junit(tmp_path / 'junit.xml') == ids.failing
@@ -2387,7 +2388,7 @@ class TestExtractTestIdsFromJunit:
             self._suite('<testcase classname="tests.test_sample" name="test_pass" />'),
         )
 
-        assert ids == ([], [])
+        assert ids == ([], [], 1)
 
     def test_xfail_ran_so_it_is_not_skipped(self, tmp_path: Path):
         """pytest writes an xfail as ``<skipped type="pytest.xfail">``
@@ -2405,7 +2406,7 @@ class TestExtractTestIdsFromJunit:
             ),
         )
 
-        assert ids == ([], ['t::test_skip']), ids
+        assert ids == ([], ['t::test_skip'], 2), ids
 
     def test_strict_xpass_ran_so_it_is_not_skipped(self, tmp_path: Path):
         """A strict XPASS is written as an UNTYPED ``<skipped>`` with a fixed
@@ -2421,7 +2422,7 @@ class TestExtractTestIdsFromJunit:
             ),
         )
 
-        assert ids == ([], ['t::test_module']), ids
+        assert ids == ([], ['t::test_module'], 2), ids
 
     def test_a_testcase_with_a_failure_is_failing_whatever_else_it_records(
         self, tmp_path: Path,
@@ -2437,7 +2438,7 @@ class TestExtractTestIdsFromJunit:
             ),
         )
 
-        assert ids == (['t::test_both'], []), ids
+        assert ids == (['t::test_both'], [], 1), ids
 
     def test_bare_testsuite_root_is_handled(self, tmp_path: Path):
         """A writer that omits the ``<testsuites>`` wrapper must not yield an
@@ -2451,7 +2452,7 @@ class TestExtractTestIdsFromJunit:
             '</testcase></testsuite>\n',
         )
 
-        assert ids == ([], ['tests.test_sample::test_skip'])
+        assert ids == ([], ['tests.test_sample::test_skip'], 1)
 
     def test_both_vectors_share_the_classname_file_name_id_fallback(self, tmp_path: Path):
         """The vectors are set-differenced against each other downstream, so
@@ -2465,7 +2466,7 @@ class TestExtractTestIdsFromJunit:
             ),
         )
 
-        assert ids == (['test_bare'], ['tests/test_x.py::test_by_file']), ids
+        assert ids == (['test_bare'], ['tests/test_x.py::test_by_file'], 2), ids
 
     def test_duplicate_ids_across_testsuites_are_deduplicated(self, tmp_path: Path):
         ids = self._parse(
@@ -2479,7 +2480,7 @@ class TestExtractTestIdsFromJunit:
             '</testsuites>\n',
         )
 
-        assert ids == ([], ['tests.test_sample::test_skip'])
+        assert ids == ([], ['tests.test_sample::test_skip'], 2)
 
     def test_nonexistent_path_returns_none(self, tmp_path: Path):
         """No junit collected — the B3 degrade signal, and NOT ``([], [])``,
@@ -2715,7 +2716,9 @@ class TestVerifyResultSkippedTestIds:
         failing_sentinel = ['sentinel::failing']
         skipped_sentinel = ['sentinel::skipped']
         parser = MagicMock(
-            return_value=verify._JunitTestIds(failing=failing_sentinel, skipped=skipped_sentinel),
+            return_value=verify._JunitTestIds(
+                failing=failing_sentinel, skipped=skipped_sentinel, testcases=2,
+            ),
         )
 
         with (
@@ -2755,7 +2758,7 @@ class TestVerifyResultSkippedTestIds:
         )
         parser = MagicMock(
             return_value=verify._JunitTestIds(
-                failing=['sentinel::failing'], skipped=['sentinel::skipped'],
+                failing=['sentinel::failing'], skipped=['sentinel::skipped'], testcases=2,
             ),
         )
 
@@ -2996,7 +2999,7 @@ class TestRunVerificationJunitxmlInjection:
         assert result.failing_test_ids is None
 
     async def test_scoped_breadth_does_not_inject_or_collect(self, tmp_path: Path):
-        """merge_verify_breadth='scoped' (the default) — merge role but no injection."""
+        """merge_verify_breadth='scoped' (the per-project opt-down) — merge role but no injection."""
         config = self._make_config(tmp_path, breadth='scoped')
         module_config = self._module_config()
         fake_run_cmd, captured = self._fake_run_cmd_writing_junit()
@@ -10712,7 +10715,10 @@ class TestRunVerificationGovernRouting:
     equivalent to be covered by.
     """
 
-    def _make_govern_config(self, tmp_path, enabled=True, create_exec=True):
+    def _make_govern_config(
+        self, tmp_path, enabled=True, create_exec=True, *,
+        breadth: Literal['scoped', 'full'] = 'full',
+    ):
         """Build an OrchestratorConfig with cpu_governance wired to a tmp executable."""
         from orchestrator.config import CpuGovernConfig
         scripts = tmp_path / 'scripts'
@@ -10721,7 +10727,7 @@ class TestRunVerificationGovernRouting:
         if create_exec:
             exec_file.write_text('#!/bin/sh\nexec "$@"\n')
             exec_file.chmod(0o755)
-        config = OrchestratorConfig()
+        config = OrchestratorConfig(merge_verify_breadth=breadth)
         config.cpu_governance = CpuGovernConfig(
             enabled=enabled,
             exec_path='scripts/cpu-governed-exec.sh',
@@ -10898,7 +10904,9 @@ class TestRunVerificationGovernRouting:
         import shlex
 
         from orchestrator.config import ModuleConfig
-        config, exec_file = self._make_govern_config(tmp_path)
+        # Under 'full', role='merge' injects --junitxml into the test leg,
+        # which would change the exact inner command this test pins.
+        config, exec_file = self._make_govern_config(tmp_path, breadth='scoped')
         module_config = ModuleConfig(
             prefix='pkg',
             test_command='pytest tests/x.py -v',
@@ -10919,7 +10927,8 @@ class TestRunVerificationGovernRouting:
             )
 
         assert len(captured_cmds) == 1
-        expected_inner = 'pytest -v tests/x.py'  # canonical: flags before targets
+        # canonical: flags before targets, the default defect mode's plugin pair among them
+        expected_inner = 'pytest -v -p _df_defect_plugin tests/x.py'
         expected = f'{shlex.quote(abs_exec)} --role merge -- /bin/bash -c {shlex.quote(expected_inner)}'
         assert captured_cmds[0] == expected, (
             f'Expected govern wrap around the canonically-rendered inner command '

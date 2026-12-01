@@ -1,0 +1,42 @@
+{
+  "task_id": "6661",
+  "reason": "net-additive amendment pass of task 6661's review: ReverifyGateDecision.docs_replaced invariants and row key, a red verdict on a docs-released base still voided (DeadBaseLedger released set, SpeculativeMergeWorker._adoption_void_link), and the INV-3 report qualified for a gate-rebased base (_dead_link_break)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/dead_base_ledger.py",
+      "baseline": 6,
+      "current": 9
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/reverify_gate_decision.py",
+      "baseline": 15,
+      "current": 19
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/reverify_gate_decision.py::ReverifyGateDecision::__post_init__",
+      "baseline": 7,
+      "current": 9
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/reverify_gate_decision.py::ReverifyGateDecision::event_data",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1483,
+      "current": 1489
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5441,
+      "current": 5454
+    }
+  ]
+}

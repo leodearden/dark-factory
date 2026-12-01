@@ -34,6 +34,7 @@ from escalation.models import (
     IndexHealthState,
     LateResolution,
     ParkStopTripFacts,
+    RetryCapTripFacts,
     ReviewDueState,
     TrainState,
     max_severity,
@@ -561,6 +562,48 @@ class TestEscalationDeliveredCheckOwnerField:
         assert restored.delivered_check_owner is None
 
 
+class TestEscalationRuledByHumanField:
+    """Escalation carries the caller's human-ruling assertion (plans/instruments-honesty-prd.md decision 9).
+
+    Same additive zero-migration contract as `delivered_check_owner`.
+    """
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-8562-0001',
+            'task_id': '8562',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'scope_violation',
+            'summary': 'test escalation for ruled_by_human',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_default_is_none_and_surfaces_in_to_dict(self):
+        esc = self._make_base_esc()
+        assert esc.ruled_by_human is None
+        assert esc.to_dict()['ruled_by_human'] is None
+
+    @pytest.mark.parametrize('flag', [True, False])
+    def test_round_trip_via_to_dict_from_dict_keeps_the_bool(self, flag):
+        esc = self._make_base_esc(ruled_by_human=flag)
+        restored = Escalation.from_dict(esc.to_dict())
+        assert restored.ruled_by_human is flag
+
+    @pytest.mark.parametrize('flag', [True, False])
+    def test_round_trip_via_to_json_from_json_keeps_the_bool(self, flag):
+        esc = self._make_base_esc(ruled_by_human=flag)
+        restored = Escalation.from_json(esc.to_json())
+        assert restored.ruled_by_human is flag
+        assert restored.to_json() == esc.to_json()
+
+    def test_legacy_json_without_the_key_deserialises_to_none(self):
+        payload = self._make_base_esc().to_dict()
+        del payload['ruled_by_human']
+        restored = Escalation.from_json(json.dumps(payload))
+        assert restored.ruled_by_human is None
+
 
 class TestReviewDueField:
     """Escalation carries the human gate's review_due payload (PRD
@@ -699,6 +742,58 @@ class TestEscalationTripFactsFields:
 
         assert restored.ewa_rate_trip is None
         assert restored.park_stop_trip is None
+
+
+_RETRY_CAP_TRIP: RetryCapTripFacts = {
+    'requeue_cause': 'warm_lane_steal_failed',
+    'cap': 3,
+    'requeue_count': 3,
+}
+
+
+class TestRetryCapTripFactsField:
+    """A retry_cap_exhausted escalation carries the cap trip's facts as fields.
+
+    INV-2: the requeue cause that tripped the cap is a structured value, so the
+    EWA storm annotation never scrapes the summary prose for it.
+    """
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-t1-0001',
+            'task_id': 't1',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'retry_cap_exhausted',
+            'summary': 'retry cap exhausted',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_defaults_to_none_and_serialises_as_none(self):
+        esc = self._make_base_esc()
+
+        assert esc.retry_cap_trip is None
+        assert esc.to_dict()['retry_cap_trip'] is None
+
+    def test_round_trips_with_field_types(self):
+        esc = self._make_base_esc(retry_cap_trip=_RETRY_CAP_TRIP)
+
+        restored = Escalation.from_json(esc.to_json())
+
+        assert restored.retry_cap_trip == _RETRY_CAP_TRIP
+        assert restored.retry_cap_trip is not None
+        assert type(restored.retry_cap_trip['cap']) is int
+        assert type(restored.retry_cap_trip['requeue_count']) is int
+        assert type(restored.retry_cap_trip['requeue_cause']) is str
+
+    def test_legacy_json_without_the_key_reads_none(self):
+        legacy = self._make_base_esc().to_dict()
+        del legacy['retry_cap_trip']
+
+        restored = Escalation.from_json(json.dumps(legacy))
+
+        assert restored.retry_cap_trip is None
 
 
 _CANCEL_PARENT = 5869

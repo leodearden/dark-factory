@@ -63,7 +63,7 @@ def test_a_relative_path_is_joined_onto_the_checkout_whatever_the_cwd(
 
 
 def test_anchoring_a_relative_path_does_not_stat_resolve_or_open(monkeypatch):
-    """Coroutines reach anchor_at_checkout through server/main.py::resolve_data_dir, so a call must not touch the filesystem (INV-8)."""
+    """Coroutines reach anchor_at_checkout through config/checkout_anchor.py::resolve_data_dir, so a call must not touch the filesystem (INV-8)."""
 
     def no_io(*_a, **_k):
         raise AssertionError('anchor_at_checkout touched the filesystem at call time')

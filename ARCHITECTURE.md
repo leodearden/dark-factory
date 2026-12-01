@@ -228,7 +228,7 @@ for the whole fleet. Entry: `fused-memory/src/fused_memory/server/main.py`
 | 8003 | fused-memory (same process) | `recon_report` MCP namespace |
 | 8100 | orchestrator (code default) | Default escalation + merge-queue MCP for projects that don't override it |
 | 8102 | orchestrator (this repo's override) | This repo's escalation + merge-queue MCP; matches `.mcp.json` so interactive sessions share the same server |
-| 8103 | fused-memory (reconciliation harness) | Reconciliation-integrity escalation queue (`recon_failure`, `recon_integrity_issue`, `recon_stale_run`, `recon_backlog_overflow`), consumed by `/recon-escalation-watcher` |
+| 8103 | fused-memory (reconciliation harness) | Reconciliation-integrity escalation queue (`recon_failure`, `recon_integrity_issue`, `recon_stale_run`, `recon_backlog_overflow`, `recon_cycle_stalled`), consumed by `/recon-escalation-watcher` |
 | 8080 | dashboard | Web UI (uvicorn, bound to `127.0.0.1`) |
 | 6379 | FalkorDB (docker) | Graph store backing Graphiti |
 | 6333–6334 | Qdrant (docker) | Vector store backing Mem0 |
@@ -366,7 +366,7 @@ fire-and-forget follow-up tasks via `submit_task` as they work.
 
 ### 3.3 Scheduler tick
 
-`Scheduler.acquire_next()` runs a **22-phase pipeline** every tick
+`Scheduler.acquire_next()` runs a **23-phase pipeline** every tick
 (`orchestrator/src/orchestrator/scheduler.py`, `_TICK_PHASE_ORDER`):
 
 ```
@@ -375,11 +375,15 @@ cooldown_gc → redispatch_stranded_blocked → external_dep_policy →
 delivered_check_gate → drain_park_eviction → park_gc → stamp_milestone →
 override_snapshot_gc → compute_priorities → reserve_now → override_diff →
 build_candidates → landed_outbox_gate → already_landed_gate → starvation →
-empty_candidate_gate → psi_gate → select_pins → select_scored
+empty_candidate_gate → psi_gate → select_pins → select_timed_gates →
+select_scored
 ```
 
 The first phase that short-circuits ends the tick early; otherwise
-`select_pins`/`select_scored` produce the next `TaskAssignment`. A task
+`select_pins`/`select_timed_gates`/`select_scored` produce the next
+`TaskAssignment`. A deterministic predicate or pure gate whose milestone has
+opened dispatches ahead of the tier-scored candidates
+(`orchestrator/src/orchestrator/timed_gates.py`). A task
 becomes dispatch-eligible only once every dependency gate is satisfied:
 
 - **Local dependencies** — must be `done`/`cancelled` (terminal); a
@@ -422,9 +426,21 @@ For a normal task, `TaskWorkflow._drive()`
 
 1. **Setup.** Pre-empt-race check → `set_task_status('in-progress', ...)` →
    `git_ops.create_worktree` (branch `task/<id>`, worktree
-   `.worktrees/<id>/`) → task artifacts (`.task/plan.json`, mirrored to a
-   durable `.task-meta/` sidecar so state survives an orchestrator restart).
-   A ghost-loop check (`_recover_if_already_merged`) sends an already-landed
+   `.worktrees/<id>/`) → task artifacts, kept outside the worktree so they
+   survive a worktree reset and an orchestrator restart. Task-lifetime state
+   (plan, iteration log, reviews, verdicts) lives in the task root
+   `.worktrees/.task-meta/task-<id>/`, and per-dispatch exits in the lane
+   root `.worktrees/.task-meta/<lane>/`. The two shapes are owned by
+   `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.task_root_for`
+   and `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.meta_root_for`,
+   and each artifact's root by the routing table
+   `orchestrator/src/orchestrator/artifacts.py::ARTIFACT_ROOTS`. The
+   worktree's `.task/plan.json` and `.task/iterations.jsonl` are absolute
+   symlinks into the task root
+   (`orchestrator/src/orchestrator/artifacts.py::LANE_SYMLINKED_ARTIFACTS`),
+   and each link dangles until its target is written: the plan link until
+   the architect creates the plan, the iterations link until the first
+   iteration is logged. A ghost-loop check (`_recover_if_already_merged`) sends an already-landed
    branch straight to `done`.
 2. **Simple-task fast path (optional).** If `metadata.complexity == 'simple'`
    and no hard-blocker token vetoes it (`migration`, `architecture`,
@@ -444,9 +460,20 @@ For a normal task, `TaskWorkflow._drive()`
    a plan.
 4. **EXECUTE.** `_execute_iterations()` runs `implementer` iteratively over
    the plan: RED test → GREEN implementation → commit → mark the step done.
-   After each iteration, a cheap, read-only `judge` agent verdicts whether
-   the diff actually represents substantive completion — deliberately
-   distrusting the plan's own step-done bookkeeping.
+   In evals only, a cheap, read-only `judge` agent verdicts after each
+   iteration whether the diff actually represents substantive completion —
+   deliberately distrusting the plan's own step-done bookkeeping — and a
+   substantive-completion verdict ends EXECUTE early. The eval runner turns
+   it on through `judge_after_each_iteration`
+   (`orchestrator/src/orchestrator/evals/runner.py::build_eval_orch_config`,
+   shadow cells included); production leaves it off, so no production task
+   is judged. Before EXECUTE, and
+   again before the implementer resumes after each escalation resolution,
+   the workflow checks that the lane `.task/plan.json` reads the task's plan
+   (`orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.lane_plan_fault`).
+   It relinks once, and blocks the task as `infra_issue` if the link still
+   does not. The relink WARNING records the size and sha256 of any regular
+   file the relink replaces, and whether its bytes matched the plan.
 5. **VERIFY.** Scoped test/lint/typecheck commands are derived per-module
    and run through a `VerifyRunnerPool` (prefers a remote runner, falls back
    to local). A failure hands off to `debugger` to fix it and re-verify,
@@ -477,11 +504,17 @@ For a normal task, `TaskWorkflow._drive()`
 ### 3.6 Escalation on failure
 
 An unresolved failure at any stage moves the workflow to `ESCALATED` and
-starts a persistent per-task `TaskSteward`
-(`orchestrator/src/orchestrator/steward.py`) — a single Claude session,
-opus-backed, with a lifetime budget, that owns every escalation for that
-task. `steward` is the **only** role permitted to call `set_task_status`
-(enforced by an `AgentRole` capability assertion at import time — §4). The
+starts a per-task `TaskSteward`
+(`orchestrator/src/orchestrator/steward.py::TaskSteward`) — opus-backed, with
+a lifetime budget, and owning every escalation for that task. Under the
+default `steward_session_mode: fresh_per_l0` it handles each L0 in a fresh
+Claude session, briefed in full plus a digest of the L0s it already concluded
+and a count of the sessions that already ran on this L0 without concluding it
+(both rendered by `orchestrator/src/orchestrator/agents/steward_digest.py`);
+`resume` keeps one resumed session across L0s, the comparison arm of the
+steward shadow eval (task 5820). `steward` is the **only** role permitted to
+call `set_task_status` (enforced by an `AgentRole` capability assertion at
+import time — §4). The
 steward tries to resolve the issue itself; if it can't (budget exhaustion,
 retry/timeout/empty-output cap, a missing worktree at preflight), it
 auto-escalates to a human, starting the L1→L2 promotion path in §6.
@@ -783,13 +816,13 @@ matter most for reasoning about safety:
 | Role | Stage | Purpose | Model / effort / budget / turns |
 |---|---|---|---|
 | `architect` | PLAN | Explores the codebase, verifies premises, builds the TDD plan | opus / xhigh / $15 / 180 |
-| `implementer` | EXECUTE | RED test → GREEN implementation → commit, per plan step; sandboxed | sonnet / max / $10 / 80 (routed to opus above ~12 steps or ~3 modules) |
-| `debugger` | VERIFY failure loop | Fixes test/lint/typecheck failures with minimal changes; sandboxed | sonnet / max / $5 / 50 |
+| `implementer` | EXECUTE | RED test → GREEN implementation → commit, per plan step; sandboxed | sonnet / xhigh / $10 / 80 (routed to opus above ~12 steps or ~3 modules) |
+| `debugger` | VERIFY failure loop | Fixes test/lint/typecheck failures with minimal changes; sandboxed | sonnet / xhigh / $5 / 50 |
 | `reviewer_comprehensive` | REVIEW | Sole reviewer: test quality, reuse, architecture, performance, robustness; read-only | opus / high / $5 / 30 (config resolves `reviewer_comprehensive` → the `reviewer` config key) |
-| `judge` | Post-EXECUTE-iteration | Read-only completion verdict on the diff vs. the plan | sonnet / medium / $0.50 / 15 |
-| `merger` | Merge-conflict resolution | Conservative conflict resolution with a drop-aware protocol | opus / max / $5 / 50 |
+| `judge` | Post-EXECUTE-iteration, evals only (never in production) | Read-only completion verdict on the diff vs. the plan | sonnet / medium / $0.50 / 15 |
+| `merger` | Merge-conflict resolution | Conservative conflict resolution with a drop-aware protocol | opus / xhigh / $5 / 50 |
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |
-| `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / max / $15 / 100 |
+| `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / xhigh / $15 / 100 |
 | `simple_task` | Fast path (`complexity='simple'`) | Single-agent explore → plan → implement → commit; sandboxed | sonnet / high / $2.50 / 50 |
 | `triage` (defined in `agents/triage.py`, outside `ROLES`) | Steward pre-triage of large suggestion batches | ACCEPT/SKIP classification of review suggestions | sonnet / medium / $2 / 25 |
 | `module_tagger` (no `AgentRole`) | Pre-dispatch batch | Predicts `metadata.files` for module-lock prediction | haiku / medium / $2 / 30 |
@@ -824,10 +857,31 @@ there is no separate merge process).
 `already_merged` immediately (fast path) or enqueues via
 `coalesce_or_enqueue_merge_request`, which dedupes an in-flight branch by
 marking the new request `attached` rather than double-queuing it.
-`merge_status(request_id)` reports a live state
-(`queued`/`verifying`/`gate`/`finalizing`) or a terminal one
-(`done`/`conflict`/`blocked`/`abandoned`/`superseded`/`already_merged`/
-`unknown_branch`/`failed`). `merge_cancel` is the only way to actually
+`merge_status(request_id)` answers one of three kinds of `state`:
+
+<!-- merge-state-vocab:begin partition=LIVE_STATES
+     Mirrors shared/src/shared/merge_state.py::LIVE_STATES. Pinned by
+     scripts/tests/test_merge_state_vocabulary_consistency.py. -->
+- **live** (`queued`, `verifying`, `gate`, `finalizing`) — keep polling;
+<!-- merge-state-vocab:end -->
+<!-- merge-state-vocab:begin partition=TERMINAL_STATES
+     Mirrors shared/src/shared/merge_state.py::TERMINAL_STATES. Pinned by
+     scripts/tests/test_merge_state_vocabulary_consistency.py. -->
+- **terminal** (`done`, `conflict`, `blocked`, `abandoned`, `superseded`);
+<!-- merge-state-vocab:end -->
+<!-- merge-state-vocab:begin partition=EPISTEMIC_STATES
+     Mirrors shared/src/shared/merge_state.py::EPISTEMIC_STATES. Pinned by
+     scripts/tests/test_merge_state_vocabulary_consistency.py. -->
+- **epistemic** (`no_record`, `stale_record`, `journaled`, `unknown`) — what
+  the server knows rather than what happened, each paired with a closed
+  `reason`.
+<!-- merge-state-vocab:end -->
+
+`merge_request`'s own `status` is a separate vocabulary
+(`shared/src/shared/merge_state.py::MergeSubmitStatus`), and `merge_status`
+collapses its submit-only terminal values onto the poll terminal states
+(`escalation/src/escalation/merge_status_answer.py::map_terminal_state`).
+`merge_cancel` is the only way to actually
 cancel a request — a disconnected client does **not** implicitly cancel; the
 intent persists. The `/merge-queue` skill implements the correct
 submit→poll contract for both humans and agents; prefer it over raw
@@ -838,8 +892,10 @@ submit→poll contract for both humans and agents; prefer it over raw
 - **Layer 1 — the speculative suffix.** A reorderable graph of queued
   requests, ordered by conflict footprint. A younger request that conflicts
   with an older one is bounced (a mechanical speculative rebase is tried
-  first; a real conflict escalates to the `merger` role); a request bounced
-  `MERGE_BOUNCE_CAP` (3) times is blocked with `needs_rebase`.
+  first, and a clean rebase simply stays queued); a request whose rebase hits
+  a real conflict, or that is bounced more than `MERGE_BOUNCE_CAP` times,
+  resolves `blocked` with a needs-rebase `reason` (block category
+  `merge_needs_rebase`).
 - **Layer 2 — the frozen verify frontier.** The prefix of
   `{verifying} ∪ {landed}` requests is immutable; the actively-verifying
   request's tests run against that frozen prefix's tip, not a
@@ -862,8 +918,11 @@ branch (preferring a snapshot-tip comparison to avoid false negatives),
 performs the merge, and applies a drop-guard. `_run_post_merge_verify` then
 re-runs the verify suite against the new `main` tip through the same
 `VerifyRunnerPool`, bounded by retry budgets for timeouts, disk-full, and
-narrowed-scope retries. `merge_verify_breadth` defaults to `scoped` (touched
-modules only) rather than `full` (whole repo) — see §9 for the caveat.
+narrowed-scope retries. `merge_verify_breadth` defaults to `full` (every
+registered module's full suite at merge); `scoped` (touched modules only) is
+the per-project opt-down, and task verify stays scoped by policy. The paired
+policy is stated in the `merge_verify_breadth` comment of
+`orchestrator/src/orchestrator/defaults.yaml`; see §9 for the cost caveat.
 
 If post-merge verify goes red, the worker classifies whether `main` is
 *genuinely* broken (vs. a transient host issue) via a deferred,
@@ -936,9 +995,16 @@ flowchart LR
     L2 --> HUMAN["Human via resolve_issue<br/>(resume/restart/park/abandon/close_only)"]
 ```
 
-- **L0.** A per-task `TaskSteward` — a single, persistent Claude session
-  across every escalation that task ever raises, with a lifetime budget (§4)
-  — the first responder for any workflow failure. An info L0 is consumed by
+- **L0.** A per-task `TaskSteward`
+  (`orchestrator/src/orchestrator/steward.py::TaskSteward`), with a lifetime
+  budget (§4), is the first responder for any workflow failure. Under the
+  default `steward_session_mode: fresh_per_l0` it handles each L0 in a fresh
+  Claude session with a full briefing plus a digest of the L0s it already
+  concluded and a count of the sessions that already ran on this L0 without
+  concluding it (both rendered by
+  `orchestrator/src/orchestrator/agents/steward_digest.py`);
+  `resume` keeps one resumed session across L0s, the comparison arm of the
+  steward shadow eval (task 5820). An info L0 is consumed by
   the chain in §3.6, not by the steward ladder.
 - **L0 → L1.** Two routes for a blocking record, and a third for info.
   Automatically,
@@ -1111,7 +1177,7 @@ design is in [RECONCILIATION_PLAN.md](RECONCILIATION_PLAN.md).
 | Escalations | `data/escalations/` + `get_pending_escalations`/`get_escalation` | Open L0/L1/L2 escalations, categories, resolution history |
 | Reconciliation findings | `data/reconciliation/`, consumed via `/recon-escalation-watcher` | Integrity findings from the `:8103` queue |
 | Dashboard | `dashboard/src/dashboard/data/*.py` (read-only pool over the same SQLite DBs) | Web UI: active tasks, merge queue, halt state, escalation analytics, task runtime, scheduler state, costs, burndown, recon status |
-| Verify artefacts | `data/verify-logs/<task_id>/` | Per-leg logs + summary JSON for RED verifies; the verify plan (scope decision) and — only under `merge_verify_breadth: full`, not the shipped default — gzipped merge-lane junit reports, both for green AND red, so cost/scope questions get an unconditioned sample. Callers passing no `archive_root` write nothing. Age + size pruned — see OPERATIONS.md §"Reading the verify artefact archive" for the join and counting caveats |
+| Verify artefacts | `data/verify-logs/<task_id>/` | Per-leg logs + summary JSON for RED verifies; the verify plan (scope decision) and — only under `merge_verify_breadth: full` (the shipped default; a project that opts down to `scoped` archives none) — gzipped merge-lane junit reports, both for green AND red, so cost/scope questions get an unconditioned sample. Callers passing no `archive_root` write nothing. Age + size pruned — see OPERATIONS.md §"Reading the verify artefact archive" for the join and counting caveats |
 | journalctl | systemd units (`StandardOutput=journal`) | Raw process logs — the event store is the durable structured record; journalctl is for live tailing and crash forensics |
 
 When debugging, prefer the event store and `get_merge_queue`/
@@ -1160,11 +1226,14 @@ a defense is active when it isn't:
   the same scrub so the target always resolves its own `.venv`. See
   `### Locating installed code` in `CLAUDE.md` for the one-line
   provenance check.
-- **Verify commands default to repo-wide scope in places**, not always
-  scoped strictly to the modules a task touched — `merge_verify_breadth`
-  defaults to `scoped`, but individual verify command derivation can still
-  fall back wider than the minimal touched set: slower than necessary, and
-  a source of unrelated flakiness bleeding into a task's verify result.
+- **Merge verify runs the whole registered suite by default.**
+  `merge_verify_breadth` defaults to `full`, so merge-gate cost scales with
+  the repo, not the diff; a project with a long gate can opt down to
+  `scoped` (see the `merge_verify_breadth` comment in
+  `orchestrator/src/orchestrator/defaults.yaml`). Separately, task-role
+  verify derivation can still fall back wider than the minimal touched set:
+  slower than necessary, and a source of unrelated flakiness bleeding into a
+  task's verify result.
 - **Warm lanes (pre-created, reused worktrees) are off by default.**
   `warm_lane_pool` and the persistent merge/offline-deep worktree options
   all default to `False` in this project's config — every dispatch pays the

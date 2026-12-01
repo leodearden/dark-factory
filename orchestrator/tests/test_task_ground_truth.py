@@ -23,6 +23,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import os
@@ -44,8 +45,10 @@ from shared.deploy_state import DeployPhase
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, compose_claimant_run_id
 
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.merge_lane import InFlightMergeRegistry
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.task_ground_truth import (
+    BranchShaSource,
     BranchState,
     BranchStateKind,
     Claimant,
@@ -109,6 +112,31 @@ class TestFrozenValueObjects:
         ref = EscalationRef(id='esc-1-1', level=1)
         with pytest.raises(dataclasses.FrozenInstanceError):
             ref.level = 2  # type: ignore[misc]
+
+
+class TestBranchStateLandingSha:
+    """``landing_sha`` is the sha only when its source names a landing commit."""
+
+    @pytest.mark.parametrize(('kind', 'source'), [
+        (BranchStateKind.ON_MAIN, BranchShaSource.JOURNAL),
+        (BranchStateKind.ON_MAIN, BranchShaSource.CITATION),
+        (BranchStateKind.GONE_WITH_MERGE_MARKER, BranchShaSource.MERGE_MARKER),
+    ])
+    def test_independent_sources_are_landing_evidence(
+        self, kind: BranchStateKind, source: BranchShaSource,
+    ) -> None:
+        assert BranchState(kind, 'abc', source).landing_sha == 'abc'
+
+    def test_branch_tip_is_not_landing_evidence(self) -> None:
+        state = BranchState(BranchStateKind.ON_MAIN, 'tip', BranchShaSource.BRANCH_TIP)
+        assert state.landing_sha is None
+
+    def test_unstated_source_is_not_landing_evidence(self) -> None:
+        assert BranchState(BranchStateKind.ON_MAIN, 'abc').landing_sha is None
+
+    def test_a_source_without_a_sha_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match='sha_source'):
+            BranchState(BranchStateKind.ON_MAIN, None, BranchShaSource.CITATION)
 
 
 class TestEscalationRefCarriesSeverityAndFilingIdentity:
@@ -486,12 +514,15 @@ def _make_ground_truth(
     worktree_resolver=None,
     now_fn=None,
     heartbeat_ttl: timedelta | None = None,
+    merge_requests: InFlightMergeRegistry | None = None,
 ) -> TaskGroundTruth:
     kwargs = {}
     if now_fn is not None:
         kwargs['now_fn'] = now_fn
     if heartbeat_ttl is not None:
         kwargs['heartbeat_ttl'] = heartbeat_ttl
+    if merge_requests is not None:
+        kwargs['merge_requests'] = merge_requests
     return TaskGroundTruth(
         git_ops or _fake_git_ops(),
         scheduler or _fake_scheduler(),
@@ -548,7 +579,9 @@ class TestDeriveTruthBranchStateJournalFirst:
 
         report = await resolver.derive_truth('42')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, 'advancedsha123')
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, 'advancedsha123', BranchShaSource.JOURNAL,
+        )
         git_ops.is_ancestor.assert_not_awaited()
         git_ops.resolve_branch_sha.assert_not_awaited()
         git_ops.find_merge_marker.assert_not_awaited()
@@ -583,7 +616,9 @@ class TestDeriveTruthBranchStateGitFallback:
 
         report = await resolver.derive_truth('7')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, citation_sha)
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, citation_sha, BranchShaSource.CITATION,
+        )
         git_ops.find_task_citation_commit.assert_awaited_once()
         # FIX-A mirror (task 2870): the citation-lineage is_ancestor calls are
         # dropped — a positive citation is accepted regardless of branch-ref
@@ -647,7 +682,9 @@ class TestDeriveTruthBranchStateGitFallback:
 
         report = await resolver.derive_truth('2729')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, citation_sha)
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, citation_sha, BranchShaSource.CITATION,
+        )
         git_ops.find_task_citation_commit.assert_awaited_once()
         # The citation-lineage is_ancestor calls are dropped — only the
         # (branch, main) ancestry check runs.
@@ -673,12 +710,27 @@ class TestDeriveTruthBranchStateGitFallback:
 
         report = await resolver.derive_truth('7')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, 'tipsha123')
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, 'tipsha123', BranchShaSource.BRANCH_TIP,
+        )
         # Citations disabled → the attribution guard is skipped entirely.
         git_ops.find_task_citation_commit.assert_not_awaited()
         # Only the (branch, main) ancestry check runs — no citation lineage check.
         git_ops.is_ancestor.assert_awaited_once_with('task/7', 'main')
         git_ops.resolve_branch_sha.assert_awaited_once_with('task/7')
+
+    async def test_citations_disabled_tip_vanishing_mid_derivation_carries_no_source(self) -> None:
+        """The branch ref deleted between the ancestry probe and the tip read
+        leaves no sha, so there is no source to record, and resolving does not raise."""
+        git_ops = _fake_git_ops(
+            is_ancestor=True, branch_sha=None, citation_sha=None,
+            commit_citation_pattern='',
+        )
+        resolver = _make_ground_truth(git_ops=git_ops)
+
+        report = await resolver.derive_truth('7')
+
+        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, None)
 
     async def test_branch_exists_not_ancestor_resolves_exists_off_main(self) -> None:
         git_ops = _fake_git_ops(is_ancestor=False, branch_sha='tipsha456')
@@ -698,7 +750,7 @@ class TestDeriveTruthBranchStateGitFallback:
         report = await resolver.derive_truth('9')
 
         assert report.branch_state == BranchState(
-            BranchStateKind.GONE_WITH_MERGE_MARKER, 'markersha789',
+            BranchStateKind.GONE_WITH_MERGE_MARKER, 'markersha789', BranchShaSource.MERGE_MARKER,
         )
         git_ops.is_ancestor.assert_awaited_once_with('task/9', 'main')
         git_ops.find_merge_marker.assert_awaited_once_with('task/9')
@@ -1856,7 +1908,9 @@ class TestRecoveryFor:
 
         report, action = await resolver.recovery_for('30')
 
-        assert report.branch_state == BranchState(BranchStateKind.ON_MAIN, 'g1advancedsha')
+        assert report.branch_state == BranchState(
+            BranchStateKind.ON_MAIN, 'g1advancedsha', BranchShaSource.JOURNAL,
+        )
         assert report.live_claimant is None
         assert action == RecoveryAction.MARK_DONE_WITH_PROVENANCE
         git_ops.find_merge_marker.assert_not_awaited()
@@ -1878,7 +1932,7 @@ class TestRecoveryFor:
         report, action = await resolver.recovery_for('31')
 
         assert report.branch_state == BranchState(
-            BranchStateKind.GONE_WITH_MERGE_MARKER, 'g2markersha',
+            BranchStateKind.GONE_WITH_MERGE_MARKER, 'g2markersha', BranchShaSource.MERGE_MARKER,
         )
         assert action == RecoveryAction.MARK_DONE_WITH_PROVENANCE
         git_ops.find_merge_marker.assert_awaited_once_with('task/31')
@@ -1934,6 +1988,73 @@ class TestRecoveryFor:
         assert report.live_claimant is not None
         assert report.live_claimant.source == ClaimantSource.DB
         assert action == RecoveryAction.LEAVE
+
+
+# ---------------------------------------------------------------------------
+# task 7277 — an in-flight merge request (e.g. one recovered from the journal
+# at startup, whose submitting process is dead) is a live claimant.
+# ---------------------------------------------------------------------------
+
+
+def _ground_truth_with_stale_db_claimant(
+    registry: InFlightMergeRegistry,
+) -> TaskGroundTruth:
+    """Task '40' in-progress, its DB claimant 60 minutes stale, unheld, branch EXISTS_OFF_MAIN."""
+    task = {
+        'status': 'in-progress',
+        'claimant_run_id': 'run-1/session-1/pid=1',
+        'heartbeat_at': '2026-07-12T11:00:00+00:00',
+        'metadata': {},
+    }
+    return _make_ground_truth(
+        git_ops=_fake_git_ops(is_ancestor=False, branch_sha='b' * 40),
+        scheduler=_fake_scheduler(is_actively_held=False, task=task),
+        escalation_queue=_fake_escalation_queue(),
+        now_fn=lambda: datetime(2026, 7, 12, 12, 0, 0, tzinfo=UTC),
+        heartbeat_ttl=timedelta(minutes=10),
+        merge_requests=registry,
+    )
+
+
+@pytest.mark.asyncio
+class TestInFlightMergeRequestIsALiveClaimant:
+    async def test_recovered_request_in_flight_leaves_the_task(self) -> None:
+        registry = InFlightMergeRegistry()
+        registry.acquire(
+            '40', '40', asyncio.get_running_loop().create_future(),
+            request_id='mr-recovered', source='recovery',
+        )
+
+        report, action = await _ground_truth_with_stale_db_claimant(registry).recovery_for('40')
+
+        assert report.live_claimant is not None
+        assert report.live_claimant.source == ClaimantSource.MERGE_REQUEST
+        assert report.live_claimant.run_id is None
+        assert action == RecoveryAction.LEAVE
+
+    async def test_ownership_ends_when_the_request_finalizes(self) -> None:
+        registry = InFlightMergeRegistry()
+        future = asyncio.get_running_loop().create_future()
+        registry.acquire('40', '40', future, request_id='mr-recovered', source='recovery')
+        future.set_result(None)
+        await asyncio.sleep(0)
+
+        report, action = await _ground_truth_with_stale_db_claimant(registry).recovery_for('40')
+
+        assert report.live_claimant is None
+        assert action == RecoveryAction.REVERT_TO_PENDING
+
+    async def test_another_tasks_request_does_not_make_this_task_live(self) -> None:
+        registry = InFlightMergeRegistry()
+        registry.acquire(
+            '41', '41', asyncio.get_running_loop().create_future(),
+            request_id='mr-other', source='recovery',
+        )
+
+        report, action = await _ground_truth_with_stale_db_claimant(registry).recovery_for('40')
+
+        assert report.live_claimant is None
+        assert action == RecoveryAction.REVERT_TO_PENDING
 
 
 # ---------------------------------------------------------------------------

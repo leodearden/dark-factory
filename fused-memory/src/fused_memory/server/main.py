@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import os
 import signal
@@ -12,7 +13,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -23,18 +24,23 @@ load_dotenv()
 
 from functools import partial  # noqa: E402
 
-from shared.mcp_markup_middleware import RepairPolicy  # noqa: E402
 from shared.systemd_listeners import take_systemd_listeners  # noqa: E402
 
 from fused_memory.config.checkout_anchor import (  # noqa: E402  # debt: task 10130
-    anchor_at_checkout,
+    resolve_data_dir,
 )
 from fused_memory.config.schema import (  # noqa: E402
     DedupOutageDetectorConfig,
     FusedMemoryConfig,
 )
+from fused_memory.embedder.endpoint_probe import (  # noqa: E402  # debt: task 10130
+    EmbedderEndpointProbe,
+)
 from fused_memory.maintenance.rebuild_summaries import (  # noqa: E402  # debt: ticket tkt_0RWT5KQG42DBD4GM4C51E2Y7NT
     RebuildResult,
+)
+from fused_memory.models.invocation_ledger import (  # noqa: E402  # debt: task 10130
+    invocations_ledger_path,
 )
 from fused_memory.reconciliation.audit_trail_rotation import (  # noqa: E402
     memory_service_archive,
@@ -42,10 +48,16 @@ from fused_memory.reconciliation.audit_trail_rotation import (  # noqa: E402
 from fused_memory.reconciliation.consolidation_gate import (  # noqa: E402
     closure_exists_probe,
 )
-from fused_memory.server.markup_guard import install_markup_guard  # noqa: E402
+from fused_memory.server.boundary_guards import (  # noqa: E402  # debt: task 10130
+    install_boundary_guards,
+)
+from fused_memory.server.markup_residue_spool import (  # noqa: E402  # debt: task 10130
+    MarkupResidueSpool,
+)
 from fused_memory.server.tools import (  # noqa: E402
     _checkpoint_overrides_db_if_exists,
     create_mcp_server,
+    per_use_prefix_resolver,
 )
 from fused_memory.server.wal_status import (  # noqa: E402
     CHECKPOINT_STATUS as _CHECKPOINT_STATUS,
@@ -55,6 +67,7 @@ from fused_memory.services.memory_service import MemoryService  # noqa: E402
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
     from shared.usage_gate import UsageGate
+    from shared.uuid_prefix_guard import PrefixResolver
 
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -65,11 +78,13 @@ if TYPE_CHECKING:
     from fused_memory.reconciliation.journal import ReconciliationJournal
     from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
     from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
+    from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer
     from fused_memory.server.topic_cluster_store import TopicClusterStore
     from fused_memory.services.consolidation_ops import MemoryUpdater
     from fused_memory.services.journal_growth_alarm import JournalGrowthAlarm
     from fused_memory.services.mem0_retry_backlog_alarm import Mem0RetryBacklogChecker
     from fused_memory.services.mem0_write_retry import Mem0RetryRunner, OnMem0Landed
+    from fused_memory.services.write_journal import WriteJournal
 
     class _Mem0WriteDurabilityService(
         Mem0RetryRunner, Mem0RetryBacklogChecker, MemoryUpdater, Protocol
@@ -79,6 +94,18 @@ if TYPE_CHECKING:
         async def recover_mem0_intents(
             self, *, on_landed: OnMem0Landed | None = None
         ) -> object: ...
+
+    class _FollowupHoldBackfiller(Protocol):
+        """What the startup follow-up hold backfill calls on the task interceptor."""
+
+        async def backfill_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> int: ...
+
+    class _FollowupRepromoter(Protocol):
+        """What the follow-up repromote sweep calls on the task interceptor."""
+
+        async def repromote_followup_holds(
+            self, project_root: str, *, known_roots: Sequence[str],
+        ) -> tuple[int, ...]: ...
 
 # Logging
 LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -511,16 +538,6 @@ class _ASGIExceptionShield:
             return
 
 
-def configure_uvicorn_logging():
-    for logger_name in ['uvicorn', 'uvicorn.error', 'uvicorn.access']:
-        uv_logger = logging.getLogger(logger_name)
-        uv_logger.handlers.clear()
-        handler = logging.StreamHandler(sys.stderr)
-        handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=DATE_FORMAT))
-        uv_logger.addHandler(handler)
-        uv_logger.propagate = False
-
-
 def _require_http_transport_for_reconciliation(config: Any) -> None:
     """Guard: raise if reconciliation is enabled but transport is not 'http'.
 
@@ -592,39 +609,38 @@ async def run_server():
     logger.info(f'  Graphiti: {config.graphiti.provider} ({config.graphiti.falkordb.uri})')
     logger.info(f'  Mem0/Qdrant: {config.mem0.qdrant_url}')
     logger.info(f'  Transport: {config.server.transport}')
+    if config.config_overlay is not None:
+        logger.info(
+            '  Config overlay active: %s (keys: %s)',
+            config.config_overlay.path, ', '.join(config.config_overlay.merged_keys),
+        )
+    embedder_probe = EmbedderEndpointProbe(config.embedder)
+    embedder_probe.start()
     systemd_listeners = take_systemd_listeners()
 
-    # Initialize memory service
-    memory_service = MemoryService(config)
-    await memory_service.initialize()
-
-    # Initialize write journal
+    from fused_memory.models.scope import (
+        configured_known_projects_map,
+        configured_primary_root,
+    )
     from fused_memory.services.journal_retention import prune_every_table_at_startup
     from fused_memory.services.write_journal import WriteJournal
     from fused_memory.services.write_ops_retention import run_periodic_write_ops_prune
 
+    # MemoryService is constructed with its collaborators, so they come first.
     write_journal = WriteJournal(resolve_data_dir(config))
     await write_journal.initialize()
-    memory_service.set_write_journal(write_journal)
 
-    # Reconcile any crash-mid-write dual-store mem0 intents (task 2710).
-    # The journal is wired only after memory_service.initialize() (which sets
-    # self.mem0 / self.durable_queue), so this must run here rather than inside
-    # initialize(). Idempotent — no pending intents ⇒ no-op — so it is safe to
-    # run on every startup; a partial dual write is thus never left SILENT.
-    await _recover_mem0_intents_at_startup(memory_service)
-
-    # Must follow mem0 intent recovery, so no still-pending intent is pruned.
-    _pruned = await prune_every_table_at_startup(write_journal, config.write_journal)
-    if any(_pruned.values()):
-        logger.info(f'write journal retention prune at startup: {_pruned}')
+    # The registry's derivation rule lives in
+    # models/scope.py::configured_known_projects_map (GraphitiBackend calls it
+    # too).  This SNAPSHOT is shared with MemoryService, ProjectPrefixRegistry,
+    # ReconciliationHarness and TicketJanitor (task 1164).
+    _known_projects_map = configured_known_projects_map(config.taskmaster)
 
     # Initialize task backend (SqliteTaskBackend).
     taskmaster = None
     task_interceptor = None
     if config.taskmaster:
         taskmaster = await _build_task_backend(config.taskmaster, config.task_metadata)
-        memory_service.taskmaster = taskmaster
         try:
             # start() opens SQLite connections lazily on first project access;
             # returns once the backend is usable.
@@ -635,10 +651,33 @@ async def run_server():
                 '  Task backend: start failed (%s), will retry on next tool call', e,
             )
 
+    recon_stores = await _open_recon_stores(config, write_journal)
+    recon_journal = recon_stores.journal if recon_stores is not None else None
+    recon_ledger = recon_stores.ledger if recon_stores is not None else None
+
+    memory_service = MemoryService(
+        config,
+        write_journal=write_journal,
+        known_projects=_known_projects_map,
+        taskmaster=taskmaster,
+        recon_journal=recon_journal,
+        recon_ledger=recon_ledger,
+    )
+    await memory_service.initialize()
+
+    # Reconcile any crash-mid-write dual-store mem0 intents (task 2710) before
+    # any writer runs; the journal is wired at construction. Idempotent — no
+    # pending intents ⇒ no-op — so it is safe to run on every startup; a
+    # partial dual write is thus never left SILENT.
+    await _recover_mem0_intents_at_startup(memory_service)
+
+    # Must follow mem0 intent recovery, so no still-pending intent is pruned.
+    _pruned = await prune_every_table_at_startup(write_journal, config.write_journal)
+    if any(_pruned.values()):
+        logger.info(f'write journal retention prune at startup: {_pruned}')
+
     # Initialize reconciliation system
     harness_loop_task = None
-    recon_journal = None
-    recon_ledger = None
     reconciliation_harness = None
     # Single curator escalator shared by both TaskInterceptor construction
     # paths — lazy per-project queue handles live inside it.
@@ -646,10 +685,6 @@ async def run_server():
     from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
     from fused_memory.middleware.scope_violation_escalator import (
         ScopeViolationEscalator,
-    )
-    from fused_memory.models.scope import (
-        configured_known_projects_map,
-        configured_primary_root,
     )
 
     curator_escalator = CuratorEscalator(
@@ -663,29 +698,6 @@ async def run_server():
     # registry (ProjectPrefixRegistry.default(), task 2208) — the guard
     # always runs, just against a smaller registry.
     _primary_root = configured_primary_root(config.taskmaster)
-    # The registry's derivation rule lives in
-    # models/scope.py::configured_known_projects_map (GraphitiBackend calls it
-    # too).  This SNAPSHOT is shared with ProjectPrefixRegistry, MemoryService,
-    # ReconciliationHarness and TicketJanitor (task 1164).
-    _known_projects_map = configured_known_projects_map(config.taskmaster)
-    # Task 3088: the same snapshot, injected into MemoryService so update_memory's
-    # storm escalator can resolve a project_root. Deliberately HERE — before the
-    # `if config.reconciliation ... enabled:` block below — because the alarm is
-    # owned by MemoryService and constructed unconditionally: it has to keep
-    # working with reconciliation off, which is exactly the degraded
-    # configuration where an unattended in-place rewrite loop is least likely to
-    # be noticed any other way. Pure data, no lifetime coupling, same injection
-    # pattern ReconciliationHarness and TicketJanitor already use.
-    #
-    # MemoryService already seeds this registry from DASHBOARD_KNOWN_PROJECT_ROOTS,
-    # so this call adds the primary root rather than enabling the alarm. Tests pin
-    # the seed and set_known_projects' replace-on-set behaviour, but NO test
-    # exercises this call site: deleting or reordering it leaves every test
-    # green while a primary root the env var does not list loses its storm,
-    # dead-letter and entity-mint alarms. Do NOT "cover" it with a grep- or
-    # ast-based meta-test: that shape was deleted from this repo in fb3c47dccf
-    # on a CONFIRMED review finding.
-    memory_service.set_known_projects(_known_projects_map)
     if len(_known_projects_map) > 1:
         prefix_registry: ProjectPrefixRegistry | None = (
             ProjectPrefixRegistry.from_roots(list(_known_projects_map.values()))
@@ -722,7 +734,7 @@ async def run_server():
     # The helper closes the CostStore if UsageGate construction fails, so the
     # open aiosqlite connection never leaks even though this runs before the
     # try/finally that wraps transport.serve().
-    curator_cost_store, curator_usage_gate = await _setup_curator_usage_gate(config)
+    invocations_store, curator_usage_gate = await _setup_curator_usage_gate(config)
 
     # Stage-2 LLM adjudicator for path-scope guard (task 1822): wired only in
     # multi-project mode when config.path_scope_adjudicator.enabled is True.
@@ -736,7 +748,7 @@ async def run_server():
         path_scope_adjudicator = PathScopeAdjudicator(
             config.path_scope_adjudicator,
             usage_gate=curator_usage_gate,
-            cost_store=curator_cost_store,
+            cost_store=invocations_store,
             cwd=Path(_primary_root) if _primary_root else None,
             scope_violation_escalator=scope_violation_escalator,
         )
@@ -764,33 +776,20 @@ async def run_server():
     # enabled but the transport cannot host the recon-report MCP server.
     _require_http_transport_for_reconciliation(config)
 
-    if config.reconciliation and config.reconciliation.enabled:
+    if recon_stores is not None:
         from fused_memory.middleware.task_interceptor import TaskInterceptor
         from fused_memory.reconciliation.backlog_policy import BacklogPolicy
         from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
         from fused_memory.reconciliation.event_buffer import EventBuffer
         from fused_memory.reconciliation.event_queue import EventQueue
-        from fused_memory.reconciliation.harness import ReconciliationHarness
-        from fused_memory.reconciliation.journal import ReconciliationJournal
+        from fused_memory.reconciliation.harness import (
+            ReconciliationHarness,
+            build_reconciliation_usage_gate,
+        )
         from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
         from fused_memory.reconciliation.targeted import TargetedReconciler
 
-        recon_journal = ReconciliationJournal(resolve_data_dir(config))
-        await recon_journal.initialize()
-        recon_journal.set_write_journal(write_journal)
-        # Read-only runs-table source for get_cycle_summary_presence (task
-        # 3731). Deliberately wired ABOVE the recon_ledger_enabled gate below:
-        # the journal exists whenever reconciliation does, while the ledger is
-        # feature-gated, so the presence payload reports the two availability
-        # signals separately rather than inferring one from the other.
-        memory_service.set_recon_journal(recon_journal)
-
-        if config.reconciliation.recon_ledger_enabled:
-            recon_ledger = await _build_recon_ledger_store(resolve_data_dir(config))
-            memory_service.set_recon_ledger(recon_ledger)
-
         db_path = resolve_data_dir(config) / 'reconciliation.db'
-        assert memory_service.durable_queue is not None  # set by initialize()
         event_buffer = EventBuffer(
             db_path=db_path,
             buffer_size_threshold=config.reconciliation.buffer_size_threshold,
@@ -799,7 +798,7 @@ async def run_server():
             burst_window_seconds=config.reconciliation.burst_window_seconds,
             burst_cooldown_seconds=config.reconciliation.burst_cooldown_seconds,
             stale_lock_seconds=config.reconciliation.stale_lock_seconds,
-            queue_stats_fn=memory_service.durable_queue.get_stats if memory_service.durable_queue else None,
+            queue_stats_fn=memory_service.durable_queue.get_stats,
             coalesce_task_events=config.reconciliation.coalesce_task_events,
         )
         await event_buffer.initialize()
@@ -866,11 +865,16 @@ async def run_server():
         # Wire event emission into memory_service
         memory_service.set_event_buffer(event_buffer)
 
+        # Built here because TargetedReconciler is constructed before the harness and both share it.
+        recon_usage_gate = build_reconciliation_usage_gate(config.reconciliation)
+
         # Targeted reconciler (needs memory_service + taskmaster + journal)
         targeted = None
         if taskmaster is not None and taskmaster.connected:
             targeted = TargetedReconciler(
-                memory_service, taskmaster, recon_journal, config, event_buffer,
+                memory_service, taskmaster, recon_stores.journal, config, event_buffer,
+                cost_store=invocations_store,
+                usage_gate=recon_usage_gate,
             )
             # Wire the planned episode registry so _on_task_done can promote planned
             # episodes when tasks complete (otherwise the promotion code is dead code).
@@ -900,7 +904,7 @@ async def run_server():
             event_queue=event_queue,
             backlog_policy=backlog_policy,
             usage_gate=curator_usage_gate,
-            cost_store=curator_cost_store,
+            cost_store=invocations_store,
             ticket_store=ticket_store,
             bulk_reset_guard=bulk_reset_guard,
             prefix_registry=prefix_registry,
@@ -937,8 +941,8 @@ async def run_server():
             # reach a CLOSED run's findings — recon-report's own in-process
             # state is TTL-evicted (300s) and GC'd at run quiescence, so it
             # cannot serve a repair of a run that completed days ago. Safe to
-            # pass here: recon_journal was constructed and initialize()d above.
-            recon_journal=recon_journal,
+            # pass here: _open_recon_stores opened it before MemoryService.
+            recon_journal=recon_stores.journal,
         )
 
         # Task 2624: wire the code-enforced before/after live-task-write
@@ -971,7 +975,7 @@ async def run_server():
 
         # Full reconciliation harness (background loop)
         reconciliation_harness = ReconciliationHarness(
-            memory_service, taskmaster, recon_journal, event_buffer, config,
+            memory_service, taskmaster, recon_stores.journal, event_buffer, config,
             backlog_policy=backlog_policy,
             known_projects=_known_projects_map,
             recon_report_state=recon_report_state,
@@ -979,6 +983,8 @@ async def run_server():
             escalation_listener=_claim_listener(
                 systemd_listeners, config.reconciliation.escalation_port,
             ),
+            cost_store=invocations_store,
+            usage_gate=recon_usage_gate,
         )
         harness_loop_task = asyncio.create_task(reconciliation_harness.run_loop())
         logger.info('  Reconciliation: enabled (background loop started)')
@@ -997,7 +1003,7 @@ async def run_server():
             taskmaster, None, event_buffer,
             config=config, escalator=curator_escalator,
             usage_gate=curator_usage_gate,
-            cost_store=curator_cost_store,
+            cost_store=invocations_store,
             ticket_store=ticket_store,
             prefix_registry=prefix_registry,
             scope_violation_escalator=scope_violation_escalator,
@@ -1008,11 +1014,17 @@ async def run_server():
         _wire_closure_collaborators(task_interceptor, memory_service)
         _wire_audit_trail_archive(task_interceptor, memory_service)
 
+    if taskmaster is not None:
+        await backfill_followup_holds_at_startup(config, task_interceptor, _known_projects_map.values())
+
     # Machine-derived topic clusters (task 3135). Built in both branches above
     # and never gated on reconciliation.enabled or the autoseed leaf: both of
     # its consumers (consolidate_memories and the add_memory guard) run either
     # way, and the leaf is read live at each of them.
     topic_cluster_store = build_topic_cluster_store(resolve_data_dir(config))
+
+    # The floor under the markup guard's residue queue (task 4809).
+    markup_residue_spool = MarkupResidueSpool(resolve_data_dir(config) / 'markup_residue')
 
     # Create MCP server with both memory and task tools
     mcp = create_mcp_server(
@@ -1023,13 +1035,20 @@ async def run_server():
         curator_usage_gate=curator_usage_gate,
         known_projects=_known_projects_map,
         topic_cluster_store=topic_cluster_store,
+        markup_residue_spool=markup_residue_spool,
+        embedder_probe=embedder_probe,
     )
 
     # The ToolManager.call_tool wrappers, in the ONE order that works. The
     # ordering rationale lives on the helper, and is pinned by
     # tests/test_markup_guard_fused_memory.py::TestInstallationOrder rather
     # than by this comment.
-    _install_tool_dispatch_guards(mcp, known_projects=_known_projects_map)
+    _install_tool_dispatch_guards(
+        mcp,
+        known_projects=_known_projects_map,
+        prefix_resolver=per_use_prefix_resolver(memory_service),
+        residue_spool=markup_residue_spool,
+    )
 
     mcp.settings.host = config.server.host
     mcp.settings.port = config.server.port
@@ -1100,6 +1119,7 @@ async def run_server():
         # unconditionally pre-initialized to None near the top of
         # run_server(), so it's always bound here — no locals() guard needed.
         recon_ledger=recon_ledger,
+        invocations_store=invocations_store,
     )
     if _checkpoint_targets:
         from fused_memory.services.journal_growth_alarm import JournalGrowthAlarm
@@ -1157,12 +1177,24 @@ async def run_server():
         config.write_journal.prune_max_rows_per_run,
     )
 
+    await memory_service.start()
     mem0_retry_task = _start_mem0_retry_loop(memory_service)
+
+    from fused_memory.services.falkor_server_alarm import start_falkor_server_alarm
+
+    falkor_alarm_task = start_falkor_server_alarm(
+        memory_service.graphiti, config.graphiti.falkordb.server_alarm,
+        project_root=_primary_root or None,
+    )
 
     remint_sweep_task: asyncio.Task[None] | None = _start_remint_sweep(
         taskmaster,
         task_interceptor.remint_broken_recurrence_chains,
         _known_projects_map.values(),
+    )
+    followup_repromote_task: asyncio.Task[None] | None = (
+        start_followup_repromote_sweep(config, task_interceptor, _known_projects_map.values())
+        if taskmaster is not None else None
     )
 
     # Run transport
@@ -1170,19 +1202,16 @@ async def run_server():
     logger.info(f'Starting MCP server with transport: {transport}')
 
     # recon_report_state already initialized above (PRD γ, task 1546 step-12)
-    server: Any | None = None  # primary uvicorn.Server
-    recon_server: Any | None = None  # uvicorn.Server for the 2nd port
     try:
         if transport == 'stdio':
             await mcp.run_stdio_async()
         elif transport == 'sse':
             await mcp.run_sse_async()
         elif transport == 'http':
-            import uvicorn
+            from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer
 
             display_host = 'localhost' if config.server.host == '0.0.0.0' else config.server.host
             logger.info(f'  MCP Endpoint: http://{display_host}:{config.server.port}/mcp/')  # mcp-url-sweep: allow display string in a startup log line, never fetched
-            configure_uvicorn_logging()
             starlette_app = mcp.streamable_http_app()
 
             # Return JSON (not plain-text) for 404s so that MCP SDK
@@ -1201,7 +1230,7 @@ async def run_server():
                 graceful_shutdown_timeout=config.server.graceful_shutdown_timeout,
                 keepalive_timeout=config.server.keepalive_timeout,
             )
-            server = uvicorn.Server(uv_config)
+            server = EmbeddedUvicornServer(uv_config)
             primary_socket = _claim_listener(systemd_listeners, config.server.port)
             if systemd_listeners:
                 logger.warning(
@@ -1230,14 +1259,12 @@ async def run_server():
                     task_interceptor=task_interceptor,
                     known_projects=_known_projects_map,
                 )
-            recon_server = uvicorn.Server(_pre_recon_uv_config)
-            recon_server.install_signal_handlers = lambda: None  # type: ignore[attr-defined]
+            recon_server = EmbeddedUvicornServer(_pre_recon_uv_config)
 
-            # Take ownership of SIGTERM/SIGINT before uvicorn's serve() can
-            # install its own handlers. We need to differentiate operator-stop
+            # EmbeddedUvicornServer leaves SIGTERM/SIGINT to
+            # _install_operator_stop_handler, which differentiates operator-stop
             # (clean exit 0, do not restart) from cascade-shutdown (exit 1, do
             # restart) — uvicorn's default handlers don't expose that distinction.
-            server.install_signal_handlers = lambda: None  # type: ignore[attr-defined]  # uvicorn stubs don't declare this as writable
             _install_operator_stop_handler(
                 _make_operator_stop_callback(server, recon_server),
             )
@@ -1263,18 +1290,6 @@ async def run_server():
             )
 
             _sd_notify('READY=1')
-            # Wrap both serve() coroutines in named tasks so that a failure in
-            # one (e.g. port-already-bound on the recon port) automatically
-            # cancels the other rather than leaving it running unmanaged.
-            # asyncio.gather() with bare coroutines wraps them in Tasks internally
-            # but does NOT cancel the sibling on first failure — the surviving
-            # Task would continue serving while the finally block runs, emitting
-            # "Task was destroyed but it is pending!" on loop teardown.
-            _primary_task = asyncio.create_task(
-                server.serve(sockets=[primary_socket] if primary_socket else None),
-                name='fused_memory_primary',
-            )
-            _recon_task = asyncio.create_task(recon_server.serve(), name='fused_memory_recon_report')
 
             # Signal the harness once the recon-report server is accepting connections.
             # Polls uvicorn's server.started flag (set inside serve() after startup()).
@@ -1290,16 +1305,11 @@ async def run_server():
 
                 asyncio.create_task(_watch_recon_server_ready(), name='recon_server_readiness_watcher')
 
-            try:
-                await asyncio.gather(_primary_task, _recon_task)
-            except BaseException:
-                # Cancel whichever task is still running to prevent orphaned tasks.
-                _primary_task.cancel()
-                _recon_task.cancel()
-                # Await with return_exceptions=True so CancelledErrors are collected
-                # as values rather than re-raised; the outer finally handles shutdown.
-                await asyncio.gather(_primary_task, _recon_task, return_exceptions=True)
-                raise
+            await _serve_primary_and_recon(
+                server,
+                recon_server,
+                primary_sockets=[primary_socket] if primary_socket else None,
+            )
         else:
             raise ValueError(f'Unsupported transport: {transport}')
     finally:
@@ -1314,17 +1324,6 @@ async def run_server():
         if topic_cluster_store is not None:
             with contextlib.suppress(BaseException):
                 topic_cluster_store.close()
-        # Symmetrically tear down both servers so that a failure in either
-        # (e.g. recon_server port-already-bound) doesn't leave the primary
-        # server serving while the rest of the app shuts down.
-        if server is not None:
-            server.should_exit = True
-            with contextlib.suppress(BaseException):
-                await server.shutdown()
-        if recon_server is not None:
-            recon_server.should_exit = True
-            with contextlib.suppress(BaseException):
-                await recon_server.shutdown()
         _stop_watchdog_thread()
         if janitor_task is not None:
             janitor_task.cancel()
@@ -1344,10 +1343,17 @@ async def run_server():
         mem0_retry_task.cancel()
         with contextlib.suppress(BaseException):
             await mem0_retry_task
+        falkor_alarm_task.cancel()
+        with contextlib.suppress(BaseException):
+            await falkor_alarm_task
         if remint_sweep_task is not None:
             remint_sweep_task.cancel()
             with contextlib.suppress(BaseException):
                 await remint_sweep_task
+        if followup_repromote_task is not None:
+            followup_repromote_task.cancel()
+            with contextlib.suppress(BaseException):
+                await followup_repromote_task
         loop_lag_task.cancel()
         with contextlib.suppress(BaseException):
             await loop_lag_task
@@ -1359,7 +1365,7 @@ async def run_server():
             event_queue=event_queue,
             sqlite_watchdog=sqlite_watchdog,
             taskmaster=taskmaster,
-            curator_cost_store=curator_cost_store,
+            invocations_store=invocations_store,
             curator_usage_gate=curator_usage_gate,
             recon_ledger=recon_ledger,
         )
@@ -1375,6 +1381,7 @@ def _collect_checkpoint_targets(
     memory_service,
     known_projects: dict[str, str] | None = None,
     recon_ledger=None,
+    invocations_store: CostStore | None = None,
 ) -> list[tuple[str, object]]:
     """Gather every live SQLite store that exposes a ``checkpoint`` method.
 
@@ -1411,6 +1418,8 @@ def _collect_checkpoint_targets(
     shadow = getattr(memory_service, 'overreach_shadow', None)
     if shadow is not None and hasattr(shadow, 'checkpoint'):
         targets.append(('overreach_shadow', shadow.checkpoint))
+    if invocations_store is not None and hasattr(invocations_store, 'checkpoint'):
+        targets.append(('invocations_ledger', invocations_store.checkpoint))
     if known_projects:
         for project_id, root in known_projects.items():
             targets.append((
@@ -1708,6 +1717,79 @@ def _start_remint_sweep(
     )
 
 
+async def backfill_followup_holds_at_startup(
+    config: FusedMemoryConfig,
+    interceptor: _FollowupHoldBackfiller,
+    project_roots: Iterable[str],
+) -> None:
+    """Hold each known project's pending follow-up stock behind its holder, before serving.
+
+    One project's failure is logged and never blocks startup or the other
+    projects (plans/follow-up-filing-shape-prd.md §3 decision 12). Every
+    project's backfill reads every real root, since another project can wait
+    on its follow-ups.
+    """
+    if not config.followup_hold.backfill_enabled:
+        logger.info('  Follow-up hold backfill: disabled (followup_hold.backfill_enabled)')
+        return
+    real_roots = await _real_project_roots(project_roots)
+    for root in real_roots:
+        try:
+            held = await interceptor.backfill_followup_holds(root, known_roots=real_roots)
+        except Exception:
+            logger.exception('  Follow-up hold backfill failed for %s', root)
+            continue
+        logger.info('  Follow-up hold backfill: held %d task(s) in %s', held, root)
+
+
+def start_followup_repromote_sweep(
+    config: FusedMemoryConfig,
+    repromoter: _FollowupRepromoter,
+    project_roots: Iterable[str],
+) -> asyncio.Task[None] | None:
+    """Spawn the sweep that re-drives lost follow-up promotions, and RETURN its handle for teardown.
+
+    Each pass sweeps every real root, reading every real root, since a task in one project can
+    wait on a held task in another (plans/follow-up-filing-shape-prd.md §3 decision 14).
+    """
+    if not config.followup_hold.repromote_enabled:
+        logger.info('  Follow-up repromote sweep: disabled (followup_hold.repromote_enabled)')
+        return None
+    from fused_memory.utils.per_root_sweep import run_per_root_sweep
+
+    interval_secs = config.followup_hold.repromote_interval_seconds
+    roots = tuple(project_roots)
+
+    async def sweep_real_roots() -> None:
+        real_roots = await _real_project_roots(roots)
+        logger.info(
+            '  Follow-up repromote sweep: at startup, then every %.0fs, %d project root(s)',
+            interval_secs,
+            len(real_roots),
+        )
+        await run_per_root_sweep(
+            partial(repromoter.repromote_followup_holds, known_roots=real_roots),
+            real_roots,
+            interval_secs=interval_secs,
+            log=logger,
+            failure_label='followup_repromote_sweep_failed',
+        )
+
+    return asyncio.create_task(sweep_real_roots(), name='followup_repromote_sweep')
+
+
+async def _real_project_roots(project_roots: Iterable[str]) -> tuple[str, ...]:
+    from fused_memory.models.scope import is_phantom_project_root
+
+    real_roots: list[str] = []
+    for root in project_roots:
+        if await asyncio.to_thread(is_phantom_project_root, root):
+            logger.warning('  Follow-up hold: skipping %s, not a directory', root)
+        else:
+            real_roots.append(root)
+    return tuple(real_roots)
+
+
 async def _run_checkpoint_cycle(targets: list[tuple[str, object]]) -> None:
     """One pass of WAL TRUNCATE checkpoints over every target.
 
@@ -1878,15 +1960,6 @@ async def _build_task_backend(taskmaster_config, task_metadata_config):
     )
 
 
-def resolve_data_dir(config: FusedMemoryConfig) -> Path:
-    """The server's absolute reconciliation data dir: ``reconciliation.data_dir`` when reconciliation is configured, else ``<checkout>/data``.
-
-    It holds the reconciliation-family stores: journal, ledger, event buffer,
-    tickets, curator and report state, write journal and topic clusters.
-    """
-    return Path(anchor_at_checkout(config.reconciliation.data_dir if config.reconciliation else 'data'))
-
-
 async def _build_ticket_store(data_dir: Path) -> TicketStore:
     """Construct and initialise a :class:`TicketStore` for the given data directory.
 
@@ -1921,6 +1994,37 @@ def build_topic_cluster_store(data_dir: Path) -> TopicClusterStore:
     return store
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ReconStores:
+    """The reconciliation stores MemoryService is constructed with, opened together."""
+
+    journal: ReconciliationJournal
+    ledger: ReconLedgerStore | None
+
+
+async def _open_recon_stores(
+    config: FusedMemoryConfig, write_journal: WriteJournal,
+) -> _ReconStores | None:
+    """Open the reconciliation journal, and the ledger when enabled; ``None`` when reconciliation is off.
+
+    :func:`run_server` opens these before MemoryService and branches its later
+    reconciliation wiring on the returned value, not on the config flag again.
+    """
+    if not config.reconciliation.enabled:
+        return None
+    from fused_memory.reconciliation.journal import ReconciliationJournal
+
+    journal = ReconciliationJournal(resolve_data_dir(config))
+    await journal.initialize()
+    journal.set_write_journal(write_journal)
+    ledger = (
+        await _build_recon_ledger_store(resolve_data_dir(config))
+        if config.reconciliation.recon_ledger_enabled
+        else None
+    )
+    return _ReconStores(journal=journal, ledger=ledger)
+
+
 async def _build_recon_ledger_store(data_dir: Path) -> ReconLedgerStore:
     """Construct and initialise a :class:`ReconLedgerStore` for the given data directory.
 
@@ -1940,8 +2044,13 @@ async def _build_recon_ledger_store(data_dir: Path) -> ReconLedgerStore:
 
 
 def _resolve_curator_cost_store_path(config: FusedMemoryConfig) -> Path:
-    """Return the SQLite path for the curator CostStore, under :func:`resolve_data_dir`."""
-    return resolve_data_dir(config) / 'curator_events.db'
+    """The process's one invocations ledger, under :func:`resolve_data_dir`.
+
+    The curator family and recon (stages, judge, verify loop) write it through
+    the server's store; the operator script link_heal.py writes its link
+    adjudicator rows to the same file.
+    """
+    return invocations_ledger_path(resolve_data_dir(config))
 
 
 def _resolve_curator_escalator_state_path(config: FusedMemoryConfig) -> Path:
@@ -2014,9 +2123,11 @@ async def _setup_curator_usage_gate(
     run key the gate's account events and the curator's invocations share.
 
     Otherwise the CostStore is opened first (persistent aiosqlite connection).
-    If ``UsageGate.__init__`` or the success-path log subsequently raises for
-    any reason, both the gate (if constructed) and the open store are cleaned up
-    before re-raising — preventing a file-handle / WAL thread leak that would
+    The gate is built without it, stamped, and only then given the store through
+    ``UsageGate.attach_cost_store``, so the ``reserve_config`` row that attaching
+    records carries the run key. If ``UsageGate.__init__``, the attach or the
+    success-path log subsequently raises for any reason, both the gate (if
+    constructed) and the open store are cleaned up before re-raising — preventing a file-handle / WAL thread leak that would
     occur if the caller's ``finally:`` block never ran.
 
     **Cancellation hardening:** each cleanup await is wrapped in
@@ -2037,14 +2148,15 @@ async def _setup_curator_usage_gate(
     from shared.usage_gate import UsageGate
 
     db_path = _resolve_curator_cost_store_path(config)
-    curator_cost_store = CostStore(db_path)
-    await curator_cost_store.open()
-    logger.info(f'  Curator cost store: {db_path}')
+    invocations_store = CostStore(db_path)
+    await invocations_store.open()
+    logger.info(f'  Invocations ledger: {db_path}')
 
     curator_usage_gate: UsageGate | None = None
     try:
-        curator_usage_gate = UsageGate(config.usage_cap, cost_store=curator_cost_store)
+        curator_usage_gate = UsageGate(config.usage_cap)
         curator_usage_gate.run_id = run_id or _mint_curator_run_id()
+        curator_usage_gate.attach_cost_store(invocations_store)
         logger.info(
             f'  Curator usage gate: {curator_usage_gate.account_count} account(s) '
             f'from {config.usage_cap.accounts_file or "inline"}',
@@ -2056,12 +2168,12 @@ async def _setup_curator_usage_gate(
             except BaseException:
                 logger.exception('UsageGate shutdown failed during rollback')
         try:
-            await asyncio.shield(curator_cost_store.close())
+            await asyncio.shield(invocations_store.close())
         except BaseException:
             logger.exception('CostStore close failed during UsageGate init rollback')
         raise
 
-    return (curator_cost_store, curator_usage_gate)
+    return (invocations_store, curator_usage_gate)
 
 
 def _install_safe_tool_wrapper(mcp: Any) -> None:
@@ -2111,11 +2223,15 @@ def _install_safe_tool_wrapper(mcp: Any) -> None:
 
 
 def _install_tool_dispatch_guards(
-    mcp: Any, *, known_projects: dict[str, str] | None = None
+    mcp: Any,
+    *,
+    known_projects: Mapping[str, str] | None,
+    prefix_resolver: PrefixResolver | None,
+    residue_spool: MarkupResidueSpool,
 ) -> None:
-    """Install the four ``ToolManager.call_tool`` wrappers, in the ONE order that works.
+    """Install the three ``ToolManager.call_tool`` wrappers, in the ONE order that works.
 
-    Four independent concerns share this chokepoint, and the order they are
+    Three independent concerns share this chokepoint, and the order they are
     installed in is not cosmetic — each call wraps whatever ``call_tool`` it
     finds, so the order decides which one ends up OUTSIDE, and therefore what
     the caller sees when more than one fires:
@@ -2129,16 +2245,12 @@ def _install_tool_dispatch_guards(
        would otherwise poison StreamableHTTPSessionManager's shared task group
        and cascade into uvicorn's main loop. Re-raises CancelledError, which
        asyncio cancellation semantics require.
-    3. :func:`~fused_memory.server.unknown_argument_guard.install_unknown_argument_guard`
-       — refuses a call naming an argument the tool does not declare, which
-       the bundled FastMCP would otherwise drop silently (task 4867).
-    4. :func:`~fused_memory.server.markup_guard.install_markup_guard` — the
-       write-boundary markup guard (task 4458, PRD
-       ``plans/toolcall-markup-containment-prd.md``), OUTERMOST. Rejects a call
-       whose argument absorbed MCP tool-call envelope markup and hands the
-       caller a ``repaired_call`` to resubmit verbatim.
+    3. :func:`~fused_memory.server.boundary_guards.install_boundary_guards` —
+       the boundary chain, OUTERMOST: markup guard, unknown-argument guard and
+       uuid-prefix guard, as one wrapping. That module states the chain's own
+       order and why.
 
-    DO NOT tidy these calls into another order. Both guards REJECT by raising
+    DO NOT tidy these calls into another order. The guards REJECT by raising
     :class:`fastmcp.exceptions.ToolError` — measured as the only shape that
     survives every output schema, since a returned dict is destroyed by the
     output validation of any tool annotated ``-> str``. A guard installed
@@ -2152,30 +2264,28 @@ def _install_tool_dispatch_guards(
     such an exemption would gut the containment ``tests/test_tool_safe_wrapper.py``
     pins. Order is the whole mechanism.
 
-    The unknown-argument guard sits INSIDE the markup guard because the markup
-    remedy, ``metadata={'allow_mcp_markup': True}``, is legal on every tool:
-    on a tool that declares no ``metadata`` the markup guard strips it before
-    forwarding, so the unknown-argument guard must see the post-strip call.
-
     *known_projects* is run_server's ``project_id -> project_root`` registry,
     which the markup guard's storm-escalation sink uses to place a burst in the
-    right queue.
+    right queue. *prefix_resolver* resolves a bare uuid prefix for the
+    uuid-prefix guard, which is absent without one. The recon-report server
+    hosts no write tools and gets no boundary chain; it gets the str
+    passthrough, the safe wrapper and the unknown-argument guard through
+    :func:`_install_recon_report_guards`.
 
-    REJECT_WITH_REPAIR is the PRD's declared tier for fused-memory (section 4,
-    C2), declared HERE at the interception point rather than inferred per tool
-    (INV-1). The recon-report server hosts no write tools and gets no markup
-    guard; it gets the other three through :func:`_install_recon_report_guards`.
+    *residue_spool* is REQUIRED: its ``preserve`` is the floor under the
+    markup guard's residue queue. ``add_memory`` declares ``content`` before
+    ``project_id``, so a forward-consuming leak in ``content`` eats the routing
+    key, and preservation therefore may not depend on routing (task 4809).
     """
     from fused_memory.server.str_argument_passthrough import install_str_argument_passthrough
-    from fused_memory.server.unknown_argument_guard import install_unknown_argument_guard
 
     install_str_argument_passthrough(mcp)
     _install_safe_tool_wrapper(mcp)
-    install_unknown_argument_guard(mcp)
-    install_markup_guard(
+    install_boundary_guards(
         mcp,
-        policy=RepairPolicy.REJECT_WITH_REPAIR,
         known_projects=known_projects,
+        prefix_resolver=prefix_resolver,
+        residue_floor=residue_spool.preserve,
     )
 
 
@@ -2202,7 +2312,7 @@ def _build_uvicorn_config(
     graceful_shutdown_timeout: int,
     keepalive_timeout: int | None = None,
 ) -> Any:  # uvicorn.Config
-    """Construct a uvicorn.Config with a bounded graceful-shutdown wait.
+    """Construct a uvicorn.Config with a bounded graceful-shutdown wait that leaves process logging alone.
 
     Single tested seam for both uvicorn.Config construction sites (primary
     server and recon-report server) so timeout_graceful_shutdown is always
@@ -2211,21 +2321,23 @@ def _build_uvicorn_config(
     in-flight request hang server.shutdown() indefinitely and starve the
     downstream _graceful_shutdown cleanup and force-exit watchdog.
 
+    The config is built by embedded_uvicorn_config, so uvicorn's records
+    propagate to this module's logging.basicConfig handler.
+
     keepalive_timeout is optional: when omitted, uvicorn's own
     timeout_keep_alive default applies unchanged (matches the pre-existing
     recon-report site, which never set it).
     """
-    import uvicorn
+    from fused_memory.server.embedded_uvicorn import embedded_uvicorn_config
 
     kwargs: dict[str, Any] = {
         'host': host,
         'port': port,
-        'log_level': 'info',
         'timeout_graceful_shutdown': graceful_shutdown_timeout,
     }
     if keepalive_timeout is not None:
         kwargs['timeout_keep_alive'] = keepalive_timeout
-    return uvicorn.Config(app, **kwargs)
+    return embedded_uvicorn_config(app, **kwargs)
 
 
 def _claim_listener(listeners: dict[int, socket.socket], port: int) -> socket.socket | None:
@@ -2325,6 +2437,40 @@ def _build_recon_report_components(
     return state, mcp, uv_config
 
 
+async def _serve_primary_and_recon(
+    server: EmbeddedUvicornServer,
+    recon_server: EmbeddedUvicornServer,
+    *,
+    primary_sockets: list[socket.socket] | None,
+) -> None:
+    """Serve both servers until both stop; a failure in either cancels the other.
+
+    Each serve() runs in its own task, because a bare gather leaves the
+    survivor of a failure serving unmanaged. A serve() that returned has run
+    uvicorn's own shutdown, and a second one would log it all again, so only a
+    server whose serve() was cancelled or raised is shut down here. Contract
+    pinned by fused-memory/tests/test_operator_signal_handler.py::TestServePrimaryAndRecon.
+    """
+    serving = [
+        (server, asyncio.create_task(server.serve(sockets=primary_sockets), name='fused_memory_primary')),
+        (recon_server, asyncio.create_task(recon_server.serve(), name='fused_memory_recon_report')),
+    ]
+    tasks = [task for _, task in serving]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.wait(tasks)
+        raise
+    finally:
+        for stopped_server, task in serving:
+            if not (task.done() and not task.cancelled() and task.exception() is None):
+                stopped_server.should_exit = True
+                with contextlib.suppress(BaseException):
+                    await stopped_server.shutdown()
+
+
 def _make_operator_stop_callback(
     *servers: Any,
     clock: Callable[[], float] = time.monotonic,
@@ -2336,7 +2482,7 @@ def _make_operator_stop_callback(
     arriving within ``repeat_window_secs`` of the FIRST signal is the same stop
     delivered twice and is ignored. A later signal also sets ``force_exit``,
     keeping uvicorn's deliberate-second-Ctrl-C escape hatch, which is otherwise
-    lost because ``install_signal_handlers`` is neutered. Contract pinned by
+    lost because EmbeddedUvicornServer disables uvicorn's signal capture. Contract pinned by
     fused-memory/tests/test_operator_signal_handler.py::TestOperatorStopCallbackForceExit.
     """
     first_signal_at: float | None = None
@@ -2376,9 +2522,10 @@ def _install_operator_stop_handler(on_operator_stop: Callable[[], None]) -> None
     Mirrors :func:`_register_drain_signal_handler`'s loop / signal.signal
     fallback pattern.
 
-    Must be called BEFORE ``uvicorn.Server.serve()`` and uvicorn's
-    ``install_signal_handlers`` must be neutered, otherwise uvicorn replaces
-    our handlers from inside ``serve()`` and we never observe SIGTERM.
+    The servers must be EmbeddedUvicornServer instances, which disable
+    uvicorn's signal capture: a plain ``uvicorn.Server.serve()`` replaces
+    these handlers for its lifetime and re-raises each caught signal when
+    it returns.
     """
     try:
         loop = asyncio.get_running_loop()
@@ -2454,7 +2601,7 @@ async def _graceful_shutdown(
     event_queue: EventQueue | None = None,
     sqlite_watchdog: SqliteWatchdog | None = None,
     taskmaster: Any = None,
-    curator_cost_store: CostStore | None = None,
+    invocations_store: CostStore | None = None,
     curator_usage_gate: UsageGate | None = None,
     recon_ledger: ReconLedgerStore | None = None,
 ) -> None:
@@ -2465,15 +2612,16 @@ async def _graceful_shutdown(
     2. Close task_interceptor (release curator's Qdrant client).
     3. Shutdown curator_usage_gate (cancel resume-probe + drain background
        cost-event tasks, so no write lands on a closed connection).
-    4. Close curator_cost_store (independent SQLite connection; slotted near
-       task_interceptor to keep curator-lifecycle cleanup together; only safe
-       after gate.shutdown() has drained all in-flight save_account_event tasks).
-    5. Cancel SQLite watchdog (purely observational; close before drainer so
+    4. Cancel SQLite watchdog (purely observational; close before drainer so
        the wedge-detection logic doesn't trip during a legitimate shutdown drain).
-    6. Close event_queue (WP-B: bounded flush to SQLite; residue → dead-letter).
+    5. Close event_queue (WP-B: bounded flush to SQLite; residue → dead-letter).
        Must happen BEFORE memory_service.close(), because the drainer writes
        into the SQLite event buffer that memory_service owns.
-    7. Cancel harness loop task (stops background reconciliation + escalation server).
+    6. Cancel harness loop task (stops background reconciliation + escalation server).
+    7. Close invocations_store (independent SQLite connection). Only safe after
+       gate.shutdown() has drained all in-flight save_account_event tasks, and
+       after the harness loop has stopped: the recon stages, judge and verify
+       loop write their invocations rows through it.
     8. Close Taskmaster supervisor (cleanly tears down the Node child after
        harness/interceptor stop generating new requests). Done before
        memory_service.close() because MemoryService still holds a reference.
@@ -2500,9 +2648,6 @@ async def _graceful_shutdown(
     if curator_usage_gate is not None:
         await _run_shielded('curator_usage_gate.shutdown', curator_usage_gate.shutdown)
 
-    if curator_cost_store is not None:
-        await _run_shielded('curator_cost_store.close', curator_cost_store.close)
-
     if sqlite_watchdog is not None:
         await _run_shielded('sqlite_watchdog.close', sqlite_watchdog.close)
 
@@ -2521,6 +2666,9 @@ async def _graceful_shutdown(
             _await_harness,
             timeout=_HARNESS_CANCEL_TIMEOUT,
         )
+
+    if invocations_store is not None:
+        await _run_shielded('invocations_store.close', invocations_store.close)
 
     if taskmaster is not None:
         await _run_shielded('taskmaster.close', taskmaster.close)

@@ -294,7 +294,7 @@ lane_state_class() {
 # `_merge-verify` is redundant against `_merge-*` and kept anyway: this string is
 # a verbatim render of the registry, so an operator can diff it against
 # `lane_protect_glob` output directly.
-LANE_PROTECT_GLOB_FALLBACK='_merge-*,_solo-*,_substrate-gate-*,_merge-verify,_offline-deep,.lane-state,.task-meta,_mainprobe-*,_mainsweep-*,_iact-*'
+LANE_PROTECT_GLOB_FALLBACK='_merge-*,_solo-*,_substrate-gate-*,_merge-verify,_offline-deep,.lane-state,.task-meta,_mainprobe-*,_mainsweep-*,_driftcheck-*,_screen-merger,_screen-chain,_mergescreen-*,_iact-*'
 
 # _LANE_STATE_LIB_DIR / _LANE_STATE_REPO_ROOT — resolved ONCE, at source time,
 # by pure path arithmetic: no git invocation, no environment read. The lib ships
@@ -437,11 +437,11 @@ print(render_protect_glob(default_protected_prefixes(band), owned=sys.argv[1:]))
 # systemd timer, for no behaviour change; it is deliberately not a caller.
 #
 # The `||` contract above is therefore an OBSERVED behaviour now, not a claim:
-# Block X-degrade in orchestrator/tests/warm-lane/test_warm_lane_gc.sh drives a
-# RELOCATED copy of gc.sh whose resolved repo root carries no dark-factory
-# checkout, so this function really does return non-zero there, and the block
-# asserts that gc.sh — which runs `set -euo pipefail` — degrades to
-# LANE_PROTECT_GLOB_FALLBACK with exactly one [warn] instead of aborting its
+# Block X-degrade in orchestrator/tests/warm-lane/test_warm_lane_gc_native.sh
+# drives a RELOCATED copy of gc.sh whose resolved repo root carries no
+# dark-factory checkout, so this function really does return non-zero there,
+# and the block asserts that gc.sh — which runs `set -euo pipefail` — degrades
+# to LANE_PROTECT_GLOB_FALLBACK with exactly one [warn] instead of aborting its
 # sweep. A future caller that FORGETS the `||` still aborts; that hazard is
 # unchanged, it is just no longer unexercised in-tree.
 lane_protect_glob() {

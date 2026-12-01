@@ -37,11 +37,13 @@ from test_merge_queue_coalesce import (
     _gated_verify,
     _make_branch_with_file,
     _make_req,
-    coalesce_config,  # noqa: F401 — re-export: pytest fixture used by test methods
-    git_config,  # noqa: F401 — re-export: transitive fixture dep of coalesce_config/git_ops
-    git_ops,  # noqa: F401 — re-export: pytest fixture used by test methods
-    git_repo,  # noqa: F401 — re-export: transitive fixture dep of coalesce_config/git_ops
 )
+
+# git_config and git_repo are requested by the coalesce_config and git_ops fixtures, not by tests.
+from test_merge_queue_coalesce import coalesce_config as coalesce_config
+from test_merge_queue_coalesce import git_config as git_config
+from test_merge_queue_coalesce import git_ops as git_ops
+from test_merge_queue_coalesce import git_repo as git_repo
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -57,9 +59,9 @@ def _solo_gate(target_task_id: str, gate_release: asyncio.Event) -> FakeVerifier
     """A ``VerifyPort`` that parks *target_task_id*'s solo verify on *gate_release*.
 
     Injected as ``SpeculativeMergeWorker(..., verifier=...)``.  A dispatched
-    single reaches it through the ``LocalRunner(run_scoped=self._verifier
-    .run_scoped, task_id=req.task_id)`` built in
-    ``merge_queue.py::SpeculativeMergeWorker._dispatch_item``, and
+    single reaches it through the ``LocalRunner`` a local host slot is acquired
+    with (``orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::placeholder_local_runner``),
+    which binds the injected verifier's ``run_scoped`` and ``task_id=req.task_id``, and
     ``verify_runner.py::LocalRunner.run_merge_verify`` forwards that ``task_id``
     into ``run_scoped``, so the script selects exactly one request rather than
     blocking the first verify positionally.  Every other task verifies green immediately.

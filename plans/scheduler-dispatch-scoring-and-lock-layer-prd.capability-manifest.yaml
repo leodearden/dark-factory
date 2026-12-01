@@ -334,11 +334,19 @@ tasks:
 - label: θ
   task_id: 3824
   title: Durable fairness state across restarts
+  note: 'CANCELLED 2026-12-01 (Leo''s ruling), together with its follow-on task 6952. The reasons
+    are recorded once, in the annotation at θ in plans/scheduler-dispatch-scoring-and-lock-layer-prd.md;
+    task 11063 (the scheduler restart-state gate) owns the restart disposition of what remains.
+    The capability verdicts below are OPEN and MOOT, kept as the record of the original design.
+    κ (3826) no longer depends on this task, so its delivered_checks gate nothing. The
+    scheduler_fairness_state grep is kept unchanged, although that table will never exist, so
+    that this sidecar and task 3824''s metadata.delivered_checks still agree.'
   capabilities:
   - name: sibling-table-not-a-migration
-    binding: capability→producer (self) — grep:orchestrator/src/orchestrator/run_store.py:70,
+    binding: 'capability→producer (self) — grep:orchestrator/src/orchestrator/run_store.py:70,
       scheduler_state is the 4-column pause-only table; a migration would be wrong
-    verdict: PASS
+      [MOOT 2026-12-01: task cancelled; no fairness table will be added.]'
+    verdict: OPEN
     delivered_check:
       kind: grep
       pattern: scheduler_fairness_state
@@ -346,22 +354,33 @@ tasks:
       - orchestrator/src/orchestrator/run_store.py
       expect: present
   - name: no-restore-path-today
-    binding: rejection-check — scheduler.py:6829 writes scheduler_state.json; the
+    binding: 'rejection-check — scheduler.py:6829 writes scheduler_state.json; the
       only reader is fused-memory read_scheduler_state. Confirmed absent restore at
-      decompose
-    verdict: PASS
+      decompose [MOOT 2026-12-01: task cancelled; task 11063 owns the restart disposition.]'
+    verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: task 3824 cancelled 2026-12-01 (Leo); nothing to confirm, task 11063 owns
+        the restart disposition
   - name: restored-parks-re-corroborated
-    binding: corroborate-before-acting (INV-3/INV-7) — owner-state park-GC runs immediately
-      after rehydrate, dropping a now-terminal owner's park with reservation_expired
-    verdict: PASS
+    binding: 'corroborate-before-acting (INV-3/INV-7) — owner-state park-GC runs immediately
+      after rehydrate, dropping a now-terminal owner''s park with reservation_expired
+      [MOOT 2026-12-01: task cancelled; pin reservations are rebuilt from the durable
+      pin queue on the first scheduler pass.]'
+    verdict: OPEN
     delivered_check:
       kind: manual
       reason: GC-on-restore ordering is a restart-simulation test property
   - name: backfill-lands-before-park-persistence
-    binding: DAG-direction (D10) — producer:η is UPSTREAM (θ depends η). Park persistence
+    binding: 'DAG-direction (D10) — producer:η is UPSTREAM (θ depends η). Park persistence
       AMPLIFIES the current regime and is NOT simulated; the compensator must land
-      first, enforced by a real edge rather than a config flag
-    verdict: PASS
+      first, enforced by a real edge rather than a config flag [MOOT 2026-12-01: task
+      cancelled; no park persistence is being built.]'
+    verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: task 3824 cancelled 2026-12-01 (Leo); no park persistence will be built,
+        so there is no ordering to confirm
 - label: ι
   task_id: 3825
   title: Below-rank-1 passed-over counting (observability only)
@@ -405,8 +424,9 @@ tasks:
   title: 'Integration gate: the whole seam, end to end'
   capabilities:
   - name: all-legs-produced-upstream
-    binding: DAG-direction — producer:β,γ,δ,η,θ,ι are ALL upstream of κ; no inversion.
-      This is the G5 B+H integration gate and the batch leaf
+    binding: DAG-direction — producer:β,γ,δ,η,ι are ALL upstream of κ; no inversion
+      (θ removed 2026-12-01, task 3824 cancelled and κ's edge on it dropped). This is
+      the G5 B+H integration gate and the batch leaf
     verdict: PASS
   - name: qualifying-chain-head-observable
     binding: 'end-to-end capability — RESOLVED AT DECOMPOSE (R3): task 3534 is pinned
@@ -421,7 +441,7 @@ tasks:
         a repo-state grep
   - name: boundary-sketch-green-e2e
     binding: capability→producer (self) — the task IS the check suite; PRD §6 rows
-      1/2/6/7/8 driven through the REAL scheduler, lock table and override store
+      1/2/6/8 driven through the REAL scheduler (row 7 removed 2026-12-01 with task θ), lock table and override store
     verdict: PASS
     delivered_check:
       kind: manual

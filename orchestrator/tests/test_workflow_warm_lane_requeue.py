@@ -23,6 +23,7 @@ from orchestrator.git_ops import (
     WarmLaneDiskPressure,
     WarmLanePoolExhausted,
 )
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.workflow import WorkflowOutcome
 
 # ---------------------------------------------------------------------------
@@ -42,9 +43,10 @@ async def test_pool_exhausted_returns_requeued(tmp_path: Path):
             "warm-lane pool exhausted for branch '1859'; requeue"
         )
     )
-    outcome = (await wf.run()).outcome
+    report = await wf.run()
 
-    assert outcome == WorkflowOutcome.REQUEUED
+    assert report.outcome == WorkflowOutcome.REQUEUED
+    assert report.requeue_cause is RequeueCause.WARM_LANE_POOL_EXHAUSTED
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +167,7 @@ async def test_steal_failed_returns_requeued(tmp_path: Path):
         'chronic pool pressure does not self-clear — the cap is the bounded '
         'loud path that replaces the per-task BLOCKED+L1 being removed'
     )
+    assert report.requeue_cause is RequeueCause.WARM_LANE_STEAL_FAILED
 
 
 @pytest.mark.asyncio

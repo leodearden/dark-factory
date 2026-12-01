@@ -27,6 +27,7 @@ from escalation.amendments import (
     MAX_AMENDMENT_LINE_CHARS,
     MAX_AMENDMENT_OPTIONS,
     MAX_AMENDMENTS,
+    RepeatScope,
 )
 from escalation.dedupe import DedupeConfig
 from escalation.models import Amendment, Escalation
@@ -158,7 +159,7 @@ class TestQueueAmend:
     def test_archived_record_is_not_found_and_never_resurrected(self, tmp_path):
         queue = EscalationQueue(tmp_path / 'esc')
         l2 = _framed_l2(queue, members=[])
-        assert queue.resolve(l2.id, 'decided') is not None
+        assert queue.resolve(l2.id, 'decided', resolution_class='actionable') is not None
         assert not _record_path(queue, l2.id).exists()
         snapshot = _json_files(queue)
 
@@ -222,6 +223,38 @@ class TestQueueAmend:
         assert again['recorded'] is False
         assert len(_on_disk(queue, l2.id).amendments) == 1
         assert _json_files(queue) == after_real
+
+    def test_a_role_latest_restatement_after_another_writer_is_a_true_no_op(
+        self, tmp_path,
+    ):
+        queue = EscalationQueue(tmp_path / 'esc')
+        l2 = _framed_l2(queue)
+
+        def sweep_flag() -> AmendResult:
+            return queue.amend(
+                l2.id, summary='sweep flag', detail='blocking members: m2',
+                agent_role='sweep', repeat_scope=RepeatScope.ROLE_LATEST,
+            )
+
+        assert sweep_flag()['status'] == 'amended'
+        assert queue.amend(
+            l2.id, summary='watcher framing', detail='unchanged',
+            agent_role='watcher',
+        )['status'] == 'amended'
+        after_watcher = _on_disk(queue, l2.id)
+        snapshot = _json_files(queue)
+
+        again = sweep_flag()
+
+        assert again['status'] == 'repeat_framing'
+        assert again['recorded'] is False
+        stored = _on_disk(queue, l2.id)
+        assert stored.amendments == after_watcher.amendments
+        assert stored.updated_at == after_watcher.updated_at
+        assert _json_files(queue) == snapshot, (
+            "a role's unchanged restatement must not rewrite anything, whoever "
+            'wrote in between'
+        )
 
     def test_empty_framing_is_refused_without_a_write(self, tmp_path):
         queue = EscalationQueue(tmp_path / 'esc')
@@ -375,7 +408,7 @@ class TestAmendEscalationTool:
     async def test_archived_record_is_not_pending_and_untouched(self, tmp_path):
         queue = EscalationQueue(tmp_path / 'esc')
         l2 = _framed_l2(queue, members=[])
-        assert queue.resolve(l2.id, 'decided') is not None
+        assert queue.resolve(l2.id, 'decided', resolution_class='actionable') is not None
         server = create_server(queue, startup_sweep=False)
         snapshot = _json_files(queue)
 

@@ -18,8 +18,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 from shared.cli_invoke import (
@@ -37,6 +39,7 @@ from shared.git_read_rules import git_read_rules
 from shared.transcript_archive import archive_task_transcripts
 
 from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
 from orchestrator.agents.sandbox_dispatch import (
     SandboxUnavailable,
     get_backend,
@@ -47,10 +50,12 @@ from orchestrator.agents.skill_prompt import load_skill_system_prompt
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.completion import merge_completion_eligible
+from orchestrator.reserve_work_class import task_work_class
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
+from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.unblock_types import BlockClass, BlockRecord, classify_block_reason
-from orchestrator.workflow_types import BlockDisposition, classify_failure
+from orchestrator.workflow_types import BlockDisposition, WorkflowState, classify_failure
 
 logger = logging.getLogger(__name__)
 
@@ -276,7 +281,15 @@ def _task_context(task: dict[str, Any] | None) -> _TaskContext:
 # These rules are the first gate, not the write boundary: the boundary is the
 # OS sandbox of _investigation_sandbox_modules. Residual: `git status` may
 # refresh the index's stat cache, which changes no content.
-_GIT_READS = git_read_rules('log', 'diff', 'status', 'show', 'rev-parse', 'ls-files')
+# The CLI reads no settings file (`--setting-sources ''`): the per-investigation
+# config dir symlinks the host's settings files and the worktree's own .claude/
+# settings belong to the task under investigation, so no ambient allow rule
+# reaches this envelope. _INVESTIGATION_ENV_OVERRIDES restores what the host's
+# settings file used to supply: transcript persistence, which the watchdog and
+# the zero-output retry read, and compaction off.
+_GIT_READS = git_read_rules(
+    'log', 'diff', 'status', 'show', 'rev-parse', 'ls-files', 'merge-base', 'ls-tree',
+)
 
 _ALLOWED_TOOLS: list[str] = [
     'Read',
@@ -288,8 +301,10 @@ _ALLOWED_TOOLS: list[str] = [
     'mcp__fused-memory__get_tasks',
 ]
 
-# Defence-in-depth against allow rules the CLI merges from ambient settings
-# files: a deny rule beats an allow rule wherever it came from.
+# With no settings file read, these denies guard against allow rules from
+# managed policy settings (not a settings source, so still applied) and against
+# a future widening of _ALLOWED_TOOLS: a deny rule beats an allow rule wherever
+# it came from.
 _DISALLOWED_TOOLS: list[str] = [
     'Edit',
     'Write',
@@ -316,6 +331,21 @@ _DISALLOWED_TOOLS: list[str] = [
     # Unscoped on purpose: removes the tool from the CLI registry, so no skill loads; SKILL.md invokes none.
     'Skill',
 ]
+
+_GRANTED_TOOLS_LINE: str = (
+    f'**Granted tools:** {", ".join(_ALLOWED_TOOLS)}. '
+    'Every Bash command no rule above admits is denied permanently: a retry is denied again.'
+)
+
+_UNLINKED_TASK_STATE_SOURCES: str = (
+    'Read reviews at the Reviews directory path above, and task metadata with '
+    'mcp__fused-memory__get_task.'
+)
+
+_INVESTIGATION_ENV_OVERRIDES: Mapping[str, str] = MappingProxyType({
+    'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE': '1',
+    'DISABLE_AUTO_COMPACT': '1',
+})
 
 def _investigation_sandbox_modules(config: Any) -> list[str] | None:
     """``[]`` confines a claude investigation to writing ``<worktree>/.task``, where its config dir lives; ``None`` leaves it unconfined.
@@ -518,7 +548,7 @@ async def _skip_covered_reblock(
         event_store.emit(
             EventType.phase_skipped,
             task_id=task_id,
-            phase='blocked',
+            phase=WorkflowState.BLOCKED.value,
             role='unblock_auto',
             data={
                 'reason': 'dry_run_covered',
@@ -582,6 +612,7 @@ async def run_dry_run_unblock(
     cost_store: Any = None,
     block_class: BlockClass | None = None,
     reviews_dir: Path | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> None:
     """Investigate a blocked task and write a proposal to metadata.
 
@@ -596,6 +627,9 @@ async def run_dry_run_unblock(
 
     *reviews_dir* is where this dispatch's reviewers wrote their verdicts;
     when omitted it is the task root's (see ``_reviews_directory``).
+
+    *task_priority* is the scheduler's tier lookup for the allowance
+    reserve's task class; without it the task's own tier is used.
     """
     import time
 
@@ -697,6 +731,8 @@ async def run_dry_run_unblock(
             f'Block reason: {reason}\n'
             f'Detail: {detail or "(none)"}\n'
             f'**Reviews directory:** {_reviews_directory(worktree, task_id, reviews_dir)}\n\n'
+            f'{UNLINKED_TASK_STATE_GUIDANCE} {_UNLINKED_TASK_STATE_SOURCES}\n\n'
+            f'{_GRANTED_TOOLS_LINE}\n\n'
             f'{task_context.block}\n\n'
             'Investigate and emit your structured proposal.'
         )
@@ -727,6 +763,11 @@ async def run_dry_run_unblock(
             event_store=event_store,
             scheduler=scheduler,
             cost_store=cost_store,
+            phase=WorkflowState.BLOCKED,
+        )
+        work_class = task_work_class(
+            project_id=project_id or None, task_id=task_id, role='unblock_auto',
+            lookup=task_priority, own_priority=task_doc.get('priority') if task_doc else None,
         )
 
         async def _one_attempt(session_id: str) -> Any:
@@ -739,6 +780,7 @@ async def run_dry_run_unblock(
                 task_id=task_id,
                 project_id=project_id,
                 role='unblock_auto',
+                work_class=work_class,
                 cap_wait_sanity_secs=_DRY_RUN_CAP_WAIT_SANITY_SECS,
                 # A fire-and-forget read-only investigation has no mid-work
                 # state worth resuming.
@@ -756,6 +798,8 @@ async def run_dry_run_unblock(
                 sandbox_modules=sandbox_modules,
                 allowed_tools=_ALLOWED_TOOLS,
                 disallowed_tools=_DISALLOWED_TOOLS,
+                setting_sources=[],
+                env_overrides=dict(_INVESTIGATION_ENV_OVERRIDES),
                 mcp_config=mcp_config,
                 output_schema=DRY_RUN_PROPOSAL_SCHEMA,
                 effort=decision.effort,
@@ -1086,7 +1130,7 @@ async def run_dry_run_unblock(
             event_store.emit(
                 EventType.invocation_end,
                 task_id=task_id,
-                phase='blocked',
+                phase=WorkflowState.BLOCKED.value,
                 role='unblock_auto',
                 cost_usd=getattr(result, 'cost_usd', 0.0),
                 duration_ms=getattr(result, 'duration_ms', int((time.monotonic() - start_time) * 1000)),

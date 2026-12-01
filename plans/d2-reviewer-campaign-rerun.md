@@ -21,6 +21,14 @@ below is one action.
    ```bash
    RESULTS=/home/leo/src/dark-factory/plans/fable-evidence-package-2026-09-10/campaign-d2
    ```
+3. This runbook's campaign ran its reviewers at a fixed 30 turns, and its
+   incumbent arms (`variant_a`, `variant_a_xhigh`) at a pinned $5. Since task
+   11728 the CLI defaults to production's `max_turns.reviewer`, and since
+   task 11912 those two arms default to production's `budgets.reviewer`. To
+   reproduce the campaign, add `--max-turns 30 --production-budget 5` to every
+   invocation below. That pair reuses the keyless panels already in
+   `$RESULTS`. Without it, the incumbent panels are re-run at production's 90
+   turns and $12, beside them.
 
 The evidence package (`plans/fable-evidence-package-2026-09-10/` and
 its `.md`) is untracked and lives only in the main checkout. That covers its
@@ -175,3 +183,102 @@ Read the three verdicts. Each rule lives in
 
 After the run, `add_memory` the headline numbers and hand the three verdicts
 to the study session.
+
+## 7. After any campaign: ceiling kills
+
+Count, per arm, the reviewer attempts a configured ceiling ended. Since task
+11912 every panel records them in
+`orchestrator/src/orchestrator/evals/reviewer_trial/runner.py::PanelRunResult`'s
+`ceiling_kills`. A campaign resumed with other options writes its keyed panels
+beside the old ones, and the keyless D6/D7 panels stay in place (§1, item 3),
+so one `$RESULTS` can hold several invocations' panels of one cell. The snippet
+therefore counts one invocation. Pass it the `--max-turns` and
+`--production-budget` that invocation ran at, which are 90 and 12 when it
+passed neither. It counts a panel only when the panel's run key records that
+turn cap and the budgets
+`orchestrator/src/orchestrator/evals/reviewer_trial/variants.py::panel_budgets`
+gives its arm. It skips, and counts as skipped, every keyless panel, every
+keyed panel from before task 11912 (whose key records no budgets) and every
+panel of another turn cap or budget. Keyless panels record no ceilings anyway.
+Panels with the same turn cap and budgets but another price table or usage
+gate are still counted. So a campaign whose counts must stand alone runs into a
+fresh `--results-dir`. The snippet spends nothing:
+
+```bash
+uv run python - "$RESULTS" 90 12 <<'PY'
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+from shared.cost_store import CapReason
+from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.evals.reviewer_trial.runner import PanelRunResult
+from orchestrator.evals.reviewer_trial.variants import CAMPAIGN_VARIANTS, campaign_arms, panel_budgets
+
+results, turns, production_budget = Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
+wanted = {
+    arm.name: (turns, panel_budgets(arm, production_budget))
+    for arm in campaign_arms(list(CAMPAIGN_VARIANTS.values()), list(ReviewBriefing))
+}
+arms: set[str] = set()
+skipped = 0
+errors_by_ceiling: Counter[tuple[str, str]] = Counter()
+budget_kills: Counter[str] = Counter()
+for path in sorted(results.glob('trial-*/*.json')):
+    try:
+        panel = PanelRunResult.from_dict(json.loads(path.read_text()))
+    except KeyError:
+        skipped += 1
+        continue
+    key = panel.run_key
+    if key is None or (key.max_turns, key.reviewer_budgets_usd) != wanted.get(panel.variant_name):
+        skipped += 1
+        continue
+    arms.add(panel.variant_name)
+    for ceilings in panel.ceiling_kills.values():
+        budget_kills[panel.variant_name] += ceilings.count(CapReason.BUDGET)
+    for name, review in panel.reviews.items():
+        if review['verdict'] == 'ERROR':
+            ceilings = panel.ceiling_kills.get(name, [])
+            errors_by_ceiling[panel.variant_name, ceilings[-1].value if ceilings else 'none'] += 1
+for arm in sorted(arms):
+    split = {ceiling: errors_by_ceiling[arm, ceiling] for ceiling in ('budget', 'turns', 'none')}
+    print(f'{arm}: ERROR reviews by last ceiling {split}; attempts a budget ended: {budget_kills[arm]}')
+print(f'skipped {skipped} panel(s): keyless, keyed before task 11912, or another invocation')
+PY
+```
+
+Task 11727's round-2 campaign reports these counts with its results. Since
+tasks 11912 and 11964 the incumbent and the Fable 5.2 candidate run at
+production's $12, so a budget kill on any arm is a finding to report, not
+noise.
+
+## 8. Round 2 (task 11727): candidate budgets
+
+Since task 11964, `variant_fable52_solo` pins no budget. It takes production's
+`budgets.reviewer` ($12) like the incumbent, and `--production-budget` moves
+both together. The two arms therefore differ only in model, and a Q1
+replacement is measured at the budget production would dispatch it at.
+
+The measured basis is the finished D6/D7 panels' `total_cost_usd`, retried
+attempts included:
+
+- `variant_fable51_solo_d2` ran at a $10 pin and 30 turns: 192 panels (32
+  originals x 3 trials, plus 96 amendment fixtures). It had 0 ERROR reviews, a
+  p50 of $1.95, a p95 of $3.53, a max of $6.03 and a mean of $2.06.
+- `variant_a_d2` had a mean of $0.55 and a p95 of $0.93. The 3.7x in task
+  11727 is the ratio of the two means. It therefore scales the trial's
+  opus-high arm, not production's $3.10 opus p95.
+- Fable 5.2's list rates are 0.8x Fable 5.1's
+  (`shared/src/shared/process_cost.py::_LIST_RATES`). They are published rates,
+  not yet fitted.
+- Fable spend past 30 turns is unmeasured. The §7 count reports any budget
+  kill per arm.
+
+`variant_codex_sol62` keeps its $5 pin. The pin is inert, because codex
+enforces neither ceiling
+(`shared/src/shared/cli_invoke.py::classify_cap_kill`).
+
+Task 11727's pre-registration must state each arm's budget and turn cap, and
+must name this change (`variant_fable52_solo`, from a $10 pin to production's
+$12, task 11964), so that Leo's go on its cost estimate covers this choice.

@@ -30,6 +30,11 @@ You have been invoked because a task transitioned to `blocked`. The caller has p
 - `**Reviews directory:**` — the absolute path of the task's reviewer verdict files,
   which live in task-scoped storage outside the worktree; `(unavailable: <reason>)`
   means no such path exists for this task, so skip the reviews scan
+- `**Granted tools:**` — the tools and Bash command rules your run holds, rendered from
+  the CLI envelope itself. Any shell command no rule there admits — `cat`, `head`,
+  `tail`, `ls`, `find`, a shell `grep`, or any command with a pipe or a redirection — is
+  denied for the whole session, and a retry is denied again. Read a file with `Read`,
+  search file contents with `Grep`, and list paths with `Glob`
 - the blocked task's own record, rendered as `**Title:**`, `**Description:**` and
   `**Details:**` — each capped per field, with an oversized field clipped and marked
   `... [<field> truncated] ...` so you can see when you are reading a partial value
@@ -63,13 +68,17 @@ Read <worktree>/.task/iterations.jsonl  # execution log: what each agent attempt
 Also scan the `**Reviews directory:**` path from your prompt for reviewer verdict files (`*.json`).
 
 ### 1b. Git state (read-only commands only)
-You run with the task worktree as your working directory, and any command outside your read-only allowlist is denied without a prompt.
+You run with the task worktree as your working directory. The `**Granted tools:**` line lists every Bash command rule you hold: any shell command outside it is denied without a prompt.
 ```bash
 git log --oneline -15
 git diff main...HEAD --stat
 git status --porcelain
+git merge-base --is-ancestor <sha> main   # exit 0: <sha> is on main
+git ls-tree -r --name-only main -- <path>   # prints <path> only if main's tree holds it
 ```
 Use the merge-base/three-dot form `main...HEAD`, not two-dot `main..HEAD` — two-dot charges everything that landed on main since the branch base to the task branch.
+
+Run each git command as written. The Bash result already reports a non-zero exit status, so do not append `echo $?`. A `$` expansion or a `$(...)` substitution gets the whole command denied, even when a rule admits every git command in it. So does a backslash-escaped space: quote an argument that holds a space instead, e.g. `--format='%h %s'`.
 
 ### 1c. Task metadata
 ```
@@ -112,14 +121,16 @@ investigation is running on the **merge-stage completion mode** path
 the general risk assessment above: only label `risk_label: "low"` for
 **MECHANICAL** completion classes:
 
-- **Rebase/conflict resolution** confined strictly to files that are
-  already part of the task's own diff (no edits outside the task's
-  declared footprint).
 - **Import/type/lint repairs** against the new `main` tip (e.g. a renamed
   symbol, a moved module, a newly-strict lint rule) — small, mechanical,
   and clearly attributable to the main-tip move.
 - Under a **small line cap** — a handful of lines, not a substantive
   rewrite.
+
+A **rebase conflict against `main` is never `low` in this mode**: the
+low-risk skill aborts on any conflict at its rebase step, so a `low` label
+would only spend an unattended run to end in an abort. Label it `medium` or
+`human-review-required`.
 
 Anything **semantic** — logic edits, a genuinely new test failure unrelated
 to the main-tip move, cross-module changes, or any edit outside the task's

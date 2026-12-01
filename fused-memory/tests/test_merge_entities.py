@@ -973,11 +973,9 @@ class TestMemoryServiceMergeEntities:
     """MemoryService.merge_entities() delegates to graphiti backend with journaling."""
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with mocked graphiti backend."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.graphiti.merge_entities = AsyncMock(return_value={
             'surviving_uuid': 'sur-uuid',
             'surviving_name': 'SurvivingName',
@@ -986,7 +984,6 @@ class TestMemoryServiceMergeEntities:
             'edges_redirected': {'outgoing_redirected': 2, 'incoming_redirected': 1, 'inter_node_deleted': 0},
             'surviving_summary': {'before': 'old', 'after': 'new', 'edge_count': 3},
         })
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc
@@ -1005,9 +1002,7 @@ class TestMemoryServiceMergeEntities:
     @pytest.mark.asyncio
     async def test_logs_via_write_journal_when_present(self, service):
         """Logs write op via write journal when journal is set."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.merge_entities(
             deprecated_uuid='dep-uuid',
             surviving_uuid='sur-uuid',
@@ -1022,9 +1017,7 @@ class TestMemoryServiceMergeEntities:
     @pytest.mark.asyncio
     async def test_journal_params_contain_both_uuids(self, service):
         """Journal params dict contains both deprecated_uuid and surviving_uuid."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.merge_entities(
             deprecated_uuid='dep-uuid',
             surviving_uuid='sur-uuid',
@@ -1038,9 +1031,8 @@ class TestMemoryServiceMergeEntities:
     @pytest.mark.asyncio
     async def test_journal_failure_does_not_mask_success(self, service):
         """Journal failure does not prevent returning successful result."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock(side_effect=RuntimeError('journal down'))
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
+        mock_journal.log_write_op.side_effect = RuntimeError('journal down')
         result = await service.merge_entities(
             deprecated_uuid='dep-uuid',
             surviving_uuid='sur-uuid',
@@ -1054,9 +1046,7 @@ class TestMemoryServiceMergeEntities:
         service.graphiti.merge_entities = AsyncMock(
             side_effect=ValueError('node not found')
         )
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         with pytest.raises(ValueError, match='node not found'):
             await service.merge_entities(
                 deprecated_uuid='dep-uuid',
@@ -1066,17 +1056,6 @@ class TestMemoryServiceMergeEntities:
         mock_journal.log_write_op.assert_awaited_once()
         call_kwargs = mock_journal.log_write_op.call_args[1]
         assert call_kwargs.get('success') is False
-
-    @pytest.mark.asyncio
-    async def test_works_without_journal(self, service):
-        """Works correctly when no write journal is set."""
-        service._write_journal = None
-        result = await service.merge_entities(
-            deprecated_uuid='dep-uuid',
-            surviving_uuid='sur-uuid',
-            project_id='dark_factory',
-        )
-        assert result['surviving_uuid'] == 'sur-uuid'
 
 
 # ---------------------------------------------------------------------------

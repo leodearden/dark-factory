@@ -14,17 +14,22 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import shlex
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import pytest_asyncio
 import yaml
 from _fm_helpers import load_script_module
+from _invocation_ledger import invocation_rows
+from _invocation_tokens import agent_result_with_tokens
 from _link_heal_harness import (
     ALL_LINK_HEAL_PREFIXES,
     COMPLETION_META,
@@ -41,8 +46,9 @@ from _link_heal_harness import (
     build_harness,
 )
 from escalation.queue import EscalationQueue
+from shared.cli_invoke import invoke_with_cap_retry
 
-from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
+from fused_memory.maintenance.link_adjudicator import AdjudicationFailure, configured_adjudicator
 from fused_memory.maintenance.link_heal import RunCounts, Verdict
 from fused_memory.maintenance.link_heal_calibration import load_soak_population
 from fused_memory.maintenance.link_heal_executor import (
@@ -68,8 +74,10 @@ from fused_memory.maintenance.link_heal_store import (
     ToolCaller,
     text_sha256,
 )
+from fused_memory.models.invocation_ledger import LedgerRole, invocations_ledger_path
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.server.grouped_read import SIGHTING_KIND
+from fused_memory.server.main import _resolve_curator_cost_store_path
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'link_heal.py'
 
@@ -113,6 +121,10 @@ class Workspace:
     @property
     def reports_dir(self) -> Path:
         return self.root / 'reports'
+
+    @property
+    def metrics_root(self) -> Path:
+        return self.root / 'memory-evals'
 
     def write_config(
         self, *, max_actions_per_run: int = 25, link_heal: Mapping[str, Any] | None = None,
@@ -188,23 +200,25 @@ def workspace(tmp_path) -> Workspace:
     return made
 
 
-async def _harness(mock_config, tmp_path: Path, prefixes: list[str]):
-    built = await build_harness(mock_config, tmp_path, metadata_patch_prefixes=prefixes)
+async def _harness(build_memory_service, mock_config, tmp_path: Path, prefixes: list[str]):
+    built = await build_harness(
+        build_memory_service, mock_config, tmp_path, metadata_patch_prefixes=prefixes,
+    )
     yield built
     await built.journal.close()
     assert_store_invariants(built)
 
 
 @pytest_asyncio.fixture
-async def harness(mock_config, tmp_path):
-    async for built in _harness(mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
+async def harness(build_memory_service, mock_config, tmp_path):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
         yield built
 
 
 @pytest_asyncio.fixture
-async def unadmitted(mock_config, tmp_path):
+async def unadmitted(build_memory_service, mock_config, tmp_path):
     """A server whose metadata allowlist does not admit ``link-heal-``."""
-    async for built in _harness(mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
         yield built
 
 
@@ -238,7 +252,7 @@ def env_for(
         census_for=lambda _config: contextlib.nullcontext(census or harness.mem0),
         ledger_dir_for=lambda _config: workspace.ledger_dir,
         home_root_for=lambda _config: str(workspace.home_root),
-        adjudicator_for=lambda _config: adjudicate,
+        adjudicator_for=lambda _config, _ledger: adjudicate,
     )
 
 
@@ -336,6 +350,17 @@ class TestStatus:
         assert NO_WRITING_RUN in lines
 
     @pytest.mark.asyncio
+    async def test_a_run_that_asked_no_adjudicator_names_no_invocations_run(
+        self, harness, workspace, capsys,
+    ):
+        env = env_for(harness, workspace)
+        planned = await plan_from(env, workspace, seed_corpus(harness, workspace, 1), capsys)
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        assert 'invocations none' in run_line(status_lines(capsys), planned['run_id'])
+
+    @pytest.mark.asyncio
     async def test_a_zero_action_apply_is_a_writing_run(self, harness, workspace, capsys):
         env = env_for(harness, workspace)
         code, applied = await apply(env, workspace, capsys)
@@ -358,6 +383,20 @@ class TestStatus:
         assert await run_cli(env, workspace, 'status') == 0
 
         assert str(workspace.data_dir.resolve() / LEDGER_FILENAME) in capsys.readouterr().out
+
+    def test_adjudicator_rows_land_in_the_servers_invocations_ledger_from_any_cwd(
+        self, workspace, monkeypatch,
+    ):
+        workspace.config_path.write_text(yaml.safe_dump({
+            'reconciliation': {'data_dir': 'data/reconciliation'},
+        }))
+        monkeypatch.chdir(workspace.root)
+
+        config = cli.load_config(str(workspace.config_path))
+
+        assert invocations_ledger_path(cli.config_ledger_dir(config)) == (
+            _resolve_curator_cost_store_path(config)
+        )
 
 
 class TestPlan:
@@ -604,6 +643,18 @@ class TestApplyAndUndo:
         assert undone['outcome'] == 'complete'
 
     @pytest.mark.asyncio
+    async def test_commands_that_never_adjudicate_never_open_the_invocations_ledger(
+        self, harness, workspace, capsys,
+    ):
+        env = env_for(harness, workspace)
+        await plan_from(env, workspace, seed_corpus(harness, workspace, 2), capsys)
+        _code, applied = await apply(env, workspace, capsys)
+
+        assert await run_cli(env, workspace, 'undo', '--run', applied['run_id']) == 0
+
+        assert not invocations_ledger_path(workspace.ledger_dir).exists()
+
+    @pytest.mark.asyncio
     async def test_config_is_read_afresh_at_every_run(self, harness, workspace, capsys):
         env = env_for(harness, workspace)
         await plan_from(env, workspace, seed_corpus(harness, workspace, 4), capsys)
@@ -662,6 +713,7 @@ class TestExitCodes:
         (RunCounts(), 0),
         (RunCounts(skipped_cap=3, caps_bit=('max_actions_per_run',)), 0),
         (RunCounts(skipped_stale=2), 0),
+        (RunCounts(adjudication_capped=3), 0),
         (RunCounts(failed=1), 1),
         (RunCounts(read_failed=1), 1),
         (RunCounts(failed=3, not_attempted=4, stopped_by='write_failure_streak'), 1),
@@ -690,6 +742,26 @@ def always(answer: Answer) -> FakeAdjudicator:
 async def plan_adjudicated(env: Any, workspace: Workspace, capsys, *argv: str) -> tuple[int, dict[str, Any]]:
     code = await run_cli(env, workspace, 'plan', '--from-adjudicator', *argv)
     return code, printed_report(capsys)
+
+
+def ledgered_adjudicator(answer: Verdict):
+    """An ``adjudicator_for`` building the production adjudicator over the run's ledger,
+    with only the CLI subprocess replaced: every one-pair shard is answered *answer*."""
+    served = agent_result_with_tokens(
+        success=True,
+        structured_output={'verdicts': [{'id': 'p1', 'verdict': answer.value, 'reason': 'r'}]},
+        cost_usd=0.1,
+    )
+
+    def adjudicator_for(config, ledger):
+        return configured_adjudicator(
+            config.link_heal,
+            brief_text='Judge each pair.',
+            invoke=partial(invoke_with_cap_retry, invoke_fn=AsyncMock(return_value=served)),
+            ledger=ledger,
+        )
+
+    return adjudicator_for
 
 
 class TestPlanFromAdjudicator:
@@ -764,6 +836,52 @@ class TestPlanFromAdjudicator:
 
         assert code == 0
         assert sorted(pair.child_text for pair in fake.pairs) == ['cli sighting 100', 'cli sighting 200']
+
+    @pytest.mark.asyncio
+    async def test_the_adjudicator_writes_to_the_run_invocation_ledger(
+        self, harness, workspace, capsys,
+    ):
+        seed_unrated_sightings(harness, 1)
+        fake = always(Verdict.EXTENDS)
+        ledgers = []
+
+        def adjudicator_for(_config, ledger):
+            ledgers.append(ledger)
+            return fake
+
+        env = dataclasses.replace(env_for(harness, workspace), adjudicator_for=adjudicator_for)
+        code, _report = await plan_adjudicated(env, workspace, capsys, '--project', DF)
+
+        assert code == 0
+        (ledger,) = ledgers
+        assert ledger.role is LedgerRole.LINK_ADJUDICATOR
+        assert ledger.project_id == resolve_project_id(str(workspace.home_root))
+        assert ledger.run_id
+        assert ledger.cost_store is not None
+        assert invocations_ledger_path(workspace.ledger_dir).exists()
+
+    @pytest.mark.asyncio
+    async def test_a_plan_runs_invocations_rows_are_reachable_from_its_ledger_run_id(
+        self, harness, workspace, capsys,
+    ):
+        workspace.write_config(link_heal={'shard_size': 1})
+        seed_unrated_sightings(harness, 2)
+        env = dataclasses.replace(
+            env_for(harness, workspace), adjudicator_for=ledgered_adjudicator(Verdict.EXTENDS),
+        )
+        code, report = await plan_adjudicated(env, workspace, capsys, '--project', DF)
+        assert code == 0
+
+        assert await run_cli(env, workspace, 'status') == 0
+
+        named = re.search(r'invocations (\S+)', run_line(status_lines(capsys), report['run_id']))
+        assert named is not None
+        invocation_id = named.group(1)
+        rows = await invocation_rows(invocations_ledger_path(workspace.ledger_dir))
+        assert len(rows) == 2
+        assert {row['run_id'] for row in rows} == {invocation_id}
+        assert {row['role'] for row in rows} == {LedgerRole.LINK_ADJUDICATOR.value}
+        assert workspace.runs()[0].invocation_run_id == invocation_id
 
     @pytest.mark.asyncio
     async def test_project_defaults_to_the_home_project(self, harness, workspace, capsys):
@@ -1109,10 +1227,12 @@ ITEMS = FIXTURES / 'link_heal_calibration_items.json'
 
 
 def sweep_env_for(harness: LinkHealHarness, workspace: Workspace, **kwargs: Any) -> Any:
-    """:func:`env_for`, with the reports under *workspace* and the clock at :data:`SWEEP_NOW`."""
+    """:func:`env_for`, with the reports and metrics under *workspace* and the clock at
+    :data:`SWEEP_NOW`."""
     return dataclasses.replace(
         env_for(harness, workspace, **kwargs),
         reports_dir_for=lambda _config: workspace.reports_dir,
+        metrics_root=workspace.metrics_root,
         now=lambda: SWEEP_NOW,
     )
 
@@ -1154,6 +1274,43 @@ class TestSweep:
         assert Path(report['report_path']).parent == workspace.reports_dir
         assert report['counts']['plan']['examined'] == 0
         assert report['counts']['apply'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_leaves_its_metrics_and_the_summary(self, harness, workspace, capsys):
+        code, report = await sweep(sweep_env_for(harness, workspace), workspace, capsys, '--dry-run')
+
+        assert code == 0
+        for key in ('metrics_json', 'summary_json'):
+            assert Path(report[key]).is_file()
+            assert Path(report[key]).parent == workspace.metrics_root / 'link-heal'
+        assert report['metrics_unwritten'] is None
+
+    @pytest.mark.asyncio
+    async def test_metrics_it_cannot_write_exit_1_and_say_why(self, harness, workspace, capsys):
+        blocker = workspace.root / 'a-regular-file'
+        blocker.write_text('')
+        env = dataclasses.replace(sweep_env_for(harness, workspace), metrics_root=blocker / 'm')
+
+        code, report = await sweep(env, workspace, capsys, '--dry-run')
+
+        assert code == 1
+        assert report['metrics_unwritten'].startswith('NotADirectoryError')
+        assert Path(report['report_path']).is_file()
+
+    @pytest.mark.asyncio
+    async def test_the_configured_cap_bounds_the_pairs_asked(self, harness, workspace, capsys):
+        workspace.write_config(link_heal={'max_adjudications_per_run': 1})
+        seed_sightings_created(harness, range(100, 102))
+        fake = always(Verdict.EXTENDS)
+
+        code, report = await sweep(
+            sweep_env_for(harness, workspace, adjudicator=fake), workspace, capsys,
+            '--dry-run', '--project', DF,
+        )
+
+        assert code == 0
+        assert len(fake.pairs) == 1
+        assert report['counts']['plan']['adjudication_capped'] == 1
 
     @pytest.mark.asyncio
     async def test_since_and_project_bound_what_is_examined(self, harness, workspace, capsys):

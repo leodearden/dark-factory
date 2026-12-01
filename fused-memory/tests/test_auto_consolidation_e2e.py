@@ -1,8 +1,13 @@
-"""Auto-consolidation end to end: the integration gate (task 5243, PRD task eta).
+"""Auto-consolidation end to end: the integration gate (tasks 5243 and 10608).
 
-One test per row of the boundary-test sketch in
-``plans/memory-auto-consolidation-prd.md`` §5 (B1-B13); the table itself lives
-there and is not restated here.
+One test per row of two boundary-test sketches; the tables live in the PRDs
+and are not restated here:
+
+- ``plans/memory-auto-consolidation-prd.md`` §5: ``test_b<N>_...`` for B1-B3,
+  B5-B7 and B9-B13. B4 and B8 asserted a filed curator gate, which the
+  executor no longer files; A2, A3 and A16 replace them.
+- ``plans/consolidation-adjudicator-prd.md`` §5: ``test_a<N>_...`` for A1-A21,
+  the adjudicated executor.
 
 The rows drive the REAL path rather than the executor alone. A
 ``MemoryConsolidator`` runs its full-cycle ``run()``; the stubbed Stage-1 LLM
@@ -11,7 +16,8 @@ the post-step reads what the tool wrote. The Mem0 corpus is the stateful fake
 from ``tests/_auto_consolidation_fakes.py`` grafted onto the stage's memory
 service, and the tool server is built over that same service, so the tool and
 the executor share one config object. The recon ledger and the escalation
-queue are real, on ``tmp_path``.
+queue are real, on ``tmp_path``. The adjudicator is a scripted wiring
+(``World.adjudicator``) whose identity the ledger fixture calibrates.
 
 INV-10: every row that depends on the executor runs twice. Its ``reverted``
 twin replaces the stage's ``run_auto_consolidation`` with a no-op and must fail
@@ -24,16 +30,28 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
+import functools
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+from _adjudicator_doubles import (
+    Answer,
+    EvalAnswerKey,
+    ScriptedResponses,
+    connection_error,
+    keep_all_reply,
+    reply_json,
+    sdk_timeout,
+    verdict_reply,
+)
 from _auto_consolidation_fakes import (
     CATEGORY,
     PROJECT_ID,
@@ -44,6 +62,15 @@ from _auto_consolidation_fakes import (
     new_id,
     propose,
 )
+from _auto_consolidation_wiring import (
+    answer_eval_cases,
+    keep_shown_reply,
+    requests_of,
+    scripted_wiring,
+    seed_passed_calibration,
+    settings_for,
+    shown_member_ids,
+)
 from _fastmcp_tool_result import tool_result_dict
 from _fused_memory_tool_surface import (
     FUSED_MEMORY_TOOL_PREFIX,
@@ -51,22 +78,36 @@ from _fused_memory_tool_surface import (
     fused_memory_names,
     registered_fused_memory_tools,
 )
+from _pre_adjudicator_outcome import pre_adjudicator_outcome
 from _tool_surface_classification import assert_tool_surface_classified
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from mcp.server.fastmcp import FastMCP
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
-from shared.task_metadata import HUMAN_CURATOR_ADJUDICATED_AT_KEY, HUMAN_CURATOR_GATE_KEY
 
 from fused_memory.config.schema import (
     ConsolidationAutoConfig,
     FusedMemoryConfig,
     ReconciliationConfig,
 )
-from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
+from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.reconciliation.consolidation_adjudicator import Decision
+from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
+    EVAL_SET_PATH,
+    MAX_UNANSWERED,
+    STALL_BACKOFF,
+    TRANSPORT_ATTEMPTS,
+    BoundName,
+    CalibrationRecord,
+    CalibrationState,
+    case_exclusion,
+    load_eval_set,
+)
 from fused_memory.reconciliation.consolidation_auto import AutoOutcome, build_auto_canonical
+from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
+from fused_memory.reconciliation.consolidation_auto_attempts import read_attempts
 from fused_memory.reconciliation.consolidation_auto_executor import (
     BACKLOG_CATEGORY,
     REFUSED_CATEGORY,
@@ -76,8 +117,13 @@ from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.reconciliation.consolidation_proposal import (
     PROPOSER_AGENT_ID,
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
+    AdjudicationRecord,
     ProposalOutcome,
+    ProposalRef,
+    adjudicator_calibration_key,
+    members_key,
     outcome_from_record,
+    refusal_streak,
 )
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
@@ -92,9 +138,10 @@ from fused_memory.reconciliation.task_filter import filter_task_tree
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
+if TYPE_CHECKING:
+    from openai.types.responses import ResponseFormatTextConfigParam
+
 TOPIC = 'e2e-topic-alpha'
-#: A second topic whose token-Jaccard against TOPIC stays under slug_collision_jaccard.
-HAZARD_TOPIC = 'e2e-corrected-incumbent'
 RATIONALE = 'These records state the same rule in different words.'
 #: The curator sitting, one of the reversal's two callers (PRD C4).
 REVERT_AGENT = 'curator-auto-consolidation-revert'
@@ -131,15 +178,11 @@ class CycleResult:
     emissions: tuple[dict[str, Any], ...]
 
 
-@dataclass(frozen=True)
-class FiledGate:
-    """One task the raw backend accepted, as it received it."""
-
-    task_id: str
-    project_root: str
-    title: str
-    description: str
-    metadata: dict[str, Any]
+class Mem0Writes(NamedTuple):
+    updates: int
+    adds: int
+    deletes: int
+    pointer_records: int
 
 
 @dataclass
@@ -147,8 +190,8 @@ class World:
     """One Stage-1 instance over the fake corpus, the real ledger and the real queue.
 
     ``fake`` is for seeding and inspection; the stage, the tool and a revert all
-    reach the corpus through ``stage.memory``. ``accepted_tasks`` pairs each
-    accepted ``add_task`` call's kwargs with the id the backend returned.
+    reach the corpus through ``stage.memory``. ``tasks`` records every
+    ``add_task`` the stage's task backend receives.
     """
 
     stage: MemoryConsolidator
@@ -159,7 +202,20 @@ class World:
     server: FastMCP
     project_id: str
     project_root: str
-    accepted_tasks: list[tuple[dict[str, Any], str]]
+    adjudicator: AdjudicatorWiring = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.adjudicator = scripted_wiring(config=self.fake.config.consolidation_auto)
+
+    def script(self, answer: Answer | None = None, *, eval_set_path: Path = EVAL_SET_PATH) -> None:
+        """Answer the adjudicator's calls from *answer*, calibrating against *eval_set_path*.
+
+        It must precede the first call, which would otherwise go to the default script.
+        """
+        assert self.requests() == [], 'the adjudicator was scripted after its first call'
+        self.adjudicator = scripted_wiring(
+            answer, config=self.fake.config.consolidation_auto, eval_set_path=eval_set_path,
+        )
 
     async def cycle(
         self,
@@ -167,8 +223,14 @@ class World:
         *,
         emit: Sequence[Emission] = (),
         active_tasks: Sequence[dict[str, Any]] = (),
+        now: datetime | None = None,
     ) -> CycleResult:
-        """One full Stage-1 cycle whose LLM turn emits *emit*, over *active_tasks*."""
+        """One full Stage-1 cycle whose LLM turn emits *emit*, over *active_tasks*.
+
+        The stage's executor binding, whichever it is (INV-10's no-op twin
+        included), is called with this world's adjudicator and the clock *now*
+        (None: the executor's own).
+        """
         self.stage.filtered_task_tree = filter_task_tree({'tasks': list(active_tasks)})
         emissions: list[dict[str, Any]] = []
 
@@ -180,7 +242,15 @@ class World:
                 stage=StageId.memory_consolidator, started_at=now, completed_at=now, stats={},
             )
 
-        with patch.object(BaseStage, 'run', new=llm_turn):
+        executor = functools.partial(
+            memory_consolidator_module.run_auto_consolidation,
+            adjudicator=self.adjudicator,
+            now=now,
+        )
+        with (
+            patch.object(BaseStage, 'run', new=llm_turn),
+            patch.object(memory_consolidator_module, 'run_auto_consolidation', new=executor),
+        ):
             report = await self.stage.run(
                 events=[],
                 watermark=Watermark(project_id=self.project_id),
@@ -225,22 +295,45 @@ class World:
             esc for esc in self.queue.get_pending() if category is None or esc.category == category
         ]
 
+    def findings(self, finding: str) -> list[Escalation]:
+        """The pending executor records whose summary names *finding*."""
+        return [esc for esc in self.pending(REFUSED_CATEGORY) if finding in esc.summary]
+
+    def requests(self) -> list[dict[str, Any]]:
+        """Every request this world's adjudicator has answered, calibration runs included."""
+        return requests_of(self.adjudicator)
+
+    async def calibration(self) -> CalibrationRecord:
+        """The calibration row of this world's adjudicator identity, which must exist."""
+        row = await self.ledger.get_by_identity(
+            **adjudicator_calibration_key(self.adjudicator.identity),
+        )
+        assert row is not None, f'no calibration row for {self.adjudicator.identity[:12]}'
+        return CalibrationRecord.from_ledger_record(row)
+
+    async def attempt_count(self, member_ids: Sequence[str]) -> int | None:
+        """The live adjudication attempts of *member_ids* as the corpus holds them; None if none."""
+        key = members_key(member_ids, {m: self.fake.records.get(m) for m in member_ids})
+        attempts = await read_attempts(self.ledger, self.project_id, key, now=datetime.now(UTC))
+        return None if attempts is None else attempts.count
+
     async def cycle_summary_stats(self, run_id: str) -> dict[str, Any]:
         """The stats Stage 1's cycle-summary ledger row recorded for *run_id*."""
         rows = await self.ledger.list_by_kind(self.project_id, 'cycle_summary', 'active')
         row = _only([r for r in rows if r.run_id == run_id], 'cycle summary row')
         return json.loads(row.payload_json)['stats']
 
-    def mem0_writes(self) -> tuple[int, int, int]:
-        """Update, add and delete awaits on the corpus.
+    def mem0_writes(self) -> Mem0Writes:
+        """Update, add and delete awaits on the corpus, and the executor's pointer records.
 
-        ``add_system_record`` is left out: every full cycle's cycle-summary
-        mirror writes one, so a cycle that wrote nothing still awaits it.
+        Other system records are left out: every full cycle's cycle-summary
+        mirror writes one, so a cycle that wrote nothing still adds it.
         """
-        return (
-            self.fake.update_memory.await_count,
-            self.fake.add_memory.await_count,
-            self.fake.delete_memory.await_count,
+        return Mem0Writes(
+            updates=self.fake.update_memory.await_count,
+            adds=self.fake.add_memory.await_count,
+            deletes=self.fake.delete_memory.await_count,
+            pointer_records=len(self.system_records('auto_consolidation')),
         )
 
     def corpus_snapshot(self) -> dict[str, dict[str, Any]]:
@@ -263,28 +356,6 @@ class World:
             *(c for c in counts if 'recon_pool' not in c.kwargs.get('filters', {})),
         ]
 
-    def filed_gates(self) -> list[FiledGate]:
-        """Every task the raw backend accepted, metadata parsed from the JSON it received."""
-        return [
-            FiledGate(
-                task_id=task_id,
-                project_root=kwargs['project_root'],
-                title=kwargs['title'],
-                description=kwargs['description'],
-                metadata=json.loads(kwargs['metadata']),
-            )
-            for kwargs, task_id in self.accepted_tasks
-        ]
-
-    def as_open_gate(self, gate: FiledGate) -> dict[str, Any]:
-        """*gate* as the task tree carries a filed human gate awaiting its curator."""
-        return {
-            'id': int(gate.task_id),
-            'status': 'blocked',
-            'title': gate.title,
-            'metadata': gate.metadata,
-        }
-
 
 def build_world(
     tmp_path: Path,
@@ -303,19 +374,12 @@ def build_world(
     memory.recon_ledger = ledger
     memory.config.consolidation_auto = fake.config.consolidation_auto
     memory.config.mem0_update = fake.config.mem0_update
-    memory.durable_queue = None
+    del memory.durable_queue
     queue = EscalationQueue(tmp_path / 'esc')
     stage._escalation_queue = queue
     tasks = FakeTaskBackend()
-    accepted: list[tuple[dict[str, Any], str]] = []
-
-    async def add_task(**kwargs: Any) -> dict[str, str]:
-        added = await tasks.add_task(**kwargs)
-        accepted.append((kwargs, added['id']))
-        return added
-
     assert stage.taskmaster is not None
-    stage.taskmaster.add_task = AsyncMock(side_effect=add_task)
+    stage.taskmaster.add_task = tasks.add_task
     return World(
         stage=stage,
         fake=fake,
@@ -325,7 +389,6 @@ def build_world(
         server=create_mcp_server(memory),
         project_id=project_id,
         project_root=stage.project_root,
-        accepted_tasks=accepted,
     )
 
 
@@ -398,12 +461,33 @@ def outcome(row: ReconLedgerRecord) -> ProposalOutcome:
     return recorded
 
 
+def keep_first(n: int) -> Answer:
+    """An answer that proceeds keeping the first *n* members each request shows."""
+    return lambda request: verdict_reply(Decision.proceed, shown_member_ids(request)[:n])
+
+
+def adjudicated(landed: ProposalOutcome) -> AdjudicationRecord:
+    assert landed.adjudication is not None, f'the {landed.state!r} outcome carries no adjudication'
+    return landed.adjudication
+
+
 async def _no_executor(*_args: Any, **_kwargs: Any) -> None:
     return None
 
 
 @pytest_asyncio.fixture
 async def ledger(tmp_path):
+    """The ledger with every world's adjudicator identity calibrated (``pass``)."""
+    store = ReconLedgerStore(tmp_path / 'ledger.db')
+    await store.initialize()
+    await seed_passed_calibration(store, settings_for(enabled_config()), now=datetime.now(UTC))
+    yield store
+    await store.close()
+
+
+@pytest_asyncio.fixture
+async def uncalibrated_ledger(tmp_path):
+    """The ledger with no calibration row, so a world's first cycle calibrates inline."""
     store = ReconLedgerStore(tmp_path / 'ledger.db')
     await store.initialize()
     yield store
@@ -585,86 +669,36 @@ def _hazard_cluster(world: World, topic: str) -> list[str]:
     return [*world.fake.seed_many(3), incumbent]
 
 
-@REQUIRES_EXECUTOR
-@pytest.mark.asyncio
-async def test_b4_correction_on_the_incumbent_files_a_curator_gate(world):
-    member_ids = _hazard_cluster(world, TOPIC)
-    corpus = world.corpus_snapshot()
-    writes = world.mem0_writes()
+#: A curator gate filed before the executor stopped filing them, still open.
+OPEN_GATE_ID = 4242
 
-    result = await world.cycle('run-b4', emit=[Emission(TOPIC, member_ids)])
 
-    gate = _only(world.filed_gates(), 'gate')
-    assert gate.project_root == world.project_root
-    assert gate.metadata[HUMAN_CURATOR_GATE_KEY] is True
-    assert gate.metadata['task_kind'] == 'deterministic'
-    assert gate.metadata['always_escalates'] is True
-    block = gate.metadata[GATE_METADATA_KEY]
-    assert block['topic'] == TOPIC
-    assert block['provenance']['observed_members'] == member_ids
-    assert block['provenance']['authoritative'] is False
-    assert 'canonical_carries_correction' in block['auto_refusal']['reason_codes']
-    assert 'canonical_carries_correction' in gate.description
-    assert HUMAN_CURATOR_ADJUDICATED_AT_KEY in gate.description
-    assert deterministic_task_error(
-        gate.metadata['task_kind'], gate.metadata, world.project_root,
-    ) is None
-
-    assert world.mem0_writes() == writes
-    assert world.corpus_snapshot() == corpus
-    assert world.system_records('auto_consolidation') == []
-    row = await world.row(TOPIC, 'run-b4')
-    assert row.state == 'gated'
-    assert outcome(row).gate_task_id == gate.task_id
-    assert result.report.stats['auto_consolidation_gates_filed'] == 1
+def _open_gate(topic: str) -> dict[str, Any]:
+    """The task tree's open human gate on *topic*."""
+    return {
+        'id': OPEN_GATE_ID,
+        'status': 'blocked',
+        'metadata': {'operational_mode': 'gate', GATE_METADATA_KEY: {'topic': topic}},
+    }
 
 
 @REQUIRES_EXECUTOR
 @pytest.mark.asyncio
 async def test_b5_an_open_gate_makes_re_emission_a_noop_naming_it(world):
     member_ids = _hazard_cluster(world, TOPIC)
-    await world.cycle('run-b5-1', emit=[Emission(TOPIC, member_ids)])
-    gate = _only(world.filed_gates(), 'gate')
     corpus = world.corpus_snapshot()
     writes = world.mem0_writes()
 
-    result = await world.cycle(
-        'run-b5-2', emit=[Emission(TOPIC, member_ids)], active_tasks=[world.as_open_gate(gate)],
-    )
+    await world.cycle('run-b5', emit=[Emission(TOPIC, member_ids)], active_tasks=[_open_gate(TOPIC)])
 
-    row = await world.row(TOPIC, 'run-b5-2')
+    row = await world.row(TOPIC, 'run-b5')
     assert row.state == 'addressed'
     assert outcome(row).verdict is AutoOutcome.NOOP
     assert outcome(row).reason_codes == ('already_gated',)
-    assert outcome(row).gate_task_id == gate.task_id
-    assert len(world.tasks.calls) == 1
-    assert result.report.stats['auto_consolidation_gates_filed'] == 0
+    assert outcome(row).gate_task_id == str(OPEN_GATE_ID)
+    assert world.tasks.calls == []
     assert world.mem0_writes() == writes
     assert world.corpus_snapshot() == corpus
-
-
-@REQUIRES_EXECUTOR
-@pytest.mark.asyncio
-async def test_b8_supervised_cycle_records_dry_runs_and_still_gates_hazards(tmp_path, ledger):
-    world = build_world(tmp_path, ledger, config=enabled_config(enabled=False))
-    fresh = world.fake.seed_many(5)
-    hazard = _hazard_cluster(world, HAZARD_TOPIC)
-    corpus = world.corpus_snapshot()
-    writes = world.mem0_writes()
-
-    result = await world.cycle(
-        'run-b8', emit=[Emission(TOPIC, fresh), Emission(HAZARD_TOPIC, hazard)],
-    )
-
-    assert (await world.row(TOPIC, 'run-b8')).state == 'dry_run'
-    assert result.report.stats['auto_consolidations_dry_run'] == 1
-    assert result.report.stats['auto_consolidations'] == 0
-    assert world.mem0_writes() == writes
-    assert world.corpus_snapshot() == corpus
-    assert world.system_records('auto_consolidation') == []
-    gate = _only(world.filed_gates(), 'gate')
-    assert gate.metadata[GATE_METADATA_KEY]['topic'] == HAZARD_TOPIC
-    assert (await world.row(HAZARD_TOPIC, 'run-b8')).state == 'gated'
 
 
 @pytest.mark.asyncio
@@ -720,7 +754,7 @@ async def test_b7_an_aged_oversized_row_is_refused_in_stage_and_the_streak_escal
 @REQUIRES_EXECUTOR
 @pytest.mark.asyncio
 async def test_b9_a_backlog_trip_executes_nothing_and_escalates_once(tmp_path, ledger):
-    config = enabled_config(max_auto_per_cycle=1, max_gate_filings_per_cycle=0, backlog_multiplier=2)
+    config = enabled_config(max_adjudications_per_cycle=1, backlog_multiplier=2)
     world = build_world(tmp_path, ledger, config=config)
     topics = ['e2e-backlog-one', 'e2e-backlog-two', 'e2e-backlog-three']
     emissions = [Emission(topic, world.fake.seed_many(3)) for topic in topics]
@@ -837,3 +871,716 @@ def test_b12_stage_surfaces_hold_exactly_the_sanctioned_consolidation_tools():
             'REVIEWED_FUSED_MEMORY_STAGE_SAFE in tests/_fused_memory_tool_surface.py.'
         ),
     )
+
+
+# ---- adjudicated executor rows (plans/consolidation-adjudicator-prd.md §5) ----
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a1_clean_pass_mints_a_canonical_carrying_the_identity(world):
+    members = world.fake.seed_many(3)
+
+    result = await world.cycle('run-a1', emit=[Emission(TOPIC, members)])
+
+    canonical = _only(world.fake.canonical_ids(), 'canonical')
+    stamp = world.fake.metadata_of(canonical)['x_auto_consolidated']
+    assert stamp['adjudicator_identity'] == world.adjudicator.identity
+    for member in members:
+        assert world.fake.metadata_of(member).get('topic') == TOPIC
+    row = await world.row(TOPIC, 'run-a1')
+    assert row.state == 'addressed'
+    landed = outcome(row)
+    adjudication = adjudicated(landed)
+    assert adjudication.decision == 'proceed'
+    assert adjudication.identity == world.adjudicator.identity
+    assert adjudication.waivers == ()
+    assert landed.kept_ids == tuple(members)
+    assert shown_member_ids(_only(world.requests(), 'request')) == members
+    stats = result.report.stats
+    assert stats['auto_consolidation_mode'] == 'live'
+    assert stats['auto_consolidation_adjudications'] == 1
+    assert stats['auto_consolidation_adjudicator_identity'] == world.adjudicator.identity
+    assert world.tasks.calls == []
+    assert world.queue.get_pending() == []
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a5_keeping_two_of_three_executes_over_the_two(world):
+    members = world.fake.seed_many(3)
+    world.script(keep_first(2))
+
+    result = await world.cycle('run-a5', emit=[Emission(TOPIC, members)])
+
+    kept = shown_member_ids(_only(world.requests(), 'request'))[:2]
+    (unkept,) = set(members) - set(kept)
+    row = await world.row(TOPIC, 'run-a5')
+    assert row.state == 'addressed'
+    landed = outcome(row)
+    assert landed.kept_ids == tuple(kept)
+    assert landed.tagged_ids == tuple(kept)
+    assert 'topic' not in world.fake.metadata_of(unkept)
+    canonical = world.fake.records[_only(world.fake.canonical_ids(), 'canonical')]
+    assert canonical['content'] == build_auto_canonical(VALID_CLAIM, TOPIC, 2, 'run-a5')
+    assert canonical['metadata']['x_auto_consolidated']['members_count'] == 2
+    facts = _only(world.system_records('auto_consolidation'), 'system record')['metadata'][
+        'x_auto_consolidation'
+    ]
+    assert (facts['member_ids'], facts['tagged_ids']) == (kept, kept)
+    assert landed.closure_codes == ()
+    assert result.report.stats['auto_consolidation_closure_failures'] == 0
+    assert result.report.stats['auto_consolidations'] == 1
+
+
+def bannered(world: World, n: int) -> list[str]:
+    """*n* members whose text opens with a correction banner (``CORRECTION_BANNER_RE``)."""
+    return [
+        world.fake.seed(content=f'[CORRECTION 2026-11-01] record {new_id()} restates the rule.')
+        for _ in range(n)
+    ]
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a2_bannered_members_kept_are_waived(world):
+    flagged = bannered(world, 2)
+    members = [*flagged, *world.fake.seed_many(1)]
+
+    await world.cycle('run-a2', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a2')
+    assert row.state == 'addressed'
+    landed = outcome(row)
+    assert set(landed.tagged_ids) == set(members)
+    assert set(adjudicated(landed).waivers) == {
+        ('member_carries_correction_banner', member) for member in flagged
+    }
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a3_a_bannered_member_excluded_is_left_untagged(world):
+    (flagged,) = bannered(world, 1)
+    plain = world.fake.seed_many(2)
+    world.script(
+        lambda request: verdict_reply(
+            Decision.proceed, [m for m in shown_member_ids(request) if m != flagged],
+        ),
+    )
+
+    await world.cycle('run-a3', emit=[Emission(TOPIC, [flagged, *plain])])
+
+    row = await world.row(TOPIC, 'run-a3')
+    assert row.state == 'addressed'
+    landed = outcome(row)
+    assert landed.kept_ids == tuple(plain)
+    assert landed.tagged_ids == tuple(plain)
+    assert adjudicated(landed).waivers == ()
+    assert 'topic' not in world.fake.metadata_of(flagged)
+    assert 'x_auto_consolidated_run' not in world.fake.metadata_of(flagged)
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a16_dry_run_records_adjudications_and_writes_nothing(tmp_path, ledger):
+    world = build_world(tmp_path, ledger, config=enabled_config(enabled=False, max_auto_per_cycle=1))
+    clusters = {
+        topic: [*bannered(world, 1), *world.fake.seed_many(2)]
+        for topic in (TOPIC, 'dry-run-second-lesson')
+    }
+    corpus = world.corpus_snapshot()
+    writes = world.mem0_writes()
+
+    result = await world.cycle(
+        'run-a16', emit=[Emission(topic, members) for topic, members in clusters.items()],
+    )
+
+    for topic, members in clusters.items():
+        row = await world.row(topic, 'run-a16')
+        assert row.state == 'dry_run'
+        adjudication = adjudicated(outcome(row))
+        assert adjudication.decision == 'proceed'
+        assert adjudication.waivers == (('member_carries_correction_banner', members[0]),)
+    assert world.mem0_writes() == writes
+    assert world.corpus_snapshot() == corpus
+    assert world.fake.canonical_ids() == []
+    assert world.tasks.calls == []
+    assert world.queue.get_pending() == []
+    stats = result.report.stats
+    assert stats['auto_consolidation_mode'] == 'dry_run'
+    assert stats['auto_consolidations_dry_run'] == 2
+    assert stats['auto_consolidation_adjudications'] == 2
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a4_a_subset_rescue_below_the_keep_rule_is_dropped(world):
+    members = world.fake.seed_many(6)
+    world.script(keep_first(3))
+    writes = world.mem0_writes()
+
+    result = await world.cycle('run-a4', emit=[Emission(TOPIC, members)])
+
+    kept = shown_member_ids(_only(world.requests(), 'request'))[:3]
+    row = await world.row(TOPIC, 'run-a4')
+    assert row.state == 'dropped'
+    landed = outcome(row)
+    assert landed.reason_codes == ('too_few_kept',)
+    assert landed.kept_ids == tuple(kept)
+    assert adjudicated(landed).decision == 'proceed'
+    assert world.mem0_writes() == writes
+    assert world.fake.canonical_ids() == []
+    for member in members:
+        assert 'topic' not in world.fake.metadata_of(member)
+    assert world.queue.get_pending() == []
+    assert result.report.stats['auto_consolidation_dropped'] == 1
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a6_a_deleted_member_is_repaired_away(world):
+    present = world.fake.seed_many(2)
+    missing = new_id()
+
+    result = await world.cycle('run-a6', emit=[Emission(TOPIC, [*present, missing])])
+
+    row = await world.row(TOPIC, 'run-a6')
+    landed = outcome(row)
+    assert dict(landed.repaired) == {'member_not_found': (missing,)}
+    assert result.report.stats['auto_consolidation_repairs'] == {'member_not_found': 1}
+    assert shown_member_ids(_only(world.requests(), 'request')) == present
+    assert row.state == 'addressed'
+    assert landed.kept_ids == tuple(present)
+    assert landed.tagged_ids == tuple(present)
+    canonical = _only(world.fake.canonical_ids(), 'canonical')
+    assert world.fake.metadata_of(canonical)['x_auto_consolidated']['members_count'] == 2
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a7_too_few_members_after_repair_is_refused_without_a_call(world):
+    missing = [new_id(), new_id()]
+    writes = world.mem0_writes()
+
+    await world.cycle('run-a7', emit=[Emission(TOPIC, [*world.fake.seed_many(2), *missing])])
+
+    row = await world.row(TOPIC, 'run-a7')
+    assert row.state == 'refused'
+    landed = outcome(row)
+    assert landed.reason_codes == ('too_few_members_after_repair',)
+    assert set(landed.repaired['member_not_found']) == set(missing)
+    assert world.requests() == []
+    assert world.mem0_writes() == writes
+    assert _only(world.pending(REFUSED_CATEGORY), 'refusal record').severity == 'info'
+
+
+#: A topic whose slug shares no word with :data:`TOPIC`, so no slug check couples them.
+OTHER_TOPIC = 'unrelated-existing-lesson'
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a11_an_other_topic_member_is_shown_excluded_and_the_drop_lands(world):
+    other_canonical = world.fake.seed(
+        content='First paragraph.\n\nSecond paragraph.', topic=OTHER_TOPIC, canonical=True,
+    )
+    stray = world.fake.seed(topic=OTHER_TOPIC)
+    members = world.fake.seed_many(2)
+    world.script(
+        reply_json({
+            'decision': 'drop',
+            'keep_member_ids': [],
+            'claim': None,
+            'reason_code': 'same_referent_as_existing_topic',
+            'reason': 'scripted: the cluster restates the existing topic',
+        }),
+    )
+
+    await world.cycle('run-a11', emit=[Emission(TOPIC, [*members, stray])])
+
+    request = _only(world.requests(), 'request')
+    assert shown_member_ids(request) == members
+    assert stray in request['user_content']
+    assert OTHER_TOPIC in request['user_content']
+    assert 'First paragraph.' in request['user_content']
+    assert 'Second paragraph.' not in request['user_content']
+    row = await world.row(TOPIC, 'run-a11')
+    assert row.state == 'dropped'
+    landed = outcome(row)
+    assert adjudicated(landed).reason_code == 'same_referent_as_existing_topic'
+    assert dict(landed.repaired) == {'member_different_topic': (stray,)}
+    assert world.fake.canonical_ids() == [other_canonical]
+    for member in members:
+        assert 'topic' not in world.fake.metadata_of(member)
+    assert world.fake.metadata_of(stray)['topic'] == OTHER_TOPIC
+    assert world.queue.get_pending() == []
+
+
+async def topic_streak(world: World, topic: str) -> int:
+    return refusal_streak(
+        await world.ledger.list_by_flag_type(
+            world.project_id, RECORD_KIND_CONSOLIDATION_PROPOSAL, topic,
+        ),
+    )
+
+
+def pending_folds(world: World) -> list[tuple[str, int]]:
+    """Each pending record's id and fold count."""
+    return [(esc.id, esc.dedupe_count) for esc in world.queue.get_pending()]
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a8_mixed_category_refused_twice_then_adjudicated_once_fixed(world):
+    odd = world.fake.seed(category='preferences_and_norms')
+    members = [*world.fake.seed_many(2), odd]
+
+    await world.cycle('run-a8-1', emit=[Emission(TOPIC, members)])
+
+    first_row = await world.row(TOPIC, 'run-a8-1')
+    assert first_row.state == 'refused'
+    first = outcome(first_row)
+    assert first.reason_codes == ('mixed_category',)
+    assert first.reused_from is None
+    assert _only(world.pending(REFUSED_CATEGORY), 'refusal record').severity == 'info'
+    assert await topic_streak(world, TOPIC) == 1
+    assert world.requests() == []
+    folds = pending_folds(world)
+
+    await world.cycle('run-a8-2', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a8-2')
+    assert row.state == 'refused'
+    assert outcome(row).reused_from == ProposalRef(topic=TOPIC, run_id='run-a8-1')
+    assert pending_folds(world) == folds
+    assert await topic_streak(world, TOPIC) == 1
+    assert world.requests() == []
+
+    world.fake.metadata_of(odd)['category'] = CATEGORY
+    await world.cycle('run-a8-3', emit=[Emission(TOPIC, members)])
+
+    assert len(world.requests()) == 1
+    assert (await world.row(TOPIC, 'run-a8-3')).state == 'addressed'
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a9_a_store_with_two_canonicals_is_refused_as_inconsistent(world):
+    world.fake.seed(topic=TOPIC, canonical=True)
+    world.fake.seed(topic=TOPIC, canonical=True)
+
+    await world.cycle('run-a9', emit=[Emission(TOPIC, world.fake.seed_many(3))])
+
+    row = await world.row(TOPIC, 'run-a9')
+    assert row.state == 'refused'
+    assert outcome(row).reason_codes == ('multiple_canonicals',)
+    record = _only(world.queue.get_pending(), 'pending record')
+    assert record.severity == 'blocking'
+    assert 'store_inconsistent' in record.summary
+    canonical_counts = [
+        read for read in world.predicate_reads()
+        if read.kwargs.get('filters') == {'topic': TOPIC, 'canonical': True}
+    ]
+    assert len(canonical_counts) == 2
+    assert world.requests() == []
+    assert world.tasks.calls == []
+
+
+#: A second slug and claim for the same members, sharing no word with TOPIC or VALID_CLAIM.
+SECOND_TOPIC = 'memo-reuse-second-lesson'
+SECOND_CLAIM = 'Reconciliation re-emits an untouched group of duplicates on every pass'
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a10_an_unresolved_verdict_is_reused_under_another_topic_and_claim(world):
+    world.script(verdict_reply(Decision.unresolved))
+    members = world.fake.seed_many(3)
+
+    await world.cycle('run-a10-1', emit=[Emission(TOPIC, members)])
+
+    first = await world.row(TOPIC, 'run-a10-1')
+    assert first.state == 'unresolved'
+    assert adjudicated(outcome(first)).decision == 'unresolved'
+    assert outcome(first).reused_from is None
+
+    result = await world.cycle(
+        'run-a10-2', emit=[Emission(SECOND_TOPIC, members, claim=SECOND_CLAIM)],
+    )
+
+    assert _only(result.emissions, 'emission').get('ok') is True
+    row = await world.row(SECOND_TOPIC, 'run-a10-2')
+    assert row.state == 'unresolved'
+    original = ProposalRef(topic=TOPIC, run_id='run-a10-1')
+    assert outcome(row).reused_from == original
+    assert outcome(row).adjudication_reused_from == original
+    assert len(world.requests()) == 1
+    assert result.report.stats['auto_consolidation_memo_hits'] == 1
+    assert world.queue.get_pending() == []
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a12_adjudicator_down_three_cycles_ends_unresolved_and_reports_unreachable(world):
+    world.script(connection_error())
+    members = world.fake.seed_many(3)
+    failed = ('adjudicator_failed',)
+    # (row state, attempts counted, calls made, the row's reason codes) after each cycle.
+    expected = [
+        ('proposed', 1, 1, None),
+        ('proposed', 2, 2, None),
+        ('unresolved', 3, 3, failed),
+        ('unresolved', 3, 3, failed),
+    ]
+
+    for n, after in enumerate(expected, start=1):
+        await world.cycle(f'run-a12-{n}', emit=[Emission(TOPIC, members)])
+
+        row = await world.row(TOPIC, f'run-a12-{n}')
+        landed = outcome_from_record(row)
+        assert (
+            row.state,
+            await world.attempt_count(members),
+            len(world.requests()),
+            None if landed is None else landed.reason_codes,
+        ) == after, f'cycle {n}'
+
+    assert _only(world.findings('adjudicator_unreachable'), 'outage record').severity == 'blocking'
+    assert world.tasks.calls == []
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a17_a_closure_failure_is_reverted_and_the_members_refused_next_cycle(world):
+    members = world.fake.seed_many(4)
+    world.fake.update_returns[members[1]] = {'error': 'gone', 'error_type': 'MemoryNotFound'}
+
+    first = await world.cycle('run-a17-1', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a17-1')
+    assert row.state == 'reverted'
+    assert outcome(row).closure_codes == ('unstamped_cluster_member',)
+    assert world.fake.canonical_ids() == []
+    for member in members:
+        assert 'topic' not in world.fake.metadata_of(member)
+    assert _only(world.findings('closure_failed_reverted'), 'revert record').severity == 'info'
+    assert first.report.stats['auto_consolidation_reverted'] == 1
+    folds = pending_folds(world)
+
+    del world.fake.update_returns[members[1]]
+    await world.cycle('run-a17-2', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a17-2')
+    assert row.state == 'refused'
+    assert outcome(row).reason_codes == ('closure_failed_previously',)
+    assert outcome(row).reused_from == ProposalRef(topic=TOPIC, run_id='run-a17-1')
+    assert len(world.requests()) == 1
+    assert pending_folds(world) == folds
+    assert world.tasks.calls == []
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a18_the_execution_cap_leaves_the_rest_proposed_and_uncalled(tmp_path, ledger):
+    world = build_world(tmp_path, ledger, config=enabled_config(max_auto_per_cycle=3))
+    topics = ['amber-harbor', 'basalt-meadow', 'cobalt-river', 'dune-lantern', 'ember-quarry']
+
+    result = await world.cycle(
+        'run-a18', emit=[Emission(topic, world.fake.seed_many(3)) for topic in topics],
+    )
+
+    rows = [await world.row(topic, 'run-a18') for topic in topics]
+    assert len(world.requests()) == 3
+    assert sorted(row.state for row in rows) == ['addressed'] * 3 + ['proposed'] * 2
+    assert [outcome_from_record(row) for row in rows if row.state == 'proposed'] == [None, None]
+    assert len(world.fake.canonical_ids()) == 3
+    assert result.report.stats['auto_consolidations'] == 3
+    assert result.report.stats['auto_consolidation_unexecuted'] == 2
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a19_a_member_deleted_after_the_call_is_refused_on_re_read(world):
+    members = world.fake.seed_many(3)
+    gone = members[0]
+
+    def delete_then_keep_all(request: Mapping[str, Any]) -> ResponsesReply:
+        world.fake.records.pop(gone, None)
+        return keep_shown_reply(request)
+
+    world.script(delete_then_keep_all)
+    writes = world.mem0_writes()
+
+    await world.cycle('run-a19', emit=[Emission(TOPIC, members)])
+
+    row = await world.row(TOPIC, 'run-a19')
+    assert row.state == 'refused'
+    landed = outcome(row)
+    assert landed.reason_codes == ('member_not_found',)
+    assert adjudicated(landed).decision == 'proceed'
+    assert world.mem0_writes() == writes
+    assert world.fake.canonical_ids() == []
+    for member in members[1:]:
+        assert 'topic' not in world.fake.metadata_of(member)
+
+
+class FirstCallObserver(ScriptedResponses):
+    """Reads the calibration row's state when the first call arrives, then answers as scripted."""
+
+    def __init__(self, answer: Answer, *, ledger: ReconLedgerStore, identity: str):
+        super().__init__(answer)
+        self._ledger = ledger
+        self._identity = identity
+        self.state_at_first_call: CalibrationState | None = None
+
+    async def __call__(
+        self,
+        *,
+        model: str,
+        instructions: str,
+        user_content: str,
+        text_format: ResponseFormatTextConfigParam,
+        max_output_tokens: int,
+        timeout: float,
+        reasoning_effort: str | None,
+    ) -> ResponsesReply:
+        if not self.requests:
+            row = await self._ledger.get_by_identity(**adjudicator_calibration_key(self._identity))
+            if row is not None:
+                self.state_at_first_call = CalibrationRecord.from_ledger_record(row).state
+        return await super().__call__(
+            model=model,
+            instructions=instructions,
+            user_content=user_content,
+            text_format=text_format,
+            max_output_tokens=max_output_tokens,
+            timeout=timeout,
+            reasoning_effort=reasoning_effort,
+        )
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a13_calibration_passes_then_the_next_cycle_executes(tmp_path, uncalibrated_ledger):
+    world = build_world(tmp_path, uncalibrated_ledger)
+    observer = FirstCallObserver(
+        answer_eval_cases(EvalAnswerKey(load_eval_set())),
+        ledger=uncalibrated_ledger,
+        identity=world.adjudicator.identity,
+    )
+    world.adjudicator = dataclasses.replace(world.adjudicator, model_call=observer)
+    writes = world.mem0_writes()
+
+    first = await world.cycle('run-a13-1', emit=[Emission(TOPIC, world.fake.seed_many(3))])
+
+    assert observer.state_at_first_call is CalibrationState.RUNNING
+    calibration = await world.calibration()
+    assert (calibration.state, calibration.attempt) == (CalibrationState.PASS, 1)
+    assert first.report.stats['auto_consolidation_calibration'] == 'pass'
+    assert first.report.stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_calibrating'
+    assert (await world.row(TOPIC, 'run-a13-1')).state == 'proposed'
+    assert world.mem0_writes() == writes
+
+    await world.cycle('run-a13-2')
+
+    assert (await world.row(TOPIC, 'run-a13-1')).state == 'addressed'
+    canonical = _only(world.fake.canonical_ids(), 'canonical')
+    stamp = world.fake.metadata_of(canonical)['x_auto_consolidated']
+    assert stamp['adjudicator_identity'] == world.adjudicator.identity
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a14_calibration_fails_twice_and_the_executor_stays_off(
+    tmp_path, uncalibrated_ledger,
+):
+    world = build_world(tmp_path, uncalibrated_ledger)
+    world.script(answer_eval_cases(EvalAnswerKey(load_eval_set(), answer=keep_all_reply)))
+    writes = world.mem0_writes()
+
+    first = await world.cycle('run-a14-1', emit=[Emission(TOPIC, world.fake.seed_many(3))])
+
+    assert (await world.calibration()).state is CalibrationState.FAIL_FIRST_RUN
+    assert first.report.stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_calibrating'
+
+    await world.cycle('run-a14-2')
+
+    calibration = await world.calibration()
+    assert calibration.state is CalibrationState.FAIL
+    assert BoundName.contaminated_false_keep in calibration.failed_bounds
+    finding = _only(world.findings('adjudicator_calibration_failed'), 'calibration record')
+    assert finding.severity == 'blocking'
+    assert BoundName.contaminated_false_keep.value in finding.detail
+    calls = len(world.requests())
+
+    third = await world.cycle('run-a14-3')
+
+    assert len(world.requests()) == calls, 'a third calibration run started'
+    assert third.report.stats['auto_consolidation_skipped_unavailable'] == (
+        'adjudicator_calibration_failed'
+    )
+    assert third.report.stats['auto_consolidation_mode'] == 'uncalibrated'
+    assert _only(world.findings('adjudicator_calibration_failed')).dedupe_count == 0
+    assert (await world.row(TOPIC, 'run-a14-1')).state == 'proposed'
+    assert world.mem0_writes() == writes
+
+
+#: Eval cases timed out on every transport attempt of three runs: more than MAX_UNANSWERED.
+UNANSWERED_CASES = 10
+TIMED_OUT_RUNS = 3
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a15_inconclusive_calibration_stalls_after_three_runs_then_restarts(
+    tmp_path, uncalibrated_ledger,
+):
+    world = build_world(tmp_path, uncalibrated_ledger)
+    cases = load_eval_set()
+    settings = world.adjudicator.settings
+    adjudicated_ids = [case.case_id for case in cases if case_exclusion(case, settings) is None]
+    assert len(adjudicated_ids) >= UNANSWERED_CASES > MAX_UNANSWERED, (
+        f'an inconclusive run needs more than {MAX_UNANSWERED} cases unanswered; this row times '
+        f'out {UNANSWERED_CASES} of the {len(adjudicated_ids)} adjudicated cases'
+    )
+    timeouts = [sdk_timeout()] * (TRANSPORT_ATTEMPTS * TIMED_OUT_RUNS)
+    key = EvalAnswerKey(
+        cases, deviations={cid: timeouts for cid in adjudicated_ids[:UNANSWERED_CASES]},
+    )
+    world.script(answer_eval_cases(key))
+    base = datetime.now(UTC)
+
+    for attempt in (1, 2):
+        await world.cycle(f'run-a15-{attempt}', now=base)
+
+        calibration = await world.calibration()
+        assert (calibration.state, calibration.attempt) == (CalibrationState.INCONCLUSIVE, attempt)
+        assert calibration.figures is None, 'an inconclusive run carries no verdict'
+
+    await world.cycle('run-a15-3', now=base)
+
+    assert (await world.calibration()).state is CalibrationState.STALLED
+    stalled = _only(world.findings('adjudicator_calibration_stalled'), 'stall record')
+    assert stalled.severity == 'blocking'
+    calls = len(world.requests())
+
+    await world.cycle('run-a15-4', now=base + STALL_BACKOFF / 2)
+
+    assert len(world.requests()) == calls, 'a run started inside the stall backoff'
+
+    await world.cycle('run-a15-5', now=base + STALL_BACKOFF)
+
+    calibration = await world.calibration()
+    assert calibration.attempt == 4
+    assert len(world.requests()) > calls
+    assert calibration.state is CalibrationState.PASS
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a21_eval_set_tampered_skips_the_executor_and_files_one_blocking_record(
+    tmp_path, uncalibrated_ledger,
+):
+    world = build_world(tmp_path, uncalibrated_ledger)
+    tampered = tmp_path / 'eval.jsonl'
+    tampered.write_bytes(EVAL_SET_PATH.read_bytes() + b'\n')
+    world.script(eval_set_path=tampered)
+    writes = world.mem0_writes()
+
+    result = await world.cycle('run-a21', emit=[Emission(TOPIC, world.fake.seed_many(3))])
+
+    assert world.requests() == []
+    assert await world.ledger.get_by_identity(
+        **adjudicator_calibration_key(world.adjudicator.identity),
+    ) is None, 'the identity was scored'
+    stats = result.report.stats
+    assert stats['auto_consolidation_skipped_unavailable'] == 'adjudicator_eval_set_invalid'
+    assert stats['auto_consolidation_mode'] == 'uncalibrated'
+    assert _only(world.findings('adjudicator_eval_set_invalid')).severity == 'blocking'
+    assert (await world.row(TOPIC, 'run-a21')).state == 'proposed'
+    assert world.mem0_writes() == writes
+    assert world.tasks.calls == []
+
+
+async def pre_adjudicator_row(
+    world: World,
+    *,
+    topic: str,
+    run_id: str,
+    member_ids: Sequence[str],
+    state: str,
+    outcome_fields: dict[str, Any],
+    expires_at: datetime | None,
+) -> ReconLedgerRecord:
+    """A decided proposal row as the executor wrote it before the adjudicator, onto the ledger."""
+    acted_at = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    old_outcome = pre_adjudicator_outcome(
+        state=state, acted_run_id=run_id, acted_at=acted_at, **outcome_fields,
+    )
+    record = ReconLedgerRecord(
+        project_id=world.project_id,
+        record_kind=RECORD_KIND_CONSOLIDATION_PROPOSAL,
+        task_id='',
+        flag_type=topic,
+        run_id=run_id,
+        payload_json=json.dumps({
+            'member_ids': list(member_ids),
+            'category': CATEGORY,
+            'claim': VALID_CLAIM,
+            'rationale': RATIONALE,
+            'seeded_from': None,
+            'outcome': old_outcome,
+        }),
+        state=state,
+        created_at=acted_at,
+        expires_at=None if expires_at is None else expires_at.isoformat(),
+    )
+    await world.ledger.upsert(record)
+    return record
+
+
+#: The topic an old executed row consolidated, sharing no word with TOPIC.
+EXECUTED_TOPIC = 'legacy-executed-lesson'
+
+
+@REQUIRES_EXECUTOR
+@pytest.mark.asyncio
+async def test_a20_rows_written_before_the_adjudicator_decode_and_feed_no_memo(world):
+    members = [*world.fake.seed_many(2), world.fake.seed(category='preferences_and_norms')]
+    canonical = world.fake.seed(topic=EXECUTED_TOPIC, canonical=True)
+    tagged = world.fake.seed_many(3, topic=EXECUTED_TOPIC)
+    refused = await pre_adjudicator_row(
+        world, topic=TOPIC, run_id='run-a20-old-refused', member_ids=members, state='refused',
+        outcome_fields={'reason_codes': ['mixed_category']},
+        expires_at=datetime.now(UTC) + timedelta(days=7),
+    )
+    executed = await pre_adjudicator_row(
+        world, topic=EXECUTED_TOPIC, run_id='run-a20-old-executed', member_ids=tagged,
+        state='addressed',
+        outcome_fields={
+            'verdict': 'pass', 'predicate_version': '1', 'canonical_minted': True,
+            'canonical_id': canonical, 'tagged_ids': tagged,
+        },
+        expires_at=None,
+    )
+    old_rows = [refused, executed]
+
+    await world.cycle('run-a20', emit=[Emission(TOPIC, members)])
+
+    for old in old_rows:
+        stored = await world.row(old.flag_type, old.run_id)
+        assert (stored.state, stored.payload_json) == (old.state, old.payload_json)
+        decoded = outcome(stored)
+        assert decoded.members_key is None
+        assert decoded.kept_ids == ()
+        assert dict(decoded.repaired) == {}
+        assert decoded.reused_from is None
+        assert decoded.adjudication_reused_from is None
+        assert decoded.adjudication is None
+    assert outcome(await world.row(EXECUTED_TOPIC, 'run-a20-old-executed')).executed is True
+    row = await world.row(TOPIC, 'run-a20')
+    assert row.state == 'refused'
+    assert outcome(row).reason_codes == ('mixed_category',)
+    assert outcome(row).reused_from is None
+    assert _only(world.pending(REFUSED_CATEGORY), 'refusal record').severity == 'info'

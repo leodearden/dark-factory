@@ -10,44 +10,37 @@ suggestions stay in the verdict; out-of-delta suggestions are routed to the
 curator by the caller instead of re-arming the amendment loop.
 
 Sibling of :mod:`orchestrator.review_suggestions.dedup`.  Pure functions —
-no git invocation, no workflow state.  The location-parse convention mirrors
-``TaskWorkflow._suggestions_in_scope`` (``(location or '').strip()`` then
-split on ``':'``) and the range-membership check reuses the closed-interval
-overlap idea from ``merge_lane/train_selection.py::line_ranges_stackable`` (``s1 <= e2 and
-s2 <= e1``).
+no git invocation, no workflow state.  A location's file part is read by
+:mod:`orchestrator.review_suggestions.location`.  The range-membership check
+reuses the closed-interval overlap idea from
+``merge_lane/train_selection.py::line_ranges_stackable`` (``s1 <= e2 and s2 <= e1``).
 """
 
 from __future__ import annotations
+
+from orchestrator.review_suggestions.location import split_location
 
 
 def _parse_location(location: object) -> tuple[str, int | None] | None:
     """Parse a suggestion ``location`` into ``(file, line)``.
 
-    Tolerant of the malformed inputs reviewers occasionally emit (mirrors the
-    convention in ``_suggestions_in_scope``): never raises.
+    The file part is :func:`~orchestrator.review_suggestions.location.split_location`'s.
+    Tolerant of the malformed inputs reviewers occasionally emit: never raises.
 
     Returns:
-        - ``None`` when the location is unusable: missing, empty, whitespace
-          only, an empty file part (e.g. ``":"`` or ``":42"``), or a ``:line``
-          suffix that does not parse as an integer.
+        - ``None`` when the location is unusable: it has no file part, or a
+          ``:line`` suffix does not parse as an integer.
         - ``(file, None)`` for a file-level location (no ``:`` at all).
         - ``(file, line)`` for a well-formed ``file:line``.
     """
-    if not isinstance(location, str):
+    split = split_location(location)
+    if split is None:
         return None
-    loc = location.strip()
-    if not loc:
-        return None
-    parts = loc.split(':', 1)
-    file_path = parts[0].strip()
-    if not file_path:
-        return None
-    if len(parts) == 1:
-        # No ':' at all — file-level location.
+    file_path, line_suffix = split
+    if line_suffix is None:
         return (file_path, None)
-    line_str = parts[1].strip()
     try:
-        return (file_path, int(line_str))
+        return (file_path, int(line_suffix.strip()))
     except ValueError:
         # ':line' present but not an integer — unusable (out of delta).
         return None

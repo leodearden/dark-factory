@@ -758,7 +758,13 @@ it, and the gate slug where one corresponds:
   work is curating memories in place (its text says it is curator-sitting work, edits no
   repository file, and names the memories to amend) is handled under self-execute line 14, with
   every check that line requires, and reported afterwards (Leo, 2026-11-10, scoping_intake
-  esc-866-1; precedent esc-787-1). Any other milestone gate is still asked. **Second exception:**
+  esc-866-1; precedent esc-787-1). A human-curator gate's record carries the runner's declared pin
+  `task-<id>-human-curator-gate`. Acknowledge it (`acknowledge_declared_pins=[<esc id>]`) only
+  after the per-entry content review has actually been performed and `human_curator_adjudicated_at`
+  stamped, by you under line 14 or by a curator sitting under line 9, or on a cancel ruling
+  (`abandon`). A factual finding that does not complete the review goes on the record with
+  `amend_escalation`, never into a resolve (esc-3181-1). Any other milestone gate is still asked.
+  **Second exception:**
   `review_due`, or a `milestone_gate` whose task carries `metadata.trigger_chain.role='human_gate'`
   (an interim gate, filed as milestone_gate by a runner that predates review_due), is handled under
   "`review_due` (born-at-L2, human gate)", which spawns the attended run with no prior ask (D10,
@@ -780,7 +786,8 @@ it, and the gate slug where one corresponds:
   description says. `orchestrator/src/orchestrator/deterministic_runner.py::build_gate_escalation_fields`
   copies that description into the record's `detail`, but the description is the brief Leo ruled,
   and the spawned session owns every scope, spend, config, bypass and host decision in it. The
-  pin-and-HOLD class still asks (`pin_declared_by` set, or a Leo HOLD on the record). It keys on
+  pin-and-HOLD class still asks (`pin_declared_by` set, or a Leo HOLD on the record; the runner's
+  curator-gate pin alone does not count, as that class says). It keys on
   the record's state, not its description, and a later Leo signal outranks the pre-authorisation.
 - Spend or eval launch: dollars, budget, cap raise, calibration, tranche, cells, fable run
   (`spend_or_eval_launch`).
@@ -795,7 +802,10 @@ it, and the gate slug where one corresponds:
   main checkout" says when one may land.
 - Behavioural config: concurrency, timeouts, thresholds, alarm retunes, merge breadth, scheduler.
 - A record whose `pin_declared_by` field is set, that is under a Leo HOLD, or that names Leo's
-  other session or his personal backlog.
+  other session or his personal backlog. The runner's `task-<id>-human-curator-gate` pin
+  (`shared/src/shared/human_curator_gate.py::curator_gate_declarer`) is not a Leo signal and does
+  not by itself put a gate in this class: the milestone-gate bullet above and its exceptions decide
+  whether to ask. Any other declarer beside it does.
 - Priority, pin-queue placement, cross-cluster dependency sequencing.
 - Scope changes: acceptance criteria, cancel-and-refile or re-scope. **Except** cancelling a task
   that a PRD decision Leo ruled has superseded (Leo, 2026-10-22; ratified 2026-10-26), which is
@@ -1203,8 +1213,9 @@ Because no call can block >100 s, top-level submission is safe BY PROTOCOL.
    (`already_merged` is a *submit* status the server collapses to `done` when observed by
    polling — see step 1 and
    `escalation/src/escalation/merge_status_answer.py::map_terminal_state`.)
-   After an orchestrator restart,
-   `{state: 'unknown', hint: 'check git log main'}` → fall back to `git log main` (PRD I3).
+   An epistemic answer describes the server's records, not the merge — switch on its `reason`
+   per [the shared reason switch](../_shared/merge-status-reasons.md#the-switch); never fall
+   back to `git log main`, and never direct-merge on one.
 
 3. **To abandon** a queued entry before it is picked up:
    ```
@@ -1466,8 +1477,10 @@ launch by `task_id` / background-task-id):
   pending, write only the digest line and file no DecisionRecord: whoever took the escalation
   owns it, and the merge carries on.
 - `outcome == "handed_off"`: neither a failure nor an abort. The merge `request_id` it returns
-  is either picked up by the merge worker and still live (merging or verifying), or, when the
-  result also carries `superseded_by`, superseded by a successor that has not resolved yet: an
+  is either still live (picked up by the merge worker, or, from step 9's re-poll hand-off, the
+  entry an `attached` submit joined, which may still be queued), or still
+  answering a wait-state reason (a **WAIT** row of [the shared reason
+  switch](../_shared/merge-status-reasons.md#the-switch)) and so possibly still in flight, or, when the result also carries `superseded_by`, superseded by a successor that has not resolved yet: an
   `mr-*` generation advance or a `coalesce-*` train. Either way the sub-agent did not cancel
   it, did not change the task status, and left the escalation pending. **Never
   `merge_cancel` it**, and never submit another merge for that `task_id`, whichever shape it is:
@@ -1482,7 +1495,7 @@ launch by `task_id` / background-task-id):
   is already charged, and `check` would report `already_attempted`. Keep the `task_id` in flight
   until that run completes; its completion is handled by this same list. **Resume once per B3
   launch:** if a resume-mode run itself returns `handed_off` (its 3 h backstop expired with the
-  merge still live or its successor still unresolved), do not resume again — leave the
+  merge still live, still answering a wait-state reason, or its successor still unresolved), do not resume again — leave the
   escalation pending, write the digest line, and file a DecisionRecord via `write-decision`
   whose `--text` names the `request_id`, the `superseded_by` when present, and the last state.
   Still never cancel. A resume-mode `merged` is handled by the `merged` bullet, and a
@@ -1734,6 +1747,9 @@ pending L2 (also runnable across all queues via `scripts/member-chain-sweep.py`,
 
 - For each id in `.members`, locate the member **across the archive** (`find <queue-dir> -name
   '<member-id>.json'` — every ruled member is archived by definition), never just the live dir.
+- For a dark-factory item, `get_task_escalation_history(task_id=<subject task>,
+  project_root=<root>)` lists every record ever filed on the subject task, archived rulings
+  included — it answers for this server's queue only.
 - If the member's status is terminal, **read its `resolution` TEXT — status alone is useless**
   (both shapes below show `dismissed`):
   - substantive ruling text ⇒ this L2 is ANSWERED. Recover the ruling verbatim from the record
@@ -1762,11 +1778,12 @@ on the drain; `pin_declared_reason` (the free-text why) is only on the full reco
 exists to spend a pin deliberately, not to clear an inconvenient error. None of that changes this
 check: it stays REPORT-ONLY, and an **unmarked** record is still not proof that nothing relies on
 it — the marker is opt-in, so absence means "not declared", not "safe". Reading the record and its
-companions before proposing any disposition remains the protection. Note also who can WRITE the
-marker: `declare_pin` is operator/steward-only today — it is not in the rotation's allowed tools
-(`orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS`) — so when this probe finds a
-likely pin that carries no `pin_declared_by`, the output is a REPORTED *candidate pin* naming what
-appears to rely on it, for a human to declare. esc-3105-3 itself is still in that state.
+companions before proposing any disposition remains the protection. This session can run
+`declare_pin` (who may declare is stated once, in `skills/escalation-watcher-auto/SKILL.md`
+"Declared pins"), but this check is REPORT-ONLY and declaring is a human ratification: when the
+probe finds a likely pin that carries no `pin_declared_by`, report it as a *candidate pin* naming
+what appears to rely on it, for the human to ratify and declare. esc-3105-3 itself is still in that
+state.
 
 **Carve-out: mechanically actioning a ruling Leo has ALREADY made.** You do not need Leo's
 permission a second time to do the bookkeeping on a decision he has already made and that has
@@ -1848,7 +1865,7 @@ of record and never writes them; its only files are under `data/sitting/`, plus
 `data/return-brief.md`. Every mutation below is an agent action from a pre-built payload, taken
 only for an item Leo has answered or one that clears the carve-out in "Ruled-elsewhere check
 (answered-but-unrecorded)" above, whose gates it evaluates and does not restate. Run it from the
-project root as `uv run --frozen --project shared python scripts/sitting/prepare_sitting.py
+project root as `uv run --no-sync --project shared python scripts/sitting/prepare_sitting.py
 <subcommand>`.
 
 #### When it runs
@@ -1944,12 +1961,15 @@ enter through `resolve-answers`, with `--source docket` or `--source terminal`.
    It exits 3 when a token does not resolve: ask back on each such token and apply nothing for it.
 2. `stamp_triage` with `payloads.append_markers(existing_note, <x_prepared>, <x_agreed>)`, while the
    record is still pending (see "Sitting markers" below; the REPLACES caution applies).
-3. `resolve_issue(..., resolution_turns=<the value resolve-answers printed>)`.
+3. The pre-built `resolve_issue` payload, with `resolution_turns=<the value resolve-answers
+   printed>`. It carries `resolution_class` and `ruled_by_human=True`
+   (`scripts/sitting/payloads.py::resolve_issue_payload`): this is Leo's ruling, and the
+   resolution text cites it. See "Classify and attribute every close" under "Resolving Escalations".
 4. The `update_task` `x_ruling` payload. Say so when it discloses a value it supersedes.
-5. The pre-built `close-decision` payload, quoting the deciding evidence. `close-decision` requires
-   `--project` and `--escalations-dir` naming the record you READ, and refuses any other record, so
-   run the payload rather than hand-typing the verb. A non-zero exit stops that item's apply; report
-   it to Leo.
+5. The pre-built close payload (`close-decision`, or `file-and-close-decision` for an L2 with no
+   DecisionRecord), quoting the deciding evidence. `close-decision` requires `--project` and
+   `--escalations-dir` naming the record you READ, and refuses any other record, so run the payload
+   rather than hand-typing the verb. A non-zero exit stops that item's apply; report it to Leo.
 6. One `add_memory` as `decisions_and_rationale`, plus a second write carrying the rationale to a
    Mem0 category, because the Graphiti route keeps the conclusion and distills the reasoning away.
 
@@ -1959,12 +1979,14 @@ stops the apply before the registry records an answer. On `park_on_info` the rec
 info-severity: do not retry the park; hold the task with a deferral (AFK shift 1) and report it to
 Leo.
 
-An L2 with no DecisionRecord is filed, then closed, under
-`scripts/sitting/payloads.py::sitting_decision_id`: `<project>-<esc id>`, or `<project>-recon-<esc
-id>` for the recon queue, which is the id `write-decision` stores for the project-local id the
-payload files. Decision ids are fleet-global while escalation numbering restarts per project; see
-"Across *projects*, the same local id is two rows" in "Filing Parked Decisions to the Cockpit
-Registry (C8)".
+An L2 with no DecisionRecord gets a payload of one `file-and-close-decision` run of its
+project-local id (`scripts/sitting/payloads.py::close_decision_argv`): `<esc id>`, or `recon-<esc
+id>` for the recon queue. That run closes the id its own `write-decision` filing landed on:
+`<project>-<local id>`, or a same-project legacy record filed under the bare id before task 4835,
+continued in place. So never hand-split it into `write-decision` plus `close-decision`: the close
+would name an id the filing may not have used. Decision ids are fleet-global while escalation
+numbering restarts per project; see "Across *projects*, the same local id is two rows" in "Filing
+Parked Decisions to the Cockpit Registry (C8)".
 
 #### Findings for another task's owner
 
@@ -1976,7 +1998,9 @@ whichever applies.
 
 - Stay recommend-only for the first two sittings.
 - Leave the trial only at 90% or more agreement AND a 60% or greater fall in sitting time, read from
-  `summary --ledger <ledger>` and the return brief's trial line.
+  `summary --ledger <ledger>` and the return brief's trial line. The 90% bar reads the trial line's
+  14-day figure, and only once that window holds at least 10 resolved records; below 10 the trial
+  stays in. The lifetime figure is context, not the bar (Leo, 2026-11-28, esc-12053-1).
 - One wrong autonomous close in 50 reverts to recommend-only: stop passing `--apply-closes`.
 
 ### Sitting markers: `x_prepared` and `x_agreed`
@@ -2048,6 +2072,7 @@ resolution, and is never a flake.
 **Never auto-resolve** — `manual_intervention` is authoritative. The human has to inspect `project_root`:
 - For `wip_conflict`: recovery branch named in the detail preserves the user's WIP; they may need to cherry-pick or reapply before resolving.
 - For `unmerged_state`: run `git status` in `project_root`; UU/AA/DD files need `git mergetool`, manual edit, or `git reset` depending on intent.
+- For a record carrying `halt_released_at` (any of the three; on the full record from `mcp__escalation__get_escalation`, not in a compact row): it was re-tested clean at a restart and no longer halts the queue, so it is not `get_merge_halt_status`'s `owner_esc_id`. Read its `halt_release_note`, then give it the disposition its category calls for here — still never auto-resolved. See `OPERATIONS.md` §"Merge-halt semantics" → "Across a restart".
 - For `stash_failed`: inspect the main checkout's uncommitted work and commit it — or get its owner to. **Do not reach for `git stash`**: CLAUDE.md forbids it in *any* dark-factory checkout, `project_root` or task worktree, because `refs/stash` is a single ref shared by every worktree in the checkout (it is not per-worktree) and the merge worker's advance path consumes the same stack — so a stash you push can be popped out from under you, and a pop on a clean tree can apply an unrelated task's WIP into it (incident 13674d3c68). Park WIP as commits on a branch.
   - **Sub-variant:** if the detail/log instead shows `CRITICAL: stale refs/dark-factory/merge-park present`, that's a stale `MERGE_PARK_REF` left over from a prior crash — it holds real, unrecovered WIP that the code deliberately refuses to overwrite. Committing `project_root`'s current dirty files is not enough here: the stale ref itself is what's blocking the next park attempt, so the halt recurs immediately on the next advance. Recovery means inspecting and draining that ref first — e.g. `git branch <recovery-name> refs/dark-factory/merge-park` to make its WIP reachable, then `git update-ref -d refs/dark-factory/merge-park` to free it — before cleaning up `project_root`.
 
@@ -2065,7 +2090,9 @@ mcp__escalation__resolve_issue(
   escalation_id="...",
   resolution="Scope expanded to include [<files>]; resuming.",
   action='resume',   # folds the grant, and re-pends unless a live workflow owns the task — see below
-  granted_files=["<project-relative file path>", ...],   # file-level paths, not module names
+  granted_files=["<project-relative file path>"],   # one entry per file; file-level paths, not module names
+  resolution_class="actionable",   # see "Classify and attribute every close" under "Resolving Escalations"
+  ruled_by_human=False,   # True only when the resolution cites Leo's ruling on this record
   resolved_by="escalation-watcher"
 )
 ```
@@ -2100,6 +2127,8 @@ Agent found it depends on work that isn't done yet.
      escalation_id="...",
      resolution="Added dependency on task <dep_id>. Task re-pends; held by dependency gate until dep completes.",
      action='resume',   # flips blocked→pending; dependency gate holds dispatch until dep is done
+     resolution_class="actionable",   # see "Classify and attribute every close" under "Resolving Escalations"
+     ruled_by_human=False,   # True only when the resolution cites Leo's ruling on this record
      resolved_by="escalation-watcher"
    )
    ```
@@ -2659,9 +2688,29 @@ mcp__escalation__resolve_issue(
   escalation_id="esc-XX-N",
   resolution="<text injected into the agent's briefing when it resumes>",
   action='resume',   # default least-destructive intent; see C1 table below
+  resolution_class="actionable",   # see "Classify and attribute every close" just below
+  ruled_by_human=False,   # True only when the resolution cites Leo's ruling on this record
   resolved_by="escalation-watcher"
 )
 ```
+
+### Classify and attribute every close (`resolution_class`, `ruled_by_human`)
+
+- **Every resolve or dismiss of a level-2 record passes `resolution_class`.** Without it the server
+  refuses the call with code `resolution_class_required` and changes nothing
+  (`escalation/src/escalation/queue.py::ResolutionClassRequired`).
+- **The class vocabulary** is `skills/escalation-watcher-auto/SKILL.md` "Classify the resolution
+  (`resolution_class`)" and `escalation/src/escalation/models.py::RESOLUTION_CLASSES`. Pick from
+  there.
+- **`ruled_by_human=True` only when Leo ruled on THIS record, or on its sitting docket item, AND the
+  `resolution` text cites that ruling.** Otherwise pass `False`. A close this attended seat
+  executes on its own judgment is not a ruling: the record reads `attended-seat`, not
+  `human-ruled` (`escalation/src/escalation/classify.py::resolver_tier`), and the shadow-ruling
+  agreement report scores only human-ruled closes. The cascade carries both fields to every member.
+- The server refuses `ruled_by_human=True` from the executor and auto-watcher identities with code
+  `ruled_by_human_forbidden` (`escalation/src/escalation/authority.py::RULED_BY_HUMAN_FORBIDDEN`).
+- `action='park'` takes neither field: the record stays open at L2, unclassified until it is
+  resolved.
 
 ### C1 — `action` semantics (single source of truth)
 

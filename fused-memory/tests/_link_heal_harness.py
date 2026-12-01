@@ -332,7 +332,11 @@ def _mock_graphiti() -> MagicMock:
 
 
 async def build_harness(
-    mock_config: Any, tmp_path: Path, *, metadata_patch_prefixes: list[str],
+    build_memory_service: Any,
+    mock_config: Any,
+    tmp_path: Path,
+    *,
+    metadata_patch_prefixes: list[str],
 ) -> LinkHealHarness:
     """A real MemoryService and MCP server over a fresh :class:`FakeMem0`.
 
@@ -341,19 +345,18 @@ async def build_harness(
     mock_config.mem0_update = Mem0UpdateConfig(
         enabled=True, metadata_patch_allowed_agent_prefixes=list(metadata_patch_prefixes),
     )
-    service = MemoryService(mock_config)
     mem0 = FakeMem0()
-    service.mem0 = mem0  # type: ignore[assignment]
-    service.graphiti = _mock_graphiti()
+    journal_dir = tmp_path / 'journal'
+    journal = WriteJournal(journal_dir)
+    await journal.initialize()
+    service = build_memory_service(
+        mock_config, graphiti=_mock_graphiti(), mem0=mem0, write_journal=journal,
+    )
 
     async def search(query: str, project_id: str, limit: int = 10, **_ignored: Any):
         return mem0.search_results(query, project_id, limit)
 
     service.search = search  # type: ignore[method-assign]
-    journal_dir = tmp_path / 'journal'
-    journal = WriteJournal(journal_dir)
-    await journal.initialize()
-    service.set_write_journal(journal)
     return LinkHealHarness(
         service=service,
         mem0=mem0,
@@ -468,9 +471,11 @@ class FakeAdjudicator:
         *,
         storm: Mapping[str, Any] | None = None,
         prompt_sha256: str = FAKE_PROMPT_SHA256,
+        invocation_run_id: str | None = None,
     ) -> None:
         self.model = FAKE_ADJUDICATOR_MODEL
         self.prompt_sha256 = prompt_sha256
+        self.invocation_run_id = invocation_run_id
         self.calls: list[list[LinkPair]] = []
         self._answer_for = answer_for
         self._storm = storm

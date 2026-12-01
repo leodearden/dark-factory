@@ -15,20 +15,27 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from enum import Enum
+from enum import Enum, StrEnum
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeVar, cast
 
 # escalation.pins is pure and imports only escalation.models, so it is
 # cycle-safe at module top (harness.py imports it the same way);
-# escalation.classify is likewise pure over escalation.models.
-from escalation.classify import closed_by_non_sweep_resolver
+# escalation.classify is likewise pure over escalation.models, and
+# escalation.categories imports nothing from the package.
+from escalation.categories import EscalationCategory
+from escalation.classify import (
+    DONE_STEP_COMMIT_SUGGESTED_ACTION,
+    SCOPE_DIVERGENCE_SUGGESTED_ACTION,
+    closed_by_non_sweep_resolver,
+)
 from escalation.dedupe import submit_or_dedupe
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
+from shared.branch_names import canonical_queued_branch_name
 from shared.cli_invoke import (
     PROGRESS_TIMEOUT_RESUME_PROMPT,
     AgentFailureKind,
@@ -46,6 +53,7 @@ from shared.cli_invoke import (
 )
 from shared.config_dir import TaskConfigDir
 from shared.cost_store import CostStore
+from shared.declared_checks import declared_checks
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.task_claimant import compose_claimant_run_id
@@ -64,6 +72,7 @@ from shared.transcript_archive import (
     restore_archived_transcript,
 )
 from shared.usage_gate import SessionBudgetExhausted as _SessionBudgetExhausted
+from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 
 from orchestrator import chronic_flake
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
@@ -87,10 +96,18 @@ from orchestrator.agents.roles import (
 from orchestrator.agents.write_set import (
     WriteSet,
     compute_write_set,
-    ensure_claude_fleet_dir,
+    ensure_sandbox_dirs,
+)
+from orchestrator.architect_phase_verdict import (
+    clear_exit_reports,
+    find_plan_exit_conflict,
+    is_confirmed,
+    newly_confirmed,
+    read_exit_reports,
 )
 from orchestrator.artifacts import (
     PLAN_SCHEMA_VERSION,
+    Plan,
     ReviewAggregation,
     ReviewsRootMissing,
     TaskArtifacts,
@@ -100,12 +117,26 @@ from orchestrator.artifacts import (
 )
 from orchestrator.branch_base import own_work_base
 from orchestrator.branch_mergeability import Mergeability, read_branch_state
+from orchestrator.branch_stack import (
+    RestackConflict,
+    StackInspectionError,
+    StackRecordState,
+    StackTarget,
+)
 from orchestrator.completion_record import completion_record_metadata
 from orchestrator.config import EscalationConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
+from orchestrator.decision_note import decision_note_fields
+from orchestrator.declared_scope_outcome import declared_scope_outcome
+from orchestrator.defect_records import awaits_a_ruling
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     gate_mark_done_on_delivered_checks,
+)
+from orchestrator.dispatch_base import (
+    MergerDisposition,
+    find_base_conflict,
+    settle_base_conflict,
 )
 from orchestrator.dry_run_unblock import (
     investigation_in_flight,
@@ -130,6 +161,7 @@ from orchestrator.exit_contract import (
 from orchestrator.git_ops import (
     BranchResetError,
     GitOps,
+    GitQueryFailed,
     TrainMembership,
     WarmLaneRequeue,
     WorktreeConflictError,
@@ -147,12 +179,22 @@ from orchestrator.main_health_fix_owner import (
     ensure_main_fix_owner,
 )
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verdict_tools_mcp_server
-from orchestrator.merge_lane.gates import PlanFilesTouchedResult, declaration_coverage
+from orchestrator.merge_halt_escalation import (
+    MergeHaltEscalationText,
+    build_merge_halt_escalation_text,
+    submit_halt_owning_escalation,
+)
+from orchestrator.merge_lane.gates import (
+    PlanFilesTouchedResult,
+    check_descope_dispositions,
+    declaration_coverage,
+)
 from orchestrator.merge_lane.landed_outbox import LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     LandingReason,
     LandingVerdict,
     file_unattributed_landing_escalation,
+    is_valid_sha_40,
     validate_landing_evidence,
     validate_reported_landing,
 )
@@ -165,6 +207,7 @@ from orchestrator.merge_lane.unmeasured_delivery import (
 )
 from orchestrator.merger_failure import merger_failure_report
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.narrow_gate_delta import train_exclusions
 from orchestrator.plan_descope import (
     DoneStepIntegrityVerdict,
     check_done_step_integrity,
@@ -173,11 +216,26 @@ from orchestrator.plan_descope import (
 )
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import recut_supersession, ruling_to_enforce
+from orchestrator.requeue_cause import RequeueCause
+from orchestrator.reserve_work_class import task_work_class
 from orchestrator.resume_resolution import (
     CarriedResolution,
     render_carried_resolutions,
     render_issue_context,
     select_carried_resolutions,
+)
+from orchestrator.review_attribution import (
+    changed_files_from_diff,
+    check_review_attribution,
+    misattributed_review,
+)
+from orchestrator.review_defects import (
+    declared_refs,
+    reports_a_defect,
+    review_defect_declarations,
+    review_ruling_events,
+    send_defect_events,
+    with_live_defect_records,
 )
 from orchestrator.review_inputs import gather_review_subject
 from orchestrator.review_lineage import (
@@ -186,10 +244,15 @@ from orchestrator.review_lineage import (
     retired_reviews_since,
 )
 from orchestrator.review_outcome import review_completed_payload
+from orchestrator.review_payload import ReviewPayloadError, normalize_review
+from orchestrator.review_suggestions.amendment_scope import (
+    partition_suggestions_by_delta,
+)
 from orchestrator.review_suggestions.curator_intake import (
     review_suggestion_submit_arguments,
 )
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
+from orchestrator.review_suggestions.location import location_file
 from orchestrator.reviewer_failure import (
     ReviewerFailure,
     classify_reviewer_exception,
@@ -199,12 +262,14 @@ from orchestrator.reviewer_failure import (
     triage_reviewer_errors,
 )
 from orchestrator.routing import (
+    DispatchedRoute,
     PlanShape,
     RoleDefaults,
     RouteInputs,
     _config_key,
     resolve_route,
 )
+from orchestrator.routing_dispatch import plan_shape_fields
 from orchestrator.scheduler import (
     BlastRadiusResult,
     SetTaskStatusRejected,
@@ -220,7 +285,8 @@ from orchestrator.scope_drift import (
     build_scope_drift_report,
     pending_scope_paths,
 )
-from orchestrator.session_registry import build_session_slug
+from orchestrator.server_error_failure import is_server_error_failure
+from orchestrator.session_records import build_session_slug
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
     SUCCESS_TRANSIENT_MERGE_STATUSES,
@@ -243,6 +309,8 @@ from orchestrator.verify import (
     run_scoped_verification,
     verify_failure_is_preexisting_on_main,
 )
+from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
+from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import (
     INFRA_TRANSIENT_CATEGORIES,
     PREEXISTING_BREAK_SKIP_CATEGORIES,
@@ -311,12 +379,20 @@ VERDICT_TOOLS_MCP_SERVER = 'verdict-tools'
 PER_INVOCATION_MCP_SERVERS = frozenset({PLAN_TOOLS_MCP_SERVER, VERDICT_TOOLS_MCP_SERVER})
 
 
-def _inject_plan_tools_mcp(mcp_config: dict | None, cwd: Path, *, task_root: Path) -> dict:
+def _inject_plan_tools_mcp(
+    mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
+) -> dict:
     """Inject the plan-tools stdio MCP server entry into *mcp_config*.
 
     Creates a minimal ``{'mcpServers': {}}`` skeleton when *mcp_config* is
     ``None``; otherwise preserves all pre-existing server entries and adds
     (or replaces) the ``plan-tools`` key.
+
+    The server exposes only ``role.plan_tools_grants``: dispatches run under
+    ``bypassPermissions``, where ``allowed_tools`` neither hides nor denies a
+    tool, so the grant is enforced by the server registering only these names.
+    ``role.name`` is passed as ``--caller-role``, so the server's markup
+    records name the role they came from (task 5055).
 
     The plan-tools server is launched via the direct-interpreter no-uv hot path
     (task 1776): ``sys.executable -m orchestrator.mcp.plan_tools --worktree <wt>``.
@@ -345,6 +421,7 @@ def _inject_plan_tools_mcp(mcp_config: dict | None, cwd: Path, *, task_root: Pat
     mcp_config.setdefault('mcpServers', {})[PLAN_TOOLS_MCP_SERVER] = plan_tools_mcp_server(
         _ORCH_PROJECT_DIR, cwd, python_executable=sys.executable,
         meta_root=_meta_root_for_worktree(cwd), task_root=task_root,
+        granted_tools=role.plan_tools_grants, caller_role=role.name,
     )
     return mcp_config
 
@@ -429,7 +506,7 @@ def compose_invocation_mcp_config(
     if 'orchestrator' in role.mcp_families and mcp is not None:
         mcp_config = mcp.mcp_config_json(escalation_url=escalation_url)
     if 'plan_tools' in role.mcp_families and cwd:
-        mcp_config = _inject_plan_tools_mcp(mcp_config, cwd, task_root=task_root)
+        mcp_config = _inject_plan_tools_mcp(mcp_config, cwd, role, task_root=task_root)
     if 'verdict_tools' in role.mcp_families and cwd:
         mcp_config = _inject_verdict_tools_mcp(mcp_config, cwd, role, task_root=task_root)
     if strict_mcp_config and not mcp_config:
@@ -470,9 +547,37 @@ def _is_transient_architect_glitch(result: AgentResult, *, plan_on_disk: bool) -
     transcript-authoritative zero-turn clause is the only signal there that
     distinguishes "nothing ran" from "a productive run was killed from
     outside".  That predicate is kept out of this one precisely because its
-    zero-turn clause is NOT a no-op on the success path.
+    zero-turn clause is NOT a no-op on the success path.  For a timeout whose
+    transcript went unread (:func:`_architect_retry_shape`) only the
+    *plan_on_disk* clause testifies.
     """
     return result.turns <= 2 and result.cost_usd < 0.20 and not plan_on_disk
+
+
+def _architect_retry_shape(result: AgentResult, *, plan_on_disk: bool) -> str | None:
+    """Name the failure shape that buys a FAILED architect run its one retry, else None.
+
+    A zero-turn timeout with a read transcript ignores *plan_on_disk*:
+    ``transcript_turns == 0`` proves this run wrote nothing, so any plan on
+    disk is an earlier session's. With the transcript unread,
+    ``is_zero_output_timeout`` falls back to JSON counters a timed-out run
+    never fills, so nothing proves that and the glitch gate keeps its veto.
+    """
+    if is_zero_output_timeout(result) and (
+        result.transcript_turns == 0
+        or _is_transient_architect_glitch(result, plan_on_disk=plan_on_disk)
+    ):
+        return 'zero-turn timeout'
+    if is_zero_work_failure(result) and _is_transient_architect_glitch(
+        result, plan_on_disk=plan_on_disk
+    ):
+        return 'zero-work transient glitch'
+    return None
+
+
+def _is_server_error_zero_output(result: AgentResult) -> bool:
+    """γ's transient-requeue shape: a zero-output kill whose flushed result carries a 5xx."""
+    return is_zero_output_timeout(result) and is_server_error_status(result.api_error_status)
 
 
 def _is_gating_escalation(e: Escalation) -> bool:
@@ -496,6 +601,14 @@ def _is_gating_escalation(e: Escalation) -> bool:
       for high-severity escalations (D4 accepted consequence).
     """
     return (e.severity == 'blocking' and e.level == 0) or needs_human(e)
+
+
+def _is_l1_handoff(e: Escalation) -> bool:
+    """An open L1 hands the task to a human unless
+    :func:`escalation.pins.is_queue_handoff` says otherwise: info never does,
+    an unknown severity fails safe (plans/info-l0-disposition-router-prd.md D3).
+    """
+    return e.level == 1 and is_queue_handoff(e)
 
 
 def _format_reescalation_detail(escalations: list[Escalation]) -> str:
@@ -828,14 +941,6 @@ def _scope_basis(
         'undeclared': list(coverage.undeclared),
         'undelivered': list(coverage.undelivered),
     }
-
-
-def _declared_checks(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The task's declared ``metadata.delivered_checks``, mapping entries only."""
-    return [
-        c for c in _declared_entries(metadata, 'delivered_checks')
-        if isinstance(c, dict)
-    ]
 
 
 def _compute_merge_outcome_signature(
@@ -1202,6 +1307,22 @@ class WorkflowMetrics:
     judge_invocations: int = 0
     judge_cost_usd: float = 0.0
     judge_early_exits: int = 0
+    # One entry per returned invocation; read by evals/runner.py::collect_metrics.
+    dispatched_routes: list[DispatchedRoute] = field(default_factory=list)
+    bridge_settings: BridgeSettings | None = None
+
+    def record_invocation(self, result: AgentResult, route: DispatchedRoute) -> None:
+        """Fold one returned invocation into the totals."""
+        self.total_cost_usd += result.cost_usd
+        self.total_duration_ms += result.duration_ms
+        self.agent_invocations += 1
+        self.dispatched_routes.append(route)
+        self.total_turns += result.turns
+        self.total_input_tokens += result.input_tokens or 0
+        self.total_output_tokens += result.output_tokens or 0
+        self.total_cache_read_tokens += result.cache_read_tokens or 0
+        self.total_cache_create_tokens += result.cache_create_tokens or 0
+        self.bridge_settings = combine_bridge_settings(self.bridge_settings, result.bridge_settings)
 
 
 class _PriorImplStatus(NamedTuple):
@@ -1265,6 +1386,71 @@ def _is_plausible_sha(value: object) -> bool:
         _MIN_ABBREV_SHA_LEN <= len(text) <= 40
         and all(ch in string.hexdigits for ch in text)
     )
+
+
+class _CitationRefusal(StrEnum):
+    """Why a ready_to_merge report's cited commit does not corroborate the tip."""
+
+    NOT_A_SHA = 'not_a_sha'
+    GIT_ERROR = 'git_error'
+    NO_UNIQUE_COMMIT = 'no_unique_commit'
+    OTHER_COMMIT = 'other_commit'
+
+
+@dataclass(frozen=True)
+class _CitationMismatch:
+    summary: str
+    measured: dict[str, str | None]
+
+
+async def _cited_commit_mismatch(
+    git_ops: GitOps, cited: str, tip: str,
+) -> _CitationMismatch | None:
+    """None when *cited* names the commit *tip*; otherwise why it does not.
+
+    Only a hex SHA, full or abbreviated (:func:`_is_plausible_sha`), counts as
+    a citation. A ref name such as ``HEAD`` or the task branch is refused
+    without asking git: it always resolves to the current tip, so it would
+    corroborate nothing about the tip the reporter saw.
+    """
+    def mismatch(
+        reason: _CitationRefusal, summary: str, **facts: str | None,
+    ) -> _CitationMismatch:
+        return _CitationMismatch(
+            summary,
+            {'cited': cited, 'tip': tip, 'reason': reason.value, **facts},
+        )
+
+    if not _is_plausible_sha(cited):
+        return mismatch(
+            _CitationRefusal.NOT_A_SHA,
+            f'cited {cited[:40]!r} is not a hex SHA of at least '
+            f'{_MIN_ABBREV_SHA_LEN} characters (ref names are refused); cite '
+            f"the branch tip's SHA, which is {tip[:12]}",
+        )
+    try:
+        resolved = (await git_ops.commits_named([cited])).get(cited)
+    except GitQueryFailed as exc:
+        return mismatch(
+            _CitationRefusal.GIT_ERROR,
+            f'git could not resolve the cited commit {cited[:12]}',
+            git_error=str(exc),
+        )
+    if resolved is None:
+        return mismatch(
+            _CitationRefusal.NO_UNIQUE_COMMIT,
+            f'cited {cited[:12]} names no unique commit (missing or ambiguous); '
+            f'the branch tip is {tip[:12]}',
+            resolved=None,
+        )
+    if resolved != tip:
+        return mismatch(
+            _CitationRefusal.OTHER_COMMIT,
+            f'cited {cited[:12]} names {resolved[:12]} but the branch tip is '
+            f'{tip[:12]}',
+            resolved=resolved,
+        )
+    return None
 
 
 def _iteration_entry_is_work(entry: dict) -> bool:
@@ -1397,6 +1583,8 @@ class TaskWorkflow:
         resume_outcome_sink: ResumeOutcomeSink | None = None,
         task_verify: TaskVerifyPort | None = None,
         task_priority: TaskPriorityLookup | None = None,
+        verify_cache: CacheAccess | None = None,
+        stack_target: StackTarget | None = None,
     ):
         self.assignment = assignment
         self.config = config
@@ -1426,9 +1614,14 @@ class TaskWorkflow:
         # TaskVerifyDispatcher); None keeps the module-level
         # run_scoped_verification, resolved at call time.
         self._task_verify = task_verify
+        # The dispatcher's verify-result cache, which the pre-merge re-verify joins; None keeps it outside.
+        self._verify_cache = verify_cache
         # Task 9908: the scheduler's tier/pin lookup, recorded on merge_queued;
         # None leaves those keys null.
         self._task_priority = task_priority
+        # Task 10473: the predecessor commit this task's branch is stacked on
+        # (early start); None dispatches off main as before.
+        self._stack_target = stack_target
 
         self.machine = WorkflowStateMachine(WorkflowState.PLAN)
         self._phase_cost_at_entry: float = 0.0
@@ -1527,6 +1720,8 @@ class TaskWorkflow:
         self._verify_green_result: VerifyResult | None = None
         # The host whose verdict that green is (task 6670), with the same lifetime.
         self._verify_green_runner: str = LOCAL_RUNNER
+        # The workflow_verify row that green emitted (task 5653), with the same lifetime.
+        self._verify_green_event_id: int | None = None
         # Set by _verify_debugfix_loop when a failure is classified as inherited
         # from main (preexisting break).  Read at the call site (run()) to route
         # _mark_blocked with dedupe_fingerprint instead of the generic reason.
@@ -1663,21 +1858,26 @@ class TaskWorkflow:
         # The continuation the pending resume sends; None means cli_invoke's
         # crash-recovery default, so the ctor's sidecar path never sets it.
         self._pending_resume_prompt: str | None = None
-        # Cumulative adopted-resume count carried across restarts in the v2
-        # sidecar (task 2771).  β populates 'resume_count' in the recovered
-        # sidecar dict; α reads it defensively (absent → 0) and applies the +1
-        # increment at the adopted-resume point in _invoke.
+        # Cumulative adopted-resume count of the session the pending resume
+        # re-enters (v2 sidecar, task 2771).  Both arm sites go through
+        # _arm_pending_resume: crash recovery passes the recovered sidecar's
+        # count, the γ progress-resume the count _invoke last wrote.  _invoke
+        # applies the +1 at the adopted-resume point.
         self._pending_resume_count: int = 0
-        if resume_session_id:
-            self._pending_resume_session_id = resume_session_id.get('session_id')
-            self._pending_resume_role = resume_session_id.get('role')
-            self._pending_resume_count = int(
-                resume_session_id.get('resume_count', 0) or 0
-            )
         # Session id stash for zero-output evidence enrichment.  Set in _invoke
         # right after session_id_val is determined; read by _capture_zero_output_evidence
         # so it can locate the transcript even when result.session_id is '' (hard SIGKILL).
         self._last_invoke_session_id: str | None = None
+        # The resume_count _invoke wrote to that session's sidecar, carried by
+        # the γ progress-resume arm so the count never regresses mid-run.
+        self._last_invoke_resume_count: int = 0
+        if resume_session_id:
+            self._arm_pending_resume(
+                resume_session_id.get('session_id'),
+                resume_session_id.get('role'),
+                resume_count=int(resume_session_id.get('resume_count', 0) or 0),
+                prompt=None,
+            )
 
         # Architect's Claude session_id (the --session-id UUID), stashed in
         # _invoke when role.name == 'architect'.  Used by _build_spawn_env to
@@ -2224,10 +2424,14 @@ class TaskWorkflow:
         ranges_by_id: dict[str, dict[str, list[tuple[int, int]]]] = {
             cid: r for cid, r in zip(_all_range_ids, _range_results, strict=True)
         }
+        excluded = await train_exclusions(
+            self.config.narrow_merge_gate, self.git_ops.project_root, self.git_ops.config.main_branch,
+            {cid: canonical_queued_branch_name(cid, self.git_ops.config.branch_prefix) for cid in _all_range_ids},
+        )
 
         selected = select_train_members(
             self.task_id, candidate_ids, ranges_by_id,
-            self.config.merge_train_max_members,
+            self.config.merge_train_max_members, excluded=excluded,
         )
         if len(selected) < 2:
             # No viable train (no stackable candidates or lone anchor).
@@ -2551,10 +2755,9 @@ class TaskWorkflow:
         # the stamp's record of what the write overwrites.
         merged = {**(self.task.get('metadata') or {}), **(backend or {})}
         if landed is not None:
-            self._stamp_landed_scope(
-                landed,
-                recorded=None if backend is None else _declared_files(backend),
-            )
+            recorded = None if backend is None else _declared_files(backend)
+            self._stamp_landed_scope(landed, recorded=recorded)
+            await self._stamp_declared_scope_outcome(landed, merged, recorded)
         persisted = await self._write_metadata_files(merged, files)
         if files is None and persisted:
             logger.warning(
@@ -2621,6 +2824,26 @@ class TaskWorkflow:
                 'plan_files': _scope_basis(plan_declared, landed),
                 'metadata_files': _scope_basis(recorded, landed),
             },
+        )
+
+    async def _stamp_declared_scope_outcome(
+        self, landed: list[str], metadata: Mapping[str, Any], recorded: list[str] | None,
+    ) -> None:
+        """Emit ``declared_scope_outcome``: *metadata*'s declared scope against *landed*."""
+        if self.event_store is None or self._merge_sha is None:
+            return
+        outcome = await declared_scope_outcome(
+            task_id=self.task_id,
+            metadata=metadata,
+            recorded_files=recorded,
+            landed=landed,
+            repo=self.config.project_root,
+            merge_sha=self._merge_sha,
+        )
+        self.event_store.emit(
+            EventType.declared_scope_outcome,
+            task_id=self.task_id,
+            data=outcome.event_data(),
         )
 
     def _enter_phase(self, new_state: WorkflowState) -> None:
@@ -2696,7 +2919,7 @@ class TaskWorkflow:
                 and new_state is WorkflowState.REVIEW
                 and not self._verify_checkpoint_hit
             ):
-                self._emit_workflow_verify(
+                self._verify_green_event_id = self._emit_workflow_verify(
                     site=VerifySite.IMPLEMENT,
                     result=self._verify_green_result,
                     passed=True,
@@ -2730,14 +2953,15 @@ class TaskWorkflow:
         tip_sha: str | TipUnresolved,
         base_sha: str | None,
         runner: str,
-    ) -> None:
+    ) -> int | None:
         """Record one task-role verify verdict; both workflow sites emit through here.
 
-        *runner* names the host whose verdict this is (task 6670).
+        *runner* names the host whose verdict this is (task 6670). Returns the
+        emitted row's id, or None when there is no store or the emit failed.
         """
         if self.event_store is None:
-            return
-        self.event_store.emit(
+            return None
+        return self.event_store.emit(
             EventType.workflow_verify,
             task_id=self.task_id,
             data=workflow_verify_event_data(
@@ -2749,6 +2973,24 @@ class TaskWorkflow:
                 site=site,
                 runner=runner,
             ),
+        )
+
+    async def _record_task_verify_cache(
+        self, result: VerifyResult | None, event_id: int | None, tip: str | TipUnresolved,
+    ) -> None:
+        """Record *result*'s admitted greens into the joined cache, citing the workflow_verify row *event_id* at *tip*.
+
+        Records nothing outside the cache, without a cache record, a row id, or
+        a resolved tip. The task role writes no consumed rows: I6 is merge-role only.
+        """
+        registry = self._verify_cache.registry if self._verify_cache is not None else None
+        if registry is None or result is None or result.cache_record is None or event_id is None or not isinstance(tip, str):
+            return
+        assert self.event_store is not None  # event_id is one of its rows
+        await record_greens(
+            registry, result.cache_record,
+            flake_suppressed=result.flake_suppression is not None,
+            evidence=VerifyEvidenceRef(event_id, self.event_store.run_id, tip, result.passed),
         )
 
     async def _restamp_branch_base_if_no_own_commits(self) -> bool:
@@ -2884,6 +3126,7 @@ class TaskWorkflow:
                 # Redundant second enforcement of the harness gate's ruling
                 # (orchestrator/recut_ruling.py), from the same dispatch snapshot.
                 recut_ruling=ruling_to_enforce(self.task),
+                stack_on=self._stack_target,
             )
             self.worktree = worktree_info.path
             self._reify_debug_port = worktree_info.reify_debug_port
@@ -3140,6 +3383,11 @@ class TaskWorkflow:
             if _mrp is not None:
                 return _mrp
 
+            # Never plan on a resumed base known to conflict with main (task 7736).
+            _settled = await self._settle_conflicting_base()
+            if _settled is not None:
+                return _settled
+
             # ── Lever C: SIMPLE_TASK optimistic path ──────────────────
             # Dispatch a single Sonnet agent that explores, plans (via
             # plan-tools MCP), and implements end-to-end when the task's
@@ -3150,8 +3398,10 @@ class TaskWorkflow:
             # high-priority or span several files as long as the change is
             # mechanically simple.  Falls through to the architect path when
             # SIMPLE_TASK gives up (no plan written, no steps marked done,
-            # agent failure).  metadata.force_full_path is the hard escape
-            # that always forces the full path.
+            # agent failure), except that a provider 5xx requeues instead of
+            # running the architect into the same outage (PRD decision 9).
+            # metadata.force_full_path is the hard escape that always forces
+            # the full path.
             if self._should_run_simple_task():
                 self._enter_phase(WorkflowState.PLAN)
                 simple_outcome = await self._run_simple_task()
@@ -3225,6 +3475,8 @@ class TaskWorkflow:
                 return _r
             # Normal path: EXECUTE + VERIFY + REVIEW loop (with escalation retry)
             while True:
+                if (refused := await self._hand_off_lane_plan()) is not None:
+                    return refused
                 outcome = await self._execute_verify_review_loop()
                 if outcome == WorkflowOutcome.ESCALATED:
                     self._enter_phase(WorkflowState.ESCALATED)
@@ -3349,6 +3601,8 @@ class TaskWorkflow:
                                 'Scope grant',
                             )
 
+                    if (refused := await self._hand_off_lane_plan()) is not None:
+                        return refused
                     # Resume with resolution context
                     logger.info(f'Task {self.task_id}: resuming after escalation resolution')
                     async def build_resume_prompt(
@@ -3450,7 +3704,11 @@ class TaskWorkflow:
                 escalate_to_human=True,
             )
 
-        except WarmLaneRequeue as e:
+        except (WarmLaneRequeue, RestackConflict) as e:
+            # A RestackConflict (task 10473) is an uncounted requeue through
+            # the same table row lookup and re-pend; RestackBlocked and
+            # StackRecordUnconfirmed fall through to the broad except.
+            #
             # W9-ε: block_reason is now single-sourced from
             # classify_failure(e) -> BlockDisposition instead of this
             # clause's own inline isinstance(e, WarmLanePoolHardDown)/
@@ -3483,7 +3741,7 @@ class TaskWorkflow:
             disp = classify_failure(e)
             block_reason = disp.reason_prefix
             logger.info(
-                'Task %s: warm-lane requeue (%s, counts_against_requeue_cap=%s): %s',
+                'Task %s: requeue (%s, counts_against_requeue_cap=%s): %s',
                 self.task_id, block_reason, disp.counts_against_requeue_cap, e,
             )
             # γ3/D6: make the REQUEUED exit TRUTHFUL — re-pend the row BEFORE
@@ -3518,6 +3776,7 @@ class TaskWorkflow:
                 phase=self.machine.state, detail=str(e), category=None,
                 blocked_from_phase=self.machine.state,
                 counts_against_requeue_cap=disp.counts_against_requeue_cap,
+                requeue_cause=disp.requeue_cause or RequeueCause.UNCLASSIFIED,
             )
             return WorkflowOutcome.REQUEUED
 
@@ -3896,24 +4155,16 @@ class TaskWorkflow:
           forcibly-torn-down workflow leaves the row as it was — the harness
           R3 grace window and reconcile sweep own it;
         * an in-flight Table-B action teardown (restart/abandon), which owns
-          the row: ``orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status``.
+          the row (:meth:`_action_teardown_owns_row`).
 
-        A raising ``get_status`` (its contract is ``str | None``, so only a
-        non-conforming double does this) reads as an unknown row.
+        An unreadable row (:meth:`_read_status_or_none`) also leaves the
+        outcome<->status half unjudged.
         """
         if self._worktree_external or cancel_kind == 'hard':
             return None, None
-        if self.scheduler.blocked_writes_suppressed(self.task_id) is True:
+        if self._action_teardown_owns_row():
             return None, None
-        try:
-            status_row = await self.scheduler.get_status(self.task_id)
-        except Exception:
-            logger.exception(
-                'Task %s: get_status failed during the run()-exit contract '
-                'check; the outcome<->status half goes unjudged',
-                self.task_id,
-            )
-            status_row = None
+        status_row = await self._read_status_or_none('the run()-exit contract check')
         return status_row, self._exit_status_write_failure
 
     def _note_exit_status_write(
@@ -4128,7 +4379,10 @@ class TaskWorkflow:
         for _attempt in range(self.config.max_pre_merge_retries):
             main_before = await self.git_ops.get_main_sha()
             if not await self.git_ops.rebase_onto_main(self.worktree):
-                return False  # true conflict — queue will detect it
+                # Not a conflict verdict: a branch carrying a dispatch-start
+                # merge of main always fails a rebase yet merges cleanly. The
+                # queue's merge-tree probe decides (task 7736).
+                return False
             await self._restamp_branch_base_if_no_own_commits()
             if (
                 self.config.pre_merge_reverify
@@ -4175,10 +4429,12 @@ class TaskWorkflow:
                 role='task',
                 task_id=self.task_id,
                 event_store=self.event_store,
+                # It does not go through TaskVerifyDispatcher, so it joins the harness's cache directly.
+                verify_cache=self._verify_cache,
             )
         if self.event_store is not None:
             tip = await self._verified_tip('the post-rebase re-verify')
-            self._emit_workflow_verify(
+            event_id = self._emit_workflow_verify(
                 site=VerifySite.PRE_MERGE,
                 result=verify,
                 passed=verify.passed,
@@ -4186,6 +4442,7 @@ class TaskWorkflow:
                 base_sha=None if isinstance(tip, TipUnresolved) else await self.git_ops.merge_base_with_main(tip),
                 runner=LOCAL_RUNNER,
             )
+            await self._record_task_verify_cache(verify, event_id, tip)
         if not verify.passed:
             if verify.timed_out:
                 logger.warning(
@@ -5121,6 +5378,19 @@ class TaskWorkflow:
             return None
         return self._pending_resume_session_id or None
 
+    def _arm_pending_resume(
+        self,
+        session_id: str | None,
+        role: str | None,
+        *,
+        resume_count: int,
+        prompt: str | None,
+    ) -> None:
+        self._pending_resume_session_id = session_id
+        self._pending_resume_role = role
+        self._pending_resume_count = resume_count
+        self._pending_resume_prompt = prompt
+
     def _clear_pending_resume(self) -> None:
         self._pending_resume_session_id = None
         self._pending_resume_role = None
@@ -5285,39 +5555,49 @@ class TaskWorkflow:
             # mirrors the current (working) phase, preserving the
             # harness's retry-cap block_phase semantics.
             blocked_from_phase=self.machine.state,
+            requeue_cause=RequeueCause.MODULE_LOCK_CONFLICT,
         )
         return WorkflowOutcome.REQUEUED
 
-    async def _requeue_on_server_error(self, result: AgentResult) -> WorkflowOutcome:
-        """Requeue a zero-output execute iteration attributed to a provider
-        5xx (PRD `plans/server-side-api-error-handling-prd.md` task γ,
-        contract C2 requeue-not-block invariant).
+    async def _requeue_on_server_error(
+        self, result: AgentResult, *, activity: str, iteration: int,
+    ) -> WorkflowOutcome | None:
+        """Requeue an agent run a provider 5xx ended onto the transient lane
+        (PRD `plans/server-side-api-error-handling-prd.md` tasks γ, ι and θ,
+        contract C2 requeue-not-block invariant). *activity* names the work
+        that failed in the reason (``f'{activity} failed: ...'``) and
+        *iteration* is that loop's own counter.
 
-        Called from ``_execute_iterations``'s zero-output branch BEFORE
-        ``consecutive_zero_output`` increments (the guard sits at the very
-        top of that branch) — so this class of result never touches the
-        zero-output wedge breaker. A watchdog SIGTERM kill flushes the CLI's
-        result JSON with ``api_error_status`` set, and ``is_zero_output_timeout``
-        is shape-only (PRD decision 2: ``timed_out`` + ``transcript_turns==0``,
-        consulting neither status nor subtype) — so without this guard a
-        provider outage is indistinguishable from a genuine local wedge and
-        eventually trips the breaker into a `blocked`/L0/steward chain
+        Four callers, on two gates. The execute loop (``_execute_iterations``,
+        ahead of its zero-output breaker, so this class of result never
+        touches ``consecutive_zero_output``) and the debugfix loop
+        (``_verify_debugfix_loop``, after the debugger, so a debugger outage
+        never spends the verify budget) gate on
+        :func:`_is_server_error_zero_output`. Planning
+        (``_run_architect_for_plan``, after salvage) and ``_run_simple_task``
+        gate on ``orchestrator/server_error_failure.py::is_server_error_failure``,
+        the wider shape: those paths used to block, or fall through to the
+        architect, on ANY 5xx-attributed failure, not only the zero-output
+        kill (PRD task θ, decision 9). A watchdog SIGTERM kill flushes the
+        CLI's result JSON with ``api_error_status`` set, and
+        ``is_zero_output_timeout`` is shape-only (PRD decision 2:
+        ``timed_out`` + ``transcript_turns==0``, consulting neither status nor
+        subtype) — so without this guard a provider outage is
+        indistinguishable from a genuine local wedge and eventually trips the
+        breaker into a `blocked`/L0/steward chain
         (2026-07-29 incident). Exits on the FIRST occurrence rather than
         retrying in-loop: in-loop retries have no pacing, and the scheduler's
         transient-requeue lane already owns cooldown/counters/cap (PRD
         decisions 3 and 6) — so this method's only job is to get the row back
         onto the queue with the right evidence attached, not to retry it here.
 
-        Exits via :meth:`_repend_for_requeue` so the REQUEUED return is
-        TRUTHFUL (the row is written ``pending`` before the harness slot is
-        released). A terminal row observed out-of-band during that write is
-        returned INSTEAD of REQUEUED — but the two terminals then diverge at
-        the caller, so neither reading generalises: a ``cancelled`` row wins
-        over the requeue intent and ends the dispatch, while a ``done`` row is
-        returned as DONE, which :meth:`_execute_verify_review_loop`
-        deliberately reads with its ordinary ``_execute_iterations`` meaning
-        (execution finished, continue to VERIFY) rather than as a terminal
-        exit.
+        Exits via :meth:`_exit_requeued` so the REQUEUED return is TRUTHFUL
+        (the row is written ``pending`` before the harness slot is released).
+        A terminal row observed out-of-band during that write wins over the
+        requeue intent: a ``cancelled`` row returns CANCELLED, which ends the
+        dispatch. A ``done`` row returns ``None``: the requeue was dropped and
+        nothing exited the slot, so the caller decides what its own loop does
+        next.
         """
         cls = classify_agent_failure(result)
         # Compose the `agent API error: HTTP <status>` marker into the reason
@@ -5329,7 +5609,7 @@ class TaskWorkflow:
         # would describe this requeue as a "wedge" while this guard classified
         # it as a provider outage. Compose unconditionally so the reason never
         # describes a provider outage as a wedge: the marker is what the
-        # legacy fallback in scheduler.is_transient_api_requeue, and every
+        # legacy fallback in scheduler.transient_api_error_status, and every
         # operator-facing block-reason reader, keys on. Which rules of that
         # ladder defer, and why, is deliberately NOT restated here — the
         # ladder is owned and enumerated by its own docstring, and a copy on
@@ -5340,27 +5620,31 @@ class TaskWorkflow:
         # api_error_status field routes correctly either way (INV-1).
         marker = f'agent API error: HTTP {result.api_error_status}'
         summary = cls.summary if marker in cls.summary else f'{marker} — {cls.summary}'
-        reason = f'Execution failed: {summary}'
+        reason = f'{activity} failed: {summary}'
         detail = (
-            f'iteration={self.metrics.execute_iterations} '
+            f'iteration={iteration} '
             f'api_error_status={result.api_error_status} '
             f'policy=transient-requeue (exit-on-first, no in-loop retry — PRD '
             f'decisions 3 and 6)\n'
             f'{cls.diagnostic_detail}'
         )
         logger.warning(
-            'Task %s: server-side API error (HTTP %s) on execute iteration %s — '
+            'Task %s: server-side API error (HTTP %s) during %s, iteration %s — '
             'requeueing (transient, exit-on-first)',
-            self.task_id, result.api_error_status, self.metrics.execute_iterations,
+            self.task_id, result.api_error_status, activity.lower(), iteration,
         )
-        return await self._exit_requeued(
+        outcome = await self._exit_requeued(
             reason, detail=detail, api_error_status=result.api_error_status,
+            requeue_cause=RequeueCause.PROVIDER_SERVER_ERROR,
         )
+        return None if outcome is WorkflowOutcome.DONE else outcome
 
     async def _exit_requeued(
         self, reason: str, *, detail: str, api_error_status: int | None,
+        requeue_cause: RequeueCause,
     ) -> WorkflowOutcome:
-        """Exit the slot REQUEUED with *api_error_status* on the TerminalReport.
+        """Exit the slot REQUEUED with *api_error_status* and *requeue_cause*
+        on the TerminalReport.
 
         Writes ``pending`` first via :meth:`_repend_for_requeue` and returns its
         terminal override verbatim when the row turned out to be terminal. A
@@ -5381,6 +5665,7 @@ class TaskWorkflow:
             # the current (working) phase, same as _requeue_on_lock_conflict.
             blocked_from_phase=self.machine.state,
             api_error_status=api_error_status,
+            requeue_cause=requeue_cause,
         )
         return WorkflowOutcome.REQUEUED
 
@@ -5427,11 +5712,12 @@ class TaskWorkflow:
           ``BlastRadiusResult.repend_error``, which
           ``_requeue_on_lock_conflict`` hands to the exit-write ledger.
           Routing it through here would be a duplicate write.
-        * ``_run_simple_task`` — it no longer uses REQUEUED as a
-          fall-through (its give-up sentinel is ``None``). Any REQUEUED it
-          returns is either ``_requeue_on_lock_conflict``'s (the bullet
-          above) or an exit handler's verdict, whose status write that
-          handler made.
+        * ``_run_simple_task`` — its provider-5xx exit IS a member, through
+          :meth:`_exit_requeued`. Its other REQUEUED returns are not: it no
+          longer uses REQUEUED as a fall-through (its give-up sentinel is
+          ``None``), so any other REQUEUED it returns is either
+          ``_requeue_on_lock_conflict``'s (the bullet above) or an exit
+          handler's verdict, whose status write that handler made.
 
         So the strand class this helper closes IS closed for the exits that
         can produce it.  A future REQUEUED return that EXITS the slot is a new
@@ -5778,6 +6064,48 @@ class TaskWorkflow:
         )
         return WorkflowOutcome.PLANNED
 
+    async def _architect_prompt_unless_confirmed(
+        self, build_prompt: PromptBuilder, plan_before_invoke: Plan | None,
+    ) -> str | None:
+        """The architect's prompt, or None once the plan on disk carries a confirmation *plan_before_invoke* did not."""
+        assert self.artifacts is not None
+        plan = self.artifacts.peek_plan_model()
+        if newly_confirmed(plan, plan_before_invoke):
+            logger.warning(
+                'Task %s: the architect confirmed its plan (_finalized_at %s, was %s) '
+                'before its run ended; declining the re-dispatch (task 6814)',
+                self.task_id, plan.lifecycle.confirmed_at,
+                plan_before_invoke.lifecycle.confirmed_at if plan_before_invoke else None,
+            )
+            return None
+        return await build_prompt()
+
+    async def _hold_on_plan_exit_conflict(self, plan_before_phase: Plan | None) -> WorkflowOutcome | None:
+        """Block behind one L1 when this phase both confirmed a plan and wrote exit reports; None when it did not."""
+        assert self.artifacts is not None
+        conflict = find_plan_exit_conflict(
+            self.artifacts.peek_plan_model(), plan_before_phase, read_exit_reports(self.artifacts),
+        )
+        if conflict is None:
+            return None
+        logger.error(
+            'Task %s: the architect phase confirmed a plan and also wrote exit report(s) %s',
+            self.task_id, [report.value for report in conflict.reports],
+        )
+        await self._stop_and_clear_steward()
+        outcome = await self._mark_blocked(
+            conflict.summary(),
+            detail=conflict.detail(),
+            escalate_to_human=True,
+            category='design_concern',
+            dry_run_spawn=DryRunSpawn.NEVER,
+        )
+        # Cleared once _mark_blocked returns (it files the L1, or yields to
+        # an owning action teardown), so a raising _mark_blocked leaves the
+        # evidence for the next attempt.
+        clear_exit_reports(self.artifacts, conflict.reports)
+        return outcome
+
     async def _run_architect_for_plan(
         self, build_prompt: PromptBuilder,
     ) -> WorkflowOutcome | None:
@@ -5797,12 +6125,20 @@ class TaskWorkflow:
                     self.task_id, status='pending', level=0,
                 )
             }
+        plan_before_phase = self.artifacts.peek_plan_model()
 
         result: AgentResult | None = None
         rebase_retry_used = False
         for _outer_attempt in range(2):  # at most one rebase-retry round-trip
             for attempt in range(2):
-                result = await self._invoke(ARCHITECT, build_prompt, self.worktree)
+                result = await self._invoke(
+                    ARCHITECT,
+                    partial(
+                        self._architect_prompt_unless_confirmed, build_prompt,
+                        self.artifacts.peek_plan_model(),
+                    ),
+                    self.worktree,
+                )
 
                 if not result.success:
                     cls = classify_agent_failure(result)
@@ -5811,15 +6147,14 @@ class TaskWorkflow:
                     # otherwise cut off).  A plan carrying ``_finalized_at`` was
                     # explicitly declared complete, so it is safe to use despite
                     # the run-level failure — the same validation gates below
-                    # still apply.  Without the marker the plan is an unfinished
-                    # partial; block and let the next session's completion pass
-                    # finish it.
-                    salvaged = self.artifacts.read_plan()
-                    if (
-                        salvaged
-                        and salvaged.get('_finalized_at')
-                        and salvaged.get('steps')
-                    ):
+                    # still apply.  A re-dispatch declined by
+                    # _architect_prompt_unless_confirmed lands here too, since
+                    # newly_confirmed implies is_confirmed.  Without the marker
+                    # the plan is an unfinished partial; block and let the next
+                    # session's completion pass finish it.
+                    salvaged_plan = self.artifacts.read_plan_model()
+                    salvaged = salvaged_plan.to_json() if salvaged_plan is not None else {}
+                    if is_confirmed(salvaged_plan):
                         logger.warning(
                             'Task %s: architect run failed (%s) but a finalized '
                             'plan (%d steps) is on disk — salvaging instead of '
@@ -5842,34 +6177,40 @@ class TaskWorkflow:
                         self.plan = salvaged
                         break  # fall through to validation / provenance / lock
 
-                    # Transient-glitch retry on the FAILURE path (task 3143).
-                    # The same anomalous-premature-exit signature the success
-                    # path below has always retried — few turns, negligible
-                    # cost, nothing on disk — but reached via success=False.
-                    # Ranked BELOW salvage (a finalized plan always wins) and
-                    # ABOVE the terminal _mark_blocked, which stays the
-                    # fall-through for the second occurrence and for every
-                    # non-transient kind: this strictly ADDS one retry and
-                    # removes no terminal path.
+                    if is_server_error_failure(result):
+                        outcome = await self._requeue_on_server_error(
+                            result, activity='Planning', iteration=attempt + 1,
+                        )
+                        return WorkflowOutcome.DONE if outcome is None else outcome
+
+                    # One in-dispatch retry on the FAILURE path, for two
+                    # shapes that did no work and billed nothing:
                     #
-                    # Zero-work shape and its transcript-authoritative clause:
-                    # orchestrator/zero_work_failure.py.
+                    # - the zero-work transient glitch (task 3143): the same
+                    #   anomalous-premature-exit signature the success path
+                    #   below has always retried, reached via success=False;
+                    # - the zero-turn timeout: the pre-turn-1 startup-grace
+                    #   kill of a first API call that never returned (reify
+                    #   6644 / esc-6644-3). It gets the same one retry the
+                    #   execute loop's zero-output breaker gives that shape.
+                    #
+                    # Ranked BELOW salvage (a finalized plan always wins) and
+                    # the 5xx requeue, and ABOVE the terminal _mark_blocked,
+                    # which stays the fall-through for the second occurrence
+                    # and for every other kind.
                     #
                     # bool(salvaged) is the honest analogue of the success
                     # path's `not self.plan`: `salvaged` is already
                     # self.artifacts.read_plan(), which returns {} (never None)
                     # when plan.json is absent, so re-reading here would only
                     # risk the two branches disagreeing.
-                    if (
-                        attempt == 0
-                        and is_zero_work_failure(result)
-                        and _is_transient_architect_glitch(
-                            result, plan_on_disk=bool(salvaged)
-                        )
-                    ):
+                    retry_shape = _architect_retry_shape(
+                        result, plan_on_disk=bool(salvaged),
+                    )
+                    if attempt == 0 and retry_shape is not None:
                         logger.warning(
                             f'Task {self.task_id}: architect failed with a '
-                            f'zero-work transient glitch ({cls.kind.value}: '
+                            f'{retry_shape} ({cls.kind.value}: '
                             f'{cls.summary}) — turns={result.turns}, '
                             f'cost=${result.cost_usd:.2f}, '
                             f'duration={result.duration_ms}ms, '
@@ -5915,7 +6256,10 @@ class TaskWorkflow:
             # merge submit (less decisive than already_done's clean DONE — the
             # work is on the BRANCH, not main — but more decisive than a
             # re-looping blocking_dependency); blocking_dependency may re-loop
-            # the architect.
+            # the architect.  A plan confirmed in this same phase turns any of
+            # them into a conflict, held for a ruling before routing (task 6814).
+            if outcome := await self._hold_on_plan_exit_conflict(plan_before_phase):
+                return outcome
             verdict = await self._route_task_verdict_report()
             if verdict is not None:
                 return verdict
@@ -6394,6 +6738,10 @@ class TaskWorkflow:
                 invoking the implementer.
             ``DONE`` — SIMPLE_TASK reported the work is already on main.
             ``BLOCKED`` — SIMPLE_TASK reported the task is unactionable.
+            ``REQUEUED`` — a provider 5xx ended the run; the row is re-pended
+                onto the scheduler's transient lane rather than handed to the
+                architect, which would dispatch straight back into the outage
+                (PRD decision 9). ``DONE`` if a done row dropped that requeue.
             An exit handler may also return ``REQUEUED`` or another verdict.
             ``None`` — SIMPLE_TASK gave up partway; the caller drops the plan
                 and falls through to the architect path.
@@ -6417,6 +6765,11 @@ class TaskWorkflow:
             return None
 
         if not result.success:
+            if is_server_error_failure(result):
+                outcome = await self._requeue_on_server_error(
+                    result, activity='SIMPLE_TASK', iteration=1,
+                )
+                return WorkflowOutcome.DONE if outcome is None else outcome
             cls = classify_agent_failure(result)
             if cls.kind == AgentFailureKind.MAX_TURNS:
                 # Task ν: the SIMPLE_TASK agent exhausted its turn cap without
@@ -7859,10 +8212,12 @@ class TaskWorkflow:
 
         Caller has already verified the artifact exists.
 
-        Validation, in three parts. **Reachability**: ``commit`` must be
-        non-empty and reachable from main — ``git merge-base --is-ancestor``
-        returns false for both unknown SHAs and SHAs not on main, so that
-        single check covers both. **Attribution** (task 4704): reachability
+        Validation, in three parts. **Reachability**: ``commit`` must be a
+        full 40-character lowercase hex sha (``is_valid_sha_40``; anything
+        else is a malformed report and never reaches git) and reachable from
+        main, read through ``GitOps.is_ancestor_checked``. A git error there
+        is reported as reachability left unanswered, never as not-reachable.
+        **Attribution** (task 4704): reachability
         proves only that the commit EXISTS on main, so the report is
         corroborated against the task's own declared ``metadata.files`` /
         ``delivered_checks`` and the commit's effect must survive at main
@@ -7910,17 +8265,35 @@ class TaskWorkflow:
                 detail=json.dumps(report, indent=2)[:2000],
                 merge_phase=merge_phase,
             )
+        if not is_valid_sha_40(commit):
+            return await self._mark_blocked(
+                f'Architect wrote malformed already_done.json (commit '
+                f'{commit[:60]!r} is not a full 40-character lowercase hex '
+                f'commit sha)',
+                detail=json.dumps(report, indent=2)[:2000],
+                merge_phase=merge_phase,
+            )
 
         main_sha = await self.git_ops.get_main_sha()
-        on_main = await self.git_ops.is_ancestor(commit, main_sha)
+        on_main = await self.git_ops.is_ancestor_checked(commit, main_sha)
+        reachability_detail = (
+            f'commit: {commit}\nmain_sha: {main_sha}\nevidence: {evidence}'
+        )[:2000]
+        if on_main is None:
+            return await self._mark_blocked(
+                f'Architect reported task already done at {commit[:12]} '
+                f'but git could not answer whether that commit is reachable '
+                f'from main (merge-base --is-ancestor errored; usually the '
+                f'sha is not a commit in this repository, otherwise a git '
+                f'failure), so reachability was never established',
+                detail=reachability_detail,
+                merge_phase=merge_phase,
+            )
         if not on_main:
             return await self._mark_blocked(
                 f'Architect reported task already done at {commit[:12]} '
                 f'but commit is not reachable from main',
-                detail=(
-                    f'commit: {commit}\nmain_sha: {main_sha}\n'
-                    f'evidence: {evidence}'
-                )[:2000],
+                detail=reachability_detail,
                 merge_phase=merge_phase,
             )
 
@@ -7930,7 +8303,7 @@ class TaskWorkflow:
             self.git_ops, self.task_id, branch,
             reported_sha=commit,
             declared_files=_declared_files(metadata),
-            delivered_checks=_declared_checks(metadata),
+            delivered_checks=list(declared_checks(metadata).checks),
             delivered_checks_enabled=self.config.delivered_checks.enabled,
         )
         if not verdict.accepted or verdict.evidence_sha is None:
@@ -8041,7 +8414,8 @@ class TaskWorkflow:
         The report is NEVER trusted.  Every predicate is re-derived FIRST-HAND
         here (INV-3 corroborate-before-acting):
 
-        1. the cited ``commit`` equals the branch tip we resolve ourselves;
+        1. the cited ``commit``, a hex SHA either full or abbreviated, names the
+           branch tip we resolve ourselves;
         2. clean fast-forward — main is an ancestor of the tip, and the tip is
            NOT already contained in main (that would be ``already_done``);
         3. verify PASSED on this exact tip
@@ -8127,12 +8501,9 @@ class TaskWorkflow:
                 'the task branch does not resolve',
                 {'branch': branch_name, 'main_sha': main_sha, 'cited': commit},
             )
-        if commit != tip:
-            return await _reject(
-                'cited_commit',
-                f'cited {commit[:12]} but the branch tip is {tip[:12]}',
-                {'cited': commit, 'tip': tip},
-            )
+        mismatch = await _cited_commit_mismatch(self.git_ops, commit, tip)
+        if mismatch is not None:
+            return await _reject('cited_commit', mismatch.summary, mismatch.measured)
 
         main_on_branch = await self.git_ops.is_ancestor(main_sha, tip)
         branch_on_main = await self.git_ops.is_ancestor(tip, main_sha)
@@ -8317,9 +8688,11 @@ class TaskWorkflow:
           found_on_main reconciler remains the durable backstop.
 
         Same contract as :meth:`_repend_for_requeue`: a non-None return is the
-        observed terminal (:meth:`_observed_terminal_outcome`), and it WINS
-        over the park — the caller returns it instead of BLOCKED/ESCALATED.
-        ``None`` means the write landed or its failure was ledgered.
+        observed terminal (:meth:`_observed_terminal_outcome`) or the exit of
+        an action teardown that owns the row (:meth:`_action_teardown_exit`),
+        and it WINS over the park — the caller returns it instead of
+        BLOCKED/ESCALATED.  ``None`` means the write landed or its failure was
+        ledgered.
         """
         try:
             await self.scheduler.set_task_status(self.task_id, status)
@@ -8341,6 +8714,7 @@ class TaskWorkflow:
             self._note_exit_status_write(status, exc)
         else:
             self._note_exit_status_write(status, None)
+            return await self._action_teardown_exit()
         return None
 
     def _schedule_architect_merge_done(
@@ -8697,9 +9071,7 @@ class TaskWorkflow:
         reason = str(report.get('reason') or '').strip()
         evidence = str(report.get('evidence') or '')
 
-        if self._steward:
-            await self._steward.stop()
-            self._steward = None
+        await self._stop_and_clear_steward()
 
         self.artifacts.clear_unactionable_task()
 
@@ -8749,9 +9121,7 @@ class TaskWorkflow:
         evidence = str(report.get('evidence') or '')
         proposed_resolution = str(report.get('proposed_resolution') or '')
 
-        if self._steward:
-            await self._steward.stop()
-            self._steward = None
+        await self._stop_and_clear_steward()
 
         if not premise:
             result = await self._mark_blocked(
@@ -8776,8 +9146,9 @@ class TaskWorkflow:
                 merge_phase=merge_phase,
                 dry_run_spawn=DryRunSpawn.NEVER,
             )
-        # Clear only after the L1 escalation has been successfully submitted —
-        # if _mark_blocked raises, the artifact survives for the next retry.
+        # Cleared once _mark_blocked returns (it files the L1, or yields to
+        # an owning action teardown) — if it raises, the artifact survives
+        # for the next retry.
         self.artifacts.clear_false_premise()
         return result
 
@@ -8965,6 +9336,7 @@ class TaskWorkflow:
             self._verify_green_tip_sha = TipUnresolved.NOT_CAPTURED
             self._verify_green_result = None
             self._verify_green_runner = LOCAL_RUNNER
+            self._verify_green_event_id = None
             self._enter_phase(WorkflowState.VERIFY)
             if self.event_store is not None:
                 tip = await self._head_commit_or_none('the VERIFY checkpoint lookup')
@@ -8987,6 +9359,10 @@ class TaskWorkflow:
                 verify_outcome = await self._verify_debugfix_loop()
                 if verify_outcome == WorkflowOutcome.ESCALATED:
                     return WorkflowOutcome.ESCALATED
+                # The debugfix 5xx requeue (PRD ι): same reasons as the
+                # EXECUTE arm's REQUEUED/CANCELLED returns above.
+                if verify_outcome in (WorkflowOutcome.REQUEUED, WorkflowOutcome.CANCELLED):
+                    return verify_outcome
                 if verify_outcome == WorkflowOutcome.BLOCKED:
                     # Infra hold takes priority: route to infra_issue with
                     # escalate_to_human so the open L1 keeps this branch OUT of
@@ -9016,6 +9392,9 @@ class TaskWorkflow:
 
             # REVIEW
             self._enter_phase(WorkflowState.REVIEW)
+            await self._record_task_verify_cache(
+                self._verify_green_result, self._verify_green_event_id, self._verify_green_tip_sha,
+            )
             # Tree-hash verdict cache (task 2749): if a non-blocking verdict
             # is already recorded for HEAD's committed tree hash — from a
             # prior dispatch that reviewed byte-identical content — skip the
@@ -9032,6 +9411,9 @@ class TaskWorkflow:
             # reviewer, or metadata.model_overrides) must force a fresh
             # review rather than short-circuit to a stale verdict the new
             # config never produced.
+            #
+            # Nor is a hit honoured while a defect closure or retirement on
+            # the task awaits its ruling: only a review can rule on it.
             #
             # Fail-safe: a None tree hash (git error), a None fingerprint
             # (config unreadable), or a cache miss / stale fingerprint all
@@ -9059,6 +9441,7 @@ class TaskWorkflow:
                             and review_fingerprint is not None
                             and cached.get('reviewer_fingerprint')
                             == review_fingerprint
+                            and not await self._defect_records_await_a_ruling()
                         ):
                             logger.info(
                                 'Task %s: REVIEW skipped — cached %s verdict '
@@ -9093,8 +9476,10 @@ class TaskWorkflow:
                     return await self._exit_requeued(
                         triage.reason, detail=triage.detail,
                         api_error_status=triage.api_error_status,
+                        requeue_cause=RequeueCause.REVIEWER_TRANSIENT,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
+            await self._apply_review_defect_rulings(reviews, verdict_cycle=review_cycle + 1)
             if not reviews.has_blocking_issues:
                 reviews = await self._scope_review_suggestions(
                     reviews, used_ctx, amendment_round,
@@ -9238,6 +9623,7 @@ class TaskWorkflow:
                     shutil.copytree(reviews_dir, archive_dir)
                     logger.info('Task %s: archived reviews to %s', self.task_id, archive_dir.name)
 
+            await self._declare_review_defects(reviews)
             if review_cycle >= self.config.max_review_cycles:
                 return await self._exit_review_cycles_exhausted(
                     reviews, used_ctx, amendment_round,
@@ -9703,31 +10089,37 @@ class TaskWorkflow:
                     f'{self.metrics.execute_iterations} failed'
                 )
 
+            # A watchdog SIGTERM kill flushes the CLI's result JSON with
+            # api_error_status set BEFORE the wall-clock timeout is
+            # distinguished from a genuine pre-first-token wedge — and
+            # is_zero_output_timeout is shape-only (timed_out +
+            # transcript_turns==0), consulting neither status nor
+            # subtype, so a provider outage satisfies it exactly like a
+            # real wedge.  A genuine local wedge carries NO HTTP status
+            # (api_error_status is None), so this guard exits BEFORE the
+            # breaker's counter increment below — the class never touches the
+            # wedge breaker — and requeues on the FIRST occurrence
+            # (PRD `plans/server-side-api-error-handling-prd.md` task γ,
+            # contract C2; decisions 3 and 6: in-loop retries have no
+            # pacing, and blocked for this class is reachable only via
+            # transient-cap exhaust in the scheduler).  2026-07-29
+            # incident: an unclassified 5xx fed this breaker and produced
+            # a blocked/L0/steward storm.
+            if _is_server_error_zero_output(result):
+                self._capture_zero_output_evidence(result, self.metrics.execute_iterations)
+                outcome = await self._requeue_on_server_error(
+                    result, activity='Execution', iteration=self.metrics.execute_iterations,
+                )
+                # A done row dropped the requeue: execution reads as finished,
+                # which _execute_verify_review_loop adjudicates from VERIFY on.
+                return WorkflowOutcome.DONE if outcome is None else outcome
+
             # --- Zero-output hang circuit breaker ---
             # Detect consecutive fresh-invocation CLI hangs (reify-4429 pattern):
             # the subprocess produced ZERO output for the full timeout, meaning
             # the CLI never started real work.  Retrying identically burns time
             # (~20 min/iteration × threshold) with no chance of progress.
             if is_zero_output_timeout(result):
-                # A watchdog SIGTERM kill flushes the CLI's result JSON with
-                # api_error_status set BEFORE the wall-clock timeout is
-                # distinguished from a genuine pre-first-token wedge — and
-                # is_zero_output_timeout is shape-only (timed_out +
-                # transcript_turns==0), consulting neither status nor
-                # subtype, so a provider outage satisfies it exactly like a
-                # real wedge.  A genuine local wedge carries NO HTTP status
-                # (api_error_status is None), so this guard exits BEFORE the
-                # counter increment below — the class never touches the
-                # wedge breaker — and requeues on the FIRST occurrence
-                # (PRD `plans/server-side-api-error-handling-prd.md` task γ,
-                # contract C2; decisions 3 and 6: in-loop retries have no
-                # pacing, and blocked for this class is reachable only via
-                # transient-cap exhaust in the scheduler).  2026-07-29
-                # incident: an unclassified 5xx fed this breaker and produced
-                # a blocked/L0/steward storm.
-                if is_server_error_status(result.api_error_status):
-                    self._capture_zero_output_evidence(result, self.metrics.execute_iterations)
-                    return await self._requeue_on_server_error(result)
                 consecutive_zero_output += 1
                 # Capture forensic evidence for every zero-output timeout (best-effort;
                 # the helper suppresses all I/O errors internally).
@@ -9764,13 +10156,16 @@ class TaskWorkflow:
                 if self.config.recycle_config_dir_on_zero_output:
                     self._recycle_config_dir()
                 continue  # skip judge on zero-output; increment next iteration
-            elif is_timed_out_with_progress(result):
+            elif is_timed_out_with_progress(result) and self._resumes_killed_sessions(IMPLEMENTER):
                 # γ: a productive implementer iteration was killed at the wall
                 # (transcript_turns > 0 — real work done).  Resume the SAME Claude
                 # session next iteration so the ~20 min of context continues instead
-                # of being discarded.  The existing _invoke resume lifecycle
-                # (workflow.py:6240-6253) picks these up because
-                # _pending_resume_role == role.name == 'implementer'.
+                # of being discarded.  The existing resume lifecycle in
+                # TaskWorkflow._invoke picks these up because
+                # _pending_resume_role == role.name == 'implementer'.  The
+                # carried count makes the next adopted resume write N+1, so a
+                # progress-resume never resets the cross-restart count that
+                # max_resumes_per_task throttles.
                 #
                 # Progress is proof-of-life: reset the consecutive zero-output counter
                 # so this iteration does not count toward the wedge circuit breaker.
@@ -9812,9 +10207,12 @@ class TaskWorkflow:
                         self.task_id, self.metrics.progress_resume_total,
                     )
                     return WorkflowOutcome.BLOCKED
-                self._pending_resume_session_id = self._last_invoke_session_id
-                self._pending_resume_role = IMPLEMENTER.name
-                self._pending_resume_prompt = PROGRESS_TIMEOUT_RESUME_PROMPT
+                self._arm_pending_resume(
+                    self._last_invoke_session_id,
+                    IMPLEMENTER.name,
+                    resume_count=self._last_invoke_resume_count,
+                    prompt=PROGRESS_TIMEOUT_RESUME_PROMPT,
+                )
                 logger.info(
                     'Task %s: implementer timed out with progress '
                     '(transcript_turns=%s) — resuming session %s next iteration',
@@ -9823,7 +10221,9 @@ class TaskWorkflow:
                 )
                 continue  # re-dispatch with --resume; skip judge this iteration
             else:
-                # Non-timeout result: reset both consecutive counters.
+                # Neither a wedge nor a resumable progress kill: a non-timeout
+                # result, or a productive kill on a backend that cannot resume,
+                # which re-dispatches fresh. Reset both consecutive counters.
                 consecutive_zero_output = 0
                 consecutive_progress_timeouts = 0
 
@@ -10507,7 +10907,7 @@ class TaskWorkflow:
                 "against the WIP commit(s) and re-point the step's commit "
                 'if appropriate.'
             ),
-            suggested_action='verify_wip_reconciliation',
+            suggested_action=DONE_STEP_COMMIT_SUGGESTED_ACTION,
             worktree=str(self.worktree) if self.worktree else None,
             workflow_state=self.state.value,
             filing_claimant_run_id=self._filing_claimant_run_id,
@@ -11247,7 +11647,7 @@ class TaskWorkflow:
                 # main SHA — avoids the TOCTOU window of a second get_main_sha() call.
                 _is_inherited, _probe_sha = await verify_failure_is_preexisting_on_main(
                     self.worktree, self.config, self._module_configs,
-                    self._task_files, result, self.git_ops,
+                    self._task_files, result, self.git_ops, role='task',
                 )
             else:
                 _is_inherited, _probe_sha = False, ''
@@ -11389,6 +11789,14 @@ class TaskWorkflow:
             if blocking:
                 return WorkflowOutcome.ESCALATED
 
+            if _is_server_error_zero_output(debug_result):
+                outcome = await self._requeue_on_server_error(
+                    debug_result, activity='Debug fix', iteration=verify_attempt,
+                )
+                # None: a done row dropped the requeue, and the loop goes on.
+                if outcome is not None:
+                    return outcome
+
             if not debug_result.success:
                 logger.warning(f'Task {self.task_id}: debugger failed')
 
@@ -11433,10 +11841,6 @@ class TaskWorkflow:
         real reviewer findings (loud-over-silent).
         """
         assert self.worktree is not None
-        from orchestrator.review_suggestions.amendment_scope import (
-            partition_suggestions_by_delta,
-        )
-
         delta_ranges = await self.git_ops.get_new_side_changed_line_ranges(
             self.worktree, ctx.pre_amendment_head,
         )
@@ -11664,10 +12068,11 @@ class TaskWorkflow:
         self.artifacts.clear_reviews()
         briefing = self.config.review.reviewer_briefing
         roster = reviewers_for(briefing)
+        review_task = await self._task_with_live_defect_records()
         subject = None
         if briefing is ReviewBriefing.CONTEXT_COMPLETE:
             try:
-                subject = await self._context_complete_review_subject()
+                subject = await self._context_complete_review_subject(task=review_task)
             except Exception as exc:
                 return self._review_inputs_unavailable(roster, exc)
             diff = subject.change.diff
@@ -11686,7 +12091,7 @@ class TaskWorkflow:
                 await asyncio.sleep(idx * stagger)
             return await self._run_reviewer(
                 role, diff, amendment_suggestions=amendment_suggestions, subject=subject,
-                rulings=rulings,
+                rulings=rulings, task=review_task,
             )
 
         tasks = [_staggered(i, r) for i, r in enumerate(roster)]
@@ -11706,7 +12111,7 @@ class TaskWorkflow:
                     results[i] = await self._run_reviewer(
                         roster[i], diff,
                         amendment_suggestions=amendment_suggestions,
-                        subject=subject, rulings=rulings,
+                        subject=subject, rulings=rulings, task=review_task,
                     )
                 except Exception as exc:
                     results[i] = exc
@@ -11724,6 +12129,7 @@ class TaskWorkflow:
                 f'{", ".join(not_retried)}'
             )
 
+        changed = changed_files_from_diff(diff)
         for role, result in zip(roster, results, strict=True):
             # BaseException, not Exception: gather returns a child's own
             # CancelledError as a result, and a reviewer with no review would
@@ -11738,23 +12144,82 @@ class TaskWorkflow:
                     classify_reviewer_exception(result),
                     summary=f'Reviewer exception: {result}',
                 )
+            result = self._attributed_review(role, result, changed)
             self.artifacts.write_review(role.name, result)
 
         return self.artifacts.aggregate_reviews()
 
+    def _attributed_review(
+        self, role: AgentRole, review: dict, changed_files: frozenset[str],
+    ) -> dict:
+        """*review*, or a typed ``misattributed`` ERROR if it cites no file of this change.
+
+        Task 4980: a verdict produced for another task's change names the right
+        reviewer, so no name check can see it; the predicate in
+        ``orchestrator/review_attribution.py::check_review_attribution``
+        compares its cited files with *changed_files* instead.  Those are read
+        from the diff the reviewers were shown, so a reviewer is held only to
+        the change it was given.  A review that does not parse is returned
+        unchanged, keeping ``aggregate_reviews``'s own failure surface.
+        """
+        try:
+            payload = normalize_review(review)
+        except ReviewPayloadError:
+            return review
+        check = check_review_attribution(payload, changed_files)
+        if not check.suspect:
+            return review
+        logger.warning(
+            'Task %s: %s verdict cites no file this change touches — discarding '
+            'as suspected cross-task misattribution: %s',
+            self.task_id, role.name, check.reason,
+            extra={
+                'event': 'reviewer_verdict_misattribution_suspected',
+                'task_id': str(self.task_id),
+                'role': role.name,
+                'cited_files': sorted(check.cited_files)[:10],
+                'changed_file_count': len(check.changed_files),
+            },
+        )
+        return misattributed_review(role.name, payload, check)
+
     async def _own_work_base(self) -> str:
-        """The base whose ``...HEAD`` range in the worktree is this task's own work."""
+        """The base whose ``...HEAD`` range in the worktree is this task's own work.
+
+        A branch still stacked on an unlanded predecessor's commits measures
+        from the top of them (``GitOps.own_delta_cut``, the merge queue's
+        rule); any other branch from its fork point with main.
+        """
         assert self.worktree is not None and self.artifacts is not None
+        if not self._worktree_external:
+            stack_cut = await self._unlanded_stack_cut()
+            if stack_cut is not None:
+                return stack_cut
         return await own_work_base(
             self.worktree, self.config.git.main_branch, self.artifacts.read_base_commit(),
         )
 
-    async def _context_complete_review_subject(self) -> ReviewSubject:
-        """The context-complete reviewer's inputs, from the worktree at its own-work base."""
+    async def _unlanded_stack_cut(self) -> str | None:
+        branch = f'{self.config.git.branch_prefix}{self.task_id}'
+        try:
+            return await self.git_ops.own_delta_cut(branch)
+        except StackInspectionError as exc:
+            logger.warning(
+                'Task %s: cannot tell whether %s still carries a stack base (%s); '
+                'its own work is measured from the fork point with main',
+                self.task_id, branch, exc,
+            )
+            return None
+
+    async def _context_complete_review_subject(self, *, task: dict | None = None) -> ReviewSubject:
+        """The context-complete reviewer's inputs, from the worktree at its own-work base.
+
+        *task* is the task record to brief with; the dispatch snapshot when omitted.
+        """
         assert self.worktree is not None and self.artifacts is not None
         return await gather_review_subject(
             self.worktree, await self._own_work_base(),
-            task=self.task,
+            task=self.task if task is None else task,
             plan=self.artifacts.read_plan() or None,
             plan_absent_reason='this task has no plan.json (a simple-task run writes none)',
             conventions_relpath=self.config.review.briefing_path,
@@ -11853,6 +12318,7 @@ class TaskWorkflow:
         amendment_suggestions: list[dict] | None = None,
         *, subject: ReviewSubject | None = None,
         rulings: Sequence[Ruling] = (),
+        task: dict | None = None,
     ) -> dict:
         """Run a single reviewer and read its verdict artifact.
 
@@ -11860,7 +12326,9 @@ class TaskWorkflow:
         scope section into the reviewer prompt (task 2750). *subject*, when
         set, briefs the context-complete generation from it instead of *diff*.
         *rulings* are every ruling on the task, read once per review round by
-        ``_review``.
+        ``_review``. *task* briefs the diff-only generation; the dispatch
+        snapshot when omitted (``_review`` passes the task with its live
+        defect records).
         """
         assert self.worktree is not None and self.artifacts is not None
         notes = self._reviewer_notes()
@@ -11869,7 +12337,7 @@ class TaskWorkflow:
             build_prompt = partial(
                 self.briefing.build_reviewer_prompt,
                 role.name, diff, amendment_suggestions=amendment_suggestions,
-                task=self.task, open_info_notes=notes, rulings=rulings,
+                task=self.task if task is None else task, open_info_notes=notes, rulings=rulings,
             )
         else:
             build_prompt = partial(
@@ -12075,11 +12543,7 @@ class TaskWorkflow:
         depth = self.config.lock_depth
         in_scope: list[_SuggestionT] = []
         for s in suggestions:
-            location = (s.get('location') or '').strip()
-            if not location:
-                continue
-            # Location format is 'src/foo.py:42' — strip the line number
-            file_path = location.split(':', 1)[0].strip()
+            file_path = location_file(s.get('location'))
             if not file_path:
                 continue
             module_key = normalize_lock(file_path, depth)
@@ -12228,6 +12692,28 @@ class TaskWorkflow:
             return False
 
         return True
+
+    async def _refuse_unhonoured_descope(self, *, merge_phase: bool) -> WorkflowOutcome | None:
+        """γ: block a submission whose orphan/revert descope records the branch contradicts (PRD C6/D13)."""
+        assert self.worktree is not None
+        verdict = await check_descope_dispositions(
+            self.plan or {}, self.worktree, self.config.git.main_branch,
+            escalation_queue=self.escalation_queue, task_id=self.task_id,
+        )
+        if verdict.passed:
+            return None
+        reason = verdict.reason()
+        self._last_merge_block_reason = reason
+        self._last_merge_failure_category = EscalationCategory.DESCOPE_DISPOSITION_NOT_HONOURED.value
+        self._last_merge_failure_cause_hint = reason
+        return await self._mark_blocked(
+            reason,
+            detail=verdict.detail(),
+            merge_phase=merge_phase,
+            category=EscalationCategory.DESCOPE_DISPOSITION_NOT_HONOURED,
+            suggested_action='honour_descope_disposition_on_branch',
+            evidence=verdict.evidence(),
+        )
 
     async def _try_narrow_plan(self, not_touched: list[str]) -> bool:
         """Give the architect ONE chance to narrow the plan after the
@@ -12445,12 +12931,14 @@ class TaskWorkflow:
         the merge in-place instead of requeueing via the scheduler.
         """
         from orchestrator.merge_lane import (
-            PLAN_FILES_NOT_TOUCHED_REASON_PREFIX,
             OperatorMergeCancel,
             WaiterRecord,
         )
         from orchestrator.merge_lane.disposition import MergeFailureDisposition
-        from orchestrator.merge_lane.gates import _check_plan_files_touched_in_branch
+        from orchestrator.merge_lane.gates import (
+            _check_plan_files_touched_in_branch,
+            plan_files_not_touched_reason,
+        )
         from orchestrator.merge_lane.intake import (
             emit_merge_coalesced,
             register_and_enqueue_merge_request,
@@ -12525,10 +13013,18 @@ class TaskWorkflow:
             rc, branch_head, _ = await _run(
                 ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
             )
+            # The PREFIXED branch: the gate reads the commits a rebase
+            # dropped from it, and the already-landed merge-marker probe
+            # greps for the exact subject `Merge <prefix><id> into main`.
+            # Both production call sites pass `branch_name = self.task_id`
+            # (bare), same as the rebind below — but stripping any prefix
+            # already present before re-adding it makes the derivation
+            # correct for a prefixed caller too, instead of silently
+            # producing `task/task/<id>`.
+            canonical_branch = (
+                f'{self.config.git.branch_prefix}{branch_name.split("/")[-1]}'
+            )
             if rc == 0 and branch_head.strip():
-                canonical_branch = (
-                    f'{self.config.git.branch_prefix}{branch_name.split("/")[-1]}'
-                )
                 own_base = await self._own_work_base()
                 check = await _check_plan_files_touched_in_branch(
                     list(self._task_files),
@@ -12536,6 +13032,7 @@ class TaskWorkflow:
                     branch_head.strip(),
                     self.git_ops,
                     task_id=self.task_id,
+                    branch=canonical_branch,
                 )
                 narrowing_succeeded = False
                 if check.not_touched:
@@ -12627,15 +13124,6 @@ class TaskWorkflow:
                         branch_head.strip(),
                         self.git_ops,
                         task_id=self.task_id,
-                        # The merge-marker probe greps for the exact subject
-                        # `Merge <prefix><id> into main`, so it needs the
-                        # PREFIXED branch.  Both production call sites pass
-                        # `branch_name = self.task_id` (bare), same as the
-                        # rebind below — but stripping any prefix already
-                        # present before re-adding it makes the derivation
-                        # correct for a prefixed caller too, instead of
-                        # silently producing `task/task/<id>` and failing
-                        # closed on a marker that is really there.
                         branch=canonical_branch,
                     )
                     if already_landed is not None:
@@ -12688,6 +13176,7 @@ class TaskWorkflow:
                                 branch_head2.strip(),
                                 self.git_ops,
                                 task_id=self.task_id,
+                                branch=canonical_branch,
                             )
                             if not check.not_touched:
                                 narrowing_succeeded = True
@@ -12701,49 +13190,11 @@ class TaskWorkflow:
                                 if unmeasured is not None:
                                     return unmeasured
                 if check.not_touched:
-                    # Task 3110 — the message is CLASS-SCOPED, because the
-                    # gate's two failure classes are different failures.
-                    # `missing_from_tree` entries do not exist in the branch
-                    # tree at all (renamed away on main, or never created),
-                    # so the touched set was never consulted for them: the
-                    # old unconditional "no commit on the branch touched
-                    # them" was a confident claim about a branch that was
-                    # never tested.  Measured on reify-5196 / esc-5196-22,
-                    # where main relocated crates/tests/*_e2e.rs into
-                    # crates/tests/harness_topo/ and 22 escalations in a row
-                    # told a human the implementation had not delivered —
-                    # while it had delivered exactly what was asked, at the
-                    # file's current name.  The head (prefix + full path
-                    # list) is preserved verbatim: unblock_types
-                    # .classify_block_reason keys off it via startswith.
-                    stale_set = set(check.missing_from_tree)
-                    stale = [e for e in check.not_touched if e in stale_set]
-                    real = [e for e in check.not_touched if e not in stale_set]
-                    parts = [
-                        f'{PLAN_FILES_NOT_TOUCHED_REASON_PREFIX}: '
-                        f'{", ".join(check.not_touched)}. '
-                    ]
-                    if real:
-                        parts.append(
-                            f'The architect declared these files but no commit '
-                            f'on the branch touched them: {", ".join(real)}.  '
-                            f'Implementation has not delivered against the plan.  '
-                        )
-                    if stale:
-                        parts.append(
-                            f'Declared path does not exist in the tree at branch '
-                            f'HEAD (renamed or never created), so the '
-                            f'branch-touched set was not consulted for: '
-                            f'{", ".join(stale)} — investigate the declared '
-                            f'path, not the branch.  '
-                        )
-                    if check.resolved_renames:
-                        pairs = ', '.join(
-                            f'{declared} -> {resolved}'
-                            for declared, resolved in check.resolved_renames.items()
-                        )
-                        parts.append(f'Rename resolution: {pairs}.')
-                    reason = ''.join(parts).strip()
+                    # Tasks 3110 and 4669 — the message is CLASS-SCOPED, because
+                    # a stale path and a commit a rebase dropped are not
+                    # under-delivery; see
+                    # orchestrator/src/orchestrator/merge_lane/gates.py::plan_files_not_touched_reason.
+                    reason = plan_files_not_touched_reason(check)
                     _emit_merge_attempt(
                         self.event_store, self.task_id,
                         OutcomeKind.plan_files_not_touched,
@@ -12760,6 +13211,10 @@ class TaskWorkflow:
                         self.event_store, self.task_id,
                         OutcomeKind.plan_files_narrowed,
                     )
+
+        refused = await self._refuse_unhonoured_descope(merge_phase=merge_phase)
+        if refused is not None:
+            return refused
 
         # Belt-and-braces rebind (task-1923): re-assert refs/heads/task/<id>
         # == self.worktree HEAD immediately before every enqueue so the named
@@ -12966,12 +13421,14 @@ class TaskWorkflow:
         # case the gate exists for.  Steward mediation (e.g. mutating plan.json
         # to silence the gate) would undermine the safeguard, so skip the L0
         # steward path entirely and submit an L1 immediately.
-        from orchestrator.merge_lane import POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX
+        from orchestrator.merge_lane import (
+            MAIN_HEALTH_RED_REASON_PREFIX,
+            POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
+            TRANSIENT_INFRA_REASON_PREFIX,
+        )
         from orchestrator.merge_lane.worker import (
             DROPPED_PLAN_TARGETS_REASON_PREFIX,
-            MAIN_HEALTH_RED_REASON_PREFIX,
             POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-            TRANSIENT_INFRA_REASON_PREFIX,
         )
         if result.reason.startswith(DROPPED_PLAN_TARGETS_REASON_PREFIX):
             self._write_merge_failure_review('dropped_plan_targets', result.reason)
@@ -13365,17 +13822,48 @@ class TaskWorkflow:
             f'Task {self.task_id}: merge conflicts detected, '
             f'resolving outside queue'
         )
+        # Rebase onto current main so MERGER works on up-to-date state
+        if await self.git_ops.rebase_onto_main(self.worktree):
+            await self._restamp_branch_base_if_no_own_commits()
+        merger_result, verdict = await self._invoke_merger(conflict_details)
+
+        if not merger_result.success or verdict is None:
+            # Fail-safe (I-FAIL-SAFE): an invocation failure, an absent
+            # verdict, or a malformed one all block the merge — a merger
+            # that produces no trustworthy disposition must never proceed.
+            report = merger_failure_report(
+                merger_result, observed_at=datetime.now(UTC).isoformat(),
+            )
+            self._write_merge_failure_review('merger_blocked', report.detail)
+            return await self._mark_blocked(
+                report.reason, detail=report.detail, evidence=report.evidence,
+                suggested_action=report.suggested_action, merge_phase=merge_phase,
+            )
+
+        if verdict['blocked']:
+            reason = self._blocked_verdict_reason(verdict, merger_result)
+            self._write_merge_failure_review('merger_blocked', reason)
+            return await self._mark_blocked(reason, merge_phase=merge_phase)
+
+        # Re-submit to queue (now resolved, needs fresh merge)
+        return await self._submit_to_merge_queue(
+            branch_name, pre_rebased=False, merge_phase=merge_phase,
+        )
+
+    async def _invoke_merger(self, conflicts: str) -> tuple[AgentResult, dict | None]:
+        """Run MERGER on *conflicts*: its result, and its disposition when trustworthy.
+
+        The verdict is ``None`` when the merger wrote none or a malformed one;
+        callers treat that, like a failed invocation, as blocked.
+        """
+        assert self.worktree is not None and self.artifacts is not None
         task_intent = (
             f"Task: {self.task.get('title', '')}\n"
             f"{self.task.get('description', '')}"
         )
         build_prompt = partial(
-            self.briefing.build_merger_prompt, conflict_details, task_intent,
+            self.briefing.build_merger_prompt, conflicts, task_intent,
         )
-
-        # Rebase onto current main so MERGER works on up-to-date state
-        if await self.git_ops.rebase_onto_main(self.worktree):
-            await self._restamp_branch_base_if_no_own_commits()
         # I-FRESH: never consume a stale verdict from a prior invocation on
         # this same worktree (mirrors steward.py's pre-triage clear).
         self.artifacts.clear_verdict('merger')
@@ -13414,96 +13902,98 @@ class TaskWorkflow:
         verdict = envelope.get('verdict') if isinstance(envelope, dict) else None
         if not isinstance(verdict, dict) or not isinstance(verdict.get('blocked'), bool):
             verdict = None
+        return merger_result, verdict
 
+    @staticmethod
+    def _blocked_verdict_reason(verdict: dict, merger_result: AgentResult) -> str:
+        """A blocked verdict's reason, else the merger's output in its place."""
+        return verdict.get('reason') or f'Merger blocked: {merger_result.output[:200]}'
+
+    async def _merger_disposition(self, brief: str) -> MergerDisposition:
+        """The dispatch_base MergerCall: MERGER on *brief*, read fail-safe."""
+        merger_result, verdict = await self._invoke_merger(brief)
         if not merger_result.success or verdict is None:
-            # Fail-safe (I-FAIL-SAFE): an invocation failure, an absent
-            # verdict, or a malformed one all block the merge — a merger
-            # that produces no trustworthy disposition must never proceed.
             report = merger_failure_report(
                 merger_result, observed_at=datetime.now(UTC).isoformat(),
             )
-            self._write_merge_failure_review('merger_blocked', report.detail)
-            return await self._mark_blocked(
-                report.reason, detail=report.detail, evidence=report.evidence,
-                suggested_action=report.suggested_action, merge_phase=merge_phase,
-            )
-
+            return MergerDisposition(resolved=False, reason=report.reason, detail=report.detail)
         if verdict['blocked']:
-            reason = verdict.get('reason') or f'Merger blocked: {merger_result.output[:200]}'
-            self._write_merge_failure_review('merger_blocked', reason)
-            return await self._mark_blocked(reason, merge_phase=merge_phase)
+            return MergerDisposition(
+                resolved=False, reason=self._blocked_verdict_reason(verdict, merger_result),
+            )
+        return MergerDisposition(resolved=True, reason=verdict.get('reason') or '')
 
-        # Re-submit to queue (now resolved, needs fresh merge)
-        return await self._submit_to_merge_queue(
-            branch_name, pre_rebased=False, merge_phase=merge_phase,
+    async def _settle_conflicting_base(self) -> WorkflowOutcome | None:
+        """Merge main into a resumed branch that conflicts with it, or block: see dispatch_base.py.
+
+        A branch that is, or may be, stacked on a predecessor is left alone.
+        """
+        if self._worktree_external or self._train is not None:
+            return None
+        assert self.worktree is not None and self.artifacts is not None
+        branch = f'{self.git_ops.config.branch_prefix}{self.task_id}'
+        try:
+            if await self._may_be_stacked(branch):
+                return None
+            conflict = await find_base_conflict(self.git_ops, self.worktree)
+        except Exception:
+            logger.warning(
+                'Task %s: could not probe the resumed branch against main; '
+                'planning on it unchecked', self.task_id, exc_info=True,
+            )
+            return None
+        if conflict is None:
+            return None
+        if self.event_store:
+            self.event_store.emit(
+                EventType.dispatch_base_conflict,
+                task_id=self.task_id,
+                phase=self.state.value,
+                data=conflict.to_event_payload(),
+            )
+        settlement = await settle_base_conflict(
+            self.git_ops, self.worktree, conflict,
+            branch=branch,
+            merger=self._merger_disposition,
         )
+        if not settlement.settled:
+            return await self._mark_blocked(
+                settlement.block_reason(), detail=settlement.block_detail(),
+                category=EscalationCategory.MERGE_NEEDS_REBASE.value,
+                dry_run_spawn=(
+                    DryRunSpawn.NEVER if settlement.declined_by_merger
+                    else DryRunSpawn.OUTSIDE_MERGE_PHASE
+                ),
+            )
+        self.artifacts.update_base_commit(conflict.main_sha)
+        self._base_commit = conflict.main_sha
+        logger.info(
+            'Task %s: merged main %s into the resumed branch at dispatch start '
+            '(conflicts on %s)', self.task_id, conflict.main_sha[:8],
+            ', '.join(conflict.conflicted_paths),
+        )
+        return None
+
+    async def _may_be_stacked(self, branch: str) -> bool:
+        """Whether the stack-base ledger records, or a failed read may hide, a
+        predecessor base under *branch*: main is never merged into such a branch."""
+        stack = await self.git_ops.stack_base_read(branch)
+        if stack.state is StackRecordState.ABSENT:
+            return False
+        logger.info(
+            'Task %s: not merging main into %s at dispatch start: its stack-base '
+            'record is %s (base %s)%s', self.task_id, branch, stack.state, stack.base,
+            f': {stack.detail}' if stack.detail else '',
+        )
+        return True
 
     def _submit_halt_owning_escalation(self, esc: Escalation) -> None:
-        """Submit a halt-owning escalation and register halt ownership.  Non-waiting.
-
-        This is the load-bearing submit → set_halt_owner ordering shared by:
-          - ``_submit_halt_escalation_and_wait`` (single-task path; follows with an await)
-          - ``_escalate_train_halt`` (train path; does not await — tip stays BLOCKED and
-            re-dispatches when the L1 is resolved and the queue is unhalted)
-
-        Order is significant: set_halt_owner MUST follow a successful submit.
-        A registered owner with no pending escalation cannot be resolved by
-        _on_escalation_resolved, so the halt would be permanent.  If submit
-        raises, the exception propagates before set_halt_owner is reached and
-        no orphan halt (OWNER-WITHOUT-ESCALATION) is registered.
-
-        HALT-WITHOUT-OWNER guard (task 1765): when the merger has already engaged
-        a per-lane WIP halt before we get here (``is_wip_halted=True,
-        halt_owner_esc_id=None``), a submit failure leaves the lane halted with no
-        owner registered.  ``_on_escalation_resolved`` has nothing to match, no
-        escalation exists for a human, and the halt silently blocks ALL merges on
-        that lane until ``force_unhalt_merge_queue``.  If submit raises and the
-        halt is ownerless, we release it before re-raising — same rationale as the
-        sibling guards in ``_submit_halt_escalation_and_wait`` (task 1448) and
-        ``_map_advance_failure`` (task 1671).
-
-        Guard condition: ``merge_worker.is_wip_halted and halt_owner_esc_id is None``
-        — ensures we release ONLY genuine ownerless orphans, never a foreign owner's
-        halt.  ``except BaseException`` (not ``Exception``) mirrors the sibling
-        guards and also covers a CancelledError arriving between halt-engage and
-        owner-registration.
-
-        Callers must guard with ``if self.escalation_queue:`` before calling.
-        """
+        """See ``orchestrator/src/orchestrator/merge_halt_escalation.py::submit_halt_owning_escalation``."""
         assert self.escalation_queue is not None, (
             '_submit_halt_owning_escalation requires escalation_queue; '
             'callers must guard with `if self.escalation_queue:`'
         )
-        try:
-            self.escalation_queue.submit(esc)  # propagates on failure; set_halt_owner NOT reached
-        except BaseException:
-            # HALT-WITHOUT-OWNER guard (task 1765): the merger may have already
-            # engaged a per-lane WIP halt before we got here. If submit raises,
-            # set_halt_owner is unreachable, so an engaged-but-ownerless halt would
-            # silently block the whole lane until force_unhalt_merge_queue. Release
-            # the orphan halt before propagating — only when it is genuinely
-            # ownerless (never steal a foreign owner's halt). Mirrors the sibling
-            # guards in _submit_halt_escalation_and_wait and _map_advance_failure.
-            if (
-                self.merge_worker is not None
-                and self.merge_worker.is_wip_halted
-                and self.merge_worker.halt_owner_esc_id is None
-            ):
-                try:
-                    self.merge_worker.unhalt_wip(reason='halt_escalation_submit_failed')
-                except Exception:
-                    # Swallow unhalt_wip failures so the original submit exception
-                    # always propagates to the caller — masking a disk-full or
-                    # serialization error with a secondary unhalt failure would make
-                    # diagnosis much harder.
-                    logger.exception(
-                        'Task %s: unhalt_wip failed during submit-failure cleanup '
-                        '(original submit exception will still propagate)',
-                        self.task_id,
-                    )
-            raise
-        if self.merge_worker is not None:
-            self.merge_worker.set_halt_owner(esc.id)
+        submit_halt_owning_escalation(self.escalation_queue, self.merge_worker, esc)
 
     async def _submit_halt_escalation_and_wait(self, esc: Escalation) -> None:
         """Submit a halt-owning escalation, register ownership, and wait for resolution.
@@ -13555,208 +14045,11 @@ class TaskWorkflow:
         *,
         branch_name: str | None = None,
         train_id: str | None = None,
-    ) -> tuple[str, str, str]:
-        """Build ``(category, summary, detail)`` for a WIP-halt level-1 escalation.
-
-        Shared by both the single-task handlers (``branch_name=...``) and the
-        train consumer ``_escalate_train_halt`` (``train_id=...``), so that
-        human-readable recovery instructions live in one place and cannot drift.
-
-        The task-context label (``'Merge for task X (branch Y)'`` vs
-        ``'Train merge for task X (train Y)'``) and one train-specific
-        split-brain note for ``done_wip_recovery`` are the only per-path
-        variations.
-
-        Parameters
-        ----------
-        status:
-            The ``MergeOutcome.status`` string.  Handled: ``'unmerged_state'``,
-            ``'stash_failed'``, ``'done_wip_recovery'``,
-            ``'wip_recovery_no_advance'``, ``'wip_halted'`` (default branch).
-        result:
-            The ``MergeOutcome`` object (for ``overlap_files``,
-            ``recovery_branch``, ``dirty_files``).
-        branch_name:
-            Single-task context — the local branch being merged.
-            Mutually exclusive with ``train_id``.
-        train_id:
-            Train context — the train identifier string.
-            Mutually exclusive with ``branch_name``.
-
-        Returns
-        -------
-        ``(category, summary, detail)`` :
-            Ready for ``Escalation(category=..., summary=..., detail=...)``.
-        """
-        is_train = train_id is not None
-        task_id = self.task_id
-
-        # Context label used in the detail intro sentence.
-        if is_train:
-            merge_ctx = f'Train merge for task {task_id} (train {train_id!r})'
-        elif branch_name is not None:
-            merge_ctx = f'Merge for task {task_id} (branch {branch_name})'
-        else:
-            merge_ctx = f'Merge for task {task_id}'
-
-        if status == 'unmerged_state':
-            category = 'unmerged_state'
-            if is_train:
-                summary = (
-                    f'Train member {task_id} blocked: '
-                    f'project_root has unresolved (UU/AA/DD) markers'
-                )
-            else:
-                summary = (
-                    'project_root has unresolved (UU/AA/DD) markers — '
-                    'merge queue halted'
-                )
-            detail = (
-                f'{merge_ctx} was blocked because project_root already has unresolved '
-                f'merge conflicts (UU/AA/DD markers) from a prior, unrelated event — '
-                f'the merge queue refuses to stash/advance over a partially resolved tree.\n\n'
-                f'Action required: inspect ``git status`` in project_root, '
-                f'resolve the existing merge state (``git mergetool`` / edit '
-                f'the conflicted files / ``git reset`` to abandon the prior '
-                f'merge), then resolve this escalation to un-halt the merge queue.\n\n'
-                f'Manual intervention required — do NOT let automated tooling '
-                f'resolve this escalation.'
-            )
-
-        elif status == 'done_wip_recovery':
-            category = 'wip_conflict'
-            recovery_branch = result.recovery_branch or '(unknown)'
-            if is_train:
-                summary = (
-                    f'Train member {task_id}: stash pop conflict — '
-                    f'WIP preserved on {recovery_branch}'
-                )
-                wip_clause = (
-                    'uncommitted WIP produced conflicts '
-                    '(split-brain: merge landed, members NOT flipped to done).'
-                )
-                # Task 1599 / Suggestion 4: the merge is already on main.
-                # Instruct the human to flip all members done before resolving
-                # so the re-dispatch does not re-attempt the already-landed merge.
-                post_resolve = (
-                    'Note: the merge commit is already on main.  Before resolving this '
-                    'escalation, ensure all train members are marked done — the train '
-                    're-dispatches on unhalt and re-entering the merge queue with an '
-                    'already-merged tip may produce a confusing split result.\n\n'
-                    'Resolve this escalation to un-halt the merge queue.'
-                )
-            else:
-                summary = f'Stash pop conflict — WIP preserved on {recovery_branch}'
-                wip_clause = 'your uncommitted WIP produced conflicts.'
-                post_resolve = 'Resolve this escalation to un-halt the merge queue.'
-            detail = (
-                f'{merge_ctx} landed on main successfully, but the stash pop of '
-                f'{wip_clause}\n\n'
-                f'Your WIP has been preserved on branch: {recovery_branch}\n\n'
-                f'To recover:\n'
-                f'  git checkout {recovery_branch}\n'
-                f'  # Review and cherry-pick or reapply your changes\n\n'
-                f'{post_resolve}'
-            )
-
-        elif status == 'wip_recovery_no_advance':
-            category = 'wip_conflict'
-            recovery_branch = result.recovery_branch or '(unknown)'
-            if is_train:
-                summary = (
-                    f'Train member {task_id}: stash pop conflict (no advance) — '
-                    f'WIP on {recovery_branch}'
-                )
-                no_advance_intro = (
-                    f'{merge_ctx} did NOT advance main (CAS failure path). '
-                    f'A stash pop conflict occurred, leaving'
-                )
-            else:
-                summary = (
-                    f'Stash pop conflict (merge did not advance) — '
-                    f'WIP on {recovery_branch}'
-                )
-                no_advance_intro = (
-                    f'{merge_ctx} did NOT advance main. '
-                    f'A stash pop conflict occurred after a CAS failure, leaving'
-                )
-            detail = (
-                f'{no_advance_intro} the working tree in an unresolvable state.\n\n'
-                f'Your WIP has been preserved on branch: {recovery_branch}\n\n'
-                f'The merge queue has been halted. To recover:\n'
-                f'  git checkout {recovery_branch}\n'
-                f'  # Review and reapply your changes to a clean branch\n\n'
-                f'Manual intervention required — do NOT let automated tooling '
-                f'resolve this escalation. Resolve this escalation to un-halt '
-                f'the merge queue.'
-            )
-
-        elif status == 'stash_failed':
-            # SHARED main-checkout-hygiene fault (task 2758): advance_main could
-            # not park project_root's dirty tracked WIP before advancing. Unlike
-            # wip_halted (WIP overlapping the merge diff), these files need not
-            # overlap the diff at all — project_root's tree is persistently
-            # dirty, so EVERY task landing fails identically until a human
-            # cleans it. The queue is halted so exactly ONE escalation is filed.
-            category = 'stash_failed'
-            dirty = result.dirty_files or []
-            dirty_head = ', '.join(dirty[:5]) if dirty else '(unknown)'
-            if is_train:
-                summary = (
-                    f'Train member {task_id} blocked: project_root park failed '
-                    f'(dirty tracked tree) — {dirty_head}'
-                )
-            else:
-                summary = (
-                    f'project_root park failed (dirty tracked tree) — '
-                    f'merge queue halted: {dirty_head}'
-                )
-            dirty_block = (
-                '\n'.join(f'  - {f}' for f in dirty) if dirty
-                else '  (dirty tracked file list unavailable)'
-            )
-            detail = (
-                f'{merge_ctx} was blocked because advance_main could not park '
-                f'the uncommitted WIP in project_root before advancing: '
-                f'project_root has dirty TRACKED file(s) that could not be '
-                f'stashed. This is a shared main-checkout infrastructure/hygiene '
-                f'incident — it recurs identically for every task landing until '
-                f'project_root is cleaned, so the merge queue has been halted '
-                f'(one escalation, not one per stalled task).\n\n'
-                f'Dirty tracked file(s):\n'
-                f'{dirty_block}\n\n'
-                f'Action required: inspect ``git status`` in project_root, then '
-                f'commit or clean the persistently-dirty tracked file(s) '
-                f'(``git commit`` / ``git checkout -- <path>`` / ``git stash``), '
-                f'then resolve this escalation to un-halt the merge queue.\n\n'
-                f'Manual intervention required — do NOT let automated tooling '
-                f'resolve this escalation.'
-            )
-
-        else:
-            # wip_halted (and any future halt-inducing status the probe catches)
-            category = 'wip_conflict'
-            overlap = result.overlap_files or []
-            if is_train:
-                summary = (
-                    f'Train member {task_id}: WIP overlaps merge diff: '
-                    + ', '.join(overlap[:5])
-                )
-                subject_ctx = f'train member {task_id} (train {train_id!r})'
-            else:
-                summary = f'WIP overlaps merge diff: {", ".join(overlap[:5])}'
-                branch_str = f' (branch {branch_name})' if branch_name else ''
-                subject_ctx = f'task {task_id}{branch_str}'
-            detail = (
-                f'Merge for {subject_ctx} was blocked because uncommitted '
-                f'work in project_root overlaps the merge diff.\n\n'
-                f'Overlapping files:\n'
-                + '\n'.join(f'  - {f}' for f in overlap)
-                + '\n\nAction required: commit or stash the WIP, then resolve this '
-                'escalation to un-halt the merge queue and retry.'
-            )
-
-        return category, summary, detail
+    ) -> MergeHaltEscalationText:
+        """See ``orchestrator/src/orchestrator/merge_halt_escalation.py::build_merge_halt_escalation_text``."""
+        return build_merge_halt_escalation_text(
+            status, result, task_id=self.task_id, branch_name=branch_name, train_id=train_id,
+        )
 
     def _warn_orphan_halt_no_queue(
         self,
@@ -14756,7 +15049,8 @@ class TaskWorkflow:
         parse_spawn_identity) so every orchestrator-launched agent's registry
         record carries an accurate role/project/task and a non-null parent
         (task 2512). Built for EVERY role — unlike _build_agent_env, which
-        returns None for merger/judge/reviewer.
+        returns None by default for merger/judge/reviewer (i.e. absent a
+        role_env_overrides entry).
 
         CLAUDE_SPAWN_PARENT_ID defaults to the workflow-root self.session_id
         (used for the architect itself, and as the fallback for any role
@@ -14940,6 +15234,14 @@ class TaskWorkflow:
                 'resume-outcome sink', self.task_id, exc_info=True,
             )
 
+    def _backend_for(self, role: AgentRole) -> str:
+        """The configured agent backend that runs *role*."""
+        return getattr(self.config.backends, _config_key(role.name), 'claude')
+
+    def _resumes_killed_sessions(self, role: AgentRole) -> bool:
+        """Whether _invoke can continue *role*'s killed session: its resume lifecycle corroborates against a claude transcript."""
+        return self._backend_for(role) == 'claude'
+
     async def _invoke(
         self,
         role: AgentRole,
@@ -14961,7 +15263,6 @@ class TaskWorkflow:
                 f'— check for work before invoking'
             )
         timeouts_cfg = self.config.timeouts
-        backends_cfg = self.config.backends
 
         # Full-name lookup is deliberate (routing alpha, task 2531) — do NOT
         # re-derive a split('_')[0] prefix here. Every routing submodel now
@@ -14973,7 +15274,9 @@ class TaskWorkflow:
         # already resolved config by full role name: module_tagger
         # (harness.py's self.config.models.module_tagger) and deep_reviewer
         # (review_checkpoint.py's getattr(self.config.models, 'deep_reviewer', ...)).
-        role_key = role.name
+        # _config_key only collapses every reviewer* role to the shared
+        # 'reviewer' slot.
+        role_key = _config_key(role.name)
 
         # Route resolution (PRD adaptive-model-routing, task ε): the single
         # layered authority for (model, effort, budget_usd, max_turns),
@@ -15014,16 +15317,11 @@ class TaskWorkflow:
         source_layer = decision.source_layer
         rule_id = decision.rule_id
 
-        timeout_val = getattr(timeouts_cfg, role_key, self.config.invocation_timeout)
-        backend_val = getattr(backends_cfg, role_key, 'claude')
-
         # timeout_val/backend_val are resolver-external (route resolution
         # owns model/effort/budget_usd/max_turns only — see this task's plan
-        # design_decisions) — the reviewer* collapse stays local to _invoke
-        # for just these two fields.
-        if role.name.startswith('reviewer'):
-            timeout_val = timeouts_cfg.reviewer
-            backend_val = backends_cfg.reviewer
+        # design_decisions).
+        timeout_val = getattr(timeouts_cfg, role_key, self.config.invocation_timeout)
+        backend_val = self._backend_for(role)
 
         scope = invocation_scope(self.config, role)
 
@@ -15033,16 +15331,24 @@ class TaskWorkflow:
         # without the gate) never arises. compute_write_set is allowed to raise
         # on a malformed worktree (fail-loud; the fail-closed
         # backend-unavailable posture is a separate concern, not folded in here).
+        # A docs-only declared scope also grants the main checkout's .git and
+        # those paths: write_set.py::compute_write_set owns that gate.
         sandbox_modules = scope.sandbox_modules
         sandbox_extras = None
         if sandbox_modules is not None:
             write_set = compute_write_set(
                 cwd, task_id=self.task_id, task_root=self._artifact_roots(cwd)[1],
+                declared_files=self._task_files or task_metadata.get('files'),
             )
-            # Pre-create the load-bearing claude_fleet carve-out OUTSIDE the
-            # sandbox at this single INV-5/D11 write-set consumption point, so it
-            # exists before sandbox_extras (below) is built (task 2996) — see
-            # ensure_claude_fleet_dir for the full backend rationale.
+            if write_set.docs_main_paths:
+                logger.info(
+                    'Task %s: %s granted the main checkout for its docs-only scope: %s',
+                    self.task_id, role.name, [str(p) for p in write_set.docs_main_paths],
+                )
+            # Pre-create the carve-outs ensure_sandbox_dirs owns OUTSIDE the
+            # sandbox at this single INV-5/D11 write-set consumption point, so
+            # they exist before sandbox_extras (below) is built — see
+            # ensure_sandbox_dirs for which ones and the backend rationale.
             self._ensure_sandbox_dirs(write_set)
             sandbox_extras = [str(p) for p in write_set.writable_paths()]
             # Fail-CLOSED (task 2908, PRD D4 / INV-4): refuse to dispatch this
@@ -15333,6 +15639,7 @@ class TaskWorkflow:
         # Stash for _capture_zero_output_evidence — result.session_id is '' on
         # hard SIGKILL, so we capture the effective id here before the invocation.
         self._last_invoke_session_id = session_id_val
+        self._last_invoke_resume_count = resume_count_to_write
 
         # Stash the architect's own --session-id UUID so _build_spawn_env can
         # reconstruct its SessionStart-hook registry slug as the
@@ -15395,21 +15702,30 @@ class TaskWorkflow:
                     session_id=session_id_val,
                     resume_session_id=resume_session_id,
                     resume_prompt=resume_prompt,
-                    # Judge is safe by OMISSION from config.role_env_overrides (the
-                    # per-role OPT-IN endpoint-env map, task 2460) — _build_agent_env
-                    # no longer gates roles by a hardcoded allow-list, so the judge
-                    # simply must not be named there.  Opting it in would propagate
-                    # ANTHROPIC_BASE_URL and route it through vLLM, where
-                    # max_model_len causes ServerDisconnectedError after 2 tool-use
-                    # rounds (3cd380a079) — do not add 'judge' to role_env_overrides
-                    # unless that endpoint is confirmed to handle its tool-use
-                    # pattern.  Cap hits on Claude API are handled by UsageGate
-                    # account failover (wired in runner.py for eval mode).
+                    # Judge gets no ENDPOINT env by default: it is absent from
+                    # config.role_env_overrides (the per-role OPT-IN map, task 2460).
+                    # Giving it ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN there for a
+                    # vLLM endpoint hits max_model_len, causing
+                    # ServerDisconnectedError after 2 tool-use rounds (3cd380a079)
+                    # — do not give 'judge' endpoint env unless that endpoint is
+                    # confirmed to handle its tool-use pattern.  A judge entry of
+                    # non-routing keys only (e.g. CARGO_HOME, npm_config_cache) is
+                    # safe: _build_agent_env merges the global config.env_overrides
+                    # only for implementer/debugger, so a judge entry contributes
+                    # only its own literal keys.  Cap hits on Claude API are handled
+                    # by UsageGate account failover (wired in runner.py for eval mode).
                     env_overrides=self._build_agent_env(role),
                     # Spawn-identity env for the SessionStart hook (task 2512) —
-                    # independent of env_overrides (which is None for
+                    # independent of env_overrides (None by default for
                     # merger/judge/reviewer); spawn_env is built for every role.
                     spawn_env=self._build_spawn_env(role),
+                    work_class=task_work_class(
+                        project_id=self.config.fused_memory.project_id,
+                        task_id=str(self.task_id),
+                        role=role.name,
+                        lookup=self._task_priority,
+                        own_priority=self.assignment.task.get('priority'),
+                    ),
                 )
         except asyncio.CancelledError:
             # Cooperative cancellation of the agent invocation itself (a clean
@@ -15582,15 +15898,7 @@ class TaskWorkflow:
         # do not advance either field).
         self._last_completed_role = role.name
 
-        # Track metrics
-        self.metrics.total_cost_usd += result.cost_usd
-        self.metrics.total_duration_ms += result.duration_ms
-        self.metrics.agent_invocations += 1
-        self.metrics.total_turns += result.turns
-        self.metrics.total_input_tokens += result.input_tokens or 0
-        self.metrics.total_output_tokens += result.output_tokens or 0
-        self.metrics.total_cache_read_tokens += result.cache_read_tokens or 0
-        self.metrics.total_cache_create_tokens += result.cache_create_tokens or 0
+        self.metrics.record_invocation(result, DispatchedRoute(role.name, decision, result.model_id))
 
         logger.info(
             'Task %s [%s]: success=%s cost=$%.2f turns=%d timeout=%.0fs',
@@ -15669,6 +15977,7 @@ class TaskWorkflow:
             source_layer=source_layer,
             rule_id=rule_id,
             rejected=list(decision.rejected),
+            plan_shape=plan_shape,
         )
 
         if self.cost_store:
@@ -15708,8 +16017,12 @@ class TaskWorkflow:
         source_layer: str,
         rule_id: str | None,
         rejected: list[str] | None = None,
+        plan_shape: PlanShape | None,
     ) -> None:
         """Persist the resolved routing decision for this invocation (PRD γ).
+
+        The record carries ``plan_steps``/``plan_modules`` derived from
+        *plan_shape*, the shape the resolver saw.
 
         Best-effort (never raises) but awaited synchronously inside
         ``_invoke``'s critical path — it is not fire-and-forget in the
@@ -15746,6 +16059,7 @@ class TaskWorkflow:
                 rejected=rejected or [],
                 routing_tier=state.routing_tier,
                 decided_at=datetime.now(UTC).isoformat(),
+                **plan_shape_fields(plan_shape),
             )
         except Exception:
             logger.warning(
@@ -15763,6 +16077,7 @@ class TaskWorkflow:
             self.event_store.emit(
                 EventType.routing_decision,
                 task_id=self.task_id,
+                phase=self.state.value,
                 role=role.name,
                 data={**decision.model_dump(), 'inputs_digest': digest},
             )
@@ -16112,7 +16427,7 @@ class TaskWorkflow:
         open_at_tail = self.escalation_queue.get_by_task(self.task_id, status='pending')
         handoffs = [
             e for e in open_at_tail
-            if needs_human(e) or (e.level == 1 and is_queue_handoff(e))
+            if needs_human(e) or _is_l1_handoff(e)
         ]
         if handoffs:
             steward_filed_one = any(
@@ -16659,19 +16974,23 @@ class TaskWorkflow:
         A fallback arm's has-work heuristic says only that the branch reads as
         merged; main's tip, which those arms used to stamp, is whatever landed
         most recently from ANY task.  This runs ``validate_landing_evidence``
-        in DISCOVERY mode — the shape of the harness dispatch gate's ancestry
-        arm — and returns the task's own attributable, surviving citation.  A
+        in DISCOVERY mode — the legacy citation-plus-effect-present policy,
+        kept here deliberately
+        (``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md``
+        §7) — and returns the task's own attributable, surviving citation.  A
         reject, or a validation that raises, is logged and answers None, so
         every guard proceeds with its phase rather than stamping.
         """
+        metadata = self.task.get('metadata') or {}
         try:
             verdict = await validate_landing_evidence(
                 self.git_ops, self.task_id,
                 f'{self.config.git.branch_prefix}{self.task_id}',
                 branch_tip_sha=branch_tip_sha,
                 pattern_template=self.git_ops.config.commit_citation_pattern,
-                delivered_checks=_declared_checks(self.task.get('metadata') or {}),
+                delivered_checks=list(declared_checks(metadata).checks),
                 checks_enabled=self.config.delivered_checks.enabled,
+                branch_base_sha=metadata.get('branch_base_sha'),
             )
         except Exception:
             logger.warning(
@@ -16818,6 +17137,28 @@ class TaskWorkflow:
         return await self._finalise_recovery_done(
             basis='fallback', sha=evidence_sha, kind='found_on_main',
             note='branch already on main at workflow start (pre-PLAN recovery)',
+        )
+
+    async def _hand_off_lane_plan(self) -> WorkflowOutcome | None:
+        """Hand the implementer a lane whose ``.task/plan.json`` reads this task's plan: relink once, else block."""
+        assert self.artifacts is not None
+        fault = self.artifacts.lane_plan_fault()
+        if fault is None:
+            return None
+        logger.warning('Task %s: relinking before the implementer handoff: %s', self.task_id, fault.describe())
+        relink_error: OSError | None = None
+        try:
+            self.artifacts.ensure_lane_symlinks()
+        except OSError as exc:
+            relink_error = exc
+        fault = self.artifacts.lane_plan_fault()
+        if fault is None:
+            return None
+        detail = fault.describe()
+        if relink_error is not None:
+            detail += f'\nRelink failed: {relink_error!r}'
+        return await self._mark_blocked(
+            f'Lane handoff refused: {fault.kind.value} at {fault.lane_path}', detail=detail, category='infra_issue',
         )
 
     async def _recover_before_execute(self) -> WorkflowOutcome | None:
@@ -17258,34 +17599,39 @@ class TaskWorkflow:
         """
         if not self.event_store:
             return
+        data: dict[str, object] = {'backend': backend, 'digest': write_set.digest()}
+        if write_set.docs_main_paths:
+            data['docs_main_paths'] = [str(p) for p in write_set.docs_main_paths]
         self.event_store.emit(
             EventType.sandbox_applied,
             task_id=self.task_id,
             phase=self.state.value,
             role=role_name,
-            data={'backend': backend, 'digest': write_set.digest()},
+            data=data,
         )
 
     def _ensure_sandbox_dirs(self, write_set: WriteSet) -> None:
-        """Pre-create the load-bearing ``claude_fleet`` carve-out OUTSIDE the
-        sandbox before dispatch (task 2996) — see
-        ``orchestrator.agents.write_set.ensure_claude_fleet_dir`` for the full
-        backend rationale (why neither the pure ``compute_write_set`` nor either
-        backend can materialize this carve-out from inside the sandbox).
+        """Pre-create the carve-outs ``orchestrator.agents.write_set.ensure_sandbox_dirs``
+        owns OUTSIDE the sandbox before dispatch — see that helper for which
+        ones and why neither the pure ``compute_write_set`` nor either backend
+        can materialize them from inside the sandbox.
 
         This wrapper owns the operator-facing failure posture: best-effort, so
-        on failure it WARNs LOUDLY (loud-over-silent) with the task_id + path
-        and CONTINUES — a missing fleet dir degrades only fleet session-registry
-        recording, not the agent's task, so aborting the whole dispatch would be
-        a disproportionate fail-closed.
+        for each path that could not be created it WARNs with the task_id and
+        THAT path, then CONTINUES. The backends' own notice of the dropped grant
+        names no task; this is the orchestrator-log signal an operator can
+        triage. A missing carve-out degrades the one capability that writes
+        beneath it, not the agent's task, so aborting the whole dispatch would
+        be a disproportionate fail-closed.
         """
-        if not ensure_claude_fleet_dir(write_set):
+        for failed_path in ensure_sandbox_dirs(write_set):
             logger.warning(
                 'task %s: could not pre-create %s outside the sandbox — both '
-                'backends will skip the claude_fleet carve-out and in-sandbox '
-                'session-registry writes may fail',
+                'backends skip a nonexistent writable path, so this carve-out '
+                'will be dropped from the sandbox and in-sandbox writes beneath '
+                'it will fail with EACCES',
                 self.task_id,
-                write_set.claude_fleet,
+                failed_path,
             )
 
     def _guard_sandbox(self, role_name: str) -> str:
@@ -17518,7 +17864,7 @@ class TaskWorkflow:
             category='infra_issue',
             summary=summary,
             detail=detail,
-            suggested_action='investigate_and_retry',
+            suggested_action=SCOPE_DIVERGENCE_SUGGESTED_ACTION,
             worktree=str(self.worktree) if self.worktree else None,
             workflow_state=self.state.value,
             filing_claimant_run_id=self._filing_claimant_run_id,
@@ -17622,6 +17968,51 @@ class TaskWorkflow:
                 self._enter_phase(WorkflowState.CANCELLED)
             return WorkflowOutcome.CANCELLED
         return WorkflowOutcome.DONE
+
+    def _action_teardown_owns_row(self) -> bool:
+        """Whether a Table-B action teardown (restart/abandon) owns this task's
+        row: ``orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status``.
+
+        Compared ``is True`` so a MagicMock scheduler, whose every attribute is
+        truthy, reads as not owned.
+        """
+        return self.scheduler.blocked_writes_suppressed(self.task_id) is True
+
+    async def _read_status_or_none(self, during: str) -> str | None:
+        """The task row, or ``None`` when the read raises.
+
+        ``get_status``'s contract is ``str | None``, so only a non-conforming
+        double raises; that reads as an unknown row.
+        """
+        try:
+            return await self.scheduler.get_status(self.task_id)
+        except Exception:
+            logger.exception(
+                'Task %s: get_status failed during %s; reading the row as unknown',
+                self.task_id, during,
+            )
+            return None
+
+    async def _action_teardown_exit(self) -> WorkflowOutcome | None:
+        """While an action teardown owns the row (:meth:`_action_teardown_owns_row`),
+        the exit its own soft cancel would have reported; ``None`` otherwise.
+
+        A non-terminal row is the park/teardown target of
+        ``docs/task-escalation-state-spec.md`` §5's soft-cancelled row.
+        """
+        if not self._action_teardown_owns_row():
+            return None
+        status = await self._read_status_or_none('a yield to an action teardown')
+        logger.info(
+            'Task %s: a Table-B action teardown owns the row (status=%r); '
+            'this exit yields to it',
+            self.task_id, status,
+        )
+        if status in TERMINAL_STATUSES:
+            return self._observed_terminal_outcome(status)
+        if not self.machine.is_terminal():
+            self._enter_phase(WorkflowState.CANCELLED)
+        return WorkflowOutcome.SOFT_CANCELLED
 
     async def _handle_terminal_exit_on_block(
         self,
@@ -17948,6 +18339,10 @@ class TaskWorkflow:
                 return _record(await self._handle_terminal_exit_on_block(
                     exc, reason, detail or reason,
                 ))
+        teardown_exit = await self._action_teardown_exit()
+        if teardown_exit is not None:
+            return _record(teardown_exit)
+        if not merge_phase:
             # Best-effort staleness-reference stamp (task 2557): records
             # the confirmed block transition so BriefingAssembler can
             # tell a stale persisted dry_run_proposals entry (from a
@@ -18422,7 +18817,7 @@ class TaskWorkflow:
         time, so entering BLOCKED here keeps SM-2's ``report.phase ==
         machine.state`` check satisfied.
 
-        Returns ``_persist_blocked_row``'s observed terminal, which the caller
+        Returns ``_persist_blocked_row``'s observed exit, which the caller
         reports instead of its BLOCKED/ESCALATED; BLOCKED is entered only when
         there is none.  ``None`` when *merge_phase* is False.
 
@@ -18642,6 +19037,7 @@ class TaskWorkflow:
                 event_store=getattr(self, 'event_store', None),
                 usage_gate=self.usage_gate,
                 cost_store=self.cost_store,
+                task_priority=self._task_priority,
                 block_class=block_class,
                 reviews_dir=(
                     self.artifacts.artifact_path('reviews') if self.artifacts is not None else None
@@ -18759,7 +19155,11 @@ class TaskWorkflow:
             logger.warning(f'Failed to write completion to memory: {e}')
 
     async def _write_decisions_to_memory(self) -> None:
-        """Write plan design decisions to fused-memory."""
+        """Write plan design decisions to fused-memory, each declaring this task.
+
+        The content and declaration come from
+        orchestrator/src/orchestrator/decision_note.py::decision_note_fields.
+        """
         decisions = self.plan.get('design_decisions', [])
         if not decisions:
             return
@@ -18773,7 +19173,7 @@ class TaskWorkflow:
                         self.mcp.url,
                         'add_memory',
                         {
-                            'content': f"Decision: {decision['decision']}\nRationale: {decision['rationale']}",
+                            **decision_note_fields(self.task_id, decision),
                             'category': 'decisions_and_rationale',
                             'project_id': self.config.fused_memory.project_id,
                             'agent_id': f'orchestrator-task-{self.task_id}',
@@ -19152,7 +19552,7 @@ class TaskWorkflow:
         await a cancelled loop that can never publish; it also drops this
         steward's cost from the report ``harness.py::_run_slot`` reads off
         ``workflow._steward``.  A failing ``stop()`` is suppressed: it must not
-        turn a park or a cleared gate into a workflow crash.
+        turn a park, a cleared gate or an L1 block into a workflow crash.
         """
         if self._steward is not None:
             with contextlib.suppress(Exception):
@@ -19258,13 +19658,7 @@ class TaskWorkflow:
         takeover) is unaffected — ``release_workflow`` always follows a
         ``SOFT_CANCELLED`` exit with an explicit ``set_task_status`` park.
         """
-        try:
-            status = await self.scheduler.get_status(self.task_id)
-        except Exception:
-            logger.exception(
-                f'Task {self.task_id}: get_status failed during soft-cancel'
-            )
-            status = None
+        status = await self._read_status_or_none(f'a soft-cancel during {phase}')
         logger.info(
             f'Task {self.task_id}: soft-cancel during {phase} — '
             f'scheduler status={status!r}'
@@ -19289,8 +19683,9 @@ class TaskWorkflow:
         ranks only publications about its own escalation, and no current
         steward producer publishes twice for one escalation.  The task-2248
         case of a follow-on L0 the steward chained and gave up on is foreign
-        to a scoped wait; the ``has_open_l1`` override in
-        :meth:`_await_steward_completion` covers it, not this ranking.
+        to a scoped wait; the open-L1 hand-off override
+        (:meth:`_open_l1_handoffs`) in :meth:`_await_steward_completion`
+        covers it, not this ranking.
 
         Higher wins: an L1 hand-off outranks budget exhaustion,
         which outranks a no-wip interruption, which outranks a wip-present
@@ -19312,9 +19707,10 @@ class TaskWorkflow:
         """True for the ``StewardOutcome`` variants that lead ``_mark_blocked``
         to re-pend the task: a clean ``StewardResolved``, or a
         ``StewardInterrupted`` with WIP present (the task-2060 resume-plan
-        branch).  These are exactly the outcomes the ``has_open_l1``
-        source-of-truth override in :meth:`_await_steward_completion` must
-        gate — a requeue must never race past an L1 that is already open.
+        branch).  These are exactly the outcomes the open-L1 hand-off
+        override (:meth:`_open_l1_handoffs`) in
+        :meth:`_await_steward_completion` must gate — a requeue must never
+        race past an L1 hand-off that is already open.
         """
         if isinstance(outcome, StewardResolved):
             return True
@@ -19334,6 +19730,17 @@ class TaskWorkflow:
                 self.task_id, status='pending', level=0,
             )
             if not router_owns(esc, enabled=self.config.info_l0_router_enabled)
+        ]
+
+    def _open_l1_handoffs(self, task_id: str) -> list[Escalation]:
+        """*task_id*'s pending level-1 records that hand it to a human (:func:`_is_l1_handoff`)."""
+        if self.escalation_queue is None:
+            return []
+        return [
+            esc for esc in self.escalation_queue.get_by_task(
+                task_id, status='pending', level=1,
+            )
+            if _is_l1_handoff(esc)
         ]
 
     def _l0s_holding_the_wait(self) -> list[Escalation]:
@@ -19444,6 +19851,67 @@ class TaskWorkflow:
                 note, ports, task_id=self.task_id, enabled=self.config.info_l0_router_enabled,
             )
 
+    async def _task_with_live_defect_records(self) -> dict:
+        """The dispatch task with its defect records as the store holds them now, else as dispatched."""
+        fresh: object = None
+        try:
+            fresh = await self.scheduler.get_task(self.task_id)
+            unreadable = None if isinstance(fresh, dict) else f'the read returned {type(fresh).__name__}'
+        except Exception as exc:
+            unreadable = f'{type(exc).__name__}: {exc}'
+        if unreadable is not None:
+            logger.warning(
+                'Task %s: could not re-read its defect records (%s); using the dispatch snapshot',
+                self.task_id, unreadable,
+            )
+        return with_live_defect_records(self.task, fresh)
+
+    async def _defect_records_await_a_ruling(self) -> bool:
+        """Whether the live task holds a defect closure or retirement that only a review can rule on (PRD B8, B23)."""
+        metadata = (await self._task_with_live_defect_records()).get('metadata')
+        awaiting = awaits_a_ruling(metadata if isinstance(metadata, dict) else {})
+        if awaiting:
+            logger.info(
+                'Task %s: a defect record awaits a reviewer ruling, so the cached verdict is not reused',
+                self.task_id,
+            )
+        return awaiting
+
+    async def _apply_review_defect_rulings(
+        self, reviews: ReviewAggregation, *, verdict_cycle: int,
+    ) -> None:
+        """Record a complete panel's defect rulings as reviewer Rules (PRD B8, B23)."""
+        if not reviews.defect_rulings:
+            return
+        await send_defect_events(
+            self.scheduler.dispatch_tool, project_root=str(self.config.project_root),
+            task_id=self.task_id,
+            events=review_ruling_events(reviews.defect_rulings, verdict_cycle=verdict_cycle),
+        )
+
+    async def _declare_review_defects(self, reviews: ReviewAggregation) -> None:
+        """Declare the round's blocking ``kind=defect`` issues on the task (PRD decision 16, B6)."""
+        if not reports_a_defect(reviews.blocking_issues):
+            return
+        task_number = int(self.task_id) if self.task_id.isdecimal() else 0
+        if task_number < 1:
+            logger.warning(
+                'Task %s: no review defect ref can be minted for a non-numeric task id; '
+                'its blocking defects are not declared', self.task_id,
+            )
+            return
+        live = await self._task_with_live_defect_records()
+        metadata = live.get('metadata')
+        events = review_defect_declarations(
+            task_number, reviews.blocking_issues,
+            known_refs=declared_refs(metadata if isinstance(metadata, dict) else {}),
+            declared_at=datetime.now(UTC),
+        )
+        await send_defect_events(
+            self.scheduler.dispatch_tool, project_root=str(self.config.project_root),
+            task_id=self.task_id, events=events,
+        )
+
     def _steward_work_outstanding(self) -> bool:
         """Whether there is anything for :meth:`_await_steward_completion` to
         wait ON — its ``skip_if_idle`` gate, used by the post-merge success
@@ -19553,7 +20021,7 @@ class TaskWorkflow:
         value.**  Every actionable variant is already fully determined by the
         escalation-queue state ``_wait_for_resolution``'s tail reads:
         ``StewardReescalatedL1``/``StewardBudgetExhausted`` ⇒ the L0 is
-        dismissed and an L1 is open ⇒ ``has_open_l1``; ``StewardResolved`` ⇒
+        dismissed and an L1 is open ⇒ an open L1 hand-off; ``StewardResolved`` ⇒
         the L0 is resolved; ``StewardInterrupted`` ⇒ the L0 is dismissed by the
         producer-side give-up contract with no L1.  Routing here would add a
         SECOND parallel outcome contract on a path that has none — precisely
@@ -19629,7 +20097,8 @@ class TaskWorkflow:
         record is found closed by a non-sweep resolver, else ``None``.
 
         A dedupe fold can make the awaited record ANOTHER task's.  Its close
-        while that task has an open L1 may be its steward's hand-off to a
+        while that task has an open L1 hand-off (:meth:`_open_l1_handoffs`;
+        an info L1 is never one) may be its steward's hand-off to a
         human (``steward.py::TaskSteward._auto_escalate_to_human`` files the
         L1, then dismisses the L0), not a resolution, so it never settles the
         wait.  This task's own hand-off always arrives as an in-scope envelope,
@@ -19642,9 +20111,7 @@ class TaskWorkflow:
         record = self.escalation_queue.get(escalation_id)
         if record is None or not closed_by_non_sweep_resolver(record):
             return None
-        if record.task_id != self.task_id and self.escalation_queue.has_open_l1(
-            record.task_id,
-        ):
+        if record.task_id != self.task_id and self._open_l1_handoffs(record.task_id):
             return None
         logger.info(
             'Task %s: awaited escalation %s found %s by %s with no outcome '
@@ -19758,7 +20225,7 @@ class TaskWorkflow:
         this channel — the dismissal is the only thing that wakes it — so a new
         steward early return that publishes without dismissing would satisfy
         this waiter while stranding that one.  The dismissal loops on this path
-        (``_mark_blocked``'s, and the ``has_open_l1`` override's below) are
+        (``_mark_blocked``'s, and the open-L1 hand-off override's below) are
         idempotent backstops over an already-dismissed record, not the primary
         mechanism.
 
@@ -19807,15 +20274,16 @@ class TaskWorkflow:
         reduced to the most severe via :meth:`_outcome_severity`.
 
         The multi-outcome silent-requeue gap (task 2248 review fix) is closed
-        by the ``has_open_l1`` source-of-truth override.  That gap is the
+        by the open-L1 hand-off override (:meth:`_open_l1_handoffs`).  That gap is the
         steward resolving this L0, then chaining a follow-on L0 and handing
         THAT one to a human.  In a scoped wait the follow-on's outcome is
         foreign and discarded, so the override is the only layer that sees
         it.  Before a requeue-producing outcome (:meth:`_outcome_requeues`)
-        is returned, the escalation queue's ``has_open_l1`` is re-checked,
+        is returned, the escalation queue's open L1 hand-offs are re-read,
         which also catches the publish-timing race where the follow-on L1 was
         filed but its outcome has not yet landed on the channel.  When an L1
-        is open, ``StewardReescalatedL1`` is returned instead.  If the
+        hand-off is open, ``StewardReescalatedL1`` naming it is returned
+        instead; an info L1 is never one.  If the
         overridden outcome was a wip-present ``StewardInterrupted``, the
         still-pending L0 it never dismissed is dismissed here too: that
         publisher deliberately skips ``_auto_escalate_to_human``, so the
@@ -19846,7 +20314,7 @@ class TaskWorkflow:
         if status in TERMINAL_STATUSES or status == 'deferred':
             return StewardTerminalDecision(new_status=TaskStatus(status))
         if outcome is not None:
-            # has_open_l1 source-of-truth override (review fix): a
+            # Open-L1 hand-off override (_open_l1_handoffs, review fix): a
             # requeue-producing outcome must not race past an L1 that is
             # already open — one the steward filed for a follow-on L0, whose
             # outcome was discarded as foreign to this scoped wait or has not
@@ -19856,11 +20324,8 @@ class TaskWorkflow:
             if (
                 self._outcome_requeues(outcome)
                 and self.escalation_queue is not None
-                and self.escalation_queue.has_open_l1(self.task_id)
+                and (handoffs := self._open_l1_handoffs(self.task_id))
             ):
-                open_l1 = self.escalation_queue.get_by_task(
-                    self.task_id, status='pending', level=1,
-                )
                 if isinstance(outcome, StewardInterrupted) and outcome.wip_commits_present:
                     # Amendment (review fix — orphan_resource_leak): the
                     # wip-present StewardInterrupted publisher deliberately
@@ -19893,9 +20358,7 @@ class TaskWorkflow:
                             'ESCALATED by an already-open L1',
                             self.task_id, len(orphan_l0),
                         )
-                return StewardReescalatedL1(
-                    esc_id=open_l1[0].id if open_l1 else '',
-                )
+                return StewardReescalatedL1(esc_id=handoffs[0].id)
             return outcome
         return StewardInterrupted(
             'timeout',
@@ -19930,6 +20393,8 @@ def build_workflow(
     resume_outcome_sink: ResumeOutcomeSink | None = None,
     task_verify: TaskVerifyPort | None = None,
     task_priority: TaskPriorityLookup | None = None,
+    verify_cache: CacheAccess | None = None,
+    stack_target: StackTarget | None = None,
 ) -> TaskWorkflow:
     """Single construction point for :class:`TaskWorkflow` (PRD C2 / Invariant P2).
 
@@ -19967,4 +20432,6 @@ def build_workflow(
         resume_outcome_sink=resume_outcome_sink,
         task_verify=task_verify,
         task_priority=task_priority,
+        verify_cache=verify_cache,
+        stack_target=stack_target,
     )

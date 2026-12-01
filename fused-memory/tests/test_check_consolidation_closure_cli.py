@@ -159,14 +159,14 @@ class TestTheLiveServiceOpensNothingAndIsClosed:
     """
 
     def test_a_closed_gate_run_opens_nothing_closes_once_and_agrees_with_the_injected_run(
-        self, monkeypatch,
+        self, monkeypatch, mock_config,
     ):
         calls: list[str] = []
         configs: list[object] = []
-        stub_config = object()
+        stub_config = mock_config
 
         class RecordingMemory(FakeMemory):
-            def __init__(self, config):
+            def __init__(self, config, **_collaborators):
                 super().__init__()
                 configs.append(config)
 

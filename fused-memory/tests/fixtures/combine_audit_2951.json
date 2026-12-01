@@ -1,0 +1,19 @@
+{
+  "provenance": "Line 455 of /home/leo/src/dark-factory/data/combine_audit.jsonl, the only record with target_id '2951' (read 2026-12-01), copied verbatim under 'record'. The combine landed into a target whose live status was already 'in-progress' while the curator's justification asserted it 'is pending ... combine_eligible=True' (plans/task-amendment-delivery-prd.md section 2.5 and section 10 row 15).",
+  "record": {
+    "ts": "2026-07-22T16:56:08.933690+00:00",
+    "project_id": "dark_factory",
+    "target_id": "2951",
+    "curator_decision_id": "3210ee67-3083-415d-ac4d-e0a9529ffe1d",
+    "old": {
+      "title": "Legibility census: per-stage claude-CLI timeouts — shared 120s default killed the first census (all verify + synthesis calls timed out)",
+      "description_truncated": "TIME-SENSITIVE: the census trigger re-fires by the 2026-07-24 nightly (condition (a): 10-day interval from the 2026-07-13 anchor trips 07-23T18:00Z; novelty spike (c) may re-fire it sooner) and will burn another ~12h wall / ~1.7h CPU run to the same failure until this lands.\n\nBUG (proven 2026-07-22, first dark_factory census, journalctl --user -u legibility-trickle@dark_factory.service): mining succeeded, then EVERY Sonnet verify-vs-main call (~14 clusters) failed with 'claude CLI timed out afte",
+      "status": "in-progress"
+    },
+    "new": {
+      "title": "Legibility census: fix per-stage claude-CLI timeouts and the fail-loud gap so crashes escalate with nonzero exit",
+      "description_truncated": "Harden the legibility census run's failure handling: give each stage its own claude-CLI timeout instead of a too-short shared default, and make any census failure file an escalation and exit nonzero instead of silently succeeding."
+    },
+    "justification_truncated": "Both this candidate and pool Task 2951 stem from the SAME incident (first dark_factory census, 2026-07-22, journalctl --user -u legibility-trickle@dark_factory.service, 'claude CLI timed out after 120s (model=fable)') and land in the same file (scripts/legibility/census.py's failure/timeout path). Task 2951 is pending, high priority, and combine_eligible=True. The candidate (fail-loud gap: no escalation filed, exit 0) is tightly coupled to 2951's correctness — fixing the timeout alone leaves any"
+  }
+}

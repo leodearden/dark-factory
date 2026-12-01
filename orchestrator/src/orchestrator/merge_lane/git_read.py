@@ -10,6 +10,7 @@ merge content relation must hand git's stderr to its caller (PRD
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
 from orchestrator.git_ops import GitOps, GitQueryFailed, _run
 
@@ -23,20 +24,41 @@ class GitReadFailed(GitQueryFailed):
         self.stderr = stderr
 
 
-async def git_read(
-    git_ops: GitOps, command: list[str], *, input_text: str | None = None,
+async def git_read_in(
+    cwd: Path, command: list[str], *, input_text: str | None = None,
 ) -> str:
-    """*command*'s stdout, run in the project root; a non-zero exit raises :class:`GitReadFailed`."""
-    rc, out, err = await _run(command, cwd=git_ops.project_root, input_text=input_text)
+    """*command*'s stdout, run in *cwd*; a non-zero exit raises :class:`GitReadFailed`."""
+    rc, out, err = await _run(command, cwd=cwd, input_text=input_text)
     if rc != 0:
         raise GitReadFailed(command, err)
     return out
+
+
+async def git_read(
+    git_ops: GitOps, command: list[str], *, input_text: str | None = None,
+) -> str:
+    """:func:`git_read_in` run in the project root."""
+    return await git_read_in(git_ops.project_root, command, input_text=input_text)
 
 
 async def resolve_commit(git_ops: GitOps, rev: str) -> str:
     """The full sha of the commit *rev* names, read once."""
     out = await git_read(git_ops, ['git', 'rev-parse', '--verify', f'{rev}^{{commit}}'])
     return out.strip()
+
+
+async def resolve_commit_or_none_in(cwd: Path, rev: str) -> str | None:
+    """The full sha of the commit *rev* names in *cwd*, or ``None`` when no commit by that name exists.
+
+    Any other git failure raises :class:`GitReadFailed`.
+    """
+    command = ['git', 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{rev}^{{commit}}']
+    rc, out, err = await _run(command, cwd=cwd)
+    if rc == 0:
+        return out.strip()
+    if rc == 1:
+        return None
+    raise GitReadFailed(command, err)
 
 
 async def is_ancestor_or_raise(
@@ -55,4 +77,28 @@ async def is_ancestor_or_raise(
     raise GitReadFailed(command, err)
 
 
-__all__ = ['GitReadFailed', 'git_read', 'is_ancestor_or_raise', 'resolve_commit']
+async def second_parents(git_ops: GitOps, commits: Sequence[str]) -> tuple[str, ...]:
+    """Each merge commit's second parent, in order, read by one ``git rev-parse``.
+
+    No commits runs no git.  A commit with no second parent makes git exit
+    non-zero, which raises :class:`GitReadFailed`, as does an answer whose
+    line count is not one per commit.
+    """
+    if not commits:
+        return ()
+    command = ['git', 'rev-parse', *(f'{commit}^2' for commit in commits)]
+    parents = tuple((await git_read(git_ops, command)).split())
+    if len(parents) != len(commits):
+        raise GitReadFailed(command, f'expected {len(commits)} parents, read {len(parents)}')
+    return parents
+
+
+__all__ = [
+    'GitReadFailed',
+    'git_read',
+    'git_read_in',
+    'is_ancestor_or_raise',
+    'resolve_commit',
+    'resolve_commit_or_none_in',
+    'second_parents',
+]

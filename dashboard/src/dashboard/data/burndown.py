@@ -9,8 +9,9 @@ THE SOURCE is the task snapshot unit,
 cached unit ``/api/v2/dashboard/tasks`` serves — never a whole-tree read. The
 unit's census gives the nine ``TaskStatus`` member columns; its rows give the
 ``in_progress_live`` / ``in_progress_stranded`` split and ``in_progress_rows``
-(task 5591). ``concurrency_cap`` is ``max_concurrent_tasks`` as it stood AT
-SNAPSHOT TIME, ``NULL`` when unknown (task 3543).
+(task 5591). ``concurrency_cap`` is the run-slot capacity
+(``dashboard/src/dashboard/data/orchestrator.py::read_run_slot_capacity``) as
+it stood AT SNAPSHOT TIME, ``NULL`` when unknown (task 3543).
 
 A row is written only from a unit whose two halves are both FRESH at the
 collector's instant; see :func:`collect_snapshot`.
@@ -22,7 +23,7 @@ import asyncio
 import contextlib
 import enum
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
@@ -30,7 +31,10 @@ from typing import Any
 
 import aiosqlite
 import httpx
+from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.sqlite_column_migration import add_column_if_missing
+from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_statuses import TaskStatus
 
 from dashboard.config import DashboardConfig
 from dashboard.data.census import SERIES_KEYS, TaskCensus
@@ -40,7 +44,7 @@ from dashboard.data.orchestrator import (
     _read_project_root_from_config,
     _resolve_project_root,
     find_running_orchestrators,
-    read_max_concurrent_tasks,
+    read_run_slot_capacity,
 )
 from dashboard.data.retention import SqlPredicate, apply_retention
 from dashboard.data.task_snapshot import (
@@ -100,7 +104,10 @@ CREATE TABLE IF NOT EXISTS snapshots (
     -- before task 5591, of in_progress_rows (below) on one written since.
     in_progress_live     INTEGER NOT NULL DEFAULT 0,
     in_progress_stranded INTEGER NOT NULL DEFAULT 0,
-    -- max_concurrent_tasks in force AT SNAPSHOT TIME. Nullable on purpose:
+    -- Run-slot capacity in force AT SNAPSHOT TIME, as read by
+    -- dashboard/src/dashboard/data/orchestrator.py::read_run_slot_capacity; a
+    -- row written before task 10594 holds max_concurrent_tasks alone, without
+    -- the main-health reserve. Nullable on purpose:
     -- NULL means "cap unknown", which is not a breach. Storing 0 instead would
     -- read as a cap of zero and alarm on every snapshot. The cap is restart-
     -- only (red-tier), but a burndown window spans restarts and the cap also
@@ -123,7 +130,11 @@ CREATE TABLE IF NOT EXISTS snapshots (
     infra_hold           INTEGER,
     in_progress_rows     INTEGER,
     state                TEXT,
-    reason               TEXT
+    reason               TEXT,
+    -- Task 8419: pending tasks held behind the project's follow-up holder.
+    -- NULL means no holder was minted; a row written before 8419 reads NULL
+    -- too (backfill: abandoned), as does a gap row.
+    held                 INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_project_ts ON snapshots(project_id, ts);
 """
@@ -142,6 +153,7 @@ _ADDED_SNAPSHOT_COLUMNS: tuple[tuple[str, str], ...] = (
     ('in_progress_rows', 'INTEGER'),
     ('state', 'TEXT'),
     ('reason', 'TEXT'),
+    ('held', 'INTEGER'),
 )
 
 
@@ -186,6 +198,28 @@ class _Measurement:
     census: TaskCensus
     in_progress_live: int
     in_progress_stranded: int
+    held: int | None
+
+
+def _is_followup_holder(row: Mapping[str, Any]) -> bool:
+    metadata = coerce_task_metadata(row.get('metadata'))
+    return metadata is not None and metadata.get(FOLLOWUP_HOLDER_METADATA_KEY) is not None
+
+
+def _followup_held(rows: Sequence[Mapping[str, Any]]) -> int | None:
+    """The pending *rows* depending on a follow-up holder; None when no row is a holder.
+
+    Pending only, where fused-memory/src/fused_memory/middleware/followup_hold.py::held_count
+    counts every active dependent.
+    """
+    holders = {str(row['id']) for row in rows if _is_followup_holder(row)}
+    if not holders:
+        return None
+    return sum(
+        1 for row in rows
+        if row.get('status') == TaskStatus.PENDING
+        and holders.intersection(str(dep) for dep in row.get('dependencies') or ())
+    )
 
 
 def _measurement(served: TaskSnapshot) -> _Measurement | None:
@@ -198,11 +232,11 @@ def _measurement(served: TaskSnapshot) -> _Measurement | None:
     """
     if served.census.state is not DatumState.FRESH or served.rows.state is not DatumState.FRESH:
         return None
-    census = served.census.value
+    census, rows = served.census.value, served.rows.value
     live, stranded = served.in_progress_live, served.in_progress_stranded
-    if census is None or live is None or stranded is None:
+    if census is None or rows is None or live is None or stranded is None:
         return None
-    return _Measurement(census, live, stranded)
+    return _Measurement(census, live, stranded, _followup_held(rows))
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +275,7 @@ def _value_row(
             # NULL, never 0, when the cap is unknown: a stored 0 would read as
             # a cap of zero and alarm on every row.
             'concurrency_cap': cap,
+            'held': measurement.held,
         }),
     )
 
@@ -304,9 +339,9 @@ def _row_for_root(
         logger.debug('Snapshot unit for %s is not wholly fresh: %s', root, reason)
         return _gap_row(root, ts, reason)
     # One cap read per ROOT: it touches the filesystem, and the value is a
-    # per-project scalar stored on the row because max_concurrent_tasks varies
+    # per-project scalar stored on the row because the run-slot capacity varies
     # across restarts and across projects — see BURNDOWN_SCHEMA.
-    cap = read_max_concurrent_tasks(root)
+    cap = read_run_slot_capacity(root)
     # The same live-vs-cap comparison compute_parity_alarm makes (PRD decision 9).
     live = measurement.in_progress_live
     if cap is not None and live > cap:
@@ -522,12 +557,12 @@ async def downsample(
 
 # The per-row keys of a burndown series, in order, beside ``labels``. The first
 # six are the display zones; the split partitions in_progress; concurrency_cap
-# is a per-snapshot scalar (nullable); the last four are task 5591's and read
-# None on any row written before them.
+# is a per-snapshot scalar (nullable); the next four are task 5591's and held
+# is task 8419's, and each reads None on any row written before it.
 _ZONES = ('done', 'cancelled', 'blocked', 'deferred', 'in_progress', 'pending')
 _SPLIT = ('in_progress_live', 'in_progress_stranded')
 _NULLABLE_SERIES_KEYS = (
-    'concurrency_cap', 'review', 'merge_deferred', 'infra_hold', 'in_progress_rows',
+    'concurrency_cap', 'review', 'merge_deferred', 'infra_hold', 'in_progress_rows', 'held',
 )
 _SERIES_KEYS = (*_ZONES, *_SPLIT, *_NULLABLE_SERIES_KEYS)
 
@@ -705,6 +740,10 @@ def aggregate_forecast_confidence(
     fewer than 7 distinct days overall, gives
     ``{forecast_low: None, forecast_high: None}`` (no synthesis on sparse or
     ragged history).
+
+    The band is backlog drain at the done-count close rate, every close
+    counted, not a landing rate: landings on main are
+    ``plans/quality-dashboard-prd.md``'s series.
     """
     none = {'forecast_low': None, 'forecast_high': None}
     measured: list[tuple[list[Any], list[Any]]] = []
@@ -772,8 +811,9 @@ def compute_parity_alarm(series: Mapping[str, Any]) -> dict[str, Any]:
     the cap was breached and every surface reported ordinary throughput.
 
     **Each snapshot is judged against the cap stored on THAT snapshot**, never
-    against one "current" cap applied across history.  ``max_concurrent_tasks``
-    is restart-only (red-tier), but a burndown window spans restarts, so it is
+    against one "current" cap applied across history.  The cap is the run-slot
+    capacity (``dashboard/src/dashboard/data/orchestrator.py::read_run_slot_capacity``),
+    which is restart-only (red-tier), but a burndown window spans restarts, so it is
     still TIME-VARYING across the window: re-deriving a single cap would forgive
     a real past breach after a cap raise, and invent a fictional one after a cut.
 
@@ -878,8 +918,9 @@ def compute_window_completion(series: Mapping[str, Any]) -> dict[str, Any]:
     one entry per distinct ISO day: that day's last ``done`` minus the
     previous day's, the first day measured from the window's first row, each
     clamped at 0. It has ``window_days`` entries, and sums to ``completed``
-    whenever ``done`` never falls. It is what the OrchTab "Completed / day"
-    spark plots, so the client re-derives nothing.
+    whenever ``done`` never falls. It is what the OrchTab "Closed / day (any
+    path: gates, recon and bulk closes included)" spark plots, so the client
+    re-derives nothing.
 
     Returns ``{completed: 0, velocity: 0.0, window_days: 0}`` with an empty
     ``completed_per_day`` on empty / mismatched / single-snapshot input.

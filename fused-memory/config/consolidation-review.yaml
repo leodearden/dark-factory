@@ -1,0 +1,23 @@
+# The monthly rejection alarm's thresholds (plans/consolidation-adjudicator-prd.md rho2),
+# read by `scripts/check_auto_consolidation.py rejections`.
+#
+# OWNED BY TASK rho1, the first review. These are filing values, set from one offline
+# data point (2 of 7 proposals rejected, before the adjudicator existed); rho1 replaces
+# them, with its reasoning here, once it has read real rulings.
+#
+# Format: a flat `key: number` mapping. The stdlib reader accepts only blank lines,
+# full-line `#` comments and `key: number` lines with an optional trailing `# comment`,
+# and needs exactly these keys.
+
+# Rulings counted: proposals whose outcome was acted on in the last this-many days.
+window_days: 30
+# Fewer ruled proposals in the window than this says nothing; the alarm then holds.
+min_ruled_proposals: 20
+# Fires when rejected (refused, dropped, unresolved, reverted) / ruled is >= this share.
+rejected_share_alarm: 0.60
+# Fires when one reason code's original rejections in the window reach >= this count.
+reason_code_original_rejections_alarm: 25
+# Fires when one members_key's original rejections (one per memo window) reach >= this count.
+members_key_fresh_rejections_alarm: 3
+# Fires when the project's open `blocking` executor records reach >= this count.
+open_blocking_records_alarm: 1

@@ -16,6 +16,14 @@ from pydantic_settings import (
 from shared.config_models import UsageCapConfig
 
 from fused_memory.config.checkout_anchor import anchor_at_checkout
+from fused_memory.config.overlay import (
+    OVERLAY_ENV_VAR,
+    PROVENANCE_FIELD,
+    ConfigOverlayProvenance,
+    load_overlay,
+    merge_overlay,
+)
+from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
 
 # The ONE topic-slug namespace (task 3198, PRD D4). Imported from the
@@ -102,6 +110,15 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
         return (None, field_name, False)
 
     def __call__(self) -> dict[str, Any]:
+        base = self._load_base()
+        overlay = load_overlay(os.environ, self.settings_cls)
+        if overlay is None:
+            return base
+        merged = merge_overlay(base, self._expand(overlay.data, overlay.provenance.path))
+        merged[PROVENANCE_FIELD] = overlay.provenance.model_dump()
+        return merged
+
+    def _load_base(self) -> dict[str, Any]:
         if not self.config_path.exists():
             return {}
         try:
@@ -109,12 +126,54 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
                 raw_config = yaml.safe_load(f) or {}
         except (yaml.YAMLError, OSError) as e:
             raise RuntimeError(f'Failed to load configuration from {self.config_path}: {e}') from e
+        if isinstance(raw_config, dict) and PROVENANCE_FIELD in raw_config:
+            raise _provenance_forged(str(self.config_path))
+        return self._expand(raw_config, self.config_path)
+
+    def _expand(self, raw_config: Any, source: Path | str) -> Any:
         try:
             return self._expand_env_vars(raw_config)
         except Exception as e:
             raise RuntimeError(
-                f'Failed to expand environment variables in {self.config_path}: {e}'
+                f'Failed to expand environment variables in {source}: {e}'
             ) from e
+
+
+def _provenance_forged(source: str) -> RuntimeError:
+    return RuntimeError(
+        f'{source} sets the reserved key {PROVENANCE_FIELD!r}. Only the loader writes '
+        f'it, from the overlay {OVERLAY_ENV_VAR} names; remove it from {source}.'
+    )
+
+
+class _ProvenanceRefusingSource(PydanticBaseSettingsSource):
+    """``inner``'s values, refused whole if they set the loader-only provenance field."""
+
+    def __init__(self, inner: PydanticBaseSettingsSource, source: str) -> None:
+        super().__init__(inner.settings_cls)
+        self._inner = inner
+        self._source = source
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return self._inner.get_field_value(field, field_name)
+
+    def __call__(self) -> dict[str, Any]:
+        values = self._inner()
+        if PROVENANCE_FIELD in values:
+            raise _provenance_forged(self._source)
+        return values
+
+
+# --- Shared leaf normalisers ---
+
+def blank_means_inherit(value: str | None) -> str | None:
+    """None for a blank inheriting leaf, its one spelling of inherit.
+
+    Validators apply it when a config is built, and resolvers again at use.
+    """
+    if value is None or not value.strip():
+        return None
+    return value
 
 
 # --- Server ---
@@ -254,6 +313,44 @@ class LLMProvidersConfig(BaseModel):
     anthropic: AnthropicProviderConfig | None = None
 
 
+# The graphiti_core 0.28.2 prompts a route may carry (node_operations.py::_call_extraction_llm, edge_operations.py::extract_edges, node_operations.py::_process_summary_flight).
+RoutedPromptName = Literal[
+    'extract_nodes.extract_message',
+    'extract_nodes.extract_text',
+    'extract_nodes.extract_json',
+    'extract_edges.edge',
+    'extract_nodes.extract_summaries_batch',
+]
+
+
+class ExtractionRouteConfig(BaseModel):
+    """One category's graphiti route: the prompts it carries, and the model, effort, endpoint and key they ride."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    model: str = Field(description="Model the route's prompts are sent to.")
+    reasoning_effort: Literal['low', 'medium', 'high'] = Field(
+        description='reasoning.effort sent on every routed call, with no temperature.',
+    )
+    prompt_names: frozenset[RoutedPromptName] = Field(
+        min_length=1,
+        description='The graphiti prompt_names this route carries; every other prompt stays on llm.model.',
+    )
+    api_url: str | None = Field(
+        default=None,
+        description=(
+            'Base URL of the route; it is built only when this is the plan proxy the plan-route gate '
+            'gates and both api_url and api_key are set (graphiti_client.py::build_llm_client).'
+        ),
+    )
+    api_key: str | None = Field(default=None, description='Bearer key for api_url; blank is unset.')
+
+    @field_validator('api_url', 'api_key')
+    @classmethod
+    def _blank_is_unset(cls, value: str | None) -> str | None:
+        return blank_means_inherit(value)
+
+
 class LLMConfig(BaseModel):
     """LLM configuration — shared by both backends."""
 
@@ -286,6 +383,14 @@ class LLMConfig(BaseModel):
     # restart-tier — absent from config/reload.py's RELOADABLE_FIELDS).
     max_tokens: int = Field(default=4096)
     providers: LLMProvidersConfig = Field(default_factory=LLMProvidersConfig)
+    extraction_routes: dict[str, ExtractionRouteConfig] = Field(
+        default_factory=dict,
+        description=(
+            'Keyed by a MemoryCategory value, validated where consumed '
+            '(graphiti_client.py::build_llm_client): schema.py cannot import fused_memory.models '
+            'without an import cycle.'
+        ),
+    )
 
     # Which graphiti-core LLM client to construct on the `provider='openai'`
     # branch (it does NOT affect the anthropic branch).
@@ -362,9 +467,43 @@ class EmbedderConfig(BaseModel):
     model: str = Field(default='text-embedding-3-small')
     dimensions: int = Field(default=1536)
     providers: EmbedderProvidersConfig = Field(default_factory=EmbedderProvidersConfig)
+    request_attempts: RequestAttemptsConfig = Field(
+        default_factory=RequestAttemptsConfig,
+        description=(
+            'Per-attempt deadline and attempt count of every embedder client. '
+            'FusedMemoryConfig rejects a schedule whose stalled ceiling reaches '
+            'queue.backend_write_timeout_seconds. Read at client construction, '
+            'so a change needs a restart.'
+        ),
+    )
 
 
 # --- Graphiti backend ---
+
+class FalkorServerAlarmConfig(BaseModel):
+    """Cadence and patience of ``services/falkor_server_alarm.py``.
+
+    Restart-only: absent from ``config/reload.py::RELOADABLE_FIELDS``, because
+    the alarm captures these at construction.
+    """
+
+    check_interval_seconds: float = Field(
+        default=60.0, gt=0,
+        description='Seconds between two reads of the FalkorDB server identity and settings.',
+    )
+    unreadable_alarm_after_seconds: float = Field(
+        default=600.0, gt=0,
+        description=(
+            'Seconds the reads must keep failing before an unreadable alarm files. '
+            "A restart's LOADING window answers errors for its whole length: 165 s "
+            "measured 2026-10-30 at that day's data size."
+        ),
+    )
+    read_timeout_seconds: float = Field(
+        default=10.0, gt=0,
+        description='Bound on each read; a read that outlasts it counts as a read error.',
+    )
+
 
 class FalkorDBProviderConfig(BaseModel):
     uri: str = 'redis://localhost:6379'
@@ -382,6 +521,7 @@ class FalkorDBProviderConfig(BaseModel):
             'its named budget rather than on a socket error.'
         ),
     )
+    server_alarm: FalkorServerAlarmConfig = Field(default_factory=FalkorServerAlarmConfig)
 
 
 class GraphitiBackendConfig(BaseModel):
@@ -421,6 +561,82 @@ class RoutingConfig(BaseModel):
     confidence_threshold: float = Field(default=0.7)
     use_heuristics: bool = Field(default=True)
     llm_fallback: bool = Field(default=True)
+    openai_api_url: str | None = Field(
+        default=None,
+        description=(
+            "The routing LLM's own OpenAI-compatible endpoint, used by "
+            'add_memory auto-classification and read routing. None or blank '
+            'INHERITS llm.providers.openai.api_url, resolved at use by '
+            'routing/openai_client.py::LazyOpenAIClient. Restart-only: each '
+            'owner caches its client.'
+        ),
+    )
+    openai_api_key: str | None = Field(
+        default=None,
+        description=(
+            "The routing LLM's own API key. None or blank INHERITS "
+            'llm.providers.openai.api_key. Restart-only, like openai_api_url.'
+        ),
+    )
+    model: str | None = Field(
+        default=None,
+        description=(
+            "The routing LLM's own model. None or blank INHERITS llm.model. A set "
+            'model is a pin that never inherits an endpoint: it requires both '
+            'openai_api_url and openai_api_key, else routing degrades to its '
+            'non-LLM path (routing/openai_client.py::routing_endpoint). '
+            'Restart-only, like openai_api_url.'
+        ),
+    )
+    reasoning_effort: Literal['low', 'medium', 'high'] | None = Field(
+        default=None,
+        description=(
+            'The reasoning effort the routing call sends to the pinned '
+            'routing.model, which it requires: an effort on the inherited '
+            'llm.model is refused at load. None KEEPS the non-reasoning '
+            'request: temperature 0.0 and max_tokens. Set, it is sent with '
+            'max_completion_tokens and no temperature '
+            '(routing/openai_client.py::routing_chat_params). Restart-only, '
+            'like openai_api_url.'
+        ),
+    )
+
+    @field_validator('openai_api_url', 'openai_api_key', 'model')
+    @classmethod
+    def _blank_leaf_inherits(cls, value: str | None) -> str | None:
+        return blank_means_inherit(value)
+
+    @model_validator(mode='after')
+    def _effort_needs_a_pinned_model(self) -> 'RoutingConfig':
+        """The API refuses reasoning_effort for a non-reasoning model, and the routing layer degrades
+        every such call to its non-LLM path, so an effort on the inherited llm.model fails at load."""
+        if self.reasoning_effort is not None and self.model is None:
+            raise ValueError(
+                f'routing.reasoning_effort {self.reasoning_effort!r} requires routing.model; '
+                'an effort is never sent to the inherited llm.model',
+            )
+        return self
+
+
+# --- Plan route ---
+
+class PlanRouteConfig(BaseModel):
+    """The ChatGPT-plan proxy that every plan-routed call goes through (task 9944)."""
+
+    proxy_url: str | None = Field(
+        default=None,
+        description='Base URL of the plan proxy; a call whose base_url equals it is gated on the cap.',
+    )
+    probe_interval_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        description='Longest wait between probes of a capped plan, however far off its reset is.',
+    )
+
+    @field_validator('proxy_url')
+    @classmethod
+    def _blank_proxy_url_is_unset(cls, value: str | None) -> str | None:
+        return blank_means_inherit(value)
 
 
 # --- Queue ---
@@ -453,12 +669,20 @@ class QueueConfig(BaseModel):
         'ConnectionResetError',
         'ServerDisconnectedError',
         'OperationalError',
+        'APITimeoutError',
     ])
     write_timeout_seconds: float = Field(default=120.0)
     backend_read_timeout_seconds: float = Field(default=30.0)
     backend_write_timeout_seconds: float = Field(default=120.0)
     search_timeout_seconds: float = Field(default=15.0)
-    data_dir: str = Field(default='./data/queue')
+    # A relative value is anchored at the checkout root at load
+    # (config/checkout_anchor.py::anchor_at_checkout), never the process CWD (task 10210).
+    data_dir: str = Field(default='./data/queue', validate_default=True)
+
+    @field_validator('data_dir')
+    @classmethod
+    def _anchor_data_dir(cls, value: str) -> str:
+        return anchor_at_checkout(value)
 
     @model_validator(mode='after')
     def _validate_transient_max_attempts(self) -> 'QueueConfig':
@@ -626,7 +850,37 @@ class TaskMetadataConfig(BaseModel):
     )
 
 
+class FollowupHoldConfig(BaseModel):
+    """The follow-up hold (plans/follow-up-filing-shape-prd.md §3 decision 12)."""
+
+    backfill_enabled: bool = Field(
+        default=True,
+        description=(
+            'RESTART-ONLY: when True, each fused-memory start holds every pending '
+            'follow-up the hold rule matches behind its project\'s holder, once per '
+            'known project, before the server serves (server/main.py::'
+            'backfill_followup_holds_at_startup). A second start adds nothing.'
+        ),
+    )
+    repromote_enabled: bool = Field(
+        default=True,
+        description=(
+            'RESTART-ONLY: when True, fused-memory re-drives, in every known project, each '
+            'follow-up promotion whose trigger\'s write landed without it, at startup and then '
+            'every repromote_interval_seconds (server/main.py::start_followup_repromote_sweep).'
+        ),
+    )
+    repromote_interval_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        description='RESTART-ONLY: seconds between two passes of the follow-up repromote sweep.',
+    )
+
+
 # --- Mem0 metadata write-boundary validation (task 3195, leaf β) ---
+
+_RETIRED_MEMORY_METADATA_KEYS: frozenset[str] = frozenset({'enforce_kind_registry'})
+
 
 class MemoryMetadataConfig(BaseModel):
     """Governs ``MemoryService``'s write-boundary validation of Mem0 ``metadata``.
@@ -642,13 +896,17 @@ class MemoryMetadataConfig(BaseModel):
 
     ``extra='forbid'`` so a mistyped leaf fails loud at config load/reload
     rather than silently doing nothing: under ``extra='ignore'`` an operator
-    who typed ``enforce_kind_regsitry`` would get a silently-dropped key and
-    believe enforcement was on.
+    who typed ``enfroce`` would get a silently-dropped key and believe
+    enforcement was on.
+
+    ``enforce_kind_registry`` was retired by task 5266 (PRD §10 OQ1 option
+    (b): ``kind`` membership never rejects); a config still carrying it loads with a
+    ``retired key(s)`` WARNING.
 
     Reload tier: ``reload.py``'s ``RELOADABLE_FIELDS`` is an opt-IN allowlist,
     so every leaf here is restart-required by default and none is listed. That
-    is correct for BOTH pairs, not just the enforce flags — the storm-tuning
-    leaves are read once when ``MemoryService.__init__`` constructs the
+    is correct for the ``enforce`` flag and the storm-tuning leaves alike —
+    the storm-tuning leaves are read once when ``MemoryService.__init__`` constructs the
     ``UnknownKeyStormDetector``, so they are captured by value and a hot
     reload genuinely would not take effect. Allowlisting them would advertise
     a reload that silently does nothing.
@@ -663,21 +921,6 @@ class MemoryMetadataConfig(BaseModel):
             'validation violations emit a memory_metadata.schema_warning log '
             'line and the write proceeds; True rejects the write with '
             'MemoryMetadataValidationError. Not hot-reloadable.'
-        ),
-    )
-    enforce_kind_registry: bool = Field(
-        default=False,
-        description=(
-            'RED-TIER / restart-only: whether an unknown metadata.kind is '
-            'FATAL (rejectable) rather than census-only. Carved out from '
-            "`enforce` and left OFF even after `enforce` flips, because it is "
-            'specifically this check whose safety premise leaf α measured '
-            'FALSE: PRD D3 assumed kind writers are in-repo code + prompts, '
-            'but 242 of the 329 live kind values are singletons, i.e. the '
-            'population is agent-invented free text and open in practice. '
-            'Flipping this on day one would turn every newly invented kind '
-            'into a hard memory-write failure on the live fleet. See PRD §10 '
-            'open question 1. Not hot-reloadable.'
         ),
     )
     unknown_key_storm_threshold: int = Field(
@@ -709,6 +952,11 @@ class MemoryMetadataConfig(BaseModel):
             'the detector.'
         ),
     )
+
+    @model_validator(mode='before')
+    @classmethod
+    def _drop_retired_keys(cls, data: object) -> object:
+        return drop_retired_keys(data, section='memory_metadata', retired=_RETIRED_MEMORY_METADATA_KEYS)
 
 
 # --- Task status transition authority (task 2175, rho1b) ---
@@ -1780,6 +2028,20 @@ class ReconciliationConfig(BaseModel):
             'Basis: plans/recon-stage-startup-wedge-rca-2026-09-27.md.'
         ),
     )
+    cycle_progress_stall_threshold_seconds: float = Field(
+        default=3000.0,
+        gt=0,
+        description=(
+            'How long (s) an in-flight full cycle may go without PROGRESS (a '
+            'stage transition, or a write to the executing stage CLI\'s '
+            'transcript) before the cycle-progress alarm files one '
+            'recon_cycle_stalled escalation. Not total elapsed time. Must '
+            'exceed stage_startup_grace_secs plus the 1800s stage cap-wait '
+            'bound plus the 600s stage pre-spawn allowance; that floor is enforced by '
+            'reconciliation/cycle_progress_alarm.py::minimum_stall_threshold_seconds. '
+            'Restart-required.'
+        ),
+    )
     @model_validator(mode='after')
     def _validate_cli_timeouts_within_stage(self) -> 'ReconciliationConfig':
         """Enforce timeout hierarchy: per-CLI budgets and the stage startup grace
@@ -2210,14 +2472,8 @@ class ReconciliationConfig(BaseModel):
             "back to — which is why 'orchestrator' is the "
             'sole default. DENY-ON-MISSING is the consumer contract: a caller '
             'matching no prefix is refused, and an EMPTY list denies every '
-            'caller (the live kill switch for the provenance kind). The '
-            'finished one-shot fused-memory/scripts/cgl_eta_finalize_gate.py '
-            '(which sends no agent_id; its clientInfo is '
-            "'cgl-sched-gate', advertised by "
-            'fused-memory/scripts/cgl_eta_scheduler_gate.py::McpClient) is '
-            'deliberately NOT in the default — it has '
-            'already run, and shipping a retired caller in an allowlist is how '
-            'an allowlist stops meaning anything. NOTE: the identity this bar '
+            'caller (the live kill switch for the provenance kind). '
+            'NOTE: the identity this bar '
             'reads is SELF-REPORTED, so it deters a cooperating caller rather '
             'than enforcing a boundary. Green-tier hot-reloadable via '
             'reload_config.'
@@ -2541,30 +2797,38 @@ class CuratorConfig(BaseModel):
     deferral_backoff_base_seconds: float = Field(default=60.0, gt=0)
     deferral_backoff_max_seconds: float = Field(default=1800.0, gt=0)
 
-    # Cancelled-premise blocklist: path (absolute, or relative to server cwd)
-    # of a YAML file listing premises proven wrong by revert. Matching
-    # candidates are dropped before any LLM call. None disables the guard.
+    # Cancelled-premise blocklist: path (absolute, or relative to the
+    # TaskCurator's cwd, which the server sets to taskmaster.project_root; the
+    # process cwd only when a curator is built without one) of a YAML file
+    # listing premises proven wrong by revert. Matching candidates are dropped
+    # before any LLM call. None disables the guard.
     # See fused-memory/config/cancelled_premise_blocklist.yaml for the schema.
     cancelled_premise_blocklist_path: str | None = Field(
         default=None,
         description=(
-            "Path (absolute or relative to server cwd) of a YAML file listing "
+            "Path (absolute, or relative to the TaskCurator's cwd, which the server "
+            "sets to taskmaster.project_root; the process cwd only when a curator "
+            "is built without one) of a YAML file listing "
             "premises proven wrong by revert; matching candidates are dropped "
             "before any LLM call. None disables the guard."
         ),
     )
 
     # Recon code-fix premise-verification registry: path (absolute, or relative
-    # to server cwd) of a YAML registry of self-referential recon code-fix
-    # premises. Matching candidates are dropped BEFORE any LLM call ONLY WHILE
-    # the live source/tests still refute the premise (self-correcting — unlike
+    # to the TaskCurator's cwd, which the server sets to taskmaster.project_root;
+    # the process cwd only when a curator is built without one) of a YAML
+    # registry of self-referential recon code-fix premises. Matching candidates
+    # are dropped BEFORE any LLM call ONLY WHILE the live source/tests still
+    # refute the premise (self-correcting — unlike
     # cancelled_premise_blocklist_path's unconditional forever-drop). None
     # disables the guard. See
     # fused-memory/config/recon_code_fix_premise_registry.yaml for the schema.
     recon_code_fix_premise_registry_path: str | None = Field(
         default=None,
         description=(
-            "Path (absolute or relative to server cwd) of a YAML registry of "
+            "Path (absolute, or relative to the TaskCurator's cwd, which the server "
+            "sets to taskmaster.project_root; the process cwd only when a curator "
+            "is built without one) of a YAML registry of "
             "self-referential recon code-fix premises; matching candidates are "
             "dropped BEFORE any LLM call only while the live source/tests still "
             "refute the premise. None disables the guard."
@@ -2592,8 +2856,10 @@ class CuratorConfig(BaseModel):
         ),
     )
 
-    # Operational-ask registry: path (absolute, or relative to server cwd) of a
-    # YAML registry of recurring operational live-data/live-mutation asks —
+    # Operational-ask registry: path (absolute, or relative to the TaskCurator's
+    # cwd, which the server sets to taskmaster.project_root; the process cwd
+    # only when a curator is built without one) of a YAML registry of recurring
+    # operational live-data/live-mutation asks —
     # deliverables that are already-built+unit-tested scripts whose remaining
     # work is dry-run -> human-review -> apply against live external stores,
     # modifying ZERO repo files. The TDD architect cannot author a RED->GREEN
@@ -2604,10 +2870,22 @@ class CuratorConfig(BaseModel):
     operational_ask_registry_path: str | None = Field(
         default=None,
         description=(
-            "Path (absolute or relative to server cwd) of a YAML registry of "
+            "Path (absolute, or relative to the TaskCurator's cwd, which the server "
+            "sets to taskmaster.project_root; the process cwd only when a curator "
+            "is built without one) of a YAML registry of "
             "recurring operational live-data/live-mutation asks; matching "
             "candidates are routed BEFORE any LLM call to a deterministic "
             "PURE-GATE instead of the TDD architect. None disables the gate."
+        ),
+    )
+    registry_load_retry_seconds: float = Field(
+        default=300.0,
+        ge=0,
+        description=(
+            "A guard registry (blocklist, recon-premise, operational-ask) that "
+            "failed to load is retried on the first curation at least this "
+            "many seconds later; 0 retries on every curation. A registry that "
+            "loaded is never reloaded."
         ),
     )
 
@@ -2678,10 +2956,12 @@ def _default_curator_usage_cap() -> UsageCapConfig:
     )
 
 
-#: The reasoning efforts the write-triage judge may send on the Responses API.
-#: The single home of that vocabulary: the judge's resolver reads it with
-#: ``typing.get_args`` rather than restating the words.
-JudgeReasoningEffort = Literal['none', 'low', 'medium', 'high']
+#: The reasoning efforts a caller may send on the OpenAI Responses API.
+#: The single home of that vocabulary: the write-triage judge's resolver reads
+#: it with ``typing.get_args`` rather than restating the words.
+ReasoningEffort = Literal['none', 'low', 'medium', 'high']
+#: The write-triage judge's name for :data:`ReasoningEffort`.
+JudgeReasoningEffort = ReasoningEffort
 
 
 def _require_cutoffs_in_unit_range(
@@ -2801,7 +3081,7 @@ class WriteTriageConfig(BaseModel):
         ge=0.0,
         le=1.0,
         description=(
-            'Attach-guard HOIST GAP (task 7158): in the judge band only, refuse '
+            'Attach-guard HOIST GAP (task 7158): on judged writes only, refuse '
             'to hoist a write from the matched child to its parent when the '
             "parent's cosine to the write is more than this below the child's; "
             'the write is stored standalone instead, never filed under the '
@@ -2817,7 +3097,7 @@ class WriteTriageConfig(BaseModel):
     # OPERATOR KNOBS like `enabled`/`candidate_k` above, NOT calibrated bands:
     # they ship with real defaults, and None on the inheriting leaves means
     # "follow llm.*", never "uncalibrated". Every judge_* leaf is green-tier
-    # hot-reloadable and read LIVE per middle-band write by
+    # hot-reloadable and read LIVE per judged write by
     # server/write_triage_judge.py's resolvers — nothing is captured at import
     # or construction, which is what makes the registration in
     # config/reload.py real rather than restart-only in disguise.
@@ -2825,10 +3105,13 @@ class WriteTriageConfig(BaseModel):
     judge_enabled: bool = Field(
         default=True,
         description=(
-            "Kill switch for write triage's LLM judge arm — the middle band "
-            'between t_low and t_high. While False that band answers `stored` '
-            'without an LLM call, exactly as leaf beta\'s deliberate stub did, '
-            'and the deterministic bands keep running. Defaults TRUE, unlike '
+            "Kill switch for write triage's LLM judge arm, which judges every "
+            'write from t_low up except a near-verbatim restatement (task 7155). '
+            'While False those writes answer `stored` without an LLM call, '
+            'exactly as leaf beta\'s deliberate stub did, so the high band no '
+            'longer files `restated` without the judge; the near-verbatim '
+            '`restated` path and the below-t_low `stored` band keep running. '
+            'Defaults TRUE, unlike '
             'the `enabled` sibling above, and the asymmetry is deliberate: the '
             'judge is structurally INERT while write_triage.enabled is false '
             '(no triage code executes at all), so it costs nothing on the '
@@ -2837,7 +3120,7 @@ class WriteTriageConfig(BaseModel):
             'get stub behaviour, and read the resulting all-`stored` ack stream '
             'as evidence that the corpus is novel. Its real purpose is stopping '
             'an in-flight JUDGE incident (spend, latency, a bad model) while '
-            'leaving the deterministic bands running, which is a strictly finer '
+            'leaving the deterministic paths running, which is a strictly finer '
             'lever than `enabled` and green-tier for the same reason.'
         ),
     )
@@ -2871,11 +3154,23 @@ class WriteTriageConfig(BaseModel):
             "The judge's OWN endpoint. None INHERITS "
             'llm.providers.<resolved judge provider>.api_url. When set it is '
             "the judge's SDK base_url for whichever provider arm the judge "
-            'resolves, and nothing else reads it: the main LLM arm and '
-            'add_memory auto-classification keep llm.providers.*.api_url. The '
-            'api_key still comes from the provider section. Blank means '
+            'resolves, and nothing else reads it: the main LLM arm keeps '
+            'llm.providers.*.api_url, and add_memory auto-classification uses '
+            'routing.openai_api_url, which inherits it. Its key is '
+            "judge_api_key's, which inherits on its own. Blank means "
             'inherit. Green-tier hot-reloadable, read live per judge call. See '
             "plans/write-triage-flip-readiness-prd.md C1' (task σ)."
+        ),
+    )
+    judge_api_key: str | None = Field(
+        default=None,
+        description=(
+            "The judge's OWN API key. None or blank INHERITS "
+            'llm.providers.<resolved judge provider>.api_key, and through it '
+            "the SDK's environment fallback. When set it is the judge's SDK "
+            'client api_key and nothing else reads it: the main LLM arm and '
+            'routing keep their own keys. Green-tier hot-reloadable, read live '
+            'per judge call.'
         ),
     )
     judge_timeout_seconds: float = Field(
@@ -3034,18 +3329,16 @@ class WriteTriageConfig(BaseModel):
         ),
     )
 
-    @field_validator('judge_api_url')
+    @field_validator('judge_api_url', 'judge_api_key')
     @classmethod
-    def _blank_judge_api_url_inherits(cls, value: str | None) -> str | None:
-        """A blank endpoint is stored as None, the leaf's one spelling of inherit.
+    def _blank_judge_endpoint_leaf_inherits(cls, value: str | None) -> str | None:
+        """A blank endpoint leaf is stored as None, its one spelling of inherit.
 
         The judge's resolver applies the same rule at use; normalising here
         too means a reload of a blank value reports null rather than an
         applied '' that the judge then silently ignores.
         """
-        if value is None or not value.strip():
-            return None
-        return value
+        return blank_means_inherit(value)
 
     @field_validator('t_high_by_category')
     @classmethod
@@ -3164,10 +3457,10 @@ class Mem0UpdateConfig(BaseModel):
         ),
     )
     metadata_patch_allowed_agent_prefixes: list[str] = Field(
-        default_factory=lambda: ['recon-stage-', 'curator-'],
+        default_factory=lambda: ['recon-stage-', 'curator-', 'link-heal-'],
         description=(
-            'agent_id prefixes authorized to PATCH METADATA in place. Ships '
-            'identical to the content-amend list but is independently '
+            'agent_id prefixes authorized to PATCH METADATA in place. Ships as '
+            'the content-amend list plus link-heal-, and is independently '
             'configurable, and that is the point: widening THIS list alone '
             'remains the supported way to admit a new interactive tagging flow '
             'without granting content-amend authority. A mistagged patch is '
@@ -3176,7 +3469,15 @@ class Mem0UpdateConfig(BaseModel):
             'this one: gate 3200 ratified retain-and-tag, whose folded entries '
             'are retained as topic-stamped peers via a metadata-only patch — '
             'content_amend alone would be the destructive half without the '
-            'preserving half. Green-tier hot-reloadable via reload_config.'
+            'preserving half. link-heal- admits the link-heal executor\'s '
+            'metadata-only heals (fused-memory/scripts/link_heal.py, agent_id '
+            'link-heal-<run8>; plans/write-triage-link-healing-prd.md H1, task '
+            '6181) and the window backfill of the triage-contest marker '
+            '(fused-memory/scripts/mark_window_triage_contests.py, task 6840, '
+            'same agent_id shape); task 6431 made it a schema default on this arm only, '
+            'mirroring curator-\'s 2026-08-12 ruling, so no config.yaml '
+            'override is needed on any deployment. Green-tier hot-reloadable '
+            'via reload_config.'
         ),
     )
     agent_prefix_sanctioned_use: dict[str, str] = Field(
@@ -3194,8 +3495,11 @@ class Mem0UpdateConfig(BaseModel):
             ),
             'link-heal-': (
                 'the link-heal executor (fused-memory/scripts/link_heal.py), which '
-                'writes metadata-only heals as agent_id link-heal-<run>; no '
-                'session adopts it by hand'
+                'writes metadata-only heals as agent_id link-heal-<run>, and the '
+                'window backfill of the triage-contest marker '
+                '(fused-memory/scripts/mark_window_triage_contests.py), which writes '
+                'that marker under the same agent_id shape; no session adopts it '
+                'by hand'
             ),
         },
         description=(
@@ -3492,26 +3796,15 @@ class ConsolidationAutoConfig(BaseModel):
             "supervised dry-run posture. Green-tier hot-reloadable."
         ),
     )
-    max_gate_filings_per_cycle: int = Field(
-        default=3,
-        ge=0,
-        description=(
-            'Most human gates filed in one cycle for refused clusters. Without '
-            'it a systematically-refusing predicate would file a gate per '
-            'cluster per cycle and bury the human sitting it is meant to '
-            'serve. 0 is a legal off switch (refusals are still recorded, no '
-            'gate is filed). Green-tier hot-reloadable.'
-        ),
-    )
     backlog_multiplier: int = Field(
         default=5,
         ge=1,
         description=(
-            'Proposals above (max_auto_per_cycle + max_gate_filings_per_cycle) '
-            'x this trip the backlog regime: the cycle executes and files '
-            'nothing and emits ONE aggregate escalation, so a flooding proposer '
-            'costs one human-visible record per cycle rather than a gate per '
-            'cluster. Applied by '
+            'Proposals above max_adjudications_per_cycle x this trip the '
+            'backlog regime: the cycle adjudicates and executes nothing and '
+            'emits ONE aggregate escalation, so a flooding proposer costs one '
+            'human-visible record per cycle rather than one per cluster. '
+            'Applied by '
             'reconciliation/consolidation_flood_control.py::rank_and_cap. '
             'Green-tier hot-reloadable.'
         ),
@@ -3588,6 +3881,94 @@ class ConsolidationAutoConfig(BaseModel):
             'hot-reloadable.'
         ),
     )
+    max_adjudications_per_cycle: int = Field(
+        default=6,
+        ge=0,
+        description=(
+            'The ranked slice and the cap on adjudicator calls per cycle, read '
+            "by task γ's executor. 0 makes no call. Green-tier hot-reloadable. "
+            'plans/consolidation-adjudicator-prd.md K4, K7.'
+        ),
+    )
+    adjudicator_model: str = Field(
+        default='gpt-6.1-sol',
+        min_length=1,
+        description=(
+            'OpenAI model the consolidation adjudicator calls; part of its '
+            'identity, so a change recalibrates. Read by '
+            'reconciliation/consolidation_adjudicator.py. Green-tier '
+            'hot-reloadable. plans/consolidation-adjudicator-prd.md K3, K7.'
+        ),
+    )
+    adjudicator_reasoning_effort: ReasoningEffort | None = Field(
+        default='low',
+        description=(
+            "The adjudicator model's reasoning effort, or null for a "
+            'non-reasoning model; part of its identity. Read by '
+            'reconciliation/consolidation_adjudicator.py. Green-tier '
+            'hot-reloadable. plans/consolidation-adjudicator-prd.md K3, K7.'
+        ),
+    )
+    adjudicator_timeout_seconds: float = Field(
+        default=60,
+        gt=0,
+        description=(
+            'Per-call timeout of the adjudicator; deliberately outside its '
+            'identity. Read by reconciliation/consolidation_adjudicator.py. '
+            'Green-tier hot-reloadable. plans/consolidation-adjudicator-prd.md '
+            'K3, K7, §12 Q3.'
+        ),
+    )
+    adjudicator_field_chars: int = Field(
+        default=4000,
+        gt=0,
+        description=(
+            "Characters of each member's text the adjudicator is shown; part "
+            'of its identity. Read by reconciliation/consolidation_adjudicator.py. '
+            'Green-tier hot-reloadable. plans/consolidation-adjudicator-prd.md K3, K7.'
+        ),
+    )
+    adjudicator_member_max: int = Field(
+        default=8,
+        ge=1,
+        description=(
+            'Most members a proposal may carry to the adjudicator, the largest '
+            'cluster the eval set measures; at least member_min (enforced '
+            'below) and part of the identity. Read by the adjudicator, '
+            'reconciliation/consolidation_adjudicator_calibration.py and task '
+            "γ's executor. Green-tier hot-reloadable. "
+            'plans/consolidation-adjudicator-prd.md K1, K7.'
+        ),
+    )
+    outcome_retention_days: int = Field(
+        default=90,
+        gt=0,
+        description=(
+            "Days a non-executed proposal outcome is kept, read by task γ's "
+            'executor. Green-tier hot-reloadable. '
+            'plans/consolidation-adjudicator-prd.md K6, K7.'
+        ),
+    )
+    memo_days: int = Field(
+        default=30,
+        gt=0,
+        description=(
+            'Days an original decision is reused for the same members, read by '
+            "task γ's executor. Green-tier hot-reloadable. "
+            'plans/consolidation-adjudicator-prd.md K4, K7.'
+        ),
+    )
+
+    @model_validator(mode='after')
+    def _adjudicator_member_max_admits_member_min(self):
+        """Reject an adjudicator size bound no proposal could ever satisfy."""
+        if self.member_min > self.adjudicator_member_max:
+            raise ValueError(
+                f'consolidation_auto.member_min ({self.member_min}) must be <= '
+                f'adjudicator_member_max ({self.adjudicator_member_max}); an '
+                'inverted range refuses every proposal before the adjudicator.',
+            )
+        return self
 
     @model_validator(mode='after')
     def _member_range_is_coherent(self):
@@ -3609,7 +3990,7 @@ class ConsolidationAutoConfig(BaseModel):
 
 class LinkHealConfig(BaseModel):
     """Caps, storm escapes, adjudicator knobs and the scheduled sweep for link
-    healing (tasks 6181, 6184, 7159).
+    healing (tasks 6181, 6184, 7159, 6188).
 
     Contract: ``plans/write-triage-link-healing-prd.md`` H1, "Caps and storm
     escapes", and H2, the link adjudicator. The consumers are
@@ -3726,6 +4107,18 @@ class LinkHealConfig(BaseModel):
             'Read by maintenance/link_heal_sweep.py at each run start. Task 7159.'
         ),
     )
+    max_adjudications_per_run: int = Field(
+        default=200,
+        ge=1,
+        description=(
+            'The most pairs one scheduled sweep run asks the link adjudicator '
+            'about. Verdicts already ledgered at the current texts are reused '
+            'and do not count. The rest are recorded unexamined, the run is '
+            'partial and holds the sweep window, so a later sweep asks them. '
+            'Read by maintenance/link_heal_sweep.py at each run start. PRD ε, '
+            'task 6188.'
+        ),
+    )
     calibration_kappa_margin: float = Field(
         default=0.10,
         ge=0,
@@ -3777,6 +4170,7 @@ class FusedMemoryConfig(BaseSettings):
     graphiti: GraphitiBackendConfig = Field(default_factory=GraphitiBackendConfig)
     mem0: Mem0BackendConfig = Field(default_factory=Mem0BackendConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
+    plan_route: PlanRouteConfig = Field(default_factory=PlanRouteConfig)
     queue: QueueConfig = Field(default_factory=QueueConfig)
     # Bare submodel for the same per-leaf-reload reason as write_triage below —
     # here it buys the INVERSE disposition: reload.py descends into it and
@@ -3789,6 +4183,7 @@ class FusedMemoryConfig(BaseSettings):
     )
     taskmaster: TaskmasterConfig | None = Field(default=None)
     task_metadata: TaskMetadataConfig = Field(default_factory=TaskMetadataConfig)
+    followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
     memory_metadata: MemoryMetadataConfig = Field(default_factory=MemoryMetadataConfig)
     task_status: TaskStatusConfig = Field(default_factory=TaskStatusConfig)
     reconciliation: ReconciliationConfig = Field(default_factory=ReconciliationConfig)
@@ -3837,6 +4232,14 @@ class FusedMemoryConfig(BaseSettings):
     # Curator's usage-gate pool; independent from ``reconciliation.usage_cap``
     # because each UsageGate instance tracks cap state per-process / per-loop.
     usage_cap: UsageCapConfig | None = Field(default_factory=_default_curator_usage_cap)
+    config_overlay: ConfigOverlayProvenance | None = Field(
+        default=None,
+        description=(
+            'Provenance of the config overlay merged over the base file, or None '
+            'when no overlay is active. Set by the loader only: a config file or '
+            'environment variable setting it is refused. See fused_memory/config/overlay.py.'
+        ),
+    )
 
     @model_validator(mode='after')
     def _validate_socket_timeout_outlasts_backend_budgets(self) -> 'FusedMemoryConfig':
@@ -3854,6 +4257,15 @@ class FusedMemoryConfig(BaseSettings):
                 f'({self.queue.backend_write_timeout_seconds}): otherwise a slow Cypher '
                 'call fails on a socket error instead of its named budget.'
             )
+        return self
+
+    @model_validator(mode='after')
+    def _validate_embedder_attempts_fit_write_budget(self) -> 'FusedMemoryConfig':
+        self.embedder.request_attempts.check_fits_within(
+            self.queue.backend_write_timeout_seconds,
+            owner='embedder.request_attempts',
+            budget_name='queue.backend_write_timeout_seconds',
+        )
         return self
 
     model_config = SettingsConfigDict(
@@ -3874,4 +4286,11 @@ class FusedMemoryConfig(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         config_path = Path(os.environ.get('CONFIG_PATH', DEFAULT_CONFIG_PATH))
         yaml_settings = YamlSettingsSource(settings_cls, config_path)
-        return (init_settings, env_settings, yaml_settings, dotenv_settings)
+        return (
+            init_settings,
+            _ProvenanceRefusingSource(
+                env_settings, f'the environment ({PROVENANCE_FIELD.upper()}*)',
+            ),
+            yaml_settings,
+            _ProvenanceRefusingSource(dotenv_settings, 'the dotenv file'),
+        )

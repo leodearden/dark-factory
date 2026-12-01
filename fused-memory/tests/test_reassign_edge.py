@@ -664,11 +664,9 @@ class TestMemoryServiceReassignEdge:
     journaling + a memory_updated event, mirroring update_edge/merge_entities."""
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, mock_config, build_memory_service):
         """MemoryService with a mocked graphiti backend."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.graphiti.reassign_edge = AsyncMock(return_value={
             'uuid': 'edge-uuid',
             'which_end': 'source',
@@ -678,7 +676,6 @@ class TestMemoryServiceReassignEdge:
             'moved': True,
             'refreshed_nodes': ['old-uuid', 'new-uuid'],
         })
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc
@@ -705,9 +702,7 @@ class TestMemoryServiceReassignEdge:
     @pytest.mark.asyncio
     async def test_logs_via_write_journal_when_present(self, service):
         """Logs write op via write journal with operation='reassign_edge'."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.reassign_edge(
             edge_uuid='edge-uuid',
             new_endpoint_uuid='new-uuid',
@@ -723,9 +718,7 @@ class TestMemoryServiceReassignEdge:
     @pytest.mark.asyncio
     async def test_journal_params_contain_move_args(self, service):
         """Journal params dict carries edge_uuid, new_endpoint_uuid, which_end."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.reassign_edge(
             edge_uuid='edge-uuid',
             new_endpoint_uuid='new-uuid',
@@ -783,9 +776,8 @@ class TestMemoryServiceReassignEdge:
     @pytest.mark.asyncio
     async def test_journal_failure_does_not_mask_success(self, service):
         """Journal failure does not prevent returning a successful result."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock(side_effect=RuntimeError('journal down'))
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
+        mock_journal.log_write_op.side_effect = RuntimeError('journal down')
         result = await service.reassign_edge(
             edge_uuid='edge-uuid',
             new_endpoint_uuid='new-uuid',
@@ -801,9 +793,7 @@ class TestMemoryServiceReassignEdge:
         service.graphiti.reassign_edge = AsyncMock(
             side_effect=ValueError('edge not found')
         )
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         with pytest.raises(ValueError, match='edge not found'):
             await service.reassign_edge(
                 edge_uuid='edge-uuid',
@@ -813,18 +803,6 @@ class TestMemoryServiceReassignEdge:
             )
         mock_journal.log_write_op.assert_awaited_once()
         assert mock_journal.log_write_op.call_args[1].get('success') is False
-
-    @pytest.mark.asyncio
-    async def test_works_without_journal(self, service):
-        """Works correctly when no write journal is set."""
-        service._write_journal = None
-        result = await service.reassign_edge(
-            edge_uuid='edge-uuid',
-            new_endpoint_uuid='new-uuid',
-            which_end='source',
-            project_id='dark_factory',
-        )
-        assert result['status'] == 'reassigned'
 
 
 # ---------------------------------------------------------------------------

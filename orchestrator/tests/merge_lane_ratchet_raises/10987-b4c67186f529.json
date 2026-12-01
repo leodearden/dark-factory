@@ -1,0 +1,18 @@
+{
+  "task_id": "10987",
+  "reason": "bind the autouse scrub_secret_env fixture by import, which CONTRIBUTING.md \u00a72 names as the way an autouse fixture is scoped to this directory (task 10987)",
+  "measures": [
+    {
+      "measure": "reexport_names",
+      "key": "orchestrator/tests/conftest.py",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:reexport_names",
+      "key": "<cluster>",
+      "baseline": 2,
+      "current": 3
+    }
+  ]
+}

@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import aiosqlite
+import httpx
+import openai
 import pytest
 import pytest_asyncio
 from _fm_held_writes import HeldWrites
@@ -28,7 +30,7 @@ from _queued_write_fixtures import (
 from shared.async_sqlite_base import CheckpointResult
 
 import fused_memory.services.durable_queue as dq_module
-from fused_memory.services.durable_queue import DurableWriteQueue
+from fused_memory.services.durable_queue import DurableWriteQueue, release_attempt_budget
 from fused_memory.services.queued_writes import (
     QueueCallback,
     QueueDecodeError,
@@ -63,6 +65,7 @@ async def queue(tmp_path, mock_execute):
         write_timeout_seconds=2.0,
     )
     await q.initialize()
+    await q.start()
     yield q
     await q.close()
 
@@ -141,6 +144,7 @@ class TestRetry:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
 
@@ -187,6 +191,7 @@ class TestTimeout:
             write_timeout_seconds=0.1,  # very short timeout
         )
         await q.initialize()
+        await q.start()
 
         await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
 
@@ -206,6 +211,159 @@ class TestTimeout:
         assert stats['counts'].get('completed', 0) == 1
         await q.close()
 
+    @pytest.mark.timing(
+        reason='the attempt budget is the behaviour under test: a post-landing tail '
+        'outliving it must not replay the landed write',
+    )
+    @pytest.mark.asyncio
+    async def test_landed_write_outlives_attempt_budget(self, tmp_path):
+        budget = 0.1
+        call_count = 0
+        outcomes: list = []
+
+        async def landing_then_slow_tail(value):
+            nonlocal call_count
+            call_count += 1
+            release_attempt_budget()
+            await asyncio.sleep(3 * budget)
+            return {'ok': True}
+
+        async def on_terminal(write_op_id, status, error):
+            outcomes.append((write_op_id, status, error))
+
+        q = DurableWriteQueue(
+            data_dir=tmp_path / 'queue',
+            execute_write=landing_then_slow_tail,
+            workers_per_group=1,
+            semaphore_limit=5,
+            max_attempts=3,
+            transient_max_attempts=3,
+            retry_base_seconds=0.01,
+            write_timeout_seconds=budget,
+            on_terminal=on_terminal,
+        )
+        await q.initialize()
+        await q.start()
+        try:
+            await q.enqueue(queued(
+                'add_episode',
+                {'content': 'test', 'group_id': 'proj1', 'name': 'ep', '_write_op_id': 'W1'},
+                group_id='proj1',
+            ))
+            await poll_until(lambda: outcomes, timeout=20.0)
+            stats = await q.get_stats()
+        finally:
+            await q.close()
+
+        assert outcomes == [('W1', 'completed', None)]
+        assert call_count == 1
+        assert stats['counts'] == {'completed': 1}
+
+    @pytest.mark.asyncio
+    async def test_release_attempt_budget_outside_an_attempt_is_a_no_op(self):
+        assert release_attempt_budget() is None
+
+    @pytest.mark.timing(
+        reason='the attempt budget is the behaviour under test: releasing it once it '
+        'expired must leave the timeout to surface',
+    )
+    @pytest.mark.asyncio
+    async def test_release_after_the_budget_expired_is_a_no_op(self, tmp_path):
+        budget = 0.1
+
+        async def releases_once_cancelled_by_the_budget(value):
+            try:
+                await asyncio.sleep(3 * budget)
+            except asyncio.CancelledError:
+                release_attempt_budget()
+                raise
+            return {'ok': True}
+
+        outcomes = await _sole_terminal_outcome(
+            tmp_path, releases_once_cancelled_by_the_budget, write_timeout_seconds=budget,
+        )
+
+        assert outcomes == [('W1', 'dead', 'TimeoutError: ')]
+
+    @pytest.mark.timing(
+        reason='the attempt budget is the behaviour under test: a task the attempt '
+        'spawned must not disarm it',
+    )
+    @pytest.mark.asyncio
+    async def test_a_task_the_attempt_spawned_cannot_disarm_its_budget(self, tmp_path):
+        budget = 0.1
+
+        async def release_from_this_task():
+            release_attempt_budget()
+
+        async def spawned_task_releases_then_write_never_lands(value):
+            await asyncio.create_task(release_from_this_task())
+            await asyncio.sleep(3 * budget)
+            return {'ok': True}
+
+        outcomes = await _sole_terminal_outcome(
+            tmp_path, spawned_task_releases_then_write_never_lands, write_timeout_seconds=budget,
+        )
+
+        assert outcomes == [('W1', 'dead', 'TimeoutError: ')]
+
+    @pytest.mark.asyncio
+    async def test_a_task_outliving_its_attempt_cannot_touch_the_ended_budget(
+        self, tmp_path
+    ):
+        attempt_ended = asyncio.Event()
+        spawned: list[asyncio.Task] = []
+
+        async def release_once_the_attempt_ended():
+            await attempt_ended.wait()
+            release_attempt_budget()
+
+        async def landing_leaves_a_task_behind(value):
+            spawned.append(asyncio.create_task(release_once_the_attempt_ended()))
+            release_attempt_budget()
+            return {'ok': True}
+
+        outcomes = await _sole_terminal_outcome(
+            tmp_path, landing_leaves_a_task_behind, write_timeout_seconds=120.0,
+        )
+        attempt_ended.set()
+
+        assert await spawned[0] is None
+        assert outcomes == [('W1', 'completed', None)]
+
+
+async def _sole_terminal_outcome(
+    tmp_path: Path, execute_write, write_timeout_seconds: float,
+) -> list[tuple[str, str, str | None]]:
+    """Run one item through a single-attempt queue; its terminal outcomes."""
+    outcomes: list[tuple[str, str, str | None]] = []
+
+    async def on_terminal(write_op_id, status, error):
+        outcomes.append((write_op_id, status, error))
+
+    q = DurableWriteQueue(
+        data_dir=tmp_path / 'queue',
+        execute_write=execute_write,
+        workers_per_group=1,
+        semaphore_limit=5,
+        max_attempts=1,
+        transient_max_attempts=1,
+        write_timeout_seconds=write_timeout_seconds,
+        on_terminal=on_terminal,
+    )
+    await q.initialize()
+    await q.start()
+    try:
+        await q.enqueue(queued(
+            'add_episode',
+            {'content': 'test', 'group_id': 'proj1', 'name': 'ep', '_write_op_id': 'W1'},
+            group_id='proj1',
+        ))
+        await poll_until(lambda: outcomes)
+    finally:
+        await q.close()
+    return outcomes
+
 
 class TestDeadLetter:
     @pytest.mark.asyncio
@@ -221,6 +379,7 @@ class TestDeadLetter:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
         # Poll until the item reaches 'dead' status instead of using a fixed
@@ -251,6 +410,7 @@ class TestDeadLetter:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         # Enqueue 4 items that will all be dead-lettered.
         for i in range(4):
@@ -302,6 +462,7 @@ class TestReplayDead:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
         await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -358,6 +519,7 @@ class TestConcurrency:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         # Enqueue 10 items
         for i in range(10):
@@ -380,7 +542,7 @@ class TestConcurrency:
 
 class TestRecovery:
     @pytest.mark.asyncio
-    async def test_in_flight_recovered_on_init(self, tmp_path):
+    async def test_in_flight_recovered_on_start(self, tmp_path):
         execute = AsyncMock(return_value={'ok': True})
         q = DurableWriteQueue(
             data_dir=tmp_path / 'queue',
@@ -392,6 +554,7 @@ class TestRecovery:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         # Manually insert an in_flight item (simulating crash)
         await q._require_access().connection.execute(
@@ -405,7 +568,7 @@ class TestRecovery:
         await q._require_access().connection.commit()
         await q.close()
 
-        # Re-open — should recover
+        # Re-open and start — should recover
         q2 = DurableWriteQueue(
             data_dir=tmp_path / 'queue',
             execute_write=execute,
@@ -416,6 +579,7 @@ class TestRecovery:
             write_timeout_seconds=2.0,
         )
         await q2.initialize()
+        await q2.start()
 
         async def _completed():
             s = await q2.get_stats()
@@ -456,6 +620,7 @@ class TestMultipleGroups:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         for group in ['alpha', 'beta', 'gamma']:
             for i in range(3):
@@ -545,6 +710,7 @@ class TestEnqueueBatchRollback:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             for i in range(30):
                 await q.enqueue(queued('add_episode', {'content': f'item {i}', 'group_id': 'workers', 'name': f'w{i}'}, group_id='workers'))
@@ -638,6 +804,7 @@ class TestShutdown:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
         await asyncio.sleep(0.2)
@@ -1065,6 +1232,7 @@ class TestDeleteDead:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         try:
             # (2) Patch batch size to 3 so 7 rows => chunks [0:3], [3:6], [6:7].
@@ -1220,6 +1388,7 @@ class TestStats:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         # 2 will succeed, 1 will dead-letter
         await q.enqueue(queued('add_episode', {'content': 'good1', 'group_id': 'proj1', 'name': 'ep1'}, group_id='proj1'))
@@ -1273,6 +1442,7 @@ class TestGetStatsScopedByGroup:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         try:
             # 2 items for proj_a, 3 items for proj_b → all dead-lettered
@@ -1314,6 +1484,7 @@ class TestGetStatsScopedByGroup:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         try:
             # 2 items for proj_a, 3 items for proj_b → all dead-lettered
@@ -1347,6 +1518,7 @@ class TestGetStatsScopedByGroup:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
 
         try:
             now = time.time()
@@ -1437,6 +1609,7 @@ class TestTransientErrorRetryPolicy:
             transient_error_names={'FlakyTransportError'},
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -1464,6 +1637,7 @@ class TestTransientErrorRetryPolicy:
             transient_error_names={'FlakyTransportError'},
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -1503,6 +1677,7 @@ class TestTransientErrorRetryPolicy:
             transient_error_names={'FlakyTransportError'},
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
 
@@ -1579,6 +1754,7 @@ class TestNotFoundFamilyIsNotTransient:
         execute = AsyncMock(side_effect=exc_cls('uuid abc-123 not found'))
         q = make_retry_budget_queue(tmp_path, execute)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
             # 12 attempts at a 0.05s delay ceiling costs well under a second,
@@ -1606,6 +1782,7 @@ class TestNotFoundFamilyIsNotTransient:
         execute = AsyncMock(side_effect=ConnectionResetError('connection reset by peer'))
         q = make_retry_budget_queue(tmp_path, execute)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -1617,6 +1794,36 @@ class TestNotFoundFamilyIsNotTransient:
                 f'got {dead[0]["attempts"]}.'
             )
             assert 'ConnectionResetError' in dead[0]['error']
+        finally:
+            await q.close()
+
+
+class TestEmbedderStallIsTransient:
+    """Task 10241: an embedder stall reaches the queue as the SDK's APITimeoutError.
+
+    It used to arrive as await_within's TimeoutError, which is transient; the
+    SDK error's MRO (APIConnectionError, APIError, OpenAIError) matches no
+    other default name, so only its own entry keeps the stall's budget.
+    """
+
+    @pytest.mark.asyncio
+    async def test_an_exhausted_embedding_schedule_gets_the_extended_budget(self, tmp_path):
+        request = httpx.Request('POST', 'http://127.0.0.1/v1/embeddings')
+        execute = AsyncMock(side_effect=openai.APITimeoutError(request=request))
+        q = make_retry_budget_queue(tmp_path, execute)
+        await q.initialize()
+        await q.start()
+        try:
+            await q.enqueue(queued('add_episode', {'content': 'test', 'group_id': 'proj1', 'name': 'ep'}, group_id='proj1'))
+            await poll_until_dead(q, group_id='proj1', expected_dead=1)
+
+            dead = await q.get_dead_items()
+            assert len(dead) == 1
+            assert dead[0]['attempts'] == 12, (
+                'APITimeoutError must keep the extended transient budget (12); '
+                f'got {dead[0]["attempts"]}.'
+            )
+            assert 'APITimeoutError' in dead[0]['error']
         finally:
             await q.close()
 
@@ -1655,6 +1862,7 @@ class TestTerminalHook:
             on_terminal=hook,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'x', '_write_op_id': 'W1'}, group_id='proj1'))
             await poll_until(lambda: len(calls) >= 1, timeout=20.0, interval=0.05)
@@ -1678,6 +1886,7 @@ class TestTerminalHook:
             on_terminal=hook,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'x', '_write_op_id': 'W2'}, group_id='proj1'))
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -1719,6 +1928,7 @@ class TestTerminalHook:
         )
         q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, exploding_callback)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'x', '_write_op_id': 'W8'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -1771,6 +1981,7 @@ class TestTerminalHook:
         )
         q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, exploding_callback)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'x', '_write_op_id': 'W9'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -1819,6 +2030,7 @@ class TestTerminalHook:
         )
         q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, exploding_callback)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'x', '_write_op_id': 'W10'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -1873,6 +2085,7 @@ class TestTerminalHook:
         )
         q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, exploding_callback)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'landed', '_write_op_id': 'W11'}, group_id='landed-grp'), callback=QueueCallback.DUAL_WRITE_EPISODE)
             await q.enqueue(queued('add_episode', {'content': 'never', '_write_op_id': 'W12'}, group_id='never-grp'), callback=QueueCallback.DUAL_WRITE_EPISODE)
@@ -1933,6 +2146,7 @@ class TestTerminalHook:
         )
         q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, callback)
         await q.initialize()
+        await q.start()
         try:
             await self._fail_flag_writes_while_in_flight(tmp_path / 'queue')
             with caplog.at_level(logging.WARNING, logger=dq_module.__name__):
@@ -1989,6 +2203,7 @@ class TestTerminalHook:
         )
         q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, exploding_callback)
         await q.initialize()
+        await q.start()
         try:
             await self._fail_flag_writes_while_in_flight(tmp_path / 'queue')
             await q.enqueue(queued('add_episode', {'content': 'x', '_write_op_id': 'W14'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
@@ -2030,6 +2245,7 @@ class TestTerminalHook:
             on_terminal=hook,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'x', '_write_op_id': 'W3'}, group_id='proj1'))
             await poll_until(lambda: len(calls) >= 1, timeout=20.0, interval=0.05)
@@ -2053,6 +2269,7 @@ class TestTerminalHook:
             on_terminal=hook,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'no join key here'}, group_id='proj1'))
 
@@ -2085,6 +2302,7 @@ class TestTerminalHook:
             on_terminal=exploding_hook,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'a', '_write_op_id': 'W4'}, group_id='proj1'))
             await q.enqueue(queued('add_episode', {'content': 'b', '_write_op_id': 'W5'}, group_id='proj1'))
@@ -2126,6 +2344,7 @@ class TestTerminalHook:
         )
         q_ref['q'] = q
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'x', '_write_op_id': 'W6'}, group_id='proj1'))
             await poll_until(lambda: len(observed) >= 1, timeout=20.0, interval=0.05)
@@ -2146,6 +2365,7 @@ class TestTerminalHook:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             assert q._on_terminal is None
             await q.enqueue(queued('add_episode', {'content': 'x', '_write_op_id': 'W7'}, group_id='proj1'))
@@ -2218,6 +2438,7 @@ class TestExecutedColumnSchema:
             semaphore_limit=5,
         )
         await q.initialize()
+        await q.start()
         try:
             cols = await self._column_names(tmp_path / 'queue')
             assert 'executed' in cols
@@ -2261,6 +2482,7 @@ class TestExecutedColumnSchema:
             semaphore_limit=5,
         )
         await q.initialize()
+        await q.start()
         try:
             cols = await self._column_names(data_dir)
             assert 'executed' in cols, 'a legacy DB must be migrated, not left behind'
@@ -2321,6 +2543,7 @@ class TestExecutedColumnSchema:
             semaphore_limit=5,
         )
         await q.initialize()
+        await q.start()
         try:
             dead = await q.get_dead_items()
             assert len(dead) == 1
@@ -2353,6 +2576,7 @@ class TestExecutedColumnSchema:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue_batch([
                 (episode_write(
@@ -2417,6 +2641,7 @@ class TestDeadLetterHook:
             execute_write=AsyncMock(side_effect=RuntimeError('boom')),
         )
         await q.initialize()
+        await q.start()
         try:
             value = queued('add_episode', {'content': 'never lands', '_write_op_id': 'W1'}, group_id='proj1')
             await q.enqueue(value)
@@ -2462,6 +2687,7 @@ class TestDeadLetterHook:
             retry_max_delay_seconds=30.0,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'fails once', '_write_op_id': 'W2'}, group_id='proj1'))
 
@@ -2485,6 +2711,7 @@ class TestDeadLetterHook:
             max_attempts=3,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'lands fine', '_write_op_id': 'W3'}, group_id='proj1'))
 
@@ -2522,6 +2749,7 @@ class TestDeadLetterHook:
             on_terminal=terminal_hook,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('mem0_classify_and_add', {'fact_text': 'no join key here', 'project_id': 'proj1'}, group_id='mem0_proj1'))
             await poll_until_dead(q, group_id='mem0_proj1', expected_dead=1)
@@ -2560,6 +2788,7 @@ class TestDeadLetterHook:
         )
         q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, exploding_callback)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'the write landed', '_write_op_id': 'W4'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -2595,6 +2824,7 @@ class TestDeadLetterHook:
         )
         db_path = tmp_path / 'queue' / 'write_queue.db'
         await q.initialize()
+        await q.start()
         try:
             with caplog.at_level(logging.WARNING, logger=dq_module.__name__):
                 first = await q.enqueue(queued('add_episode', {'content': 'a', '_write_op_id': 'W5'}, group_id='proj1'))
@@ -2655,6 +2885,7 @@ class TestDeadByOperation:
         """Each dead row is counted under its own operation name."""
         q = self._failing_queue(tmp_path)
         await q.initialize()
+        await q.start()
         try:
             for i in range(2):
                 await q.enqueue(queued('add_episode', {'content': f'ep{i}', 'group_id': 'proj_a', 'name': f'ep{i}'}, group_id='proj_a'))
@@ -2696,6 +2927,7 @@ class TestDeadByOperation:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'good', 'group_id': 'proj_a', 'name': 'good'}, group_id='proj_a'))
             await q.enqueue(queued('add_memory_graphiti', {'content': 'bad', 'group_id': 'proj_a'}, group_id='proj_a'))
@@ -2728,6 +2960,7 @@ class TestDeadByOperation:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             stats = await q.get_stats()
             assert 'dead_by_operation' in stats, (
@@ -2744,6 +2977,7 @@ class TestDeadByOperation:
         per-project probe would report another project's deaths."""
         q = self._failing_queue(tmp_path)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'a0', 'group_id': 'proj_a', 'name': 'a0'}, group_id='proj_a'))
             for i in range(2):
@@ -2783,6 +3017,7 @@ class TestDeadByOperation:
         """
         q = self._failing_queue(tmp_path)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(queued('add_episode', {'content': 'a0', 'group_id': 'proj_a', 'name': 'a0'}, group_id='proj_a'))
             await q.enqueue(queued('mem0_classify_and_add', {'fact_text': 'a derived fact', 'project_id': 'proj_a'}, group_id='mem0_proj_a'))
@@ -2938,6 +3173,7 @@ class TestTypedRowBoundary:
         q = self._queue(tmp_path, execute)
         q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, callback)
         await q.initialize()
+        await q.start()
         try:
             value = episode_write(
                 envelope=envelope(project_id='proj1', group_id='proj1', write_op_id='W1'),
@@ -2971,6 +3207,7 @@ class TestTypedRowBoundary:
 
         q = self._queue(tmp_path, AsyncMock(return_value=None), on_terminal=on_terminal)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(episode_write(
                 envelope=envelope(project_id='proj1', group_id='proj1', write_op_id='W7'),
@@ -3012,6 +3249,7 @@ class TestTypedRowBoundary:
         execute = AsyncMock(return_value=None)
         writer = self._queue(tmp_path, execute)
         await writer.initialize()
+        await writer.start()
         await writer.close()
         await insert_raw_row(
             tmp_path / 'queue' / 'write_queue.db', group_id='proj1',
@@ -3021,6 +3259,7 @@ class TestTypedRowBoundary:
         try:
             with caplog.at_level(logging.WARNING, logger='fused_memory.services.durable_queue'):
                 await q.initialize()
+                await q.start()
                 await poll_until_dead(q, group_id='proj1', expected_dead=1)
                 await poll_until(lambda: events, timeout=20.0)
             dead = await q.get_dead_items()
@@ -3071,6 +3310,7 @@ class TestTypedRowBoundary:
         execute = AsyncMock(return_value=None)
         writer = self._queue(tmp_path, execute)
         await writer.initialize()
+        await writer.start()
         await writer.close()
         await insert_raw_row(
             tmp_path / 'queue' / 'write_queue.db', group_id='proj1', operation=operation,
@@ -3082,6 +3322,7 @@ class TestTypedRowBoundary:
         )
         try:
             await q.initialize()
+            await q.start()
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
             await poll_until(lambda: events, timeout=20.0)
         finally:
@@ -3117,6 +3358,7 @@ class TestTypedRowBoundary:
     ):
         q = self._queue(tmp_path, AsyncMock(return_value=None))
         await q.initialize()
+        await q.start()
         try:
             with pytest.raises(TypeError, match=callback.value):
                 await q.enqueue(value, callback=callback)
@@ -3137,6 +3379,7 @@ class TestTypedRowBoundary:
         ))
         q = self._queue(tmp_path, execute, max_attempts=5)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(episode_write(envelope=envelope(project_id='proj1', group_id='proj1')))
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -3152,6 +3395,7 @@ class TestTypedRowBoundary:
         execute = AsyncMock(side_effect=ValueError("QueueDecodeError: row 1 ('add_episode'): x"))
         q = self._queue(tmp_path, execute, max_attempts=3)
         await q.initialize()
+        await q.start()
         try:
             await q.enqueue(episode_write(envelope=envelope(project_id='proj1', group_id='proj1')))
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
@@ -3166,6 +3410,7 @@ class TestTypedRowBoundary:
     async def test_enqueue_batch_takes_value_callback_pairs(self, tmp_path):
         q = self._queue(tmp_path, AsyncMock(return_value=None))
         await q.initialize()
+        await q.start()
         try:
             ids = await q.enqueue_batch([
                 (episode_write(envelope=envelope(project_id='proj1', group_id='proj1')),

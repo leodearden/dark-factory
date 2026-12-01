@@ -17,8 +17,8 @@
    - Why: the gates read these with `scripts/check_write_triage_readiness_gate.py --require`, which fails closed on a missing key or a non-number.
    - δ carries a seam test that runs Γ_A's six requires over a `--arms fake` report.
 2. **Summary key contract (ε → θ).**
-   - `fused-memory/data/memory-evals/link-heal/summary.json` carries top-level numbers `runs_7d`, `writing_runs_7d`, `would_escape_7d`, `adjudication_failure_rate_7d`, `actions_planned_7d` and `skipped_cap_7d`.
-   - θ requires the first, third and fourth.
+   - `fused-memory/data/memory-evals/link-heal/summary.json` carries top-level numbers `runs_7d`, `run_days_7d`, `writing_runs_7d`, `would_escape_7d`, `would_escape_non_backlog_7d`, `adjudication_failure_rate_7d`, `actions_planned_7d` and `skipped_cap_7d`.
+   - θ requires `run_days_7d`, `would_escape_non_backlog_7d` and `adjudication_failure_rate_7d`, since the 2026-11-22 re-base (PRD §9 "Threshold home and re-bases").
 3. **λ text keys (6151 → δ → ζ).**
    - Task 6151 (π) does not pin the two text field names in `write_triage_pairs_to_rate.jsonl`, and this batch may not edit it.
    - δ reads the names from 6151's committed file or script if either has landed, and records its assumption in the report's provenance.
@@ -48,7 +48,7 @@
 | `reloadable-config-registry` | capability→substrate (wired) — fused-memory/src/fused_memory/config/reload.py::RELOADABLE_FIELDS; verified on main 0a9870b604 (2026-10-02) | PASS | — |
 | `hand-link-verdict-corpus` | capability→producer (upstream) — fused-memory/calibration/hand_link_verdicts.jsonl + .summary.json, committed with the PRD (8faca80c27, merge carrier 6180); commit_planning waits for it on main | PASS | — |
 | `link-heal-executor-and-cli` | built by this leaf — maintenance/link_heal.py + scripts/link_heal.py (plan/apply/undo/status) | PASS | path present: `fused-memory/src/fused_memory/maintenance/link_heal.py`, `fused-memory/scripts/link_heal.py` |
-| `link-heal-prefix-admitted` | built by this leaf — an uncommented config.yaml line admits 'link-heal-' beside recon-stage-/curator- | PASS | grep present `^[^#]*link-heal-` in `fused-memory/config/config.yaml` |
+| `link-heal-prefix-admitted` | built by this leaf — 'link-heal-' admitted on the metadata arm beside recon-stage-/curator- (an active config.yaml list until task 6431 moved it into Mem0UpdateConfig's schema default) | PASS | grep present `^[^#]*'curator-', 'link-heal-'` in `fused-memory/config/config.yaml`, `fused-memory/src/fused_memory/config/schema.py` |
 | `link-heal-knobs-reloadable` | built by this leaf — link_heal.* leaves registered in RELOADABLE_FIELDS | PASS | grep present `link_heal\.` in `fused-memory/src/fused_memory/config/reload.py` |
 | `status-names-the-no-producer-state` | built by this leaf — `status` on an empty ledger prints "no link-heal run has written here" | PASS | manual — behavioural; asserted by α's own boundary test and observed live by β |
 
@@ -123,7 +123,7 @@
 | capability | binding | verdict | delivered_check |
 |---|---|---|---|
 | `sweep-and-installer` | capability→producer (upstream) — ε | PASS | — |
-| `timer-installed-and-ran` | built by this leaf — a non-writing adjudicator run from the timer with adjudicated > 0 | PASS | manual — live systemd + ledger state; θ's runs_7d >= 6 re-checks it a week later |
+| `timer-installed-and-ran` | built by this leaf — a non-writing adjudicator run from the timer with adjudicated > 0 | PASS | manual — live systemd + ledger state; θ's run_days_7d >= 6 re-checks it a week later |
 
 ## ζ — task 6190: Measure the adjudicator on λ's triage pairs
 
@@ -138,7 +138,7 @@
 | capability | binding | verdict | delivered_check |
 |---|---|---|---|
 | `triage-report` | capability→producer (upstream) — ζ | PASS | — |
-| `sweep-summary` | capability→producer (upstream) — ε writes fused-memory/data/memory-evals/link-heal/summary.json (gitignored, main checkout) with runs_7d, would_escape_7d, adjudication_failure_rate_7d; η installs it | PASS | — |
+| `sweep-summary` | capability→producer (upstream) — ε writes fused-memory/data/memory-evals/link-heal/summary.json (gitignored, main checkout) with run_days_7d, would_escape_non_backlog_7d, adjudication_failure_rate_7d; η installs it | PASS | — |
 | `theta-sweep-may-write` | built by this leaf — the gate's own predicate, re-run so a cancelled θ cannot release ξ (D9) | PASS | script `scripts/check_write_triage_readiness_gate.py` (the gate's own before_done args, timeout 60 s) |
 
 ## ξ — task 6192: Let the sweep write

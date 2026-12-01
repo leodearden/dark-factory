@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar
 
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.invocation_outcome import (
     OK,
@@ -53,11 +54,16 @@ class MeasurementStage(StrEnum):
     MATCHER = 'matcher'
     ASSESSOR = 'assessor'
     SYNTHESIZER = 'synthesizer'
+    LABEL_PROPOSER = 'label_proposer'
+
+
+def _eval_role(stage: MeasurementStage) -> str:
+    return f'eval_{stage.value}'
 
 
 def _eval_spawn_env(stage: MeasurementStage) -> dict[str, str]:
     return {
-        'CLAUDE_SPAWN_ROLE': f'eval_{stage.value}',
+        'CLAUDE_SPAWN_ROLE': _eval_role(stage),
         'CLAUDE_SPAWN_PROJECT': _EVAL_HARNESS_PROJECT,
     }
 
@@ -283,7 +289,12 @@ async def measured_call(
         else:
             result = await invoke_with_cap_retry(
                 usage_gate, name, invoke_fn=_attempt, backend=backend,
-                spawn_env=spawn_env, **invoke_kwargs,
+                spawn_env=spawn_env,
+                work_class=WorkClass(
+                    kind=WorkKind.BACKGROUND, project_id=_EVAL_HARNESS_PROJECT,
+                    role=_eval_role(stage),
+                ),
+                **invoke_kwargs,
             )
     except AllAccountsCappedException as e:
         logger.warning(f'{name}: unmeasured, cap patience exhausted: {e}')

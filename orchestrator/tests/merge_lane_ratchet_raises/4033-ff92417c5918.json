@@ -1,0 +1,18 @@
+{
+  "task_id": "4033",
+  "reason": "\u03b3 review fix: branch_range.py pins the git log commit header (--format=commit %H) and fails open loudly on a patch-id line outside the fed commits",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/branch_range.py",
+      "baseline": 30,
+      "current": 34
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5398,
+      "current": 5402
+    }
+  ]
+}

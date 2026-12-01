@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _campaign_gate_helpers import eval_base_config
 from _eval_diff_repo import repo_with_commit
+from _eval_workflow_cell import executor_task, stub_workflow_cell
+from shared.vllm_bridge_route import BridgeSettings
 
-from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
+from orchestrator.config import ModelsConfig, PriceEntry
+from orchestrator.evals import runner
+from orchestrator.evals.cell_sandbox import CellSandbox
+from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest
+from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import collect_metrics
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.routing import DispatchedRoute, RoutingDecision
 from orchestrator.verify import VerifyResult
 
 _RUNNER_LOGGER = 'orchestrator.evals.runner'
@@ -28,6 +38,9 @@ def _workflow() -> MagicMock:
         setattr(wf.metrics, name, 0)
     wf.metrics.total_cost_usd = 0.0
     wf.metrics.judge_cost_usd = 0.0
+    wf.metrics.dispatched_routes = []
+    wf.metrics.bridge_settings = None
+    wf.config.models = ModelsConfig()
     wf.config.env_overrides = {}
     wf.config.max_execute_iterations = 20
     wf.artifacts.read_plan.return_value = {'steps': []}
@@ -42,14 +55,18 @@ async def _collect(
     role: RoleUnderTest = RoleUnderTest.IMPLEMENTER,
     replay_frame: str | None = None,
     workflow: MagicMock | None = None,
+    sandbox_backend: CellSandbox = 'landlock',
+    endpoint_kind: EndpointKind = EndpointKind.NATIVE_ANTHROPIC,
+    task_id: str = 't',
 ) -> EvalMetrics:
     verification = VerifyResult(
         passed=True, test_output='', lint_output='', type_output='', summary='',
     )
     with patch('orchestrator.verify.run_verification', AsyncMock(return_value=verification)):
         return await collect_metrics(
-            workflow or _workflow(), worktree, {'id': 't', 'pre_task_commit': base_commit},
-            role=role, replay_frame=replay_frame,
+            workflow or _workflow(), worktree, {'id': task_id, 'pre_task_commit': base_commit},
+            role=role, replay_frame=replay_frame, sandbox_backend=sandbox_backend,
+            endpoint_kind=endpoint_kind,
         )
 
 
@@ -68,6 +85,43 @@ async def test_collect_metrics_sets_role_and_replay_frame_on_the_dataclass(tmp_p
 
     assert m.role_under_test is RoleUnderTest.JUDGE
     assert m.replay_frame == 'f'
+
+
+@pytest.mark.asyncio
+async def test_collect_metrics_stamps_the_sandbox_backend(tmp_path: Path):
+    repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+    m = await _collect(repo, base, sandbox_backend='bwrap')
+
+    assert m.sandbox_backend == 'bwrap'
+
+
+@pytest.mark.asyncio
+async def test_collect_metrics_stamps_the_endpoint_kind(tmp_path: Path):
+    repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+    m = await _collect(repo, base, endpoint_kind=EndpointKind.SELF_HOSTED_VLLM)
+
+    assert m.endpoint_kind is EndpointKind.SELF_HOSTED_VLLM
+
+
+@pytest.mark.asyncio
+async def test_the_cost_trust_flag_follows_the_env_not_the_endpoint_kind(tmp_path: Path):
+    repo, base = repo_with_commit(tmp_path / 'repo', {})
+    proxied = _workflow()
+    proxied.config.env_overrides = {
+        'ANTHROPIC_BASE_URL': 'https://token-plan-ams.xiaomimimo.com/anthropic',
+    }
+
+    proxied_native = await _collect(
+        repo, base, workflow=proxied, endpoint_kind=EndpointKind.NATIVE_ANTHROPIC,
+    )
+    unproxied_vllm = await _collect(repo, base, endpoint_kind=EndpointKind.SELF_HOSTED_VLLM)
+
+    assert proxied_native.cli_cost_untrusted is True
+    assert proxied_native.endpoint_kind is EndpointKind.NATIVE_ANTHROPIC
+    assert unproxied_vllm.cli_cost_untrusted is False
+    assert unproxied_vllm.endpoint_kind is EndpointKind.SELF_HOSTED_VLLM
 
 
 @pytest.mark.asyncio
@@ -124,6 +178,44 @@ class TestDiffStats:
         assert _runner_warnings(caplog)
 
 
+def _glm_cell_workflow(price: PriceEntry) -> MagicMock:
+    """A proxied glm-5.3 cell carrying the measured endpoint__46074e01 counts."""
+    wf = _workflow()
+    wf.config.models.implementer = 'glm-5.3'
+    wf.config.env_overrides = {'ANTHROPIC_BASE_URL': 'https://x'}
+    wf.config.prices = {'glm-5.3': price}
+    wf.metrics.total_input_tokens = 1_193
+    wf.metrics.total_output_tokens = 12_537
+    wf.metrics.total_cache_read_tokens = 1_370_402
+    wf.metrics.total_cache_create_tokens = 13_702
+    wf.metrics.total_cost_usd = 99.0
+    return wf
+
+
+@pytest.mark.asyncio
+class TestCollectMetricsPricesCacheTokens:
+    async def test_cache_tokens_are_priced_at_their_own_rates(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        price = PriceEntry(
+            input_per_1m=1.40, output_per_1m=4.40,
+            cached_input_per_1m=0.26, cache_write_per_1m=1.40,
+        )
+
+        m = await _collect(repo, base, workflow=_glm_cell_workflow(price))
+
+        assert m.cost_usd == pytest.approx(0.43232032)
+        assert m.cost_source == 'price_table'
+        assert m.cache_read_tokens == 1_370_402
+
+    async def test_missing_cache_rates_label_the_cell(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        price = PriceEntry(input_per_1m=1.40, output_per_1m=4.40)
+
+        m = await _collect(repo, base, workflow=_glm_cell_workflow(price))
+
+        assert m.cost_source == 'price_table_no_cache_rate'
+
+
 def _zero_work_workflow(variant: ImplementerBriefVariant, iterations: int) -> MagicMock:
     wf = _workflow()
     wf.config.implementer_brief_variant = variant
@@ -167,3 +259,218 @@ class TestFalseGreenAtTheEnforcedCap:
         )
 
         assert m.tests_pass is True
+
+
+def _dispatched(
+    role: str, model: str, source_layer: str, rule_id: str | None, served: str,
+    *, rejected: tuple[str, ...] = (),
+) -> DispatchedRoute:
+    decision = RoutingDecision(
+        model=model, effort='high', budget_usd=5.0, max_turns=120,
+        source_layer=source_layer, rule_id=rule_id, rejected=rejected,
+    )
+    return DispatchedRoute(role, decision, served)
+
+
+_CAPACITY_EXHAUSTED = 'config:model-capacity-exhausted'
+
+_PINNED_SONNET = {
+    'model': 'sonnet', 'served_model_id': 'claude-sonnet-5-5',
+    'source_layer': 'config', 'rule_id': 'large-plan-steps',
+    'configured_model': 'sonnet', 'rejected': [],
+}
+
+_PINNED_JUDGE = {
+    'model': 'sonnet', 'served_model_id': 'claude-sonnet-5-5',
+    'source_layer': 'config', 'rule_id': None,
+    'configured_model': 'sonnet', 'rejected': [],
+}
+
+
+def _clean_routes() -> list[DispatchedRoute]:
+    sonnet = _dispatched('implementer', 'sonnet', 'config', 'large-plan-steps', 'claude-sonnet-5-5')
+    return [sonnet, _dispatched('judge', 'sonnet', 'config', None, 'claude-sonnet-5-5'), sonnet]
+
+
+def _seated_workflow(routes: list[DispatchedRoute]) -> MagicMock:
+    wf = _workflow()
+    wf.config.models = ModelsConfig(implementer='sonnet', judge='sonnet')
+    wf.metrics.dispatched_routes = routes
+    return wf
+
+
+@pytest.mark.asyncio
+class TestCollectMetricsRecordsDispatchedModels:
+    """collect_metrics persists the workflow's dispatched routes and warns on an
+    off-pin cell (task 8499)."""
+
+    async def test_a_pinned_cell_records_each_role_once_and_does_not_warn(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _seated_workflow(_clean_routes())
+
+        with caplog.at_level(logging.WARNING, logger=_RUNNER_LOGGER):
+            m = await _collect(repo, base, workflow=wf)
+
+        assert m.dispatched_models == {'implementer': [_PINNED_SONNET], 'judge': [_PINNED_JUDGE]}
+        assert not _runner_warnings(caplog)
+
+    async def test_a_role_without_a_seat_on_its_default_does_not_warn(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _seated_workflow([
+            *_clean_routes(),
+            _dispatched('resettled_adjudicator', 'opus', 'role_default', None, 'claude-opus-5-5'),
+        ])
+
+        with caplog.at_level(logging.WARNING, logger=_RUNNER_LOGGER):
+            m = await _collect(repo, base, workflow=wf)
+
+        assert m.dispatched_models is not None
+        assert m.dispatched_models['resettled_adjudicator'] == [{
+            'model': 'opus', 'served_model_id': 'claude-opus-5-5',
+            'source_layer': 'role_default', 'rule_id': None,
+            'configured_model': None, 'rejected': [],
+        }]
+        assert not _runner_warnings(caplog)
+
+    async def test_an_off_pin_cell_is_recorded_and_warned_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _seated_workflow([
+            *_clean_routes(),
+            _dispatched('implementer', 'opus', 'policy_rule', 'large-plan-steps', 'claude-opus-5-5'),
+        ])
+
+        with caplog.at_level(logging.WARNING, logger=_RUNNER_LOGGER):
+            m = await _collect(repo, base, workflow=wf, task_id='df_task_8499')
+
+        assert m.dispatched_models is not None
+        assert m.dispatched_models['implementer'] == [
+            _PINNED_SONNET,
+            {
+                'model': 'opus', 'served_model_id': 'claude-opus-5-5',
+                'source_layer': 'policy_rule', 'rule_id': 'large-plan-steps',
+                'configured_model': 'sonnet', 'rejected': [],
+            },
+        ]
+        [warning] = [w for w in _runner_warnings(caplog) if 'df_task_8499' in w]
+        assert 'implementer' in warning
+        assert 'opus' in warning
+        assert 'judge' not in warning
+
+    async def test_a_capacity_fallback_to_the_role_default_warns_with_its_rejection(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _seated_workflow([
+            _dispatched(
+                'implementer', 'opus', 'role_default', None, 'claude-opus-5-5',
+                rejected=(_CAPACITY_EXHAUSTED,),
+            ),
+        ])
+
+        with caplog.at_level(logging.WARNING, logger=_RUNNER_LOGGER):
+            await _collect(repo, base, workflow=wf, task_id='df_task_8499')
+
+        [warning] = [w for w in _runner_warnings(caplog) if 'df_task_8499' in w]
+        assert 'implementer' in warning
+        assert _CAPACITY_EXHAUSTED in warning
+
+    async def test_a_workflow_with_no_recorded_routes_records_an_empty_mapping(
+        self, tmp_path: Path,
+    ) -> None:
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base)
+
+        assert m.dispatched_models == {}
+
+
+@pytest.mark.asyncio
+class TestBridgeConfoundIsRecorded:
+    """What shared.vllm_bridge did to a cell's claude calls reaches its EvalResult (task 9969)."""
+
+    async def test_a_bridged_cell_records_the_cap_and_the_forced_stream(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _workflow()
+        wf.metrics.bridge_settings = BridgeSettings(stream_forced_off=True, output_cap=8192)
+
+        m = await _collect(repo, base, workflow=wf, endpoint_kind=EndpointKind.SELF_HOSTED_VLLM)
+
+        assert m.bridged is True
+        assert m.stream_forced_off is True
+        assert m.output_cap == 8192
+        record = m.to_dict()
+        assert record['bridged'] is True
+        assert record['stream_forced_off'] is True
+        assert record['output_cap'] == 8192
+
+    async def test_an_unbridged_cell_records_no_bridge(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base)
+
+        assert m.bridged is False
+        assert m.stream_forced_off is False
+        assert m.output_cap is None
+
+    async def test_a_legacy_cell_reads_back_as_not_recorded(self):
+        m = EvalMetrics.from_dict({})
+
+        assert m.bridged is None
+        assert m.stream_forced_off is None
+        assert m.output_cap is None
+
+    async def test_a_cell_whose_collection_raised_still_records_its_bridge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, BridgeSettings(stream_forced_off=True, output_cap=8192),
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.bridged is True
+        assert m.stream_forced_off is True
+        assert m.output_cap == 8192
+
+    async def test_an_unreadable_bridge_record_on_a_failed_collection_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(tmp_path, monkeypatch, object())
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.bridged is None
+        assert m.stream_forced_off is None
+        assert m.output_cap is None
+
+
+async def _raising_collect(_wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind):
+    raise RuntimeError('metric collection exploded')
+
+
+async def _failed_collection_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge_settings: object,
+) -> EvalResult:
+    """The persisted cell of a run whose workflow holds *bridge_settings* and whose metric collection raised."""
+    workflow = MagicMock()
+
+    async def run():
+        return SimpleNamespace(outcome='done')
+
+    workflow.run = run
+    workflow.metrics.dispatched_routes = []
+    workflow.metrics.bridge_settings = bridge_settings
+    stub_workflow_cell(monkeypatch, executor_task(tmp_path), workflow, collect=_raising_collect)
+    store = ResultStore(tmp_path / 'results')
+
+    await runner.run_eval(
+        Path('/fake/task.json'), EvalConfig('qwen-vllm', 'claude', 'qwen', 'max', endpoint_kind=EndpointKind.SELF_HOSTED_VLLM),
+        eval_base_config(tmp_path), usage_gate=None, store=store,
+    )
+
+    [persisted] = store.load_all()
+    return persisted

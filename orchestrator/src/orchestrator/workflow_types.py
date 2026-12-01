@@ -37,6 +37,7 @@ from shared.task_transitions import (
     outcome_allows_status,  # noqa: F401  re-export for W9-γ
 )
 
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify_categories import FailureCategory
 
@@ -149,15 +150,20 @@ class TerminalReport:
     # transient-requeue routing signal (INV-1 "structured field over regex"),
     # replacing the regex-over-prose match on the block reason — which
     # survives only as a legacy fallback in
-    # ``scheduler.is_transient_api_requeue``.  The thread is
+    # ``scheduler.transient_api_error_status``.  The thread is
     # ``TerminalReport -> TaskReport ->
     # Scheduler.record_requeue(api_error_status=...) ->
-    # is_transient_api_requeue``.
-    # PRODUCERS — the phases that actually SET this on a REQUEUED report —
-    # land in the sibling PRD tasks γ (execute), η (review) and θ
-    # (planning/simple_task); it therefore defaults ``None`` at every
-    # construction site today, exactly like every other additive field here.
+    # transient_api_error_status``.
+    # PRODUCERS — the phases that SET this on a REQUEUED report — are γ
+    # (execute), ι (debugfix), η (review) and θ (planning and simple_task,
+    # task 3322). Every other construction site leaves it ``None``.
     api_error_status: int | None = None
+    # Task 6771: the structured cause of a REQUEUED exit, threaded
+    # ``TerminalReport -> TaskReport -> Scheduler.record_requeue ->
+    # RequeueRecord`` and onto the retry_cap_exhausted escalation's
+    # ``retry_cap_trip`` facts.  UNCLASSIFIED on every exit whose producer
+    # stamps none.
+    requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
 
 
 class RequeueKind(enum.Enum):
@@ -213,6 +219,10 @@ class BlockDisposition:
     ``category=`` parameter. Every ladder exception is a non-verify-check
     failure, so this is always :attr:`FailureCategory.NONE` today — see
     this task's design decisions.
+
+    ``requeue_cause`` is set on the rows the workflow's
+    ``except (WarmLaneRequeue, RestackConflict)`` clause can reach, and None
+    elsewhere.
     """
 
     category: FailureCategory
@@ -221,6 +231,7 @@ class BlockDisposition:
     counts_against_requeue_cap: bool
     reason_prefix: str
     block_class: BlockClass
+    requeue_cause: RequeueCause | None = None
 
 
 # The fallback disposition classify_failure returns for any exception with no
@@ -286,6 +297,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         SessionBudgetExhausted,
     )
 
+    from orchestrator.branch_stack import RestackBlocked, RestackConflict
     from orchestrator.git_ops import (
         BranchResetError,
         CitationPatternInvalid,
@@ -297,6 +309,8 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         MergeParkError,
         MergeVerifyLeaseContended,
         MergeVerifyLeaseHeld,
+        ScreenLaneUnavailable,
+        StackRecordUnconfirmed,
         WarmLaneDiskPressure,
         WarmLaneLockContention,
         WarmLaneLockTimeout,
@@ -395,6 +409,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             counts_against_requeue_cap=False,
             reason_prefix='warm_lane_disk_pressure (transient infra)',
             block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_DISK_PRESSURE,
         ),
         WarmLanePoolExhausted: BlockDisposition(
             category=FailureCategory.NONE,
@@ -407,6 +422,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             counts_against_requeue_cap=False,
             reason_prefix='warm_lane_pool_exhausted',
             block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_POOL_EXHAUSTED,
         ),
         WarmLaneDiskPressure: BlockDisposition(
             category=FailureCategory.NONE,
@@ -415,6 +431,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             counts_against_requeue_cap=False,
             reason_prefix='warm_lane_disk_pressure (transient infra)',
             block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_DISK_PRESSURE,
         ),
         WarmLanePoolHardDown: BlockDisposition(
             category=FailureCategory.NONE,
@@ -423,6 +440,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             counts_against_requeue_cap=False,
             reason_prefix='warm_lane_pool_hard_down',
             block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_POOL_HARD_DOWN,
         ),
         # Lane-lock contention (task 4211): seed exited 77 under reify's
         # opt-in --distinct-lock-refusal-rc (reify 5568) because another live
@@ -456,6 +474,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             counts_against_requeue_cap=False,
             reason_prefix='warm_lane_lock_contention (transient contention)',
             block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_LOCK_CONTENTION,
         ),
         # θ proactive soft-floor throttle (task 2443, §9.5 inv.11): pure
         # backpressure/defer for a FRESH allocation — deliberately weaker
@@ -483,6 +502,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             counts_against_requeue_cap=False,
             reason_prefix='warm_lane_soft_pressure (backpressure)',
             block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_SOFT_PRESSURE,
         ),
         # ── Steal-path family (task 4930) ────────────────────────────────
         # Both come from the reclaim-on-exhaustion steal path and neither is
@@ -531,6 +551,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             counts_against_requeue_cap=False,
             reason_prefix='warm_lane_lock_timeout (transient infra)',
             block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_LOCK_TIMEOUT,
         ),
         WarmLaneStealFailed: BlockDisposition(
             category=FailureCategory.NONE,
@@ -539,6 +560,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             counts_against_requeue_cap=True,
             reason_prefix='warm_lane_steal_failed (pool pressure)',
             block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_STEAL_FAILED,
         ),
         # Reseed contamination (task 2854): a fresh-reseed acquire left the
         # lane carrying a prior occupant's commits — a DATA-INTEGRITY defect,
@@ -555,6 +577,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             counts_against_requeue_cap=True,
             reason_prefix='warm_lane_reseed_contaminated (data-integrity)',
             block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_RESEED_CONTAMINATED,
         ),
         # ── Verify-infra / worktree-conflict (escalate straight to human) ──
         VerifyInfraError: BlockDisposition(
@@ -625,6 +648,38 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             reason_prefix='Task branch checked out in another worktree',
             block_class=BlockClass.AGENT_FAILURE,
         ),
+        # Re-stacking a dependent onto its predecessor's new tip (task 10473,
+        # PRD early-start 5.3). A conflict left the branch, tree and record as
+        # they were, so it requeues without charging the task. Every other
+        # stop (refused, abort failed, record failed) blocks and goes to a
+        # human, as BranchResetError does: it may leave a rebase in progress
+        # or a branch on a base its record does not name. The result's
+        # message names the branch, its old tip and base, and any recovery.
+        RestackConflict: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=False,
+            requeue_kind=RequeueKind.REQUEUE,
+            counts_against_requeue_cap=False,
+            reason_prefix='restack_conflict',
+            block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.RESTACK_CONFLICT,
+        ),
+        RestackBlocked: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=True,
+            requeue_kind=RequeueKind.BLOCK,
+            counts_against_requeue_cap=True,
+            reason_prefix='Re-stack blocked: branch and record may need restoring',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
+        StackRecordUnconfirmed: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=True,
+            requeue_kind=RequeueKind.BLOCK,
+            counts_against_requeue_cap=True,
+            reason_prefix='Stack-base record unconfirmed',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
         # ── BD-2 completeness rows: exported by the 4 covered modules, but
         # not (today) caught by name anywhere in _drive()'s ladder ─────────
         # NOTE (amendment, reviewer_comprehensive correctness): this row is
@@ -667,7 +722,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         # requeue cap.
         #
         # task 3003: this is no longer a BD-2-completeness-only row. The merge
-        # worker's _run_inflight_verify now genuinely requeues this type (its
+        # worker's VerifyDispatcher.run_inflight_verify now genuinely requeues this type (its
         # defer arm catches (MergeVerifyLeaseContended, MergeVerifyLeaseHeld)),
         # so the values below finally describe what the code does. Until then
         # the type fell to the generic `except Exception` and resolved a
@@ -684,7 +739,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         # A contended merge-verify lane lock (task 2828) is transient "come back
         # later," identical in shape to MergeVerifyLeaseHeld above: REQUEUE,
         # never escalates, never counts against the requeue cap. Requeued by
-        # the merge worker's _run_inflight_verify (BD-2 forces this explicit
+        # the merge worker's VerifyDispatcher.run_inflight_verify (BD-2 forces this explicit
         # row). Raised by BOTH bounded-wait acquires on the shared
         # <lane_dir>.lock: GitOps.merge_verify_lease (the verify span, 2828)
         # and GitOps.reset_persistent_merge_worktree (the warm-swap reset,
@@ -791,6 +846,19 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             requeue_kind=RequeueKind.BLOCK,
             counts_against_requeue_cap=True,
             reason_prefix='Ephemeral probe worktree add failed after retries',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
+        # BD-2-completeness-only row (task 7919): a merge screen lane's flock
+        # was not won in time. merge_lane/screen.py::MergeScreen catches it at
+        # source and falls back to an ephemeral worktree, so it never reaches
+        # _drive() or classify_failure(). An escape would mean a contended
+        # lane, MergeVerifyLeaseContended's transient shape.
+        ScreenLaneUnavailable: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=False,
+            requeue_kind=RequeueKind.REQUEUE,
+            counts_against_requeue_cap=False,
+            reason_prefix='merge_screen_lane_unavailable',
             block_class=BlockClass.AGENT_FAILURE,
         ),
         # BD-2-completeness-only rows (task 7332), the same category as

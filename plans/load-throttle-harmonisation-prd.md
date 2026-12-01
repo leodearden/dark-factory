@@ -29,10 +29,14 @@ switched on; and reify's userspace throttles stop holding reify's tokens back fo
 
 1. `dark-factory-orchestrator.yaml` and reify's `dark-factory-orchestrator.yaml` carry the same
    `psi_admission:` block (§6.2) and `orchestrator check-config` reports zero unknown keys on both.
-   The five idle orchestrators carry no block and are unaffected: every new arm is **off by code
-   default** and only the two heavy projects switch the runqueue arm on.
+   The five idle orchestrators carry no block and are unaffected by the v2 arms: every v2 arm is
+   **off by code default** and only the two heavy projects switch the runqueue arm on.
+   `io_full_avg10` (§6.2 amendment of 2026-11-26) is the exception: it is **on** by code default,
+   so every orchestrator, block-less ones included, now judges I/O by io `full` instead of io
+   `some`.
 2. A `dispatch_deferred` event names the arm that tripped from `{mem_full, runqueue_ratio,
-   own_cpu_some, mem_some, io_some, cpu_some}` and carries the whole sample it was decided on
+   own_cpu_some, mem_some, io_full, io_some, cpu_some}` (`io_full` per the §6.2 amendment of
+   2026-11-26) and carries the whole sample it was decided on
    (host PSI, runqueue ratio, own-slice pressure, which cgroup was read, per-component `read_ok`).
    `cpu_some_avg10` is off by default in both projects: it never fired on this host at its shipped
    85 (0 of 178 dark-factory deferrals in 14d *(session)*) and blips at reify's 70 (86% of its holds
@@ -194,9 +198,10 @@ switched on; and reify's userspace throttles stop holding reify's tokens back fo
 - **D10 — Reporting rank of `dispatch_deferred.metric`.** Today `scheduler.py::_note_heavy_deferral`
   ranks `cpu > mem_some > mem_full > io` (pinned by
   `test_scheduler_dispatch_admission.py::TestDispatchAdmissionMetricRanking`). Amended to
-  `mem_full > runqueue_ratio > own_cpu_some > mem_some > io > cpu_some`: the swap-thrash arm first
-  (it is the catastrophic one, DA-D1), then the live CPU arms, then the legacy arm. This is a
-  DA-D1 reporting-rank amendment and the pinned test moves with it.
+  `mem_full > runqueue_ratio > own_cpu_some > mem_some > io_full > io_some > cpu_some`: the
+  swap-thrash arm first (it is the catastrophic one, DA-D1), then the live CPU arms, then the
+  legacy arm. This is a DA-D1 reporting-rank amendment and the pinned test moves with it. The
+  `io_full` rung was inserted by the §6.2 amendment of 2026-11-26.
 - **D11 — Intended steady state.** In the calibrated regime the gate holds on a **minority of
   ticks** (target ≤ 20%) and never sits at the floor for hours; ε1/ε2 report the
   actual hold fraction per candidate threshold, and a threshold whose hold fraction exceeds the
@@ -283,7 +288,8 @@ class PsiSample:
 | `cpu_some_avg10` | `float \| None` | **`None`** (was 85.0) | `[0, 100]` when set |
 | `mem_some_avg10` | `float \| None` | 15.0 | `[0, 100]` |
 | `mem_full_avg10` | `float \| None` | 3.0 | `[0, 100]` |
-| `io_some_avg10` | `float \| None` | 40.0 | `[0, 100]` |
+| `io_full_avg10` | `float \| None` | 8.0 | `[0, 100]` |
+| `io_some_avg10` | `float \| None` | **`None`** (was 40.0; §6.2 amendment 2026-11-26) | `[0, 100]` |
 | `runqueue_ratio` | `float \| None` | **`None`** | `> 0` |
 | `own_cpu_some_avg10` | `float \| None` | **`None`** | `[0, 100]` |
 | `min_inflight_floor` | int | 1 | `≥ 1` |
@@ -295,11 +301,26 @@ pointer, not a restatement (INV-9):
 psi_admission:            # PRD plans/load-throttle-harmonisation-prd.md §6.2 (2026-09-08)
   mem_some_avg10: 15.0
   mem_full_avg10: 3.0
-  io_some_avg10: 40.0
+  io_full_avg10: 8.0      # §6.2 amendment of 2026-11-26 (was io_some_avg10: 40.0)
   runqueue_ratio: 4.0     # provisional (D9); the calibration gate re-derives it
   min_inflight_floor: 3
   # cpu_some_avg10 and own_cpu_some_avg10 deliberately absent: off (D1, D2)
 ```
+
+> **Amended 2026-11-26, Leo's ruling, task 11899.** The gate judges I/O by PSI io
+> **`full`**, not `some`: on this 32-thread host io `some` measures occupancy (at least one
+> task waiting on I/O), while io `full` means every runnable task is stalled on I/O at once,
+> which is lost throughput. Only ~20% of io-full trips coincide with `mem_full > 3`, so the new
+> arm is not a shadow of the memory arm. Replayed over 7 days of `data/load-samples.db`,
+> `io_full_avg10` at 8 holds 4.5% of ticks on its own and the whole gate 29.2%, against 45.5%
+> with `io_some_avg10` at 40. So `io_full_avg10` (default 8.0) is added, ranked directly
+> above `io_some_avg10` in D10, and `io_some_avg10` keeps its field but defaults to `None`.
+> Reify's yaml keeps `io_some_avg10: 40.0` until its sibling task, so until then the
+> calibration drift check (`scripts/load-threshold-calibration.py::compare_blocks`) reports
+> `io_full_avg10` as local-only and `io_some_avg10` as peer-only. In that interval, once reify's
+> orchestrator restarts on this code, reify gates on BOTH io arms: its explicit `io_some_avg10`
+> 40 plus the `io_full_avg10` 8 code default. That is strictly tighter than either arm alone,
+> and reify's hold fraction reads accordingly until the sibling task lands.
 
 ### 6.3 Slice naming and `@own-slice`
 
@@ -310,7 +331,9 @@ psi_admission:            # PRD plans/load-throttle-harmonisation-prd.md §6.2 (
   admission-knob parity guard parses `verify_env` with awk and accepts the unquoted form, so it
   would read green while the config is unloadable (decompose walk, 2026-09-08).
 - `@own-slice` (reify shell + python, and `shared.psi.resolve_own_cgroup` on the dark-factory side):
-  resolve `/proc/self/cgroup` → nearest `df-*.slice` ancestor → `/sys/fs/cgroup<path>/cpu.pressure`.
+  resolve `/proc/self/cgroup` → the `df-<project_id>.slice` ancestor (rule:
+  docs/cgroup-slice-topology.md §How a child finds its project slice) →
+  `/sys/fs/cgroup<path>/cpu.pressure`.
   No ancestor ⇒ fall back to `/proc/pressure/cpu` and emit **one** WARNING per process naming the
   fallback (the balancer once at startup; `cpu-admit.sh` once per verify invocation, not per poll)
   — C-A4 fail-open preserved, INV-4 bounded.
@@ -323,6 +346,7 @@ psi_admission:            # PRD plans/load-throttle-harmonisation-prd.md §6.2 (
   | under a project slice | `/user.slice/user-1000.slice/user@1000.service/df.slice/df-x.slice/df-verify-x-0123456789ab.scope` | `df-x.slice/cpu.pressure` present | the slice file |
   | not under one | `/user.slice/user-1000.slice/user@1000.service/app.slice/orchestrator-x.service` | that unit's `cpu.pressure` present | the unit file (python); `/proc/pressure/cpu` + one WARNING (bash `@own-slice`) |
   | unreadable | as row 1 | `df-x.slice/cpu.pressure` absent | `own_read_ok=False` (python); `/proc/pressure/cpu` + one WARNING (bash) |
+  | inside a governed sub-slice | `/user.slice/user-1000.slice/user@1000.service/df.slice/df-x.slice/df-x-governed.slice/df-x-governed-agents.slice/run-u1.scope` | `df-x.slice/cpu.pressure` present | the df-x.slice file, not the nearer sub-slice (both sides) |
 
 ### 6.4 Sampler rows and parity
 
@@ -380,7 +404,8 @@ mappings**, not text (INV-10).
 >
 > **`tripping_metric()` returns the suffixed config field names** —
 > `mem_full_avg10` > `runqueue_ratio` > `own_cpu_some_avg10` > `mem_some_avg10`
-> > `io_some_avg10` > `cpu_some_avg10`. §0 item 2, D10 and §7 rows 5/7 spell the
+> > `io_full_avg10` > `io_some_avg10` > `cpu_some_avg10` (`io_full_avg10` per the §6.2
+> amendment of 2026-11-26). §0 item 2, D10 and §7 rows 5/7 spell the
 > domain three different ways; this is the settled spelling (it is already the
 > `dispatch_deferred` payload's domain). The **rank** is unchanged.
 

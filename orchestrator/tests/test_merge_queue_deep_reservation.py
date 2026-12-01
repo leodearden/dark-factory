@@ -17,7 +17,8 @@ import contextlib
 import dataclasses
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Callable
+import subprocess
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -32,16 +33,18 @@ from _merge_lane_fakes import (
     fails,
     hangs_until,
     healthy_verify_clock,
+    lane_entry,
     lane_scene_config,
     lane_state,
     make_lane,
+    passes,
     raises,
     running_lane,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
 from test_merge_lane_coalesce_admission import _TrainHooks
 
-from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
+from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest, QueuedBranch
@@ -87,10 +90,15 @@ def _scene(
     )
 
 
-def _deep(chain_cap: int = 3, *, reservation_timeout: float = 1e9) -> MergeDeepConfig:
+def _deep(
+    chain_cap: int = 3, *, reservation_timeout: float = 1e9, build_timeout: float = 300.0,
+) -> MergeDeepConfig:
+    """Deep chains switched on by *chain_cap* and bounded at that many items by
+    the one-row depth table ``[(0.0, chain_cap)]``."""
     return MergeDeepConfig(
-        chain_cap=chain_cap, chain_build_timeout_secs=300,
+        chain_cap=chain_cap, chain_build_timeout_secs=build_timeout,
         chain_reservation_timeout_secs=reservation_timeout,
+        depth_table=[DepthRow(0.0, max(chain_cap, 2))],
     )
 
 
@@ -375,26 +383,34 @@ class TestEAChainRoundThatDoesNotAdoptReleasesItsLinks:
 
     No outcome is rendered for a link by that round, and nothing is blocked.
     A requeued S goes behind F2. Once H and P have landed, F1 is merged on
-    main and, alone in the verify frontier, re-chains the rest (PRD D5).
+    main and, alone in the verify frontier, re-chains the rest that may be
+    chained (PRD D5). A member of a red tip's chain may not be, nor the owner
+    of a tip that raised, until it has verified alone (task 10617).
     """
 
     async def _assert_released_links_land_by_a_later_round(
-        self, scene: _Scene, rnd: _Round, *, s_status: str = 'done',
+        self, scene: _Scene, rnd: _Round, *,
+        rechained: tuple[str, ...], alone: tuple[str, ...] = (),
     ) -> None:
+        """F1's round lands *rechained* (F1 first); then each of *alone* lands
+        on a round of its own."""
         reqs = rnd.reqs
         await _until(lambda: _reservations(rnd.lane) == [], label='the reservation released')
         for name in ('F1', 'F2'):
             assert not reqs[name].result.done(), name
         await rnd.land_head_and_p()
-        names = ('F1', 'F2') if s_status != 'done' else ('F1', 'F2', 'S')
+        names = (*rechained, *alone)
         outcomes = await _outcomes(rnd, names)
         assert {n: o.status for n, o in outcomes.items()} == dict.fromkeys(names, 'done')
-        assert {n: o.landed_via_chain for n, o in outcomes.items()} == dict.fromkeys(names, 1)
+        via_chain = 1 if len(rechained) > 1 else None
+        assert {n: o.landed_via_chain for n, o in outcomes.items()} == {
+            **dict.fromkeys(rechained, via_chain), **dict.fromkeys(alone, None),
+        }
         rechain = [
             (e['data']['chain_items'], e['data']['speculative'])
             for e in _verify_events_for(scene, {'F1'})
         ]
-        assert rechain == [(len(names), False)]
+        assert rechain == [(len(rechained), False)]
         assert await _landed_task_files(scene) == ['H', 'P', *names]
         assert _reservations(rnd.lane) == []
         assert rnd.lane.speculation_accounting_violations() == []
@@ -408,7 +424,9 @@ class TestEAChainRoundThatDoesNotAdoptReleasesItsLinks:
         async with _deep_round(scene, ('F1', 'F2'), s_script=red) as rnd:
             await wait_responsive(s_entered.wait(), label="S's tip verify under way")
             release_s.set()
-            await self._assert_released_links_land_by_a_later_round(scene, rnd)
+            await self._assert_released_links_land_by_a_later_round(
+                scene, rnd, rechained=('F1',), alone=('F2', 'S'),
+            )
 
     async def test_a_raised_tip_releases_the_links(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -419,7 +437,9 @@ class TestEAChainRoundThatDoesNotAdoptReleasesItsLinks:
         async with _deep_round(scene, ('F1', 'F2'), s_script=boom) as rnd:
             await wait_responsive(s_entered.wait(), label="S's tip verify under way")
             release_s.set()
-            await self._assert_released_links_land_by_a_later_round(scene, rnd)
+            await self._assert_released_links_land_by_a_later_round(
+                scene, rnd, rechained=('F1', 'F2'), alone=('S',),
+            )
 
     async def test_an_abandoned_round_releases_the_links(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -431,7 +451,9 @@ class TestEAChainRoundThatDoesNotAdoptReleasesItsLinks:
         ) as rnd:
             await wait_responsive(s_entered.wait(), label="S's tip verify under way")
             rnd.reqs['S'].result.cancel()
-            await self._assert_released_links_land_by_a_later_round(scene, rnd, s_status='abandoned')
+            await self._assert_released_links_land_by_a_later_round(
+                scene, rnd, rechained=('F1', 'F2'),
+            )
 
 
 async def _tip_passed_and_landed_its_head(
@@ -979,59 +1001,142 @@ async def _main_sha(scene: _Scene) -> str:
     return sha.strip()
 
 
-class TestGTheRebasedHeadChainsAheadOfItsReparkedSuccessor:
-    """G: PRD D3 with D5. The gate re-verify dispatches H's rebased commit alone
-    in the verify frontier, so it chains the followers buffered in the lane,
-    and S, re-parked behind it, re-anchors on the chain tip.
+_GATE_SCENE = ('H', 'S', 'F1', 'F2')
 
-    ``chain_snapshot()`` reads the lane buffers and not the redispatch park, so
-    the newer F1 and F2 land before S: every tree is sound, FIFO is not.
+
+@contextlib.asynccontextmanager
+async def _gate_reverified_head(
+    scene: _Scene,
+) -> AsyncIterator[tuple[_Lane, dict[str, MergeOutcome]]]:
+    """H verifies on the one host while S merges on it and the merger holds F1
+    and F2 in the lane; main moves, H's verify passes, and H's gate decides a
+    full re-verify of its rebased commit. Yields once every request has an
+    outcome, with the lane still running."""
+    reqs = await _requests(scene, *_GATE_SCENE)
+    h_entered, release_h = asyncio.Event(), asyncio.Event()
+    verifier = _FirstVerifyScripted({'H': hangs_until(release_h, entered=h_entered)})
+    async with _running(scene, verifier=verifier, remotes=[], speculation_depth=3) as run:
+        run.put(reqs['H'])
+        await wait_responsive(
+            h_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            label="H's verify under way on local",
+        )
+        run.put(reqs['S'], reqs['F1'], reqs['F2'])
+        await _until(
+            lambda: (
+                lane_state(run.lane, reqs['S'].request_id) in _AWAITING_DISPATCH
+                and run.lane.unfrozen_suffix() == (
+                    reqs['F1'].request_id, reqs['F2'].request_id,
+                )
+            ),
+            label='S merged on H and waiting for the host, F1 and F2 buffered',
+        )
+        await _move_main_by_a_foreign_commit(scene)
+        release_h.set()
+        yield run, {
+            name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
+            for name in _GATE_SCENE
+        }
+
+
+def _h_verify_rows(scene: _Scene) -> list[tuple[int, bool]]:
+    return [
+        (event['data']['chain_items'], event['data']['speculative'])
+        for event in _verify_events_for(scene, {'H'})
+    ]
+
+
+async def _assert_h_landed_first_and_its_successors_chained(
+    scene: _Scene, run: _Lane, outcomes: dict[str, MergeOutcome],
+) -> None:
+    assert {n: o.status for n, o in outcomes.items()} == dict.fromkeys(_GATE_SCENE, 'done')
+    assert _gate_decided_reverify(scene, 'H')
+    landed = await _landed_task_files(scene)
+    assert (landed[:1], sorted(landed)) == (['H'], ['F1', 'F2', 'H', 'S']), landed
+    assert [outcomes[name].landed_via_chain for name in _GATE_SCENE[1:]] == [1, 1, 1]
+    assert run.lane.two_layer_invariants(await _main_sha(scene)) == []
+    _assert_no_live_permit(run.lane)
+    assert _reservations(run.lane) == []
+
+
+class _MainMovesAtTheGateOf(EventStore):
+    """An event store that moves main the moment *task_id*'s gate decides a
+    full re-verify: after the gate rebased the head, before its dispatch.
+
+    Plumbing takes no index lock and touches no worktree, so this synchronous
+    move inside the lane's loop cannot race the lane's merge worktrees. The
+    commit is tree-identical, so ``_landed_task_files`` reads nothing new.
     """
 
-    async def test_the_reparked_successor_lands_once_on_the_chain_tip(
+    def __init__(self, db_path: Path, run_id: str, *, repo: Path, task_id: str) -> None:
+        super().__init__(db_path, run_id)
+        self._repo = repo
+        self._task_id = task_id
+        self.moved_main = False
+
+    def emit(self, event_type: EventType, **fields: Any) -> None:
+        if not self.moved_main and self._gate_decides_reverify(event_type, fields):
+            self._move_main()
+            self.moved_main = True
+        super().emit(event_type, **fields)
+
+    def _gate_decides_reverify(self, event_type: EventType, fields: dict[str, Any]) -> bool:
+        return (
+            event_type is EventType.merge_reverify_gate
+            and fields.get('task_id') == self._task_id
+            and (fields.get('data') or {}).get('reverify') is True
+        )
+
+    def _move_main(self) -> None:
+        old = self._git('rev-parse', 'main')
+        new = self._git(
+            'commit-tree', f'{old}^{{tree}}', '-p', old, '-m', 'Foreign landing at the gate',
+        )
+        self._git('update-ref', 'refs/heads/main', new, old)
+
+    def _git(self, *argv: str) -> str:
+        done = subprocess.run(
+            ['git', *argv], cwd=self._repo, check=True, capture_output=True, text=True,
+        )
+        return done.stdout.strip()
+
+
+class TestGTheRebasedHeadReverifiesItsOwnTreeUnchained:
+    """G: PRD D3 as amended by task 10721.
+
+    A gate re-verify verifies the rebased head's own tree alone, and H lands
+    first. The successors re-parked and buffered behind it land after it, and
+    still chain on their own dispatch.
+    """
+
+    async def test_the_rebased_heads_reverify_is_unchained(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """S, merged on H, waits for the one host, so the merger holds F1 and F2
-        in the lane; main moves while H verifies, and H's gate re-verifies."""
         scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
-        reqs = await _requests(scene, 'H', 'S', 'F1', 'F2')
-        h_entered, release_h = asyncio.Event(), asyncio.Event()
-        verifier = _FirstVerifyScripted({'H': hangs_until(release_h, entered=h_entered)})
-        async with _running(scene, verifier=verifier, remotes=[], speculation_depth=3) as run:
-            run.put(reqs['H'])
-            await wait_responsive(
-                h_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
-                label="H's verify under way on local",
-            )
-            run.put(reqs['S'], reqs['F1'], reqs['F2'])
-            await _until(
-                lambda: (
-                    lane_state(run.lane, reqs['S'].request_id) in _AWAITING_DISPATCH
-                    and run.lane.unfrozen_suffix() == (
-                        reqs['F1'].request_id, reqs['F2'].request_id,
-                    )
-                ),
-                label='S merged on H and waiting for the host, F1 and F2 buffered',
-            )
+        async with _gate_reverified_head(scene) as (run, outcomes):
+            assert _h_verify_rows(scene) == [(1, False), (1, False)]
+            await _assert_h_landed_first_and_its_successors_chained(scene, run, outcomes)
 
-            await _move_main_by_a_foreign_commit(scene)
-            release_h.set()
-            names = ('H', 'S', 'F1', 'F2')
-            outcomes = {
-                name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
-                for name in names
-            }
-            assert {n: o.status for n, o in outcomes.items()} == dict.fromkeys(names, 'done')
-            assert _gate_decided_reverify(scene, 'H')
+    async def test_a_rebased_head_re_merged_at_its_dispatch_still_verifies_unchained(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Main moves again between the gate's rebase and H's dispatch, so
+        Mechanism 2 replaces H with a fresh re-merge onto main."""
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        events = _MainMovesAtTheGateOf(
+            db_path=tmp_path / 'events-gate.db', run_id='gate-moves-main',
+            repo=scene.git_ops.project_root, task_id='H',
+        )
+        scene = dataclasses.replace(scene, events=events)
+        async with _gate_reverified_head(scene) as (run, outcomes):
+            assert events.moved_main
             assert [
-                (e['data']['chain_items'], e['data']['speculative'])
-                for e in _verify_events_for(scene, {'H'})
-            ] == [(1, False), (3, False)]
-            assert [outcomes[n].landed_via_chain for n in ('F1', 'F2')] == [1, 1]
-            assert await _landed_task_files(scene) == ['H', 'F1', 'F2', 'S']
-            assert run.lane.two_layer_invariants(await _main_sha(scene)) == []
-            _assert_no_live_permit(run.lane)
-            assert _reservations(run.lane) == []
+                event['data']['reason']
+                for event in events.fetch_events_by_type(EventType.speculative_discard)
+                if event['task_id'] == 'H'
+            ] == ['main_advanced']
+            assert _h_verify_rows(scene) == [(1, False), (1, False)]
+            await _assert_h_landed_first_and_its_successors_chained(scene, run, outcomes)
 
 
 class TestCAnItemBehindTheChainStacksOnTheChainTip:
@@ -1129,3 +1234,244 @@ class TestTheMergerStacksOnWhatTheDispatchVerifies:
             outcome = await wait_responsive(reqs['S'].result, label='S outcome')
             assert outcome.status == 'done', outcome
             assert await _landed_task_files(scene) == ['S']
+
+
+_FirstBuild = Callable[..., Awaitable[Any]]
+"""``(real_build_chain, *args, **kwargs)``: what the first chain build does instead."""
+
+
+def _patch_first_build(monkeypatch: pytest.MonkeyPatch, first: _FirstBuild) -> None:
+    """Route the FIRST ``build_chain`` call through *first*; every later one builds for real."""
+    real_build = merge_queue.build_chain
+    builds = 0
+
+    async def _build(*args: Any, **kwargs: Any) -> Any:
+        nonlocal builds
+        builds += 1
+        if builds == 1:
+            return await first(real_build, *args, **kwargs)
+        return await real_build(*args, **kwargs)
+
+    monkeypatch.setattr('orchestrator.merge_lane.worker.build_chain', _build)
+
+
+def _held_until(entered: asyncio.Event, release: asyncio.Event) -> _FirstBuild:
+    async def _held(real_build: _FirstBuild, *args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await real_build(*args, **kwargs)
+    return _held
+
+
+async def _raises(real_build: _FirstBuild, *args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError('chain build exploded')
+
+
+async def _never_returns(real_build: _FirstBuild, *args: Any, **kwargs: Any) -> Any:
+    await asyncio.Event().wait()
+
+
+def _entry_tree(lane: MergeLane, request: MergeRequest) -> dict[str, Any]:
+    entry = lane_entry(lane, request.request_id)
+    assert entry is not None and entry['tree'] is not None, request.task_id
+    return entry['tree']
+
+
+def _all_done(outcomes: dict[str, MergeOutcome]) -> bool:
+    return {n: o.status for n, o in outcomes.items()} == dict.fromkeys(outcomes, 'done')
+
+
+class TestHTheChainBuildsInsideTheVerifyTask:
+    """H (task 7824): a dispatch decides and reserves its chain, and its verify
+    task builds it, so the verifier loop stays live for the whole build."""
+
+    async def test_a_green_head_finalizes_and_lands_while_s_builds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """S's tree is resolved at dispatch: H landing mid-build leaves its root
+        the main that H was built on."""
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        build_entered, release_build = asyncio.Event(), asyncio.Event()
+        _patch_first_build(monkeypatch, _held_until(build_entered, release_build))
+        release_s, s_entered = asyncio.Event(), asyncio.Event()
+        async with _deep_round(
+            scene, ('F1', 'F2'), s_script=hangs_until(release_s, entered=s_entered),
+        ) as rnd:
+            lane, reqs = rnd.lane, rnd.reqs
+            main_before_h = await _main_sha(scene)
+            await wait_responsive(build_entered.wait(), label="S's chain build under way")
+            await rnd.land_head_and_p()
+            assert _reservations(lane) == [{
+                'owner_task_id': 'S', 'link_task_ids': ['F1', 'F2'],
+                'tip': None, 'seconds_left': None,
+            }]
+            s_entry = lane_entry(lane, reqs['S'].request_id)
+            assert s_entry is not None and s_entry['tree'] is None
+
+            release_build.set()
+            await wait_responsive(s_entered.wait(), label="S's tip verify under way")
+            (row,) = _reservations(lane)
+            s_tree = _entry_tree(lane, reqs['S'])
+            release_s.set()
+            outcomes = await _outcomes(rnd, ('S', 'F1', 'F2'))
+
+            members = s_tree['members']
+            assert [m['task_id'] for m in members][-3:] == ['S', 'F1', 'F2']
+            assert [m['task_id'] for m in members if m['own']] == ['S', 'F1', 'F2']
+            assert members[-1]['merge_commit'] == row['tip']
+            assert s_tree['root_commit'] == main_before_h
+            assert _all_done(outcomes)
+            assert [outcomes[n].landed_via_chain for n in ('S', 'F1', 'F2')] == [1, 1, 1]
+            assert await _landed_task_files(scene) == ['H', 'P', 'S', 'F1', 'F2']
+            (s_verify,) = _verify_events_for(scene, {'S'})
+            assert s_verify['data']['chain_items'] == 3
+            assert s_verify['data']['chain_build_ms'] is not None
+            assert len(scene.lane_releases) == 1, scene.lane_releases
+            assert _reservations(lane) == []
+            _assert_no_live_permit(lane)
+
+    async def test_a_head_alone_chains_while_a_second_entry_dispatches_mid_build(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Epsilon (task 8527): H was merged and S stacked on it while chains
+        were off. A reload turns them on before H dispatches, alone in the
+        frontier, and reserves F1 and F2. S dispatches onto the other host
+        mid-build, sits behind H, and lands after H's chain."""
+        deep = MergeDeepConfig(
+            chain_cap=0, chain_build_timeout_secs=300,
+            chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
+        )
+        scene = _scene(tmp_path, monkeypatch, merge_deep=deep)
+        reqs = await _requests(scene, 'H', 'S', 'F1', 'F2')
+        build_entered, release_build = asyncio.Event(), asyncio.Event()
+        s_entered = asyncio.Event()
+        other_host = FakeRemoteRunner('other-host', entered=s_entered)
+        async with _running(
+            scene, verifier=FakeVerifier(), remotes=[other_host], speculation_depth=1,
+        ) as run:
+            lane = run.lane
+            allocator = lane.ensure_host_allocator(scene.config)
+            local_lease = allocator.acquire_local(lambda: None)
+            remote_lease = allocator.acquire_remote()
+            assert local_lease is not None and remote_lease is not None
+            run.put(reqs['H'], reqs['S'], reqs['F1'], reqs['F2'])
+            await _until(
+                lambda: (
+                    lane_state(lane, reqs['S'].request_id) in _AWAITING_DISPATCH
+                    and lane.unfrozen_suffix() == (reqs['F1'].request_id, reqs['F2'].request_id)
+                ),
+                label='H and S merged hold-less and waiting for a host, F1 and F2 buffered',
+            )
+            assert lane_state(lane, reqs['H'].request_id) in _AWAITING_DISPATCH
+
+            scene.config.merge_deep.chain_cap = 3
+            _patch_first_build(monkeypatch, _held_until(build_entered, release_build))
+            await allocator.release(local_lease)
+            await wait_responsive(build_entered.wait(), label="H's chain build under way")
+            rows = [(r['owner_task_id'], r['link_task_ids']) for r in _reservations(lane)]
+            assert rows == [('H', ['F1', 'F2'])]
+
+            await allocator.release(remote_lease)
+            await wait_responsive(s_entered.wait(), label="S's verify under way mid-build")
+            assert [r['owner_task_id'] for r in _reservations(lane)] == ['H']
+
+            release_build.set()
+            outcomes = {
+                name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
+                for name in ('H', 'S', 'F1', 'F2')
+            }
+            assert _all_done(outcomes)
+            assert [outcomes[n].landed_via_chain for n in ('H', 'F1', 'F2')] == [1, 1, 1]
+            assert await _landed_task_files(scene) == ['H', 'F1', 'F2', 'S']
+            cancelled = [
+                event for event in scene.events.fetch_events_by_type(
+                    EventType.merge_verify_cancelled,
+                ) if event.get('task_id') == 'H'
+            ]
+            assert cancelled == []
+            assert _reservations(lane) == []
+            _assert_no_live_permit(lane)
+
+    @pytest.mark.parametrize('failure', [
+        'raise',
+        pytest.param('timeout', marks=pytest.mark.timing(
+            reason='chain_build_timeout_secs overrun degrades to the adjacent verify',
+        )),
+    ])
+    async def test_a_failed_or_timed_out_build_degrades_to_s_own_verify_in_the_same_task(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture, failure: str,
+    ) -> None:
+        build_timeout = 0.2 if failure == 'timeout' else 300.0
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep(build_timeout=build_timeout))
+        _patch_first_build(monkeypatch, _raises if failure == 'raise' else _never_returns)
+        caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
+        release_s, s_entered = asyncio.Event(), asyncio.Event()
+        async with _deep_round(
+            scene, ('F1', 'F2'), s_script=hangs_until(release_s, entered=s_entered),
+        ) as rnd:
+            lane, reqs = rnd.lane, rnd.reqs
+            await wait_responsive(s_entered.wait(), label="S's own verify under way")
+            scene.config.merge_deep.chain_build_timeout_secs = 300.0
+            assert _reservations(lane) == []
+            s_tree = _entry_tree(lane, reqs['S'])
+            assert [m['task_id'] for m in s_tree['members'] if m['own']] == ['S']
+            release_s.set()
+            await rnd.land_head_and_p()
+            outcomes = await _outcomes(rnd, ('S', 'F1', 'F2'))
+
+            assert _all_done(outcomes)
+            assert outcomes['S'].landed_via_chain is None
+            (s_verify,) = _verify_events_for(scene, {'S'})
+            assert (s_verify['data']['chain_items'], s_verify['data']['chain_build_ms']) == (1, None)
+            assert rnd.verifier.verified.count('S') == 1
+            assert lane.speculation_accounting_violations() == []
+        exceeded = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and 'exceeded' in r.getMessage()
+        ]
+        assert len(exceeded) == (1 if failure == 'timeout' else 0), exceeded
+
+    async def test_a_cascade_cancelling_s_mid_build_leaks_no_lane_lease_permit_or_hold(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """S's real build holds a lane, stalled in its first merge, when P's
+        abandonment cascades over S. The lane and the reservation come back,
+        and the merger's hold on S is decided, so S, F1 and F2 still land."""
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        merge_entered, never = asyncio.Event(), asyncio.Event()
+        real_merge = scene.git_ops.merge_branch_into_worktree
+        merges = 0
+
+        async def _first_merge_stalls(lane: Path, branch: str) -> Any:
+            nonlocal merges
+            merges += 1
+            if merges == 1:
+                merge_entered.set()
+                await never.wait()
+            return await real_merge(lane, branch)
+
+        monkeypatch.setattr(scene.git_ops, 'merge_branch_into_worktree', _first_merge_stalls)
+        async with _deep_round(scene, ('F1', 'F2'), s_script=passes()) as rnd:
+            lane, reqs = rnd.lane, rnd.reqs
+            await wait_responsive(merge_entered.wait(), label="S's chain build holds a lane")
+            rnd.release_head.set()
+            outcome = await wait_responsive(reqs['H'].result, label='H landed mid-build')
+            assert outcome.status == 'done', outcome
+            assert scene.lane_releases == []
+            reqs['P'].result.cancel()
+            await _until(
+                lambda: bool(scene.lane_releases),
+                label="the cascade gave S's chain lane back",
+                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            )
+            assert len(scene.lane_releases) == 1, scene.lane_releases
+            rnd.release_p.set()
+            outcomes = await _outcomes(rnd, ('S', 'F1', 'F2'))
+
+            assert _all_done(outcomes)
+            assert _reservations(lane) == []
+            assert lane.worktree_ledger_violations(grace_secs=0.0) == []
+            assert lane.speculation_accounting_violations() == []
+            assert lane.ensure_host_allocator(scene.config).free_host_count() == 3
+            _assert_no_live_permit(lane)

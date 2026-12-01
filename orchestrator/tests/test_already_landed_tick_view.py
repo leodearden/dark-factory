@@ -57,6 +57,29 @@ class TestAlreadyLandedTickView:
         pytest.raises(
             dataclasses.FrozenInstanceError, setattr, view, 'local_branches', frozenset(),
         )
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, view, 'main_sha', None)
+
+    async def test_reader_snapshots_main_s_tip(self, git_ops: GitOps):
+        view = await read_already_landed_tick_view(git_ops)
+
+        main_tip = await git_ops.resolve_branch_sha('main')
+        assert main_tip is not None and len(main_tip) == 40
+        assert view.main_sha == main_tip
+
+    async def test_a_fresh_view_sees_a_moved_main_while_an_earlier_one_keeps_its_tip(
+        self, git_ops: GitOps,
+    ):
+        earlier = await read_already_landed_tick_view(git_ops)
+        await _land_and_delete_branch(git_ops, 'moves-main')
+
+        later = await read_already_landed_tick_view(git_ops)
+
+        assert later.main_sha == await git_ops.resolve_branch_sha('main')
+        assert earlier.main_sha is not None
+        assert later.main_sha != earlier.main_sha
+
+    async def test_a_view_built_without_main_sha_has_main_unknown(self):
+        assert AlreadyLandedTickView(local_branches=frozenset()).main_sha is None
 
     async def test_a_never_created_unmarked_branch_abstains(self, git_ops: GitOps):
         view = await read_already_landed_tick_view(git_ops)

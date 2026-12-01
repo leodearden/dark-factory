@@ -4,7 +4,7 @@ Resolves PRD open-Q4 (failed-spawn/gone-window glyph set): the six Status
 members fold into four glyphs -- awaiting-input is "blocked on you",
 running/launching are "working", idle is "idle", and exited/
 failed-to-start are "dead". An unrecognized/foreign status degrades to
-'?' rather than raising (additive-safe, mirroring session_registry's own
+'?' rather than raising (additive-safe, mirroring session_records's own
 no-coerce policy for spawn_mode/display).
 """
 
@@ -13,9 +13,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from orchestrator.session_registry import TERMINAL_STATUSES, SessionRecord, Status
+from orchestrator.session_records import TERMINAL_STATUSES, SessionRecord, Status
 from textual.widgets import DataTable
 from textual.widgets.data_table import RowDoesNotExist
+
+from cockpit.backends import is_routed_kind
 
 _GLYPHS: dict[Status, str] = {
     Status.AWAITING_INPUT: '⏸',
@@ -52,15 +54,16 @@ _HEADLESS_MARKER = '·'
 
 
 def is_focusable(record: SessionRecord) -> bool:
-    """Can Enter raise a terminal for *record*? True iff it has a display.
+    """Can Enter raise a terminal for *record*? True iff it has a display of a routed kind.
 
     Restates decision_queue.resolve_target's SessionRecord branch, the code
-    app.py::_focus_slug actually runs. Importing it would be a cycle
-    (decision_queue imports this module), so test_session_table.py::
+    app.py::_focus_slug actually runs, and asks the backend routing table
+    whether that kind has a backend. Importing resolve_target would be a
+    cycle (decision_queue imports this module), so test_session_table.py::
     TestFocusMarker::test_agrees_with_resolve_target is what holds the two
     statements together.
     """
-    return record.display is not None
+    return record.display is not None and is_routed_kind(record.display.kind)
 
 
 def focus_marker(record: SessionRecord) -> str:
@@ -68,9 +71,9 @@ def focus_marker(record: SessionRecord) -> str:
 
     Both states get a present, distinct glyph rather than one marked and
     the other blank, since a mostly-empty column reads as "not populated
-    yet" rather than "nothing to raise". Total over any record shape: any
-    display at all reads focusable, unrecognized kinds included (fail-soft,
-    PRD §2 -- an unknown kind is still a real terminal).
+    yet" rather than "nothing to raise". Total over any record shape: a
+    display whose kind no backend serves reads unfocusable, as Enter on it
+    reports no focus backend.
     """
     return _FOCUSABLE_MARKER if is_focusable(record) else _HEADLESS_MARKER
 

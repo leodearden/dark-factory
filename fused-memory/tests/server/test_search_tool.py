@@ -18,7 +18,7 @@ from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService, SearchResults
+from fused_memory.services.memory_service import SearchResults
 
 _PROJECT_ID = 'dark_factory'
 
@@ -379,27 +379,25 @@ class TestSearchToolBackendReadTimeoutSurfacing:
     """
 
     @staticmethod
-    def _service(mock_config, instance_search):
+    def _service(mock_config, build_memory_service, instance_search):
         """Real MemoryService over a REAL Mem0Backend whose mem0 instance is mocked.
 
         Only `_get_instance` is patched — the swallow under test lives in
         `Mem0Backend.search` itself, between that call and the service.
         """
-        service = MemoryService(mock_config)
         backend = Mem0Backend(mock_config)
         backend._read_timeout = 0.05
         instance = MagicMock()
         instance.search = instance_search
-        service.mem0 = backend
         # Graphiti is never selected (stores=['mem0']), but stub it so a wiring
         # slip surfaces as a failed assertion rather than a real connection.
-        service.graphiti = MagicMock()
+        service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=backend)
         service.graphiti.search = AsyncMock(return_value=[])
         service.graphiti.search_nodes = AsyncMock(return_value=[])
         return service, patch.object(backend, '_get_instance', AsyncMock(return_value=instance))
 
     @pytest.mark.asyncio
-    async def test_backend_read_timeout_surfaces_as_degraded(self, mock_config):
+    async def test_backend_read_timeout_surfaces_as_degraded(self, mock_config, build_memory_service):
         """An inner mem0 read timeout -> degraded=True, failed_stores=['mem0'],
         and a diagnostic naming the inner variant.
 
@@ -411,7 +409,7 @@ class TestSearchToolBackendReadTimeoutSurfacing:
         tells them apart.
         """
         service, patcher = self._service(
-            mock_config, AsyncMock(side_effect=TimeoutError('too slow'))
+            mock_config, build_memory_service, AsyncMock(side_effect=TimeoutError('too slow'))
         )
         server = create_mcp_server(service)
 
@@ -444,7 +442,7 @@ class TestSearchToolBackendReadTimeoutSurfacing:
         )
 
     @pytest.mark.asyncio
-    async def test_genuinely_empty_store_stays_clean(self, mock_config):
+    async def test_genuinely_empty_store_stays_clean(self, mock_config, build_memory_service):
         """CONTRAST: a store that promptly returns no results stays CLEAN.
 
         The other half of the acceptance — an empty store and a timed-out store
@@ -453,7 +451,7 @@ class TestSearchToolBackendReadTimeoutSurfacing:
         the fix ever makes the clean path noisy.  Green both before and after.
         """
         service, patcher = self._service(
-            mock_config, AsyncMock(return_value={'results': []})
+            mock_config, build_memory_service, AsyncMock(return_value={'results': []})
         )
         server = create_mcp_server(service)
 
@@ -490,13 +488,15 @@ class TestSearchToolGraphitiReadTimeoutSurfacing:
     """
 
     @staticmethod
-    def _service(mock_config, make_backend_over_fake_graphiti, fake):
+    def _service(mock_config, build_memory_service, make_backend_over_fake_graphiti, fake):
         mock_config.queue.backend_read_timeout_seconds = 0.05
-        service = MemoryService(mock_config)
-        service.graphiti = make_backend_over_fake_graphiti(mock_config, fake)
         # Mem0 is never selected (stores=['graphiti']), but stub it so a wiring
         # slip surfaces as a failed assertion rather than a real Qdrant call.
-        service.mem0 = MagicMock()
+        service = build_memory_service(
+            mock_config,
+            graphiti=make_backend_over_fake_graphiti(mock_config, fake),
+            mem0=MagicMock(),
+        )
         service.mem0.search = AsyncMock(return_value={'results': []})
         return service
 
@@ -509,12 +509,12 @@ class TestSearchToolGraphitiReadTimeoutSurfacing:
 
     @pytest.mark.asyncio
     async def test_backend_read_timeout_surfaces_as_degraded(
-        self, mock_config, make_backend_over_fake_graphiti,
+        self, mock_config, build_memory_service, make_backend_over_fake_graphiti,
     ):
         """An inner Graphiti read timeout -> degraded=True, failed_stores=['graphiti'],
         and one diagnostic whose `reason == 'exception'` marks the INNER budget."""
         service = self._service(
-            mock_config, make_backend_over_fake_graphiti, _HangingSearchGraphitiClient(),
+            mock_config, build_memory_service, make_backend_over_fake_graphiti, _HangingSearchGraphitiClient(),
         )
 
         result = await self._search_graphiti(service)
@@ -536,11 +536,11 @@ class TestSearchToolGraphitiReadTimeoutSurfacing:
 
     @pytest.mark.asyncio
     async def test_genuinely_empty_store_stays_clean(
-        self, mock_config, make_backend_over_fake_graphiti,
+        self, mock_config, build_memory_service, make_backend_over_fake_graphiti,
     ):
         """CONTRAST: a Graphiti store with no edges answers promptly and stays CLEAN."""
         service = self._service(
-            mock_config, make_backend_over_fake_graphiti, FakeGraphitiClient(),
+            mock_config, build_memory_service, make_backend_over_fake_graphiti, FakeGraphitiClient(),
         )
 
         result = await self._search_graphiti(service)

@@ -3600,9 +3600,11 @@ class TestTheLiveExtendNeverWritesBelowProductionK:
 # and are not a general harness for this file.
 
 
-def _fake_config():
+def _fake_config(recon_dir):
     """A config shaped like the two attributes paths the driver walks."""
     config = types.SimpleNamespace(
+        reconciliation=types.SimpleNamespace(data_dir=str(recon_dir)),
+        taskmaster=None,
         mem0=types.SimpleNamespace(
             collection_prefix='fused',  # the DEFAULT — nothing under it is reapable
             qdrant_url='http://localhost:6333',
@@ -3615,7 +3617,7 @@ def _fake_config():
         ),
         queue=types.SimpleNamespace(data_dir='./data/queue'),
     )
-    config.model_copy = lambda deep=False: _fake_config()
+    config.model_copy = lambda deep=False: _fake_config(recon_dir)
     return config
 
 
@@ -3624,8 +3626,9 @@ class _FakeMemoryService:
 
     initialize_raises = False
 
-    def __init__(self, config):
+    def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
+        self.write_journal = write_journal
         self.mem0 = object()
         self.closed = False
 
@@ -3635,6 +3638,7 @@ class _FakeMemoryService:
 
     async def close(self):
         self.closed = True
+        await self.write_journal.close()
 
 
 @pytest.mark.asyncio
@@ -3649,7 +3653,7 @@ class TestFetchProductionRankingsHoldsALease:
     """
 
     @staticmethod
-    def _install_doubles(monkeypatch, *, initialize_raises=False):
+    def _install_doubles(monkeypatch, tmp_path, *, initialize_raises=False):
         """Patch the driver's seams at their source; return the observations.
 
         `drop_collections` is the first statement in the driver's `try`, so
@@ -3673,16 +3677,16 @@ class TestFetchProductionRankingsHoldsALease:
             return {'queries': {}}
 
         monkeypatch.setattr(_FakeMemoryService, 'initialize_raises', initialize_raises)
-        monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', _fake_config)
+        monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _fake_config(tmp_path / 'recon'))
         monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
         monkeypatch.setattr(bake, 'drop_collections', _drop_and_look)
         monkeypatch.setattr(bake, 'seed_arm', _seed)
         monkeypatch.setattr(bake, 'fetch_arm', _fetch)
         return reaper, at_drop
 
-    async def test_a_lease_is_live_when_the_pre_run_sweep_fires(self, monkeypatch):
+    async def test_a_lease_is_live_when_the_pre_run_sweep_fires(self, monkeypatch, tmp_path):
         mod = _mod()
-        reaper, at_drop = self._install_doubles(monkeypatch)
+        reaper, at_drop = self._install_doubles(monkeypatch, tmp_path)
 
         await mod.fetch_production_rankings([], project_suffix='utest')
 
@@ -3690,16 +3694,16 @@ class TestFetchProductionRankingsHoldsALease:
         assert len(at_drop[0]) == 1, at_drop[0]
         assert mod.__name__ in at_drop[0][0]['owner'], at_drop[0][0]['owner']
 
-    async def test_the_lease_is_released_once_the_call_returns(self, monkeypatch):
+    async def test_the_lease_is_released_once_the_call_returns(self, monkeypatch, tmp_path):
         mod = _mod()
-        reaper, _ = self._install_doubles(monkeypatch)
+        reaper, _ = self._install_doubles(monkeypatch, tmp_path)
 
         await mod.fetch_production_rankings([], project_suffix='utest')
 
         assert reaper.live_leases() == []
 
     async def test_the_reaper_is_resolved_before_any_resource_is_acquired(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """The same acquisition-window property `run_bake_off` carries.
 
@@ -3707,8 +3711,8 @@ class TestFetchProductionRankingsHoldsALease:
         service is built right after it, both before the `with`.  A
         `bake.load_cleanup_script()` evaluated in the `with` header would sit
         after both and before the `try` — the one window where a raise
-        (`_load_sibling_script` raises `FixtureError` when the spec cannot be
-        built) leaks the directory and skips `close()`.
+        (a sibling whose body raises on first load propagates out of
+        `load_script`) leaks the directory and skips `close()`.
 
         Asserted as "NO resolution happens once a resource exists": the
         `ephemeral_collection_prefix()` call above resolves the reaper either
@@ -3718,7 +3722,7 @@ class TestFetchProductionRankingsHoldsALease:
 
         mod = _mod()
         bake = _bake_off()
-        self._install_doubles(monkeypatch)
+        self._install_doubles(monkeypatch, tmp_path)
         order: list[str] = []
         resolve = bake.load_cleanup_script
         mkdtemp = tempfile.mkdtemp
@@ -3740,7 +3744,7 @@ class TestFetchProductionRankingsHoldsALease:
         assert 'reaper' in order, order
         assert 'reaper' not in order[order.index('queue_dir'):], order
 
-    async def test_the_raising_flag_is_restored_rather_than_left_set(self):
+    async def test_the_raising_flag_is_restored_rather_than_left_set(self, tmp_path):
         """`initialize_raises` is a CLASS attribute, so setting it directly
         would leave the double raising for the rest of the pytest process.
 
@@ -3753,16 +3757,16 @@ class TestFetchProductionRankingsHoldsALease:
         itself depend on collection order.
         """
         with pytest.MonkeyPatch.context() as patcher:
-            self._install_doubles(patcher, initialize_raises=True)
+            self._install_doubles(patcher, tmp_path, initialize_raises=True)
             assert _FakeMemoryService.initialize_raises is True
 
         assert _FakeMemoryService.initialize_raises is False
 
-    async def test_the_lease_is_released_when_the_service_raises(self, monkeypatch):
+    async def test_the_lease_is_released_when_the_service_raises(self, monkeypatch, tmp_path):
         """A failed pass must not hold the cron off any more than a failed
         bake-off does."""
         mod = _mod()
-        reaper, _ = self._install_doubles(monkeypatch, initialize_raises=True)
+        reaper, _ = self._install_doubles(monkeypatch, tmp_path, initialize_raises=True)
 
         with pytest.raises(RuntimeError, match='qdrant unreachable'):
             await mod.fetch_production_rankings([], project_suffix='utest')

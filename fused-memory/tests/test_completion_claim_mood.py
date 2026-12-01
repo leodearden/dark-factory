@@ -2,8 +2,9 @@
 
 A completion marker only makes a claim when the writer ASSERTS it. Quoted
 text, modal forms, conditional/interrogative/imperative scopes, present-tense
-temporal clauses and attributive participles mention a task's landing without
-asserting it, and the reify escalations behind this task
+temporal clauses, attributive participles and reported descriptions ('memory M
+describes task N as landed') mention a task's landing without asserting it, and
+the reify escalations behind this task
 (esc-unverified-claim-5471-*, -7407-3, -8246-5, -6020-2, -5023-2) were each
 tagged for exactly that confusion. Refs governed by a contingency, necessity or
 simulation head are covered too, as are premise notes whose 'dependency N' is
@@ -91,6 +92,47 @@ _ESC_433_1_CLAIM = (
 _ESC_506_1_CLAIM = (
     'measured on 2026-11-02 the full suite on task 506\'s merged tree took 692 s '
     'for 5778 tests under host load ~100 on 32 cores (604 s for 5737 at 17:20 the same day)'
+)
+
+
+# Verbatim from dark_factory esc-unverified-claim-6670-1: 6671 was folded INTO task 6670, pending when written.
+_ESC_6670_1_CLAIM = (
+    'The harness/workflow wiring, including on_host_readmitted → HostPool.note_readmitted, '
+    'is owned by pending task 6670 (6671 δ2 was merged into it 2026-11-01)'
+)
+
+
+# Verbatim from dark_factory esc-unverified-claim-9007-1: 10625 asked that 9007 be cancelled, pending when written.
+_ESC_9007_1_CLAIM = (
+    'Task 10625 (info-l0-router, esc-6646-3) asked only that task 9007 be cancelled or folded '
+    'into task 9631, which is a task-store disposition with no code left to change'
+)
+
+
+# Verbatim from dark_factory esc-unverified-claim-7364-1 (Mem0 1495021a): 7364 was pending when written.
+_ESC_7364_1_CLAIM = (
+    'Memory 9ff081c8-1984-478e-95b4-9569284166ca describes task 7364 (OrchestratorConfig '
+    'refusing a fused_memory.project_id that differs from the basename id) as landed'
+)
+
+
+# Verbatim from dark_factory Mem0 9bf114af, a precedent correction disputing the description it reports.
+_ESC_183_3_PRECEDENT = (
+    'Design-rationale memory 89939e89-5159-4b9f-bd93-52bcfaece322 and reconciliation finding '
+    'b5505a02-f9c7-425d-8b0b-9024c419662d (run ca07417d) described task 107 as having landed a '
+    'tally-checking pytest guard, and that description seeded solar_challenge_platform task '
+    "183's action items 2 and 3"
+)
+
+
+# Verbatim from reify Mem0 334cb1c4, the clause after its ';': a true filing claim on #2228.
+_REIFY_334CB1C4_CLAUSE = 'the task it described had already been filed as #2228 by another session'
+
+
+# Verbatim from dark_factory Mem0 059e1429: a true applied_work claim on task 1973.
+_DARK_FACTORY_059E1429_CLAUSE = (
+    "Escalation/brief prose describing U2 as 'deferred/absent' was stale relative to "
+    "task 1973's landed work"
 )
 
 
@@ -221,6 +263,102 @@ class TestModalFormsAreNotClaims:
     )
     def test_a_modal_elsewhere_leaves_the_claim(self, text):
         assert _triples(text) == [('applied_work', 'task', '5422')]
+
+    @pytest.mark.parametrize(
+        ('text', 'project'),
+        [
+            pytest.param(_ESC_9007_1_CLAIM, 'dark_factory', id='esc-unverified-claim-9007-1'),
+            pytest.param('requested that task 5422 be merged', 'reify', id='requested-merged'),
+            pytest.param(
+                'proposed that task 5422 be closed as duplicate', 'reify', id='proposed-closed-as',
+            ),
+            pytest.param('let task 5422 be merged first', 'reify', id='let-complement'),
+            pytest.param(
+                'asked that it be filed as tkt_0RRRC5AASJ9Z630VP4PCN9H376', 'reify',
+                id='asked-filed-as-ticket',
+            ),
+            pytest.param(
+                'PREREQUISITES: task 208 and task 762 must both be merged to main first.',
+                'solar_challenge_platform', id='solar-must-both-be-merged',
+            ),
+        ],
+    )
+    def test_a_marker_after_a_bare_be_is_not_a_claim(self, text, project):
+        assert _triples(text, project) == []
+
+    @pytest.mark.parametrize(
+        ('text', 'claim'),
+        [
+            pytest.param(
+                'asked that task 5422 be cancelled; task 5423 was cancelled',
+                ('disposition', 'task', '5423'),
+                id='indicative-clause-still-claims',
+            ),
+            pytest.param(
+                'task 5422 has been cancelled', ('disposition', 'task', '5422'),
+                id='been-is-not-be',
+            ),
+            pytest.param(
+                "task 5422's BE landed", ('applied_work', 'task', '5422'),
+                id='upper-case-BE-is-an-acronym',
+            ),
+            pytest.param(
+                'task 5422 BE merged into main', ('applied_work', 'task', '5422'),
+                id='upper-case-BE-before-the-marker',
+            ),
+        ],
+    )
+    def test_a_bare_be_elsewhere_leaves_the_claim(self, text, claim):
+        assert _triples(text) == [claim]
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param("it'll be when task 5422 has landed", id='contracted-will-when'),
+            pytest.param(
+                "the next step'll be after task 5422 has merged", id='contracted-will-after',
+            ),
+            pytest.param(
+                "the question'll be whether task 5422 has landed", id='contracted-will-whether',
+            ),
+            pytest.param("that'd be once #5422 has shipped", id='contracted-would-once'),
+            pytest.param("it'd be when task 5422 has landed", id='contracted-would-when'),
+            pytest.param('let it be if task 5422 has landed', id='let-if'),
+            pytest.param('let the rollout be after task 5422 has landed', id='let-after'),
+            pytest.param('the right moment would be once task 5422 has landed', id='modal-once'),
+            pytest.param('the plan was to be after task 5422 has landed', id='to-be-after'),
+            pytest.param(
+                "it'll be as soon as task 5422 has landed", id='multi-word-as-soon-as',
+            ),
+            pytest.param("it'll be in case task 5422 has landed", id='multi-word-in-case'),
+        ],
+    )
+    def test_a_mood_cue_after_be_keeps_its_scope(self, text):
+        assert _triples(text) == []
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param("it'd be after task 5422 landed", id='would-after-simple-past'),
+            pytest.param("it'll be once task 5422 landed", id='will-once-simple-past'),
+        ],
+    )
+    def test_a_past_tense_cue_scope_after_be_still_claims(self, text):
+        assert _triples(text) == [('applied_work', 'task', '5422')]
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param('if we let it be and task 5423 was merged', id='let-be-and'),
+            pytest.param('whether the plan be and task 5423 was merged', id='subjunctive-be-and'),
+            pytest.param('if it be while task 5423 has merged', id='subjunctive-be-while'),
+            pytest.param('if it be rather than task 5423 merged', id='be-rather-than'),
+            pytest.param('if it be - task 5423 was merged', id='be-spaced-dash'),
+            pytest.param('if it should be and task 5423 was merged', id='modal-be-and'),
+        ],
+    )
+    def test_a_barrier_after_be_still_ends_the_scope(self, text):
+        assert _triples(text) == [('applied_work', 'task', '5423')]
 
 
 class TestNonAssertiveScopes:
@@ -636,6 +774,54 @@ class TestNonAssertiveScopes:
     def test_a_merge_into_main_is_still_a_claim(self):
         assert _triples('task 5422 was merged into main') == [('applied_work', 'task', '5422')]
 
+    @pytest.mark.parametrize(
+        ('text', 'project'),
+        [
+            pytest.param(_ESC_6670_1_CLAIM, 'dark_factory', id='esc-unverified-claim-6670-1'),
+            pytest.param(
+                'branch task/5422 with main merged into it', 'reify',
+                id='main-merged-into-the-branch',
+            ),
+            pytest.param(
+                'task 5422 and task 5423 (5421 was merged into them)', 'reify',
+                id='merged-into-them',
+            ),
+        ],
+    )
+    def test_a_merge_into_a_pronoun_does_not_claim_its_antecedent(self, text, project):
+        assert _triples(text, project) == []
+
+    def test_a_merge_into_a_possessive_still_claims(self):
+        # Unlike 'it', 'its' can corefer with the marker's own subject.
+        assert _triples('task 5422 was merged into its target branch') == [
+            ('applied_work', 'task', '5422'),
+        ]
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param('task 5422 was merged into it', id='task'),
+            pytest.param('commit abc1234 was merged into it', id='commit'),
+        ],
+    )
+    def test_a_merged_into_it_on_the_subject_ref_is_an_accepted_residual(self, text):
+        # Accepted residual (task 8600): 'it' cannot be the subject itself, so this is a real landing
+        # claim the gate gives up. Over 96,955 Mem0 records and 42,351 Episodic nodes (2026-11-22),
+        # each of the 13 'merged into it/them' hits names the destination.
+        assert _triples(text) == []
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param('task 5422 merged into it as commit abc1234', id='as-complement'),
+            pytest.param('the fix was merged into it in commit abc1234', id='in-adjunct'),
+        ],
+    )
+    def test_a_commit_bound_forward_from_merged_into_it_is_an_accepted_residual(self, text):
+        # Blanking 'merged' also gives up the commit the merge produced, which the pronoun never
+        # names and a git probe would settle cheaply; the same corpus holds no such hit.
+        assert _triples(text) == []
+
     def test_a_possessive_merged_tree_is_an_accepted_residual(self):
         # Accepted residual (task 6824): over 93,986 Mem0 records (2026-11-16) about 39 of 42 possessive
         # participle claims assert the landing ('task 4105's landed fix'), so the gate keeps the reading;
@@ -742,3 +928,107 @@ class TestAttributiveMarkersBindForwardOnly:
     )
     def test_a_possessive_lead_still_claims_its_owner(self, text, ref):
         assert _triples(text) == [('applied_work', 'task', ref)]
+
+
+class TestReportedDescriptionsAreNotClaims:
+
+    @pytest.mark.parametrize(
+        ('text', 'project'),
+        [
+            pytest.param(_ESC_7364_1_CLAIM, 'dark_factory', id='esc-unverified-claim-7364-1'),
+            pytest.param(_ESC_183_3_PRECEDENT, 'dark_factory', id='esc-183-3-precedent'),
+            pytest.param('Memory M described task 5422 as having merged', 'reify', id='described'),
+            pytest.param(
+                'Memory M describing task 5422 as shipped is wrong', 'reify', id='describing',
+            ),
+            pytest.param('Task 5422 is described as landed in memory M', 'reify', id='passive'),
+            pytest.param('The PRD would describe task 5422 as landed', 'reify', id='modal'),
+            pytest.param(
+                'Memory M describes task 5422 as cancelled', 'reify', id='disposition',
+            ),
+            pytest.param(
+                'Memory M describes task 5422 as landed: that is wrong', 'reify',
+                id='scope-ends-at-colon',
+            ),
+            pytest.param('Memory M describes task 5422 as filed', 'reify', id='filing-family'),
+            pytest.param(
+                'Memory M describes task 5422 as already landed', 'reify',
+                id='filler-before-the-marker',
+            ),
+        ],
+    )
+    def test_a_describe_as_complement_is_not_a_claim(self, text, project):
+        assert _triples(text, project) == []
+
+    @pytest.mark.parametrize(
+        ('text', 'project', 'claim'),
+        [
+            pytest.param(
+                _REIFY_334CB1C4_CLAUSE, 'reify', ('filing_dispatch', 'task', '2228'),
+                id='filed-as-a-ref',
+            ),
+            pytest.param(
+                _DARK_FACTORY_059E1429_CLAUSE, 'dark_factory', ('applied_work', 'task', '1973'),
+                id='quoted-state-complement',
+            ),
+            pytest.param(
+                'Memory M describes how task 5422 merged as planned', 'reify',
+                ('applied_work', 'task', '5422'), id='merged-as-planned',
+            ),
+            pytest.param(
+                'The fix described in the PRD was merged as commit abc1234f', 'reify',
+                ('applied_work', 'commit', 'abc1234f'), id='merged-as-a-commit',
+            ),
+            pytest.param(
+                'The migration described in the PRD shipped as task 5422', 'reify',
+                ('applied_work', 'task', '5422'), id='shipped-as-a-ref',
+            ),
+            pytest.param(
+                'The design described in task 5422 has landed as expected', 'reify',
+                ('applied_work', 'task', '5422'), id='landed-as-expected',
+            ),
+            pytest.param(
+                'The runbook describes task 5422 which merged as the fix', 'reify',
+                ('applied_work', 'task', '5422'), id='relative-clause-in-scope',
+            ),
+            pytest.param(
+                'The hotfix described in task 5422 shipped as soon as merged', 'reify',
+                ('applied_work', 'task', '5422'), id='shipped-as-soon-as-merged',
+            ),
+        ],
+    )
+    def test_an_as_without_a_completion_marker_does_not_blank_the_scope(
+        self, text, project, claim,
+    ):
+        assert _triples(text, project) == [claim]
+
+    def test_a_describe_scope_ends_at_a_barrier(self):
+        assert _triples('Memory M describes task 5421 as landed, and task 5422 merged') == [
+            ('applied_work', 'task', '5422'),
+        ]
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param('Memory M describes how task 5422 merged', id='describes-how'),
+            pytest.param(
+                'Task 5422 landed as described in memory M', id='cue-after-the-marker',
+            ),
+            pytest.param(
+                'task 5422 landed and memory M describes it as merged',
+                id='claim-before-the-cue',
+            ),
+        ],
+    )
+    def test_a_describe_without_an_as_complement_still_claims(self, text):
+        assert _triples(text) == [('applied_work', 'task', '5422')]
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param('Memory M says task 5422 has landed', id='says'),
+            pytest.param('Memory M claims task 5422 landed', id='claims'),
+        ],
+    )
+    def test_a_reporting_verb_no_specimen_evidences_still_claims(self, text):
+        assert _triples(text) == [('applied_work', 'task', '5422')]

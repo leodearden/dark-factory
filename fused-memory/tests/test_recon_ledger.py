@@ -8,9 +8,9 @@ plus the server/main.py build-helper wiring test (step-19). Consumers ι/κ/λ
 switch reads to the ledger under a later write-both/read-new cutover.
 
 Task 2227 (consumer ι) step-01 adds the MemoryService.recon_ledger
-construction-contract test: a fresh service has no ledger until
-set_recon_ledger() wires one on, mirroring set_write_journal(). The actual
-server/main.py call site (wiring the built store onto memory_service inside
+construction-contract test: a service built without recon_ledger= has no
+ledger. The actual
+server/main.py call site (wiring the built store into memory_service inside
 the recon_ledger_enabled branch, before the same local is passed to
 _collect_checkpoint_targets) is a one-line addition verified by code review,
 not by a source-inspection meta-test — see commit da8e5a4c96 (TDD-architect
@@ -50,7 +50,6 @@ from fused_memory.reconciliation.standing_decision_constants import (
     STREAK_WINDOW_PAYLOAD_KEY,
 )
 from fused_memory.server import main as server_main
-from fused_memory.services.memory_service import MemoryService
 
 EXPECTED_COLUMNS = {
     'project_id',
@@ -734,23 +733,11 @@ async def test_build_recon_ledger_store_initializes_schema(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_memory_service_recon_ledger_defaults_to_none(mock_config):
-    """A fresh MemoryService has no ledger wired until set_recon_ledger()
-    attaches one — mirrors the _write_journal/set_write_journal default."""
-    svc = MemoryService(mock_config)
+def test_memory_service_recon_ledger_defaults_to_none(mock_config, build_memory_service):
+    """A MemoryService built without recon_ledger= has no ledger wired."""
+    svc = build_memory_service(mock_config)
 
     assert svc.recon_ledger is None
-
-
-def test_memory_service_set_recon_ledger_wires_store(mock_config, tmp_path):
-    """set_recon_ledger(store) attaches the given store as .recon_ledger,
-    mirroring set_write_journal(journal) -> ._write_journal."""
-    svc = MemoryService(mock_config)
-    store = ReconLedgerStore(tmp_path / 'reconciliation.db')
-
-    svc.set_recon_ledger(store)
-
-    assert svc.recon_ledger is store
 
 
 # ---------------------------------------------------------------------------
@@ -1954,7 +1941,9 @@ async def test_no_ledger_wired_writes_no_batch_and_does_not_raise():
 
 
 @pytest.mark.asyncio
-async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_config):
+async def test_tombstone_round_trips_from_writer_to_memory_service(
+    build_memory_service, store, mock_config,
+):
     """The auditor-facing payload, end to end, with NO mock in the middle.
 
     Every other tombstone test mocks one side of a seam: the writer's payload
@@ -1966,8 +1955,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     REAL ReconLedgerStore and reads it back through a REAL MemoryService, and
     pins the key set EXACTLY (not a subset) so a lost or renamed field fails.
     """
-    service = MemoryService(mock_config)
-    service.set_recon_ledger(store)
+    service = build_memory_service(mock_config, recon_ledger=store)
 
     await record_mem0_deletion_tombstone(
         service,
@@ -1985,6 +1973,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
         victim_created_at='2026-07-01T00:00:00+00:00',
         deleter='stage1_cycle_summary_trim',
         deleting_run_id='run-deleter',
+        deleting_agent_id='claude-interactive',
         now=datetime(2026, 7, 20, tzinfo=UTC),
     )
 
@@ -1996,6 +1985,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     assert set(tombstone) == {
         'deleter',
         'deleting_run_id',
+        'deleting_agent_id',
         'deleted_at',
         'absorbed_by',
         'kind',
@@ -2009,6 +1999,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     }
     assert tombstone['deleter'] == 'stage1_cycle_summary_trim'
     assert tombstone['deleting_run_id'] == 'run-deleter'
+    assert tombstone['deleting_agent_id'] == 'claude-interactive'
     assert tombstone['deleted_at'] == '2026-07-20T00:00:00+00:00'
     # A TRIM sweep absorbs nothing into anything, so the reverse pointer is
     # present and None (task 3133). Present, because only presence tells an

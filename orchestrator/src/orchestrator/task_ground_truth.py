@@ -29,7 +29,7 @@ half of the same classification is exposed to the sweep-side appliers as
 eta rewired the KEY ELEMENT, never the table.
 
 Task 3563 normalised the OTHER side of that comparison: :class:`Claimant`'s
-``run_id`` is now homogeneous across all three liveness sources — a full
+``run_id`` is now homogeneous across every liveness source — a full
 ``shared.task_claimant.compose_claimant_run_id`` identity or ``None``
 (unknown), never a bare ``session_id``. See the :class:`Claimant` docstring
 for the normative contract. This is disposition-neutral by construction: no
@@ -114,11 +114,13 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
     from orchestrator.git_ops import GitOps
+    from orchestrator.merge_deferred_recovery import LiveMergeRequests
     from orchestrator.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'BranchShaSource',
     'BranchState',
     'BranchStateKind',
     'Claimant',
@@ -154,6 +156,23 @@ class BranchStateKind(enum.StrEnum):
     GONE_NO_MARKER = 'gone_no_marker'
 
 
+class BranchShaSource(enum.StrEnum):
+    """Where a :class:`BranchState`'s ``sha`` came from."""
+
+    JOURNAL = 'journal'
+    CITATION = 'citation'
+    BRANCH_TIP = 'branch_tip'
+    MERGE_MARKER = 'merge_marker'
+
+
+#: The sources whose sha names a landing commit independent of the branch ref.
+_LANDING_SHA_SOURCES: frozenset[BranchShaSource] = frozenset({
+    BranchShaSource.JOURNAL,
+    BranchShaSource.CITATION,
+    BranchShaSource.MERGE_MARKER,
+})
+
+
 #: The branch shapes that are evidence the work is ON MAIN.  The one definition
 #: behind the blocked arm's MARK_DONE upgrade and the question of whether that
 #: upgrade would fire (:func:`report_blocked_arm_would_move`).
@@ -169,6 +188,7 @@ class ClaimantSource(enum.StrEnum):
     DB = 'db'
     PLAN_LOCK = 'plan_lock'
     IN_MEMORY = 'in_memory'
+    MERGE_REQUEST = 'merge_request'
 
 
 class RecoveryAction(enum.StrEnum):
@@ -192,18 +212,34 @@ class BranchState:
 
     ``sha`` is carried only for the ``on_main`` / ``gone_with_merge_marker``
     variants — ``exists_off_main`` and ``gone_no_marker`` have no associated
-    merged sha, so it defaults to ``None`` for those.
+    merged sha, so it defaults to ``None`` for those. ``sha_source`` records
+    which resolver arm produced ``sha``. ``landing_sha`` is that sha only when
+    it names a landing commit independent of the branch ref, because the
+    citation-disabled arm's sha is the branch's own tip and proves nothing
+    about what landed.
     """
 
     kind: BranchStateKind
     sha: str | None = None
+    sha_source: BranchShaSource | None = None
+
+    def __post_init__(self) -> None:
+        if self.sha_source is not None and self.sha is None:
+            raise ValueError(
+                f'BranchState invariant: sha_source={self.sha_source!r} '
+                f'names no sha (kind={self.kind!r})'
+            )
+
+    @property
+    def landing_sha(self) -> str | None:
+        return self.sha if self.sha_source in _LANDING_SHA_SOURCES else None
 
 
 @dataclass(frozen=True)
 class Claimant:
-    """A live claimant identity, folded from one of three liveness signals.
+    """A live claimant identity, folded from one of four liveness signals.
 
-    ``run_id`` CONTRACT (task 3563) — normative, all three sources:
+    ``run_id`` CONTRACT (task 3563) — normative, every source:
     it is either a FULL ``shared.task_claimant.compose_claimant_run_id``
     identity (``'{run_id}/{session_id}/pid={owner_pid}'``) or ``None``,
     meaning UNKNOWN.  It is never a bare ``session_id`` and never partially
@@ -219,7 +255,7 @@ class Claimant:
       through whole.  The plan.lock leg's fail-safe is deliberately NOT mirrored
       here — normalising that PRODUCER is a 3563 follow-up (ticket
       ``tkt_0RSGFS860E6VY37A7XH6S9FYCP``), and the "never partially composed"
-      rule holds for all three sources only once it lands.
+      rule holds for every source only once it lands.
     * PLAN_LOCK — composed here from the lock's ``run_id``/``session_id``/
       ``owner_pid``, which ``TaskArtifacts.lock_plan`` records in the same
       process that stamps the DB claimant, making the two byte-identical for
@@ -228,6 +264,8 @@ class Claimant:
       workflows have none to record.
     * IN_MEMORY — always ``None``; the scheduler's held-set carries no
       identity.
+    * MERGE_REQUEST — always ``None``; the in-flight registry carries no
+      claimant identity.
 
     Composing PARTIALLY would be worse than the bare session id this replaced:
     ``'/{session_id}/pid={pid}'`` carries the ``/pid=`` marker, so it PASSES
@@ -418,6 +456,7 @@ class TaskGroundTruth:
         *,
         now_fn: Callable[[], datetime] = _utc_now,
         heartbeat_ttl: timedelta = DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+        merge_requests: LiveMergeRequests | None = None,
     ) -> None:
         self.git_ops = git_ops
         self.scheduler = scheduler
@@ -425,6 +464,7 @@ class TaskGroundTruth:
         self.worktree_resolver = worktree_resolver
         self.now_fn = now_fn
         self.heartbeat_ttl = heartbeat_ttl
+        self.merge_requests = merge_requests
 
     async def derive_truth(self, tid: str) -> TruthReport:
         """Compose a fresh :class:`TruthReport` for *tid* (PRD §5.4).
@@ -482,7 +522,9 @@ class TaskGroundTruth:
         """
         row = MergeProvenance.lookup(tid)
         if row is not None:
-            return BranchState(BranchStateKind.ON_MAIN, row.advanced_sha)
+            return BranchState(
+                BranchStateKind.ON_MAIN, row.advanced_sha, BranchShaSource.JOURNAL,
+            )
 
         # Git-archaeology fallback (journal miss). EXACTLY ONCE — this is
         # the sole owner of the is_ancestor -> resolve_branch_sha ->
@@ -545,12 +587,17 @@ class TaskGroundTruth:
                 # (merge_queue.py). dark-factory's default pattern is None, so
                 # this arm is inert on this repo.
                 sha = await self.git_ops.resolve_branch_sha(branch)
-                return BranchState(BranchStateKind.ON_MAIN, sha)
+                return BranchState(
+                    BranchStateKind.ON_MAIN, sha,
+                    BranchShaSource.BRANCH_TIP if sha is not None else None,
+                )
             citation = await self.git_ops.find_task_citation_commit(
                 tid, pattern_template=citation_pattern,
             )
             if citation is not None:
-                return BranchState(BranchStateKind.ON_MAIN, citation)
+                return BranchState(
+                    BranchStateKind.ON_MAIN, citation, BranchShaSource.CITATION,
+                )
             # Trivially-ancestor branch with no attributable citation is NOT a
             # landing. The branch ref genuinely exists (that is how is_ancestor
             # was evaluable), so classify EXISTS_OFF_MAIN — the recovery table
@@ -566,15 +613,20 @@ class TaskGroundTruth:
 
         marker_sha = await self.git_ops.find_merge_marker(branch)
         if marker_sha:
-            return BranchState(BranchStateKind.GONE_WITH_MERGE_MARKER, marker_sha)
+            return BranchState(
+                BranchStateKind.GONE_WITH_MERGE_MARKER, marker_sha,
+                BranchShaSource.MERGE_MARKER,
+            )
         return BranchState(BranchStateKind.GONE_NO_MARKER)
 
     def _resolve_live_claimant(self, tid: str, task: dict, worktree_path: Path) -> Claimant | None:
-        """Resolve *tid*'s live claimant (TG-3), folding three signals in
+        """Resolve *tid*'s live claimant (TG-3), folding four signals in
         priority order:
 
         1. ``scheduler.is_actively_held(tid)`` — the in-memory public
            accessor (task 2235).
+        1a. A merge request in flight for *tid* (``merge_requests``), which
+           outlives a dead submitter's stale db claimant (task 7277).
         2. A fresh W2 db claimant: ``claimant_run_id`` present AND NOT
            ``shared.task_claimant.is_stranded_any_status`` against the
            injected ``now_fn``/``heartbeat_ttl``.
@@ -616,6 +668,9 @@ class TaskGroundTruth:
         """
         if self.scheduler.is_actively_held(tid):
             return Claimant(run_id=None, heartbeat_at=None, source=ClaimantSource.IN_MEMORY)
+
+        if self.merge_requests is not None and tid in self.merge_requests.task_ids_in_flight():
+            return Claimant(run_id=None, heartbeat_at=None, source=ClaimantSource.MERGE_REQUEST)
 
         claimant_run_id = task.get('claimant_run_id')
         if claimant_run_id and str(claimant_run_id).strip():

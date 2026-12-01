@@ -100,6 +100,7 @@ from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
     VerifyScript,
@@ -140,28 +141,12 @@ _STOP_TIMEOUT = 30.0
 _SETTLE_TIMEOUT = 30.0
 
 
-# ── Repo seeding ──────────────────────────────────────────────────────────────
-
-
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a git repo with a single commit (README.md) on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -551,7 +536,7 @@ class TestScenario234VerifierLifecycleFaults:
         })
 
         async with _running_lane(git_ops, verifier=verifier) as (lane, queue):
-            lane.VERIFY_ABANDON_POLL_SECS = 0.02
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
             req = await _submitted(git_ops, config, 'halt3', 'halt3.py', 'h = 1\n')
             await queue.put(req)
             await _until(lambda: 'halt3' in verifier.verified, what='the verify to enter')
@@ -599,7 +584,7 @@ class TestScenario234VerifierLifecycleFaults:
         })
 
         async with _running_lane(git_ops, verifier=verifier) as (lane, queue):
-            lane.VERIFY_ABANDON_POLL_SECS = 0.02
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
             req = await _submitted(git_ops, config, 'drop4', 'drop4.py', 'd = 1\n')
             await queue.put(req)
             await _until(lambda: 'drop4' in verifier.verified, what='the verify to enter')

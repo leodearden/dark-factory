@@ -1,10 +1,10 @@
-"""Shared fixtures and wire-shape builders for the briefing test files.
+"""Shared wire-shape builders for the briefing test files.
 
 One home (SPOT) for what ``test_briefing.py``, ``test_briefing_project_scope.py``
-and ``test_memory_recall.py`` share: an assembler to drive, the ``search`` and
-``get_entity`` reply shapes to answer it with, and the read-back of what it
+and ``test_memory_recall.py`` share: the ``search`` and ``get_entity`` reply
+shapes to answer a briefing assembler with, and the read-back of what it
 asked. Hand-copies of these between files had already diverged before they
-were gathered here.
+were gathered here. The assembler itself is ``conftest.py::briefing``.
 
 A module rather than ``conftest.py`` for the same reason ``_orch_helpers.py``
 is: a uniquely-named sibling can be imported by name from a test file
@@ -19,26 +19,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from unittest.mock import patch
-
-import pytest
-
-from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.config import GitConfig, OrchestratorConfig
-
-
-@pytest.fixture
-def briefing(tmp_path: Path) -> BriefingAssembler:
-    config = OrchestratorConfig(
-        project_root=tmp_path,
-        git=GitConfig(
-            main_branch='main',
-            branch_prefix='task/',
-            remote='origin',
-            worktree_dir='.worktrees',
-        ),
-    )
-    return BriefingAssembler(config)
-
 
 MEMORY_TRANSPORT = 'orchestrator.agents.memory_recall.mcp_call'
 """The one patch target for answering briefing memory recall in a test.
@@ -79,21 +59,22 @@ def _result(
     }
 
 
-def _mcp_search_envelope(results: list[dict]) -> dict:
+def _mcp_search_envelope(results: list[dict], task_facts: dict | None = None) -> dict:
     """Build the real ``tools/call`` response envelope memory recall reads.
 
     FastMCP returns ``{'result': {'content': [{'type': 'text', 'text': ...}]}}``
     where ``text`` is the JSON-serialised ``search`` tool payload. Handed to
     :func:`memory_transport` so the real ``orchestrator.agents.memory_recall``
-    pipeline runs end to end.
+    pipeline runs end to end. The payload carries a ``task_facts`` field only
+    when one is given, as a server predating that field sends none.
     """
-    return {
-        'result': {
-            'content': [
-                {'type': 'text', 'text': json.dumps({'results': results})},
-            ],
-        },
-    }
+    return _tool_text_envelope({'results': results}, task_facts)
+
+
+def _tool_text_envelope(payload: dict, task_facts: dict | None) -> dict:
+    if task_facts is not None:
+        payload = {**payload, 'task_facts': task_facts}
+    return {'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
 
 
 CONTESTING_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_contesting_child'
@@ -182,22 +163,17 @@ def _grouped_block() -> dict:
     }
 
 
-def _entity_envelope(nodes: list[dict], edges: list[dict]) -> dict:
+def _entity_envelope(nodes: list[dict], edges: list[dict], task_facts: dict | None = None) -> dict:
     """The ``get_entity`` reply envelope, in the shape the server sends it.
 
     Mirrors ``fused_memory.services.memory_service``'s ``_node_to_dict`` /
     ``_edge_to_dict``: nodes carry ``{uuid, name, summary, labels}`` and edges
-    ``{uuid, fact, temporal}``, where ``temporal`` is ``None`` on the
-    exact-match path (EdgeDict has no valid_at) and a
-    ``{valid_at, invalid_at}`` dict on the fuzzy path.
+    ``{uuid, fact, temporal}``, where ``temporal`` is a
+    ``{valid_at, invalid_at}`` dict on the exact-match and the fuzzy path
+    alike, and ``None`` only for an edge with neither date. A ``task_facts``
+    field is carried only when one is given.
     """
-    return {
-        'result': {
-            'content': [
-                {'type': 'text', 'text': json.dumps({'nodes': nodes, 'edges': edges})},
-            ],
-        },
-    }
+    return _tool_text_envelope({'nodes': nodes, 'edges': edges}, task_facts)
 
 
 def _node(name: str, summary: str = 'A task node.') -> dict:

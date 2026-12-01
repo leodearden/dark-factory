@@ -10,29 +10,36 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import shlex
 import subprocess
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _task_verify_fixtures import seed_verify_repo, task_verify_spec
-from _xdist_crash_fixtures import XDIST_WORKER_CRASH_OUTPUT
-from click.testing import CliRunner, Result
-from test_cli import (
-    _communicate_or_empty,
+from _verify_merge_cli_fixtures import (
     _patched_verify_merge,
     _wait_for_pgid_file_or_report_crash,
     _wait_pgid_gone,
 )
+from _verify_task_cli import (
+    FAKE_PGID,
+    copy_record_command,
+    fake_dispatch_seams,
+    invoke_cancel_verify,
+    invoke_verify_task,
+    merge_entries,
+    registered_worktrees,
+    use_host_config,
+    verify_task_child_env,
+    wait_for_recorded_cold_worktree,
+)
+from _xdist_crash_fixtures import XDIST_WORKER_CRASH_OUTPUT
 
 import orchestrator.cli as cli_module
-from orchestrator.cli import main
+import orchestrator.cli_config as cli_config
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.task_verify_spec import task_spec_to_json
@@ -52,22 +59,6 @@ from orchestrator.verify_cancel import (
 from orchestrator.verify_runner import is_flock_contention_failure, result_from_json
 
 NONEXISTENT_PID = 2 ** 22  # no process can hold this pid: it is at pid_max
-FAKE_PGID = 55555
-
-
-def _invoke_cancel_verify(tmp_path: Path, request_id: str) -> Result:
-    cfg_file = tmp_path / 'dummy.yaml'
-    cfg_file.write_text('')
-    return CliRunner().invoke(
-        main, ['cancel-verify', '--request-id', request_id, '--config', str(cfg_file)],
-    )
-
-
-def _registered_worktrees(repo: Path) -> str:
-    return subprocess.run(
-        ['git', '-C', str(repo), 'worktree', 'list', '--porcelain'],
-        check=True, capture_output=True, text=True,
-    ).stdout
 
 
 class TestCancelVerifyReapsRecordedWorktree:
@@ -75,7 +66,7 @@ class TestCancelVerifyReapsRecordedWorktree:
     def repo_setup(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         repo, head_sha = seed_verify_repo(tmp_path)
         config = OrchestratorConfig(project_root=repo)
-        monkeypatch.setattr(cli_module, 'load_config', lambda _: config)
+        monkeypatch.setattr(cli_config, 'load_config', lambda _: config)
         return repo, head_sha, GitOps(config.git, repo)
 
     def _record_dead_run(self, git_ops: GitOps, request_id: str, worktree: Path) -> Path:
@@ -89,11 +80,11 @@ class TestCancelVerifyReapsRecordedWorktree:
         wt = asyncio.run(git_ops.create_ephemeral_verify_worktree(head_sha))
         pgf = self._record_dead_run(git_ops, 'req-reap', wt)
 
-        r = _invoke_cancel_verify(tmp_path, 'req-reap')
+        r = invoke_cancel_verify(tmp_path, 'req-reap')
 
         assert r.exit_code == 0, r.output
         assert not wt.exists()
-        assert str(wt) not in _registered_worktrees(repo)
+        assert str(wt) not in registered_worktrees(repo)
         assert not pgf.exists()
         assert not worktree_path_file(pgf).exists()
 
@@ -105,7 +96,7 @@ class TestCancelVerifyReapsRecordedWorktree:
         sentinel.write_text('keep me')
         pgf = self._record_dead_run(git_ops, 'req-task', task_dir)
 
-        r = _invoke_cancel_verify(tmp_path, 'req-task')
+        r = invoke_cancel_verify(tmp_path, 'req-task')
 
         assert r.exit_code == 0, r.output
         assert sentinel.read_text() == 'keep me'
@@ -122,7 +113,7 @@ class TestCancelVerifyReapsRecordedWorktree:
         sentinel.write_text('keep me')
         self._record_dead_run(git_ops, 'req-stray', stray)
 
-        r = _invoke_cancel_verify(tmp_path, 'req-stray')
+        r = invoke_cancel_verify(tmp_path, 'req-stray')
 
         assert r.exit_code == 0, r.output
         assert sentinel.read_text() == 'keep me'
@@ -168,55 +159,6 @@ class TestVerifyMergeRecordsItsWorktree:
 # ---------------------------------------------------------------------------
 
 
-def _use_host_config(
-    monkeypatch: pytest.MonkeyPatch, repo: Path, *, preprovision: str = '',
-    git: GitConfig | None = None,
-) -> OrchestratorConfig:
-    """Hand verify-task this host config; the preprovision knob is ALWAYS explicit.
-
-    The autouse ORCH_CONFIG_PATH pin would otherwise hand every config the
-    operational `uv sync … && npm ci …`, and a verify-task worktree is cold.
-    """
-    config = OrchestratorConfig(project_root=repo, verify_cold_preprovision_command=preprovision)
-    if git is not None:
-        config = config.model_copy(update={'git': git})
-    monkeypatch.setattr(cli_module, 'load_config', lambda _: config)
-    return config
-
-
-def _invoke_verify_task(tmp_path: Path, sha: str, spec_json: str, *extra: str) -> Result:
-    cfg_file = tmp_path / 'dummy.yaml'
-    cfg_file.write_text('')
-    return CliRunner().invoke(main, [
-        'verify-task', '--sha', sha, '--spec', spec_json, '--config', str(cfg_file), *extra,
-    ])
-
-
-def _fake_dispatch_seams(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Keep setsid off the test process and the watchdog off its stdin; return watchdog pgids."""
-    watchdog_pgids: list[int] = []
-
-    def fake_start_stdin_watchdog(pgid: int, *args, **kwargs) -> MagicMock:
-        watchdog_pgids.append(pgid)
-        return MagicMock()
-
-    monkeypatch.setattr(cli_module, 'start_own_process_group', lambda: FAKE_PGID)
-    monkeypatch.setattr(cli_module, 'start_stdin_watchdog', fake_start_stdin_watchdog)
-    return watchdog_pgids
-
-
-def _copy_record_command(git_ops: GitOps, request_id: str, seen: Path) -> str:
-    """A test command proving the worktree record existed mid-run, by copying it to *seen*."""
-    record = worktree_path_file(pgid_file(git_ops.worktree_base, request_id))
-    return f'cp {shlex.quote(str(record))} {shlex.quote(str(seen))}'
-
-
-def _merge_entries(worktree_base: Path) -> list[str]:
-    if not worktree_base.exists():
-        return []
-    return sorted(p.name for p in worktree_base.iterdir() if p.name.startswith('_merge-'))
-
-
 @pytest.fixture
 def verify_repo(tmp_path: Path) -> tuple[Path, str]:
     return seed_verify_repo(tmp_path)
@@ -229,10 +171,10 @@ class TestVerifyTaskVerdict:
         self, tmp_path, monkeypatch, verify_repo, test_command, expect_pass,
     ) -> None:
         repo, head_sha = verify_repo
-        _use_host_config(monkeypatch, repo)
+        use_host_config(monkeypatch, repo)
         spec = task_verify_spec(head_sha, test_command)
 
-        r = _invoke_verify_task(tmp_path, head_sha, task_spec_to_json(spec))
+        r = invoke_verify_task(tmp_path, head_sha, task_spec_to_json(spec))
 
         assert r.exit_code == 0, r.output
         result = result_from_json(r.stdout)
@@ -251,7 +193,7 @@ class TestVerifyTaskVerdict:
         self, tmp_path, monkeypatch, verify_repo, spec_carries_command, expected_marker,
     ) -> None:
         repo, head_sha = verify_repo
-        _use_host_config(
+        use_host_config(
             monkeypatch, repo, preprovision=f'touch {shlex.quote(str(tmp_path / "host.marker"))}',
         )
         spec_command = (
@@ -259,7 +201,7 @@ class TestVerifyTaskVerdict:
         )
         spec = task_verify_spec(head_sha, 'true', preprovision=spec_command)
 
-        r = _invoke_verify_task(tmp_path, head_sha, task_spec_to_json(spec))
+        r = invoke_verify_task(tmp_path, head_sha, task_spec_to_json(spec))
 
         assert r.exit_code == 0, r.output
         assert sorted(p.name for p in tmp_path.glob('*.marker')) == [expected_marker]
@@ -271,13 +213,13 @@ class TestVerifyTaskRequestId:
         self, tmp_path, monkeypatch, verify_repo,
     ) -> None:
         repo, head_sha = verify_repo
-        config = _use_host_config(monkeypatch, repo)
-        watchdog_pgids = _fake_dispatch_seams(monkeypatch)
+        config = use_host_config(monkeypatch, repo)
+        watchdog_pgids = fake_dispatch_seams(monkeypatch)
         git_ops = GitOps(config.git, repo)
         seen = tmp_path / 'seen.record'
-        spec = task_verify_spec(head_sha, _copy_record_command(git_ops, 'req-task', seen))
+        spec = task_verify_spec(head_sha, copy_record_command(git_ops, 'req-task', seen))
 
-        r = _invoke_verify_task(
+        r = invoke_verify_task(
             tmp_path, head_sha, task_spec_to_json(spec), '--request-id', 'req-task',
         )
 
@@ -288,7 +230,7 @@ class TestVerifyTaskRequestId:
         assert wt.name.startswith('_merge-')
         assert wt.name != '_merge-verify'
         assert not wt.exists()
-        assert str(wt) not in _registered_worktrees(repo)
+        assert str(wt) not in registered_worktrees(repo)
         pgf = pgid_file(git_ops.worktree_base, 'req-task')
         assert not pgf.exists()
         assert not worktree_path_file(pgf).exists()
@@ -296,7 +238,7 @@ class TestVerifyTaskRequestId:
     @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     def test_a_fired_watchdog_owns_the_exit(self, tmp_path, monkeypatch, verify_repo) -> None:
         repo, head_sha = verify_repo
-        _use_host_config(monkeypatch, repo)
+        use_host_config(monkeypatch, repo)
         log: list[str] = []
 
         class _FakeWatchdogThread:
@@ -313,7 +255,7 @@ class TestVerifyTaskRequestId:
         )
         monkeypatch.setattr(cli_module, 'start_stdin_watchdog', fake_start_stdin_watchdog)
 
-        r = _invoke_verify_task(
+        r = invoke_verify_task(
             tmp_path, head_sha, task_spec_to_json(task_verify_spec(head_sha, 'true')),
             '--request-id', 'req-watchdog',
         )
@@ -323,26 +265,70 @@ class TestVerifyTaskRequestId:
         with pytest.raises(ValueError):
             result_from_json(r.stdout)
 
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_a_worktree_record_that_cannot_be_written_still_removes_the_worktree(
+        self, tmp_path, monkeypatch, verify_repo,
+    ) -> None:
+        repo, head_sha = verify_repo
+        config = use_host_config(monkeypatch, repo)
+        fake_dispatch_seams(monkeypatch)
 
-class TestVerifyTaskIsAlwaysEphemeral:
+        def unwritable(pgid_path: Path, worktree: Path) -> None:
+            raise OSError('no space left on device')
+
+        monkeypatch.setattr(cli_module, 'write_worktree_path', unwritable)
+
+        r = invoke_verify_task(
+            tmp_path, head_sha, task_spec_to_json(task_verify_spec(head_sha, 'true')),
+            '--request-id', 'req-unrecorded',
+        )
+
+        assert r.exit_code == 1, r.output
+        assert merge_entries(GitOps(config.git, repo).worktree_base) == []
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_a_failed_worktree_cleanup_still_drops_the_record(
+        self, tmp_path, monkeypatch, verify_repo,
+    ) -> None:
+        repo, head_sha = verify_repo
+        config = use_host_config(monkeypatch, repo)
+        fake_dispatch_seams(monkeypatch)
+
+        async def failing_cleanup(self: GitOps, worktree: Path) -> None:
+            raise RuntimeError('cleanup failed')
+
+        monkeypatch.setattr(GitOps, 'cleanup_merge_worktree', failing_cleanup)
+
+        r = invoke_verify_task(
+            tmp_path, head_sha, task_spec_to_json(task_verify_spec(head_sha, 'true')),
+            '--request-id', 'req-cleanup',
+        )
+
+        assert r.exit_code == 1, r.output
+        pgf = pgid_file(GitOps(config.git, repo).worktree_base, 'req-cleanup')
+        assert not worktree_path_file(pgf).exists()
+
+
+class TestVerifyTaskWithLanesOff:
     @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     def test_runs_while_the_merge_lane_lock_is_held(
         self, tmp_path, monkeypatch, verify_repo,
     ) -> None:
         repo, head_sha = verify_repo
-        config = _use_host_config(
-            monkeypatch, repo, git=GitConfig(persistent_merge_worktree=True),
+        config = use_host_config(
+            monkeypatch, repo,
+            git=GitConfig(persistent_merge_worktree=True, task_verify_lanes=0),
         )
-        _fake_dispatch_seams(monkeypatch)
+        fake_dispatch_seams(monkeypatch)
         git_ops = GitOps(config.git, repo)
         seen = tmp_path / 'seen.record'
-        spec = task_verify_spec(head_sha, _copy_record_command(git_ops, 'req-lane', seen))
+        spec = task_verify_spec(head_sha, copy_record_command(git_ops, 'req-lane', seen))
         lane_fd = acquire_merge_verify_flock(
             lane_lock_path(git_ops.persistent_merge_worktree_path), 1.0,
         )
         assert lane_fd is not None
         try:
-            r = _invoke_verify_task(
+            r = invoke_verify_task(
                 tmp_path, head_sha, task_spec_to_json(spec), '--request-id', 'req-lane',
             )
         finally:
@@ -352,6 +338,7 @@ class TestVerifyTaskIsAlwaysEphemeral:
         result = result_from_json(r.stdout)
         assert result.passed
         assert not is_flock_contention_failure(result)
+        assert (result.host_lane, result.host_lane_kept, result.host_lane_note) == ('', False, '')
         wt_name = Path(seen.read_text().strip()).name
         assert wt_name.startswith('_merge-')
         assert wt_name != '_merge-verify'
@@ -387,63 +374,34 @@ class TestVerifyTaskRefusals:
         bad_request: Callable[[str], tuple[str, str]],
     ) -> None:
         repo, head_sha = verify_repo
-        config = _use_host_config(monkeypatch, repo)
+        config = use_host_config(monkeypatch, repo)
         sha, spec_json = bad_request(head_sha)
 
-        r = _invoke_verify_task(tmp_path, sha, spec_json)
+        r = invoke_verify_task(tmp_path, sha, spec_json)
 
         assert r.exit_code != 0
         with pytest.raises(ValueError):
             result_from_json(r.stdout)
         assert r.stderr.strip()
         assert r.exception is None or isinstance(r.exception, SystemExit)
-        assert _merge_entries(GitOps(config.git, repo).worktree_base) == []
+        assert merge_entries(GitOps(config.git, repo).worktree_base) == []
 
     @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     def test_xdist_worker_crash_exits_1_without_a_result(
         self, tmp_path, monkeypatch, verify_repo,
     ) -> None:
         repo, head_sha = verify_repo
-        config = _use_host_config(monkeypatch, repo)
+        config = use_host_config(monkeypatch, repo)
         crash = f'printf %s {shlex.quote(XDIST_WORKER_CRASH_OUTPUT)} && exit 1'
 
-        r = _invoke_verify_task(
+        r = invoke_verify_task(
             tmp_path, head_sha, task_spec_to_json(task_verify_spec(head_sha, crash)),
         )
 
         assert r.exit_code == 1, r.output
         with pytest.raises(ValueError):
             result_from_json(r.stdout)
-        assert _merge_entries(GitOps(config.git, repo).worktree_base) == []
-
-
-def _verify_task_child_env() -> dict[str, str]:
-    """The env of test_cli.py::test_verify_merge_cancel_end_to_end, plus a hermetic cold verify."""
-    env = dict(os.environ)
-    worktree_src = str(Path(__file__).parent.parent / 'src')
-    existing_pp = env.get('PYTHONPATH', '')
-    env['PYTHONPATH'] = f'{worktree_src}:{existing_pp}' if existing_pp else worktree_src
-    env.pop('ORCH_PROJECT_ROOT', None)
-    env.pop('ORCH_VERIFY_COLD_PREPROVISION_COMMAND', None)
-    env['ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS'] = '600'
-    return env
-
-
-def _wait_for_recorded_cold_worktree(
-    pgf: Path, child: subprocess.Popen, *, timeout: float = 30.0,
-) -> Path:
-    """Poll until the child has recorded its worktree and given it the cold ``.task/``."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline and child.poll() is None:
-        wt = read_worktree_path(pgf)
-        if wt is not None and (wt / '.task').is_dir():
-            return wt
-        time.sleep(0.1)
-    stdout, stderr = _communicate_or_empty(child) if child.poll() is not None else (b'', b'')
-    pytest.fail(
-        f'verify-task never recorded a worktree holding .task/ (poll={child.poll()!r})\n'
-        f'STDOUT: {stdout.decode()[:2000]!r}\nSTDERR: {stderr.decode()[:2000]!r}'
-    )
+        assert merge_entries(GitOps(config.git, repo).worktree_base) == []
 
 
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
@@ -462,7 +420,7 @@ def test_cancel_verify_kills_a_real_verify_task_and_reaps_its_worktree(
          '--spec', task_spec_to_json(task_verify_spec(head_sha, 'sleep 300')),
          '--config', str(cfg_file),
          '--request-id', 'req-e2e'],
-        env=_verify_task_child_env(),
+        env=verify_task_child_env(),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -471,10 +429,10 @@ def test_cancel_verify_kills_a_real_verify_task_and_reaps_its_worktree(
     try:
         _wait_for_pgid_file_or_report_crash(pgf, child, timeout=30)
         pgid = int(pgf.read_text().strip())
-        wt = _wait_for_recorded_cold_worktree(pgf, child)
-        monkeypatch.setattr(cli_module, 'load_config', lambda _: config)
+        wt = wait_for_recorded_cold_worktree(pgf, child)
+        monkeypatch.setattr(cli_config, 'load_config', lambda _: config)
 
-        r = _invoke_cancel_verify(tmp_path, 'req-e2e')
+        r = invoke_cancel_verify(tmp_path, 'req-e2e')
 
         assert r.exit_code == 0, r.output
         try:
@@ -484,7 +442,7 @@ def test_cancel_verify_kills_a_real_verify_task_and_reaps_its_worktree(
         _wait_pgid_gone(pgid, timeout=20)
         assert not (wt / '.task').exists()
         assert not wt.exists()
-        assert str(wt) not in _registered_worktrees(repo)
+        assert str(wt) not in registered_worktrees(repo)
         assert not pgf.exists()
         assert not worktree_path_file(pgf).exists()
     finally:

@@ -48,8 +48,9 @@ incident bypassed it end-to-end:
   (classifier), route the implementer zero-output-5xx shape to REQUEUED (no blocked write, no
   steward, no park-stop count), add jittered exponential backoff to the transient requeue lane,
   and land the observability fixes (evidence JSON, steward prompt, stale comments).
-- **Phase 2 (coverage):** the same requeue-not-block treatment for review, planning, and
-  simple_task paths; transient-cap-exhaust escalation names the provider outage.
+- **Phase 2 (coverage):** the same requeue-not-block treatment for review, planning,
+  simple_task, and verify/debugfix paths; transient-cap-exhaust escalation names the provider
+  outage.
 - **Phase 3 (breaker + watchdog):** a process-wide `ApiHealthGate` (rate-windowed 5xx breaker
   with probe-driven close), dispatch throttling + steward/watcher suppression while open, a
   single auto-resolving `api_degraded` fleet escalation, evidence-gated park-stop auto-resume,
@@ -61,7 +62,7 @@ incident bypassed it end-to-end:
 |---|---|---|
 | M1 | `is_server_error_status()` helper + `ServerError` `InvocationOutcome` variant + `classify_agent_failure` 5xx rule above `timed_out` | existing transient lane (scheduler.py:407-428); `invoke_with_cap_retry` cap-net guard; escalation summaries read by operators/stewards |
 | M2 | `TerminalReport.api_error_status` structured field → `record_requeue` field-first routing | scheduler transient-bucket routing (replaces regex-over-prose as primary; INV-1) |
-| M3 | REQUEUED-from-execute/review/planning/simple_task for 5xx-attributed failures (via existing `_requeue` path) | scheduler requeue lane (existing, harness.py:7487→8276→scheduler.py:7226); park-stop protection is a consequence (no `blocked` write) |
+| M3 | REQUEUED-from-execute/review/planning/simple_task/debugfix for 5xx-attributed failures (via existing `_requeue` path) | scheduler requeue lane (existing, harness.py:7487→8276→scheduler.py:7226); park-stop protection is a consequence (no `blocked` write) |
 | M4 | Jittered exponential transient cooldown | existing `_requeue_until` dispatch-eligibility reader (scheduler.py:4478-4480) |
 | M5 | Evidence/forensics: `api_error_status` + output tail in `zero_output_evidence-*.json`; steward-prompt API_ERROR guidance fix; stale-comment fixes; OPERATIONS.md row update | operator forensics; steward behaviour; maintainers |
 | M6 | `ApiHealthGate` (Phase 3) + `api_error` account-event row | scheduler dispatch throttle; workflow steward-spawn gate; harness watcher-rotation gate; `api_degraded` escalation lifecycle; park-stop auto-resolve; dashboard provider-health strip |
@@ -210,14 +211,15 @@ owned by this PRD.
 | 3 | Genuine local wedge ×2 (reify-4429 shape) | two consecutive no-status zero-output timeouts | BLOCKED `infra_issue` at threshold — unchanged |
 | 4 | Transient requeues back off | task requeues transiently n=1..5 | armed cooldowns grow ~30→480s (jittered, within envelope); genuine requeue stays flat 30s |
 | 5 | Burst across M tasks (park-stop protection) | ≥15 tasks hit shape #1 within 1h | park-stop deque stays empty; scheduler never pauses; 0 per-task L1s |
-| 6 | Transient cap exhaust | 10 transient requeues, provider still down | 11th blocks; `retry_cap_exhausted` L1 names HTTP status + n_transient |
-| 7 | Review: all-5xx reviewers | both reviewers return api_error_status=529 | phase REQUEUEs with marker/field; in-phase retry burn skipped |
+| 6 | Transient cap exhaust | provider still down on every dispatch | the 10th transient requeue blocks (dispatches 1-9 re-pend with transient cooldowns); `retry_cap_exhausted` L1 names HTTP status + n_transient |
+| 7 | Review: all-5xx reviewers | every reviewer in `reviewers_for(...)` returns api_error_status=529 | phase REQUEUEs with marker/field; in-phase retry burn skipped |
 | 8 | Review: quality error | reviewer succeeds but emits invalid verdict | blocks exactly as today (no misrouting to transient) |
 | 9 | Fast 529 (<5s, zero cost) | non-timed-out 529 result in cap-retry loop | classified ServerError; account NOT marked capped; no failover |
 | 10 | 429 / 401 regression | cap-body 429; auth 403 | 429 → cap machinery unchanged; 401/403 → auth failover unchanged |
 | 11 | Breaker trip + recovery (Phase 3) | injected 5xx storm ≥ thresholds, then recovery | exactly 1 `api_degraded` escalation filed then auto-resolved; dispatch throttled to probe trickle while open; steward spawns suppressed; full dispatch resumes on close |
 | 12 | Park-stop auto-resume (Phase 3) | park-stop tripped with ≥50% 5xx-attributed blocks; gate closes | sentinel L1 resolved with evidence note; scheduler resumes within settle window; non-5xx park-stop pauses never auto-resume |
 | 13 | Watchdog two-regime (Phase 3) | (a) startup-complete then silent stall; (b) pre-startup wedge | (a) survives 120s, killed at extended bound, classified per C1; (b) killed at 120s as today |
+| 14 | Debugfix: 529-killed debugger | verify fails; debugger AgentResult timed_out=True, transcript_turns=0, api_error_status=529 | verify/debugfix loop returns REQUEUED with marker/field on the FIRST such result; no further verify attempts; no `Verification attempts exhausted` block; no L0/steward; a done/cancelled row seen by the re-pend is never turned into a green verify |
 
 ## Decomposition plan (G2 signals; Greek labels → task ids at decompose)
 
@@ -263,10 +265,16 @@ owned by this PRD.
   tail. *Signal*: simulated 529 planning invocation → task `pending` with transient count 1, no
   steward invocation recorded, no L0 in the escalation store (product read paths: `get_task`,
   escalation list); boundary row 6 text assertion green. *Prereqs*: α, β.
+- **ι — verify/debugfix loop: requeue-not-block** (`orchestrator`; task 5434, added after
+  decompose from task 3316's amendment pass): the first 5xx-attributed zero-output debugger
+  result → REQUEUED through γ's own predicate and requeue exit, with marker+field; exit-on-first
+  per decision 3 (no in-loop retry-burn skip); no L0/steward. *Signal*: boundary row 14 green in
+  an orchestrator integration test driving `TaskWorkflow.run()` with an injected verify failure
+  and a 529-killed debugger. *Prereqs*: γ.
 - **κ — Phase-2 integration gate** (leaf, `orchestrator`): cross-phase e2e — 529s injected at
-  planning/review/simple paths all requeue transiently; cap exhaust yields exactly one
-  `retry_cap_exhausted` L1 per task naming the outage. *Signal*: boundary rows 6-8 green at
-  harness level. *Prereqs*: η, θ, ζ.
+  planning/review/simple/debugfix paths all requeue transiently; cap exhaust yields exactly one
+  `retry_cap_exhausted` L1 per task naming the outage. *Signal*: boundary rows 6-8 and 14 green
+  at harness level. *Prereqs*: η, θ, ι, ζ.
 
 **Phase 3 — breaker + watchdog**
 
@@ -329,3 +337,30 @@ anticipated; decompose re-walks per gate order.
    Suggested: L1 with the `max_open_before_l2_hours` promotion. Decide in ο.
 5. **Exact kill-context format** appended to the API_ERROR summary when timed_out (α) — keep the
    marker regex-compatible prefix `agent API error: HTTP <N>` verbatim; context suffix free-form.
+
+## Phase-2 gate observations (2026-12-01 — task 12294; esc-3323-1, esc-3323-2)
+
+The task 3323 gate (`orchestrator/tests/test_api_outage_phase2_integration_gate.py`) pinned two
+behaviours this PRD did not specify; they are recorded here for a human ruling, and any code
+change needs its own task. The ruling is tracked by the human decision gate filed as ticket
+`tkt_0RXM05Y1C0E2JQF90H69W19ZVX` (spawned from task 12294).
+
+1. A review-arm outage's `retry_cap_exhausted` L1 carries
+   `retry_cap_trip.requeue_cause = 'reviewer_transient'`, not `'provider_server_error'`. The
+   `triage_reviewer_errors` branch in `orchestrator/src/orchestrator/workflow.py::TaskWorkflow`
+   stamps `RequeueCause.REVIEWER_TRANSIENT` on every requeue-eligible reviewer panel, 5xx
+   included. No production code outside `workflow.py` branches on either value, but
+   `orchestrator/src/orchestrator/digest.py::escalation_cause` aggregates it into the digest's
+   dominant-category line and the EWA pause reason
+   (`orchestrator/src/orchestrator/harness.py::_ewa_trip_reason`), so a mixed-arm outage reports
+   split causes, e.g. `retry_cap_exhausted(3/4 provider_server_error)`. Open question: should
+   review-arm 5xx requeues carry `PROVIDER_SERVER_ERROR`?
+2. That L1's `Last provider error:` line is the reviewer failure record (e.g.
+   `reviewer_comprehensive kind=server_error api_error_status=529 detail=agent API error: HTTP 529 ...`),
+   not the CLI's raw error text, which the planning, simple_task and debugfix arms carry.
+
+Boundary rows 6 and 7 were reworded in place on this date to match
+`orchestrator/src/orchestrator/harness.py::Harness._apply_retry_cap` (the Nth transient requeue
+trips the cap, the same counting as `requeue_cap`) and
+`orchestrator/src/orchestrator/agents/roles.py::reviewers_for` (a one-reviewer roster per
+briefing generation).

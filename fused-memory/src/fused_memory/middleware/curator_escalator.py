@@ -32,6 +32,12 @@ Routing policy (keyed off orchestrator liveness):
   escalation carries the remediation rather than just the symptom. Also
   never raises.
 
+* **Guard registry failed to load** (``report_registry_load_failed``) —
+  raised by the curator's startup self-check. That guard fails open, so
+  curation looks like a healthy curator with an empty registry. Folds into
+  one pending record per project and registry label across restarts, and
+  never raises.
+
 * **Post-ZOT duplicate finding** (``report_zot_duplicate``) — one level-1
   ``curator_zot_duplicate`` record per (new task, near-duplicate) pair,
   cross-referencing the live zero-output-hang record. Filed only when an
@@ -60,6 +66,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from escalation.dedupe import (  # type: ignore[import-untyped]
+    DedupeConfig,
+    compute_content_fingerprint,
+    submit_or_dedupe,
+)
+from escalation.models import Escalation  # type: ignore[import-untyped]
+from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.middleware.curator_types import CuratorFailureError
@@ -72,24 +85,7 @@ from fused_memory.services.orchestrator_detector import is_orchestrator_lock_hel
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from escalation.models import Escalation  # type: ignore[import-untyped]
-    from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
-
-# ``escalation`` is a sibling workspace package. The main reconciliation
-# harness also imports it defensively (harness.py:38-46) because historical
-# deployments could lack the package. Mirror that pattern here so the
-# curator still functions (without escalation routing) in minimal envs.
-try:
-    from escalation.dedupe import (  # type: ignore[import-untyped]
-        DedupeConfig,
-        compute_content_fingerprint,
-        submit_or_dedupe,
-    )
-    from escalation.models import Escalation  # type: ignore[import-untyped,no-redef]
-    from escalation.queue import EscalationQueue  # type: ignore[import-untyped,no-redef]
-    HAS_ESCALATION = True
-except ImportError:  # pragma: no cover - exercised only in minimal envs
-    HAS_ESCALATION = False
+    from fused_memory.middleware.curator_registry import RegistryHealth
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +111,11 @@ _ZOT_DUPLICATE_CATEGORY = 'curator_zot_duplicate'
 # key. It carries no root_cause: its cause is unknown by design.
 _DEGRADED_STREAK_CATEGORY = 'curator_consecutive_degraded'
 _DEGRADED_STREAK_FOLD_KEY = 'curator-degraded-streak'
+
+# A guard registry that failed to load folds per project AND registry label, so
+# every fused-memory restart re-running the self-check does not mint a new L1.
+_REGISTRY_LOAD_FAILED_CATEGORY = 'curator_registry_load_failed'
+_REGISTRY_LOAD_FAILED_FOLD_KEY_PREFIX = 'curator-registry-load-failed'
 
 # The curator-bucket SUBJECT pseudo-task id, shared deliberately with ticket_janitor
 # so every curator-subsystem escalation lands in one task history; pinned equal by
@@ -192,12 +193,12 @@ def _file_folding_escalation(
         summary=summary,
         detail=detail,
         root_cause=root_cause,
-        dedupe_fingerprint=compute_content_fingerprint(  # type: ignore[possibly-unbound]
+        dedupe_fingerprint=compute_content_fingerprint(
             category, fold_key, affected_ids=[f'project:{project_id}'],
         ),
     )
-    config = DedupeConfig.for_content_fingerprint(category)  # type: ignore[possibly-unbound]  # debt: ticket tkt_0RWZE9H0GAK9MW40F76GWJFFJQ
-    response = submit_or_dedupe(queue, escalation, config)  # type: ignore[possibly-unbound]
+    config = DedupeConfig.for_content_fingerprint(category)
+    response = submit_or_dedupe(queue, escalation, config)
     return _FoldingOutcome(escalation_id=response['id'], folded=response['status'] == 'dedup_skipped')
 
 
@@ -541,16 +542,6 @@ class CuratorEscalator:
         diagnosable. Burst suppression is exactly what made the original outage
         read as sporadic "1 of 3" blips.
         """
-        if not HAS_ESCALATION:
-            # No escalation package available — fall back to a loud raise so
-            # operators don't miss a silent curator outage.
-            raise CuratorFailureError(
-                f'TaskCurator LLM failed and escalation package is unavailable. '
-                f'No dedupe was applied for project {project_id!r}. '
-                f'justification={justification!r} candidate_title={candidate_title!r}',
-                zero_output_timeout=zero_output_timeout,
-            )
-
         if not await asyncio.to_thread(is_orchestrator_lock_held, project_root):
             raise CuratorFailureError(
                 f'TaskCurator LLM failed and no orchestrator is running for '
@@ -689,15 +680,13 @@ class CuratorEscalator:
         ``stamped`` says whether the finding landed on the new task's metadata;
         the record must not point a human at metadata that was never written.
 
-        Unlike ``report_failure`` this never raises on the no-orchestrator or
-        no-escalation-package gates: it runs after the task already exists, so
-        raising could only turn a missed notice into noise on a successful write.
+        Unlike ``report_failure`` this never raises on the no-orchestrator gate:
+        it runs after the task already exists, so raising could only turn a
+        missed notice into noise on a successful write.
         """
-        if not HAS_ESCALATION or not await asyncio.to_thread(
-            is_orchestrator_lock_held, project_root,
-        ):
+        if not await asyncio.to_thread(is_orchestrator_lock_held, project_root):
             logger.warning(
-                'curator_escalator: no orchestrator/escalation queue for project %s; '
+                'curator_escalator: no orchestrator for project %s; '
                 'post-ZOT duplicate %s ~ %s (score %.3f) not escalated',
                 project_id, finding.task_id, finding.duplicate_task_id, finding.score,
             )
@@ -843,15 +832,6 @@ class CuratorEscalator:
         evidence. A folded run's own cause may be a different class, so it is
         logged at ERROR, as loudly as the first filing.
         """
-        if not HAS_ESCALATION:
-            logger.warning(
-                'curator_escalator: %d consecutive degraded curations for project '
-                '%s (threshold %d) but the escalation package is unavailable — '
-                'alarm not queued. last_justification=%r candidate_title=%r',
-                streak, project_id, threshold, last_justification, candidate_title,
-            )
-            return
-
         if not await asyncio.to_thread(is_orchestrator_lock_held, project_root):
             logger.error(
                 'curator_escalator: %d consecutive degraded curations for project '
@@ -943,15 +923,6 @@ class CuratorEscalator:
         Like :meth:`report_consecutive_degraded`: never raises (the caller is
         curator startup) and never touches ``_failure_log``.
         """
-        if not HAS_ESCALATION:
-            logger.warning(
-                'curator_escalator: curator backend binary %r does not resolve '
-                '(PATH=%s) and the escalation package is unavailable — alarm '
-                'not queued for project %s',
-                binary_spec, search_path, project_id,
-            )
-            return
-
         if not await asyncio.to_thread(is_orchestrator_lock_held, project_root):
             logger.error(
                 'curator_escalator: curator backend binary %r does not resolve '
@@ -1007,6 +978,74 @@ class CuratorEscalator:
             'curator_escalator: queued backend-binary-unresolvable L1 escalation '
             '%s for project %s — binary_spec=%r PATH=%s',
             escalation_id, project_id, binary_spec, search_path,
+        )
+
+    async def report_registry_load_failed(
+        self,
+        *,
+        project_root: str,
+        project_id: str,
+        health: RegistryHealth,
+    ) -> None:
+        """Alarm on a curator guard registry that failed to load.
+
+        That guard fails open, so its curations look exactly like a healthy
+        curator with an empty registry. Like
+        :meth:`report_backend_binary_unresolvable`: never raises (the caller is
+        curator startup) and never touches ``_failure_log``. Folds per project
+        and registry label, so a restart re-running the self-check counts as a
+        recurrence instead of a new record.
+        """
+        if not await asyncio.to_thread(is_orchestrator_lock_held, project_root):
+            logger.error(
+                'curator_escalator: %s registry failed to load (%s) and no '
+                'orchestrator is running — alarm not queued for project %s',
+                health.label, health.error, project_id,
+            )
+            return
+
+        detail = '\n'.join([
+            f'project_id={project_id!r}',
+            f'label={health.label}',
+            f'config_key={health.config_key}',
+            f'path={health.path}',
+            f'error={health.error}',
+            f'failures={health.failures}',
+            '',
+            f'CONSEQUENCE: the curator\'s {health.label} guard is disabled and '
+            'fails open. Its curations look exactly like a healthy curator '
+            'with an empty registry, so candidates it exists to refuse or route '
+            'are filed as ordinary tasks for as long as this holds.',
+            '',
+            f'FIX: make CuratorConfig.{health.config_key} name a readable YAML '
+            'list, absolute or relative to the curator cwd. A fix to the file '
+            'at the path above is picked up by the next retry '
+            '(curator.registry_load_retry_seconds); a change to the configured '
+            'path needs a fused-memory restart. Confirm via get_curator_state: '
+            f'registries[{health.label}].state == loaded.',
+        ])
+
+        outcome = await _file_folding_logged(
+            project_root,
+            kind='registry-load-failed',
+            project_id=project_id,
+            category=_REGISTRY_LOAD_FAILED_CATEGORY,
+            fold_key=f'{_REGISTRY_LOAD_FAILED_FOLD_KEY_PREFIX}:{health.label}',
+            summary=(
+                f'curator {health.label} registry failed to load — that guard '
+                f'fails open, so curation looks like a healthy curator with an '
+                f'empty registry. Config break; see detail.'
+            ),
+            detail=detail,
+        )
+        if outcome is None:
+            return
+
+        logger.error(
+            'curator_escalator: %s registry load failure for project %s %s L1 '
+            'escalation %s — config_key=%s path=%s error=%s',
+            health.label, project_id, 'folded into' if outcome.folded else 'queued',
+            outcome.escalation_id, health.config_key, health.path, health.error,
         )
 
     async def _submit_zero_output_timeout(

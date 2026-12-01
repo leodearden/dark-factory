@@ -1,0 +1,44 @@
+{
+  "rows": [
+    {
+      "stream": "S1",
+      "id": "Q1",
+      "class": "human",
+      "twin": null,
+      "ruling": "",
+      "reason": "It decides which module owns a contract two plans build on."
+    },
+    {
+      "stream": "S1",
+      "id": "Q2",
+      "class": "human",
+      "twin": null,
+      "ruling": "",
+      "reason": "It decides when queued work may delete code another plan still imports."
+    },
+    {
+      "stream": "S1",
+      "id": "Q3",
+      "class": "lead",
+      "twin": null,
+      "ruling": "Name the new module new_name.py.",
+      "reason": "A file name, and nothing runs differently."
+    },
+    {
+      "stream": "S3",
+      "id": "Q1",
+      "class": "human",
+      "twin": null,
+      "ruling": "",
+      "reason": "Deleting the shim early breaks its last importer."
+    },
+    {
+      "stream": "S3",
+      "id": "Q2",
+      "class": "duplicate",
+      "twin": "S1:Q1",
+      "ruling": "Settled by the ruling on S1:Q1, which owns the contract.",
+      "reason": "It asks what S1:Q1 asks, from the reading side."
+    }
+  ]
+}

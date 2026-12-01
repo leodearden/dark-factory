@@ -81,7 +81,13 @@ from shared.mcp_markup_middleware import (
 from shared.toolcall_markup import ENVELOPE_LITERALS, MARKUP_OVERRIDE_KEY, detect, repair
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.mcp import markup_journal, markup_sink, plan_markup_stamp, plan_tools
+from orchestrator.mcp import (
+    markup_journal,
+    markup_sink,
+    plan_markup_repair,
+    plan_markup_stamp,
+    plan_tools,
+)
 from orchestrator.workflow import _is_gating_escalation
 
 # ---------------------------------------------------------------------------
@@ -138,14 +144,14 @@ QUOTED_DECISION = (
 
 @pytest.fixture(autouse=True)
 def _clear_reported_refusals():
-    """Clear ``_REPORTED_REFUSALS`` around every test in this module.
+    """Forget every reported refusal around each test in this module.
 
     It is PROCESS-global memo state owned by the read-time path, so a refusal
     reported by one test would otherwise be suppressed in the next.
     """
-    plan_tools._REPORTED_REFUSALS.clear()
+    plan_markup_repair.forget_reported_refusals()
     yield
-    plan_tools._REPORTED_REFUSALS.clear()
+    plan_markup_repair.forget_reported_refusals()
 
 
 @pytest.fixture(autouse=True)
@@ -530,6 +536,40 @@ class TestTheDeclarationIsMachineChecked:
         fact, no storm and no residue escalation.
         """
         assert harness.server.strict_input_validation is False
+
+
+class TestTheLaunchNamesItsCallerRole:
+    """``--caller-role`` names the role this server serves (task 5055).
+
+    It is attribution on markup records only. It is optional, because an
+    orchestrator still running an older launcher spawns this server without
+    it, so both launches must parse and serve.
+    """
+
+    @staticmethod
+    def _lane_argv(tmp_path: Path) -> list[str]:
+        worktree = tmp_path / '.worktrees' / '_lane-3'
+        worktree.mkdir(parents=True)
+        lane = TaskArtifacts.for_task(worktree, '42')
+        lane.init('42', 'X', 'desc')
+        return [
+            '--worktree', str(worktree),
+            '--meta-root', str(lane.lane_root),
+            '--task-root', str(lane.task_root),
+            '--grants-enforced', '--grant', 'add_design_decision',
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'role_flag', [['--caller-role', 'architect'], []], ids=['labelled', 'unlabelled'],
+    )
+    async def test_the_launch_parses_and_serves(self, tmp_path, role_flag):
+        server = plan_tools.server_from_argv([*self._lane_argv(tmp_path), *role_flag])
+
+        async with Client(server) as client:
+            listed = await client.list_tools()
+
+        assert [tool.name for tool in listed] == ['add_design_decision']
 
 
 # ---------------------------------------------------------------------------
@@ -1143,7 +1183,7 @@ class TestUnrepairableResidueIsPreserved:
         ``detect_for(value, param, schema_params)`` triple the scan asks, so
         the three sites agree BY CONSTRUCTION rather than coinciding. Here
         ``repair`` returned ``None``, so there is no ``Repair`` to read one off
-        at all and the guard publishes what ``_first_markup_argument``
+        at all and the guard publishes what ``_markup_arguments``
         actually matched on. Asserting
         the blanket ``detect`` here would name a literal that merely TRAILS
         the leak (PRD 2.2) and would disagree with the fact for the same
@@ -1152,7 +1192,7 @@ class TestUnrepairableResidueIsPreserved:
         The expectation is SPELLED, not computed by calling ``detect_for``
         here. An expectation derived from the predicate under test moves with
         it, so it can only ever catch a disagreement between
-        ``_first_markup_argument`` and ``detect_for`` — never a change to what
+        ``_markup_arguments`` and ``detect_for`` — never a change to what
         ``detect_for`` MEANS. Measured on this corpus specimen: the self-name
         closer sits at offset 459 and the blanket ``detect``'s answer at 471,
         so the widened value is the HEAD of the leak and the blanket one
@@ -1350,7 +1390,7 @@ class TestUnrepairableResidueIsPreserved:
         ``detect_for(value, param, schema_params)`` triple the scan asks, so
         the three sites agree BY CONSTRUCTION rather than coinciding. Here
         ``repair`` returned ``None``, so there is no ``Repair`` to read one off
-        at all and the guard publishes what ``_first_markup_argument``
+        at all and the guard publishes what ``_markup_arguments``
         actually matched on. Asserting
         the blanket ``detect`` here would name a literal that merely TRAILS
         the leak (PRD 2.2) and would disagree with the fact for the same
@@ -1359,7 +1399,7 @@ class TestUnrepairableResidueIsPreserved:
         The expectation is SPELLED, not computed by calling ``detect_for``
         here. An expectation derived from the predicate under test moves with
         it, so it can only ever catch a disagreement between
-        ``_first_markup_argument`` and ``detect_for`` — never a change to what
+        ``_markup_arguments`` and ``detect_for`` — never a change to what
         ``detect_for`` MEANS. Measured on this corpus specimen: the self-name
         closer sits at offset 459 and the blanket ``detect``'s answer at 471,
         so the widened value is the HEAD of the leak and the blanket one
@@ -1932,7 +1972,7 @@ class TestWhereTheRecordLands:
         this branch would silently file every record under the CWD.
         """
         monkeypatch.setattr(
-            plan_tools.subprocess, 'run',
+            subprocess, 'run',
             lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout='  \n', stderr=''),
         )
 

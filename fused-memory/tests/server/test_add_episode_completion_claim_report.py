@@ -27,7 +27,7 @@ from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
 from fused_memory.server.tools import create_mcp_server
 
 _PROJECT_ID = 'dark_factory'
-# `applied` is outside task_filter.PRESENT_TENSE_COMPLETION_RE, so only this
+# `applied` is outside recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE, so only this
 # gate can act on the claim.
 _CLAIM_CONTENT = "task 5422's de-flake fix has been applied"
 

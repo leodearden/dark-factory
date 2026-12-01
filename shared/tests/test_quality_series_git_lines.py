@@ -14,8 +14,10 @@ from shared.quality_series.git_lines import (
     LandedLines,
     ModuleLines,
     PathClass,
+    git_output,
     landed_lines,
     module_key,
+    path_churn,
     path_class,
 )
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
@@ -150,3 +152,40 @@ class TestLandedLines:
         plain.mkdir()
         with pytest.raises(GitUnavailable):
             landed_lines(plain, 'a' * 40, 'b' * 40, timeout_s=60)
+
+
+class TestPathChurn:
+    def test_one_row_of_added_plus_deleted_lines_per_changed_path(self, merged) -> None:
+        repo, base, merge = merged
+        churn = dict(path_churn(repo.root, base, merge, timeout_s=60))
+        assert churn == {
+            'pkg/src/pkg/mod/a.py': 10,
+            'pkg/src/pkg/mod/b.py': 3 + 2,
+            'pkg/tests/test_a.py': 5,
+            'docs/guide.md': 100,
+            'uv.lock': 40,
+            'pkg/src/pkg/mod/blob.js': 0,
+        }
+
+    def test_an_unknown_sha_is_a_missing_object(self, merged) -> None:
+        repo, base, _ = merged
+        with pytest.raises(GitObjectMissing):
+            path_churn(repo.root, base, 'f' * 40, timeout_s=60)
+
+    def test_a_directory_outside_any_repository_is_git_unavailable(self, tmp_path: Path) -> None:
+        plain = tmp_path / 'plain'
+        plain.mkdir()
+        with pytest.raises(GitUnavailable):
+            path_churn(plain, 'a' * 40, 'b' * 40, timeout_s=60)
+
+
+def test_a_git_that_cannot_be_spawned_is_git_unavailable(
+    merged, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _, _ = merged
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    (bin_dir / 'git').write_text('#!/bin/sh\n')
+    monkeypatch.setenv('PATH', str(bin_dir))
+    with pytest.raises(GitUnavailable):
+        git_output(repo.root, ['rev-parse', 'HEAD'], timeout_s=60)

@@ -16,7 +16,7 @@ import json
 import logging
 import types
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import extract_cypher, extract_params, load_script_module
@@ -2184,7 +2184,9 @@ class TestOpenMemoryService:
         config = mock_config
 
         async with _mod.open_memory_service(args, config) as result:
-            memory_service_cls.assert_called_once_with(config)
+            memory_service_cls.assert_called_once_with(
+                config, write_journal=ANY, known_projects=ANY, recon_ledger=None,
+            )
             memory_instance.initialize.assert_awaited_once_with()
             backend_cls.assert_not_called()
             assert result is memory_instance

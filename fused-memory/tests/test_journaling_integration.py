@@ -14,7 +14,6 @@ from fused_memory.backends.llm_token_usage import (
     AttributingTokenUsageTracker,
     measure_llm_tokens,
 )
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.queued_writes import QueuedMem0Fact
 from fused_memory.services.write_journal import WriteJournal
 
@@ -28,12 +27,13 @@ async def write_journal(tmp_path):
 
 
 @pytest.fixture
-def service(mock_config, write_journal):
+def service(build_memory_service, mock_config, write_journal):
     """MemoryService with mocked backends and real WriteJournal."""
     from _fm_helpers import install_identity_mocks
 
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(
+        mock_config, graphiti=MagicMock(), mem0=MagicMock(), write_journal=write_journal,
+    )
     svc.graphiti.search = AsyncMock(return_value=[])
     svc.graphiti.search_nodes = AsyncMock(return_value=[])
     svc.graphiti.add_episode = AsyncMock(return_value=None)
@@ -42,7 +42,6 @@ def service(mock_config, write_journal):
     svc.graphiti.token_probe = lambda: measure_llm_tokens(None)
     install_identity_mocks(svc.graphiti)
 
-    svc.mem0 = MagicMock()
     svc.mem0.search = AsyncMock(return_value={'results': []})
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
@@ -51,13 +50,15 @@ def service(mock_config, write_journal):
     # measured (`metadata.parent_id` has zero footprint).
     svc.mem0.count_by_metadata = AsyncMock(return_value=0)
     svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    # delete_memory reads the record before deleting it (task 4859), so the
+    # delete case needs an id that exists.
+    svc.mem0.get_point_by_id = AsyncMock(return_value={'data': 'exists', 'user_id': 'test'})
 
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     svc.durable_queue.enqueue_batch = AsyncMock(return_value=[1])
     svc.durable_queue.close = AsyncMock()
 
-    svc.set_write_journal(write_journal)
     return svc
 
 
@@ -235,20 +236,6 @@ async def test_record_queue_terminal_outcome_stamps_journal(service, write_journ
     assert 'boom' in row['terminal_error']
     # "Enqueue accepted" is still true and still recorded.
     assert row['success'] == 1
-
-
-@pytest.mark.asyncio
-async def test_record_queue_terminal_outcome_without_journal_is_noop(mock_config):
-    """The hook must resolve self._write_journal at CALL time, not capture it.
-
-    server/main.py calls memory_service.initialize() — where the
-    DurableWriteQueue is constructed — BEFORE set_write_journal(), so the
-    journal is None when the queue (and hence the hook) is wired.
-    """
-    svc = MemoryService(mock_config)
-    assert svc._write_journal is None
-    # Must not raise.
-    await svc._record_queue_terminal_outcome('W-none', 'completed', None)
 
 
 @pytest.mark.asyncio
@@ -474,24 +461,16 @@ def _mem0_hit(memory_id: str, memory: str, score: float) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_write_journal_is_a_public_read_only_accessor(mock_config, write_journal):
+async def test_write_journal_is_a_public_read_only_accessor(
+    mock_config, build_memory_service, write_journal,
+):
     """ContextAssembler must reach the journal without touching a private attribute."""
-    from _fm_helpers import install_identity_mocks
+    svc = build_memory_service(mock_config, write_journal=write_journal)
 
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
-    install_identity_mocks(svc.graphiti)
-
-    assert svc.write_journal is None, (
-        'An unwired service must report None so a caller can skip journalling '
-        f'rather than crash, got {svc.write_journal!r}. RED: accessor missing.'
-    )
-
-    svc.set_write_journal(write_journal)
     assert svc.write_journal is write_journal, (
-        'The public accessor must return the journal wired by set_write_journal — '
+        'The public accessor must return the journal the service was built with — '
         'reaching across a package boundary into _write_journal is what this '
-        f'property exists to avoid. got {svc.write_journal!r}. RED: accessor missing.'
+        f'property exists to avoid. got {svc.write_journal!r}.'
     )
 
 
@@ -684,6 +663,56 @@ async def test_failed_graphiti_write_still_persists_the_tokens_it_recorded(
     [row] = await write_journal.get_backend_ops_for_write_op(wid)
     assert row['success'] == 0
     assert json.loads(row['result_summary'])['tokens']['total_tokens'] == 12
+
+
+@pytest.fixture
+def model_bound_client(service) -> SimpleNamespace:
+    """As llm_tracked_client, with the tracker bound to the model its client calls (task 9943)."""
+    client = SimpleNamespace(token_tracker=AttributingTokenUsageTracker(model='gpt-6.1-sol'))
+    service.graphiti.token_probe = lambda: measure_llm_tokens(client)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_graphiti_write_names_the_model_that_spent_its_tokens(
+    service, write_journal, model_bound_client
+):
+    async def _add_episode(**_kwargs):
+        model_bound_client.token_tracker.record('extract_edges.edge', 120, 45)
+        return _EPISODE_RESULT
+
+    service.graphiti.add_episode = _add_episode
+    wid = str(uuid.uuid4())
+
+    await service._execute_graphiti_write(
+        queued('add_episode', _graphiti_write_payload(str(uuid.uuid4()), wid))
+    )
+
+    [row] = await write_journal.get_backend_ops_for_write_op(wid)
+    assert json.loads(row['result_summary'])['tokens']['by_model'] == {
+        'gpt-6.1-sol': {'input_tokens': 120, 'output_tokens': 45, 'total_tokens': 165, 'llm_calls': 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_failed_graphiti_write_names_the_model_that_spent_its_tokens(
+    service, write_journal, model_bound_client
+):
+    async def _add_episode(**_kwargs):
+        model_bound_client.token_tracker.record('extract_edges.edge', 10, 2)
+        raise RuntimeError('extraction failed after an LLM call')
+
+    service.graphiti.add_episode = _add_episode
+    wid = str(uuid.uuid4())
+
+    with pytest.raises(RuntimeError, match='extraction failed'):
+        await service._execute_graphiti_write(
+            queued('add_episode', _graphiti_write_payload(str(uuid.uuid4()), wid))
+        )
+
+    [row] = await write_journal.get_backend_ops_for_write_op(wid)
+    assert row['success'] == 0
+    assert set(json.loads(row['result_summary'])['tokens']['by_model']) == {'gpt-6.1-sol'}
 
 
 @pytest.mark.asyncio

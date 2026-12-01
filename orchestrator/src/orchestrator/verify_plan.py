@@ -9,21 +9,30 @@ Unifies the twice-fixed scope decision between ``scope_module_config`` and
 
 from __future__ import annotations
 
+import ast
+import functools
 import logging
 import posixpath
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.pytest_markers import (
+    _module_scope_statements,
     addopts_tokens,
     deselecting_expression_for_targets,
     locate_pytest_config,
+)
+from orchestrator.screen_manifest import ManifestCheck, parse_screen_manifest_text
+from orchestrator.verify_artifact_consumers import (
+    BEHAVIOURAL_ARTIFACTS,
+    ConsumerDemand,
+    consumer_demand,
 )
 from orchestrator.verify_cmd import (
     ToolKind,
@@ -39,6 +48,10 @@ from orchestrator.verify_cmd import (
     strip_cwd,
 )
 from orchestrator.verify_evidence import Leg
+from orchestrator.verify_fallback_floor import (
+    fallback_test_floor_reason,
+    has_configured_suite,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -199,8 +212,9 @@ class PlannedRun:
     rather than a silently dropped command (the task-1852 "not silent"
     requirement).
 
-    ``scoped_targets`` is the worktree-root-relative file list this (module,
-    tool) slot was NARROWED to. **Invariant: non-empty iff ``scope_kind is
+    ``scoped_targets`` is the worktree-root-relative list of files, or pytest
+    node ids, this (module, tool) slot was NARROWED to; the task-role merge
+    screen's targets are node ids. **Invariant: non-empty iff ``scope_kind is
     ScopeKind.FILE_SCOPED``** — FULL_SUITE is deliberately unscoped and
     SKIPPED/TRIVIAL never ran, so empty is the correct and MEANINGFUL value
     there, not an absence of information. (Pinned by tests, deliberately not
@@ -271,17 +285,74 @@ class PlannedRun:
 
 
 @dataclass(frozen=True)
+class ScreenNote:
+    """A task-role merge screen check that could not run: a note, never a failure.
+
+    ``plans/merge-pre-verify-screen-prd.md`` decision 8 fails a screen error
+    open, so the check's ids are dropped from the plan and *message* says why.
+    """
+
+    check: str
+    message: str
+
+
+@dataclass(frozen=True)
+class ScreenCheck:
+    """One manifest check as a :func:`task_screen` evaluation found it.
+
+    *node_ids* are the root-relative ids of it that can run, empty when none can.
+    """
+
+    id: str
+    module: str
+    node_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TaskScreen:
+    """The task-role merge screen of one verify attempt, evaluated once by :func:`task_screen`.
+
+    *checks* holds every manifest check in manifest order, and *notes* the
+    real cause of each id that cannot run. It is evaluated against the module
+    registry, never a caller's module set, so an attempt's module set
+    (:func:`with_demanded_modules`) and its plan (:func:`derive_verify_plan`)
+    share one evaluation.
+    """
+
+    checks: tuple[ScreenCheck, ...]
+    notes: tuple[ScreenNote, ...]
+
+    @property
+    def node_ids_by_module(self) -> Mapping[str, tuple[str, ...]]:
+        """The runnable ids of every module holding any, in manifest order."""
+        by_module: dict[str, dict[str, None]] = {}
+        for check in self.checks:
+            if check.node_ids:
+                by_module.setdefault(check.module, {}).update(dict.fromkeys(check.node_ids))
+        return {module: tuple(ids) for module, ids in by_module.items()}
+
+    def check_ids_of(self, module: str) -> tuple[str, ...]:
+        """The ids of *module*'s checks that hold a runnable id."""
+        return tuple(check.id for check in self.checks if check.module == module and check.node_ids)
+
+
+NO_SCREEN = TaskScreen(checks=(), notes=())
+
+
+@dataclass(frozen=True)
 class VerifyPlan:
     """The full set of planned runs for one verify attempt, plus plan-level flags."""
 
     runs: tuple[PlannedRun, ...]
     needs_pipeline_guard_check: bool = False
+    screen_notes: tuple[ScreenNote, ...] = ()
 
     def to_dict(self) -> dict:
         """Render as a plain JSON-native dict (D3) — attached to ``VerifyResult.plan``."""
         return {
             'runs': [run.to_dict() for run in self.runs],
             'needs_pipeline_guard_check': self.needs_pipeline_guard_check,
+            'screen_notes': [{'check': note.check, 'message': note.message} for note in self.screen_notes],
         }
 
 
@@ -798,8 +869,7 @@ def _derive_module_runs(
     that function's own paragraph for why the fallback arm needs the extra
     layer.
     """
-    prefix = mc.prefix + '/'
-    scoped = [f for f in existing_files if f.startswith(prefix) and f.endswith('.py')]
+    scoped = _touched_py_under(mc.prefix, existing_files)
     if not scoped:
         return [PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, 'no files under prefix')]
 
@@ -898,7 +968,7 @@ def _derive_module_runs(
         elif role == 'task' and production_trigger is not None:
             runs.append(_task_role_production_pytest_run(
                 mc.prefix, mc.test_command, production_trigger, collectable_tests,
-                _whole_tree_guard_family(mc.prefix, list_pkg_tests, worktree_reader),
+                whole_tree_guard_family(mc.prefix, list_pkg_tests, worktree_reader),
                 worktree_reader,
             ))
         elif collectable_tests:
@@ -943,7 +1013,7 @@ def _derive_module_runs(
     return runs
 
 
-def _whole_tree_guard_family(
+def whole_tree_guard_family(
     prefix: str,
     list_pkg_tests: Callable[[str], list[str]] | None,
     worktree_reader: Callable[[str], str | None],
@@ -1032,14 +1102,23 @@ def _task_3294_floor_run(
     )
 
 
-def _merge_breadth_is_full(config: OrchestratorConfig | None) -> bool:
-    """True iff *config* opts into the broad ``merge_verify_breadth='full'`` gate.
+def merge_breadth_is_full(config: OrchestratorConfig | None) -> bool:
+    """True iff *config*'s merge gate breadth is ``'full'``.
 
     A ``None`` *config* (every role='task' caller, and most existing tests)
-    is treated as the shipped default ('scoped') — never accidentally widens
-    to the broad merge gate.
+    is not full: it carries no module registry for
+    :func:`effective_merge_module_configs` to widen to, so it keeps the legacy
+    per-touched-module shape. Every role='task' caller is unaffected either
+    way, because breadth is merge-role-gated.
     """
     return config is not None and config.merge_verify_breadth == 'full'
+
+
+# The name this module's own callers read, so that the patch of it in
+# orchestrator/tests/test_verify_plan.py reaches them;
+# tests/scripts/test_config_retune_gate_decision.py calls it too. Other
+# modules import merge_breadth_is_full.
+_merge_breadth_is_full = merge_breadth_is_full
 
 
 def effective_merge_module_configs(
@@ -1085,7 +1164,7 @@ def effective_merge_module_configs(
 
     The empty-registry fallback is a deliberate SAFE DEGRADE: a project with
     no registered modules returns the passed set rather than ``[]``, so the
-    broad gate degrades to today's scoped coverage instead of silently
+    broad gate degrades to the passed (task-scoped) coverage instead of silently
     verifying nothing at the very breadth that exists to verify everything.
     Post-4536 it also serves direct-instantiated configs in tests/evals, which
     never run discovery and whose registry is therefore empty; a zero-module
@@ -1093,14 +1172,78 @@ def effective_merge_module_configs(
     no subprojects" value), routing that case to the INV-1 global gate.
 
     Breadth is asked of :func:`_merge_breadth_is_full` rather than re-read
-    from ``config`` here, so there stays exactly one breadth predicate in the
-    tree (and a ``None`` config keeps degrading to the shipped 'scoped'
-    default instead of raising).
+    from ``config`` here, so this module keeps one breadth predicate (and a
+    ``None`` config, which carries no registry to widen to, returns the
+    passed set unchanged instead of raising).
     """
     if not _merge_breadth_is_full(config):
         return module_configs
     assert config is not None  # narrowed by _merge_breadth_is_full
     return list(config.module_configs_or_empty.values()) or module_configs
+
+
+def with_artifact_consumer_modules(
+    config: OrchestratorConfig,
+    module_configs: list[ModuleConfig],
+    existing_files: Sequence[str],
+    role: Literal['merge', 'task'],
+) -> list[ModuleConfig]:
+    """*module_configs* widened by the registered modules whose tests consume a touched behavioural artifact.
+
+    *existing_files* is the on-disk set :func:`derive_verify_plan` plans over,
+    so a deleted source path cannot suppress a present artifact's consumers.
+    An empty set with ``.py``/``.rs`` source in it stays empty: the
+    fallback's configured chain already runs every suite, and widening would
+    drop the source file no module owns. A non-empty set is widened even when
+    no module owns that source: the added modules join verify.py's case-(b)
+    full fan-out, which covers their consumer tests. Merge role returns the
+    set unchanged (see :func:`_artifact_consumer_demand`). Idempotent, so a
+    boundary may resolve it once
+    (``task_verify_dispatch.py::TaskVerifyDispatcher._scope_of`` does, for the
+    remote spec) and the executor's own call is then a no-op.
+    """
+    if not module_configs and _has_source_files(existing_files):
+        return []
+    registry = list(config.module_configs_or_empty.values())
+    demand = _artifact_consumer_demand(existing_files, registry, role)
+    present = {mc.prefix for mc in module_configs}
+    return [
+        *module_configs,
+        *(mc for mc in registry if mc.prefix in demand and mc.prefix not in present),
+    ]
+
+
+def with_demanded_modules(
+    config: OrchestratorConfig,
+    module_configs: list[ModuleConfig],
+    existing_files: Sequence[str],
+    role: Literal['merge', 'task'],
+    screen: TaskScreen,
+) -> list[ModuleConfig]:
+    """*module_configs* widened by every registered module the verify plan demands: the one home of the task-role module set.
+
+    Two sources demand a module: the consumers of a touched behavioural
+    artifact (:func:`with_artifact_consumer_modules`), and the registered
+    modules holding runnable ids of *screen*, the attempt's one
+    :func:`task_screen` evaluation (``plans/merge-pre-verify-screen-prd.md``
+    decision 2, task 7920). The screen side asks the same
+    :func:`_task_screen_applies` that :func:`derive_verify_plan` consults, so
+    the executor and the planner agree by construction. Merge role and the
+    kill switch leave the artifact widening unchanged. Idempotent, so a
+    boundary may resolve it once and the executor's own call is then a no-op.
+    """
+    widened = with_artifact_consumer_modules(config, module_configs, existing_files, role)
+    if not _task_screen_applies(existing_files, widened, config, role):
+        return widened
+    runnable = screen.node_ids_by_module
+    present = {mc.prefix for mc in widened}
+    return [
+        *widened,
+        *(
+            mc for mc in config.module_configs_or_empty.values()
+            if mc.prefix in runnable and mc.prefix not in present
+        ),
+    ]
 
 
 def _derive_full_suite_runs(
@@ -1177,6 +1320,9 @@ def _derive_fallback_runs(
     existing_files: list[str],
     config: OrchestratorConfig | None,
     worktree_reader: Callable[[str], str | None],
+    *,
+    role: Literal['merge', 'task'] = 'task',
+    fallback_test_floor: bool = True,
 ) -> list[PlannedRun]:
     """Derive the fallback (no-module_configs) branch's PlannedRuns.
 
@@ -1193,6 +1339,11 @@ def _derive_fallback_runs(
     commit 7c9b316260). CONFTEST always full-suites regardless — a
     directory target is always safe to run, even bare (task-1077 golden,
     commit cb7277926d).
+
+    The fallback test floor (``orchestrator/src/orchestrator/verify_fallback_floor.py::fallback_test_floor_reason``)
+    then replaces that pytest decision with ``config.test_command`` run whole
+    for *role* (unless *fallback_test_floor* is False); rationale:
+    docs/fallback-test-floor.md.
 
     Fidelity caveat: this derives an IDEALIZED D1/D2 record against the flat
     *existing_files* list and *config*'s global commands — it does NOT model
@@ -1253,7 +1404,6 @@ def _derive_fallback_runs(
     lint_command = config.lint_command if config is not None else 'ruff check'
     type_check_command = config.type_check_command if config is not None else 'pyright'
     test_command = config.test_command if config is not None else 'pytest'
-    has_real_suite = bool(test_command) and test_command != 'pytest'
 
     # Guard: content is only consulted by classify_file's STRUCTURAL check, so
     # skip the I/O entirely when there is no type-check command to widen.
@@ -1262,10 +1412,7 @@ def _derive_fallback_runs(
         f: classify_file(f, worktree_reader(f) if need_structural else None)
         for f in py_files
     }
-    conftest_trigger = next((f for f, k in kinds.items() if k is FileKind.CONFTEST), None)
-    test_data_trigger = next((f for f, k in kinds.items() if k is FileKind.TEST_DATA), None)
     structural_trigger = next((f for f, k in kinds.items() if k is FileKind.STRUCTURAL), None)
-    collectable_tests = [f for f, k in kinds.items() if k is FileKind.COLLECTABLE_TEST]
 
     runs: list[PlannedRun] = []
 
@@ -1304,88 +1451,556 @@ def _derive_fallback_runs(
             FALLBACK_PREFIX, None, ScopeKind.SKIPPED, 'pyright: no type_check_command configured',
         ))
 
-    # -- pytest: D1 (CONFTEST/TEST_DATA -> FULL_SUITE) reconciled against
-    # whether a real suite exists to run full. --
+    pytest_run = _fallback_pytest_decision(kinds, test_command)
+    if fallback_test_floor:
+        floor = fallback_test_floor_reason(
+            existing_files, test_command, role, derived_target=pytest_run.cmd is not None,
+        )
+        if floor is not None:
+            pytest_run = PlannedRun(
+                FALLBACK_PREFIX, parse_config_command(test_command), ScopeKind.FULL_SUITE, floor,
+            )
+    runs.append(pytest_run)
+
+    return runs
+
+
+def _fallback_pytest_decision(kinds: dict[str, FileKind], test_command: str) -> PlannedRun:
+    """The fallback's diff-derived pytest run: D1 (CONFTEST/TEST_DATA -> FULL_SUITE)
+    reconciled against whether a real suite exists to run full."""
+    conftest_trigger = next((f for f, k in kinds.items() if k is FileKind.CONFTEST), None)
+    test_data_trigger = next((f for f, k in kinds.items() if k is FileKind.TEST_DATA), None)
+    collectable_tests = [f for f, k in kinds.items() if k is FileKind.COLLECTABLE_TEST]
+    has_real_suite = has_configured_suite(test_command)
+
     if conftest_trigger is not None or test_data_trigger is not None:
         if has_real_suite:
             trigger = conftest_trigger if conftest_trigger is not None else test_data_trigger
             kind_word = 'conftest touched' if conftest_trigger is not None else 'test-data module touched'
-            test_cmd = parse_config_command(test_command)
-            runs.append(PlannedRun(
-                FALLBACK_PREFIX, test_cmd, ScopeKind.FULL_SUITE,
+            return PlannedRun(
+                FALLBACK_PREFIX, parse_config_command(test_command), ScopeKind.FULL_SUITE,
                 f'pytest: {kind_word} ({trigger}) — full suite required',
-            ))
-        elif conftest_trigger is not None:
+            )
+        if conftest_trigger is not None:
             # No real suite, but a conftest's directory target is always
             # safe to run — never skip it (task-1077 golden cb7277926d).
-            targets = _fallback_pytest_targets(py_files)
-            test_cmd = scope_to(parse_config_command('pytest'), targets)
-            runs.append(PlannedRun(
-                FALLBACK_PREFIX, test_cmd, ScopeKind.FULL_SUITE,
+            targets = _fallback_pytest_targets(list(kinds))
+            return PlannedRun(
+                FALLBACK_PREFIX, scope_to(parse_config_command('pytest'), targets),
+                ScopeKind.FULL_SUITE,
                 f'pytest: conftest touched ({conftest_trigger}) — full suite required '
                 '(directory-scoped, no configured suite)',
-            ))
-        else:
-            # Bare-fallback data-module (task-1852 7c9b316260): no real suite
-            # to run and no conftest to anchor a directory target — an
-            # explicit reasoned SKIPPED, never a silent drop.
-            runs.append(PlannedRun(
-                FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
-                f'pytest: test-data module touched ({test_data_trigger}) — no real suite '
-                'configured (bare pytest default); skipping rather than risking rc=5 '
-                '"no tests ran" (task 1852)',
-            ))
-    elif collectable_tests:
+            )
+        # Bare-fallback data-module (task-1852 7c9b316260): no real suite
+        # to run and no conftest to anchor a directory target — an
+        # explicit reasoned SKIPPED, never a silent drop.
+        return PlannedRun(
+            FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
+            f'pytest: test-data module touched ({test_data_trigger}) — no real suite '
+            'configured (bare pytest default); skipping rather than risking rc=5 '
+            '"no tests ran" (task 1852)',
+        )
+    if collectable_tests:
         if has_real_suite:
             # Fidelity fix (task γ review, correctness finding): mirrors
             # _build_fallback_config's `config.test_command != 'pytest'`
             # branch, which returns the configured suite VERBATIM (unscoped)
             # whenever ANY trigger is present — collectable tests alone
             # included, not just conftest/test-data. Recording FILE_SCOPED
-            # here (as the else branch below does for the bare-default case)
+            # here (as the branch below does for the bare-default case)
             # would misrepresent what actually executes: a real configured
             # suite is never file-scoped by _build_fallback_config, only
             # ever run verbatim or skipped entirely.
-            test_cmd = parse_config_command(test_command)
-            runs.append(PlannedRun(
-                FALLBACK_PREFIX, test_cmd, ScopeKind.FULL_SUITE,
+            return PlannedRun(
+                FALLBACK_PREFIX, parse_config_command(test_command), ScopeKind.FULL_SUITE,
                 'pytest: configured suite runs verbatim for touched test file(s) '
                 '(non-default test_command is never file-scoped)',
-            ))
-        else:
-            test_cmd = scope_to(parse_config_command(test_command or 'pytest'), collectable_tests)
-            runs.append(PlannedRun(
-                FALLBACK_PREFIX, test_cmd, ScopeKind.FILE_SCOPED,
-                'pytest: file-scoped to touched test file(s)',
-                scoped_targets=tuple(collectable_tests),
-            ))
-    else:
-        runs.append(PlannedRun(
-            FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
-            'pytest: no collectable test files touched — nothing to run',
-        ))
-
-    return runs
+            )
+        return PlannedRun(
+            FALLBACK_PREFIX,
+            scope_to(parse_config_command(test_command or 'pytest'), collectable_tests),
+            ScopeKind.FILE_SCOPED,
+            'pytest: file-scoped to touched test file(s)',
+            scoped_targets=tuple(collectable_tests),
+        )
+    return PlannedRun(
+        FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
+        'pytest: no collectable test files touched — nothing to run',
+    )
 
 
 # Extensions considered "real source" for the TRIVIAL / needs_pipeline_guard_check
-# short-circuit below — mirrors verify._has_source_files exactly. NOT the same
-# concept as FileKind.INERT: classify_file treats a .rs path as INERT too
+# short-circuit below. NOT the same concept as FileKind.INERT: classify_file treats a .rs path as INERT too
 # (cargo/.rs scoping is a separate concern left to run_scoped_verification's
 # execute step — see FileKind's docstring), but .rs is still real source for
 # the purposes of "is this diff trivially a no-op".
 _SOURCE_EXTENSIONS = ('.py', '.rs')
 
 
-def _has_source_files(files: list[str]) -> bool:
-    """Return True when *files* contains at least one ``.py`` or ``.rs`` path.
-
-    Duplicated from (not imported from) ``verify._has_source_files`` — this
-    module stays a standalone decision layer during the incremental rollout;
-    see :func:`classify_file`'s docstring for the same rationale re:
-    ``_PROTOCOL_RE``/``_TYPEDDICT_RE``.
-    """
+def _has_source_files(files: Sequence[str]) -> bool:
+    """Return True when *files* contains at least one ``.py`` or ``.rs`` path."""
     return any(f.endswith(_SOURCE_EXTENSIONS) for f in files)
+
+
+def _touched_py_under(prefix: str, files: Sequence[str]) -> list[str]:
+    """The ``.py`` paths in *files* under module *prefix* — what :func:`_derive_module_runs` scopes."""
+    return [f for f in files if f.startswith(prefix + '/') and f.endswith('.py')]
+
+
+def _source_owned_by_no_module(
+    files: Sequence[str],
+    module_configs: Sequence[ModuleConfig],
+) -> bool:
+    """True when *files* carry ``.py``/``.rs`` source yet no module in *module_configs* scopes any of it.
+
+    Every module then plans only its 'no files under prefix' SKIPPED run, so
+    ``verify.py::_run_scoped_verification_body`` takes its case-(b)
+    per-subproject full fan-out. Behavioural-artifact consumer demand must
+    never pre-empt that fan-out with a narrower consumer-only run, or adding
+    an artifact to such a diff would shrink coverage (monotonicity, see
+    :func:`_derive_module_runs`).
+    """
+    return _has_source_files(files) and not any(
+        _touched_py_under(mc.prefix, files) for mc in module_configs
+    )
+
+
+def _artifact_consumer_demand(
+    existing_files: Sequence[str],
+    module_configs: Sequence[ModuleConfig],
+    role: Literal['merge', 'task'],
+) -> dict[str, ConsumerDemand]:
+    """Per module, the behavioural-artifact consumers a verify at *role* must run.
+
+    ``{}`` at role='merge', whose gate already catches an artifact-only diff
+    (INV-1, ``merge_verify_breadth``, ``git.merge_config_only_full_gate_globs``),
+    so merge-role plans stay unchanged (task 5296). Only a module with a
+    ``test_command`` can own demand.
+    """
+    if role == 'merge':
+        return {}
+    return consumer_demand(
+        existing_files,
+        [mc.prefix for mc in module_configs if mc.test_command],
+        BEHAVIOURAL_ARTIFACTS,
+    )
+
+
+def is_trivial_diff(
+    existing_files: Sequence[str],
+    module_configs: Sequence[ModuleConfig],
+    role: Literal['merge', 'task'],
+) -> bool:
+    """The one TRIVIAL predicate, which derive_verify_plan and both verify.py sites consult."""
+    return not _has_source_files(existing_files) and not _artifact_consumer_demand(
+        existing_files, module_configs, role,
+    )
+
+
+_CONSUMER_ONLY_SKIP_REASON = 'no touched .py file under prefix — behavioural-artifact consumer tests only'
+
+
+def _with_consumer_tests(
+    runs: list[PlannedRun],
+    mc: ModuleConfig,
+    demand: ConsumerDemand | None,
+    worktree_reader: Callable[[str], str | None],
+) -> list[PlannedRun]:
+    """*mc*'s *runs* with *demand*'s consumer tests merged into its one pytest slot."""
+    if demand is None or not mc.test_command:
+        return runs
+    test_command = mc.test_command
+    return _merge_into_pytest_slot(
+        runs, mc, _CONSUMER_ONLY_SKIP_REASON,
+        lambda prior: _consumer_pytest_run(mc.prefix, test_command, demand, prior, worktree_reader),
+    )
+
+
+def _merge_into_pytest_slot(
+    runs: list[PlannedRun],
+    mc: ModuleConfig,
+    skip_reason: str,
+    slot_run: Callable[[PlannedRun | None], PlannedRun],
+) -> list[PlannedRun]:
+    """*mc*'s *runs* with extra tests merged into its one pytest slot by *slot_run*.
+
+    *slot_run* builds the slot's run from the prior FILE_SCOPED pytest run,
+    or from None when there is none to extend. A FULL_SUITE pytest run
+    already covers the extra tests and is kept. A module whose diff touched
+    no file under its prefix runs only ``slot_run(None)``, lint and pyright
+    SKIPPED with *skip_reason*.
+    """
+    if len(runs) == 1 and planned_run_leg(runs[0]) is None:
+        return [
+            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'lint: {skip_reason}'),
+            PlannedRun(mc.prefix, None, ScopeKind.SKIPPED, f'pyright: {skip_reason}'),
+            slot_run(None),
+        ]
+    return [
+        slot_run(run if run.scope_kind is ScopeKind.FILE_SCOPED else None)
+        if planned_run_leg(run) is Leg.TEST and run.scope_kind is not ScopeKind.FULL_SUITE
+        else run
+        for run in runs
+    ]
+
+
+def _slot_targets(prior: PlannedRun | None, extra: Sequence[str]) -> tuple[str, ...]:
+    """*prior*'s targets plus *extra*, leaving out an id whose file *prior* already targets whole."""
+    prior_targets = prior.scoped_targets if prior else ()
+    return tuple(dict.fromkeys((
+        *prior_targets,
+        *(target for target in extra if _node_id_path(target) not in prior_targets),
+    )))
+
+
+def _file_scoped_slot_run(
+    prefix: str,
+    test_command: str,
+    prior: PlannedRun | None,
+    targets: tuple[str, ...],
+    extra: str,
+) -> PlannedRun:
+    """The FILE_SCOPED pytest run of *targets*, its reason *prior*'s plus *extra*, which names the added tests."""
+    return PlannedRun(
+        prefix,
+        scope_prefix_to_keyword(test_command, 'pytest', list(targets)),
+        ScopeKind.FILE_SCOPED,
+        f'{prior.reason}; plus {extra}' if prior else f'pytest: {extra}',
+        scoped_targets=targets,
+    )
+
+
+def _consumer_pytest_run(
+    prefix: str,
+    test_command: str,
+    demand: ConsumerDemand,
+    prior: PlannedRun | None,
+    worktree_reader: Callable[[str], str | None],
+) -> PlannedRun:
+    """The pytest run covering *demand*, extending the *prior* FILE_SCOPED run's targets.
+
+    Widens to the owning-module full suite when *demand* asks for it, or when
+    the module's own ``-m`` would deselect every target (arm 4a's remedy).
+    """
+    artifacts = ', '.join(demand.artifacts)
+    if demand.full_suite:
+        return PlannedRun(
+            prefix, parse_config_command(test_command), ScopeKind.FULL_SUITE,
+            f'pytest: behavioural artifact(s) {artifacts} touched — {prefix} full suite consumes them',
+        )
+    targets = _slot_targets(prior, demand.test_files)
+    deselecting = deselecting_expression_for_command(test_command, targets, worktree_reader)
+    if deselecting is not None:
+        return PlannedRun(
+            prefix, parse_config_command(test_command), ScopeKind.FULL_SUITE,
+            f'pytest: selection {", ".join(targets)} for behavioural artifact(s) {artifacts} is '
+            f"ALL deselected by the module's -m {deselecting!r} — owning-module full suite instead "
+            'of a zero-collecting file-scoped run (rc=5); those file(s) stay deselected in this '
+            'run too and are NOT executed by it',
+        )
+    return _file_scoped_slot_run(
+        prefix, test_command, prior, targets, f'consumer test(s) of behavioural artifact(s) {artifacts}',
+    )
+
+
+def _task_screen_applies(
+    existing_files: Sequence[str],
+    module_configs: Sequence[ModuleConfig],
+    config: OrchestratorConfig | None,
+    role: Literal['merge', 'task'],
+) -> bool:
+    """True when a *role* verify of *existing_files* over *module_configs* runs the merge screen.
+
+    Never at merge role or under the kill switch (``merge_screen.manifest``
+    None), and never when the diff's source is owned by no passed module:
+    screen-only runs would then pre-empt verify.py's case-(b) full fan-out
+    (:func:`_source_owned_by_no_module`).
+    """
+    return (
+        role == 'task'
+        and config is not None
+        and config.merge_screen.manifest is not None
+        and not _source_owned_by_no_module(existing_files, module_configs)
+    )
+
+
+@dataclass(frozen=True)
+class _ModuleScreen:
+    node_ids_by_check: Mapping[str, tuple[str, ...]]
+    notes: tuple[ScreenNote, ...]
+
+
+def task_screen(
+    config: OrchestratorConfig | None,
+    module_configs: list[ModuleConfig],
+    existing_files: Sequence[str],
+    role: Literal['merge', 'task'],
+    worktree_reader: Callable[[str], str | None],
+) -> TaskScreen:
+    """The merge screen of a *role* verify of *existing_files* over *module_configs*, evaluated against *config*'s module registry.
+
+    Empty, and reading nothing, unless :func:`_task_screen_applies` to the
+    module set :func:`with_demanded_modules` grows *module_configs* into, so
+    an executor pays nothing, and warns nothing, for a verify the screen does
+    not apply to. Every manifest check is evaluated against its registered
+    module, whatever module set the verify ends up with, so each note carries
+    the check's real cause. Every drop is detected here, at planning time:
+    task-role verify records no junit ids, so a runtime error could not be
+    mapped back to its check. Each path is read at most once per call, and
+    one WARNING names the noted checks and their causes, because decision 8
+    of ``plans/merge-pre-verify-screen-prd.md`` fails open loudly.
+    """
+    if config is None or not _task_screen_applies(
+        existing_files, with_artifact_consumer_modules(config, module_configs, existing_files, role), config, role,
+    ):
+        return NO_SCREEN
+    assert config.merge_screen.manifest is not None  # narrowed by _task_screen_applies
+    read = functools.cache(worktree_reader)
+    manifest_path = config.merge_screen.manifest
+    registry = {mc.prefix: mc for mc in config.module_configs_or_empty.values()}
+    manifest = parse_screen_manifest_text(read(manifest_path), registry.keys(), source=manifest_path)
+    checks_by_module: dict[str, list[ManifestCheck]] = {}
+    for check in manifest.checks:
+        checks_by_module.setdefault(check.module, []).append(check)
+    selections = [_module_screen(registry[module], checks, read) for module, checks in checks_by_module.items()]
+    runnable = {check: ids for selection in selections for check, ids in selection.node_ids_by_check.items()}
+    checks = tuple(ScreenCheck(check.id, check.module, runnable.get(check.id, ())) for check in manifest.checks)
+    notes = _in_check_order(checks, [
+        *(ScreenNote(error.check, error.message) for error in manifest.errors),
+        *(note for selection in selections for note in selection.notes),
+    ])
+    _warn_screen_notes(notes)
+    return TaskScreen(checks=checks, notes=notes)
+
+
+def _in_check_order(checks: Sequence[ScreenCheck], notes: Sequence[ScreenNote]) -> tuple[ScreenNote, ...]:
+    """*notes* in manifest order; a note for no parsed check (an entry or document fault) leads."""
+    order = {check.id: index for index, check in enumerate(checks)}
+    return tuple(sorted(notes, key=lambda note: order.get(note.check, -1)))
+
+
+def _warn_screen_notes(notes: Sequence[ScreenNote]) -> None:
+    if notes:
+        logger.warning(
+            'merge screen: %d check note(s) at task role, those ids do not run (fail open): %s',
+            len(notes), '; '.join(f'{note.check}: {note.message}' for note in notes),
+        )
+
+
+def _module_screen(
+    mc: ModuleConfig,
+    checks: Sequence[ManifestCheck],
+    worktree_reader: Callable[[str], str | None],
+) -> _ModuleScreen:
+    """*checks*' ids that *mc*'s one pytest slot can run: scopable, collectable, and not all deselected.
+
+    Deselection is judged check by check, so a check whose own files the
+    module's ``-m`` deselects is noted while a sibling check still runs.
+    """
+    if not _scopes_to_node_ids(mc.test_command, [node for check in checks for node in check.node_ids]):
+        return _ModuleScreen({}, tuple(
+            ScreenNote(
+                check.id,
+                f'{", ".join(check.node_ids)}: module {mc.prefix} test_command {mc.test_command!r} '
+                'cannot be scoped to node ids',
+            )
+            for check in checks
+        ))
+    assert mc.test_command is not None  # narrowed by _scopes_to_node_ids
+    cwd_rel = parse_config_command(mc.test_command).cwd_rel
+    notes: list[ScreenNote] = []
+    runnable: dict[str, tuple[str, ...]] = {}
+    for check in checks:
+        kept: list[str] = []
+        for node in (_root_relative(cwd_rel, node) for node in check.node_ids):
+            cause = _node_id_uncollectable_cause(node, worktree_reader)
+            if cause is None:
+                kept.append(node)
+            else:
+                notes.append(ScreenNote(check.id, cause))
+        if not kept:
+            continue
+        deselecting = _deselecting_expression_for_ids(mc.test_command, kept, worktree_reader)
+        if deselecting is None:
+            runnable[check.id] = tuple(kept)
+        else:
+            notes.append(ScreenNote(check.id, f'{", ".join(kept)}: all deselected by -m {deselecting!r}'))
+    return _ModuleScreen(runnable, tuple(notes))
+
+
+def _deselecting_expression_for_ids(
+    test_command: str,
+    node_ids: Sequence[str],
+    worktree_reader: Callable[[str], str | None],
+) -> str | None:
+    """*test_command*'s ``-m`` expression when it deselects every file *node_ids* name, else None.
+
+    The probe of :func:`deselecting_expression_for_command`, cached by the
+    content it reads, so an unchanged check is probed once across
+    evaluations. The probe stops at the first file it cannot prove
+    deselected, so trying the smallest first changes only what it costs.
+    """
+    config_path = _governing_pyproject(parse_config_command(test_command), worktree_reader)
+    if config_path is None:
+        return None
+    files = sorted(
+        dict.fromkeys(_node_id_path(node) for node in node_ids),
+        key=lambda path: len(worktree_reader(path) or ''),
+    )
+    return _deselecting_expression_of_snapshot(
+        test_command, worktree_reader(config_path), tuple((path, worktree_reader(path)) for path in files),
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _deselecting_expression_of_snapshot(
+    test_command: str,
+    pyproject_text: str | None,
+    files: tuple[tuple[str, str | None], ...],
+) -> str | None:
+    return deselecting_expression_for_targets(
+        [path for path, _ in files], pyproject_text, test_command, dict(files).get,
+    )
+
+
+def _scopes_to_node_ids(test_command: str | None, node_ids: list[str]) -> bool:
+    if not test_command:
+        return False
+    scoped = scope_prefix_to_keyword(test_command, 'pytest', node_ids)
+    return scoped.raw is None and scoped.tool is ToolKind.PYTEST
+
+
+def _node_id_path(node_id: str) -> str:
+    return node_id.partition('::')[0]
+
+
+def _node_id_uncollectable_cause(node_id: str, worktree_reader: Callable[[str], str | None]) -> str | None:
+    """Why pytest could not collect *node_id* from the tree, else None.
+
+    The names after the path, with any ``[...]`` parameter suffix stripped,
+    are looked up in the file's bindings (:class:`_Bindings`). A file id
+    needs only to exist.
+    """
+    path, *names = node_id.partition('[')[0].split('::')
+    content = worktree_reader(path)
+    if content is None:
+        return f'{node_id}: {path} is not in the tree'
+    if not names:
+        return None
+    bindings = _bindings_of(content)
+    if bindings is None:
+        return f'{node_id}: {path} does not parse'
+    unbound = bindings.first_unbound(names)
+    return None if unbound is None else f'{node_id}: {unbound} is not defined in {path}'
+
+
+@dataclass(frozen=True)
+class _Bindings:
+    """The name paths a test file's source binds, and which of them it cannot list the members of.
+
+    A name bound by import or assignment, and a class with bases or a
+    metaclass, may carry members the source does not show, so its path is
+    *open*: any name below it may be collectable. A star import opens ``()``,
+    the whole module. A screen probe fails open, so it keeps such an id
+    rather than drop one the merge screen would run.
+    """
+
+    paths: frozenset[tuple[str, ...]]
+    open: frozenset[tuple[str, ...]]
+
+    def first_unbound(self, names: Sequence[str]) -> str | None:
+        """The first of *names*, a test's name path, that the source shows is not bound, else None."""
+        for depth, name in enumerate(names, start=1):
+            if tuple(names[:depth - 1]) in self.open:
+                return None
+            if tuple(names[:depth]) not in self.paths:
+                return name
+        return None
+
+
+@functools.lru_cache(maxsize=16)
+def _bindings_of(content: str) -> _Bindings | None:
+    """*content*'s :class:`_Bindings`, else None when it does not parse.
+
+    Cached by content, so a screen file is parsed once across evaluations
+    while it is unchanged.
+    """
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return None
+    bound = list(_bound_paths(tree, ()))
+    return _Bindings(
+        paths=frozenset(path for path, _ in bound),
+        open=frozenset(path for path, is_open in bound if is_open),
+    )
+
+
+def _bound_paths(scope: ast.AST, outer: tuple[str, ...]) -> Iterator[tuple[tuple[str, ...], bool]]:
+    """Each name path *scope* binds where pytest looks for tests, and whether its members are open.
+
+    The statements are those pytest_markers.py::_module_scope_statements
+    yields: through ``if``/``try``/``with``/``for``, never into a function.
+    """
+    for stmt in _module_scope_statements(scope):
+        if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef):
+            yield (*outer, stmt.name), False
+        elif isinstance(stmt, ast.ClassDef):
+            path = (*outer, stmt.name)
+            yield path, bool(stmt.bases or stmt.keywords)
+            yield from _bound_paths(stmt, path)
+        else:
+            for name in _bound_names(stmt):
+                yield (outer if name == '*' else (*outer, name)), True
+
+
+def _bound_names(stmt: ast.stmt) -> Iterator[str]:
+    """The names a non-definition *stmt* binds in its own scope, ``'*'`` for a star import."""
+    if isinstance(stmt, ast.Import | ast.ImportFrom):
+        yield from (alias.asname or alias.name.split('.')[0] for alias in stmt.names)
+    elif isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            yield from _target_names(target)
+    elif isinstance(stmt, ast.AnnAssign | ast.AugAssign | ast.For | ast.AsyncFor):
+        yield from _target_names(stmt.target)
+    elif isinstance(stmt, ast.With | ast.AsyncWith):
+        for item in stmt.items:
+            if item.optional_vars is not None:
+                yield from _target_names(item.optional_vars)
+
+
+def _target_names(target: ast.expr) -> Iterator[str]:
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, ast.Starred):
+        yield from _target_names(target.value)
+    elif isinstance(target, ast.Tuple | ast.List):
+        for element in target.elts:
+            yield from _target_names(element)
+
+
+def _root_relative(cwd_rel: str | None, node_id: str) -> str:
+    return node_id if not cwd_rel or cwd_rel == '.' else f'{cwd_rel}/{node_id}'
+
+
+_SCREEN_ONLY_SKIP_REASON = 'merge screen only — no touched .py file under prefix'
+
+
+def _with_screen_tests(
+    runs: list[PlannedRun],
+    mc: ModuleConfig,
+    node_ids: tuple[str, ...],
+    check_ids: tuple[str, ...],
+) -> list[PlannedRun]:
+    """*mc*'s *runs* with the merge screen's *node_ids* merged into its one pytest slot."""
+    if not node_ids or not mc.test_command:
+        return runs
+    test_command = mc.test_command
+    checks = f'merge screen check(s) {", ".join(check_ids)}'
+    return _merge_into_pytest_slot(
+        runs, mc, _SCREEN_ONLY_SKIP_REASON,
+        lambda prior: _file_scoped_slot_run(mc.prefix, test_command, prior, _slot_targets(prior, node_ids), checks),
+    )
 
 
 _TRIVIAL_REASON = 'No source files changed — verify trivially passes'
@@ -1399,6 +2014,8 @@ def derive_verify_plan(
     role: Literal['merge', 'task'] = 'task',
     *,
     list_pkg_tests: Callable[[str], list[str]] | None = None,
+    fallback_test_floor: bool = True,
+    screen: TaskScreen | None = None,
 ) -> VerifyPlan:
     """Derive the declarative VerifyPlan for one verify attempt (PRD task γ).
 
@@ -1409,8 +2026,10 @@ def derive_verify_plan(
     unscoped pyright) are each expressed a single time instead of being
     reimplemented per call site.
 
-    TRIVIAL short-circuit: when *existing_files* has no ``.py``/``.rs`` file
-    at all, every module-path/fallback branch below would no-op anyway —
+    TRIVIAL short-circuit (:func:`is_trivial_diff`): when *existing_files* is
+    prose-only — no ``.py``/``.rs`` file and, at role='task', no behavioural
+    artifact whose consumer tests a passed module owns — every
+    module-path/fallback branch below would no-op anyway —
     this unifies the two near-identical "no source files" checks
     ``run_scoped_verification`` currently duplicates once per branch
     (module-config and fallback) into the ONE check here, ahead of both.
@@ -1423,7 +2042,11 @@ def derive_verify_plan(
     ``derive_verify_plan`` never executes that guard itself, staying pure.
 
     Module-config branch (*module_configs* non-empty): each ModuleConfig is
-    scoped independently via :func:`_derive_module_runs`. *list_pkg_tests*
+    scoped independently via :func:`_derive_module_runs`, and at role='task'
+    the consumer tests of a touched behavioural artifact join its pytest slot
+    (:func:`_with_consumer_tests`) — except when the diff's source is owned by
+    no passed module (:func:`_source_owned_by_no_module`), which keeps every
+    module at its 'no files under prefix' run for the caller's full fan-out. *list_pkg_tests*
     (same contract as :func:`reverse_dependent_test_targets`' seam: a module
     prefix to the worktree-root-relative ``.py`` files under its tests tree,
     collectable or not) is how the task-role floor enumerates a module's
@@ -1432,7 +2055,18 @@ def derive_verify_plan(
 
     Fallback branch (*module_configs* empty): a single synthetic
     ``'__fallback__'`` module is derived from *config*'s global commands via
-    :func:`_derive_fallback_runs`.
+    :func:`_derive_fallback_runs`. Its pytest run carries the fallback test
+    floor, as an intent record no production caller acts on:
+    ``orchestrator/src/orchestrator/task_verify_dispatch.py::TaskVerifyDispatcher._scope_of``
+    reads only :func:`executed_module_prefixes`, and
+    ``scripts/hook_module_checks.py::touched_modules`` reads only which
+    lint/type legs execute; the floor changes neither. A caller
+    that reconciles this decision against an executed fallback config must
+    pass *fallback_test_floor* False, as
+    ``orchestrator/src/orchestrator/verify.py::_safe_derive_executed_fallback_plan``
+    does: the execution layer can floor differently (the task-2368 mixed
+    root+subproject shape), so the executed record takes its floor from that
+    layer alone.
 
     Fidelity: this plan is no longer just a decision record on either branch
     (task κ, verify-scope-inversion-prd.md) — by the time it reaches
@@ -1453,25 +2087,66 @@ def derive_verify_plan(
     ``'__fallback__'`` decision alone. A caller consuming THIS function's
     fallback-branch return value directly, bypassing that reconciliation,
     still gets only the decision, not the execution trace.
+
+    Task-role merge screen (``plans/merge-pre-verify-screen-prd.md``
+    decisions 2 and 8, task 7920): when :func:`_task_screen_applies`, the
+    runnable ids of *screen* join each passed manifest module's ONE pytest
+    slot, never a second pytest run on the prefix, because
+    ``verify.py::_executed_module_configs_from_plan`` keeps one command per
+    leg. *screen* is the caller's one :func:`task_screen` evaluation for this
+    attempt; None evaluates it here. A diff that would otherwise be TRIVIAL
+    still runs them. A check that cannot run is a :class:`ScreenNote` on the
+    plan, never a failing run, and so is a runnable check whose module
+    *module_configs* lacks. When the predicate is False the plan carries no
+    screen, whatever *screen* was passed.
     """
-    if not _has_source_files(existing_files):
+    present = {mc.prefix for mc in module_configs}
+    if not (module_configs and _task_screen_applies(existing_files, module_configs, config, role)):
+        screen = NO_SCREEN
+    elif screen is None:
+        screen = task_screen(config, module_configs, existing_files, role, worktree_reader)
+    unplanned = tuple(
+        ScreenNote(check.id, f"{', '.join(check.node_ids)}: module {check.module} is not in this verify's module set")
+        for check in screen.checks
+        if check.node_ids and check.module not in present
+    )
+    _warn_screen_notes(unplanned)
+    screen_notes = _in_check_order(screen.checks, [*screen.notes, *unplanned])
+    screen_ids = {prefix: ids for prefix, ids in screen.node_ids_by_module.items() if prefix in present}
+    if is_trivial_diff(existing_files, module_configs, role) and not screen_ids:
         return VerifyPlan(
             runs=(PlannedRun('', None, ScopeKind.TRIVIAL, _TRIVIAL_REASON),),
             needs_pipeline_guard_check=(role == 'merge'),
+            screen_notes=screen_notes,
         )
     if module_configs:
         runs: list[PlannedRun] = []
         merge_full = role == 'merge' and _merge_breadth_is_full(config)
+        demand = (
+            {} if _source_owned_by_no_module(existing_files, module_configs)
+            else _artifact_consumer_demand(existing_files, module_configs, role)
+        )
         for mc in module_configs:
             if merge_full:
                 runs.extend(_derive_full_suite_runs(mc, role))
             else:
-                runs.extend(_derive_module_runs(
-                    mc, existing_files, worktree_reader, role=role,
-                    list_pkg_tests=list_pkg_tests,
+                runs.extend(_with_screen_tests(
+                    _with_consumer_tests(
+                        _derive_module_runs(
+                            mc, existing_files, worktree_reader, role=role,
+                            list_pkg_tests=list_pkg_tests,
+                        ),
+                        mc, demand.get(mc.prefix), worktree_reader,
+                    ),
+                    mc,
+                    screen_ids.get(mc.prefix, ()),
+                    screen.check_ids_of(mc.prefix),
                 ))
-        return VerifyPlan(runs=tuple(runs))
-    return VerifyPlan(runs=tuple(_derive_fallback_runs(existing_files, config, worktree_reader)))
+        return VerifyPlan(runs=tuple(runs), screen_notes=screen_notes)
+    return VerifyPlan(runs=tuple(_derive_fallback_runs(
+        existing_files, config, worktree_reader, role=role,
+        fallback_test_floor=fallback_test_floor,
+    )))
 
 
 def executed_module_prefixes(plan: VerifyPlan) -> frozenset[str]:
@@ -1502,20 +2177,42 @@ _LEG_BY_REASON_PREFIX: tuple[tuple[str, Leg], ...] = (
 )
 
 
-def planned_run_leg(run: PlannedRun) -> Leg | None:
-    """The check *run* plans, from its reason prefix; None for a run keyed to no
-    check, such as the fallback's single 'no .py files touched' SKIPPED run."""
+def _leg_of_reason(reason: str) -> Leg | None:
     for prefix, leg in _LEG_BY_REASON_PREFIX:
-        if run.reason.startswith(prefix):
+        if reason.startswith(prefix):
             return leg
     return None
 
 
+def planned_run_leg(run: PlannedRun) -> Leg | None:
+    """The check *run* plans, from its reason prefix; None for a run keyed to no
+    check, such as the fallback's single 'no .py files touched' SKIPPED run."""
+    return _leg_of_reason(run.reason)
+
+
+def _is_sentinel_prefix(module_prefix: str) -> bool:
+    return module_prefix in (FALLBACK_PREFIX, '')
+
+
 def module_of(run: PlannedRun) -> str | None:
     """The registered module *run* belongs to; None for the fallback and TRIVIAL sentinels."""
-    if run.module_prefix in (FALLBACK_PREFIX, ''):
+    if _is_sentinel_prefix(run.module_prefix):
         return None
     return run.module_prefix
+
+
+def full_suite_type_check_modules(plan: Mapping[str, Any] | None) -> frozenset[str]:
+    """The registered modules whose pyright *plan* ran unscoped, read from
+    :meth:`VerifyPlan.to_dict`'s shape (``VerifyResult.plan``)."""
+    if plan is None:
+        return frozenset()
+    return frozenset(
+        run['module_prefix'] for run in plan['runs']
+        if run['scope_kind'] == ScopeKind.FULL_SUITE
+        and run['cmd'] is not None
+        and _leg_of_reason(run['reason']) is Leg.TYPE
+        and not _is_sentinel_prefix(run['module_prefix'])
+    )
 
 
 # ---------------------------------------------------------------------------

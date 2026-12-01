@@ -55,6 +55,7 @@ from fused_memory.reconciliation.standing_decision_constants import (
     STREAK_PAYLOAD_KEY,
     STREAK_WINDOW_PAYLOAD_KEY,
 )
+from fused_memory.utils.sqlite_connector import Connector
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +117,7 @@ SCHEMA_SQL = TABLE_SQL + INDEX_SQL
 # changing either side should check the other.
 MARKER_KINDS = ('stage1_flag_marker', 'stage2_persistence_marker', 'flag_for_stage2')
 
-# record_kind for a recon-initiated Mem0 deletion tombstone (task 3041).
+# record_kind for a Mem0 deletion tombstone (task 3041).
 #
 # Defined HERE rather than in reconciliation.mem0_tombstone (which owns the
 # writer) because that module already imports ReconLedgerRecord from this one,
@@ -125,6 +126,12 @@ MARKER_KINDS = ('stage1_flag_marker', 'stage2_persistence_marker', 'flag_for_sta
 # standing_decision_constants' INV-5 forbids. mem0_tombstone re-exports it, so
 # `from ...mem0_tombstone import RECORD_KIND_MEM0_TOMBSTONE` still resolves.
 RECORD_KIND_MEM0_TOMBSTONE = 'mem0_tombstone'
+
+# The project_id of a row that belongs to no project. It is outside
+# utils/validation.py::validate_project_id's grammar, so no real project can
+# collide with it; every query and gc() filters on project_id, so no project's
+# reads or gc see it.
+SERVICE_SCOPE_PROJECT_ID = '(service)'
 
 # Single-sourced INSERT ... ON CONFLICT used by BOTH upsert() and
 # upsert_many(). Hoisted to module scope so the two write paths cannot drift
@@ -291,8 +298,13 @@ def _streak_row_from_record(record: ReconLedgerRecord) -> SuppressionStreakRow:
 class ReconLedgerStore:
     """SQLite-backed control-plane ledger for recon markers/suppressions/summaries."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, connect: Connector = connect_daemon) -> None:
+        """*connect* is how ``initialize`` opens the ledger's one connection.
+
+        It is given the database path and defaults to ``connect_daemon``.
+        """
         self._db_path = Path(db_path)
+        self._connect = connect
         self._access: AtomicConnection | None = None
 
     async def initialize(self) -> None:
@@ -323,7 +335,7 @@ class ReconLedgerStore:
         if self._access is not None:
             await self.close()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = await connect_daemon(str(self._db_path))
+        conn = await self._connect(str(self._db_path))
         conn.row_factory = aiosqlite.Row
         await apply_full_durability_pragmas(conn, busy_timeout_ms=5000)
         self._access = AtomicConnection(conn)
@@ -446,11 +458,12 @@ class ReconLedgerStore:
     ) -> ReconLedgerRecord | None:
         """Return the deletion tombstone for Mem0 record *memory_id*, or None.
 
-        A tombstone (task 3041) records that a recon sweep deliberately deleted
-        a Mem0 record: which sweep took it, which run it belonged to, and the
-        victim's identifying metadata. It is written by
-        :func:`~fused_memory.reconciliation.mem0_tombstone.record_mem0_deletion_tombstone`
-        after every confirmed recon-initiated delete.
+        A tombstone (task 3041) records that a Mem0 record was deliberately
+        deleted: which delete path took it, which run performed the deletion,
+        and the victim's identifying metadata. It is written by the
+        :mod:`~fused_memory.reconciliation.mem0_tombstone` writers after a
+        confirmed delete on a tombstoning path (enumerated in that module's
+        docstring).
 
         This is a thin delegation to :meth:`get_by_identity` with
         ``flag_type``/``run_id`` left at their ``''`` defaults — matching how

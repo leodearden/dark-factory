@@ -1,0 +1,18 @@
+{
+  "task_id": "8075",
+  "reason": "Task 8075 tests the already-landed gate's silent-abstain memo through its dispatch edge: one Harness._launch_slot call in test_harness_already_landed_gate_wiring.py proves dispatch releases the memo, so the landing_evidence_rejected counting unit (one row per signature per dispatch) still holds. The file's existing reject-emission tests drive the same private seam; there is no public dispatch caller cheaper than a whole acquire_next tick.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_already_landed_gate_wiring.py",
+      "baseline": 263,
+      "current": 264
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6145,
+      "current": 6146
+    }
+  ]
+}

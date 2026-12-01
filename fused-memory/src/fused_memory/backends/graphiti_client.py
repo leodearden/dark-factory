@@ -11,12 +11,13 @@ import re
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypedDict, TypeVar
 from urllib.parse import urlparse
 
+import httpx
 from falkordb.asyncio import FalkorDB
 from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.client import CrossEncoderClient
@@ -33,7 +34,12 @@ from graphiti_core.llm_client import OpenAIClient
 from graphiti_core.llm_client.client import LLMClient
 from graphiti_core.llm_client.config import LLMConfig as GraphitiLLMConfig
 from graphiti_core.nodes import EpisodeType, EpisodicNode
+from openai import AsyncOpenAI
 
+from fused_memory.backends.episode_toolcall_leak_scan import (
+    EpisodeToolcallLeakScan,
+    read_episode_toolcall_leaks,
+)
 from fused_memory.backends.exact_episode_window import ExactEpisodeWindowGraphiti
 from fused_memory.backends.falkor_edge_search import FalkorEdgeSearch
 from fused_memory.backends.falkor_entity_edges import bind_entity_endpoints
@@ -52,6 +58,10 @@ from fused_memory.backends.falkor_indices import (
     vector_drop_statement,
     vector_index_properties,
 )
+from fused_memory.backends.falkor_server_identity import (
+    FalkorServerIdentity,
+    read_falkor_server_identity,
+)
 from fused_memory.backends.falkor_server_settings import (
     FalkorServerSettings,
     read_falkor_server_settings,
@@ -66,8 +76,13 @@ from fused_memory.backends.graph_access import (
     paged_ro_query,
 )
 from fused_memory.backends.llm_clients import (
+    CategoryRoutedLLMClient,
+    ExplicitEffortOpenAIClient,
     ForceJsonObjectOpenAIGenericClient,
+    PromptRoute,
     TokenRecordingOpenAIGenericClient,
+    extraction_category_scope,
+    wrapped_llm_clients,
 )
 from fused_memory.backends.llm_token_usage import (
     AttributingTokenUsageTracker,
@@ -104,9 +119,15 @@ from fused_memory.backends.paged_read import (
 from fused_memory.backends.recent_episodes import read_recent_group_episodes
 from fused_memory.backends.relates_to_schema import ACTIVE_EDGE_PREDICATE, active_edge_filter
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
+from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.backends.timeout_budget import await_within
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
-from fused_memory.config.schema import FusedMemoryConfig, OpenAIProviderConfig
+from fused_memory.config.schema import (
+    ExtractionRouteConfig,
+    FusedMemoryConfig,
+    OpenAIProviderConfig,
+)
+from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.scope import configured_known_projects_map
 from fused_memory.utils.async_utils import gather_or_raise
 from fused_memory.utils.toolcall_xml_leak import has_toolcall_xml_leak
@@ -202,7 +223,11 @@ def check_openai_responses_api() -> None:
     )
 
 
-def build_llm_client(cfg: FusedMemoryConfig) -> LLMClient | None:
+def build_llm_client(
+    cfg: FusedMemoryConfig,
+    *,
+    gated_http_client_for: Callable[[str], httpx.AsyncClient | None] | None = None,
+) -> LLMClient | None:
     """Construct the graphiti LLM client from unified config, or None.
 
     Returns None when the configured provider block is absent or carries no
@@ -225,11 +250,88 @@ def build_llm_client(cfg: FusedMemoryConfig) -> LLMClient | None:
     Every returned client carries an ``AttributingTokenUsageTracker``, installed
     here once rather than per arm, so ``measure_llm_tokens`` can attribute its
     spend on whichever arm is configured.
+
+    ``gated_http_client_for`` maps a base URL to the gated client that carries
+    its calls, or None when that URL is not gated (MemoryService binds
+    ``PlanRoute.http_client_for`` to ``PlanRouteSite.GRAPHITI``, task 9944). An
+    OpenAI-shaped default arm rides the gated client for its own api_url; the
+    anthropic arm ignores it. Each ``llm.extraction_routes`` entry sends the
+    prompts it names, for writes of its category, to its own model; every
+    other call stays on the default arm. A caller that passes no gate builds
+    no routes, silently: the overreach shadow, the arm harness and the scripts
+    never ride the plan. A caller that passes a gate gets one WARNING per route
+    it cannot build (_build_extraction_route).
     """
-    llm_client = _construct_llm_client(cfg)
-    if llm_client is not None:
-        llm_client.token_tracker = AttributingTokenUsageTracker()
-    return llm_client
+    routed = _extraction_route_categories(cfg)
+    llm_client = _construct_llm_client(cfg, gated_http_client_for=gated_http_client_for)
+    if llm_client is None:
+        return None
+    llm_client.token_tracker = AttributingTokenUsageTracker(model=cfg.llm.model)
+    if gated_http_client_for is None:
+        return llm_client
+    routes = {
+        category: built for category, route in routed.items()
+        if (built := _build_extraction_route(cfg, category, route, gated_http_client_for)) is not None
+    }
+    return CategoryRoutedLLMClient(llm_client, routes) if routes else llm_client
+
+
+def _extraction_route_categories(cfg: FusedMemoryConfig) -> dict[MemoryCategory, ExtractionRouteConfig]:
+    """``cfg.llm.extraction_routes`` keyed by category; a key that is no memory category raises.
+
+    Any category may carry a route: dual_write carries a Mem0-primary
+    category's add_memory into graphiti under that category.
+    """
+    routed: dict[MemoryCategory, ExtractionRouteConfig] = {}
+    for key, route in cfg.llm.extraction_routes.items():
+        try:
+            category = MemoryCategory(key)
+        except ValueError:
+            raise ValueError(f'llm.extraction_routes key {key!r} is not a memory category') from None
+        routed[category] = route
+    return routed
+
+
+def _build_extraction_route(
+    cfg: FusedMemoryConfig,
+    category: MemoryCategory,
+    route: ExtractionRouteConfig,
+    gated_http_client_for: Callable[[str], httpx.AsyncClient | None],
+) -> PromptRoute | None:
+    """*category*'s route on the gated plan proxy, or None (logged) when it cannot be built.
+
+    Only the route's own api_url and api_key are used, never llm.providers.openai's.
+    """
+    prompts = ', '.join(sorted(route.prompt_names))
+    if cfg.llm.provider != 'openai':
+        reason = f'llm.provider is {cfg.llm.provider!r}'
+    elif route.api_url is None or route.api_key is None:
+        reason = 'its api_url and api_key are not both set'
+    elif (http_client := gated_http_client_for(route.api_url)) is None:
+        reason = f'{route.api_url} is not the gated plan proxy (plan_route.proxy_url)'
+    else:
+        check_openai_responses_api()
+        built = OpenAIClient(
+            config=GraphitiLLMConfig(
+                api_key=route.api_key, model=route.model, small_model=route.model,
+                max_tokens=cfg.llm.max_tokens, base_url=route.api_url,
+            ),
+            client=AsyncOpenAI(api_key=route.api_key, base_url=route.api_url, http_client=http_client),
+            max_tokens=cfg.llm.max_tokens,
+        )
+        built.token_tracker = AttributingTokenUsageTracker(model=route.model)
+        logger.info(
+            f'Graphiti LLM: route {category.value} {prompts} -> {route.model} '
+            f'(effort {route.reasoning_effort}) at {route.api_url} via the plan route'
+        )
+        return PromptRoute(
+            ExplicitEffortOpenAIClient(built, route.reasoning_effort), frozenset(route.prompt_names),
+        )
+    logger.warning(
+        f'Graphiti LLM: extraction route {category.value} is OFF: {reason}. Its '
+        f'{prompts} calls stay on {cfg.llm.model}.'
+    )
+    return None
 
 
 def build_embedder(cfg: FusedMemoryConfig) -> OpenAIEmbedder | None:
@@ -242,19 +344,22 @@ def build_embedder(cfg: FusedMemoryConfig) -> OpenAIEmbedder | None:
     provider = cfg.embedder.providers.openai
     if cfg.embedder.provider != 'openai' or provider is None or not provider.api_key:
         return None
-    embedder = OpenAIEmbedder(
-        config=OpenAIEmbedderConfig(
+    embedder = bounded_openai_embedder(
+        OpenAIEmbedderConfig(
             api_key=provider.api_key,
             embedding_model=cfg.embedder.model,
             base_url=provider.api_url,
             embedding_dim=cfg.embedder.dimensions,
-        )
+        ),
+        cfg.embedder.request_attempts,
     )
     logger.info(f'Graphiti embedder: {cfg.embedder.provider}/{cfg.embedder.model}')
     return embedder
 
 
-def _construct_llm_client(cfg: FusedMemoryConfig) -> LLMClient | None:
+def _construct_llm_client(
+    cfg: FusedMemoryConfig, *, gated_http_client_for: Callable[[str], httpx.AsyncClient | None] | None,
+) -> LLMClient | None:
     # LLMConfig rejects this at load; a config mutated afterwards is not re-validated.
     if cfg.llm.structured_output_mode != 'auto' and cfg.llm.client_class != 'openai_generic':
         logger.warning(
@@ -278,6 +383,14 @@ def _construct_llm_client(cfg: FusedMemoryConfig) -> LLMClient | None:
                 max_tokens=cfg.llm.max_tokens,
                 base_url=cfg.llm.providers.openai.api_url,
             )
+            http_client = (
+                gated_http_client_for(cfg.llm.providers.openai.api_url)
+                if gated_http_client_for is not None else None
+            )
+            sdk_client = (
+                AsyncOpenAI(api_key=api_key, base_url=llm_config.base_url, http_client=http_client)
+                if http_client is not None else None
+            )
             llm_client: LLMClient
             # max_tokens= below is load-bearing on both arms, not redundant with llm_config: see
             # fused-memory/tests/test_local_endpoint_base_url_integration.py::TestGraphitiLLMPathReachesConfiguredEndpoint::test_configured_max_tokens_reaches_the_wire
@@ -287,12 +400,17 @@ def _construct_llm_client(cfg: FusedMemoryConfig) -> LLMClient | None:
                     if cfg.llm.structured_output_mode == 'json_object'
                     else TokenRecordingOpenAIGenericClient
                 )
-                llm_client = generic_cls(config=llm_config, max_tokens=cfg.llm.max_tokens)
+                llm_client = generic_cls(
+                    config=llm_config, client=sdk_client, max_tokens=cfg.llm.max_tokens,
+                )
             else:
                 check_openai_responses_api()
-                llm_client = OpenAIClient(config=llm_config, max_tokens=cfg.llm.max_tokens)
+                llm_client = OpenAIClient(
+                    config=llm_config, client=sdk_client, max_tokens=cfg.llm.max_tokens,
+                )
+            route = ' via the plan route' if http_client is not None else ''
             logger.info(
-                f'Graphiti LLM: {cfg.llm.provider}/{cfg.llm.model} '
+                f'Graphiti LLM: {cfg.llm.provider}/{cfg.llm.model}{route} '
                 f'({type(llm_client).__name__}, max_tokens={cfg.llm.max_tokens})'
             )
             return llm_client
@@ -1412,6 +1530,10 @@ class GraphitiBackend:
             expected_graph_timeout_ms=self.config.graphiti.falkordb.expected_graph_timeout_ms,
         )
 
+    async def read_server_identity(self) -> FalkorServerIdentity:
+        """Read the live server's run_id and uptime (INFO server); read-only, raises when unreadable."""
+        return await read_falkor_server_identity(self._require_driver().client)
+
     async def _ensure_indices(self, group_id: str) -> None:
         """Provision *group_id*'s indices if it is registered and not yet cached.
 
@@ -1481,9 +1603,12 @@ class GraphitiBackend:
             )
 
     async def _provision_existing_registered_graphs(self) -> None:
-        existing = await self.graph_access.list_graphs()
-        for graph_name in sorted(set(existing) & self._registered_graph_ids):
+        for graph_name in await self._existing_registered_graphs():
             await self._ensure_indices(graph_name)
+
+    async def _existing_registered_graphs(self) -> list[str]:
+        """The graphs startup maintenance owns: registered ones the server has (D5)."""
+        return sorted(set(await self.graph_access.list_graphs()) & self._registered_graph_ids)
 
     async def initialize(
         self,
@@ -1617,8 +1742,13 @@ class GraphitiBackend:
         uuid: str | None = None,
         temporal_context: str | None = None,
         unverified_claim: bool = False,
+        *,
+        extraction_category: MemoryCategory | None = None,
     ) -> Any:
         """Add an episode to Graphiti and return the result.
+
+        ``extraction_category`` selects the extraction route of the backend's
+        LLM client (llm_clients.py::CategoryRoutedLLMClient).
 
         ``unverified_claim`` (task 3142) prefixes ``source_description`` with
         ``'[unverified_claim] '``, exactly as ``temporal_context`` prefixes it
@@ -1656,19 +1786,20 @@ class GraphitiBackend:
         if unverified_claim:
             source_description = f'[unverified_claim] {source_description}'
         try:
-            return await self._timed_write(
-                client.add_episode(
-                    name=name,
-                    episode_body=content,
-                    source=source,
-                    group_id=group_id,
-                    source_description=source_description,
-                    reference_time=ref_time,
-                    entity_types=entity_types,
-                    uuid=uuid,
-                ),
-                'add_episode',
-            )
+            with extraction_category_scope(extraction_category):
+                return await self._timed_write(
+                    client.add_episode(
+                        name=name,
+                        episode_body=content,
+                        source=source,
+                        group_id=group_id,
+                        source_description=source_description,
+                        reference_time=ref_time,
+                        entity_types=entity_types,
+                        uuid=uuid,
+                    ),
+                    'add_episode',
+                )
         except GraphitiCoreNodeNotFoundError as exc:
             # Translate only a not-found provably about the caller's own uuid —
             # graphiti_core raises the same class from entity/edge resolution
@@ -1830,11 +1961,7 @@ class GraphitiBackend:
         ``group_id``, so a uuid belonging to another project's graph can
         neither be read nor redacted through this call.
 
-        NOT PROVIDED HERE: Graphiti-side DISCOVERY — enumerating which
-        episodes across a graph carry a leak. That needs a full episode scan
-        with no payload index to lean on, and is tracked as follow-up work.
-        This is the remediation primitive for an episode you have ALREADY
-        identified, by hand or from the Mem0 sweep's report.
+        Discovery of which episodes carry a leak is :meth:`scan_episode_toolcall_leaks`.
 
         Args:
             episode_uuid: UUID of the EpisodicNode to redact.
@@ -1895,6 +2022,29 @@ class GraphitiBackend:
             'old_content': old_content,
             'new_content': new_content,
         }
+
+    @_canonicalize_group_args
+    async def scan_episode_toolcall_leaks(
+        self, *, group_id: str, page_size: int = _DEFAULT_READ_PAGE_SIZE,
+    ) -> EpisodeToolcallLeakScan:
+        """Find which of *group_id*'s episodes carry a leaked tool-call fragment.
+
+        Raises:
+            IncompleteEnumerationError: if the candidate read was structurally refused or capped.
+            TimeoutError: if a read outlasts its budget.
+        """
+        scan = await read_episode_toolcall_leaks(
+            self.graph_access.graph(group_id), group_id=group_id, page_size=page_size,
+        )
+        apply_incompleteness_policy(
+            scan.candidates,
+            method='scan_episode_toolcall_leaks',
+            group_id=group_id,
+            returned_count=len(scan.leaks),
+            noun='leaked episodes',
+            consequence='are not an incidence rate and must not drive a redaction sweep',
+        )
+        return scan
 
     @_canonicalize_group_args
     async def remove_edge(self, edge_uuid: str, *, group_id: str) -> None:
@@ -3952,9 +4102,10 @@ class GraphitiBackend:
     async def _run_startup_identity_scan(self) -> dict:
         """Startup identity-integrity sweep — per-graph orchestrator (W6-ε).
 
-        Enumerates every project graph via list_graphs() and, for each, runs
+        Enumerates every registered graph that exists and, for each, runs
         both the dup-NODE alarm (_scan_duplicate_entity_names) and the
-        dup-uuid-EDGE repair (_repair_duplicate_edge_uuids). Each graph is
+        dup-uuid-EDGE repair (_repair_duplicate_edge_uuids). The scope rule's
+        home is docs/prds/falkordb-index-provisioning.md D5. Each graph is
         processed best-effort: a failure on one graph is caught and logged,
         never aborting the sweep over the rest — mirrors the initialize()
         index-setup loop idiom (graphiti_client.py:378-385, try/except
@@ -3984,7 +4135,7 @@ class GraphitiBackend:
             - elapsed_ms: wall-clock duration of the full sweep (all graphs),
               in milliseconds.
         """
-        graphs = await self.list_graphs()
+        graphs = await self._existing_registered_graphs()
         stats: dict[str, int | float] = {
             'graphs_scanned': 0, 'dup_name_groups': 0, 'edges_repaired': 0,
         }
@@ -5609,8 +5760,11 @@ class GraphitiBackend:
         """
         graphitis = [g for g in (self.client, *self._group_clients.values()) if g is not None]
         return [
-            self._llm_client,
+            *wrapped_llm_clients(self._llm_client),
             self._embedder,
             self._cross_encoder,
-            *(sub for g in graphitis for sub in (g.llm_client, g.embedder, g.cross_encoder)),
+            *(
+                sub for g in graphitis
+                for sub in (*wrapped_llm_clients(g.llm_client), g.embedder, g.cross_encoder)
+            ),
         ]

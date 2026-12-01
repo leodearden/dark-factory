@@ -6,16 +6,22 @@ A plain module rather than conftest.py, for the reason ``_fm_helpers.py`` gives.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fm_helpers import make_insufficient_quota_error
+from qdrant_client import AsyncQdrantClient
 from shared.cli_invoke import AgentResult
 
+from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.backends.task_backend_types import MetadataLookupResult
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig
+from fused_memory.middleware import curator_types
 from fused_memory.middleware.curator_types import (
+    EMBEDDING_INPUT_CLIPPED_EVENT,
     CandidateTask,
     CuratorDecision,
     PoolEntry,
@@ -24,7 +30,28 @@ from fused_memory.middleware.curator_types import (
     empty_pool_sizes,
     is_combine_eligible_status,
 )
+from fused_memory.middleware.task_curator import CorpusEmbedder, TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
+
+
+def capture_embedding_cuts(caplog: pytest.LogCaptureFixture) -> None:
+    """Make *caplog* capture the curator_types INFO line clip_for_embedding emits per cut input."""
+    caplog.set_level(logging.INFO, logger=curator_types.logger.name)
+
+
+def embedding_cuts(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Every captured embedding-input cut fact, in emission order."""
+    return [
+        record
+        for record in caplog.records
+        if record.name == curator_types.logger.name
+        and record.getMessage().startswith(EMBEDDING_INPUT_CLIPPED_EVENT)
+    ]
+
+
+def embedding_cut_subjects(caplog: pytest.LogCaptureFixture) -> list[str | None]:
+    """The subject each captured embedding-input cut fact names, in emission order."""
+    return [record.__dict__['subject'] for record in embedding_cuts(caplog)]
 
 
 def make_config() -> FusedMemoryConfig:
@@ -167,6 +194,56 @@ def must_not_invoke() -> AsyncMock:
     return AsyncMock(side_effect=tripwire('the curator must not call the LLM'))
 
 
+class ExhaustibleEmbedder:
+    """A corpus embedder that embeds every input to one unit vector until :meth:`exhaust`.
+
+    After that each call raises the credits-exhausted ``openai.RateLimitError``
+    of :func:`_fm_helpers.make_insufficient_quota_error`.
+    """
+
+    def __init__(self, dimensions: int) -> None:
+        self._vector = [1.0] + [0.0] * (dimensions - 1)
+        self._exhausted = False
+
+    def exhaust(self) -> None:
+        self._exhausted = True
+
+    async def create(self, input_data: str) -> list[float]:
+        if self._exhausted:
+            raise make_insufficient_quota_error()
+        return self._vector
+
+
+def exhaustible_embedder() -> ExhaustibleEmbedder:
+    """An :class:`ExhaustibleEmbedder` sized to :func:`make_config`'s embedder."""
+    return ExhaustibleEmbedder(make_config().embedder.dimensions)
+
+
+def in_memory_corpus_curator(
+    embedder: CorpusEmbedder,
+    config: FusedMemoryConfig | None = None,
+    *,
+    taskmaster: TaskBackendProtocol | None = None,
+    qdrant_client: AsyncQdrantClient | None = None,
+) -> TaskCurator:
+    """A real TaskCurator over an in-memory Qdrant corpus embedded by *embedder*.
+
+    Its corpus also reads *taskmaster*'s store when one is given. It never
+    calls the LLM. *qdrant_client* replaces the fresh in-memory client, for a
+    test that records or refuses corpus writes. The caller awaits
+    ``curator.close()``.
+    """
+    return TaskCurator(
+        config=config or make_config(),
+        taskmaster=taskmaster,
+        invoke=must_not_invoke(),
+        embedder=embedder,
+        qdrant_client=(
+            AsyncQdrantClient(location=':memory:') if qdrant_client is None else qdrant_client
+        ),
+    )
+
+
 def zot_agent_result() -> AgentResult:
     """An LLM call that hung with zero output until its timeout killed it."""
     return AgentResult(
@@ -209,22 +286,55 @@ def answer_each_with(
     curator.curate_prepared = AsyncMock(side_effect=curate_prepared)
 
 
+def curator_double() -> MagicMock:
+    """An inert curator double for ``TaskInterceptor(curator=...)``; no verdict is wired.
+
+    Its post-create, re-embed, evict and close calls do nothing. ``close`` is
+    awaitable because ``TaskInterceptor.close()`` awaits it.
+    """
+    curator = MagicMock()
+    curator.note_created = MagicMock()
+    curator.record_task = AsyncMock(return_value=None)
+    curator.reembed_task = AsyncMock(return_value=None)
+    curator.evict_task = AsyncMock(return_value=None)
+    curator.close = AsyncMock(return_value=None)
+    return curator
+
+
+def curator_judging(
+    verdict: Callable[[CandidateTask], Awaitable[CuratorDecision]],
+) -> MagicMock:
+    """A curator double for ``TaskInterceptor(curator=...)`` that judges each candidate with *verdict*.
+
+    Its ``curate`` AsyncMock wraps *verdict* and is the per-candidate verdict,
+    so a test can count the candidates judged.
+    """
+    curator = curator_double()
+    curator.curate = AsyncMock(side_effect=verdict)
+    answer_each_with(curator, curator.curate)
+    return curator
+
+
+def curator_always(decision: CuratorDecision) -> MagicMock:
+    """A :func:`curator_judging` double that answers every candidate with *decision*."""
+    async def always(_candidate: CandidateTask) -> CuratorDecision:
+        return decision
+
+    return curator_judging(always)
+
+
 def curator_returning(*decisions: CuratorDecision) -> MagicMock:
     """A curator double for ``TaskInterceptor(curator=...)``.
 
     Its ``curate_prepared`` hands out *decisions* in order, one per bundle.
     """
-    curator = MagicMock()
+    curator = curator_double()
     answers = iter(decisions)
 
     async def next_decision(_candidate: CandidateTask) -> CuratorDecision:
         return next(answers)
 
     answer_each_with(curator, next_decision)
-    curator.note_created = MagicMock()
-    curator.record_task = AsyncMock()
-    curator.reembed_task = AsyncMock(return_value=None)
-    curator.close = AsyncMock()
     return curator
 
 

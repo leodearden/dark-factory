@@ -9,7 +9,12 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from _fm_helpers import _make_rate_limit_error
+from _fm_helpers import (
+    _make_rate_limit_error,
+    make_insufficient_quota_error,
+    make_transient_rate_limit_error,
+    wrap_like_graphiti,
+)
 from _mem0_record_shapes import mem0_record
 from _qdrant_responses import missing_collection_404
 from _queued_write_fixtures import (
@@ -21,7 +26,7 @@ from _queued_write_fixtures import (
     queued,
 )
 from qdrant_client.http.exceptions import UnexpectedResponse
-from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, escalation_queue_dir
+from shared.project_layout import escalation_queue_dir
 
 from fused_memory.backends.falkor_server_settings import FalkorServerSettings
 from fused_memory.config.schema import TaskmasterConfig
@@ -38,6 +43,7 @@ from fused_memory.services.memory_service import (
     _serialize_temporal,
     metadata_row_text,
 )
+from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
 from fused_memory.services.queued_writes import (
     QueueCallback,
     QueuedEpisodeWrite,
@@ -76,22 +82,43 @@ _MATCHING_SERVER_SETTINGS = FalkorServerSettings(
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """MemoryService with mocked backends (no real DB needed)."""
-    return _mocked_service(mock_config)
+    return _mocked_service(mock_config, build_memory_service)
 
 
-def _mocked_service(config) -> MemoryService:
+@pytest.fixture
+def service_with_projects(mock_config, build_memory_service):
+    """Factory: the ``service`` fixture's service, constructed with *known_projects*."""
+    def _build(known_projects) -> MemoryService:
+        return _mocked_service(mock_config, build_memory_service, known_projects=known_projects)
+    return _build
+
+
+@pytest.fixture
+def service_with_journal(mock_config, build_memory_service):
+    """Factory: the ``service`` fixture's service, constructed with *write_journal*."""
+    def _build(write_journal) -> MemoryService:
+        return _mocked_service(mock_config, build_memory_service, write_journal=write_journal)
+    return _build
+
+
+def _mocked_service(config, build_memory_service, **collaborators) -> MemoryService:
     """Build a MemoryService over *config* with mocked backends.
 
     The ``service`` fixture's body, callable from a test body so a test can
-    set the environment BEFORE the service is constructed.
+    set the environment BEFORE the service is constructed.  *collaborators*
+    are forwarded to ``build_memory_service``.
     """
+    svc = build_memory_service(config, graphiti=MagicMock(), mem0=MagicMock(), **collaborators)
+    _configure_mocked_backends(svc)
+    return svc
+
+
+def _configure_mocked_backends(svc) -> None:
+    """Give the MagicMock ``svc.graphiti`` / ``svc.mem0`` their async surfaces."""
     from _fm_helpers import install_identity_mocks
 
-    svc = MemoryService(config)
-    # Mock backends
-    svc.graphiti = MagicMock()
     svc.graphiti.search = AsyncMock(return_value=[])
     svc.graphiti.search_nodes = AsyncMock(return_value=[])
     svc.graphiti.retrieve_episodes = AsyncMock(return_value=[])
@@ -110,7 +137,6 @@ def _mocked_service(config) -> MemoryService:
     svc.graphiti.read_server_settings = AsyncMock(return_value=_MATCHING_SERVER_SETTINGS)
     install_identity_mocks(svc.graphiti)
 
-    svc.mem0 = MagicMock()
     svc.mem0.search = AsyncMock(return_value={'results': []})
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.get_all = AsyncMock(return_value={'results': []})
@@ -148,24 +174,14 @@ def _mocked_service(config) -> MemoryService:
     svc.mem0.count_by_metadata = AsyncMock(return_value=0)
     svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
-    # Mock durable queue
+    # Mock durable queue, not yet started
     svc.durable_queue = MagicMock()
+    svc.durable_queue.started = False
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     svc.durable_queue.enqueue_batch = AsyncMock(return_value=[1, 2, 3])
     svc.durable_queue.get_stats = AsyncMock(return_value={'counts': {}, 'oldest_pending_age_seconds': None})
     svc.durable_queue.replay_dead = AsyncMock(return_value=0)
     svc.durable_queue.close = AsyncMock()
-    return svc
-
-
-def _mem0_add_journal() -> MagicMock:
-    """A write-journal double covering every call a Mem0 write leg makes."""
-    journal = MagicMock()
-    journal.log_write_op = AsyncMock()
-    journal.log_backend_op = AsyncMock()
-    journal.log_mem0_intent = AsyncMock()
-    journal.resolve_mem0_intent = AsyncMock()
-    return journal
 
 
 class TestScope:
@@ -360,20 +376,21 @@ class TestAddMemory:
         )
 
     @pytest.mark.asyncio
-    async def test_success_false_when_only_targeted_store_fails(self, service):
+    async def test_success_false_when_only_targeted_store_fails(self, service_with_journal):
         """success must be False when the only targeted store's direct call fails.
 
         For a Mem0-only write (preferences_and_norms), if mem0.add raises,
         _graphiti_error is None and _mem0_error is set.
         """
-        service.mem0.add = AsyncMock(
-            side_effect=ValueError('qdrant unreachable')
-        )
         mock_journal = MagicMock()
         mock_journal.log_write_op = AsyncMock()
         mock_journal.log_mem0_intent = AsyncMock()
         mock_journal.resolve_mem0_intent = AsyncMock()
-        service._write_journal = mock_journal
+        service = service_with_journal(mock_journal)
+
+        service.mem0.add = AsyncMock(
+            side_effect=ValueError('qdrant unreachable')
+        )
 
         await service.add_memory(
             content='Always use type hints',
@@ -389,14 +406,14 @@ class TestAddMemory:
         )
 
     @pytest.mark.asyncio
-    async def test_memory_ids_logged_to_write_journal(self, service):
+    async def test_memory_ids_logged_to_write_journal(self, service_with_journal):
         """write_journal.log_write_op result_summary must contain the real memory_ids."""
         mock_journal = MagicMock()
         mock_journal.log_write_op = AsyncMock()
         mock_journal.log_backend_op = AsyncMock()
         mock_journal.log_mem0_intent = AsyncMock()
         mock_journal.resolve_mem0_intent = AsyncMock()
-        service._write_journal = mock_journal
+        service = service_with_journal(mock_journal)
 
         await service.add_memory(
             content='Always use type hints',
@@ -519,8 +536,7 @@ class TestAddMemory:
         non-actionable log line for a legitimate infer-driven no-op."""
         monkeypatch.setattr(memory_service, '_MEM0_ADD_INFER_PINNED_FALSE', False)
         service.mem0.add = AsyncMock(return_value={'results': []})
-        mock_journal = _mem0_add_journal()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
             result = await service.add_memory(
@@ -595,8 +611,7 @@ class TestAddMemory:
         the message — only when Mem0 actually returned an id, and names every
         failure, a silent zero-id drop included."""
         service.mem0.add = AsyncMock(**backend_mock_kwargs)
-        mock_journal = _mem0_add_journal()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
 
         result = await service.add_memory(
             content='cycle summary',
@@ -626,8 +641,7 @@ class TestAddMemory:
         claims graphiti alone, and the journal and the message both name the
         Mem0 drop."""
         service.mem0.add = AsyncMock(return_value={'results': []})
-        mock_journal = _mem0_add_journal()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
 
         result = await service.add_memory(
             content='We decided to use PostgreSQL for its JSON support',
@@ -655,8 +669,7 @@ class TestAddMemory:
     @pytest.mark.asyncio
     async def test_a_failed_graphiti_enqueue_appears_in_no_store_list(self, service):
         service.durable_queue.enqueue = AsyncMock(side_effect=RuntimeError('queue down'))
-        mock_journal = _mem0_add_journal()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
 
         result = await service.add_memory(
             content='The auth service depends on Redis',
@@ -675,7 +688,6 @@ class TestAddMemory:
     async def test_a_dual_write_whose_both_legs_fail_keeps_both_error_texts(self, service):
         service.durable_queue.enqueue = AsyncMock(side_effect=RuntimeError('queue down'))
         service.mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
-        service.set_write_journal(_mem0_add_journal())
 
         result = await service.add_memory(
             content='We decided to use PostgreSQL for its JSON support',
@@ -839,8 +851,7 @@ class TestAddSystemRecord:
         both logged as a WARNING and journaled as success=False — never a silent,
         unconditional success on the guaranteed-persistence system-write path."""
         service.mem0.add_system_record = AsyncMock(return_value={'results': []})
-        mock_journal = _mem0_add_journal()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
             result = await service.add_system_record(
@@ -874,8 +885,7 @@ class TestAddSystemRecord:
     async def test_nonempty_result_journals_success_no_warning(self, service, caplog):
         """The happy path (non-empty mem0 result) must journal success=True with no warning."""
         service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
-        mock_journal = _mem0_add_journal()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
             await service.add_system_record(
@@ -933,8 +943,7 @@ class TestAddSystemRecord:
         actually returned an id, and every failure is named in the message
         itself (task 4045)."""
         service.mem0.add_system_record = AsyncMock(**backend_mock_kwargs)
-        mock_journal = _mem0_add_journal()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
 
         result = await service.add_system_record(
             content='cycle summary',
@@ -1762,18 +1771,6 @@ class TestUpdateMemoryExistenceCheck:
     """
 
     @pytest.mark.asyncio
-    async def test_set_known_projects_setter_exists(self, service):
-        """Follows the set_event_buffer / set_write_journal injection shape.
-
-        The {project_id: project_root} snapshot is built at server startup
-        AFTER MemoryService is constructed, so it must arrive by setter.
-        """
-        assert hasattr(service, 'set_known_projects')
-        mapping = {'dark_factory': '/home/leo/src/dark-factory'}
-        assert service.set_known_projects(mapping) is None
-        assert service._known_projects == mapping
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize('arm,kwargs', _UPDATE_MEMORY_ARMS, ids=[a for a, _ in _UPDATE_MEMORY_ARMS])
     async def test_missing_memory_id_is_structured_rejection(self, service, arm, kwargs):
         """A confirmed-absent point is MemoryNotFound in EVERY arm, never a success."""
@@ -1791,15 +1788,16 @@ class TestUpdateMemoryExistenceCheck:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('arm,kwargs', _UPDATE_MEMORY_ARMS, ids=[a for a, _ in _UPDATE_MEMORY_ARMS])
-    async def test_missing_memory_id_writes_nothing(self, service, arm, kwargs):
+    async def test_missing_memory_id_writes_nothing(self, service_with_journal, arm, kwargs):
         """No backend write and no journal row for a rejection.
 
         A journal row claiming a write that never landed is worse than no row:
         it converts an absent record into durable evidence of an edit.
         """
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
+
+        service.mem0.get_point_by_id = AsyncMock(return_value=None)
 
         await service.update_memory(
             memory_id='missing-point-id', project_id='test', **kwargs,
@@ -1814,7 +1812,7 @@ class TestUpdateMemoryExistenceCheck:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('arm,kwargs', _UPDATE_MEMORY_ARMS, ids=[a for a, _ in _UPDATE_MEMORY_ARMS])
-    async def test_read_timeout_is_not_memory_not_found(self, service, arm, kwargs):
+    async def test_read_timeout_is_not_memory_not_found(self, service_with_journal, arm, kwargs):
         """A read TIMEOUT is a distinct transient failure, never a confirmed absence.
 
         ``Mem0Backend.get_point_by_id`` deliberately propagates TimeoutError
@@ -1822,9 +1820,10 @@ class TestUpdateMemoryExistenceCheck:
         service does not erase that distinction by catch-and-flattening the two
         into one outcome.
         """
-        service.mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant read timed out'))
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
+
+        service.mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant read timed out'))
 
         with pytest.raises(TimeoutError):
             await service.update_memory(
@@ -1949,10 +1948,10 @@ class TestUpdateMemoryContentArm:
         service.mem0.overwrite_payload.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_one_journal_row_with_truncated_content(self, service):
+    async def test_one_journal_row_with_truncated_content(self, service_with_journal):
         """One log_write_op row; content truncated like update_edge truncates fact."""
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -1972,7 +1971,7 @@ class TestUpdateMemoryContentArm:
         assert kwargs['params']['reason'] == 'test amend'
 
     @pytest.mark.asyncio
-    async def test_journal_row_carries_the_prior_text(self, service):
+    async def test_journal_row_carries_the_prior_text(self, service_with_journal):
         """The audit row is a before/after, not just an after.
 
         The storm escalation tells an operator to inspect the affected records
@@ -1983,7 +1982,8 @@ class TestUpdateMemoryContentArm:
         alarm exists to make reachable. The read leg already fetched it.
         """
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
+
         service.mem0.get_point_by_id = AsyncMock(
             return_value={**DEFAULT_POINT_PAYLOAD, 'data': 'y' * 500}
         )
@@ -2000,10 +2000,10 @@ class TestUpdateMemoryContentArm:
         assert params['content'] == 'amended text'
 
     @pytest.mark.asyncio
-    async def test_metadata_only_route_journals_no_prior_text(self, service):
+    async def test_metadata_only_route_journals_no_prior_text(self, service_with_journal):
         """A patch does not change the text, so there is no before to record."""
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -2250,14 +2250,14 @@ class TestUpdateMemoryMetadataArm:
         {'metadata_patch': {'topic': 'x'}, 'metadata_delete_keys': ['kind']},
         {'metadata_patch': {'topic': 'x'}, 'metadata_mode': 'replace'},
     ], ids=['patch', 'delete', 'patch_delete', 'replace'])
-    async def test_journal_row_written_on_every_route(self, service, kwargs):
+    async def test_journal_row_written_on_every_route(self, service_with_journal, kwargs):
         """Attribution is never optional at the journal layer.
 
         The lighter authorization bar for metadata patches is an
         argument-validation decision; it buys no exemption from the audit trail.
         """
         journal = _journal_mock()
-        service._write_journal = journal
+        service = service_with_journal(journal)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -2544,12 +2544,13 @@ class TestUpdateMemoryCombinedArms:
         }
 
     @pytest.mark.asyncio
-    async def test_one_journal_row_and_one_event(self, service):
+    async def test_one_journal_row_and_one_event(self, service_with_journal):
         """One call, one audit row, one announcement — content's event rule wins."""
+        journal = _journal_mock()
+        service = service_with_journal(journal)
+
         from fused_memory.models.reconciliation import EventType
 
-        journal = _journal_mock()
-        service._write_journal = journal
         buffer = MagicMock()
         buffer.push = AsyncMock()
         service._event_buffer = buffer
@@ -3008,8 +3009,9 @@ class TestUpdateMemoryStormFilesIntoTheProjectQueue:
     """An update_memory burst lands as a record in the right project's queue.
 
     Drives the REAL escalator into real queue files under tmp_path through the
-    public surface, so it fails whichever link breaks: the registry seed, its
-    forwarding to the escalator, or the project_id -> root resolution.
+    public surface, so it fails whichever link breaks: the constructor's
+    registry, its forwarding to the escalator, or the project_id -> root
+    resolution.
     """
 
     AGENT = 'recon-stage-memory_consolidator'
@@ -3028,56 +3030,18 @@ class TestUpdateMemoryStormFilesIntoTheProjectQueue:
             )
 
     @pytest.mark.asyncio
-    async def test_a_never_wired_service_files_into_an_env_registered_root(
-        self, mock_config, monkeypatch, tmp_path,
+    async def test_an_empty_registry_never_consults_taskmaster_project_root(
+        self, mock_config, build_memory_service, tmp_path, caplog,
     ):
-        """The alarm defends itself: startup wiring is not its only registry source."""
-        root = tmp_path / 'storm_proj'
-        root.mkdir()
-        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(root))
-        service = _mocked_service(mock_config)
-        service.config.mem0_update.storm_threshold = 3
+        """taskmaster.project_root defaults to '.', so resolving through it would misfile.
 
-        await self._amend(service, resolve_project_id_for_root(root), times=3)
-
-        filed = self._filed(root)
-        assert len(filed) == 1, filed
-        assert filed[0]['category'] == 'mem0_in_place_update_storm'
-        assert self.AGENT in filed[0]['summary']
-
-    @pytest.mark.asyncio
-    async def test_startup_wiring_replaces_the_env_seed(
-        self, mock_config, monkeypatch, tmp_path,
-    ):
-        """The startup snapshot wins over the seed, and the setter reaches the escalator."""
-        root_env = tmp_path / 'seeded' / 'storm_proj'
-        root_env.mkdir(parents=True)
-        root_wired = tmp_path / 'wired'
-        root_wired.mkdir()
-        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(root_env))
-        service = _mocked_service(mock_config)
-        service.config.mem0_update.storm_threshold = 3
-        project_id = resolve_project_id_for_root(root_env)
-
-        service.set_known_projects({project_id: str(root_wired)})
-        await self._amend(service, project_id, times=3)
-
-        assert len(self._filed(root_wired)) == 1
-        assert self._filed(root_env) == []
-
-    @pytest.mark.asyncio
-    async def test_the_seed_never_consults_taskmaster_project_root(
-        self, mock_config, tmp_path, caplog,
-    ):
-        """taskmaster.project_root defaults to '.', so seeding from it would misfile.
-
-        With no env registry the burst must be logged and filed nowhere, even
+        With an empty registry the burst must be logged and filed nowhere, even
         into a real directory the config names.
         """
         primary = tmp_path / 'primary_proj'
         primary.mkdir()
         mock_config.taskmaster = TaskmasterConfig(project_root=str(primary))
-        service = _mocked_service(mock_config)
+        service = _mocked_service(mock_config, build_memory_service, known_projects={})
         service.config.mem0_update.storm_threshold = 3
         project_id = resolve_project_id_for_root(primary)
 
@@ -3094,7 +3058,7 @@ class TestUpdateMemoryStormFilesIntoTheProjectQueue:
 
     @pytest.mark.asyncio
     async def test_one_agent_amending_in_two_projects_files_a_per_project_count(
-        self, mock_config, tmp_path,
+        self, mock_config, build_memory_service, tmp_path,
     ):
         """A recon stage id carries no project, so one agent amends in many.
 
@@ -3105,9 +3069,11 @@ class TestUpdateMemoryStormFilesIntoTheProjectQueue:
         root_b = tmp_path / 'b'
         root_a.mkdir()
         root_b.mkdir()
-        service = _mocked_service(mock_config)
+        service = _mocked_service(
+            mock_config, build_memory_service,
+            known_projects={'proj_a': str(root_a), 'proj_b': str(root_b)},
+        )
         service.config.mem0_update.storm_threshold = 3
-        service.set_known_projects({'proj_a': str(root_a), 'proj_b': str(root_b)})
 
         await self._amend(service, 'proj_a', times=2)
         await self._amend(service, 'proj_b', times=2)
@@ -3226,16 +3192,17 @@ class TestUpdateEdgeVerification:
         assert result['verified'] is True
 
     @pytest.mark.asyncio
-    async def test_update_edge_logs_verified_in_journal(self, service):
+    async def test_update_edge_logs_verified_in_journal(self, service_with_journal):
         """The verified field must appear in the result_summary logged to the write journal."""
+        journal_mock = MagicMock()
+        journal_mock.log_write_op = AsyncMock()
+        journal_mock.log_backend_op = AsyncMock()
+        service = service_with_journal(journal_mock)
+
         service.graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
         service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
-        journal_mock = MagicMock()
-        journal_mock.log_write_op = AsyncMock()
-        journal_mock.log_backend_op = AsyncMock()
-        service._write_journal = journal_mock
 
         # --- matching readback: verified=True ---
         await service.update_edge(edge_uuid='e-1', fact='new fact', project_id='test')
@@ -4029,6 +3996,13 @@ class TestIsRateLimitOrQuotaError:
 
         exc = WrappedError('upstream said: insufficient_quota, but this is unrelated')
         assert _is_rate_limit_or_quota_error(exc) is False
+
+    def test_graphiti_wrapped_insufficient_quota_matches(self):
+        """graphiti_core re-raises the provider 429 as its own unstructured
+        RateLimitError, so the quota code is reachable only on __cause__
+        (task 10922)."""
+        exc = wrap_like_graphiti(make_insufficient_quota_error())
+        assert _is_rate_limit_or_quota_error(exc) is True
 
 
 class TestGetEntity:
@@ -7704,80 +7678,20 @@ class TestSearchIncludePlannedPassthrough:
         )
 
 
-class TestInitializeLifecycleConflict:
-    """step-29/30: initialize() must not overwrite an externally-set registry."""
-
-    @pytest.mark.asyncio
-    async def test_external_registry_preserved_after_initialize(self, service, mock_config):
-        """If set_planned_registry() was called before initialize(), the external
-        registry must be preserved. Currently FAILS because initialize() unconditionally
-        creates a new registry, replacing the external one.
-        """
-        # Simulate external wiring via set_planned_registry()
-        external_registry = MagicMock()
-        external_registry.initialize = AsyncMock()
-        service.set_planned_registry(external_registry)
-
-        # Patch DurableWriteQueue and PlannedEpisodeRegistry so we can call initialize()
-        # without real backends. The key contract: when planned_episode_registry is already
-        # set externally, initialize() must NOT create a new one.
-        mock_registry_inst = MagicMock()
-        mock_registry_inst.initialize = AsyncMock()
-        MockRegistryCls = MagicMock(return_value=mock_registry_inst)
-
-        mock_dq_inst = MagicMock()
-        mock_dq_inst.initialize = AsyncMock()
-        mock_dq_inst.register_callback = MagicMock()
-
-        with (
-            patch.object(service.graphiti, 'initialize', new_callable=AsyncMock),
-            patch('fused_memory.services.memory_service.DurableWriteQueue', return_value=mock_dq_inst),
-            patch(
-                'fused_memory.services.planned_episode_registry.PlannedEpisodeRegistry',
-                MockRegistryCls,
-            ),
-        ):
-            await service.initialize()
-
-        # The externally-set registry must be the one that's still in place
-        assert service.planned_episode_registry is external_registry, (
-            'initialize() must not replace an externally-set registry'
-        )
-        # PlannedEpisodeRegistry constructor must NOT have been called
-        MockRegistryCls.assert_not_called()
-
-
-class TestInitializeQueueTransientConfigWiring:
-    """Task 1936: initialize() must forward QueueConfig's error-aware retry
+class TestQueueTransientConfigWiring:
+    """Task 1936: the constructor forwards QueueConfig's error-aware retry
     fields (transient_max_attempts, transient_error_names) into the
-    DurableWriteQueue construction.
+    DurableWriteQueue it builds.
     """
 
-    @pytest.mark.asyncio
-    async def test_transient_retry_config_forwarded(self, service, mock_config):
+    def test_transient_retry_config_forwarded(self, mock_config, build_memory_service):
         mock_config.queue.transient_max_attempts = 999
         mock_config.queue.transient_error_names = ['SentinelTransientError']
 
-        mock_registry_inst = MagicMock()
-        mock_registry_inst.initialize = AsyncMock()
-        MockRegistryCls = MagicMock(return_value=mock_registry_inst)
-
-        mock_dq_inst = MagicMock()
-        mock_dq_inst.initialize = AsyncMock()
-        mock_dq_inst.register_callback = MagicMock()
-
-        with (
-            patch.object(service.graphiti, 'initialize', new_callable=AsyncMock),
-            patch(
-                'fused_memory.services.memory_service.DurableWriteQueue',
-                return_value=mock_dq_inst,
-            ) as MockDurableWriteQueueCls,
-            patch(
-                'fused_memory.services.planned_episode_registry.PlannedEpisodeRegistry',
-                MockRegistryCls,
-            ),
-        ):
-            await service.initialize()
+        with patch(
+            'fused_memory.services.memory_service.DurableWriteQueue',
+        ) as MockDurableWriteQueueCls:
+            build_memory_service(mock_config)
 
         MockDurableWriteQueueCls.assert_called_once()
         kwargs = MockDurableWriteQueueCls.call_args.kwargs
@@ -8240,11 +8154,7 @@ class TestGetStatusScoping:
 
         await service.get_status(project_id='dark_factory')
 
-        service.durable_queue.get_stats.assert_called_once()
-        call_kwargs = service.durable_queue.get_stats.call_args.kwargs
-        assert call_kwargs.get('group_id') == 'dark_factory', (
-            f'Expected group_id="dark_factory", got call_kwargs={call_kwargs}'
-        )
+        service.durable_queue.get_stats.assert_any_await(group_id='dark_factory')
 
     @pytest.mark.asyncio
     async def test_get_status_without_project_id_passes_no_group_filter(self, service):
@@ -8275,6 +8185,30 @@ class TestGetStatusScoping:
         assert result['queue'] == fixed_stats, (
             f'queue section should equal get_stats output; got {result["queue"]}'
         )
+
+
+class TestGetStatusPlanRoute:
+    """get_status's plan_route reports the in-memory latch even when the queue cannot be counted."""
+
+    @pytest.mark.asyncio
+    async def test_a_queue_that_cannot_be_counted_costs_only_the_parked_count(self, service):
+        service.graphiti.list_graphs = AsyncMock(return_value=[])
+        service.mem0.list_projects = AsyncMock(return_value=[])
+        service.durable_queue.get_stats = AsyncMock(side_effect=RuntimeError('queue db is locked'))
+        capped_since = datetime(2026, 11, 24, 12, tzinfo=UTC)
+        service.plan_route.state = MagicMock(return_value=PlanRouteSnapshot(
+            state=PlanRouteStateName.CAPPED, proxy_host='127.0.0.1:8317',
+            capped_since=capped_since, resets_at=capped_since + timedelta(days=3),
+        ))
+
+        result = await service.get_status()
+
+        assert result['queue'] == {'error': 'queue db is locked'}
+        plan_route = result['plan_route']
+        assert plan_route['state'] == 'capped'
+        assert plan_route['capped_since'] == capped_since.isoformat()
+        assert plan_route['resets_at'] == (capped_since + timedelta(days=3)).isoformat()
+        assert plan_route['parked_items'] is None
 
 
 class TestGetStatusSurfacesFalkorServerSettings:
@@ -8334,6 +8268,7 @@ class TestGetStatusSurfacesDeadByOperation:
             write_timeout_seconds=2.0,
         )
         await queue.initialize()
+        await queue.start()
         service.durable_queue = queue
         service.graphiti.list_graphs = AsyncMock(return_value=[])
         service.mem0.list_projects = AsyncMock(return_value=[])
@@ -10897,12 +10832,9 @@ class TestScanMemoryContent:
     _CLOSE_CONTENT = '\x3c/content>'
 
     @pytest.mark.asyncio
-    async def test_delegates_to_scan_payload_text_with_scope(self, mock_config):
+    async def test_delegates_to_scan_payload_text_with_scope(self, mock_config, build_memory_service):
         from fused_memory.models.scope import Scope
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, mem0=MagicMock())
         svc.mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 3, 'truncated': False}
         )
@@ -10926,29 +10858,23 @@ class TestScanMemoryContent:
         assert call.kwargs['limit'] == 500
 
     @pytest.mark.asyncio
-    async def test_returns_the_backend_result_unchanged(self, mock_config):
-        from fused_memory.services.memory_service import MemoryService
-
+    async def test_returns_the_backend_result_unchanged(self, mock_config, build_memory_service):
         expected = {
             'matches': [{'id': 'a', 'created_at': None, 'matched_fragments': [],
                          'excerpt': 'x', 'metadata': {}}],
             'scanned': 19321,
             'truncated': False,
         }
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, mem0=MagicMock())
         svc.mem0.scan_payload_text = AsyncMock(return_value=expected)
 
         assert await svc.scan_memory_content(project_id='dark_factory') == expected
 
     @pytest.mark.asyncio
-    async def test_does_not_call_semantic_search(self, mock_config):
+    async def test_does_not_call_semantic_search(self, mock_config, build_memory_service):
         """This is deterministic detection, not similarity ranking. Falling back
         to search would silently drop matches off the bottom of a top-N cut."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, mem0=MagicMock())
         svc.mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 0, 'truncated': False}
         )
@@ -10960,11 +10886,8 @@ class TestScanMemoryContent:
         svc.mem0.scroll_by_metadata.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_does_not_mutate_the_callers_collections(self, mock_config):
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
+    async def test_does_not_mutate_the_callers_collections(self, mock_config, build_memory_service):
+        svc = build_memory_service(mock_config, mem0=MagicMock())
         svc.mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 0, 'truncated': False}
         )
@@ -10981,13 +10904,10 @@ class TestScanMemoryContent:
         assert svc.mem0.scan_payload_text.call_args.kwargs['filters'] is not filters
 
     @pytest.mark.asyncio
-    async def test_none_needles_and_filters_pass_through_as_none(self, mock_config):
+    async def test_none_needles_and_filters_pass_through_as_none(self, mock_config, build_memory_service):
         """Defaulting belongs to the backend, which reads the shared sentinels —
         the service must not invent a second default list."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, mem0=MagicMock())
         svc.mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 0, 'truncated': False}
         )
@@ -10998,18 +10918,15 @@ class TestScanMemoryContent:
         assert svc.mem0.scan_payload_text.call_args.kwargs['filters'] is None
 
     @pytest.mark.asyncio
-    async def test_timeout_propagates(self, mock_config):
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
+    async def test_timeout_propagates(self, mock_config, build_memory_service):
+        svc = build_memory_service(mock_config, mem0=MagicMock())
         svc.mem0.scan_payload_text = AsyncMock(side_effect=TimeoutError('too slow'))
 
         with pytest.raises(TimeoutError):
             await svc.scan_memory_content(project_id='dark_factory')
 
     @pytest.mark.asyncio
-    async def test_an_int_task_id_filter_is_normalized_to_str(self, mock_config):
+    async def test_an_int_task_id_filter_is_normalized_to_str(self, mock_config, build_memory_service):
         """Matches the sibling metadata-matching read paths
         (count_memories_by_metadata / get_memories_by_metadata).
 
@@ -11020,10 +10937,7 @@ class TestScanMemoryContent:
         silently-wrong empty result, which is the exact failure class this tool
         exists to eliminate.
         """
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, mem0=MagicMock())
         svc.mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 0, 'truncated': False}
         )
@@ -11040,11 +10954,9 @@ class TestGetMemoriesByMetadata:
     """MemoryService.get_memories_by_metadata delegates to mem0.scroll_by_metadata."""
 
     @pytest.mark.asyncio
-    async def test_returns_scroll_result_unchanged(self, mock_config):
+    async def test_returns_scroll_result_unchanged(self, mock_config, build_memory_service):
         """get_memories_by_metadata returns the list from mem0.scroll_by_metadata verbatim."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
+        svc = build_memory_service(mock_config, mem0=MagicMock())
         expected = [
             {
                 'id': 'a',
@@ -11052,7 +10964,6 @@ class TestGetMemoriesByMetadata:
                 'metadata': {'recon_pool': 'stage2_cycle_summary'},
             }
         ]
-        svc.mem0 = MagicMock()
         svc.mem0.scroll_by_metadata = AsyncMock(return_value=expected)
 
         result = await svc.get_memories_by_metadata(
@@ -11063,13 +10974,11 @@ class TestGetMemoriesByMetadata:
         assert result == expected
 
     @pytest.mark.asyncio
-    async def test_calls_scroll_with_correct_scope_and_filters(self, mock_config):
+    async def test_calls_scroll_with_correct_scope_and_filters(self, mock_config, build_memory_service):
         """get_memories_by_metadata builds Scope(project_id=...) and passes filters+limit."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        mem0 = MagicMock()
+        mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        svc = build_memory_service(mock_config, mem0=mem0)
 
         filters = {'recon_pool': 'stage2_cycle_summary'}
         await svc.get_memories_by_metadata(
@@ -11078,8 +10987,8 @@ class TestGetMemoriesByMetadata:
             limit=42,
         )
 
-        svc.mem0.scroll_by_metadata.assert_awaited_once()
-        call_args = svc.mem0.scroll_by_metadata.call_args
+        mem0.scroll_by_metadata.assert_awaited_once()
+        call_args = mem0.scroll_by_metadata.call_args
 
         # scope must match project_id
         scope = call_args.args[0] if call_args.args else call_args.kwargs.get('scope')
@@ -11094,21 +11003,19 @@ class TestGetMemoriesByMetadata:
         assert passed_limit == 42
 
     @pytest.mark.asyncio
-    async def test_does_not_use_semantic_search(self, mock_config):
+    async def test_does_not_use_semantic_search(self, mock_config, build_memory_service):
         """get_memories_by_metadata must NOT call mem0.search (semantic search path)."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.search = AsyncMock(return_value={'results': []})
-        svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        mem0 = MagicMock()
+        mem0.search = AsyncMock(return_value={'results': []})
+        svc = build_memory_service(mock_config, mem0=mem0)
+        mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
         await svc.get_memories_by_metadata(
             project_id='dark_factory',
             filters={'recon_pool': 'stage2_cycle_summary'},
         )
 
-        svc.mem0.search.assert_not_awaited()
+        mem0.search.assert_not_awaited()
 
     # -- Amendment (task 2620 review): symmetric read-side task_id coercion --
     # count_memories_by_metadata/get_memories_by_metadata are exact-match
@@ -11118,53 +11025,47 @@ class TestGetMemoriesByMetadata:
     # values and any writer that bypasses add_memory/add_system_record.
 
     @pytest.mark.asyncio
-    async def test_int_task_id_in_filters_normalized_to_str(self, mock_config):
+    async def test_int_task_id_in_filters_normalized_to_str(self, mock_config, build_memory_service):
         """An int-typed task_id filter is coerced to str before being sent to
         mem0.scroll_by_metadata, symmetric with the add_memory/add_system_record
         write-side normalization (task 2620 amendment)."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        mem0 = MagicMock()
+        mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        svc = build_memory_service(mock_config, mem0=mem0)
 
         await svc.get_memories_by_metadata(
             project_id='dark_factory',
             filters={'task_id': 2614, 'stage2_suppress': True},
         )
 
-        call_args = svc.mem0.scroll_by_metadata.call_args
+        call_args = mem0.scroll_by_metadata.call_args
         passed_filters = call_args.args[1] if len(call_args.args) > 1 else call_args.kwargs.get('filters')
         assert passed_filters['task_id'] == '2614'
         assert isinstance(passed_filters['task_id'], str)
 
     @pytest.mark.asyncio
-    async def test_str_task_id_in_filters_unaffected(self, mock_config):
+    async def test_str_task_id_in_filters_unaffected(self, mock_config, build_memory_service):
         """An already-string task_id filter passes through unchanged."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        mem0 = MagicMock()
+        mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        svc = build_memory_service(mock_config, mem0=mem0)
 
         await svc.get_memories_by_metadata(
             project_id='dark_factory',
             filters={'task_id': '2614'},
         )
 
-        call_args = svc.mem0.scroll_by_metadata.call_args
+        call_args = mem0.scroll_by_metadata.call_args
         passed_filters = call_args.args[1] if len(call_args.args) > 1 else call_args.kwargs.get('filters')
         assert passed_filters['task_id'] == '2614'
 
     @pytest.mark.asyncio
-    async def test_original_filters_dict_not_mutated(self, mock_config):
+    async def test_original_filters_dict_not_mutated(self, mock_config, build_memory_service):
         """get_memories_by_metadata must not mutate the caller's filters dict
         in place — the task_id normalization operates on a copy."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        mem0 = MagicMock()
+        mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        svc = build_memory_service(mock_config, mem0=mem0)
 
         filters = {'task_id': 2614}
         await svc.get_memories_by_metadata(project_id='dark_factory', filters=filters)
@@ -11182,13 +11083,11 @@ class TestCountMemoriesByMetadata:
     """
 
     @pytest.mark.asyncio
-    async def test_returns_count_result_unchanged(self, mock_config):
+    async def test_returns_count_result_unchanged(self, mock_config, build_memory_service):
         """count_memories_by_metadata returns the int from mem0.count_by_metadata verbatim."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.count_by_metadata = AsyncMock(return_value=3)
+        mem0 = MagicMock()
+        mem0.count_by_metadata = AsyncMock(return_value=3)
+        svc = build_memory_service(mock_config, mem0=mem0)
 
         result = await svc.count_memories_by_metadata(
             project_id='dark_factory',
@@ -11198,19 +11097,17 @@ class TestCountMemoriesByMetadata:
         assert result == 3
 
     @pytest.mark.asyncio
-    async def test_calls_count_with_correct_scope_and_filters(self, mock_config):
+    async def test_calls_count_with_correct_scope_and_filters(self, mock_config, build_memory_service):
         """count_memories_by_metadata builds Scope(project_id=...) and passes filters."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.count_by_metadata = AsyncMock(return_value=0)
+        mem0 = MagicMock()
+        mem0.count_by_metadata = AsyncMock(return_value=0)
+        svc = build_memory_service(mock_config, mem0=mem0)
 
         filters = {'recon_pool': 'stage2_cycle_summary'}
         await svc.count_memories_by_metadata(project_id='dark_factory', filters=filters)
 
-        svc.mem0.count_by_metadata.assert_awaited_once()
-        call_args = svc.mem0.count_by_metadata.call_args
+        mem0.count_by_metadata.assert_awaited_once()
+        call_args = mem0.count_by_metadata.call_args
 
         scope = call_args.args[0] if call_args.args else call_args.kwargs.get('scope')
         assert scope.project_id == 'dark_factory'
@@ -11219,53 +11116,47 @@ class TestCountMemoriesByMetadata:
         assert passed_filters == filters
 
     @pytest.mark.asyncio
-    async def test_int_task_id_in_filters_normalized_to_str(self, mock_config):
+    async def test_int_task_id_in_filters_normalized_to_str(self, mock_config, build_memory_service):
         """An int-typed task_id filter is coerced to str before being sent to
         mem0.count_by_metadata, symmetric with the add_memory/add_system_record
         write-side normalization (task 2620 amendment)."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.count_by_metadata = AsyncMock(return_value=0)
+        mem0 = MagicMock()
+        mem0.count_by_metadata = AsyncMock(return_value=0)
+        svc = build_memory_service(mock_config, mem0=mem0)
 
         await svc.count_memories_by_metadata(
             project_id='dark_factory',
             filters={'task_id': 2614, 'stage2_suppress': True},
         )
 
-        call_args = svc.mem0.count_by_metadata.call_args
+        call_args = mem0.count_by_metadata.call_args
         passed_filters = call_args.args[1] if len(call_args.args) > 1 else call_args.kwargs.get('filters')
         assert passed_filters['task_id'] == '2614'
         assert isinstance(passed_filters['task_id'], str)
 
     @pytest.mark.asyncio
-    async def test_str_task_id_in_filters_unaffected(self, mock_config):
+    async def test_str_task_id_in_filters_unaffected(self, mock_config, build_memory_service):
         """An already-string task_id filter passes through unchanged."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.count_by_metadata = AsyncMock(return_value=0)
+        mem0 = MagicMock()
+        mem0.count_by_metadata = AsyncMock(return_value=0)
+        svc = build_memory_service(mock_config, mem0=mem0)
 
         await svc.count_memories_by_metadata(
             project_id='dark_factory',
             filters={'task_id': '2614'},
         )
 
-        call_args = svc.mem0.count_by_metadata.call_args
+        call_args = mem0.count_by_metadata.call_args
         passed_filters = call_args.args[1] if len(call_args.args) > 1 else call_args.kwargs.get('filters')
         assert passed_filters['task_id'] == '2614'
 
     @pytest.mark.asyncio
-    async def test_original_filters_dict_not_mutated(self, mock_config):
+    async def test_original_filters_dict_not_mutated(self, mock_config, build_memory_service):
         """count_memories_by_metadata must not mutate the caller's filters dict
         in place — the task_id normalization operates on a copy."""
-        from fused_memory.services.memory_service import MemoryService
-
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.count_by_metadata = AsyncMock(return_value=0)
+        mem0 = MagicMock()
+        mem0.count_by_metadata = AsyncMock(return_value=0)
+        svc = build_memory_service(mock_config, mem0=mem0)
 
         filters = {'task_id': 2614}
         await svc.count_memories_by_metadata(project_id='dark_factory', filters=filters)
@@ -11292,8 +11183,10 @@ class TestMetadataReadsOnAbsentCollection:
     ]
 
     @classmethod
-    async def _read_with_qdrant_raising(cls, mock_config, read: str, exc: BaseException):
-        svc = MemoryService(mock_config)
+    async def _read_with_qdrant_raising(
+        cls, mock_config, build_memory_service, read: str, exc: BaseException,
+    ):
+        svc = build_memory_service(mock_config)
         client = AsyncMock()
         client.scroll = AsyncMock(side_effect=exc)
         client.count = AsyncMock(side_effect=exc)
@@ -11302,13 +11195,15 @@ class TestMetadataReadsOnAbsentCollection:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('read', 'empty'), _EMPTY_READ_RESULTS)
-    async def test_absent_collection_reads_as_empty(self, mock_config, read, empty):
+    async def test_absent_collection_reads_as_empty(
+        self, mock_config, build_memory_service, read, empty,
+    ):
         collection = Scope(project_id=self._PROJECT).mem0_collection_name(
             mock_config.mem0.collection_prefix,
         )
 
         result = await self._read_with_qdrant_raising(
-            mock_config, read, missing_collection_404(collection),
+            mock_config, build_memory_service, read, missing_collection_404(collection),
         )
 
         assert result == empty
@@ -11316,11 +11211,13 @@ class TestMetadataReadsOnAbsentCollection:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('read', _READS)
-    async def test_backend_failure_still_raises(self, mock_config, read):
+    async def test_backend_failure_still_raises(self, mock_config, build_memory_service, read):
         failure = UnexpectedResponse(500, 'Internal Server Error', b'boom', httpx.Headers())
 
         with pytest.raises(UnexpectedResponse):
-            await self._read_with_qdrant_raising(mock_config, read, failure)
+            await self._read_with_qdrant_raising(
+                mock_config, build_memory_service, read, failure,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -11450,13 +11347,13 @@ class TestSearchJournalSuccessFlagOnDegrade:
     """
 
     @pytest.mark.asyncio
-    async def test_journal_logs_failure_when_store_raises(self, service):
+    async def test_journal_logs_failure_when_store_raises(self, service_with_journal):
         """When mem0 raises, journal.log_write_op is called with success=False."""
-        service.mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
-
         mock_journal = AsyncMock()
         mock_journal.log_write_op = AsyncMock()
-        service._write_journal = mock_journal
+        service = service_with_journal(mock_journal)
+
+        service.mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
 
         await service.search(
             query='x', project_id='test', stores=['mem0'],
@@ -11472,11 +11369,11 @@ class TestSearchJournalSuccessFlagOnDegrade:
         )
 
     @pytest.mark.asyncio
-    async def test_journal_logs_success_true_on_clean_search(self, service):
+    async def test_journal_logs_success_true_on_clean_search(self, service_with_journal):
         """When all stores succeed, journal.log_write_op is called with success=True."""
         mock_journal = AsyncMock()
         mock_journal.log_write_op = AsyncMock()
-        service._write_journal = mock_journal
+        service = service_with_journal(mock_journal)
 
         await service.search(
             query='x', project_id='test', stores=['mem0'],
@@ -11612,6 +11509,30 @@ class TestStoreFailureDiagnosticsHelper:
             f"Expected rate_limit_or_quota=True, got {graphiti_diag!r}. "
             "RED: _store_failure_diagnostics does not yet emit rate_limit_or_quota."
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('make_error', 'billing_exhausted'),
+        [
+            (make_insufficient_quota_error, 'api_key_credits'),
+            (make_transient_rate_limit_error, None),
+        ],
+        ids=['credits-exhausted', 'transient-429'],
+    )
+    async def test_search_diagnostics_tell_exhausted_credits_from_a_transient_429(
+        self, service, make_error, billing_exhausted,
+    ):
+        """Both are rate_limit_or_quota, but only exhausted credits name a
+        billing source: it needs a human to pay, a 429 clears by itself
+        (task 10922)."""
+        service.graphiti.search = AsyncMock(side_effect=make_error())
+
+        res = await service.search(query='q', project_id='reify')
+
+        graphiti_diag = next(d for d in res.failure_diagnostics if d['store'] == 'graphiti')
+        assert graphiti_diag['rate_limit_or_quota'] is True
+        assert 'billing_exhausted' in graphiti_diag
+        assert graphiti_diag['billing_exhausted'] == billing_exhausted
 
     @pytest.mark.asyncio
     async def test_search_outer_timeout_populates_failure_diagnostics(self, service):
@@ -11951,7 +11872,7 @@ class TestGetMemoryById:
     @pytest.mark.asyncio
     async def test_content_fallback_to_content_key(self, service):
         """With neither 'data' nor 'memory', content falls back to the third and
-        last key in the canonical _MEM0_CONTENT_KEYS order ('content')."""
+        last key in the canonical ``fused_memory/utils/mem0_content_keys.py::MEM0_CONTENT_KEYS`` order ('content')."""
         payload = {'content': 'c', 'category': 'observations_and_summaries'}
         service.mem0.get_point_by_id = AsyncMock(return_value=payload)
 
@@ -11963,7 +11884,7 @@ class TestGetMemoryById:
 
     @pytest.mark.asyncio
     async def test_no_recognized_content_key_returns_found_with_empty_content(self, service):
-        """A present point whose payload carries NONE of _MEM0_CONTENT_KEYS is still
+        """A present point whose payload carries NONE of ``fused_memory/utils/mem0_content_keys.py::MEM0_CONTENT_KEYS`` is still
         a hit (found), with content=='' and the full raw payload as metadata — the
         documented ('data'→'memory'→'content'→'') precedence's fall-through arm.
 
@@ -12346,28 +12267,6 @@ _MM_UUID = '3f2504e0-4f89-11d3-9a0c-0305e82c3301'
 _MM_CENSUS_LOGGER = 'fused_memory.services.memory_metadata_census'
 
 
-def _mm_install_journal(svc):
-    """Install a mock write journal on *svc* and return it.
-
-    REQUIRED SETUP, not redundant boilerplate — do not delete it.
-    ``MemoryService.__init__`` sets ``self._write_journal = None`` and only
-    ``set_write_journal()`` populates it, which the shared ``service``
-    fixture never calls. Without this install the entire
-    ``if self._write_journal:`` write-ahead-intent branch is DEAD under the
-    fixture, so any ``log_mem0_intent.assert_not_called()`` would either
-    raise AttributeError on None or pass for the wrong reason — proving
-    nothing about rejection ordering while looking like it did.
-
-    An ``AsyncMock`` rather than a ``MagicMock`` with hand-picked async
-    attributes, because the success path also awaits ``resolve_mem0_intent``
-    and ``log_write_op``; a bare MagicMock would return non-awaitables there
-    and fail the positive control for an unrelated reason.
-    """
-    journal = AsyncMock()
-    svc.set_write_journal(journal)
-    return journal
-
-
 def _mm_set_canonical_incumbent(svc, incumbent_id, *, topic='some-topic', count=1):
     """Make *svc* report an existing canonical record and return it.
 
@@ -12649,7 +12548,7 @@ class TestMemoryMetadataValidationAtSeam:
         """
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         service.config.memory_metadata.enforce = True
 
         with pytest.raises(MemoryMetadataValidationError):
@@ -12664,7 +12563,7 @@ class TestMemoryMetadataValidationAtSeam:
     ):
         """Without this, `not_called` cannot distinguish "rejected before the
         intent" from "the branch never runs at all"."""
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         await _mm_write(service, entry_point, metadata={'topic': 'a-good-slug'})
         journal.log_mem0_intent.assert_awaited_once()
 
@@ -12672,7 +12571,7 @@ class TestMemoryMetadataValidationAtSeam:
     async def test_enforce_rejects_before_add_system_record_journals_anything(self, service):
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         service.config.memory_metadata.enforce = True
 
         with pytest.raises(MemoryMetadataValidationError):
@@ -12683,19 +12582,18 @@ class TestMemoryMetadataValidationAtSeam:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
-    async def test_kind_registry_carve_out_is_real(self, service, entry_point, caplog):
-        """`enforce=True` + `enforce_kind_registry=False`: unknown kind warns
-        and PROCEEDS, while a bad slug in the same call still raises.
+    async def test_unknown_kind_never_rejects_even_under_enforce(self, service, entry_point, caplog):
+        """With `enforce=True` an unknown kind warns and the write PROCEEDS,
+        while a bad slug under the same flag still raises.
 
-        The carve-out has to be checked in one call, not two: a validator
-        that simply downgraded everything under the kind flag would pass two
-        separate tests while silently disabling the shape checks too.
+        A census-only axis must not silently disable the shape checks: a
+        validator that downgraded every violation alongside `kind` would pass
+        a kind-only test while letting the bad slug through.
         """
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         service.config.memory_metadata.enforce = True
-        service.config.memory_metadata.enforce_kind_registry = False
 
         await _mm_write(service, entry_point, metadata={'kind': 'invented_kind_xyz'})
         _mm_backend_mock(service, entry_point).assert_awaited_once()
@@ -12801,7 +12699,7 @@ class TestMemoryMetadataValidationAtSeam:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
     async def test_storm_escalation_root_is_the_registry_normalised_root(
-        self, mock_config, entry_point, tmp_path
+        self, mock_config, build_memory_service, entry_point, tmp_path
     ):
         """The storm escalation files under the same root the project registry holds."""
         target = tmp_path / 'Target-Proj'
@@ -12810,7 +12708,7 @@ class TestMemoryMetadataValidationAtSeam:
         link.symlink_to(target)
         mock_config.taskmaster = TaskmasterConfig(project_root=str(link))
         mock_config.memory_metadata.unknown_key_storm_threshold = 1
-        service = _mocked_service(mock_config)
+        service = _mocked_service(mock_config, build_memory_service)
         filed = []
 
         def _fake_filer(project_root, *, project_id, agent_id, keys):
@@ -13108,7 +13006,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
 
         service.config.memory_metadata.enforce = True
         self._stage(service, _MM_LEGACY_INVALID_PRE_IMAGE)
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
 
         with pytest.raises(MemoryMetadataValidationError) as excinfo:
             await service.update_memory(
@@ -13189,7 +13087,7 @@ class TestCanonicalUniquenessAtSeam:
         from fused_memory.memory_metadata import CanonicalUniquenessViolation
 
         service.config.memory_metadata.enforce = True
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         _mm_set_canonical_incumbent(service, self._INCUMBENT, topic=self._TOPIC)
 
         with pytest.raises(CanonicalUniquenessViolation):
@@ -13261,7 +13159,7 @@ class TestCanonicalUniquenessAtSeam:
         The fixture default is count=0, i.e. no incumbent.
         """
         service.config.memory_metadata.enforce = True
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
 
         await _mm_write(
             service, entry_point,
@@ -13644,7 +13542,7 @@ class TestCanonicalRoutingAtSeam:
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
         service.config.memory_metadata.enforce = True
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
 
         with pytest.raises(MemoryMetadataValidationError):
             await _mm_write(
@@ -13935,7 +13833,7 @@ class TestParentIdLivenessAtSeam:
     ):
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         service.mem0.get_point_by_id = AsyncMock(return_value=None)
         service.config.memory_metadata.enforce = True
 
@@ -14208,7 +14106,7 @@ class TestDeleteMemoryChildRefusal:
         """
         from fused_memory.memory_metadata import ParentHasChildrenError
 
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         buffer = _dm_event_buffer(service)
         _dm_children(service, [_DM_CHILD_A])
 
@@ -14245,7 +14143,7 @@ class TestDeleteMemoryChildRefusal:
         GC, so paying a full payload scroll per delete would be a real cost
         for a listing nobody reads when there is nothing to list.
         """
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         buffer = _dm_event_buffer(service)
         service.mem0.count_by_metadata = AsyncMock(return_value=0)
         service.mem0.scroll_by_metadata = AsyncMock(return_value=[])
@@ -14407,7 +14305,7 @@ class TestDeleteMemoryCascade:
         records while producing one row for the parent only — the PRD's
         "children deleted too, journalled" signal, silently absent.
         """
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         _DMGraph({_DM_PARENT: [_DM_CHILD_A, _DM_CHILD_B]}).install(service)
 
         await service.delete_memory(
@@ -14442,7 +14340,7 @@ class TestDeleteMemoryCascade:
         A→B→C destroyed just B, leaving them to reconstruct the rest from a
         log they have no access to.
         """
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         buffer = _dm_event_buffer(service)
         grandchild = _dm_uuid('9a9a')
         graph = _DMGraph(
@@ -14470,6 +14368,42 @@ class TestDeleteMemoryCascade:
         assert parent_event.payload['cascaded_child_ids'] == [
             grandchild, _DM_CHILD_A,
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_child_that_vanished_before_its_delete_is_not_reported_destroyed(
+        self, service
+    ):
+        """`cascaded_child_ids` names what THIS cascade destroyed, nothing more.
+
+        CHILD_B is deleted concurrently between the cascade's listing and its
+        own delete, so its existence read misses and nothing is destroyed
+        there. Reporting it would claim a deletion this call never made.
+        """
+        journal = service.write_journal
+        graph = _DMGraph({_DM_PARENT: [_DM_CHILD_A, _DM_CHILD_B]}).install(service)
+
+        async def read_point(memory_id, scope):
+            if memory_id == _DM_CHILD_B:
+                for kids in graph.edges.values():
+                    if memory_id in kids:
+                        kids.remove(memory_id)
+                return None
+            return dict(DEFAULT_POINT_PAYLOAD)
+
+        service.mem0.get_point_by_id = AsyncMock(side_effect=read_point)
+
+        result = await service.delete_memory(
+            memory_id=_DM_PARENT, store='mem0', project_id='test', cascade=True
+        )
+
+        assert result['status'] == 'deleted'
+        assert graph.deleted == [_DM_CHILD_A, _DM_PARENT]
+        assert result['cascaded_child_ids'] == [_DM_CHILD_A]
+        parent_row = next(
+            call.kwargs for call in journal.log_write_op.call_args_list
+            if call.kwargs['params']['memory_id'] == _DM_PARENT
+        )
+        assert _DM_CHILD_B not in parent_row['result_summary']['cascaded_child_ids']
 
     @pytest.mark.asyncio
     async def test_self_parent_terminates_and_deletes_once(self, service):
@@ -14576,7 +14510,7 @@ class TestDeleteMemoryCascade:
         recording a cascade as requested-and-satisfied when nothing
         recursive ever ran.
         """
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         buffer = _dm_event_buffer(service)
 
         with pytest.raises(ValueError, match='cascade'):
@@ -14665,7 +14599,7 @@ class TestListDescendantIds:
         A walk that deleted, journalled or emitted would turn the gate's
         look-before-you-leap into the leap.
         """
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         buffer = _dm_event_buffer(service)
         graph = _DMGraph({_DM_PARENT: [_DM_CHILD_A]}).install(service)
 
@@ -14816,7 +14750,7 @@ class TestListChildIds:
 
     @pytest.mark.asyncio
     async def test_scan_is_read_only(self, service):
-        journal = _mm_install_journal(service)
+        journal = service.write_journal
         buffer = _dm_event_buffer(service)
         _lci_children(service, [_DM_CHILD_A])
 
@@ -14831,25 +14765,25 @@ class TestQueueGroupIdToProjectId:
     """`_project_id_from_queue_group_id`: the queue's group_id -> a project_id.
 
     The dead-letter alarm needs a `project_root`, which resolves from a
-    `project_id` through the injected `_known_projects` map. The item PAYLOAD
+    `project_id` through the constructor's `known_projects` map. The item PAYLOAD
     cannot supply one uniformly — `add_episode`'s carries `project_id`,
     `add_memory_graphiti`'s does not — but `group_id` is present on EVERY queue
     item and is derivable: `Scope.graphiti_group_id` IS the project_id, and
     `_dual_write_callback` writes `f'mem0_{project_id}'`.
     """
 
-    def test_a_graphiti_group_id_is_the_project_id(self, service):
-        service.set_known_projects({'dark_factory': '/root/df'})
+    def test_a_graphiti_group_id_is_the_project_id(self, service_with_projects):
+        service = service_with_projects({'dark_factory': '/root/df'})
         assert service._project_id_from_queue_group_id('dark_factory') == 'dark_factory'
 
-    def test_a_mem0_group_id_has_its_prefix_stripped(self, service):
-        service.set_known_projects({'dark_factory': '/root/df'})
+    def test_a_mem0_group_id_has_its_prefix_stripped(self, service_with_projects):
+        service = service_with_projects({'dark_factory': '/root/df'})
         assert (
             service._project_id_from_queue_group_id('mem0_dark_factory')
             == 'dark_factory'
         )
 
-    def test_an_exact_registry_match_outranks_the_prefix_strip(self, service):
+    def test_an_exact_registry_match_outranks_the_prefix_strip(self, service_with_projects):
         """The load-bearing ambiguity.
 
         A project literally NAMED `mem0_thing` has a Graphiti group_id of
@@ -14857,51 +14791,42 @@ class TestQueueGroupIdToProjectId:
         of a project named `thing`. An exact match against the injected
         registry is the only evidence that settles it, so it wins.
         """
-        service.set_known_projects({'mem0_thing': '/root/mem0_thing'})
+        service = service_with_projects({'mem0_thing': '/root/mem0_thing'})
         assert service._project_id_from_queue_group_id('mem0_thing') == 'mem0_thing'
 
     def test_the_prefix_strip_applies_when_only_the_stripped_form_is_known(
-        self, service,
+        self, service_with_projects,
     ):
-        service.set_known_projects({'thing': '/root/thing'})
+        service = service_with_projects({'thing': '/root/thing'})
         assert service._project_id_from_queue_group_id('mem0_thing') == 'thing'
 
-    def test_an_unknown_group_id_is_returned_unchanged(self, service):
+    def test_an_unknown_group_id_is_returned_unchanged(self, service_with_projects):
         """So the caller reaches its documented unresolvable-root WARNING
         rather than silently filing into the wrong project."""
-        service.set_known_projects({'thing': '/root/thing'})
+        service = service_with_projects({'thing': '/root/thing'})
         assert service._project_id_from_queue_group_id('nobody') == 'nobody'
 
-    def test_an_unknown_mem0_group_id_still_strips(self, service):
+    def test_an_unknown_mem0_group_id_still_strips(self, service_with_projects):
         """The map may be empty or stale, and a prefix the codebase itself
         writes is better evidence than nothing."""
-        service.set_known_projects({})
+        service = service_with_projects({})
         assert service._project_id_from_queue_group_id('mem0_ghost') == 'ghost'
         assert service._project_id_from_queue_group_id('ghost') == 'ghost'
 
 
 class TestDeadLetterAlarmWiring:
-    """`initialize()` wires the alarm; `_report_queue_dead_letter` files it."""
+    """Construction wires the alarm; `_report_queue_dead_letter` files it."""
 
-    @pytest.mark.asyncio
-    async def test_initialize_wires_the_bound_report_method(self, service):
-        """A BOUND METHOD, for the same call-time-resolution reason
-        `_record_queue_terminal_outcome`'s docstring gives: `server/main.py`
-        calls `initialize()` BEFORE `set_known_projects()`, so the map is still
-        empty at the moment the hook is constructed."""
-        service.graphiti.initialize = AsyncMock()
-        await service.initialize()
-        try:
-            assert (
-                service.durable_queue._on_dead_letter
-                == service._report_queue_dead_letter
-            )
-        finally:
-            await service.durable_queue.close()
+    def test_construction_wires_the_report_method(self, mock_config, build_memory_service):
+        service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
+        assert (
+            service.durable_queue._on_dead_letter
+            == service._report_queue_dead_letter
+        )
 
     @pytest.mark.asyncio
     async def test_an_unresolvable_project_files_nothing_and_warns(
-        self, service, caplog, monkeypatch,
+        self, service_with_projects, caplog, monkeypatch,
     ):
         """No cwd fallback, ever.
 
@@ -14917,7 +14842,7 @@ class TestDeadLetterAlarmWiring:
             dead_letter_escalator, 'emit_dead_letter_escalation',
             lambda *a, **kw: emitted.append((a, kw)),
         )
-        service.set_known_projects({'somewhere_else': '/root/elsewhere'})
+        service = service_with_projects({'somewhere_else': '/root/elsewhere'})
 
         event = DeadLetterEvent(
             item_id=3, group_id='orphan', operation='add_episode', attempts=5,
@@ -14935,7 +14860,7 @@ class TestDeadLetterAlarmWiring:
 
     @pytest.mark.asyncio
     async def test_a_resolvable_project_emits_off_the_event_loop(
-        self, service, monkeypatch,
+        self, service_with_projects, monkeypatch,
     ):
         """`EscalationQueue.submit` is blocking file I/O and this hook runs on
         the event loop inside the queue worker, so the emit must go through
@@ -14947,7 +14872,7 @@ class TestDeadLetterAlarmWiring:
             dead_letter_escalator, 'emit_dead_letter_escalation',
             lambda *a, **kw: calls.append((a, kw)),
         )
-        service.set_known_projects({'proj1': '/root/proj1'})
+        service = service_with_projects({'proj1': '/root/proj1'})
 
         threads = []
         real_to_thread = asyncio.to_thread
@@ -14984,7 +14909,7 @@ class TestDeadLetterAlarmWiring:
 
     @pytest.mark.asyncio
     async def test_a_raising_emit_never_reaches_the_queue_worker(
-        self, service, monkeypatch, caplog,
+        self, service_with_projects, monkeypatch, caplog,
     ):
         """Belt to the escalator's own never-raise braces."""
         from fused_memory.services.durable_queue import DeadLetterEvent
@@ -14995,7 +14920,7 @@ class TestDeadLetterAlarmWiring:
         monkeypatch.setattr(
             dead_letter_escalator, 'emit_dead_letter_escalation', _explode
         )
-        service.set_known_projects({'proj1': '/root/proj1'})
+        service = service_with_projects({'proj1': '/root/proj1'})
 
         event = DeadLetterEvent(
             item_id=3, group_id='proj1', operation='add_episode', attempts=5,
@@ -15008,7 +14933,7 @@ class TestDeadLetterAlarmWiring:
         assert caplog.records, 'a swallowed failure must still be visible'
 
     @pytest.mark.asyncio
-    async def test_a_missing_payload_still_files(self, service, monkeypatch):
+    async def test_a_missing_payload_still_files(self, service_with_projects, monkeypatch):
         """`value` is None when the queue row would not decode; the alarm is
         needed MORE in that case, not less, and the preview is the raw row text."""
         from fused_memory.services.durable_queue import DeadLetterEvent
@@ -15018,7 +14943,7 @@ class TestDeadLetterAlarmWiring:
             dead_letter_escalator, 'emit_dead_letter_escalation',
             lambda *a, **kw: calls.append((a, kw)),
         )
-        service.set_known_projects({'proj1': '/root/proj1'})
+        service = service_with_projects({'proj1': '/root/proj1'})
 
         event = DeadLetterEvent(
             item_id=3, group_id='mem0_proj1',
@@ -15034,7 +14959,7 @@ class TestDeadLetterAlarmWiring:
         assert calls[0][1]['caller_reference'] is None
 
     @pytest.mark.asyncio
-    async def test_a_mem0_fact_previews_its_fact_text(self, service, monkeypatch):
+    async def test_a_mem0_fact_previews_its_fact_text(self, service_with_projects, monkeypatch):
         from fused_memory.services.durable_queue import DeadLetterEvent
 
         calls = []
@@ -15042,7 +14967,7 @@ class TestDeadLetterAlarmWiring:
             dead_letter_escalator, 'emit_dead_letter_escalation',
             lambda *a, **kw: calls.append((a, kw)),
         )
-        service.set_known_projects({'proj1': '/root/proj1'})
+        service = service_with_projects({'proj1': '/root/proj1'})
 
         event = DeadLetterEvent(
             item_id=3, group_id='mem0_proj1',
@@ -15090,66 +15015,50 @@ class TestReferentScanNarrowsWithTheProjectRegistry:
         return value.referents.to_wire()['refs']
 
     @pytest.mark.asyncio
-    async def test_add_memory_narrows_with_a_populated_registry(self, service):
-        service.set_known_projects(self.REGISTRY)
+    async def test_add_memory_narrows_with_a_populated_registry(self, service_with_projects):
+        service = service_with_projects(self.REGISTRY)
         await service.add_memory(
             content=self.JUNK_BODY, category='entities_and_relations', project_id='test'
         )
         assert self._enqueued_refs(service) == []
 
     @pytest.mark.asyncio
-    async def test_add_memory_stays_permissive_with_an_empty_registry(self, service):
-        service.set_known_projects({})
+    async def test_add_memory_stays_permissive_with_an_empty_registry(self, service_with_projects):
+        service = service_with_projects({})
         await service.add_memory(
             content=self.JUNK_BODY, category='entities_and_relations', project_id='test'
         )
         assert self._enqueued_refs(service) == [self.EVIL_REF]
 
     @pytest.mark.asyncio
-    async def test_a_never_wired_service_narrows_with_an_env_registered_root(
-        self, mock_config, monkeypatch, tmp_path,
-    ):
-        """The constructor's env seed reaches this consumer, not only the storm alarm."""
-        root = tmp_path / 'reify'
-        root.mkdir()
-        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(root))
-        service = _mocked_service(mock_config)
-
-        await service.add_memory(
-            content=self.JUNK_BODY, category='entities_and_relations', project_id='test'
-        )
-
-        assert self._enqueued_refs(service) == []
-
-    @pytest.mark.asyncio
-    async def test_add_memory_preserves_a_genuine_in_registry_foreign_ref(self, service):
-        service.set_known_projects(self.REGISTRY)
+    async def test_add_memory_preserves_a_genuine_in_registry_foreign_ref(self, service_with_projects):
+        service = service_with_projects(self.REGISTRY)
         await service.add_memory(
             content=self.GENUINE_BODY, category='entities_and_relations', project_id='test'
         )
         assert self._enqueued_refs(service) == [self.REIFY_REF]
 
     @pytest.mark.asyncio
-    async def test_add_episode_narrows_with_a_populated_registry(self, service):
-        service.set_known_projects(self.REGISTRY)
+    async def test_add_episode_narrows_with_a_populated_registry(self, service_with_projects):
+        service = service_with_projects(self.REGISTRY)
         await service.add_episode(content=self.JUNK_BODY, project_id='test')
         assert self._enqueued_refs(service) == []
 
     @pytest.mark.asyncio
-    async def test_add_episode_stays_permissive_with_an_empty_registry(self, service):
-        service.set_known_projects({})
+    async def test_add_episode_stays_permissive_with_an_empty_registry(self, service_with_projects):
+        service = service_with_projects({})
         await service.add_episode(content=self.JUNK_BODY, project_id='test')
         assert self._enqueued_refs(service) == [self.EVIL_REF]
 
     @pytest.mark.asyncio
-    async def test_add_episode_preserves_a_genuine_in_registry_foreign_ref(self, service):
-        service.set_known_projects(self.REGISTRY)
+    async def test_add_episode_preserves_a_genuine_in_registry_foreign_ref(self, service_with_projects):
+        service = service_with_projects(self.REGISTRY)
         await service.add_episode(content=self.GENUINE_BODY, project_id='test')
         assert self._enqueued_refs(service) == [self.REIFY_REF]
 
     @pytest.mark.asyncio
-    async def test_replay_narrows_with_a_populated_registry(self, service):
-        service.set_known_projects(self.REGISTRY)
+    async def test_replay_narrows_with_a_populated_registry(self, service_with_projects):
+        service = service_with_projects(self.REGISTRY)
         service.mem0.get_all = AsyncMock(return_value={
             'results': [{'memory': self.JUNK_BODY, 'metadata': {'category': 'temporal_facts'}}]
         })
@@ -15157,8 +15066,8 @@ class TestReferentScanNarrowsWithTheProjectRegistry:
         assert self._batched_refs(service) == []
 
     @pytest.mark.asyncio
-    async def test_replay_stays_permissive_with_an_empty_registry(self, service):
-        service.set_known_projects({})
+    async def test_replay_stays_permissive_with_an_empty_registry(self, service_with_projects):
+        service = service_with_projects({})
         service.mem0.get_all = AsyncMock(return_value={
             'results': [{'memory': self.JUNK_BODY, 'metadata': {'category': 'temporal_facts'}}]
         })
@@ -15166,8 +15075,8 @@ class TestReferentScanNarrowsWithTheProjectRegistry:
         assert self._batched_refs(service) == [self.EVIL_REF]
 
     @pytest.mark.asyncio
-    async def test_replay_preserves_a_genuine_in_registry_foreign_ref(self, service):
-        service.set_known_projects(self.REGISTRY)
+    async def test_replay_preserves_a_genuine_in_registry_foreign_ref(self, service_with_projects):
+        service = service_with_projects(self.REGISTRY)
         service.mem0.get_all = AsyncMock(return_value={
             'results': [{'memory': self.GENUINE_BODY, 'metadata': {'category': 'temporal_facts'}}]
         })
@@ -15175,18 +15084,15 @@ class TestReferentScanNarrowsWithTheProjectRegistry:
         assert self._batched_refs(service) == [self.REIFY_REF]
 
 
-class TestSetKnownProjectsLogsTheWireUp:
-    """One INFO line per wire-up, naming whether referent narrowing is ACTIVE.
+class TestConstructionLogsTheProjectRegistry:
+    """One INFO line at construction, naming whether referent narrowing is ACTIVE.
 
-    `set_known_projects` is the single injection point every caller goes
-    through (the constructor's env seed, `server/main.py` and tests), so a
-    future second caller cannot bypass the report by wiring the registry
-    somewhere else.
-
-    The PERMISSIVE arm is logged too, and is the one an operator most needs:
-    with DASHBOARD_KNOWN_PROJECT_ROOTS unset the constructor's seed is empty
-    until startup wiring, so an empty registry is a real and easily-missed
-    window — and while it lasts, every producer scan silently stays permissive.
+    The registry is a constructor argument, so the line describes the state the
+    service runs with for its whole life.  The PERMISSIVE arm is logged too, and
+    is the one an operator most needs: while the registry is empty every
+    producer referent scan silently stays permissive.  The line also says
+    whether a task backend is wired, since the dependency-direction check is
+    skipped without one.
     """
 
     @staticmethod
@@ -15203,42 +15109,46 @@ class TestSetKnownProjectsLogsTheWireUp:
         Mirrors the sibling `logger.info` in `_verify_episode_referents`'
         unregistered-qualifier arm: a message template plus ONE dict argument.
         """
-        assert record.args, f'no structured argument on the wire-up record: {record!r}'
+        assert record.args, f'no structured argument on the construction record: {record!r}'
         fields = record.args[0] if isinstance(record.args, tuple) else record.args
         assert isinstance(fields, dict), f'expected a structured dict, got {fields!r}'
         return fields
 
-    def test_a_populated_registry_reports_narrowing_active(self, service, caplog):
+    def _built_with(self, caplog, build_memory_service, mock_config, **collaborators) -> dict:
         with caplog.at_level(logging.INFO):
-            service.set_known_projects({f'proj{n}': f'/root/proj{n}' for n in range(9)})
-
+            build_memory_service(mock_config, **collaborators)
         records = self._records(caplog)
         assert len(records) == 1, records
-        fields = self._fields(records[0])
+        return self._fields(records[0])
+
+    def test_a_populated_registry_reports_narrowing_active(
+        self, caplog, build_memory_service, mock_config,
+    ):
+        fields = self._built_with(
+            caplog, build_memory_service, mock_config,
+            known_projects={f'proj{n}': f'/root/proj{n}' for n in range(9)},
+        )
+
         assert fields['known_project_count'] == 9
         assert fields['referent_narrowing'] == 'active'
 
-    @pytest.mark.parametrize('registry', [{}, None], ids=['empty', 'none'])
-    def test_an_unpopulated_registry_still_reports_and_says_permissive(
-        self, service, caplog, registry
+    def test_an_empty_registry_still_reports_and_says_permissive(
+        self, caplog, build_memory_service, mock_config,
     ):
-        with caplog.at_level(logging.INFO):
-            service.set_known_projects(registry)
+        fields = self._built_with(caplog, build_memory_service, mock_config, known_projects={})
 
-        records = self._records(caplog)
-        assert len(records) == 1, records
-        fields = self._fields(records[0])
         assert fields['known_project_count'] == 0
         assert fields['referent_narrowing'] == 'permissive'
 
-    def test_a_rewire_reports_the_last_call_not_a_stale_one(self, service, caplog):
-        """Called twice, the second report describes the state the second call
-        left behind — a re-wire must not read stale."""
-        with caplog.at_level(logging.INFO):
-            service.set_known_projects({'proj1': '/root/proj1'})
-            service.set_known_projects({})
+    @pytest.mark.parametrize(
+        ('taskmaster', 'reported'), [(None, 'absent'), (MagicMock(), 'wired')],
+        ids=['absent', 'wired'],
+    )
+    def test_the_task_backend_is_reported(
+        self, caplog, build_memory_service, mock_config, taskmaster, reported,
+    ):
+        fields = self._built_with(
+            caplog, build_memory_service, mock_config, taskmaster=taskmaster,
+        )
 
-        records = self._records(caplog)
-        assert len(records) == 2, records
-        assert self._fields(records[-1])['known_project_count'] == 0
-        assert self._fields(records[-1])['referent_narrowing'] == 'permissive'
+        assert fields['task_backend'] == reported
