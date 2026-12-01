@@ -14,7 +14,7 @@ import dataclasses
 import json
 import logging
 from datetime import datetime
-from typing import Any, cast
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -57,8 +57,6 @@ LIVE_SHAPE_EDGES: dict[int, list[int]] = {
     3730: [3578, 3727, 3728],
     3733: [3578, 3728],
 }
-
-MALFORMED_GROUND_TRUTH: dict[int, Any] = {3727: 5}
 
 
 class _DictEdge(dict):
@@ -619,7 +617,8 @@ class TestWritePath:
     async def test_a_raising_check_never_fails_the_committed_write(
         self, mock_config, build_memory_service,
     ):
-        svc = _service(mock_config, build_memory_service, ground_truth=MALFORMED_GROUND_TRUTH)
+        svc = _service(mock_config, build_memory_service)
+        _tm(svc).get_dependency_edges = AsyncMock(return_value={3727: 5})
 
         result = await _write(svc, BAD_FACTS)
 
@@ -687,7 +686,8 @@ class TestReconcileStats:
     async def test_a_raising_check_is_recorded_as_an_error_with_no_findings(
         self, mock_config, build_memory_service,
     ):
-        svc = _service(mock_config, build_memory_service, ground_truth=MALFORMED_GROUND_TRUTH)
+        svc = _service(mock_config, build_memory_service)
+        _tm(svc).get_dependency_edges = AsyncMock(return_value={3727: 5})
 
         stats = await _reconcile(svc, BAD_FACTS)
 
