@@ -10054,7 +10054,6 @@ class MemoryService:
         """
         if fact is None and invalid_at is None and not clear_invalid_at:
             raise ValueError('update_edge requires fact, invalid_at, or clear_invalid_at to be set')
-        write_op_id = str(uuid_mod.uuid4())
 
         params: dict[str, Any] = {'edge_uuid': edge_uuid}
         if fact is not None:
@@ -10069,94 +10068,86 @@ class MemoryService:
         if clear_invalid_at:
             params['clear_invalid_at'] = True
 
-        result_data = await self._journaled_backend_call(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend='graphiti',
-            operation='update_edge',
-            payload=params,
-            coro=self.graphiti.update_edge(
-                edge_uuid, fact, group_id=project_id, invalid_at=invalid_at,
-                clear_invalid_at=clear_invalid_at,
-            ),
-        )
-        result = {'status': 'updated', 'store': 'graphiti', **result_data}
+        async with self._journaled_op(
+            'update_edge', params, source=_source, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            result_data = await self._journaled_backend_call(
+                write_op_id=op.write_op_id,
+                causation_id=causation_id,
+                backend='graphiti',
+                operation='update_edge',
+                payload=params,
+                coro=self.graphiti.update_edge(
+                    edge_uuid, fact, group_id=project_id, invalid_at=invalid_at,
+                    clear_invalid_at=clear_invalid_at,
+                ),
+            )
+            result = {'status': 'updated', 'store': 'graphiti', **result_data}
 
-        # Guard 2: post-write persistence verification.
-        # Only when fact text was supplied — invalid_at-only updates have nothing to compare.
-        if fact is not None:
-            try:
-                _name, readback_fact = await self.graphiti.get_edge_text(
-                    edge_uuid, group_id=project_id
-                )
-                result['verified'] = readback_fact == fact
-                if not result['verified']:
-                    result['verification_error'] = (
-                        f'Readback fact mismatch: expected {fact!r}, got {readback_fact!r}'
+            # Guard 2: post-write persistence verification.
+            # Only when fact text was supplied — invalid_at-only updates have nothing to compare.
+            if fact is not None:
+                try:
+                    _name, readback_fact = await self.graphiti.get_edge_text(
+                        edge_uuid, group_id=project_id
                     )
-            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as e:
-                # Log unexpected exceptions (e.g. AttributeError from a future
-                # signature change) so they remain observable in logs even
-                # though we don't re-raise — the save succeeded and must be
-                # reported; only the verification signal is lost.
-                logger.exception(
-                    'update_edge verification readback failed for edge %s',
-                    edge_uuid,
-                    exc_info=e,
-                )
-                result['verified'] = False
-                result['verification_error'] = f'{type(e).__name__}: {e}'
-        else:
-            # No fact supplied — nothing to compare yet. May be revised below
-            # by the clear_invalid_at readback; a pure invalid_at=<timestamp>
-            # supersede (no fact, no clear) stays trivially verified here.
-            result['verified'] = True
+                    result['verified'] = readback_fact == fact
+                    if not result['verified']:
+                        result['verification_error'] = (
+                            f'Readback fact mismatch: expected {fact!r}, got {readback_fact!r}'
+                        )
+                except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception as e:
+                    # Log unexpected exceptions (e.g. AttributeError from a future
+                    # signature change) so they remain observable in logs even
+                    # though we don't re-raise — the save succeeded and must be
+                    # reported; only the verification signal is lost.
+                    logger.exception(
+                        'update_edge verification readback failed for edge %s',
+                        edge_uuid,
+                        exc_info=e,
+                    )
+                    result['verified'] = False
+                    result['verification_error'] = f'{type(e).__name__}: {e}'
+            else:
+                # No fact supplied — nothing to compare yet. May be revised below
+                # by the clear_invalid_at readback; a pure invalid_at=<timestamp>
+                # supersede (no fact, no clear) stays trivially verified here.
+                result['verified'] = True
 
-        # Guard 2b: post-write clear_invalid_at verification, independent of
-        # the fact verdict above. Combines via AND — a fact+clear call is
-        # verified only when both readbacks confirm.
-        if clear_invalid_at:
-            try:
-                readback_invalid_at = await self.graphiti.get_edge_invalid_at(
-                    edge_uuid, group_id=project_id
-                )
-                cleared = readback_invalid_at is None
-                result['verified'] = bool(result.get('verified', True)) and cleared
-                if not cleared:
-                    error_msg = f'invalid_at not cleared: readback={readback_invalid_at!r}'
+            # Guard 2b: post-write clear_invalid_at verification, independent of
+            # the fact verdict above. Combines via AND — a fact+clear call is
+            # verified only when both readbacks confirm.
+            if clear_invalid_at:
+                try:
+                    readback_invalid_at = await self.graphiti.get_edge_invalid_at(
+                        edge_uuid, group_id=project_id
+                    )
+                    cleared = readback_invalid_at is None
+                    result['verified'] = bool(result.get('verified', True)) and cleared
+                    if not cleared:
+                        error_msg = f'invalid_at not cleared: readback={readback_invalid_at!r}'
+                        existing_error = result.get('verification_error')
+                        result['verification_error'] = (
+                            f'{existing_error}; {error_msg}' if existing_error else error_msg
+                        )
+                except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception as e:
+                    logger.exception(
+                        'update_edge clear_invalid_at verification readback failed for edge %s',
+                        edge_uuid,
+                        exc_info=e,
+                    )
+                    result['verified'] = False
+                    error_msg = f'{type(e).__name__}: {e}'
                     existing_error = result.get('verification_error')
                     result['verification_error'] = (
                         f'{existing_error}; {error_msg}' if existing_error else error_msg
                     )
-            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as e:
-                logger.exception(
-                    'update_edge clear_invalid_at verification readback failed for edge %s',
-                    edge_uuid,
-                    exc_info=e,
-                )
-                result['verified'] = False
-                error_msg = f'{type(e).__name__}: {e}'
-                existing_error = result.get('verification_error')
-                result['verification_error'] = (
-                    f'{existing_error}; {error_msg}' if existing_error else error_msg
-                )
-
-        await self._write_journal.log_write_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            source=_source,
-            operation='update_edge',
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            params=params,
-            result_summary=result,
-            success=True,
-        )
+            op.result_summary = result
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -10604,29 +10595,20 @@ class MemoryService:
         _source: str = 'mcp_tool',
     ) -> dict:
         """Delete a Graphiti episode."""
-        write_op_id = str(uuid_mod.uuid4())
-
-        await self._journaled_backend_call(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend='graphiti',
-            operation='remove_episode',
-            payload={'episode_id': episode_id},
-            coro=self.graphiti.remove_episode(episode_id, group_id=project_id),
-        )
-
-        await self._write_journal.log_write_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            source=_source,
-            operation='delete_episode',
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            params={'episode_id': episode_id, 'cascade': cascade},
-            result_summary={'status': 'deleted'},
-            success=True,
-        )
+        async with self._journaled_op(
+            'delete_episode', {'episode_id': episode_id, 'cascade': cascade},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
+            await self._journaled_backend_call(
+                write_op_id=op.write_op_id,
+                causation_id=causation_id,
+                backend='graphiti',
+                operation='remove_episode',
+                payload={'episode_id': episode_id},
+                coro=self.graphiti.remove_episode(episode_id, group_id=project_id),
+            )
+            op.result_summary = {'status': 'deleted'}
 
         return {'status': 'deleted', 'episode_id': episode_id, 'cascade': cascade}
 
@@ -10656,36 +10638,24 @@ class MemoryService:
         Returns:
             ``{status, store, uuid, old_content, new_content}``.
         """
-        write_op_id = str(uuid_mod.uuid4())
-
-        result_data = await self._journaled_backend_call(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend='graphiti',
-            operation='redact_episode_content',
-            payload={'episode_uuid': episode_uuid},
-            coro=self.graphiti.redact_episode_content(
-                episode_uuid, group_id=project_id, new_content=new_content,
-            ),
-        )
-
-        await self._write_journal.log_write_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            source=_source,
-            operation='redact_episode_content',
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            # Truncated copies for the journal only — the full strings are
-            # returned to the caller for audit.
-            params={
-                'episode_uuid': episode_uuid,
-                'new_content': new_content[:200],
-            },
-            result_summary={'status': 'redacted'},
-            success=True,
-        )
+        # Truncated copies for the journal only — the full strings are
+        # returned to the caller for audit.
+        params = {'episode_uuid': episode_uuid, 'new_content': new_content[:200]}
+        async with self._journaled_op(
+            'redact_episode_content', params, source=_source, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            result_data = await self._journaled_backend_call(
+                write_op_id=op.write_op_id,
+                causation_id=causation_id,
+                backend='graphiti',
+                operation='redact_episode_content',
+                payload={'episode_uuid': episode_uuid},
+                coro=self.graphiti.redact_episode_content(
+                    episode_uuid, group_id=project_id, new_content=new_content,
+                ),
+            )
+            op.result_summary = {'status': 'redacted'}
 
         return {
             'status': 'redacted',
