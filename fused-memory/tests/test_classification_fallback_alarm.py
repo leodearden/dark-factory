@@ -193,7 +193,7 @@ class TestFailSoft:
         message = warning.getMessage()
         assert 'p1' in message
         assert str(DEFAULT_THRESHOLD) in message
-        assert 'MemoryService.set_known_projects' in message
+        assert 'configured_known_projects_map' in message
 
     @pytest.mark.asyncio
     async def test_a_burst_logs_exactly_one_error_line(self, alarm, caplog):
