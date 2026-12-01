@@ -14424,6 +14424,50 @@ entries:
     manifested_phase: unknown
     note: Three df_guard trips are rendered as bare 'blocked:' lines with no matched text, so the digest drops the substring that triggered each guard.
     evidence_quote: '- (record 50) blocked:'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 2af21431-fb7e-45f3-8ee0-5230f9fefe58
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: structured-facts-at-failure
+    note: 'Guard trips and not-found signals render as bare templates: ''blocked:'' has no matched substring, and ''does not exist'' appears without the path or token that matched.'
+    evidence_quote: '- (record 59) blocked:'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: fc2212a6-daf3-4f50-8137-d0b8f70a44a2/subagents/agent-a90ad29fde585afec
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The Guard Trips section renders record 70 as a bare template with the matched substring and block reason missing, even though the Error Neighborhoods section for the same record shows the full blocked-sleep message. This is the bare-template rendering defect the entry names.
+    evidence_quote: '- (record 70) blocked:'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 923cb642-d610-4df8-8325-722df5169603/subagents/agent-ac3c02d5cd39168e0
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: no-silent-fail-soft
+    note: The digest renders the guard trips as empty 'blocked:' lines and the not-found signals as the bare template 'no such file or directory', with no matched substring or path. This is the bare-template rendering the entry describes.
+    evidence_quote: '- (record 17) blocked:
+
+      - (record 31) blocked:
+
+
+      ## Error Neighborhoods
+
+      - (record 45) mcp__jazz_crowd__TaskStop({}) -> <tool_use_error>Error: No such tool available: mcp__jazz_crowd__TaskStop</tool_use_error>
+
+
+      ## Not Found
+
+      - (record 114) no such file or directory
+
+      - (record 127) no such file or directory'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 923cb642-d610-4df8-8325-722df5169603
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Guard trip rows render as bare 'blocked:' with the matched substring missing, matching the title's mechanism of guard signals rendered as bare templates.
+    evidence_quote: '- (record 47) blocked:'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -25211,6 +25255,35 @@ entries:
     manifested_phase: unknown
     note: Orchestrated worktree session (agent_class orchestrated-task, cwd .worktrees/6614) shows three not_found signals, and the only diagnostic text is a bare 'no such file or directory' with no path or command context. Phase cannot be determined from the digest.
     evidence_quote: '- (record 236) no such file or directory'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 2af21431-fb7e-45f3-8ee0-5230f9fefe58
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: structured-facts-at-failure
+    note: Orchestrated-task session with repeated 'no such file or directory' failures and no other diagnostic signal (tool_error 0, interrupt 0, designed_outcome 0).
+    evidence_quote: (record 33) no such file or directory
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 1c8f93b7-d774-4e6d-bb34-1dc62b872e5e
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session running in a .worktrees/ cwd logs six 'no such file or directory' not_found records, and the digest shows no other diagnostic signal beyond one tool_error. The digest does not show which phase the task was in, so both phase fields are unknown.
+    evidence_quote: (record 31) no such file or directory
+  - date: '2026-11-30'
+    project: dark_factory
+    session: da82d602-2712-462c-be02-6420063502a2
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task worktree session (cwd .worktrees/8075) whose only fired signals are not_found (4); tool_error, self_correct, df_guard, interrupt and designed_outcome all read 0. The digest contains no other diagnostic. The exact 'no such file or directory' string appears once, so 'repeated' is only partly shown; the other not-found lines are 'does not exist' and 'modulenotfounderror'. Phase is unsupported by the digest.
+    evidence_quote: (record 59) no such file or directory
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 68a21e24-932e-4c40-86bb-b7d3f9dac01d/subagents/agent-aa9a01821fc72e9e3
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Digest shows an orchestrated-task sub-agent (0 user turns) logging repeated not-found errors with no other diagnostic signal, which is the symptom this entry names. The digest does not show the underlying cause, so phases are unknown.
+    evidence_quote: (record 189) no such file or directory
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -29814,6 +29887,13 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: Orchestrated-task session (agent_class orchestrated-task, n_user_turns 0) is denied read-only git inspection (git ls-tree on main) under don't-ask mode, then keeps probing for the test file with Grep, Glob, and git show, which all return not-found or timeouts. The digest does not establish the phase, so both phases are unknown.
+    evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 9989cf81-18b1-4a66-a798-2a8330f9b984
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Digest shows an orchestrated-task sub-agent's read-only git log Bash call denied under don't-ask mode, the mechanism this entry names. The digest does not show the verify-failure diagnosis or blind guessing from the title, and it gives no phase evidence.
     evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
   filed_tickets:
   - ticket: null
@@ -48481,6 +48561,45 @@ candidates:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: '{"_tag":"OrchestratorMcpFailure","code":"invalid_request","message":"None of these IDs is running background work on this thread, so this request registers no wait for them. If the task already finished, read its output now. Otherwise pass the task ID of a background command or Monitor you started.'
+- id: cand-20261130-1
+  title: Unbounded background-output wait loop in Bash is killed with exit 137 and gives no deadline or partial-output signal
+  cause: The agent waited on a backgrounded task's output file with an open-ended `until [ -s file ]; do sleep 5; done` loop and no timeout. The Bash call was then killed (exit 137), so the agent could not tell whether the task hung, finished, or was reaped.
+  area: agent-harness
+  first_seen: '2026-11-30'
+  disposition: pending
+  sightings:
+  - date: '2026-11-30'
+    project: dark_factory
+    session: cee8ffc9-b9ba-4935-a354-039927648dcf
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'Bash({"command": "f=/tmp/claude-1000/-home-leo-src-dark-factory--worktrees-3322/cee8ffc9-b9ba-4935-a354-039927648dcf/tasks/bsuloqtuh.output; until [ -s \"$f\" ]; do sleep 5; done; tail -30 \"$f\"", "descri...) -> [exit 137] Exit code 137'
+- id: cand-20261130-2
+  title: Digest 'User Turns' section ingests assistant-authored citation quotes as user turns
+  cause: The digest pipeline reads an <assistant_citations> block (quoted assistant speech plus a pasted terminal transcript) inside a user record and renders it under User Turns with no speaker distinction, so assistant text and tool output appear as user input.
+  area: digest-extraction
+  first_seen: '2026-11-30'
+  disposition: pending
+  sightings:
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 923cb642-d610-4df8-8325-722df5169603
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: '- (record 550) [assistant-quote-1] '
+- id: cand-20261130-3
+  title: Test helper docstring asserts a routing rule the upstream library does not follow, and the helper accepts any prompt name without validation
+  cause: The helper call_as_graphiti_does documents that graphiti routes every non-summary prompt to the medium model, but graphiti sends dedupe_edges.resolve_edge and both extract_attributes prompts at small. The helper's prompt_name parameter is untyped to the routed-prompt set, so the wrong docstring is never tested and an incorrect claim persists for the next reader.
+  area: test helpers / docstring contracts
+  first_seen: '2026-11-30'
+  disposition: pending
+  sightings:
+  - date: '2026-11-30'
+    project: dark_factory
+    session: f41f6be1-e9ca-4a5b-ab39-cf7781d9b6be
+    origin_phase: unknown
+    manifested_phase: review
+    evidence_quote: 'the helper `call_as_graphiti_does` accepts any prompt name. Its docstring says graphiti sends every prompt other than summaries at `medium`. That''s wrong for three prompts the same tests use: graphiti sends `dedupe_edges.resolve_edge` and both `extract_attributes` prompts at `small`.'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
