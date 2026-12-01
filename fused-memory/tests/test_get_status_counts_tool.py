@@ -12,79 +12,29 @@ import collections
 import contextlib
 import re
 import sqlite3
-import subprocess
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from _fastmcp_tool_result import tool_result_dict
+from _real_git_task_stack import RealGitTaskStack, real_git_task_stack
 from shared.project_layout import tasks_db
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.task_tags import DEFAULT_TAG
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.server.tools import create_mcp_server
-
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
-
-
-def _git_init_root(path: Path) -> str:
-    path.mkdir(parents=True)
-    subprocess.run(['git', 'init', '-q', str(path)], check=True, capture_output=True)
-    return str(path.resolve())
 
 
 def _tally(statuses_reply: dict[str, Any]) -> dict[str, int]:
     return dict(collections.Counter(statuses_reply['statuses'].values()))
 
 
-@dataclass(frozen=True)
-class CountStack:
-    root: str
-    server: Any
-    seed: Callable[..., Awaitable[None]]
-
-    async def call(self, tool: str, **args: Any) -> dict[str, Any]:
-        return tool_result_dict(
-            await self.server._tool_manager.call_tool(
-                tool, {'project_root': self.root, **args},
-            ),
-        )
-
-
 @pytest_asyncio.fixture
-async def count_stack(tmp_path: Path) -> AsyncIterator[CountStack]:
-    root = _git_init_root(tmp_path / 'project')
-    backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
-    await backend.start()
-    interceptor = TaskInterceptor(backend, None, EventBuffer(db_path=None))
-    server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
-    seeded = 0
-
-    async def seed(status: str, tag: str | None = None) -> None:
-        nonlocal seeded
-        seeded += 1
-        await backend.add_task(
-            project_root=root,
-            title=f'task {seeded}',
-            description=f'seeded status-count fixture task {seeded}',
-            status=status,
-            tag=tag,
-        )
-
-    try:
-        yield CountStack(root, server, seed)
-    finally:
-        await interceptor.close()
-        await backend.close()
+async def count_stack(tmp_path: Path) -> AsyncIterator[RealGitTaskStack]:
+    async with real_git_task_stack(tmp_path) as stack:
+        yield stack
 
 
 @pytest.mark.asyncio
@@ -150,7 +100,7 @@ async def test_a_null_status_counts_as_unknown(count_stack):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('bad_root_kind', ['non-git-dir', 'relative'])
-async def test_an_unknown_project_root_is_rejected_like_get_statuses(
+async def test_a_non_git_or_relative_root_is_rejected_like_get_statuses(
     count_stack, tmp_path, bad_root_kind,
 ):
     if bad_root_kind == 'non-git-dir':
