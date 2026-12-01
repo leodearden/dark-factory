@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- fused-memory's new `get_status_counts(project_root, tag=None)` MCP read returns `{'counts': {status: n}, 'total': n}` from one SQL `GROUP BY`. A `NULL` status counts as `'unknown'`. It is the preferred census read for count-only callers, who before had to page the whole `get_statuses` map (task 9309).
+
 #### The filing curator can combine two candidates of one batch (task 8416)
 
 The curator may now combine two candidates the worker drains in one batch,

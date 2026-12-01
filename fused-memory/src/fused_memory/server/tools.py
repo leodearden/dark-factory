@@ -605,6 +605,7 @@ Read operations:
 Task operations (when Taskmaster is connected):
 - get_tasks / get_task: Read task tree
 - get_statuses: Compact {id: status} mapping (~95% smaller than get_tasks) for status-only callers; pass page_size/offset to paginate (keep page_size <= 2000 — larger pages can exceed the MCP tool-response transport limit and be rejected wholesale), with auto_paginate=True as an opt-in one-page fallback (never automatic — see the tool docstring)
+- get_status_counts: Per-status task counts {'counts': {status: n}, 'total': n} from one request (no paging) — use instead of walking get_statuses when you only need a census
 - search_tasks: Semantic search over already-filed tasks (ranked by similarity, enriched with current status) — use to check if a task like X was already filed
 - find_tasks_by_metadata: Exact lookup of tasks carrying top-level metadata key K (value omitted = presence; a str/int matches a scalar by equality or a list by membership), across every status including deferred and cancelled; paged (limit <= 100; page on has_more with offset += returned); include_value=True adds matched_value; include_rows=True adds metadata and dependencies (echoed as include_rows)
 - set_task_status: Update status (triggers reconciliation for done/blocked/cancelled)
@@ -9144,6 +9145,10 @@ def create_mcp_server(
         there, leaving a confident-sounding but wrong rationale — the same
         failure mode as the stale caller enumeration this note replaces.  Grep
         the named symbols instead.)
+
+        A caller that needs only per-status counts (a census, such as the done
+        count above) should call ``get_status_counts`` instead: one request, no
+        paging, and nothing to truncate.
 
         The rule for future maintainers, stated as an invariant: **never make
         truncation the default for a caller that did not ask for it.**  A tool
