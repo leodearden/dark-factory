@@ -20,6 +20,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -218,10 +219,8 @@ async def test_row_14_the_tripwire_sees_the_reads_and_spawns_it_guards_against(
     with monkeypatch.context() as armed:
         tripwire.arm(armed)
         await asyncio.to_thread(trap.read_text)
-        git = await asyncio.create_subprocess_exec(
-            'git', '--version', stdout=asyncio.subprocess.DEVNULL,
-        )
-        await git.wait()
+        child = await asyncio.create_subprocess_exec(sys.executable, '-c', 'pass')
+        await child.wait()
 
     assert len(tripwire.spawns()) == 1
     reads = [touch for touch in tripwire.paths_touched() if is_trap_read(touch, [trap.parent])]
