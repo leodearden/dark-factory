@@ -115,7 +115,12 @@ class StarvationStateStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = self._connect()
         try:
+            had_pin_history = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='watchdog_pins'",
+            ).fetchone() is not None
             conn.executescript(_SCHEMA)
+            if not had_pin_history:
+                _upgrade_pins(conn)
         finally:
             conn.close()
 
@@ -225,6 +230,16 @@ class StarvationStateStore:
                 (project_root, tid, pin.pinned_at.astimezone(UTC).isoformat(), int(pin.lapsed))
                 for tid, pin in pins.items()
             ],
+        )
+
+
+def _upgrade_pins(conn: sqlite3.Connection) -> None:
+    """Record each task announced before pin history began as a lapsed pin dated now: no earlier pin was kept."""
+    with conn:
+        conn.execute(
+            'INSERT OR IGNORE INTO watchdog_pins (project_root, task_id, pinned_at, lapsed) '
+            'SELECT project_root, task_id, ?, 1 FROM watchdog_announced',
+            (datetime.now(UTC).isoformat(),),
         )
 
 
