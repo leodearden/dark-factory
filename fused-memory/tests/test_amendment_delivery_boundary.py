@@ -7,7 +7,9 @@ because verify is scoped per package.
 Every row drives the public MCP tools over a real SQLite store, event buffer,
 write journal and ticket store. The plan fingerprint reaches a task exactly as
 the orchestrator's ``Scheduler.update_task`` mirror sends it, so the stamp δ
-reads is the one α writes.
+reads is the one α writes. Rows 15 and 16 stage their race inside the curator's
+verdict, through the same MCP status and claimant writes a dispatch makes, so
+the combine δ would journal is the one ε refuses.
 """
 
 from __future__ import annotations
@@ -19,15 +21,18 @@ import json
 import os
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
-from _task_write_stack import BuildStack, Stack, payload_of
+from _curator_helpers import curator_double
+from _task_write_stack import BuildStack, Stack, payload_of, recorded_combine_2951
 from _task_write_stack import build_stack as build_stack
 from shared.task_text_fingerprint import task_text_fingerprint
+
+from fused_memory.middleware.curator_types import CuratorDecision, RewrittenTask
 
 pytestmark = pytest.mark.asyncio
 
@@ -222,3 +227,125 @@ async def test_row_14_the_tripwire_sees_the_reads_and_spawns_it_guards_against(
     reads = [touch for touch in tripwire.paths_touched() if is_trap_read(touch, [trap.parent])]
     assert {touch.call for touch in reads} >= {'open'}
     assert {touch.thread for touch in reads} != {threading.get_ident()}
+
+
+DISPATCHED_BY = 'orchestrator'
+RUN_ID = 'run-4037:sess-1:1'
+HEARTBEAT_AT = '2026-12-01T00:00:00+00:00'
+
+StageRace = Callable[[Stack], Awaitable[object]]
+
+
+def dispatched(task_id: str) -> StageRace:
+    """The scheduler's dispatch-time pending -> in-progress write, claimant stamp included."""
+    async def dispatch(stack: Stack) -> None:
+        result = await stack.call(
+            'set_task_status', id=task_id, status='in-progress',
+            claimant_run_id=RUN_ID, heartbeat_at=HEARTBEAT_AT, agent_id=DISPATCHED_BY,
+        )
+        assert 'error' not in result, result
+    return dispatch
+
+
+def claimed(task_id: str) -> StageRace:
+    """A claimant stamp on a task whose status is still pending."""
+    async def claim(stack: Stack) -> None:
+        result = await stack.call(
+            'set_task_claimant', id=task_id, claimant_run_id=RUN_ID, heartbeat_at=HEARTBEAT_AT,
+        )
+        assert 'error' not in result, result
+    return claim
+
+
+def combine_into(target_id: str, *, target_title: str, title: str, description: str,
+                 justification: str) -> CuratorDecision:
+    return CuratorDecision(
+        action='combine',
+        target_id=target_id,
+        target_fingerprint=target_title,
+        rewritten_task=RewrittenTask(
+            title=title,
+            description=description,
+            details=DETAILS,
+            files_to_modify=['greeter.py'],
+            priority='high',
+        ),
+        justification=justification,
+    )
+
+
+async def file_candidate(stack: Stack, *, title: str, description: str) -> dict[str, Any]:
+    submitted = await stack.call('submit_task', title=title, description=description)
+    return await stack.call('resolve_ticket', ticket=submitted['ticket'], timeout_seconds=30)
+
+
+async def assert_refused_and_filed_apart(
+    stack: Stack, filed: dict[str, Any], *, target_id: str, target_before: dict[str, Any],
+    candidate_title: str, refused_reason: str, target_status: str,
+) -> None:
+    assert filed['status'] == 'created', filed
+    assert str(filed['task_id']) != target_id
+    candidate = await stack.backend.get_task(str(filed['task_id']), stack.root)
+    assert candidate['title'] == candidate_title
+    target = await stack.backend.get_task(target_id, stack.root)
+    text = ('title', 'description', 'details')
+    assert {key: target[key] for key in text} == {key: target_before[key] for key in text}
+    assert target['status'] == target_status
+    [audit] = stack.combine_audit_records()
+    assert (audit['target_id'], audit['refused_reason']) == (target_id, refused_reason)
+    assert audit['old']['status'] == target_status
+    assert await stack.amended_events() == []
+
+
+async def test_row_15_a_combine_into_a_target_dispatched_mid_curation_is_refused_2951_replay(
+    build_stack: BuildStack,
+) -> None:
+    recorded = recorded_combine_2951()
+    stack = await build_stack(curator=curator_double())
+    target_id = await seed_planned(
+        stack, recorded['old']['description_truncated'], title=recorded['old']['title'],
+    )
+    target_before = await stack.backend.get_task(target_id, stack.root)
+    assert target_before['status'] == 'pending'
+    stack.answer_after(dispatched(target_id), combine_into(
+        target_id,
+        target_title=recorded['old']['title'],
+        title=recorded['new']['title'],
+        description=recorded['new']['description_truncated'],
+        justification=recorded['justification_truncated'],
+    ))
+
+    filed = await file_candidate(
+        stack, title=recorded['new']['title'], description=recorded['new']['description_truncated'],
+    )
+
+    await assert_refused_and_filed_apart(
+        stack, filed, target_id=target_id, target_before=target_before,
+        candidate_title=recorded['new']['title'],
+        refused_reason='target_not_pending', target_status='in-progress',
+    )
+
+
+async def test_row_16_a_combine_into_a_claimed_pending_target_is_refused(
+    build_stack: BuildStack,
+) -> None:
+    stack = await build_stack(curator=curator_double())
+    target_id = await seed_planned(stack)
+    target_before = await stack.backend.get_task(target_id, stack.root)
+    stack.answer_after(claimed(target_id), combine_into(
+        target_id,
+        target_title=target_before['title'],
+        title='Greet the caller by name and title',
+        description=AMENDED,
+        justification='duplicate of the planned greeting task, which is pending',
+    ))
+
+    filed = await file_candidate(
+        stack, title='Greet the caller by name and title', description=AMENDED,
+    )
+
+    await assert_refused_and_filed_apart(
+        stack, filed, target_id=target_id, target_before=target_before,
+        candidate_title='Greet the caller by name and title',
+        refused_reason='target_claimed', target_status='pending',
+    )
