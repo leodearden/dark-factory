@@ -375,6 +375,56 @@ class TestWatchdogPins:
         assert any('not a time' in r.getMessage() for r in caplog.records)
 
 
+def _pre_pin_history_file(tmp_path: Path) -> None:
+    """A file as a store without pin history left it: announced tasks, no ``watchdog_pins``."""
+    StarvationStateStore(_db(tmp_path))
+    conn = sqlite3.connect(str(_db(tmp_path)))
+    with conn:
+        conn.execute('DROP TABLE watchdog_pins')
+        conn.executemany(
+            'INSERT INTO watchdog_announced (project_root, task_id) VALUES (?, ?)',
+            [(ROOT, 'old1'), (ROOT, 'old2'), ('/other', 'elsewhere')],
+        )
+        conn.execute(
+            "INSERT INTO lock_refusals (project_root, task_id, refusals) VALUES (?, 'r', 7)",
+            (ROOT,),
+        )
+    conn.close()
+
+
+class TestUpgrade:
+    def test_announced_tasks_found_when_pin_history_begins_count_as_lapsed_pins(
+        self, tmp_path: Path,
+    ) -> None:
+        _pre_pin_history_file(tmp_path)
+
+        before = datetime.now(UTC)
+        state = _state(tmp_path)
+        after = datetime.now(UTC)
+
+        old1, old2 = state.pin('old1'), state.pin('old2')
+        assert old1 is not None and old2 is not None
+        assert old1.lapsed and old2.lapsed
+        assert old1.pinned_at == old2.pinned_at
+        assert before <= old1.pinned_at <= after
+        assert state.pin('r') is None
+        assert state.refusals('r') == 7
+        elsewhere = _state(tmp_path, '/other').pin('elsewhere')
+        assert elsewhere is not None and elsewhere.lapsed
+        assert _state(tmp_path, '/other').pin('old1') is None
+
+    def test_the_upgrade_runs_once(self, tmp_path: Path) -> None:
+        _pre_pin_history_file(tmp_path)
+        first = _state(tmp_path)
+        upgraded = first.pin('old1')
+
+        first.announce('new')
+        reopened = _state(tmp_path)
+
+        assert reopened.pin('new') is None
+        assert reopened.pin('old1') == upgraded
+
+
 class TestFailOpen:
     def test_store_write_errors_leave_memory_authoritative(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
