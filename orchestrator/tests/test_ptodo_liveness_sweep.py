@@ -12,13 +12,25 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
+from escalation.queue import EscalationQueue
+from shared.task_metadata import parse_metadata
+from shared.task_submit import SubmittedTask
 
-from orchestrator.ptodo_liveness_sweep import PtodoFinding, fingerprint, parse_audit_findings
+from orchestrator.ptodo_liveness_sweep import (
+    FINGERPRINTS_KEY,
+    SPAWN_CONTEXT,
+    PtodoFinding,
+    fingerprint,
+    parse_audit_findings,
+    run_ptodo_liveness_pass,
+)
 
 
 def _finding_json(
@@ -216,3 +228,247 @@ class TestFingerprintMatchesReifyBaselineGen:
         parsed = parse_audit_findings(audit.stderr)
         assert parsed, f'reify-audit exited {audit.returncode} with no DB-dependent findings:\n{audit.stderr}'
         assert {f.fingerprint for f in parsed} == set(baseline.stdout.splitlines())
+
+
+class FakeTaskStore:
+    """An in-memory HealingTaskStore: the SchedulerChronicFlakeTaskClient surface the sweep is handed."""
+
+    def __init__(self) -> None:
+        self.tasks: dict[str, dict] = {}
+        self.calls: list[tuple] = []
+        self.submitted: list[dict] = []
+        self.lookup_error: Exception | None = None
+        self._next_id = 9000
+
+    def seed(self, status: str, fingerprints: list[str]) -> str:
+        task_id = str(self._next_id)
+        self._next_id += 1
+        self.tasks[task_id] = {'status': status, 'metadata': {FINGERPRINTS_KEY: list(fingerprints)}}
+        return task_id
+
+    def set_status(self, task_id: str, status: str) -> None:
+        self.tasks[task_id]['status'] = status
+
+    async def submit_task(self, arguments: dict) -> SubmittedTask:
+        self.submitted.append(arguments)
+        self.calls.append(('submit_task', arguments.get('planning_mode')))
+        status = 'deferred' if arguments.get('planning_mode') else 'pending'
+        task_id = self.seed(status, [])
+        self.tasks[task_id]['metadata'] = dict(arguments.get('metadata', {}))
+        return SubmittedTask(task_id=task_id, status=status)
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses, *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        if self.lookup_error is not None:
+            return [], self.lookup_error
+        rows = []
+        for task_id, task in self.tasks.items():
+            held = task['metadata'].get(key)
+            if held is None or task['status'] not in statuses:
+                continue
+            if value is not None and value != held and not (isinstance(held, list) and value in held):
+                continue
+            row = {'task_id': int(task_id), 'status': task['status']}
+            if include_value:
+                row['matched_value'] = held
+            rows.append(row)
+        return rows, None
+
+    async def commit_planning(self, task_ids: list[str]) -> None:
+        self.calls.append(('commit_planning', [str(i) for i in task_ids]))
+        for task_id in task_ids:
+            if self.tasks[str(task_id)]['status'] == 'deferred':
+                self.tasks[str(task_id)]['status'] = 'pending'
+
+
+@dataclass
+class SweepRig:
+    """A project root whose target/release/reify-audit is a fake replaying canned stderr and exit code."""
+
+    root: Path
+    canned: Path
+    calls_file: Path
+    store: FakeTaskStore
+    queue: EscalationQueue
+
+    @property
+    def binary(self) -> Path:
+        return self.root / 'target' / 'release' / 'reify-audit'
+
+    def install_fake_audit(self) -> None:
+        self.binary.parent.mkdir(parents=True, exist_ok=True)
+        self.binary.write_text(
+            '#!/bin/sh\n'
+            f'{{ printf "%s" "$(pwd -P)"; for arg in "$@"; do printf "\\t%s" "$arg"; done; printf "\\n"; }}'
+            f' >> "{self.calls_file}"\n'
+            f'cat "{self.canned / "stderr"}" >&2\n'
+            f'exit "$(cat "{self.canned / "exit_code"}")"\n',
+            encoding='utf-8',
+        )
+        self.binary.chmod(self.binary.stat().st_mode | stat.S_IXUSR)
+
+    def set_audit(self, stderr: str, exit_code: int) -> None:
+        (self.canned / 'stderr').write_text(stderr, encoding='utf-8')
+        (self.canned / 'exit_code').write_text(f'{exit_code}\n', encoding='utf-8')
+
+    def audit_calls(self) -> list[list[str]]:
+        if not self.calls_file.exists():
+            return []
+        return [line.split('\t') for line in self.calls_file.read_text(encoding='utf-8').splitlines()]
+
+    async def run_pass(self, **kwargs):
+        return await run_ptodo_liveness_pass(
+            self.root, task_client=self.store, escalation_queue=self.queue,
+            filing_claimant_run_id='run-5796-test', **kwargs,
+        )
+
+
+@pytest.fixture
+def rig(tmp_path: Path) -> SweepRig:
+    canned = tmp_path / 'canned'
+    canned.mkdir()
+    root = tmp_path / 'checkout'
+    root.mkdir()
+    built = SweepRig(
+        root=root, canned=canned, calls_file=tmp_path / 'audit-calls.tsv', store=FakeTaskStore(),
+        queue=EscalationQueue(tmp_path / 'escalations'),
+    )
+    built.install_fake_audit()
+    built.set_audit('[]\n', 0)
+    return built
+
+
+ORPHANED_A = _finding_json('src/a.rs', 'orphaned: line 1: #4242 status=done: // TODO(#4242): heal me')
+G_ALLOW_B = _finding_json(
+    'src/b.rs', 'g-allow-orphaned: line 3: #4243 status=done: // G-allow: consumer task #4243',
+)
+DELETED_PATH_123 = _finding_json(
+    '123',
+    "task-cites-deleted-path: task #123 cites deleted path 'a/b.rs' (last touched abc)",
+    severity='Medium',
+    evidence=[{'MetadataFiles': {'entries': ['a/b.rs']}}, {'Commit': {'sha': 'abc', 'subject': 's'}}],
+)
+UNTRACKED_A = _finding_json('src/a.rs', 'untracked: line 9: // TODO: wire this')
+UNKNOWN_ID_C = _finding_json('src/c.rs', 'unknown-id: line 4: #9999: // FIXME(#9999): x', severity='Medium')
+
+
+def _fingerprint_of(entry: dict) -> str:
+    return fingerprint(entry['task_id'], entry['summary'])
+
+
+@pytest.mark.asyncio
+class TestCompletedRunFilesOneHealingTask:
+    async def test_first_run_files_one_task_for_the_db_dependent_findings(self, rig: SweepRig):
+        findings = [ORPHANED_A, G_ALLOW_B, DELETED_PATH_123, UNTRACKED_A]
+        rig.set_audit(_stderr_with(findings), 2)
+
+        report = await rig.run_pass()
+
+        [call] = rig.audit_calls()
+        assert call[0] == str(rig.root.resolve())
+        assert call[-5:] == ['--project-root', str(rig.root), '--pattern', 'PTODO', '--require-tasks-db']
+        [arguments] = rig.store.submitted
+        filed_id = next(iter(rig.store.tasks))
+        assert rig.store.calls == [('submit_task', True), ('commit_planning', [filed_id])]
+
+        metadata = arguments['metadata']
+        assert metadata[FINGERPRINTS_KEY] == sorted(
+            _fingerprint_of(entry) for entry in (ORPHANED_A, G_ALLOW_B, DELETED_PATH_123)
+        )
+        assert metadata['files'] == ['src/a.rs', 'src/b.rs']
+        assert metadata['spawn_context'] == SPAWN_CONTEXT
+        assert arguments['priority'] == 'medium'
+        assert arguments['project_root'] == str(rig.root)
+        assert len(arguments['title']) <= 100
+        _metadata, warnings = parse_metadata(metadata, direction='write')
+        assert warnings == []
+
+        description = arguments['description']
+        headings = [line for line in description.splitlines() if line.startswith('#')]
+        for located in ('src/a.rs', 'src/b.rs', '123'):
+            assert any(located in heading for heading in headings), located
+        for entry in (ORPHANED_A, G_ALLOW_B, DELETED_PATH_123):
+            assert entry['summary'] in description
+        assert UNTRACKED_A['summary'] not in description
+        for rubric_phrase in (
+            'Delete', 'history', 'LIVE', 'small-id', 'grammar', 'metadata.files', 'baseline',
+            'reify-audit-ptodo-detector.md', '§19',
+        ):
+            assert rubric_phrase in description, rubric_phrase
+
+        assert report.exit_code == 2
+        assert report.total_findings == 4
+        assert report.db_dependent_findings == 3
+        assert report.new_findings == 3
+        assert report.filed_task_id == filed_id
+
+    async def test_a_repeat_run_while_the_task_is_open_files_nothing(self, rig: SweepRig):
+        rig.set_audit(_stderr_with([ORPHANED_A, G_ALLOW_B]), 2)
+        await rig.run_pass()
+
+        report = await rig.run_pass()
+
+        assert len(rig.store.submitted) == 1
+        assert report.new_findings == 0
+        assert report.filed_task_id is None
+
+    async def test_closing_the_task_forgets_its_fingerprints(self, rig: SweepRig):
+        rig.set_audit(_stderr_with([ORPHANED_A]), 1)
+        first = await rig.run_pass()
+        assert first.filed_task_id is not None
+        rig.store.set_status(first.filed_task_id, 'done')
+
+        again = await rig.run_pass()
+
+        assert len(rig.store.submitted) == 2
+        assert again.filed_task_id not in (None, first.filed_task_id)
+
+    async def test_only_fingerprints_no_open_task_carries_are_filed(self, rig: SweepRig):
+        rig.store.seed('pending', [_fingerprint_of(ORPHANED_A)])
+        rig.set_audit(_stderr_with([ORPHANED_A, UNKNOWN_ID_C]), 1)
+
+        report = await rig.run_pass()
+
+        [arguments] = rig.store.submitted
+        assert arguments['metadata'][FINGERPRINTS_KEY] == [_fingerprint_of(UNKNOWN_ID_C)]
+        assert ORPHANED_A['summary'] not in arguments['description']
+        assert report.db_dependent_findings == 2
+        assert report.new_findings == 1
+
+    @pytest.mark.parametrize('stderr', [_stderr_with([UNTRACKED_A]), '[]\n'], ids=['structural-only', 'empty'])
+    async def test_nothing_db_dependent_files_nothing(self, rig: SweepRig, stderr: str):
+        rig.set_audit(stderr, 0)
+
+        report = await rig.run_pass()
+
+        assert rig.store.submitted == []
+        assert report.filed_task_id is None
+        assert report.db_dependent_findings == 0
+
+    async def test_an_unreadable_task_store_files_nothing(self, rig: SweepRig):
+        rig.store.lookup_error = RuntimeError('fused-memory unreachable')
+        rig.set_audit(_stderr_with([ORPHANED_A]), 1)
+
+        report = await rig.run_pass()
+
+        assert rig.store.submitted == []
+        assert report.filed_task_id is None
+
+    async def test_a_half_filed_deferred_carrier_is_released(self, rig: SweepRig):
+        carrier = rig.store.seed('deferred', [_fingerprint_of(ORPHANED_A)])
+        rig.set_audit(_stderr_with([ORPHANED_A]), 1)
+
+        await rig.run_pass()
+
+        assert rig.store.calls == [('commit_planning', [carrier])]
+        assert rig.store.submitted == []
+
+    async def test_no_high_finding_files_at_low_priority(self, rig: SweepRig):
+        rig.set_audit(_stderr_with([UNKNOWN_ID_C, DELETED_PATH_123]), 0)
+
+        await rig.run_pass()
+
+        [arguments] = rig.store.submitted
+        assert arguments['priority'] == 'low'
+        assert arguments['metadata']['files'] == ['src/c.rs']
