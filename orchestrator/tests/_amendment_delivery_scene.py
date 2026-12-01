@@ -17,13 +17,14 @@ reads as postconditions only.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _briefing_helpers import memory_transport
@@ -68,6 +69,30 @@ _SEED = RepoSeed(
 
 Action = Callable[['AmendmentScene'], object]
 """What a stand-in agent does during its turn, against the live scene."""
+
+
+class _Request(Protocol):
+    task_id: str
+
+
+class Enqueued(Exception):
+    """Raised by :class:`RaisingMergeQueue` when a submission reaches the merge queue."""
+
+    def __init__(self, request: _Request) -> None:
+        super().__init__('the submission reached the merge queue')
+        self.request = request
+
+
+class RaisingMergeQueue(asyncio.Queue[_Request]):
+    """A merge queue that observes the first put by raising :class:`Enqueued` with the request."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.put_calls = 0
+
+    async def put(self, item: _Request) -> None:
+        self.put_calls += 1
+        raise Enqueued(item)
 
 
 def _ok(envelope: Mapping[str, Any]) -> None:
@@ -149,6 +174,17 @@ class Execution:
     prompts: list[str]
 
 
+@dataclass(frozen=True)
+class Submission:
+    """A merge submission: refused with a block, or observed reaching the queue."""
+
+    outcome: WorkflowOutcome | None
+    enqueued: _Request | None
+    put_calls: int
+    block_reason: str | None
+    block_category: str | None
+
+
 class AmendmentScene:
     def __init__(self, tmp_path: Path) -> None:
         self.repo = seed_repo(tmp_path / 'repo', _SEED)
@@ -184,13 +220,15 @@ class AmendmentScene:
     def head(self) -> str:
         return git(self.worktree, 'rev-parse', 'HEAD')
 
-    def commit(self, files: Mapping[str, str], message: str) -> str:
-        """A real commit on the task branch writing *files*; returns its sha."""
+    def commit(
+        self, files: Mapping[str, str], message: str, *, also: Sequence[str] = (),
+    ) -> str:
+        """A real commit on the task branch writing *files*, plus paths *also* already staged."""
         for rel, text in files.items():
             path = self.worktree / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
-        git(self.worktree, 'add', '--', *files)
+        git(self.worktree, 'add', '--', *files, *also)
         git(self.worktree, 'commit', '-q', '-m', message)
         return self.head()
 
@@ -204,6 +242,43 @@ class AmendmentScene:
     def recreate_branch_from_main(self) -> None:
         """The requeue shape: the task branch reset to main, nothing ahead of it."""
         git(self.worktree, 'reset', '-q', '--hard', 'main')
+
+    def branch_commits(self) -> list[str]:
+        """The task branch's commits that main does not carry, newest first."""
+        return git(self.worktree, 'rev-list', 'main..HEAD').split()
+
+    def blob(self, rev: str, path: str) -> str:
+        return git(self.worktree, 'rev-parse', f'{rev}:{path}')
+
+    def drop(self, sha: str) -> None:
+        """Rebuild the task branch without *sha*, replaying the commits after it."""
+        git(self.worktree, 'rebase', '-q', '--onto', f'{sha}^', sha)
+
+    def cherry_pick(self, sha: str) -> str:
+        git(self.worktree, 'cherry-pick', sha)
+        return self.head()
+
+    def restore(
+        self, path: str, *, to_parent_of: str,
+        rewrite: Mapping[str, str] | None = None, message: str = 'hand revert',
+    ) -> str:
+        """A commit putting *path* back to its blob before *to_parent_of*, plus any *rewrite*."""
+        git(self.worktree, 'checkout', f'{to_parent_of}^', '--', path)
+        return self.commit({**(rewrite or {})}, message, also=[path])
+
+    def edit(self, path: str, text: str) -> str:
+        return self.commit({path: text}, f'a kept step edits {path}')
+
+    def amend_commit(self, files: Mapping[str, str]) -> str:
+        return self.commit(files, f'amend: {", ".join(files)}')
+
+    def main_cherry_pick(self, sha: str) -> str:
+        """Main takes a patch-equivalent of *sha*."""
+        git(self.repo, 'cherry-pick', sha)
+        return self.main_sha()
+
+    def rebase_onto_main(self) -> None:
+        git(self.worktree, 'rebase', '-q', 'main')
 
     def plan(self) -> dict:
         return self.artifacts.read_plan()
@@ -294,6 +369,32 @@ class AmendmentScene:
         with self._agent(prompts, [[*implementer, lambda _scene: amend()]]):
             outcome = await workflow._execute_iterations()
         return Execution(outcome=outcome, session_id=workflow.session_id, prompts=prompts)
+
+    async def submit(self) -> Submission:
+        """A fresh workflow's merge submission of the plan on disk, from MERGE.
+
+        The settings are γ's own workflow test's: a raising merge queue, no
+        in-flight registry, no module configs, and ``rebind_branch_to_head``
+        stubbed. ``_mark_blocked`` runs for real; with no escalation queue it
+        files nothing, and its terminal report carries the block.
+        """
+        workflow = self._workflow(**self._text)
+        workflow.plan = self.artifacts.read_plan()
+        queue = RaisingMergeQueue()
+        workflow.merge_queue = queue
+        workflow.merge_inflight_registry = None
+        workflow._module_configs = []
+        rebind = AsyncMock(return_value=True)
+        try:
+            with patch.object(self.git_ops, 'rebind_branch_to_head', rebind):
+                outcome = await workflow._submit_to_merge_queue(TASK_ID, merge_phase=True)
+        except Enqueued as enqueued:
+            return Submission(None, enqueued.request, queue.put_calls, None, None)
+        report = workflow._terminal_report
+        return Submission(
+            outcome, None, queue.put_calls,
+            report.reason if report else None, report.block_category if report else None,
+        )
 
     @contextmanager
     def _agent(

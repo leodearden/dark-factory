@@ -9,12 +9,11 @@ whose ``put`` raises.
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
-from typing import Protocol
 from unittest.mock import AsyncMock
 
 import pytest
+from _amendment_delivery_scene import Enqueued, RaisingMergeQueue
 from _git_fixtures import RepoSeed, seed_repo
 from _merged_in_branch import git
 from _workflow_helpers import _make, _make_git_ops
@@ -27,26 +26,6 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 pytestmark = pytest.mark.asyncio
 
 _SEED = RepoSeed(files=(('.gitignore', '.task/\n'), ('p.txt', 'p0\n')), message='base')
-
-
-class _Request(Protocol):
-    task_id: str
-
-
-class _Enqueued(Exception):
-    def __init__(self, request: _Request) -> None:
-        super().__init__('the submission reached the merge queue')
-        self.request = request
-
-
-class _RaisingQueue(asyncio.Queue[_Request]):
-    def __init__(self) -> None:
-        super().__init__()
-        self.put_calls = 0
-
-    async def put(self, item: _Request) -> None:
-        self.put_calls += 1
-        raise _Enqueued(item)
 
 
 class _Scene:
@@ -93,12 +72,12 @@ def _reasons(mark_blocked: AsyncMock) -> list[str]:
 
 def _workflow(
     scene: _Scene, monkeypatch: pytest.MonkeyPatch, disposition: str = 'orphan',
-) -> tuple[TaskWorkflow, AsyncMock, _RaisingQueue]:
+) -> tuple[TaskWorkflow, AsyncMock, RaisingMergeQueue]:
     wf = _make(worktree=scene.worktree, project_root=scene.repo).wf
     wf.git_ops = _make_git_ops(scene.repo)
     monkeypatch.setattr(wf.git_ops, 'rebind_branch_to_head', AsyncMock(return_value=True))
     wf.plan = {DESCOPED_STEPS_KEY: [_entry(scene.x, disposition)]}
-    queue = _RaisingQueue()
+    queue = RaisingMergeQueue()
     wf.merge_queue = queue
     wf.merge_inflight_registry = None
     wf._module_configs = []
@@ -155,7 +134,7 @@ async def test_an_honoured_orphan_proceeds_to_the_queue(
     scene.drop_x()
     wf, mark_blocked, _queue = _workflow(scene, monkeypatch)
 
-    with pytest.raises(_Enqueued) as enqueued:
+    with pytest.raises(Enqueued) as enqueued:
         await wf._submit_to_merge_queue('50', merge_phase=True)
 
     assert enqueued.value.request.task_id == '50'
@@ -168,7 +147,7 @@ async def test_a_ride_along_record_proceeds_to_the_queue(
     scene = _Scene(tmp_path)
     wf, mark_blocked, _queue = _workflow(scene, monkeypatch, disposition='ride-along')
 
-    with pytest.raises(_Enqueued):
+    with pytest.raises(Enqueued):
         await wf._submit_to_merge_queue('50', merge_phase=True)
 
     mark_blocked.assert_not_awaited()
