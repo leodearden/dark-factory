@@ -73,6 +73,7 @@ def _fake_collect_metrics(collect_side_effect: BaseException | None) -> AsyncMoc
 
     async def fake_collect(
         _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend=None, endpoint_kind=None,
+        outcome: str | None = None,
     ):
         if collect_side_effect is not None:
             raise collect_side_effect
@@ -1051,6 +1052,18 @@ class TestWorkflowCellContract:
 
         assert result.outcome == outcome
         assert captured['save'].call_args.args[0].outcome == outcome
+
+    @pytest.mark.parametrize(
+        'run_side_effect', [TimeoutError(), RuntimeError('boom'), None],
+        ids=['timed_out', 'raised', 'healthy'],
+    )
+    async def test_collection_is_handed_the_cell_outcome(
+        self, drive, run_side_effect: BaseException | None,
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        result, captured = await drive(tmp_path, monkeypatch, run_side_effect=run_side_effect)
+
+        assert captured['collect'].await_args.kwargs['outcome'] == result.outcome
 
     async def test_the_saved_cell_is_the_result_at_the_created_worktree(
         self, drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

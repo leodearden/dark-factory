@@ -11,18 +11,22 @@ import pytest
 from _campaign_gate_helpers import eval_base_config
 from _eval_diff_repo import repo_with_commit
 from _eval_workflow_cell import executor_task, stub_workflow_cell
+from _zcode_fixture import refused_stderr
+from shared.cli_invoke import AgentResult, SubprocessResult
 from shared.vllm_bridge_route import BridgeSettings
 
+from orchestrator.agents.zcode_backend import parse_zcode_output
 from orchestrator.config import ModelsConfig, PriceEntry
 from orchestrator.evals import runner
 from orchestrator.evals.cell_sandbox import CellSandbox
 from orchestrator.evals.configs import EvalConfig
-from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest
+from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest, compute_composite
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import collect_metrics
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.routing import DispatchedRoute, RoutingDecision
 from orchestrator.verify import VerifyResult
+from orchestrator.workflow import FailedInvocation
 
 _RUNNER_LOGGER = 'orchestrator.evals.runner'
 
@@ -40,6 +44,7 @@ def _workflow() -> MagicMock:
     wf.metrics.judge_cost_usd = 0.0
     wf.metrics.dispatched_routes = []
     wf.metrics.bridge_settings = None
+    wf.metrics.failed_invocations = ()
     wf.config.models = ModelsConfig()
     wf.config.env_overrides = {}
     wf.config.max_execute_iterations = 20
@@ -58,6 +63,7 @@ async def _collect(
     sandbox_backend: CellSandbox = 'landlock',
     endpoint_kind: EndpointKind = EndpointKind.NATIVE_ANTHROPIC,
     task_id: str = 't',
+    outcome: str = 'done',
 ) -> EvalMetrics:
     verification = VerifyResult(
         passed=True, test_output='', lint_output='', type_output='', summary='',
@@ -66,7 +72,7 @@ async def _collect(
         return await collect_metrics(
             workflow or _workflow(), worktree, {'id': task_id, 'pre_task_commit': base_commit},
             role=role, replay_frame=replay_frame, sandbox_backend=sandbox_backend,
-            endpoint_kind=endpoint_kind,
+            endpoint_kind=endpoint_kind, outcome=outcome,
         )
 
 
@@ -429,7 +435,8 @@ class TestBridgeConfoundIsRecorded:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         persisted = await _failed_collection_cell(
-            tmp_path, monkeypatch, BridgeSettings(stream_forced_off=True, output_cap=8192),
+            tmp_path, monkeypatch,
+            bridge_settings=BridgeSettings(stream_forced_off=True, output_cap=8192),
         )
 
         m = EvalMetrics.from_dict(persisted.metrics)
@@ -440,7 +447,7 @@ class TestBridgeConfoundIsRecorded:
     async def test_an_unreadable_bridge_record_on_a_failed_collection_is_not_recorded(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
-        persisted = await _failed_collection_cell(tmp_path, monkeypatch, object())
+        persisted = await _failed_collection_cell(tmp_path, monkeypatch, bridge_settings=object())
 
         m = EvalMetrics.from_dict(persisted.metrics)
         assert m.bridged is None
@@ -448,14 +455,17 @@ class TestBridgeConfoundIsRecorded:
         assert m.output_cap is None
 
 
-async def _raising_collect(_wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind):
+async def _raising_collect(
+    _wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind, outcome,
+):
     raise RuntimeError('metric collection exploded')
 
 
 async def _failed_collection_cell(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge_settings: object,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    *, bridge_settings: object = None, failed_invocations: object = (),
 ) -> EvalResult:
-    """The persisted cell of a run whose workflow holds *bridge_settings* and whose metric collection raised."""
+    """The persisted cell of a run whose workflow holds these records and whose metric collection raised."""
     workflow = MagicMock()
 
     async def run():
@@ -464,6 +474,7 @@ async def _failed_collection_cell(
     workflow.run = run
     workflow.metrics.dispatched_routes = []
     workflow.metrics.bridge_settings = bridge_settings
+    workflow.metrics.failed_invocations = failed_invocations
     stub_workflow_cell(monkeypatch, executor_task(tmp_path), workflow, collect=_raising_collect)
     store = ResultStore(tmp_path / 'results')
 
@@ -474,3 +485,133 @@ async def _failed_collection_cell(
 
     [persisted] = store.load_all()
     return persisted
+
+
+_REFUSED_DEBUGGER = FailedInvocation(
+    'debugger', 'claude',
+    AgentResult(success=False, output='API Error: Request rejected (429)', api_error_status=429),
+)
+_WORKFLOW_429 = {'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'}
+
+
+def _refused_zcode_debugger() -> FailedInvocation:
+    run = SubprocessResult(
+        stdout='', stderr=refused_stderr(429), returncode=1, duration_ms=1234, timed_out=False,
+    )
+    return FailedInvocation(
+        'debugger', 'zcode', parse_zcode_output(run, cost_of=lambda uncached, output, cached: 0.0),
+    )
+
+
+def _failing_workflow(*failures: FailedInvocation) -> MagicMock:
+    wf = _workflow()
+    wf.metrics.failed_invocations = failures
+    return wf
+
+
+def _changed_repo(tmp_path: Path) -> tuple[Path, str]:
+    return repo_with_commit(tmp_path / 'repo', {'lib.py': 'def f():\n    return 1\n'})
+
+
+@pytest.mark.asyncio
+class TestRefusalsTaintTheCell:
+    """A workflow role the provider refused taints the whole cell (task 9919)."""
+
+    async def test_a_refused_claude_debugger_taints_the_persisted_cell(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_REFUSED_DEBUGGER))
+
+        record = m.to_dict()
+        assert record['cap_tainted'] is True
+        assert record['invocation_errors'] == [_WORKFLOW_429]
+
+    async def test_a_refused_zcode_debugger_taints_the_persisted_cell(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_refused_zcode_debugger()))
+
+        record = m.to_dict()
+        assert record['cap_tainted'] is True
+        assert [(r['stage'], r['cause']) for r in record['invocation_errors']] == [
+            ('workflow', 'api_error'),
+        ]
+
+    async def test_an_ordinary_failure_leaves_the_cell_untainted(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        content_failure = FailedInvocation(
+            'debugger', 'claude', AgentResult(success=False, output='tests still failing'),
+        )
+
+        m = await _collect(repo, base, workflow=_failing_workflow(content_failure))
+
+        assert m.cap_tainted is False
+        assert m.invocation_errors is None
+
+    async def test_a_tainted_collection_warns_once_naming_the_cell(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        repo, base = _changed_repo(tmp_path)
+        caplog.set_level(logging.WARNING, logger=_RUNNER_LOGGER)
+
+        await _collect(repo, base, workflow=_failing_workflow(_REFUSED_DEBUGGER), task_id='t-429')
+
+        [warning] = [w for w in _runner_warnings(caplog) if 'cap_tainted' in w]
+        assert 't-429' in warning
+
+
+@pytest.mark.asyncio
+class TestCompositeFollowsTheOutcome:
+    """Only a cell whose workflow reached DONE persists a composite (task 9919)."""
+
+    @pytest.mark.parametrize('outcome', ['blocked', 'cancelled', 'timeout'])
+    async def test_an_unfinished_cell_scores_zero_though_its_tree_verifies(
+        self, tmp_path: Path, outcome: str,
+    ):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, outcome=outcome)
+
+        assert m.tests_pass is True
+        assert m.composite_score == 0.0
+
+    async def test_a_done_cell_scores_its_composite(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, outcome='done')
+
+        assert m.composite_score == compute_composite(m)
+        assert m.composite_score > 0
+
+    async def test_a_blocked_cell_never_outscores_a_done_one(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        blocked = await _collect(repo, base, outcome='blocked')
+        done = await _collect(repo, base, outcome='done')
+
+        assert blocked.composite_score <= done.composite_score
+
+
+@pytest.mark.asyncio
+class TestFailedCollectionKeepsItsTaint:
+    """A refused cell whose metric collection also raised still persists its taint."""
+
+    async def test_a_refused_cell_whose_collection_raised_is_still_tainted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, failed_invocations=(_REFUSED_DEBUGGER,),
+        )
+
+        assert persisted.metrics['cap_tainted'] is True
+        assert persisted.metrics['invocation_errors'] == [_WORKFLOW_429]
+
+    async def test_an_unreadable_failure_record_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, failed_invocations=object(),
+        )
+
+        assert 'cap_tainted' not in persisted.metrics
+        assert 'invocation_errors' not in persisted.metrics
