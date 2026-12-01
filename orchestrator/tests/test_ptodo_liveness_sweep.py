@@ -24,6 +24,7 @@ from escalation.queue import EscalationQueue
 from shared.proc_group import pid_running
 from shared.task_metadata import parse_metadata
 from shared.task_submit import SubmittedTask
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.ptodo_liveness_sweep import (
     ESCALATION_ROLE,
@@ -160,6 +161,8 @@ class TestParseAuditFindings:
 _REIFY_ROOT = Path(os.environ.get('REIFY_ROOT', '/home/leo/src/reify'))
 _REIFY_AUDIT = _REIFY_ROOT / 'target' / 'release' / 'reify-audit'
 _BASELINE_GEN = _REIFY_ROOT / 'target' / 'release' / 'ptodo-baseline-gen'
+#: Own-time budget for one reify binary run over the seeded repo; measured at well under a second.
+_REIFY_BINARY_OWN_TIME_BUDGET_SECS = 60.0
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -217,17 +220,18 @@ class TestFingerprintMatchesReifyBaselineGen:
         env = git_env_with_ceiling(repo)
         env.pop('REIFY_PTODO_TASKS_DB', None)
 
-        audit = subprocess.run(
+        audit = run_on_own_time(
             [
                 str(_REIFY_AUDIT), '--project-root', str(repo), '--pattern', 'PTODO', '--require-tasks-db',
                 '--tasks-file', str(tasks_file),
             ],
-            cwd=repo, env=env, capture_output=True, text=True, timeout=60,
+            budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS, cwd=repo, env=env,
         )
-        baseline = subprocess.run(
+        baseline = run_on_own_time(
             [str(_BASELINE_GEN), '--project-root', str(repo)],
-            cwd=repo, env=env, capture_output=True, text=True, timeout=60, check=True,
+            budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS, cwd=repo, env=env,
         )
+        baseline.check_returncode()
 
         parsed = parse_audit_findings(audit.stderr)
         assert parsed, f'reify-audit exited {audit.returncode} with no DB-dependent findings:\n{audit.stderr}'

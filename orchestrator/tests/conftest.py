@@ -1364,7 +1364,6 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # asyncio.sleep() argument instead of a MagicMock crash.
     config.warm_lane_gc_enabled = False
     config.warm_lane_gc_interval_secs = 600.0
-    # The PTODO liveness sweep (task 5796): off, as in production, with a real interval.
     config.ptodo_liveness_sweep_enabled = False
     config.ptodo_liveness_sweep_interval_secs = 21600.0
     # Gates both the deterministic recon sweep and the scheduled-deploy
