@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _task_facts_store import TaskFactsStore, open_task_facts_store
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.task_backend_types import TaskFactsRow
 from fused_memory.middleware.recall_annotation import MAX_RESULTS_SCANNED
@@ -18,6 +19,8 @@ from fused_memory.middleware.task_facts import TaskFactsReader
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.task_facts_reply import task_facts_field
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 PROJECT = 'dark_factory'
 
