@@ -68,11 +68,6 @@ held, and once its heartbeat is past the TTL the reaper reclaims it. Its heartbe
 mtime) is the **only** liveness signal a hosted holder has
 (`orchestrator/src/orchestrator/session_registry.py::resolve_session_identity`).
 
-**One-time rollout note (task 6916).** A lease a hosted `/unblock` session claimed *before* this
-change carries the bare `<--name>-$CLAUDE_PID` slug, so its re-derived release gets
-`result=refused` — nothing is damaged. Pass the original `--slug` on release (`lease-show` prints it
-as `holder_slug`), or let the lease become reclaimable once its heartbeat is past the 2h TTL.
-
 If `$CLAUDE_PID` is unresolvable **and** `--slug` is omitted, the lease verbs **exit 2** naming both,
 rather than silently drifting to a slug your own later release would fail to match; the CLI will not
 invent one, because a synthesized token would be identical for every degraded session and let each
@@ -137,17 +132,6 @@ nothing to release (idempotent, not an error); `refused` = you are not the holde
 touched — inspect with `lease-show` rather than reflexively re-running with `--force` (`--force` is
 operator recovery and is logged loudly naming both parties); `faulted` = a substrate error, logged
 and swallowed so it cannot break your exit path.
-
-**One-time rollout note (task 4248): the unblock slug SHAPE changed.** Unlike the two watcher
-leases — whose old prescription was already `<--name>-$CLAUDE_PID`, so their derived slug is
-byte-identical and an in-flight watcher keeps its lease — `/unblock` previously built
-`unblock-<project>-<TASK_ID>-<pid>` while its lease **name** is `unblock-<project>#<TASK_ID>`. The
-derived slug is therefore `unblock-<project>#<TASK_ID>-<pid>`, a **different token**. A session that
-CLAIMED under the old prescription and releases slug-less gets `result=refused` — nothing is
-damaged, but its lease lingers and falsely reports a holder to the next `/unblock` on this task
-until the 2h TTL ages it out. Such a session must pass its **original** `--slug` on release
-(`lease-show` prints it as `holder_slug`), or accept the TTL wait. Sessions that claimed after 4248
-are unaffected: both ends derive the same token.
 
 ---
 
