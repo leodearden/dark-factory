@@ -1339,9 +1339,16 @@ def compute_unstacked_overlap(
     against main and the in-flight frontier, not by git ancestry, so the
     instrument runs without git.
 
-    Returns ``{'overlap_hours', 'unstacked_hours', 'unknown_hours',
-    'unstacked_share', 'unstacked_hours_by_anchor_reason'}``; the share is
-    None when nothing overlapped.
+    ``unstacked_share`` is a share of the CLASSIFIED overlap only, the
+    overlap less its unknown hours. An unknown hour is neither stacked nor
+    unstacked, and a cascade cancels the later, downstream verifies, so
+    counting unknown hours would bias the share low. ``unknown_share`` says
+    how much of the overlap that leaves out.
+
+    Returns ``{'overlap_hours', 'classified_hours', 'unstacked_hours',
+    'unknown_hours', 'unknown_share', 'unstacked_share',
+    'unstacked_hours_by_anchor_reason'}``; a share is None when its
+    denominator is zero.
     """
     spans = [
         span for span in (
@@ -1360,11 +1367,14 @@ def compute_unstacked_overlap(
         elif later.base_relation in _UNSTACKED_RELATIONS:
             unstacked += hours
             by_reason[str(later.anchor_reason or UNKNOWN)] += hours
+    classified = overlap - unknown
     return {
         'overlap_hours': overlap,
+        'classified_hours': classified,
         'unstacked_hours': unstacked,
         'unknown_hours': unknown,
-        'unstacked_share': unstacked / overlap if overlap else None,
+        'unknown_share': unknown / overlap if overlap else None,
+        'unstacked_share': unstacked / classified if classified else None,
         'unstacked_hours_by_anchor_reason': dict(by_reason),
     }
 
@@ -1985,9 +1995,12 @@ def _format_policy_signals(
 def _format_unstacked_overlap(overlap: dict[str, Any]) -> list[str]:
     lines = [
         f"    verifies at once on different hosts: {_num(overlap['overlap_hours'], 2)} "
-        f"overlap-hour(s), {_num(overlap['unstacked_hours'], 2)} unstacked "
-        f"({_rate(overlap['unstacked_share'])}), {_num(overlap['unknown_hours'], 2)} unknown;"
-        f" unstacked by anchor_reason:"
+        f"overlap-hour(s), {_num(overlap['unknown_hours'], 2)} unknown "
+        f"({_pct(overlap['unknown_share'])} of overlap), "
+        f"{_num(overlap['unstacked_hours'], 2)} unstacked of "
+        f"{_num(overlap['classified_hours'], 2)} classified",
+        f"    unstacked share of classified overlap: {_pct(overlap['unstacked_share'])}"
+        " (the share task 11002's signal reads); unstacked by anchor_reason:",
     ]
     by_reason = overlap['unstacked_hours_by_anchor_reason']
     for reason, hours in sorted(by_reason.items(), key=lambda kv: (-kv[1], kv[0])):

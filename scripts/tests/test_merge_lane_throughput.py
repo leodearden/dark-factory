@@ -2886,7 +2886,8 @@ def test_format_report_renders_the_policy_section_under_its_window(policy_root):
     for rendered in (
         'prefer_remote_free 2', 'stacked 1', 'cascade 2', 'head_failed 2',
         'p50 20.0', 'p90 28.0', 'merge_verify anchor_reason (n=4):', 'live_tip 1',
-        'overlap-hour(s)',
+        'overlap-hour(s)', '% of overlap)',
+        "unstacked share of classified overlap: ", "(the share task 11002's signal reads)",
     ):
         assert rendered in report, rendered
 
@@ -3002,6 +3003,23 @@ def test_a_cancelled_or_unrelated_later_verify_counts_as_unknown():
     assert overlap['overlap_hours'] == pytest.approx(1.0)
     assert overlap['unknown_hours'] == pytest.approx(1.0)
     assert overlap['unstacked_hours'] == pytest.approx(0.0)
+    assert overlap['classified_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] is None
+
+
+def test_the_unstacked_share_leaves_unknown_overlap_out_of_its_denominator():
+    """(A, B) overlap 30 min with B on main; (A, C) and (B, C) 15 min each
+    with C cancelled. A cancelled verify records no base, so its 30 minutes
+    are unknown, not stacked: B's 30 minutes are all of the classified 30."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 30, base_relation='main', anchor_reason='no_permit'),
+    ], [_oc('C', 'laptop2', 45, 15)])
+    assert overlap['overlap_hours'] == pytest.approx(1.0)
+    assert overlap['unknown_hours'] == pytest.approx(0.5)
+    assert overlap['unknown_share'] == pytest.approx(0.5)
+    assert overlap['classified_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_share'] == pytest.approx(1.0)
 
 
 def test_policy_carries_the_unstacked_overlap_of_its_rows():
