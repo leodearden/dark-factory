@@ -11,12 +11,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _fm_helpers import mock_memory_backends
+from _fm_polling import poll_until
 from _queued_write_fixtures import enqueued, envelope, episode_write, queued
 
 from fused_memory.backends.llm_token_usage import (
     AttributingTokenUsageTracker,
     measure_llm_tokens,
 )
+from fused_memory.middleware import dead_letter_escalator
+from fused_memory.models.enums import MemoryCategory
+from fused_memory.models.memory import ClassificationResult
 from fused_memory.services.queued_writes import QueuedMem0Fact
 from fused_memory.services.write_journal import WriteJournal
 
@@ -150,6 +155,7 @@ async def test_dual_write_callback_enqueues_with_causation(service, write_journa
     cid = str(uuid.uuid4())
     result = MockAddEpisodeResult(entity_edges=[
         MockEdge(fact='Always use type hints in Python'),
+        MockEdge(fact='Prefer immutable data'),
     ])
 
     value = episode_write(
@@ -158,12 +164,16 @@ async def test_dual_write_callback_enqueues_with_causation(service, write_journa
     await service._dual_write_callback(value, result)
 
     service.durable_queue.enqueue_batch.assert_called_once()
-    batch = enqueued(service.durable_queue.enqueue_batch)
-    assert len(batch) == 1
-    fact, _callback = batch[0]
-    assert isinstance(fact, QueuedMem0Fact)
-    assert fact.envelope.causation_id == cid
-    assert fact.fact_text == 'Always use type hints in Python'
+    facts = [fact for fact, _callback in enqueued(service.durable_queue.enqueue_batch)]
+    assert len(facts) == 2
+    assert all(isinstance(fact, QueuedMem0Fact) for fact in facts)
+    assert all(fact.envelope.causation_id == cid for fact in facts)
+    assert [fact.fact_text for fact in facts] == [
+        'Always use type hints in Python', 'Prefer immutable data',
+    ]
+    write_op_ids = [fact.envelope.write_op_id for fact in facts]
+    assert all(write_op_ids)
+    assert len(set(write_op_ids)) == len(write_op_ids)
 
 
 @pytest.mark.asyncio
@@ -1134,3 +1144,124 @@ async def test_a_search_without_causation_journals_nothing(service, write_journa
 
     assert results.degraded is True
     assert await write_journal.get_stored_ops_since('2000-01-01T00:00:00') == []
+
+
+# ── row 8: the queue executors over a real DurableWriteQueue ──────────
+
+
+@pytest.fixture
+def dead_letter_alarms(monkeypatch) -> list[dict]:
+    alarms: list[dict] = []
+    monkeypatch.setattr(
+        dead_letter_escalator, 'emit_dead_letter_escalation',
+        lambda *args, **kwargs: alarms.append(kwargs),
+    )
+    return alarms
+
+
+@pytest_asyncio.fixture
+async def started_service(
+    build_memory_service, mock_config, write_journal, dead_letter_alarms, tmp_path,
+):
+    """A started MemoryService draining a real DurableWriteQueue into a real WriteJournal."""
+    svc = mock_memory_backends(build_memory_service(
+        mock_config, write_journal=write_journal, known_projects={'test': str(tmp_path)},
+    ))
+    svc.classifier.classify = AsyncMock(return_value=ClassificationResult(
+        primary=MemoryCategory.preferences_and_norms, confidence=0.95,
+    ))
+    try:
+        await svc.initialize()
+        await svc.start()
+        yield svc
+    finally:
+        await svc.close()
+
+
+def _extracted_fact(cid: str) -> QueuedMem0Fact:
+    return QueuedMem0Fact.extracted(
+        envelope(group_id='mem0_test', causation_id=cid),
+        fact_text='Always use type hints in Python',
+        temporal_context=None,
+        unverified_claim=False,
+    )
+
+
+async def _terminal_row(write_journal, write_op_id: str, status: str) -> dict | None:
+    row = await write_journal.get_write_op(write_op_id)
+    return row if row is not None and row['terminal_status'] == status else None
+
+
+@pytest.mark.asyncio
+async def test_a_retried_fact_journals_one_row_under_its_carried_id(
+    started_service, write_journal,
+):
+    cid = str(uuid.uuid4())
+    started_service.mem0.add = AsyncMock(side_effect=[
+        RuntimeError('qdrant down'),
+        RuntimeError('qdrant down'),
+        {'results': [{'id': 'm1'}]},
+    ])
+    fact = _extracted_fact(cid)
+    write_op_id = fact.envelope.write_op_id
+    assert write_op_id
+
+    await started_service.durable_queue.enqueue(fact)
+
+    await poll_until(
+        lambda: _terminal_row(write_journal, write_op_id, 'completed'),
+        message='the retried fact never completed',
+    )
+    rows = await _write_op_rows(write_journal, cid)
+    assert [row['id'] for row in rows] == [write_op_id]
+    assert rows[0]['operation'] == 'add_memory'
+    assert rows[0]['provenance'] == 'derived'
+    assert rows[0]['success'] == 1
+    backend_rows = await write_journal.get_backend_ops_for_write_op(write_op_id)
+    assert [row['success'] for row in backend_rows] == [0, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_fact_dead_before_its_executor_logged_leaves_an_operation_null_stub(
+    started_service, write_journal, dead_letter_alarms,
+):
+    started_service.classifier.classify = AsyncMock(
+        side_effect=RuntimeError('classifier down'),
+    )
+    fact = _extracted_fact(str(uuid.uuid4()))
+    write_op_id = fact.envelope.write_op_id
+    assert write_op_id
+
+    await started_service.durable_queue.enqueue(fact)
+
+    row = await poll_until(
+        lambda: _terminal_row(write_journal, write_op_id, 'dead'),
+        message='the dead fact never reached write_ops',
+    )
+    assert row['operation'] is None
+    assert row['source'] == 'durable_queue'
+    await poll_until(lambda: dead_letter_alarms or None, message='no dead-letter alarm')
+    assert [alarm['write_op_id'] for alarm in dead_letter_alarms] == [write_op_id]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_mem0_add_row_lives_under_its_carried_id(
+    started_service, write_journal,
+):
+    started_service.mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
+
+    await started_service.durable_queue.enqueue(queued('mem0_add', {
+        'content': 'a fact that never lands',
+        'project_id': 'test',
+        '_write_op_id': 'W-mem0',
+        'metadata': {'category': 'preferences_and_norms'},
+    }))
+
+    row = await poll_until(
+        lambda: _terminal_row(write_journal, 'W-mem0', 'dead'),
+        message='the failed mem0_add never dead-lettered',
+    )
+    assert row['operation'] == 'add_memory'
+    assert row['success'] == 0
+    journaled = await write_journal.get_stored_ops_since('2000-01-01T00:00:00')
+    assert [op['id'] for op in journaled] == ['W-mem0']
