@@ -35,7 +35,6 @@ def _make_svc(mock_config, build_memory_service):
     svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
-    svc._write_journal = None  # guard against __init__ refactoring deferring this attr
     return svc
 
 # ---------------------------------------------------------------------------

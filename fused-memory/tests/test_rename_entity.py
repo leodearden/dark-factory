@@ -228,9 +228,7 @@ class TestMemoryServiceRenameEntity:
     @pytest.mark.asyncio
     async def test_journal_logs_operation_and_project_id(self, service):
         """(e) log_write_op is awaited with operation='rename_entity' and project_id set."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.rename_entity(
             entity_uuid='node-1',
             new_name='Task 132',
@@ -246,9 +244,7 @@ class TestMemoryServiceRenameEntity:
     async def test_journal_logs_entity_name_param_when_resolved(self, service):
         """(e) params include entity_name when the name-resolution path is used."""
         service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.rename_entity(
             entity_name='task 132',
             new_name='Task 132',
@@ -260,9 +256,8 @@ class TestMemoryServiceRenameEntity:
     @pytest.mark.asyncio
     async def test_journal_failure_does_not_mask_successful_result(self, service):
         """(f) A journal.log_write_op failure must not mask an otherwise-successful result."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock(side_effect=RuntimeError('journal db is full'))
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
+        mock_journal.log_write_op.side_effect = RuntimeError('journal db is full')
         expected = {'uuid': 'node-1', 'old_name': 'task 132', 'new_name': 'Task 132'}
         service.graphiti.rename_entity_node = AsyncMock(return_value=expected)
 
@@ -275,9 +270,7 @@ class TestMemoryServiceRenameEntity:
     async def test_backend_failure_still_journals_success_false(self, service):
         """(f) A backend exception still journals success=False with the error text, and
         the exception still propagates to the caller."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         service.graphiti.rename_entity_node = AsyncMock(side_effect=ValueError('FalkorDB timeout'))
 
         with pytest.raises(ValueError, match='FalkorDB timeout'):

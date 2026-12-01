@@ -1106,10 +1106,9 @@ class TestFindMem0DeletionTombstones:
     @pytest.mark.asyncio
     async def test_a_raising_listing_is_unchecked_and_warns_once(self, mock_config, build_memory_service, caplog):
         """INV-11: an unreadable tombstone store is never reported as holding none."""
-        service = build_memory_service(mock_config)
         ledger = AsyncMock()
         ledger.mem0_tombstones_with_prefix = AsyncMock(side_effect=RuntimeError('sqlite locked'))
-        service.set_recon_ledger(ledger)
+        service = build_memory_service(mock_config, recon_ledger=ledger)
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
             found = await service.find_mem0_deletion_tombstones(self._PROJECT, 'bff81530')

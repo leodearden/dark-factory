@@ -286,9 +286,7 @@ class TestMemoryServiceDeleteEntity:
     @pytest.mark.asyncio
     async def test_logs_via_write_journal_when_present(self, service):
         """Logs write op via write journal when journal is set."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.delete_entity(
             entity_uuid='e-uuid',
             project_id='dark_factory',
@@ -305,9 +303,8 @@ class TestMemoryServiceDeleteEntity:
     @pytest.mark.asyncio
     async def test_journal_failure_does_not_mask_success(self, service):
         """Journal failure does not prevent returning the successful result."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock(side_effect=RuntimeError('journal down'))
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
+        mock_journal.log_write_op.side_effect = RuntimeError('journal down')
         result = await service.delete_entity(
             entity_uuid='e-uuid',
             project_id='dark_factory',
@@ -320,9 +317,7 @@ class TestMemoryServiceDeleteEntity:
         service.graphiti.delete_entity = AsyncMock(
             side_effect=ValueError('node not found')
         )
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         with pytest.raises(ValueError, match='node not found'):
             await service.delete_entity(
                 entity_uuid='e-uuid',
@@ -331,16 +326,6 @@ class TestMemoryServiceDeleteEntity:
         mock_journal.log_write_op.assert_awaited_once()
         call_kwargs = mock_journal.log_write_op.call_args[1]
         assert call_kwargs.get('success') is False
-
-    @pytest.mark.asyncio
-    async def test_works_without_journal(self, service):
-        """Works correctly when no write journal is set."""
-        service._write_journal = None
-        result = await service.delete_entity(
-            entity_uuid='e-uuid',
-            project_id='dark_factory',
-        )
-        assert result['deleted_uuid'] == 'e-uuid'
 
 
 # ---------------------------------------------------------------------------

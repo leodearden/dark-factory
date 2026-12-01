@@ -42,7 +42,7 @@ async def integrated_service(mock_config, build_memory_service):
     """MemoryService with real DurableWriteQueue, mocked Graphiti/Mem0."""
     svc = mock_memory_backends(build_memory_service(mock_config))
 
-    # Real initialize — creates DurableWriteQueue with real SQLite
+    # Real initialize — opens the DurableWriteQueue's real SQLite store
     await svc.initialize()
     await svc.start()
     queue = svc.durable_queue
@@ -733,19 +733,19 @@ async def test_durable_queue_wired_with_terminal_hook(integrated_service):
 
 
 @contextlib.asynccontextmanager
-async def _service_journaled_by(mock_config, build_memory_service, journal: WriteJournal):
-    """integrated_service + *journal*, wired in PRODUCTION order.
-
-    server/main.py calls initialize() before set_write_journal(), so the queue
-    (and its on_terminal hook) is built while the journal is still None.
-    """
+async def _service_journaled_by(
+    mock_config, build_memory_service, journal: WriteJournal,
+    *, known_projects: dict[str, str] | None = None,
+):
+    """integrated_service + *journal*, wired at construction as server/main.py wires it."""
+    await journal.initialize()
     # Same mocked-backend definition as integrated_service — deliberately not a
     # second copy of it.
-    svc = mock_memory_backends(build_memory_service(mock_config))
+    svc = mock_memory_backends(build_memory_service(
+        mock_config, write_journal=journal, known_projects=known_projects,
+    ))
     await svc.initialize()
     await svc.start()
-    await journal.initialize()
-    svc.set_write_journal(journal)
     try:
         yield svc
     finally:
@@ -755,7 +755,7 @@ async def _service_journaled_by(mock_config, build_memory_service, journal: Writ
 
 @pytest_asyncio.fixture
 async def journaled_service(mock_config, build_memory_service, tmp_path):
-    """integrated_service + a real WriteJournal, wired in production order."""
+    """integrated_service + a real WriteJournal, wired at construction."""
     journal = WriteJournal(tmp_path / 'wj_e2e')
     async with _service_journaled_by(mock_config, build_memory_service, journal) as svc:
         yield svc, journal
@@ -1285,21 +1285,27 @@ async def _poll_for_escalation(root):
     )
 
 
+@pytest_asyncio.fixture
+async def escalating_service(mock_config, build_memory_service, tmp_path):
+    """journaled_service with project 'main' registered at *tmp_path*, where its alarms file."""
+    journal = WriteJournal(tmp_path / 'wj_e2e')
+    async with _service_journaled_by(
+        mock_config, build_memory_service, journal, known_projects={'main': str(tmp_path)},
+    ) as svc:
+        yield svc, journal
+
+
 class TestAddEpisodeDeadLetterIsObservable:
     @pytest.mark.asyncio
     async def test_a_dead_lettered_add_episode_reaches_the_escalation_queue(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
-        svc, _journal = journaled_service
+        svc, _journal = escalating_service
         # The esc-3561-3 shape: NodeNotFoundError, one per write, each naming a
         # different uuid — which is why the fold keys on the class, not the text.
         svc.graphiti.add_episode = AsyncMock(
             side_effect=RuntimeError('node 0e1d2c3b-aaaa-bbbb-cccc-444455556666 not found')
         )
-        # The fixture deliberately does NOT do this, mirroring server/main.py's
-        # initialize()-then-inject order. Without it the escalation correctly
-        # refuses to file rather than guessing a root.
-        svc.set_known_projects({'main': str(tmp_path)})
 
         response = await svc.add_episode(
             content='an episode the caller was told had been accepted',
@@ -1334,7 +1340,7 @@ class TestAddEpisodeDeadLetterIsObservable:
 
     @pytest.mark.asyncio
     async def test_nothing_but_the_escalation_queue_was_needed(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
         """The negative half of the property: the alarm is self-sufficient.
 
@@ -1343,9 +1349,8 @@ class TestAddEpisodeDeadLetterIsObservable:
         the escalation and finds the operation, the project, the attempt count
         and the lost content still there.
         """
-        svc, journal = journaled_service
+        svc, journal = escalating_service
         svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
-        svc.set_known_projects({'main': str(tmp_path)})
 
         await svc.add_episode(
             content='the only surviving copy of this content', project_id='main',
@@ -1379,13 +1384,12 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
 
     @pytest.mark.asyncio
     async def test_the_caller_is_told_graphiti_was_queued_at_enqueue_time(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
         """The claim the response makes, and the one the alarm says it made."""
         from fused_memory.models.enums import MemoryCategory
 
-        svc, _journal = journaled_service
-        svc.set_known_projects({'main': str(tmp_path)})
+        svc, _journal = escalating_service
 
         response = await svc.add_memory(
             content='a decision the caller was told had been recorded',
@@ -1412,15 +1416,14 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
 
     @pytest.mark.asyncio
     async def test_a_dead_lettered_graphiti_leg_reaches_the_escalation_queue(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
         from fused_memory.models.enums import MemoryCategory
 
-        svc, _journal = journaled_service
+        svc, _journal = escalating_service
         svc.graphiti.add_episode = AsyncMock(
             side_effect=RuntimeError('node 0e1d2c3b-aaaa-bbbb-cccc-444455556666 not found')
         )
-        svc.set_known_projects({'main': str(tmp_path)})
 
         response = await svc.add_memory(
             content='a decision the caller was told had been recorded',
@@ -1450,7 +1453,7 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
 
     @pytest.mark.asyncio
     async def test_an_operation_with_no_synchronous_claim_says_so(
-        self, journaled_service, tmp_path,
+        self, escalating_service, tmp_path,
     ):
         """The neutral default, so an operator is not told a lie was told when
         it wasn't.
@@ -1459,8 +1462,7 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
         synchronous promise to anybody — it is enqueued by
         `_dual_write_callback`, long after the caller has gone.
         """
-        svc, _journal = journaled_service
-        svc.set_known_projects({'main': str(tmp_path)})
+        svc, _journal = escalating_service
         svc.mem0.add = AsyncMock(side_effect=RuntimeError('mem0 is down'))
 
         # Enqueued directly, exactly as `_dual_write_callback` does it: one
@@ -1510,10 +1512,11 @@ class TestUndecodableRowIsRefusedNotExecuted:
             group_id='main', operation='typo_op', payload_text=body,
         )
 
-        svc = mock_memory_backends(build_memory_service(mock_config))
+        svc = mock_memory_backends(
+            build_memory_service(mock_config, known_projects={'main': str(tmp_path)}),
+        )
         graphiti_add_episode = AsyncMock(return_value=None)
         svc.graphiti.add_episode = graphiti_add_episode
-        svc.set_known_projects({'main': str(tmp_path)})
         await svc.initialize()
         await svc.start()
         try:

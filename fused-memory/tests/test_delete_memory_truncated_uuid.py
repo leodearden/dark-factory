@@ -118,14 +118,6 @@ def service(mock_config, build_memory_service):
 _EXISTING_POINT_PAYLOAD = {'data': 'a record that exists', 'user_id': 'test'}
 
 
-def _install_mock_journal(svc):
-    journal = MagicMock()
-    journal.log_write_op = AsyncMock()
-    journal.log_backend_op = AsyncMock()
-    svc.set_write_journal(journal)
-    return journal
-
-
 def _install_event_buffer(svc):
     buffer = MagicMock()
     buffer.push = AsyncMock()
@@ -250,7 +242,7 @@ class TestMemoryServiceDeleteMemoryRejectsTruncatedUuid:
     async def test_no_write_journal_entry_on_rejection(self, service):
         """The false audit trail is a distinct harm of the old behaviour: a
         rejected delete must leave no success=True write-op record."""
-        journal = _install_mock_journal(service)
+        journal = service.write_journal
 
         with pytest.raises(InputValidationError):
             await service.delete_memory(
@@ -311,7 +303,7 @@ class TestMemoryServiceDeleteMemoryRefusesNonexistentId:
         """The control that keeps this file's "leaves no trace" assertions honest:
         the same installs DO observe a real delete, even after delete_memory moves
         to the services/memory_mutations.py collaborator (task 9247, S26 υ)."""
-        journal = _install_mock_journal(service)
+        journal = service.write_journal
         buffer = _install_event_buffer(service)
 
         result = await service.delete_memory(
@@ -330,7 +322,7 @@ class TestMemoryServiceDeleteMemoryRefusesNonexistentId:
 
     @pytest.mark.asyncio
     async def test_mem0_miss_returns_not_found_and_leaves_no_trace(self, service):
-        journal = _install_mock_journal(service)
+        journal = service.write_journal
         buffer = _install_event_buffer(service)
         service.mem0.get_point_by_id = AsyncMock(return_value=None)
 
@@ -348,7 +340,7 @@ class TestMemoryServiceDeleteMemoryRefusesNonexistentId:
     async def test_graphiti_miss_returns_not_found_and_leaves_no_trace(self, service):
         from graphiti_core.errors import EdgeNotFoundError
 
-        journal = _install_mock_journal(service)
+        journal = service.write_journal
         buffer = _install_event_buffer(service)
         service.graphiti.get_edge_text = AsyncMock(
             side_effect=EdgeNotFoundError(CANONICAL_UUID)

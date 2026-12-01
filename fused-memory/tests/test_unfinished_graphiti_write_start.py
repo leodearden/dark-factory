@@ -47,8 +47,8 @@ async def _start_held_write(svc: MemoryService, held: HeldWrites) -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_durable_queue_reports_none(service):
-    service.durable_queue = None
+async def test_a_constructed_unstarted_service_reports_none(mock_config, build_memory_service):
+    service = build_memory_service(mock_config)
     assert service.earliest_unfinished_graphiti_write_start('proj') is None
 
 

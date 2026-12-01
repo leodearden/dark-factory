@@ -55,18 +55,17 @@ async def _running_service(config, build_memory_service, tmp_path) -> AsyncItera
     from fused_memory.services.write_journal import WriteJournal
 
     config.queue.retry_max_delay_seconds = 0.5
-    svc = mock_memory_backends(build_memory_service(config))
-    await svc.initialize()
-    await svc.start()
     journal = WriteJournal(tmp_path / 'wj_billing')
     await journal.initialize()
-    svc.set_write_journal(journal)
-    svc.set_known_projects({'main': str(tmp_path)})
+    svc = mock_memory_backends(build_memory_service(
+        config, write_journal=journal, known_projects={'main': str(tmp_path)},
+    ))
+    await svc.initialize()
+    await svc.start()
     try:
         yield svc
     finally:
         await svc.close()
-        await journal.close()
 
 
 @pytest_asyncio.fixture

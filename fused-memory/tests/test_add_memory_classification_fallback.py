@@ -45,16 +45,29 @@ def _journal() -> MagicMock:
     return journal
 
 
-def _service(
+def _queued_service(
     config, build_memory_service, journal: MagicMock, openai_client: MagicMock | None,
+    *, known_projects: dict[str, str] | None = None,
 ) -> MemoryService:
-    svc = build_memory_service(config, mem0=MagicMock(), write_journal=journal)
+    svc = build_memory_service(
+        config, mem0=MagicMock(), write_journal=journal, known_projects=known_projects,
+    )
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.count_by_metadata = AsyncMock(return_value=0)
     svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    svc.classifier = WriteClassifier(config, openai_client=openai_client)
+    return svc
+
+
+def _service(
+    config, build_memory_service, journal: MagicMock, openai_client: MagicMock | None,
+    *, known_projects: dict[str, str] | None = None,
+) -> MemoryService:
+    svc = _queued_service(
+        config, build_memory_service, journal, openai_client, known_projects=known_projects,
+    )
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
-    svc.classifier = WriteClassifier(config, openai_client=openai_client)
     return svc
 
 
@@ -151,14 +164,16 @@ async def queued_service(llm_config, build_memory_service, journal, failing_clie
     write but never turn it into a timeout retry that the tests would count.
     """
     llm_config.queue.write_timeout_seconds = _DRAIN_BUDGET_S
-    svc = _service(llm_config, build_memory_service, journal, failing_client)
+    svc = _queued_service(
+        llm_config, build_memory_service, journal, failing_client,
+        known_projects={'p1': str(tmp_path)},
+    )
     svc.graphiti = MagicMock()
     svc.graphiti.initialize = AsyncMock()
     svc.graphiti.add_episode = AsyncMock(return_value=None)
     svc.graphiti.close = AsyncMock()
     svc.graphiti._require_client = MagicMock()
     svc.mem0.close = AsyncMock()
-    svc.set_known_projects({'p1': str(tmp_path)})
     await svc.initialize()
     await svc.start()
     yield svc
@@ -240,8 +255,10 @@ class TestHeuristicOnlyMode:
     async def test_no_confident_match_never_escalates(
         self, mock_config, build_memory_service, journal, tmp_path,
     ):
-        service = _service(mock_config, build_memory_service, journal, openai_client=None)
-        service.set_known_projects({'p1': str(tmp_path)})
+        service = _service(
+            mock_config, build_memory_service, journal, openai_client=None,
+            known_projects={'p1': str(tmp_path)},
+        )
 
         for _ in range(DEFAULT_THRESHOLD + 1):
             await service.add_memory(_NO_HEURISTIC_MATCH, category=None, project_id='p1')
@@ -253,9 +270,12 @@ class TestHeuristicOnlyMode:
 class TestTheStormAlarmIsWired:
     @pytest.mark.asyncio
     async def test_an_add_memory_burst_files_one_escalation_without_blocking(
-        self, service, tmp_path,
+        self, llm_config, build_memory_service, journal, failing_client, tmp_path,
     ):
-        service.set_known_projects({'p1': str(tmp_path)})
+        service = _service(
+            llm_config, build_memory_service, journal, failing_client,
+            known_projects={'p1': str(tmp_path)},
+        )
 
         responses = [
             await service.add_memory(_NO_HEURISTIC_MATCH, category=None, project_id='p1')

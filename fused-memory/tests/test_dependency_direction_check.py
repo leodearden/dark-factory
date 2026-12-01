@@ -431,13 +431,15 @@ GROUP = 'dark_factory'
 
 
 def _service(
-    mock_config, build_memory_service, *, ground_truth: dict[int, list[int]] = LIVE_SHAPE_EDGES
+    mock_config, build_memory_service, *,
+    ground_truth: dict[int, list[int]] = LIVE_SHAPE_EDGES,
+    known_projects: dict[str, str] | None = None,
 ) -> MemoryService:
     svc = build_memory_service(
         mock_config,
         graphiti=MagicMock(),
         taskmaster=AsyncMock(),
-        known_projects={GROUP: '/srv/dark-factory'},
+        known_projects={GROUP: '/srv/dark-factory'} if known_projects is None else known_projects,
     )
     install_identity_mocks(svc.graphiti)
     svc.graphiti.update_edge = AsyncMock(return_value={})
@@ -570,8 +572,10 @@ class TestWritePath:
     ):
         # A non-empty configured root, so a fallback would have somewhere to go.
         mock_config.taskmaster = TaskmasterConfig(project_root='/srv/other-project')
-        svc = _service(mock_config, build_memory_service)
-        svc.set_known_projects({'some_other_project': '/srv/elsewhere'})
+        svc = _service(
+            mock_config, build_memory_service,
+            known_projects={'some_other_project': '/srv/elsewhere'},
+        )
 
         with caplog.at_level(logging.WARNING, logger=_MS_LOGGER):
             await _write(svc, BAD_FACTS)
@@ -706,8 +710,10 @@ class TestReconcileStats:
         # The identity lock is per group_id, so two groups reconcile
         # concurrently on one service. Group A is held inside its ground-truth
         # read while group B runs a whole reconcile.
-        svc = _service(mock_config, build_memory_service)
-        svc.set_known_projects({'proj_a': '/srv/a', 'proj_b': '/srv/b'})
+        svc = _service(
+            mock_config, build_memory_service,
+            known_projects={'proj_a': '/srv/a', 'proj_b': '/srv/b'},
+        )
         a_reading = asyncio.Event()
         release_a = asyncio.Event()
 

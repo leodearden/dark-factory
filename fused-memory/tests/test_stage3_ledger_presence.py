@@ -46,7 +46,7 @@ _SETTLED_STATUSES = ['completed', 'failed', 'rolled_back', 'circuit_breaker', 'i
 
 class TestWriteThenReadLedgerSeam:
     """Write→read boundary/seam test (G2 integration signal + regression
-    guard): a real MemoryService(mock_config) wired to a real
+    guard): a real MemoryService wired to a real
     ReconLedgerStore proves write_cycle_summary (τ1's write half) and
     get_cycle_summary_presence (τ1's read half) transact against the same
     ledger row. Passes on first write — τ1 (task 2436, merged) already
@@ -69,10 +69,9 @@ class TestWriteThenReadLedgerSeam:
 
     @pytest.mark.asyncio
     async def test_written_summary_is_present_unwritten_run_id_is_absent(self, mock_config, build_memory_service, tmp_path):
-        service = build_memory_service(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
-        service.set_recon_ledger(store)
+        service = build_memory_service(mock_config, recon_ledger=store)
         # Stub only the best-effort Mem0 paths — the ledger write+read runs fully real.
         service.add_system_record = AsyncMock(return_value=SimpleNamespace(memory_ids=['m1']))
         service.get_memories_by_metadata = AsyncMock(return_value=[])
@@ -140,10 +139,9 @@ class TestWriteThenReadLedgerSeam:
         carries neither 'present' nor 'ledger_available', so Stage 3's
         prompt correctly reads it as a tool error and falls through to the
         Mem0 fallback rather than concluding absence."""
-        service = build_memory_service(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
-        service.set_recon_ledger(store)
+        service = build_memory_service(mock_config, recon_ledger=store)
         store.get_by_identity = AsyncMock(side_effect=RuntimeError('ledger read boom'))
 
         try:
@@ -178,15 +176,15 @@ class TestTypedAbsenceClassification:
         service, so the caller can still write rows through them and close
         them in a ``finally``.
         """
-        service = build_memory_service(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         recon_journal = ReconciliationJournal(tmp_path)
         await recon_journal.initialize()
-        if ledger:
-            service.set_recon_ledger(store)
-        if journal:
-            service.set_recon_journal(recon_journal)
+        service = build_memory_service(
+            mock_config,
+            recon_ledger=store if ledger else None,
+            recon_journal=recon_journal if journal else None,
+        )
         return service, store, recon_journal
 
     @staticmethod
@@ -565,13 +563,11 @@ class TestRetentionCliff:
         )
 
     async def _wire(self, mock_config, build_memory_service, tmp_path):
-        service = build_memory_service(mock_config)
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         journal = ReconciliationJournal(tmp_path)
         await journal.initialize()
-        service.set_recon_ledger(store)
-        service.set_recon_journal(journal)
+        service = build_memory_service(mock_config, recon_ledger=store, recon_journal=journal)
         # Stub only the best-effort Mem0 paths — the ledger write runs fully real.
         service.add_system_record = AsyncMock(
             return_value=SimpleNamespace(memory_ids=['m1'])

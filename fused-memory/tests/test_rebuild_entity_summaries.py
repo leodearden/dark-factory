@@ -744,9 +744,7 @@ class TestMemoryServiceRebuildEntitySummaries:
     @pytest.mark.asyncio
     async def test_journal_logs_on_success(self, service):
         """Write journal records operation with params and result_summary."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.rebuild_entity_summaries(
             project_id='dark_factory',
             agent_id='test-agent',
@@ -760,9 +758,7 @@ class TestMemoryServiceRebuildEntitySummaries:
     @pytest.mark.asyncio
     async def test_journal_logs_on_failure(self, service):
         """Backend exception is re-raised; journal records success=False with error message."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         service.graphiti.detect_stale_with_edges = AsyncMock(
             side_effect=RuntimeError('FalkorDB unavailable')
         )
@@ -776,9 +772,8 @@ class TestMemoryServiceRebuildEntitySummaries:
     @pytest.mark.asyncio
     async def test_journal_failure_does_not_mask_success(self, service):
         """If journal.log_write_op raises, the successful result is still returned."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock(side_effect=RuntimeError('journal full'))
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
+        mock_journal.log_write_op.side_effect = RuntimeError('journal full')
         result = await service.rebuild_entity_summaries(project_id='dark_factory')
         # Should NOT raise — journal failure must not mask the successful operation
         assert result['total_entities'] == 5
@@ -818,9 +813,7 @@ class TestMemoryServiceRebuildEntitySummaries:
             make_rebuild_detail('u3', 'Carol', old_summary='old C', new_summary='new C', edge_count=1),
             RuntimeError('dave failed'),  # 1 error
         ])
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        svc.set_write_journal(mock_journal)
+        mock_journal = svc.write_journal
         await svc.rebuild_entity_summaries(project_id='dark_factory', agent_id='test-agent')
         mock_journal.log_write_op.assert_awaited_once()
         call_kwargs = mock_journal.log_write_op.call_args[1]
@@ -2850,9 +2843,7 @@ class TestRebuildReportsReadCompleteness:
                 complete=False, incomplete_kind=INCOMPLETE_SHORT_READ
             ),
         ))
-        journal = MagicMock()
-        journal.log_write_op = AsyncMock()
-        svc.set_write_journal(journal)
+        journal = svc.write_journal
 
         await svc.rebuild_entity_summaries(project_id='test')
 

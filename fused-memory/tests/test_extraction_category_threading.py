@@ -142,7 +142,9 @@ async def _queued_service(
     config: FusedMemoryConfig, build_memory_service, tmp_path: Path,
 ) -> AsyncIterator[_QueuedService]:
     """A MemoryService over a real durable queue whose graphiti backend is an AsyncMock."""
-    svc = mock_memory_backends(build_memory_service(config))
+    svc = mock_memory_backends(
+        build_memory_service(config, known_projects={'main': str(tmp_path)}),
+    )
     queued = _QueuedService(svc, AsyncMock(), AsyncMock(return_value=None))
     svc.graphiti.initialize = queued.graphiti_initialize
     svc.graphiti.add_episode = queued.graphiti_add_episode
@@ -152,7 +154,6 @@ async def _queued_service(
     ))
     await svc.initialize()
     await svc.start()
-    svc.set_known_projects({'main': str(tmp_path)})
     try:
         yield queued
     finally:

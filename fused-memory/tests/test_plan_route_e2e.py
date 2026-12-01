@@ -306,7 +306,14 @@ async def _routed_service(
     config.llm = routed.llm
     config.embedder = routed.embedder
     config.plan_route = PlanRouteConfig(proxy_url=endpoints.proxy.base_url)
-    svc = mock_memory_backends(build_memory_service(config, queue_clock=clock))
+    journal = WriteJournal(tmp_path / 'wj_plan_route')
+    await journal.initialize()
+    svc = mock_memory_backends(build_memory_service(
+        config,
+        write_journal=journal,
+        known_projects={'main': str(tmp_path)},
+        queue_clock=clock,
+    ))
     graphiti_initialize = AsyncMock()
     svc.graphiti.initialize = graphiti_initialize
     svc.graphiti.list_graphs = AsyncMock(return_value=[])
@@ -320,15 +327,10 @@ async def _routed_service(
     svc.graphiti.add_episode = add_episode
     await svc.initialize()
     await svc.start()
-    journal = WriteJournal(tmp_path / 'wj_plan_route')
-    await journal.initialize()
-    svc.set_write_journal(journal)
-    svc.set_known_projects({'main': str(tmp_path)})
     try:
         yield svc
     finally:
         await svc.close()
-        await journal.close()
         injected = graphiti_initialize.await_args
         await close_wrapped_sdk_clients([injected.kwargs.get('llm_client') if injected else None])
 

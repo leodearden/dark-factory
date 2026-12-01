@@ -326,10 +326,7 @@ class TestMemoryServiceRedactEpisodeContent:
 
     @pytest.mark.asyncio
     async def test_logs_via_write_journal_when_present(self, service):
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        mock_journal.log_backend_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
 
         await service.redact_episode_content(
             episode_uuid=_EPISODE_UUID,

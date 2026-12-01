@@ -821,24 +821,6 @@ class TestReferentSourceCounter:
         assert service.referent_source_counts()['none'] == 2
 
     @pytest.mark.asyncio
-    async def test_the_counter_increments_with_no_write_journal(self, service):
-        """The escape hatch is UNCONDITIONAL in-process state, so it can never
-        itself be silently absent — unlike the journal channel, which is None
-        in exactly the degraded configurations where an unnoticed regression is
-        least likely to be caught any other way."""
-        service._write_journal = None
-
-        await service._execute_graphiti_write(
-            _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
-        )
-        await service._execute_graphiti_write(
-            _graphiti_value())
-
-        counts = service.referent_source_counts()
-        assert counts['derived'] == 1
-        assert counts['none'] == 1
-
-    @pytest.mark.asyncio
     async def test_a_failed_write_is_still_counted(self, service):
         """The buckets count write ATTEMPTS, not completed writes, and that is
         deliberate: `DurableWriteQueue._process_item` re-invokes this executor
@@ -863,16 +845,8 @@ class TestReferentSourceCounter:
         assert service.referent_source_counts()['derived'] == 3
 
 
-@pytest.fixture
-def journaling_service(service):
-    """`service`, plus a write journal whose backend-op rows are observable."""
-    service._write_journal = MagicMock()
-    service._write_journal.log_backend_op = AsyncMock()
-    return service
-
-
 def _backend_op_payload(svc):
-    return svc._write_journal.log_backend_op.call_args[1]['payload']
+    return svc.write_journal.log_backend_op.call_args[1]['payload']
 
 
 class TestReferentSourceIsJournaled:
@@ -885,44 +859,44 @@ class TestReferentSourceIsJournaled:
     """
 
     @pytest.mark.asyncio
-    async def test_a_new_format_row_journals_its_source_and_count(self, journaling_service):
-        await journaling_service._execute_graphiti_write(
+    async def test_a_new_format_row_journals_its_source_and_count(self, service):
+        await service._execute_graphiti_write(
             _graphiti_value(referents=_encoded(
                 'derived', Referent(number='3127'), Referent(number='2500'),
             )),
         )
 
-        payload = _backend_op_payload(journaling_service)
+        payload = _backend_op_payload(service)
         assert payload['referent_source'] == 'derived'
         assert payload['referent_count'] == 2
 
     @pytest.mark.asyncio
-    async def test_an_old_format_row_journals_none_and_zero(self, journaling_service):
-        await journaling_service._execute_graphiti_write(
+    async def test_an_old_format_row_journals_none_and_zero(self, service):
+        await service._execute_graphiti_write(
             _graphiti_value(),
         )
 
-        payload = _backend_op_payload(journaling_service)
+        payload = _backend_op_payload(service)
         assert payload['referent_source'] == 'none'
         assert payload['referent_count'] == 0
 
     @pytest.mark.asyncio
-    async def test_a_malformed_blob_journals_none_and_zero(self, journaling_service):
+    async def test_a_malformed_blob_journals_none_and_zero(self, service):
         """The durable channel and the in-process counter agree because both
         read the same decode — a malformed blob is 'none' in both."""
-        await journaling_service._execute_graphiti_write(
+        await service._execute_graphiti_write(
             _graphiti_value(referents='garbage'),
         )
 
-        payload = _backend_op_payload(journaling_service)
+        payload = _backend_op_payload(service)
         assert payload['referent_source'] == 'none'
         assert payload['referent_count'] == 0
-        assert journaling_service.referent_source_counts()['none'] == 1
+        assert service.referent_source_counts()['none'] == 1
 
     @pytest.mark.asyncio
-    async def test_the_existing_journal_keys_are_unchanged(self, journaling_service):
+    async def test_the_existing_journal_keys_are_unchanged(self, service):
         """Additive: content stays truncated to 200 and group_id stays put."""
-        await journaling_service._execute_graphiti_write(
+        await service._execute_graphiti_write(
             _graphiti_value(
                 content='x' * 500,
                 group_id='dark_factory',
@@ -930,7 +904,7 @@ class TestReferentSourceIsJournaled:
             ),
         )
 
-        payload = _backend_op_payload(journaling_service)
+        payload = _backend_op_payload(service)
         assert payload['content'] == 'x' * 200
         assert payload['group_id'] == 'dark_factory'
         assert payload['referent_source'] == 'metadata'
