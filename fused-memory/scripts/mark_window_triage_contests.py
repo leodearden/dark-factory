@@ -39,11 +39,13 @@ Operator runbook:
        ``link_heal_window_contests.db`` beside link-heal's ``link_heal.db``.
     4. ``link_heal.py sweep --since 2026-10-11T10:52:09+00:00 --dry-run`` to
        see the marked links adjudicated, healed by detach only.
-    5. ``--undo RUN`` (RUN may be its first 8 characters) takes the marks back,
-       a mark a stopped run left ``sending`` included.
+    5. ``--undo RUN`` (RUN may be its first 8 characters) takes back the run's
+       ``applied``, ``sending`` and ``unconfirmed`` marks: every one whose
+       write landed or may have.
 
-Exit codes: 0 when the run completed; 1 when a read or a mark failed, or a
-failed mark stopped the run; 2 when the run was refused before it started.
+Exit codes: 0 when the run completed; 1 when a read failed, or a mark failed
+or went unconfirmed and stopped the run; 2 when the run was refused before it
+started.
 """
 
 from __future__ import annotations
@@ -432,12 +434,19 @@ class RunMode(StrEnum):
 
 
 class MarkState(StrEnum):
-    """Where one planned write stands. A mark is ``not_attempted`` until its write
-    is sent and ``sending`` from then until its outcome is ledgered, so a run
-    stopped mid-write leaves ``sending`` on the one write that may have landed."""
+    """Where one planned write stands.
+
+    A mark is ``not_attempted`` until its write is sent, and ``sending`` from
+    then until its outcome is ledgered, so a run stopped mid-write leaves
+    ``sending`` on the one write that may have landed. ``failed`` means the
+    write was never sent: only the corroborating read failed. ``unconfirmed``
+    means the write was sent and no re-read confirmed it landed, so the marker
+    may be in place.
+    """
 
     APPLIED = 'applied'
     SKIPPED_STALE = 'skipped_stale'
+    UNCONFIRMED = 'unconfirmed'
     FAILED = 'failed'
     NOT_ATTEMPTED = 'not_attempted'
     SENDING = 'sending'
@@ -445,7 +454,11 @@ class MarkState(StrEnum):
 
 
 #: The marks an undo takes back: every one whose write landed or may have.
-UNDOABLE_STATES = (MarkState.APPLIED, MarkState.SENDING)
+UNDOABLE_STATES = (MarkState.APPLIED, MarkState.SENDING, MarkState.UNCONFIRMED)
+
+#: The outcomes that stop a run: a write that may have landed unseen, or a
+#: child no read could corroborate.
+HALTING_STATES = (MarkState.UNCONFIRMED, MarkState.FAILED)
 
 
 #: The one write a mark makes, and the one an undo takes back.
@@ -637,8 +650,9 @@ class WindowContestLedger:
 
     def undoable_marks(self, run_id: str) -> list[MarkRow]:
         """*run_id*'s marks in an :data:`UNDOABLE_STATES` state, oldest first."""
+        placeholders = ', '.join('?' * len(UNDOABLE_STATES))
         rows = self._conn.execute(
-            'SELECT * FROM marks WHERE run_id = ? AND state IN (?, ?) ORDER BY id',
+            f'SELECT * FROM marks WHERE run_id = ? AND state IN ({placeholders}) ORDER BY id',
             (run_id, *(state.value for state in UNDOABLE_STATES)),
         ).fetchall()
         return [
@@ -672,7 +686,11 @@ def _image(text: str) -> LinkImage:
 
 #: The states an apply run's marks end in, in report order.
 APPLY_STATES = (
-    MarkState.APPLIED, MarkState.SKIPPED_STALE, MarkState.FAILED, MarkState.NOT_ATTEMPTED,
+    MarkState.APPLIED,
+    MarkState.SKIPPED_STALE,
+    MarkState.UNCONFIRMED,
+    MarkState.FAILED,
+    MarkState.NOT_ATTEMPTED,
 )
 
 
@@ -682,7 +700,8 @@ async def apply_marks(
     run_id: str,
     candidates: Iterable[Candidate],
 ) -> dict[str, int]:
-    """Mark every JUDGE_PROVEN candidate, stopping at the first failed one; the tallies."""
+    """Mark every JUDGE_PROVEN candidate, stopping at the first mark that failed or
+    went unconfirmed; the tallies."""
     planned = [
         PlannedMark.of(one) for one in candidates if one.provenance is Provenance.JUDGE_PROVEN
     ]
@@ -695,7 +714,8 @@ async def undo_marks(
     """Take back every mark *apply_run* may still have in place; the tallies.
 
     Each undo corroborates that the child still carries the mark first, so a
-    ``sending`` mark whose write never landed is skipped stale, not written."""
+    ``sending`` or ``unconfirmed`` mark whose write never landed is skipped
+    stale, not written."""
     planned = [PlannedMark.undoing(row) for row in ledger.undoable_marks(apply_run)]
     return await _write_marks(store, ledger, undo_run_id, planned)
 
@@ -715,7 +735,7 @@ async def _write_marks(
         if outcome.state is MarkState.APPLIED and mark.undoes is not None:
             ledger.set_mark_state(mark.undoes, MarkState.UNDONE, None)
         tallies[outcome.state.value] += 1
-        stopped = stopped or outcome.state is MarkState.FAILED
+        stopped = stopped or outcome.state in HALTING_STATES
     return tallies
 
 
@@ -735,7 +755,7 @@ async def _mark(
         reason=journal_reason(run_id[:8], mark.action, mark.pre),
     )
     if not reply.landed:
-        return MarkOutcome(MarkState.FAILED, f'{reply.error_type}: {reply.error}')
+        return MarkOutcome(MarkState.UNCONFIRMED, f'{reply.error_type}: {reply.error}')
     return await _verify(store, mark)
 
 
@@ -753,14 +773,17 @@ async def _corroborate(store: LinkHealStore, mark: PlannedMark) -> MarkOutcome |
 
 
 async def _verify(store: LinkHealStore, mark: PlannedMark) -> MarkOutcome:
-    """APPLIED when a re-read shows *mark*'s post-image, else a failure naming what differs."""
+    """APPLIED when a re-read shows *mark*'s post-image, else UNCONFIRMED naming why not.
+
+    A mismatch is unconfirmed, not failed: the marker may have landed beside a
+    concurrent change to another link key."""
     try:
         record = await store.read(mark.project_id, mark.child_id)
     except StoreReadFailed as failure:
-        return MarkOutcome(MarkState.FAILED, f'verify read: {failure.error_type}')
+        return MarkOutcome(MarkState.UNCONFIRMED, f'verify read: {failure.error_type}')
     mismatch = verification_mismatch(mark.post, record)
     if mismatch is not None:
-        return MarkOutcome(MarkState.FAILED, f'verify: {mismatch.value}')
+        return MarkOutcome(MarkState.UNCONFIRMED, f'verify: {mismatch.value}')
     return MarkOutcome(MarkState.APPLIED)
 
 
@@ -937,6 +960,12 @@ def _survey_exit_code(surveys: Sequence[ProjectSurvey]) -> int:
     return EXIT_FAILED if any(one.read_failed for one in surveys) else EXIT_OK
 
 
+def _marks_exit_code(tallies: Mapping[str, int]) -> int:
+    """EXIT_FAILED when a mark halted its run or was left unattempted, else EXIT_OK."""
+    incomplete = (*HALTING_STATES, MarkState.NOT_ATTEMPTED)
+    return EXIT_FAILED if any(tallies[state.value] for state in incomplete) else EXIT_OK
+
+
 async def _surveyed(
     request: Request, store: LinkHealStore, census: LinkCensus,
 ) -> tuple[TranscriptScan, tuple[ProjectSurvey, ...]]:
@@ -982,8 +1011,7 @@ async def _apply(
     document = {
         **survey_document(run_id, RunMode.APPLY, request, transcripts, surveys), 'marks': tallies,
     }
-    failed = tallies[MarkState.FAILED.value] or tallies[MarkState.NOT_ATTEMPTED.value]
-    return Outcome(document, EXIT_FAILED if failed else _survey_exit_code(surveys))
+    return Outcome(document, _marks_exit_code(tallies) or _survey_exit_code(surveys))
 
 
 #: A reference to a run: its id or a prefix of it, as link-heal's own --undo
@@ -1004,7 +1032,7 @@ def _undo_target(ledger: WindowContestLedger, run_ref: str) -> str:
     if mode is not RunMode.APPLY:
         raise Refused(f'run {run_id} is a {mode.value} run; only an apply run is undone')
     if not ledger.undoable_marks(run_id):
-        raise Refused(f'run {run_id} has no mark applied or left sending')
+        raise Refused(f'run {run_id} has no mark that may still be in place')
     return run_id
 
 
@@ -1024,8 +1052,7 @@ async def _undo(run_ref: str, store: LinkHealStore, ledger_dir: Path) -> Outcome
         finally:
             ledger.close()
     document = {'run_id': run_id, 'mode': RunMode.UNDO.value, 'undo_of': apply_run, 'marks': tallies}
-    failed = tallies[MarkState.FAILED.value] or tallies[MarkState.NOT_ATTEMPTED.value]
-    return Outcome(document, EXIT_FAILED if failed else EXIT_OK)
+    return Outcome(document, _marks_exit_code(tallies))
 
 
 async def _run_command(
