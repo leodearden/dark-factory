@@ -4167,11 +4167,15 @@ Encodes the pipeline flow traced from snapshot construction and the
 ``InflightEntry.phase = 'verifying'`` at dispatch (task lambda / task 2173
 deleted the field itself; the states below are unchanged): queued ->
 (lane_buffered ->) merging -> awaiting_verify -> (redispatch_parked <->)
-dispatching -> verifying -> gate_reverify -> finalizing -> terminal, plus two
-same-request_id in-place retry loops evidenced by the redispatch park (the
-redispatch bounce, DISPATCHING<->REDISPATCH_PARKED) and the head-failure
-cascade remerge (VERIFYING/GATE_REVERIFY/FINALIZING -> MERGING ->
-REDISPATCH_PARKED).
+dispatching -> verifying -> gate_reverify -> finalizing -> terminal, plus
+same-request_id in-place retry loops evidenced by the redispatch park: the
+redispatch bounce (DISPATCHING<->REDISPATCH_PARKED), a head re-merged at its
+finalize (FINALIZING -> MERGING -> REDISPATCH_PARKED), and the head-failure
+cascade. The cascade parks a follower stacked on the failed head directly
+(VERIFYING/GATE_REVERIFY -> REDISPATCH_PARKED, task 11002) and re-merges any
+other (VERIFYING/GATE_REVERIFY -> MERGING -> REDISPATCH_PARKED). A cascade
+follower is never FINALIZING: only the head finalizes, and it is popped off
+the frontier before it does.
 
 MQ-reliability kappa (task 2169) adds two further backward edges,
 DISPATCHING -> QUEUED and VERIFYING -> QUEUED, for the re-arm sites that put
@@ -4196,9 +4200,9 @@ moves back to DISPATCHING once ``_remerge()`` returns — either to fall
 through to a passthrough outcome (-> TERMINAL, wired by a later step) or to
 proceed to a normal host-acquire + verify dispatch (-> VERIFYING via
 ``_inflight_append``). This is a DIFFERENT remerge window than the
-VERIFYING/GATE_REVERIFY/FINALIZING -> MERGING head-failure cascade documented
-above — that one never revisits DISPATCHING, it re-enters via
-the redispatch park (-> REDISPATCH_PARKED) for a fresh dispatch attempt instead.
+head-failure cascade documented above — that one never revisits DISPATCHING,
+it re-enters via the redispatch park (-> REDISPATCH_PARKED) for a fresh
+dispatch attempt instead.
 
 kappa also adds FINALIZING -> GATE_REVERIFY. ``_finalize_inflight`` sets the
 registry to FINALIZING unconditionally at entry (previously mirroring its
@@ -12316,10 +12320,11 @@ class SpeculativeMergeWorker:
                 #
                 # This preserves chain-invalidation under overlap: a speculative
                 # N+1 that launched against N's (not-yet-landed) merge commit is
-                # now stale.  We cancel it (remote cancel_verify), re-merge it
-                # against actual main, and re-verify it so the correct commit
-                # lands.  Main still advances in submission order (N never landed
-                # → N+1 re-merges and advances as the new head).
+                # now stale.  We cancel it (remote cancel_verify) and park it;
+                # its own dispatch re-merges it onto the live tip, else main,
+                # and re-verifies it so the correct commit lands.  Main still
+                # advances in submission order (N never landed → N+1 is
+                # re-merged at its dispatch and advances as the new head).
                 if not _head_advanced and self._inflight:
                     _allocator = self._host_allocator
                     _downstream = list(self._inflight)
@@ -12333,14 +12338,14 @@ class SpeculativeMergeWorker:
                     # so INVISIBLE to this _inflight-only cascade (the exact 5260
                     # gap) — is caught by the dispatch-time dead-base re-check
                     # (enforcement (a)) instead of verifying against it.  Each
-                    # downstream entry's OLD commit is recorded below, just before
-                    # its own _remerge replaces the item.
+                    # downstream entry's OLD commit is recorded dead below, as
+                    # that entry is parked or re-merged.
                     self._record_item_commit_dead(head.item, DeadBaseSite.HEAD_FAILED)
 
                     # Detect whether the head failure was due to operator halt
                     # (REQUEUED sentinel).  In that case downstream tasks will
                     # also detect halt via their abort-polls and self-requeue;
-                    # we must NOT _remerge them.  If we cancel a downstream task
+                    # we must NOT re-park them.  If we cancel a downstream task
                     # before its abort-poll fires, we manually requeue its req.
                     _head_was_requeued = False
                     if head.verify_task is not None and head.verify_task.done():
@@ -12366,10 +12371,10 @@ class SpeculativeMergeWorker:
                     # cascade error: ...') and the loop continues to the next
                     # downstream entry.
                     # Release discipline: the lease is released in-body at
-                    # cancel_and_release BEFORE _remerge is called; the permit
-                    # leaves the entry for the replacement's claim, or is freed
-                    # on a skip path, so the except handler below never sees
-                    # it a second time. The LEASE
+                    # cancel_and_release BEFORE the entry is parked or
+                    # re-merged; the permit moves to the parked item or to the
+                    # replacement's claim, or is freed on a skip path, so the
+                    # except handler below never sees it a second time. The LEASE
                     # release is NOT idempotent for a REMOTE lease —
                     # HostAllocator.cancel_and_release unconditionally
                     # re-issues cancel_verify() before any FREE-check
@@ -12385,7 +12390,7 @@ class SpeculativeMergeWorker:
                             # Default (non-shutdown-defensive) teardown; the
                             # status peek detects REQUEUED (operator halt):
                             # the request is already back on _queue via the
-                            # abort-poll, so _remerge must be skipped to avoid
+                            # abort-poll, so it must not be re-parked, to avoid
                             # a duplicate re-dispatch.
                             _entry_status = await self._tear_down_inflight_entry(
                                 _entry, VerifyCancelCause.CASCADE,
@@ -12415,14 +12420,14 @@ class SpeculativeMergeWorker:
                             # MQ-reliability kappa follow-up (task 2441): the
                             # registry follows the item to REDISPATCH_PARKED,
                             # read dynamically because a downstream entry may
-                            # still be resident at GATE_REVERIFY or FINALIZING
-                            # (the documented cascade contract in
+                            # be VERIFYING or GATE_REVERIFY; it is never
+                            # FINALIZING (the cascade contract in
                             # _LEGAL_TRANSITIONS).  A follower stacked on the
                             # failed head is parked in order and re-anchors at
                             # its own dispatch; the dead-chain test reads no
                             # main, since the ledger holds every dead link.
                             self._intake.request_redispatch(
-                                await self._requeue_torn_down_successor(
+                                await self._repark_torn_down_successor(
                                     _entry, DeadBaseSite.CASCADE_REMERGE, 'cascade re-merge',
                                     main_sha='',
                                 ),
@@ -15436,7 +15441,7 @@ class SpeculativeMergeWorker:
         """Tear down every in-flight successor of a head re-verified as a dispatch.
 
         Returns, in order, the items to park behind the head, through
-        :meth:`_requeue_torn_down_successor` as the head-failure cascade does.
+        :meth:`_repark_torn_down_successor` as the head-failure cascade does.
         A successor stacked on the dead chain is parked with its permit and
         re-anchors at its own dispatch.  Any other is re-merged at once; the
         rebased head is not yet a frontier entry, so that re-merge falls to
@@ -15468,11 +15473,11 @@ class SpeculativeMergeWorker:
             await self._discard_entry_merge_wt(entry)
             self._free_entry_permit(entry)
             return None
-        return await self._requeue_torn_down_successor(
+        return await self._repark_torn_down_successor(
             entry, DeadBaseSite.GATE_REANCHOR, 'gate successor re-merge', main_sha=main_sha,
         )
 
-    async def _requeue_torn_down_successor(
+    async def _repark_torn_down_successor(
         self, entry: InflightEntry, site: DeadBaseSite, reader: str, *, main_sha: str,
     ) -> SpeculativeItem:
         """The item to re-park for torn-down successor *entry*.
@@ -15496,7 +15501,8 @@ class SpeculativeMergeWorker:
         dead too, killed at *site*, so a successor stacked on it is caught the
         same way; the merger is re-pointed once the replacement exists.  The
         registry is read dynamically, as :meth:`_remerge_torn_down_entry` reads
-        it: a torn-down entry may be VERIFYING or GATE_REVERIFY.
+        it: a torn-down entry may be VERIFYING or GATE_REVERIFY, never
+        FINALIZING, which only the popped head reaches.
         """
         self._record_item_commit_dead(entry.item, site, notify_merger=False)
         item = dataclasses.replace(entry.item, permit=entry.permit)

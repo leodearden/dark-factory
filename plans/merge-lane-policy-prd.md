@@ -140,7 +140,7 @@ flight is built on the live in-flight tip, not on main.
 4. *The cascade and gate successors.*
    - The head-failure cascade parks its dead-chained followers with their permits. They re-anchor at their
      own dispatch, in order, so the second follower stacks on the first follower's replacement
-     (`worker.py::SpeculativeMergeWorker._requeue_torn_down_successor`).
+     (`worker.py::SpeculativeMergeWorker._repark_torn_down_successor`).
    - A successor of a gate-rebased head is re-anchored on the rebased head at its own dispatch. It is
      stacked on the head's superseded commit, which the gate records dead (`gate_rebased`), so it is parked
      dead-chained. Only a successor that is not dead-chained is re-merged at once onto main. The
