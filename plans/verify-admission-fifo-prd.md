@@ -300,7 +300,10 @@ unchanged.
   oldest `high` waiter, so only pinned and critical legs go before it. Its promotion clock starts at
   the plan's arrival, not the leg's.
 - **Decision 2 ("no task-level aging") is amended.** A task that fails its verify and comes back
-  keeps its age (R4, uncapped), so within its tier it moves back towards the head.
+  keeps its age (R4, uncapped), so within its tier it moves back towards the head. The kept age
+  depends on the scheduler's lookup supplying `age_anchor` (α2 of
+  plans/priority-at-later-gates-prd.md). Until α2 lands, a task leg's age runs from its plan's
+  arrival, so a returning task re-enters its tier at the back.
 - **The wait alarm stays at 12 h** (`verify_admission_wait_alarm_secs`), independent of the
   promotion period. The alarm reports how long a leg has waited, while promotion only limits its
   rank. The period is derived as the p95 wait, so an alarm tied to it would fire for about one leg

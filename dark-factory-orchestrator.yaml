@@ -975,8 +975,10 @@ verify_admission_task_slots: 3
 
 # TASK-VERIFY ADMISSION ORDER (priority; 2026-12-01, task 8261,
 # plans/priority-at-later-gates-prd.md 6.3). Within a role class, waiters go by
-# task_priority.order_key: tier, pin order, then age. A leg below 'high' rises one
-# tier per verify_admission_priority_age_secs waited since its plan arrived. That
+# task_priority.order_key: tier, pin order, then age. Until the scheduler's lookup
+# supplies age_anchor (that PRD's α2), age runs from the plan's arrival, so a task
+# back for another verify re-enters its tier at the back. A leg below 'high' rises
+# one tier per verify_admission_priority_age_secs waited since its plan arrived. That
 # period is what scripts/verify_admission_promotion_period.py printed for
 # 2026-11-17..2026-12-01: n=784 task-role legs, p95 2404 s, rounded up to the hour.
 # Roll back by setting 'arrival' (green tier: applies at the next reload_config).
