@@ -662,7 +662,9 @@ Conventions:
   harness serialization bug whose specimens are permanent once stored (and which made a task
   parser derive a wrong priority silently), so strip the fragment and resubmit rather than
   rewording around it. Override with metadata={'allow_mcp_markup': True} only when the markup
-  is quoted deliberately (e.g. documenting the leak). The authoritative pattern list and
+  is quoted deliberately. A CLEANUP of a leaked record (amending or redacting it) is not
+  such a case: describe the removed fragment in words (tag kinds and parameter names), never
+  by its literal tags, and do not set the override — the guard scans `reason` too. The authoritative pattern list and
   rationale live in fused_memory/server/markup_guard.py. The guard runs at the
   dispatch boundary, so it covers EVERY tool and EVERY string parameter — including
   add_system_record and update_memory, which never had a write-time check — and its
@@ -3374,7 +3376,8 @@ def create_mcp_server(
         fragment removed and any parameter the leak swallowed restored — resubmit
         it verbatim rather than rewording around it. Or set
         metadata={'allow_mcp_markup': True} if you are quoting the markup
-        deliberately. The check runs at the dispatch BOUNDARY, before this tool
+        deliberately; a CLEANUP of a leaked record is not that case — describe
+        the fragment in words instead and do not set the override. The check runs at the dispatch BOUNDARY, before this tool
         body is entered, so it covers every tool and every string parameter;
         :mod:`fused_memory.server.markup_guard` holds it and the rationale, the
         literals themselves are enumerated once, in :mod:`shared.toolcall_markup`,
@@ -3789,9 +3792,11 @@ def create_mcp_server(
         a permanent corpus specimen. A mcp_markup_detected rejection carries
         ``repaired_call``: the COMPLETE argument map with the fragment removed and
         any parameter the leak swallowed restored — resubmit it verbatim rather
-        than rewording around it. If you are quoting such markup DELIBERATELY
-        (documenting the leak itself), set metadata={'allow_mcp_markup': True}.
-        The check runs at the dispatch BOUNDARY, before this tool body is entered,
+        than rewording around it. If you are quoting such markup DELIBERATELY,
+        set metadata={'allow_mcp_markup': True}. A CLEANUP of a leaked record
+        (amending or redacting it) is not that case: describe the removed
+        fragment in words (tag kinds and parameter names) and do not set the
+        override. The check runs at the dispatch BOUNDARY, before this tool body is entered,
         so it covers every tool and every string parameter;
         :mod:`fused_memory.server.markup_guard` holds the boundary guard
         pattern list and the rationale; the literals themselves are enumerated
@@ -6183,6 +6188,14 @@ def create_mcp_server(
             metadata_mode: "merge" (default) or "replace". Replace swaps the
                 custom-provenance subset only — mem0-owned keys survive.
             reason: Why the record is being amended. Required with `content`.
+                The boundary markup guard scans this argument too: when the
+                amendment removes a leaked tool-call fragment, describe it by
+                structure (e.g. 'removed a leaked serialized tool-call fragment
+                (closing content tag + category parameter)'), never by its
+                literal tags, or the whole call is refused and nothing is
+                written. The neutral house wording is
+                ``fused_memory/reconciliation/prompts/__init__.py::LEAKED_FRAGMENT_CLEANUP_REASON``.
+                Do not reach for metadata={'allow_mcp_markup': True} to quote it.
             agent_id: Which agent is updating (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
