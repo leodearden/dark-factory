@@ -151,13 +151,12 @@ so both bind to real gates rather than to already-satisfied greps.
 
 ## θ — Durable fairness state across restarts
 
-**CANCELLED 2026-12-01 (Leo's ruling).** Task θ (3824) and its follow-on 6952 are cancelled: the
-skip-triggered automatic reservation is retired (gate 10128, task 12326), pin reservations are rebuilt
-from the durable pin queue on the first scheduler pass, and the remaining counters get their restart
-disposition at the scheduler restart-state gate (task 11063, the owner of what remains). κ (3826) no
-longer depends on θ and no longer covers boundary row 7. Every capability below is `OPEN` and MOOT; the
-block is retained as the record of the original design, and the `scheduler_fairness_state` delivered
-check is retired because that table will never exist.
+**CANCELLED 2026-12-01 (Leo's ruling).** Task θ (3824) and its follow-on 6952 are cancelled. The
+reasons are recorded once, in the annotation at θ in the PRD; task 11063 (the scheduler restart-state
+gate) owns the restart disposition of what remains. κ (3826) no longer depends on θ and no longer covers
+boundary row 7. Every capability below is `OPEN` and MOOT, and the block is retained as the record of
+the original design. The sidecar keeps the `scheduler_fairness_state` grep check unchanged, although
+that table will never exist, so that it still agrees with task 3824's record. The check gates nothing.
 
 | Capability | Binding | Verdict |
 |---|---|---|

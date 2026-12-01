@@ -331,16 +331,16 @@ tasks:
       _phase_select_scored; the free-module set read during scoring is never the acting
       basis
     verdict: PASS
-# θ (task 3824, "Durable fairness state across restarts") cancelled 2026-12-01 by Leo's ruling,
-# with its follow-on 6952: the skip-triggered automatic reservation is retired (gate 10128,
-# task 12326), pin reservations are rebuilt from the durable pin queue on the first scheduler
-# pass, and the remaining counters get their restart disposition at the scheduler restart-state
-# gate (task 11063). The block is retained as the record of the original design; every
-# capability is OPEN and MOOT, and the scheduler_fairness_state delivered check is retired
-# because that table will never exist.
 - label: θ
   task_id: 3824
   title: Durable fairness state across restarts
+  note: 'CANCELLED 2026-12-01 (Leo''s ruling), together with its follow-on task 6952. The reasons
+    are recorded once, in the annotation at θ in plans/scheduler-dispatch-scoring-and-lock-layer-prd.md;
+    task 11063 (the scheduler restart-state gate) owns the restart disposition of what remains.
+    The capability verdicts below are OPEN and MOOT, kept as the record of the original design.
+    κ (3826) no longer depends on this task, so its delivered_checks gate nothing. The
+    scheduler_fairness_state grep is kept unchanged, although that table will never exist, so
+    that this sidecar and task 3824''s metadata.delivered_checks still agree.'
   capabilities:
   - name: sibling-table-not-a-migration
     binding: 'capability→producer (self) — grep:orchestrator/src/orchestrator/run_store.py:70,
@@ -348,9 +348,11 @@ tasks:
       [MOOT 2026-12-01: task cancelled; no fairness table will be added.]'
     verdict: OPEN
     delivered_check:
-      kind: manual
-      reason: task 3824 cancelled 2026-12-01 (Leo); scheduler_fairness_state will never
-        be present, so the former grep check is retired
+      kind: grep
+      pattern: scheduler_fairness_state
+      paths:
+      - orchestrator/src/orchestrator/run_store.py
+      expect: present
   - name: no-restore-path-today
     binding: 'rejection-check — scheduler.py:6829 writes scheduler_state.json; the
       only reader is fused-memory read_scheduler_state. Confirmed absent restore at
