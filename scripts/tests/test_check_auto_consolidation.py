@@ -827,6 +827,26 @@ class TestRejections:
         assert result['reasons'] == ['not_live']
         assert result['read']['mode'] == 'dry_run'
 
+    async def test_backstop_summaries_alone_carry_no_executor_stats(self, world, capsys, tmp_path):
+        await backstop_summary(world, 'cycle-01')
+        await backstop_summary(world, 'cycle-02')
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)))
+
+        assert code == 1
+        assert result['reasons'] == ['no_executor_stats']
+        assert result['producers']['stage1_summaries'] == 'written'
+
+    async def test_a_newer_backstop_does_not_hide_the_unstaged_summary(self, world, capsys, tmp_path):
+        await stage1_cycle(world, 'cycle-01', config=unstaged_config())
+        await backstop_summary(world, 'cycle-02')
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)))
+
+        assert code == 0
+        assert result['reasons'] == ['not_live']
+        assert result['read']['mode'] == 'unstaged'
+
     async def test_no_stage1_summary_is_never_healthy(self, world, capsys, tmp_path):
         code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)))
 
