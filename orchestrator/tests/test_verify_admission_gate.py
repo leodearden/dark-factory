@@ -209,8 +209,7 @@ class TestAdmissionPriority:
     def test_the_wiring_is_a_frozen_value(self):
         wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, wiring).lookup = None
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, wiring, 'lookup', None)
 
     def test_a_plan_keeps_its_wiring_on_itself_and_every_request(self):
         wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
