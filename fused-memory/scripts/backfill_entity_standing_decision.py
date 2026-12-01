@@ -87,7 +87,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from fused_memory.config.checkout_anchor import CHECKOUT_ROOT, anchor_at_checkout
 from fused_memory.reconciliation.standing_decision_constants import (
@@ -100,6 +100,9 @@ from fused_memory.reconciliation.standing_decision_writer import (
 )
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 from fused_memory.utils.validation import is_full_uuid
+
+if TYPE_CHECKING:
+    from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord
 
 logger = logging.getLogger(__name__)
 
@@ -492,7 +495,18 @@ WRITE_REASON = (
 ERROR_OUTCOMES = frozenset({'stamp_error'})
 
 
-async def run_backfill(memory_service: Any, *, apply: bool) -> dict[str, Any]:
+class ActiveStandingDecisionReader(Protocol):
+    """The one ledger read the migration's idempotence check makes: is there
+    already an active standing decision for this entity?"""
+
+    async def get_active_entity_standing_decision(
+        self, project_id: str, entity_uuid: str
+    ) -> ReconLedgerRecord | None: ...
+
+
+async def run_backfill(
+    memory_service: Any, *, ledger: ActiveStandingDecisionReader | None, apply: bool
+) -> dict[str, Any]:
     """Read the live state, plan, then (when applying) write the row and stamps.
 
     ORDER IS LOAD-BEARING and NOT reversible: **the ledger row is written
@@ -512,7 +526,11 @@ async def run_backfill(memory_service: Any, *, apply: bool) -> dict[str, Any]:
     rows in a report that otherwise reads as a completed sweep.
 
     Args:
-        memory_service: A live service with ``recon_ledger`` attached.
+        memory_service: The service the reads, the stamps and β's ``--apply``
+            write go through. β reads its own ``recon_ledger``, so on
+            ``--apply`` that must be the same ledger as *ledger*.
+        ledger: The reader the idempotence check consults. ``None`` raises
+            ``LedgerUnavailable`` before anything is read.
         apply: ``False`` (the default everywhere) rehearses every read and
             decision and withholds only the writes.
 
@@ -521,20 +539,18 @@ async def run_backfill(memory_service: Any, *, apply: bool) -> dict[str, Any]:
         (``would_write`` / ``written`` / ``already_migrated``) and one row per
         stamp target (``would_stamp`` / ``stamped`` / ``stamp_error``).
     """
-    # The ledger is read for the idempotence check BEFORE β ever sees the
-    # service, so an unwired one would surface here as an opaque
-    # ``AttributeError`` on ``None`` — precisely the failure β's typed
-    # LedgerUnavailable was introduced to replace for η's direct callers. Raise
-    # β's own error rather than minting a second one, so both the migration's
-    # read and its write report an unwired ledger identically (INV-5).
-    ledger = getattr(memory_service, 'recon_ledger', None)
+    # The handed ledger is read for the idempotence check BEFORE β ever sees
+    # the service, so a missing one would surface here as an opaque
+    # ``AttributeError`` on ``None``. Raise β's own typed error rather than
+    # minting a second one, so the migration's read and its write report an
+    # absent ledger identically (INV-5).
     if ledger is None:
         raise LedgerUnavailable(
-            'backfill_entity_standing_decision: no recon_ledger wired on '
-            f'memory_service for project {PROJECT_ID!r} — the migration cannot '
+            'backfill_entity_standing_decision: no recon ledger was handed to '
+            f'run_backfill for project {PROJECT_ID!r} — the migration cannot '
             'tell whether the row already exists, and must not guess; hint: '
-            'attach a ReconLedgerStore before calling (main() does this from '
-            'the configured reconciliation data_dir).'
+            'pass an opened ReconLedgerStore as `ledger` (main() opens one '
+            'from the configured reconciliation data_dir).'
         )
 
     source_record = await memory_service.get_memory_by_id(PROJECT_ID, SOURCE_MEMORY_ID)
@@ -1044,7 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
                 config=config,
                 recon_ledger=ledger,  # pyright: ignore[reportArgumentType]  # debt: ticket tkt_0RXKZGEJD99YYJKK10805NVG3Q
             ) as (_, memory):
-                report = await run_backfill(memory, apply=args.apply)
+                report = await run_backfill(memory, ledger=ledger, apply=args.apply)
             # Which file, what was at it, and whether anything reads it —
             # carried in the ARTIFACT, on every run. A report that named none of
             # these could not tell a landed migration from one that seeded an
