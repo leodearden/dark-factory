@@ -857,6 +857,73 @@ RAISING_SITES = [
             _MEMORY_ID, project_id='test', metadata_patch={'k': 'v'}, causation_id=cid,
         ),
     ),
+    RaisingSite(
+        id='reassign_edge',
+        operation='reassign_edge',
+        target=('graphiti', 'reassign_edge'),
+        call=lambda svc, cid: svc.reassign_edge(
+            'edge-1', 'node-2', which_end='target', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='refresh_entity_summary',
+        operation='refresh_entity_summary',
+        target=('graphiti', 'refresh_entity_summary'),
+        call=lambda svc, cid: svc.refresh_entity_summary(
+            entity_uuid='entity-1', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='set_entity_summary',
+        operation='set_entity_summary',
+        target=('graphiti', 'set_entity_summary'),
+        call=lambda svc, cid: svc.set_entity_summary(
+            entity_uuid='entity-1', summary='s', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='rename_entity',
+        operation='rename_entity',
+        target=('graphiti', 'rename_entity_node'),
+        call=lambda svc, cid: svc.rename_entity(
+            new_name='N', entity_uuid='entity-1', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='rebuild_entity_summaries',
+        operation='rebuild_entity_summaries',
+        target=('graphiti', 'detect_stale_with_edges'),
+        call=lambda svc, cid: svc.rebuild_entity_summaries(
+            project_id='test', force=False, dry_run=False, causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='merge_entities',
+        operation='merge_entities',
+        target=('graphiti', 'merge_entities'),
+        call=lambda svc, cid: svc.merge_entities(
+            'entity-deprecated', 'entity-surviving', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='delete_entity',
+        operation='delete_entity',
+        target=('graphiti', 'delete_entity'),
+        call=lambda svc, cid: svc.delete_entity(
+            'entity-1', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='ensure_entity_node',
+        operation='ensure_entity_node',
+        target=('graphiti', '_mint_entity_node'),
+        call=lambda svc, cid: svc.ensure_entity_node(
+            'Task 1', project_id='test', causation_id=cid,
+        ),
+        arm=lambda svc: setattr(
+            svc.graphiti, 'get_nodes_by_exact_name', AsyncMock(return_value=[]),
+        ),
+    ),
 ]
 
 

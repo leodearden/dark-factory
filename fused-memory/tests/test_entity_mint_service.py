@@ -370,6 +370,7 @@ class TestWriteJournal:
         assert kwargs['success'] is False
         assert kwargs['result_summary']['status'] == 'refused'
         assert kwargs['result_summary']['error_type'] == 'EntityMintAmbiguousName'
+        assert kwargs['error'] == 'EntityMintAmbiguousName'
 
     @pytest.mark.asyncio
     async def test_a_lock_busy_refusal_is_journalled_as_refused(self, service):
@@ -387,6 +388,7 @@ class TestWriteJournal:
         kwargs = journal.log_write_op.await_args.kwargs
         assert kwargs['success'] is False
         assert kwargs['result_summary']['error_type'] == 'EntityMintLockBusy'
+        assert kwargs['error'] == 'EntityMintLockBusy'
 
     @pytest.mark.asyncio
     async def test_a_backend_failure_is_journalled_and_re_raised(self, service):
