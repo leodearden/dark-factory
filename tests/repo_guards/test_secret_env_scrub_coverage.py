@@ -77,15 +77,20 @@ def _verify_leg_roots() -> set[str]:
     }
 
 
-def _workspace_member_roots() -> set[str]:
-    pyproject = tomllib.loads((REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8'))
-    members = pyproject['tool']['uv']['workspace']['members']
-    return {f'{m}/tests' for m in members if (REPO_ROOT / m / 'tests').is_dir()}
+def _workspace_member_roots(repo_root: Path) -> set[str]:
+    pyproject = tomllib.loads((repo_root / 'pyproject.toml').read_text(encoding='utf-8'))
+    member_patterns = pyproject['tool']['uv']['workspace']['members']
+    return {
+        (member / 'tests').relative_to(repo_root).as_posix()
+        for pattern in member_patterns
+        for member in repo_root.glob(pattern)
+        if (member / 'tests').is_dir()
+    }
 
 
 @functools.cache
 def verify_test_roots() -> frozenset[str]:
-    return frozenset(_verify_leg_roots() | _workspace_member_roots())
+    return frozenset(_verify_leg_roots() | _workspace_member_roots(REPO_ROOT))
 
 
 def _binding_defect(root: str) -> str | None:
@@ -139,8 +144,44 @@ def test_the_root_derivation_is_not_vacuous() -> None:
     assert 'tests/repo_guards' in _verify_leg_roots(), sorted(_verify_leg_roots())
 
 
+@pytest.mark.parametrize(
+    ('test_command', 'roots'),
+    [
+        ('uv run --directory x pytest tests/', {'x/tests'}),
+        ('uv run --project shared pytest tests/a/ b/tests/', {'tests/a', 'b/tests'}),
+        ('uv run --directory x pytest tests/ -n auto --timeout=300', {'x/tests'}),
+        ('uv run --directory x ruff check .', set()),
+    ],
+    ids=['leg-cwd-joined', 'repo-relative-targets', 'options-ignored', 'not-pytest'],
+)
+def test_the_root_deriver_maps_a_legible_leg_to_its_roots(test_command: str, roots: set[str]) -> None:
+    assert _pytest_roots('m', test_command) == roots
+
+
+@pytest.mark.parametrize(
+    'test_command',
+    ['cd x && uv run pytest tests/ && echo', 'make test', 'uv run pytest'],
+    ids=['chained', 'opaque', 'no-targets'],
+)
+def test_the_root_deriver_fails_loudly_on_a_leg_it_cannot_read(test_command: str) -> None:
+    with pytest.raises(AssertionError, match='cannot derive'):
+        _pytest_roots('m', test_command)
+
+
+def test_workspace_member_globs_expand_to_each_member_with_tests(tmp_path: Path) -> None:
+    (tmp_path / 'pyproject.toml').write_text(
+        '[tool.uv.workspace]\nmembers = ["solo", "packages/*", "untested"]\n', encoding='utf-8'
+    )
+    for tests_dir in ('solo/tests', 'packages/a/tests', 'packages/b/tests'):
+        (tmp_path / tests_dir).mkdir(parents=True)
+    (tmp_path / 'packages/c').mkdir()
+    (tmp_path / 'untested').mkdir()
+
+    assert _workspace_member_roots(tmp_path) == {'solo/tests', 'packages/a/tests', 'packages/b/tests'}
+
+
 _SUPPRESSED_BLOCK = (
-    'from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK\n'
+    'from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_<ticket id>\n'
     '    scrub_secret_env as scrub_secret_env,\n'
     ')\n'
 )
