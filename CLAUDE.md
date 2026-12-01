@@ -374,7 +374,7 @@ serves them all, in that server's reconciliation data dir:
 `/home/leo/src/dark-factory/data/reconciliation/tickets.db`. `data/` is
 untracked, so no worktree has one, and `fused-memory/data/tickets.db` is a
 0-byte decoy. The location's one home is
-`fused-memory/src/fused_memory/server/main.py::resolve_data_dir`
+`fused-memory/src/fused_memory/config/checkout_anchor.py::resolve_data_dir`
 (`reconciliation.data_dir` in `fused-memory/config/config.yaml`, overridable by
 `RECONCILIATION_DATA_DIR`). WHAT SHAPE it is: its key is not a task store's
 `id`, and the same tool answers with `--db`.
