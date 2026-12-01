@@ -1,0 +1,303 @@
+"""Every test that spawns ``sys.executable`` to run a workspace package passes an explicit env.
+
+A fresh interpreter gets none of the conftest ``sys.path`` inserts. From a
+repo-root cwd it can bind a member directory as a namespace package, and on
+another checkout's venv it imports THAT checkout's code. Task 6932 closes the
+class with ``df_pytest_child_env.workspace_child_env``; this guard keeps new
+first-party children from inheriting the ambient resolution without anyone
+deciding it.
+"""
+from __future__ import annotations
+
+import ast
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+from textwrap import dedent
+
+import pytest
+from pytest_config_discovery import workspace_members
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+from df_pytest_child_env import workspace_package_names
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SPAWN_CALLEES = frozenset(
+    {'run', 'Popen', 'call', 'check_call', 'check_output', 'create_subprocess_exec'},
+)
+_ENV_BLIND_FLAG = re.compile(r'-[bBdhiOPqsSuvVx]*[IE][bBdEhiIOPqsSuvVx]*')
+_VENDORED_PARTS = frozenset({'graphiti', 'mem0', 'taskmaster-ai'})
+MIN_FIRST_PARTY_CHILDREN = 30
+_UNIT_PACKAGES = frozenset({'escalation', 'shared', 'orchestrator'})
+
+Bindings = Mapping[str, list[ast.expr]]
+
+
+@dataclass(frozen=True)
+class FirstPartyChild:
+    relpath: str
+    lineno: int
+    kind: str
+    passes_env: bool
+
+    def __str__(self) -> str:
+        return f'{self.relpath}:{self.lineno} [{self.kind}]'
+
+
+def _terminal_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _name_bindings(tree: ast.Module) -> dict[str, list[ast.expr]]:
+    bindings: dict[str, list[ast.expr]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                bindings.setdefault(target.id, []).append(value)
+    return bindings
+
+
+def _text(node: ast.expr, bindings: Bindings, resolving: frozenset[str] = frozenset()) -> str | None:
+    """The string *node* spells, as far as this module's literals and bindings show it."""
+    match node:
+        case ast.Constant(value=str() as value):
+            return value
+        case ast.JoinedStr(values=parts):
+            return ''.join(
+                part.value for part in parts
+                if isinstance(part, ast.Constant) and isinstance(part.value, str)
+            )
+        case ast.BinOp(left=left, op=ast.Add(), right=right):
+            known = [
+                text for side in (left, right)
+                if (text := _text(side, bindings, resolving)) is not None
+            ]
+            return ''.join(known) if known else None
+        case ast.Name(id=name) if name in bindings and name not in resolving:
+            known = [
+                text for value in bindings[name]
+                if (text := _text(value, bindings, resolving | {name})) is not None
+            ]
+            return '\n'.join(known) if known else None
+        case ast.Call(func=func, args=[argument]) if _terminal_name(func) == 'dedent':
+            return _text(argument, bindings, resolving)
+        case _:
+            return None
+
+
+def _argv(call: ast.Call) -> list[ast.expr] | None:
+    callee = _terminal_name(call.func)
+    if callee == 'create_subprocess_exec':
+        return list(call.args)
+    if callee in SPAWN_CALLEES and call.args and isinstance(call.args[0], ast.List | ast.Tuple):
+        return list(call.args[0].elts)
+    return None
+
+
+def _is_sys_executable(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.Attribute) and node.attr == 'executable'
+        and isinstance(node.value, ast.Name) and node.value.id == 'sys'
+    )
+
+
+def _import_pattern(packages: frozenset[str]) -> re.Pattern[str]:
+    alternation = '|'.join(re.escape(package) for package in sorted(packages))
+    return re.compile(rf'(?:^|;)\s*(?:from|import)\s+(?:{alternation})\b', re.MULTILINE)
+
+
+def _runs_workspace_package(option: str, operand: str, packages: frozenset[str]) -> bool:
+    if option == '-m':
+        return operand.split('.')[0] in packages
+    return _import_pattern(packages).search(operand) is not None
+
+
+def _first_party_kind(
+    argv: list[ast.expr], bindings: Bindings, packages: frozenset[str],
+) -> str | None:
+    """``'-m'`` or ``'-c'`` when *argv* runs a workspace package on an env-reading interpreter."""
+    if not argv or not _is_sys_executable(argv[0]):
+        return None
+    arguments = iter(argv[1:])
+    for argument in arguments:
+        option = _text(argument, bindings)
+        if option is not None and _ENV_BLIND_FLAG.fullmatch(option):
+            return None
+        if option in ('-m', '-c'):
+            operand_node = next(arguments, None)
+            operand = None if operand_node is None else _text(operand_node, bindings)
+            if operand is not None and _runs_workspace_package(option, operand, packages):
+                return option
+            return None
+    return None
+
+
+def first_party_children(
+    source: str, relpath: str, packages: frozenset[str],
+) -> list[FirstPartyChild]:
+    """The ``sys.executable -m/-c`` spawns in *source* that run one of *packages*."""
+    tree = ast.parse(source, filename=relpath)
+    bindings = _name_bindings(tree)
+    children = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        argv = _argv(node)
+        kind = None if argv is None else _first_party_kind(argv, bindings, packages)
+        if kind is not None:
+            passes_env = any(keyword.arg == 'env' for keyword in node.keywords)
+            children.append(FirstPartyChild(relpath, node.lineno, kind, passes_env))
+    return sorted(children, key=lambda child: child.lineno)
+
+
+def _unit_scan(source: str) -> list[FirstPartyChild]:
+    return first_party_children(dedent(source), 'unit.py', _UNIT_PACKAGES)
+
+
+@pytest.mark.parametrize(
+    ('source', 'kind', 'passes_env'),
+    [
+        ("subprocess.run([sys.executable, '-m', 'escalation.archive'])", '-m', False),
+        (
+            """
+            probe = 'import shared.x'
+            subprocess.run([sys.executable, '-c', probe])
+            """,
+            '-c', False,
+        ),
+        (
+            """
+            probe = ('import sys; import orchestrator.y as y; ' 'print(y)')
+            subprocess.run([sys.executable, '-c', probe], capture_output=True)
+            """,
+            '-c', False,
+        ),
+        (
+            '''
+            PROBE = """import json
+            import os
+            import shared.z
+            """
+            def spawn():
+                return subprocess.run([sys.executable, '-c', PROBE])
+            ''',
+            '-c', False,
+        ),
+        (
+            """
+            async def spawn(e):
+                await asyncio.create_subprocess_exec(
+                    sys.executable, '-c', 'from orchestrator.cli import main', env=e,
+                )
+            """,
+            '-c', True,
+        ),
+        (
+            """
+            def spawn(src):
+                probe = textwrap.dedent('''
+                    import json
+                    from escalation import queue
+                ''')
+                return subprocess.check_output([sys.executable, '-S', '-c', probe])
+            """,
+            '-c', False,
+        ),
+        (
+            "subprocess.Popen((sys.executable, '-c', f'import sys; {x}; import shared.q'))",
+            '-c', False,
+        ),
+        (
+            "subprocess.run([sys.executable, '-c', 'import os; ' + 'import shared.p'])",
+            '-c', False,
+        ),
+    ],
+    ids=[
+        'dash-m', 'named-probe', 'implicit-concat-after-semicolon', 'module-triple-quoted',
+        'create-subprocess-exec-with-env', 'dedent-probe', 'f-string-parts', 'plus-concat',
+    ],
+)
+def test_scanner_finds_first_party_children(source: str, kind: str, passes_env: bool) -> None:
+    found = _unit_scan(source)
+
+    assert [(child.kind, child.passes_env) for child in found] == [(kind, passes_env)]
+
+
+@pytest.mark.parametrize(
+    'source',
+    [
+        "subprocess.run([sys.executable, '-c', 'import json'])",
+        "subprocess.run([sys.executable, '-c', 'import sys; print(1)'])",
+        "subprocess.run([sys.executable, '-m', 'pytest'])",
+        "subprocess.run([sys.executable, '-I', '-c', 'import shared'])",
+        "subprocess.run([sys.executable, '-c', 'import shared_helpers'])",
+        "subprocess.run([python, '-c', 'import shared'])",
+    ],
+    ids=['stdlib', 'stdlib-after-semicolon', 'third-party-m', 'isolated', 'word-boundary',
+         'not-sys-executable'],
+)
+def test_scanner_ignores_children_that_run_no_workspace_package(source: str) -> None:
+    assert _unit_scan(source) == []
+
+
+def _scanned_test_dirs() -> list[Path]:
+    member_dirs = [REPO_ROOT / member / 'tests' for member in workspace_members()]
+    return [*member_dirs, REPO_ROOT / 'tests', REPO_ROOT / 'scripts' / 'tests']
+
+
+@cache
+def _live_children() -> tuple[FirstPartyChild, ...]:
+    packages = workspace_package_names()
+    children: list[FirstPartyChild] = []
+    for test_dir in _scanned_test_dirs():
+        for path in sorted(test_dir.rglob('*.py')):
+            relpath = path.relative_to(REPO_ROOT)
+            if _VENDORED_PARTS & set(relpath.parts):
+                continue
+            source = path.read_text(encoding='utf-8')
+            if 'sys.executable' in source:
+                children.extend(first_party_children(source, relpath.as_posix(), packages))
+    return tuple(children)
+
+
+def test_the_live_scan_finds_the_first_party_children() -> None:
+    found = _live_children()
+
+    assert len(found) >= MIN_FIRST_PARTY_CHILDREN, (
+        f'only {len(found)} first-party sys.executable children found under '
+        f'{[str(d.relative_to(REPO_ROOT)) for d in _scanned_test_dirs()]}; at least '
+        f'{MIN_FIRST_PARTY_CHILDREN} existed when this guard was written, so the scanner '
+        'or the directory walk has most likely stopped seeing them.'
+    )
+
+
+def test_every_first_party_child_passes_an_explicit_env() -> None:
+    offenders = [child for child in _live_children() if not child.passes_env]
+
+    assert not offenders, (
+        f'{len(offenders)} test child interpreter(s) run a workspace package without env=:\n'
+        + ''.join(f'  {child}\n' for child in offenders)
+        + '\nA fresh interpreter gets none of the conftest sys.path inserts. From a '
+        'repo-root cwd it can bind a member directory as a namespace package; on another '
+        "checkout's venv it imports THAT checkout's code.\n"
+        'Remedy: `from df_pytest_child_env import workspace_child_env` and pass '
+        '`env=workspace_child_env()`, or `env=workspace_child_env(<base mapping>)` when the '
+        'child needs other env changes.\n'
+        'Limit: this guard reads literal argv at spawn calls only. It does not check '
+        'script-path children, argv built elsewhere, or whether a given env actually '
+        'carries the src dirs.'
+    )
