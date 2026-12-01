@@ -878,6 +878,8 @@ class TestFailedInvocationsAreRecorded:
         self, config, git_ops, task_assignment, monkeypatch
     ):
         stub = _RefusedDebuggerStub()
+        # Not the default, so the record must come from the backend _invoke resolved.
+        monkeypatch.setattr(config.backends, 'debugger', 'zcode')
         workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
         monkeypatch.setattr(
@@ -889,7 +891,7 @@ class TestFailedInvocationsAreRecorded:
         failures = workflow.metrics.failed_invocations
         assert failures
         assert [f.role for f in failures] == ['debugger'] * stub.calls.count('debugger')
-        assert all(f.backend == 'claude' for f in failures)
+        assert all(f.backend == 'zcode' for f in failures)
         assert all(f.result is stub.refusal for f in failures)
 
     async def test_a_run_without_failures_records_none(
