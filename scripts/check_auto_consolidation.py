@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import re
 import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
@@ -125,6 +126,7 @@ class Reason(StrEnum):
     NO_PASS_CALIBRATION = 'no_pass_calibration'
     OPEN_RECORD = 'open_record'
     LIVE_AND_CLEAN = 'live_and_clean'
+    THRESHOLDS_UNREADABLE = 'thresholds_unreadable'
 
 
 class SubjectKind(StrEnum):
@@ -338,6 +340,117 @@ def open_watched_records(
 
 
 # --------------------------------------------------------------------------- #
+# The rejection alarm's thresholds
+# --------------------------------------------------------------------------- #
+
+
+class ThresholdsUnreadable(Exception):
+    """The thresholds file is missing, or is not exactly the flat ``key: number`` mapping of :class:`Thresholds`."""
+
+
+def _count(minimum: int) -> Any:
+    return field(metadata={'minimum': minimum})
+
+
+def _share() -> Any:
+    return field(metadata={'share': True})
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    """The rejection alarm's figures; an alarm fires at >= its value (PRD rho2)."""
+
+    window_days: int = _count(minimum=1)
+    min_ruled_proposals: int = _count(minimum=0)
+    rejected_share_alarm: float = _share()
+    reason_code_original_rejections_alarm: int = _count(minimum=1)
+    members_key_fresh_rejections_alarm: int = _count(minimum=1)
+    open_blocking_records_alarm: int = _count(minimum=1)
+
+    def __post_init__(self) -> None:
+        for spec in dataclasses.fields(self):
+            value = getattr(self, spec.name)
+            if spec.metadata.get('share'):
+                valid = isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= 1
+                wanted = 'a share in [0, 1]'
+            else:
+                minimum = spec.metadata['minimum']
+                valid = type(value) is int and value >= minimum
+                wanted = f'an integer >= {minimum}'
+            if not valid:
+                raise ValueError(f'{spec.name}: {value!r} is not {wanted}')
+
+
+_BLANK_OR_COMMENT = re.compile(r'[ \t]*(?:#.*)?')
+_ENTRY = re.compile(r'(?P<key>[A-Za-z_][A-Za-z0-9_]*):[ \t]+(?P<value>[^\s#]+)(?:[ \t]+#.*)?')
+_INTEGER = re.compile(r'-?(?:0|[1-9][0-9]*)')
+_DECIMAL = re.compile(r'-?(?:[0-9]+\.[0-9]*|\.[0-9]+)')
+
+
+@dataclass(frozen=True)
+class _Entry:
+    lineno: int
+    text: str
+
+
+def _integer(path: Path, entries: Mapping[str, _Entry], key: str) -> int:
+    entry = entries[key]
+    if not _INTEGER.fullmatch(entry.text):
+        raise ThresholdsUnreadable(f'{path}: line {entry.lineno}: {key}: {entry.text!r} is not an integer')
+    return int(entry.text)
+
+
+def _decimal(path: Path, entries: Mapping[str, _Entry], key: str) -> float:
+    entry = entries[key]
+    if not (_INTEGER.fullmatch(entry.text) or _DECIMAL.fullmatch(entry.text)):
+        raise ThresholdsUnreadable(f'{path}: line {entry.lineno}: {key}: {entry.text!r} is not a number')
+    return float(entry.text)
+
+
+def _entries(path: Path) -> dict[str, _Entry]:
+    """Every ``key: value`` line of *path*; any other line but a blank or a ``#`` comment is refused."""
+    try:
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ThresholdsUnreadable(f'{path}: {type(exc).__name__}: {exc}') from exc
+    entries: dict[str, _Entry] = {}
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if _BLANK_OR_COMMENT.fullmatch(line):
+            continue
+        entry = _ENTRY.fullmatch(line)
+        if entry is None:
+            raise ThresholdsUnreadable(f'{path}: line {lineno}: not a `key: number` line: {line!r}')
+        if entry['key'] in entries:
+            raise ThresholdsUnreadable(f'{path}: line {lineno}: {entry["key"]}: duplicate key')
+        entries[entry['key']] = _Entry(lineno=lineno, text=entry['value'])
+    expected = {spec.name for spec in dataclasses.fields(Thresholds)}
+    unknown, missing = sorted(entries.keys() - expected), sorted(expected - entries.keys())
+    if unknown or missing:
+        raise ThresholdsUnreadable(f'{path}: unknown keys {unknown}, missing keys {missing}')
+    return entries
+
+
+def read_thresholds(path: Path) -> Thresholds:
+    """The thresholds in *path*, which may hold only blank lines, ``#`` comments and ``key: number`` lines.
+
+    A subset of YAML the standard library can read: every :class:`Thresholds`
+    field exactly once, nothing else.
+    """
+    entries = _entries(path)
+    try:
+        return Thresholds(
+            window_days=_integer(path, entries, 'window_days'),
+            min_ruled_proposals=_integer(path, entries, 'min_ruled_proposals'),
+            rejected_share_alarm=_decimal(path, entries, 'rejected_share_alarm'),
+            reason_code_original_rejections_alarm=_integer(path, entries, 'reason_code_original_rejections_alarm'),
+            members_key_fresh_rejections_alarm=_integer(path, entries, 'members_key_fresh_rejections_alarm'),
+            open_blocking_records_alarm=_integer(path, entries, 'open_blocking_records_alarm'),
+        )
+    except ValueError as exc:
+        raise ThresholdsUnreadable(f'{path}: {exc}') from exc
+
+
+# --------------------------------------------------------------------------- #
 # The checks
 # --------------------------------------------------------------------------- #
 
@@ -407,7 +520,35 @@ def live_clean(conn: sqlite3.Connection, target: Target, summaries: Sequence[Sta
     )
 
 
-def evaluate(check: Check, conn: sqlite3.Connection, target: Target) -> CheckResult:
+def rejections(
+    conn: sqlite3.Connection,
+    target: Target,
+    summaries: Sequence[Stage1Summary],
+    *,
+    now: datetime,
+    thresholds_path: Path,
+) -> CheckResult:
+    """The monthly alarm: it holds while the service is not live, else every threshold must hold."""
+    found = executor_summary(summaries)
+    mode = None if found is None else found.stats.get(MODE_STAT)
+    read: dict[str, Any] = {'mode': mode, 'thresholds': str(thresholds_path)}
+    if mode != LIVE_MODE:
+        return CheckResult(check=Check.REJECTIONS, verdict=Verdict.PASS, reasons=(Reason.NOT_LIVE,), read=read)
+    try:
+        read_thresholds(thresholds_path)
+    except ThresholdsUnreadable as exc:
+        return CheckResult(
+            check=Check.REJECTIONS,
+            verdict=Verdict.FAIL,
+            reasons=(Reason.THRESHOLDS_UNREADABLE,),
+            read={**read, 'thresholds_error': str(exc)},
+        )
+    raise NotImplementedError(Check.REJECTIONS)
+
+
+def evaluate(
+    check: Check, conn: sqlite3.Connection, target: Target, *, now: datetime, thresholds_path: Path,
+) -> CheckResult:
     """*check* over the open ledger; a project with no Stage 1 summary fails as ``no_producer``."""
     summaries = read_stage1_summaries(conn, target.project_id)
     base_read = {'ledger': str(target.ledger), 'project_id': target.project_id, **_summaries_read(summaries)}
@@ -424,7 +565,7 @@ def evaluate(check: Check, conn: sqlite3.Connection, target: Target) -> CheckRes
     elif check is Check.LIVE_CLEAN:
         result = live_clean(conn, target, summaries)
     else:
-        raise NotImplementedError(check)
+        result = rejections(conn, target, summaries, now=now, thresholds_path=thresholds_path)
     return dataclasses.replace(
         result,
         producers={'stage1_summaries': ProducerState.WRITTEN, **result.producers},
@@ -479,10 +620,10 @@ def resolve_target(args: argparse.Namespace) -> Target:
     )
 
 
-def check_target(check: Check, target: Target) -> CheckResult:
+def check_target(check: Check, target: Target, *, now: datetime, thresholds_path: Path) -> CheckResult:
     conn = open_ledger_readonly(target.ledger)
     try:
-        return evaluate(check, conn, target)
+        return evaluate(check, conn, target, now=now, thresholds_path=thresholds_path)
     except sqlite3.Error as exc:
         raise _sqlite_failure(target.ledger, exc) from exc
     finally:
@@ -494,7 +635,7 @@ def run(args: argparse.Namespace, *, now: datetime) -> int:
     check = Check(args.check)
     try:
         target = resolve_target(args)
-        result = check_target(check, target)
+        result = check_target(check, target, now=now, thresholds_path=args.thresholds)
     except LedgerUnreadable as exc:
         result = CheckResult(
             check=check,
