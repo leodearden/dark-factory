@@ -348,7 +348,11 @@ change needs its own task.
    `retry_cap_trip.requeue_cause = 'reviewer_transient'`, not `'provider_server_error'`. The
    `triage_reviewer_errors` branch in `orchestrator/src/orchestrator/workflow.py::TaskWorkflow`
    stamps `RequeueCause.REVIEWER_TRANSIENT` on every requeue-eligible reviewer panel, 5xx
-   included. No production code outside `workflow.py` reads either value. Open question: should
+   included. No production code outside `workflow.py` branches on either value, but
+   `orchestrator/src/orchestrator/digest.py::escalation_cause` aggregates it into the digest's
+   dominant-category line and the EWA pause reason
+   (`orchestrator/src/orchestrator/harness.py::_ewa_trip_reason`), so a mixed-arm outage reports
+   split causes, e.g. `retry_cap_exhausted(3/4 provider_server_error)`. Open question: should
    review-arm 5xx requeues carry `PROVIDER_SERVER_ERROR`?
 2. That L1's `Last provider error:` line is the reviewer failure record (e.g.
    `reviewer_comprehensive kind=server_error api_error_status=529 detail=agent API error: HTTP 529 ...`),
