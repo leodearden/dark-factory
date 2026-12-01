@@ -15,20 +15,20 @@ Coverage is **complete**: every category scrolled as many points as `count_by_me
 
 | project | collection | collection points | counted | residue | complete |
 | --- | --- | ---: | ---: | ---: | --- |
-| `dark_factory` | `fused_dark_factory` | 40,584 | 40,584 | +0 | yes |
-| `reify` | `fused_reify` | 41,785 | 41,785 | +0 | yes |
+| `dark_factory` | `fused_dark_factory` | 40,829 | 40,829 | +0 | yes |
+| `reify` | `fused_reify` | 41,909 | 41,909 | +0 | yes |
 
 | project | category | expected | recount | scrolled | delta |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `dark_factory` | `observations_and_summaries` | 28,033 | 28,033 | 28,033 | +0 |
-| `dark_factory` | `preferences_and_norms` | 2,467 | 2,467 | 2,467 | +0 |
-| `dark_factory` | `procedural_knowledge` | 10,060 | 10,060 | 10,060 | +0 |
+| `dark_factory` | `observations_and_summaries` | 28,181 | 28,181 | 28,181 | +0 |
+| `dark_factory` | `preferences_and_norms` | 2,478 | 2,478 | 2,478 | +0 |
+| `dark_factory` | `procedural_knowledge` | 10,146 | 10,146 | 10,146 | +0 |
 | `dark_factory` | `decisions_and_rationale` | 24 | 24 | 24 | +0 |
 | `dark_factory` | `entities_and_relations` | 0 | 0 | 0 | +0 |
 | `dark_factory` | `temporal_facts` | 0 | 0 | 0 | +0 |
-| `reify` | `observations_and_summaries` | 31,311 | 31,311 | 31,311 | +0 |
-| `reify` | `preferences_and_norms` | 2,168 | 2,168 | 2,168 | +0 |
-| `reify` | `procedural_knowledge` | 8,225 | 8,225 | 8,225 | +0 |
+| `reify` | `observations_and_summaries` | 31,369 | 31,369 | 31,369 | +0 |
+| `reify` | `preferences_and_norms` | 2,172 | 2,172 | 2,172 | +0 |
+| `reify` | `procedural_knowledge` | 8,287 | 8,287 | 8,287 | +0 |
 | `reify` | `decisions_and_rationale` | 18 | 18 | 18 | +0 |
 | `reify` | `entities_and_relations` | 45 | 45 | 45 | +0 |
 | `reify` | `temporal_facts` | 18 | 18 | 18 | +0 |
@@ -43,9 +43,9 @@ On the **(all)** row the three canonical columns count (project, topic) CELLS �
 
 | scope | records | `topic` present | coverage | distinct topics | 1 canonical | 0 canonical | >1 canonical |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `dark_factory` | 40,584 | 3,767 | 9.282% | 2,080 | 85 | 1,995 | 0 |
-| `reify` | 41,785 | 2,289 | 5.478% | 1,406 | 122 | 1,284 | 0 |
-| **(all)** | 82,369 | 6,056 | 7.3523% | 3,481 | 207 | 3,279 | 0 |
+| `dark_factory` | 40,829 | 3,802 | 9.312% | 2,102 | 85 | 2,017 | 0 |
+| `reify` | 41,909 | 2,307 | 5.5048% | 1,423 | 122 | 1,301 | 0 |
+| **(all)** | 82,738 | 6,109 | 7.3835% | 3,520 | 207 | 3,318 | 0 |
 
 ### Canonical uniqueness
 
@@ -71,8 +71,8 @@ The standing re-measurement of gate **3626**'s recipe: **item 3** is the non-con
 
 | scope | distinct topics | conforming (item 3) | non-conforming (item 3) | `canonical: true` topics | conforming (item 4) | non-conforming (item 4) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `dark_factory` | 2,080 | 1,989 | 91 | 85 | 85 | 0 |
-| `reify` | 1,406 | 1,340 | 66 | 122 | 120 | 2 |
+| `dark_factory` | 2,102 | 2,011 | 91 | 85 | 85 | 0 |
+| `reify` | 1,423 | 1,357 | 66 | 122 | 120 | 2 |
 
 #### `dark_factory` — non-conforming topic values (item 3)
 
@@ -286,20 +286,20 @@ Not gauged — query-surface topics (they key a query, not a `metadata.topic`): 
 
 Movement since the most recent prior run in `plans/memory-metadata-coverage-history.json`.
 
-Baseline: `2026-11-28T05:03:14+00:00`.
+Baseline: `2026-11-29T05:01:16+00:00`.
 
 | project | column | before | after | delta |
 | --- | --- | ---: | ---: | ---: |
-| `dark_factory` | `records` | 40,369 | 40,584 | +215 |
-| `dark_factory` | `topic_present` | 3,733 | 3,767 | +34 |
-| `dark_factory` | `topic_coverage_pct` | 9.2472 | 9.282 | +0.0348 |
-| `dark_factory` | `distinct_topics` | 2,055 | 2,080 | +25 |
+| `dark_factory` | `records` | 40,584 | 40,829 | +245 |
+| `dark_factory` | `topic_present` | 3,767 | 3,802 | +35 |
+| `dark_factory` | `topic_coverage_pct` | 9.282 | 9.312 | +0.03 |
+| `dark_factory` | `distinct_topics` | 2,080 | 2,102 | +22 |
 | `dark_factory` | `topics_with_one_canonical` | 85 | 85 | 0 |
-| `dark_factory` | `topics_with_zero_canonical` | 1,970 | 1,995 | +25 |
+| `dark_factory` | `topics_with_zero_canonical` | 1,995 | 2,017 | +22 |
 | `dark_factory` | `topics_with_multiple_canonical` | 0 | 0 | 0 |
 | `dark_factory` | `canonical_true` | 85 | 85 | 0 |
 | `dark_factory` | `canonical_true_without_topic` | 0 | 0 | 0 |
-| `dark_factory` | `slug_conforming` | 1,964 | 1,989 | +25 |
+| `dark_factory` | `slug_conforming` | 1,989 | 2,011 | +22 |
 | `dark_factory` | `slug_non_conforming` | 91 | 91 | 0 |
 | `dark_factory` | `canonical_slug_conforming` | 85 | 85 | 0 |
 | `dark_factory` | `canonical_slug_non_conforming` | 0 | 0 | 0 |
@@ -307,16 +307,16 @@ Baseline: `2026-11-28T05:03:14+00:00`.
 | `dark_factory` | `registry_topics_with_exactly_one_canonical` | 2 | 2 | 0 |
 | `dark_factory` | `registry_topics_with_zero_canonical` | 9 | 9 | 0 |
 | `dark_factory` | `registry_topics_with_multiple_canonical` | 0 | 0 | 0 |
-| `reify` | `records` | 41,717 | 41,785 | +68 |
-| `reify` | `topic_present` | 2,274 | 2,289 | +15 |
-| `reify` | `topic_coverage_pct` | 5.451 | 5.478 | +0.027 |
-| `reify` | `distinct_topics` | 1,396 | 1,406 | +10 |
+| `reify` | `records` | 41,785 | 41,909 | +124 |
+| `reify` | `topic_present` | 2,289 | 2,307 | +18 |
+| `reify` | `topic_coverage_pct` | 5.478 | 5.5048 | +0.0268 |
+| `reify` | `distinct_topics` | 1,406 | 1,423 | +17 |
 | `reify` | `topics_with_one_canonical` | 122 | 122 | 0 |
-| `reify` | `topics_with_zero_canonical` | 1,274 | 1,284 | +10 |
+| `reify` | `topics_with_zero_canonical` | 1,284 | 1,301 | +17 |
 | `reify` | `topics_with_multiple_canonical` | 0 | 0 | 0 |
 | `reify` | `canonical_true` | 122 | 122 | 0 |
 | `reify` | `canonical_true_without_topic` | 0 | 0 | 0 |
-| `reify` | `slug_conforming` | 1,330 | 1,340 | +10 |
+| `reify` | `slug_conforming` | 1,340 | 1,357 | +17 |
 | `reify` | `slug_non_conforming` | 66 | 66 | 0 |
 | `reify` | `canonical_slug_conforming` | 120 | 120 | 0 |
 | `reify` | `canonical_slug_non_conforming` | 2 | 2 | 0 |
@@ -550,52 +550,52 @@ Registry values: **336** · live distinct: **483** · unregistered: **166** (333
 
 | project | category | records |
 | --- | --- | ---: |
-| `dark_factory` | `observations_and_summaries` | 28,033 |
-| `dark_factory` | `preferences_and_norms` | 2,467 |
-| `dark_factory` | `procedural_knowledge` | 10,060 |
+| `dark_factory` | `observations_and_summaries` | 28,181 |
+| `dark_factory` | `preferences_and_norms` | 2,478 |
+| `dark_factory` | `procedural_knowledge` | 10,146 |
 | `dark_factory` | `decisions_and_rationale` | 24 |
 | `dark_factory` | `entities_and_relations` | 0 |
 | `dark_factory` | `temporal_facts` | 0 |
-| `dark_factory` | **(all)** | **40,584** |
-| `reify` | `observations_and_summaries` | 31,311 |
-| `reify` | `preferences_and_norms` | 2,168 |
-| `reify` | `procedural_knowledge` | 8,225 |
+| `dark_factory` | **(all)** | **40,829** |
+| `reify` | `observations_and_summaries` | 31,369 |
+| `reify` | `preferences_and_norms` | 2,172 |
+| `reify` | `procedural_knowledge` | 8,287 |
 | `reify` | `decisions_and_rationale` | 18 |
 | `reify` | `entities_and_relations` | 45 |
 | `reify` | `temporal_facts` | 18 |
-| `reify` | **(all)** | **41,785** |
-| **(all)** | **(all)** | **82,369** |
+| `reify` | **(all)** | **41,909** |
+| **(all)** | **(all)** | **82,738** |
 
 ## Grand total
 
-Records: **82,369**
+Records: **82,738**
 
 #### Top-level metadata key population
 
 | key | count |
 | --- | ---: |
-| `category` | 82,369 |
-| `created_at` | 82,369 |
-| `data` | 82,369 |
-| `hash` | 82,369 |
-| `user_id` | 82,369 |
-| `updated_at` | 78,633 |
-| `agent_id` | 61,847 |
-| `role` | 59,651 |
-| `task_id` | 31,721 |
-| `source` | 24,946 |
-| `transition` | 21,485 |
-| `_causation_id` | 9,511 |
-| `_deferred` | 9,450 |
-| `kind` | 8,827 |
-| `stage2_suppress` | 7,583 |
-| `echo_used_provenance` | 7,084 |
-| `topic` | 6,056 |
-| `parent_id` | 5,050 |
+| `category` | 82,738 |
+| `created_at` | 82,738 |
+| `data` | 82,738 |
+| `hash` | 82,738 |
+| `user_id` | 82,738 |
+| `updated_at` | 79,002 |
+| `agent_id` | 62,121 |
+| `role` | 60,020 |
+| `task_id` | 31,937 |
+| `source` | 25,114 |
+| `transition` | 21,580 |
+| `_causation_id` | 9,515 |
+| `_deferred` | 9,454 |
+| `kind` | 9,006 |
+| `stage2_suppress` | 7,678 |
+| `echo_used_provenance` | 7,176 |
+| `topic` | 6,109 |
+| `parent_id` | 5,158 |
 | `run_id` | 4,640 |
 | `stage` | 2,876 |
-| `x_contested` | 1,394 |
-| `x_contested_by_triage` | 977 |
+| `x_contested` | 1,425 |
+| `x_contested_by_triage` | 1,008 |
 | `commit` | 635 |
 | `task_ids` | 601 |
 | `supersedes` | 526 |
@@ -633,7 +633,7 @@ Records: **82,369**
 | `summary_nonce` | 164 |
 | `uniqueness_token` | 147 |
 | `severity` | 145 |
-| `echo_suppressed_stale_description` | 129 |
+| `echo_suppressed_stale_description` | 130 |
 | `session` | 126 |
 | `action` | 125 |
 | `remediation_run` | 125 |
@@ -649,7 +649,7 @@ Records: **82,369**
 | `tasks_created` | 101 |
 | `related_task` | 95 |
 | `remediation_finding` | 94 |
-| `unverified_claim` | 91 |
+| `unverified_claim` | 94 |
 | `deletions` | 87 |
 | `provenance_kind` | 87 |
 | `resolution` | 87 |
@@ -690,11 +690,11 @@ Records: **82,369**
 | `file` | 44 |
 | `spec_version` | 43 |
 | `reconciliation_run` | 42 |
+| `echo_unverified_completion` | 40 |
 | `session_date` | 40 |
 | `action_needed` | 39 |
 | `edges_invalidated` | 39 |
 | `x_markup_repair_run` | 39 |
-| `echo_unverified_completion` | 38 |
 | `flags_resolved` | 38 |
 | `milestone` | 38 |
 | `x_curator_gate` | 38 |
@@ -981,9 +981,9 @@ _Showing top 400 of 2,056 distinct values — this markdown view is **truncated*
 
 | kind | count |
 | --- | ---: |
-| `amendment` | 4,728 |
+| `amendment` | 4,836 |
 | `cycle_summary` | 1,323 |
-| `task_completion` | 870 |
+| `task_completion` | 941 |
 | `sighting` | 324 |
 | `cgl_eta_cross_target_rehome` | 253 |
 | `pin_queue_edge_cleanup_audit` | 120 |
@@ -1384,13 +1384,13 @@ _Showing top 400 of 2,056 distinct values — this markdown view is **truncated*
 
 _Showing top 400 of 483 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
 
-`kind` missing: **73,542** record(s).
+`kind` missing: **73,732** record(s).
 
 #### `supersedes` shapes
 
 | shape | count |
 | --- | ---: |
-| `absent` | 81,843 |
+| `absent` | 82,212 |
 | `list` | 445 |
 | `scalar` | 81 |
 
@@ -1424,8 +1424,8 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 
 | axis | count |
 | --- | ---: |
-| `topic` present | 6,056 |
-| `parent_id` present | 5,050 |
+| `topic` present | 6,109 |
+| `parent_id` present | 5,158 |
 | `canonical` true | 207 |
 | `canonical` false | 51 |
 | `canonical` non-bool | 1 |
@@ -1442,7 +1442,7 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `merge-lane-ratchet-private-reads-new-test-rows` | 40 |
 | `architect-plan-files-scope` | 39 |
 | `tree-sitter-reify-build-grammar` | 39 |
-| `dashboard-redux-cache-buster` | 37 |
+| `dashboard-redux-cache-buster` | 38 |
 | `npx-pyright-eacces-agent-sandbox` | 31 |
 | `orchestrator-full-suite-runtime-budget` | 31 |
 | `vacuous-test-guard` | 31 |
@@ -1502,6 +1502,7 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `tree-sitter-reify-generated-artifacts-gitignored` | 10 |
 | `verify-absence-claims-positive-control` | 10 |
 | `guard-tests-grep-code-not-prose` | 9 |
+| `merge-lane-ratchet-baseline` | 9 |
 | `reify-printf-grep-pipefail-sigpipe-false-miss` | 9 |
 | `reify-trait-body-vacuity-conformer-fix` | 9 |
 | `reify-warm-lane-plan-json-dangling-symlink` | 9 |
@@ -1515,7 +1516,6 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `doc-prose-guard-policy-corrections` | 8 |
 | `escalation-store-ambiguity` | 8 |
 | `fused-recall-design-2026-11-13` | 8 |
-| `merge-lane-ratchet-baseline` | 8 |
 | `merge-queue-wait-budget-audit` | 8 |
 | `metadata-mode-replace-key-retirement` | 8 |
 | `no-line-number-citations-norm` | 8 |
@@ -1570,6 +1570,7 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `dashboard-payload-budgets` | 5 |
 | `dashboard-test-suite-blast-radius` | 5 |
 | `e2-bakeoff-gate-3200-review-findings` | 5 |
+| `flake-debt-forensics` | 5 |
 | `flake-debt-routing` | 5 |
 | `git-ops-magicmock-await` | 5 |
 | `gitops-quarantine-rename-worktree-bare-branch-name` | 5 |
@@ -1577,7 +1578,9 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `graphiti_index_health` | 5 |
 | `gui-vitest-shared-workers` | 5 |
 | `head-limited-grep-truncates-the-decisive-hit` | 5 |
+| `mem0-tombstone-coverage` | 5 |
 | `merge-lane-fakeclock-wait-cap` | 5 |
+| `merge-lane-ratchet-private-reads` | 5 |
 | `pdiag-ptodo-baseline-ratchet-staleness` | 5 |
 | `prd-generic-mode-overlay-absent` | 5 |
 | `refs-stash-reference-transaction-hook-reach` | 5 |
@@ -1609,7 +1612,6 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `m2-completion` | 4 |
 | `mem0-agent-id-promoted-out-of-metadata` | 4 |
 | `memory-metadata-census-report-pinned-oracle` | 4 |
-| `merge-lane-ratchet-private-reads` | 4 |
 | `merge-lane-test-seams` | 4 |
 | `merge-to-main-rc0-noop` | 4 |
 | `nightly-trickle-cited-test-path-conflict` | 4 |
@@ -1658,11 +1660,11 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `dashboard-prds-test-idiom` | 3 |
 | `dashboard-route-clock-seam` | 3 |
 | `dead-feature-activation-detection` | 3 |
+| `escalation-anchor-collision-sweep` | 3 |
 | `escalation-category-vocabulary` | 3 |
 | `eval-results-dir-cell-shapes` | 3 |
 | `find-tasks-by-metadata-type-strict-match` | 3 |
 | `flake-debt-diagnosis` | 3 |
-| `flake-debt-forensics` | 3 |
 | `flake-debt-proc-stat-esrch` | 3 |
 | `flake-debt-triage` | 3 |
 | `fused-memory-clip-disclosure` | 3 |
@@ -1683,7 +1685,6 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `mcp-tool-denial-verification` | 3 |
 | `mem0-curator-gate-method-ratification` | 3 |
 | `mem0-metadata-json-encoding` | 3 |
-| `mem0-tombstone-coverage` | 3 |
 | `mem0-topic-slug-conformance-census` | 3 |
 | `memory-metadata-enforce-flip-gate` | 3 |
 | `merge-gate-history-leg-guard` | 3 |
@@ -1795,7 +1796,6 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `engine-constructor-solver-posture` | 2 |
 | `engine-default-kernel-conversion-lookup` | 2 |
 | `entity-summary-accumulation-bug-tracking` | 2 |
-| `escalation-anchor-collision-sweep` | 2 |
 | `escalation-dedupe-vs-info-router` | 2 |
 | `escalation-queue-layout` | 2 |
 | `escalation-submit-import-chain` | 2 |
@@ -1835,14 +1835,14 @@ _Showing top 400 of 483 distinct values — this markdown view is **truncated**;
 | `generic-type-param-placeholder-types` | 2 |
 | `geometry-kernel-holder-forwarding` | 2 |
 
-_Showing top 400 of 3,481 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
+_Showing top 400 of 3,520 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
 
 #### `source` values
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 21,172 |
-| `orchestrator_completion` | 2,303 |
+| `targeted_reconciliation` | 21,267 |
+| `orchestrator_completion` | 2,374 |
 | `consolidation` | 122 |
 | `steward-triage` | 81 |
 | `reconciliation_stage2` | 80 |
@@ -2039,6 +2039,7 @@ _Showing top 400 of 3,481 distinct values — this markdown view is **truncated*
 | `interactive` | 1 |
 | `interactive-investigation` | 1 |
 | `interactive-session` | 1 |
+| `interactive-team-session` | 1 |
 | `journalctl dark-factory-dashboard.service + adversarial review of plans/dashboard-one-datum-one-path-prd.md` | 1 |
 | `l2-watcher` | 1 |
 | `measurement agent + own scripts` | 1 |
@@ -2048,6 +2049,7 @@ _Showing top 400 of 3,481 distinct values — this markdown view is **truncated*
 | `plans/dashboard-contradiction-sweep-2026-09-14.md` | 1 |
 | `prd-author` | 1 |
 | `prd-decomposition-2026-11-04` | 1 |
+| `recon` | 1 |
 | `recon-stage-1` | 1 |
 | `recon_remediation` | 1 |
 | `recon_stage1_52f5d382` | 1 |
@@ -2106,7 +2108,7 @@ _Showing top 400 of 3,481 distinct values — this markdown view is **truncated*
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 21,149 |
+| `targeted_reconciliation` | 21,244 |
 | `orchestrator_completion` | 1,186 |
 | `consolidation` | 121 |
 | `steward-triage` | 81 |
@@ -2334,34 +2336,34 @@ _Showing top 400 of 3,481 distinct values — this markdown view is **truncated*
 
 ### All categories
 
-Records: **40,584**
+Records: **40,829**
 
 #### Top-level metadata key population
 
 | key | count |
 | --- | ---: |
-| `category` | 40,584 |
-| `created_at` | 40,584 |
-| `data` | 40,584 |
-| `hash` | 40,584 |
-| `user_id` | 40,584 |
-| `updated_at` | 39,324 |
-| `agent_id` | 31,716 |
-| `role` | 31,404 |
-| `task_id` | 15,194 |
-| `source` | 11,143 |
-| `transition` | 9,204 |
-| `kind` | 5,170 |
-| `stage2_suppress` | 4,873 |
-| `echo_used_provenance` | 4,729 |
-| `_causation_id` | 3,918 |
-| `_deferred` | 3,892 |
-| `topic` | 3,767 |
-| `parent_id` | 3,387 |
+| `category` | 40,829 |
+| `created_at` | 40,829 |
+| `data` | 40,829 |
+| `hash` | 40,829 |
+| `user_id` | 40,829 |
+| `updated_at` | 39,569 |
+| `agent_id` | 31,887 |
+| `role` | 31,649 |
+| `task_id` | 15,362 |
+| `source` | 11,272 |
+| `transition` | 9,278 |
+| `kind` | 5,287 |
+| `stage2_suppress` | 4,947 |
+| `echo_used_provenance` | 4,800 |
+| `_causation_id` | 3,922 |
+| `_deferred` | 3,896 |
+| `topic` | 3,802 |
+| `parent_id` | 3,451 |
 | `run_id` | 2,183 |
 | `stage` | 1,112 |
-| `x_contested` | 951 |
-| `x_contested_by_triage` | 705 |
+| `x_contested` | 968 |
+| `x_contested_by_triage` | 722 |
 | `commit` | 341 |
 | `supersedes` | 268 |
 | `task_ref` | 248 |
@@ -2396,7 +2398,7 @@ Records: **40,584**
 | `type` | 98 |
 | `cycle_summary` | 96 |
 | `flags_emitted` | 95 |
-| `echo_suppressed_stale_description` | 87 |
+| `echo_suppressed_stale_description` | 88 |
 | `cycle_date` | 85 |
 | `tasks_created` | 80 |
 | `entity_refresh_failed_uuids` | 79 |
@@ -2404,7 +2406,7 @@ Records: **40,584**
 | `tasks` | 76 |
 | `x_superseded_by` | 76 |
 | `flag_id` | 73 |
-| `unverified_claim` | 68 |
+| `unverified_claim` | 70 |
 | `reconciliation_stage` | 64 |
 | `severity` | 62 |
 | `remediation_run` | 60 |
@@ -2419,10 +2421,10 @@ Records: **40,584**
 | `finding_id` | 44 |
 | `status` | 44 |
 | `resolution` | 42 |
+| `echo_unverified_completion` | 39 |
 | `measured_at` | 39 |
 | `x_markup_repair_run` | 39 |
 | `action_needed` | 37 |
-| `echo_unverified_completion` | 37 |
 | `flag` | 37 |
 | `related_task_ids` | 37 |
 | `remediation_finding` | 37 |
@@ -2747,8 +2749,8 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 
 | kind | count |
 | --- | ---: |
-| `amendment` | 3,209 |
-| `task_completion` | 500 |
+| `amendment` | 3,273 |
+| `task_completion` | 553 |
 | `cycle_summary` | 444 |
 | `sighting` | 183 |
 | `cgl_eta_cross_target_rehome` | 123 |
@@ -2980,13 +2982,13 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `verified_coverage_map` | 1 |
 | `verified_fix_confirmation` | 1 |
 
-`kind` missing: **35,414** record(s).
+`kind` missing: **35,542** record(s).
 
 #### `supersedes` shapes
 
 | shape | count |
 | --- | ---: |
-| `absent` | 40,316 |
+| `absent` | 40,561 |
 | `list` | 240 |
 | `scalar` | 28 |
 
@@ -3015,8 +3017,8 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 
 | axis | count |
 | --- | ---: |
-| `topic` present | 3,767 |
-| `parent_id` present | 3,387 |
+| `topic` present | 3,802 |
+| `parent_id` present | 3,451 |
 | `canonical` true | 85 |
 | `canonical` false | 45 |
 | `canonical` non-bool | 0 |
@@ -3031,7 +3033,7 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `wip-requeue-plan-step-attribution` | 43 |
 | `merge-lane-ratchet-private-reads-new-test-rows` | 40 |
 | `architect-plan-files-scope` | 39 |
-| `dashboard-redux-cache-buster` | 37 |
+| `dashboard-redux-cache-buster` | 38 |
 | `npx-pyright-eacces-agent-sandbox` | 31 |
 | `orchestrator-full-suite-runtime-budget` | 31 |
 | `vacuous-test-guard` | 31 |
@@ -3066,6 +3068,7 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `orchestratorconfig-magicmock-spec-set` | 10 |
 | `verify-absence-claims-positive-control` | 10 |
 | `guard-tests-grep-code-not-prose` | 9 |
+| `merge-lane-ratchet-baseline` | 9 |
 | `scripts-tests-vs-tests-scripts` | 9 |
 | `tests-scripts-pyright-ignore-extrapaths-absence` | 9 |
 | `watchdog-clock-gate-test-isolation` | 9 |
@@ -3075,7 +3078,6 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `doc-prose-guard-policy-corrections` | 8 |
 | `escalation-store-ambiguity` | 8 |
 | `fused-recall-design-2026-11-13` | 8 |
-| `merge-lane-ratchet-baseline` | 8 |
 | `merge-queue-wait-budget-audit` | 8 |
 | `metadata-mode-replace-key-retirement` | 8 |
 | `no-line-number-citations-norm` | 8 |
@@ -3103,11 +3105,14 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `dashboard-payload-budgets` | 5 |
 | `dashboard-test-suite-blast-radius` | 5 |
 | `e2-bakeoff-gate-3200-review-findings` | 5 |
+| `flake-debt-forensics` | 5 |
 | `flake-debt-routing` | 5 |
 | `git-ops-magicmock-await` | 5 |
 | `gitops-quarantine-rename-worktree-bare-branch-name` | 5 |
 | `head-limited-grep-truncates-the-decisive-hit` | 5 |
+| `mem0-tombstone-coverage` | 5 |
 | `merge-lane-fakeclock-wait-cap` | 5 |
+| `merge-lane-ratchet-private-reads` | 5 |
 | `prd-generic-mode-overlay-absent` | 5 |
 | `reify-warm-base-refresh-starvation` | 5 |
 | `ruff-cache-in-worktree` | 5 |
@@ -3127,7 +3132,6 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `legibility-census-similarity-stage` | 4 |
 | `mem0-agent-id-promoted-out-of-metadata` | 4 |
 | `memory-metadata-census-report-pinned-oracle` | 4 |
-| `merge-lane-ratchet-private-reads` | 4 |
 | `merge-lane-test-seams` | 4 |
 | `merge-to-main-rc0-noop` | 4 |
 | `pyright_worktree_import_resolution` | 4 |
@@ -3154,11 +3158,11 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `curator-test-seams` | 3 |
 | `dashboard-prds-test-idiom` | 3 |
 | `dashboard-route-clock-seam` | 3 |
+| `escalation-anchor-collision-sweep` | 3 |
 | `escalation-category-vocabulary` | 3 |
 | `eval-results-dir-cell-shapes` | 3 |
 | `find-tasks-by-metadata-type-strict-match` | 3 |
 | `flake-debt-diagnosis` | 3 |
-| `flake-debt-forensics` | 3 |
 | `flake-debt-proc-stat-esrch` | 3 |
 | `flake-debt-triage` | 3 |
 | `fused-memory-clip-disclosure` | 3 |
@@ -3177,7 +3181,6 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `magicmock-verifyresult-cause-hint` | 3 |
 | `mcp-tool-denial-verification` | 3 |
 | `mem0-metadata-json-encoding` | 3 |
-| `mem0-tombstone-coverage` | 3 |
 | `mem0-topic-slug-conformance-census` | 3 |
 | `memory-metadata-enforce-flip-gate` | 3 |
 | `merge-gate-history-leg-guard` | 3 |
@@ -3243,7 +3246,6 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `delivered-check-stale-scope-paths` | 2 |
 | `deterministic-runner-before-done-cwd` | 2 |
 | `dispatched-agent-claude-cli-auth` | 2 |
-| `escalation-anchor-collision-sweep` | 2 |
 | `escalation-dedupe-vs-info-router` | 2 |
 | `escalation-queue-layout` | 2 |
 | `escalation-submit-import-chain` | 2 |
@@ -3305,12 +3307,14 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `mcp-tool-role-gating` | 2 |
 | `mem0-history-point-in-time-text` | 2 |
 | `memory-consolidator-test-patch-targets` | 2 |
+| `merge-gate-history-census` | 2 |
 | `merge-lane-ratchet-conftest-fixture-binding` | 2 |
 | `merge-lane-ratchet-feature-growth` | 2 |
 | `merge-lane-ratchet-patch-targets` | 2 |
 | `merge-lane-verify-base-detector` | 2 |
 | `merge-queue-landing-ceiling-test-flake` | 2 |
 | `merge-status-reason-switch` | 2 |
+| `merge-worker-shutdown-drain` | 2 |
 | `milestone-scheduled-fire-time` | 2 |
 | `mimo-code-harness` | 2 |
 | `nested-pytest-subprocess-timeout-output` | 2 |
@@ -3331,6 +3335,7 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `proc-stat-reader` | 2 |
 | `pydantic-custom-error-templates` | 2 |
 | `pydantic-frozen-model-shallow-immutability` | 2 |
+| `qdrant-stub-real-socket-tests` | 2 |
 | `real-git-test-repo-isolation` | 2 |
 | `recon-drained-event-restore` | 2 |
 | `recon-interrupted-run-resume` | 2 |
@@ -3347,6 +3352,7 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `ruff-e402-sys-path-insert` | 2 |
 | `sandbox-write-set-precreate` | 2 |
 | `scheduler-state-snapshot-fields` | 2 |
+| `scheduler-throughput` | 2 |
 | `scheduler-tick-latency` | 2 |
 | `scripts-checkout-binding` | 2 |
 | `seed-repo-migration` | 2 |
@@ -3374,6 +3380,7 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `verify-scope-kill-reach` | 2 |
 | `virtual-clock-test-seam` | 2 |
 | `wait-budget-audit-engine` | 2 |
+| `wait-budget-auditor-scope` | 2 |
 | `wait-responsive-migration` | 2 |
 | `wall-clock-deadline-rule-c` | 2 |
 | `whole-tree-guard-family-leg-budget` | 2 |
@@ -3420,20 +3427,15 @@ _Showing top 400 of 1,152 distinct values — this markdown view is **truncated*
 | `ancestry-check-rc0-false-positive` | 1 |
 | `answered-but-unrecorded-root-cause` | 1 |
 | `architect-dispatch-prompt-composition` | 1 |
-| `architect-plan-revalidation` | 1 |
-| `architect-plan-revalidation-requeue-lock` | 1 |
-| `architect-prototype-flip-measurement` | 1 |
-| `architect-redispatch-forensics` | 1 |
-| `argparse-allow-abbrev-wrapper-guard` | 1 |
 
-_Showing top 400 of 2,080 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
+_Showing top 400 of 2,102 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
 
 #### `source` values
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 9,129 |
-| `orchestrator_completion` | 1,479 |
+| `targeted_reconciliation` | 9,203 |
+| `orchestrator_completion` | 1,532 |
 | `remediation_run` | 28 |
 | `consolidation` | 25 |
 | `reconciliation` | 20 |
@@ -3525,6 +3527,7 @@ _Showing top 400 of 2,080 distinct values — this markdown view is **truncated*
 | `interactive` | 1 |
 | `interactive-investigation` | 1 |
 | `interactive-session` | 1 |
+| `interactive-team-session` | 1 |
 | `journalctl dark-factory-dashboard.service + adversarial review of plans/dashboard-one-datum-one-path-prd.md` | 1 |
 | `l2-watcher` | 1 |
 | `measurement agent + own scripts` | 1 |
@@ -3532,6 +3535,7 @@ _Showing top 400 of 2,080 distinct values — this markdown view is **truncated*
 | `plans/dashboard-contradiction-sweep-2026-09-14.md` | 1 |
 | `prd-author` | 1 |
 | `prd-decomposition-2026-11-04` | 1 |
+| `recon` | 1 |
 | `recon-stage-1` | 1 |
 | `recon_stage2_reconciliation` | 1 |
 | `reflect-2026-10-26` | 1 |
@@ -3577,7 +3581,7 @@ _Showing top 400 of 2,080 distinct values — this markdown view is **truncated*
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 9,116 |
+| `targeted_reconciliation` | 9,190 |
 | `orchestrator_completion` | 767 |
 | `remediation_run` | 26 |
 | `consolidation` | 25 |
@@ -3701,34 +3705,34 @@ _Showing top 400 of 2,080 distinct values — this markdown view is **truncated*
 
 ### `dark_factory` / `observations_and_summaries`
 
-Records: **28,033**
+Records: **28,181**
 
 #### Top-level metadata key population
 
 | key | count |
 | --- | ---: |
-| `category` | 28,033 |
-| `created_at` | 28,033 |
-| `data` | 28,033 |
-| `hash` | 28,033 |
-| `user_id` | 28,033 |
-| `updated_at` | 26,894 |
-| `role` | 19,556 |
-| `agent_id` | 19,172 |
-| `task_id` | 12,714 |
-| `source` | 11,002 |
-| `transition` | 9,202 |
-| `stage2_suppress` | 4,868 |
-| `echo_used_provenance` | 4,729 |
-| `_causation_id` | 3,897 |
-| `_deferred` | 3,892 |
-| `kind` | 3,156 |
+| `category` | 28,181 |
+| `created_at` | 28,181 |
+| `data` | 28,181 |
+| `hash` | 28,181 |
+| `user_id` | 28,181 |
+| `updated_at` | 27,042 |
+| `role` | 19,704 |
+| `agent_id` | 19,246 |
+| `task_id` | 12,846 |
+| `source` | 11,130 |
+| `transition` | 9,276 |
+| `stage2_suppress` | 4,942 |
+| `echo_used_provenance` | 4,800 |
+| `_causation_id` | 3,901 |
+| `_deferred` | 3,896 |
+| `kind` | 3,222 |
 | `run_id` | 2,108 |
-| `parent_id` | 1,459 |
+| `parent_id` | 1,472 |
 | `stage` | 1,112 |
-| `topic` | 810 |
-| `x_contested` | 418 |
-| `x_contested_by_triage` | 312 |
+| `topic` | 813 |
+| `x_contested` | 422 |
+| `x_contested_by_triage` | 316 |
 | `task_ids` | 188 |
 | `commit` | 179 |
 | `memories_deleted` | 172 |
@@ -3760,7 +3764,7 @@ Records: **28,033**
 | `replaces` | 96 |
 | `flags_emitted` | 95 |
 | `finding` | 93 |
-| `echo_suppressed_stale_description` | 87 |
+| `echo_suppressed_stale_description` | 88 |
 | `cycle_date` | 85 |
 | `supersedes` | 83 |
 | `tasks_created` | 80 |
@@ -3768,7 +3772,7 @@ Records: **28,033**
 | `summary_nonce` | 78 |
 | `flag_id` | 66 |
 | `reconciliation_stage` | 64 |
-| `unverified_claim` | 58 |
+| `unverified_claim` | 60 |
 | `flags_for_stage2` | 56 |
 | `corrective_write` | 55 |
 | `severity` | 55 |
@@ -3781,9 +3785,9 @@ Records: **28,033**
 | `status` | 44 |
 | `resolution` | 42 |
 | `finding_id` | 40 |
+| `echo_unverified_completion` | 39 |
 | `tasks` | 39 |
 | `action_needed` | 37 |
-| `echo_unverified_completion` | 37 |
 | `related_task_ids` | 35 |
 | `task_refs` | 35 |
 | `flag` | 32 |
@@ -4114,8 +4118,8 @@ _Showing top 400 of 964 distinct values — this markdown view is **truncated**;
 
 | kind | count |
 | --- | ---: |
-| `amendment` | 1,334 |
-| `task_completion` | 500 |
+| `amendment` | 1,347 |
+| `task_completion` | 553 |
 | `cycle_summary` | 444 |
 | `cgl_eta_cross_target_rehome` | 123 |
 | `sighting` | 123 |
@@ -4317,13 +4321,13 @@ _Showing top 400 of 964 distinct values — this markdown view is **truncated**;
 | `verified_coverage_map` | 1 |
 | `verified_fix_confirmation` | 1 |
 
-`kind` missing: **24,877** record(s).
+`kind` missing: **24,959** record(s).
 
 #### `supersedes` shapes
 
 | shape | count |
 | --- | ---: |
-| `absent` | 27,950 |
+| `absent` | 28,098 |
 | `list` | 59 |
 | `scalar` | 24 |
 
@@ -4348,8 +4352,8 @@ _Showing top 400 of 964 distinct values — this markdown view is **truncated**;
 
 | axis | count |
 | --- | ---: |
-| `topic` present | 810 |
-| `parent_id` present | 1,459 |
+| `topic` present | 813 |
+| `parent_id` present | 1,472 |
 | `canonical` true | 10 |
 | `canonical` false | 3 |
 | `canonical` non-bool | 0 |
@@ -4421,6 +4425,7 @@ _Showing top 400 of 964 distinct values — this markdown view is **truncated**;
 | `recon-interrupted-run-resume` | 2 |
 | `reviewer-issue-contract` | 2 |
 | `routing-experiment-1-population` | 2 |
+| `scheduler-throughput` | 2 |
 | `scheduler-tick-latency` | 2 |
 | `scripts-tests-vs-tests-scripts` | 2 |
 | `shared-verify-budget-sizing` | 2 |
@@ -4505,6 +4510,7 @@ _Showing top 400 of 964 distinct values — this markdown view is **truncated**;
 | `cross-project-memory-leak-detection` | 1 |
 | `cross-project-task-routing` | 1 |
 | `curator-combine-defect-axes` | 1 |
+| `curator-dedup-outage-detector` | 1 |
 | `curator-pool-caps` | 1 |
 | `curator-registry-path-resolution` | 1 |
 | `d4-execution-and-5203-clock` | 1 |
@@ -4755,18 +4761,16 @@ _Showing top 400 of 964 distinct values — this markdown view is **truncated**;
 | `popen-proc-visibility-race` | 1 |
 | `prd-skill-fanout-is-overlay-dependent` | 1 |
 | `pre-commit-pyright-coverage` | 1 |
-| `proc-group-real-proc-view` | 1 |
-| `project-registry-primary-root` | 1 |
-| `prune-recon-cycle-summaries-pool-stages` | 1 |
+| `private-pytest-temp-root-leaks` | 1 |
 
-_Showing top 400 of 592 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
+_Showing top 400 of 594 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
 
 #### `source` values
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 9,119 |
-| `orchestrator_completion` | 1,479 |
+| `targeted_reconciliation` | 9,193 |
+| `orchestrator_completion` | 1,532 |
 | `reconciliation` | 19 |
 | `remediation_run` | 19 |
 | `reconciliation_stage2` | 17 |
@@ -4845,6 +4849,7 @@ _Showing top 400 of 592 distinct values — this markdown view is **truncated**;
 | `plans/dashboard-contradiction-sweep-2026-09-14.md` | 1 |
 | `prd-author` | 1 |
 | `prd-decomposition-2026-11-04` | 1 |
+| `recon` | 1 |
 | `recon-stage-1` | 1 |
 | `recon_stage2_reconciliation` | 1 |
 | `reflect-2026-10-26` | 1 |
@@ -4877,7 +4882,7 @@ _Showing top 400 of 592 distinct values — this markdown view is **truncated**;
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 9,106 |
+| `targeted_reconciliation` | 9,180 |
 | `orchestrator_completion` | 767 |
 | `reconciliation_stage2` | 17 |
 | `remediation_run` | 17 |
@@ -4971,27 +4976,27 @@ _Showing top 400 of 592 distinct values — this markdown view is **truncated**;
 
 ### `dark_factory` / `preferences_and_norms`
 
-Records: **2,467**
+Records: **2,478**
 
 #### Top-level metadata key population
 
 | key | count |
 | --- | ---: |
-| `category` | 2,467 |
-| `created_at` | 2,467 |
-| `data` | 2,467 |
-| `hash` | 2,467 |
-| `user_id` | 2,467 |
-| `agent_id` | 2,463 |
-| `updated_at` | 2,369 |
-| `role` | 2,053 |
-| `topic` | 326 |
-| `task_id` | 234 |
-| `kind` | 186 |
-| `parent_id` | 174 |
-| `x_contested` | 73 |
+| `category` | 2,478 |
+| `created_at` | 2,478 |
+| `data` | 2,478 |
+| `hash` | 2,478 |
+| `user_id` | 2,478 |
+| `agent_id` | 2,474 |
+| `updated_at` | 2,380 |
+| `role` | 2,064 |
+| `topic` | 331 |
+| `task_id` | 240 |
+| `kind` | 194 |
+| `parent_id` | 182 |
+| `x_contested` | 77 |
+| `x_contested_by_triage` | 63 |
 | `source` | 61 |
-| `x_contested_by_triage` | 59 |
 | `escalation_id` | 30 |
 | `run_id` | 27 |
 | `supersedes` | 19 |
@@ -5102,7 +5107,7 @@ Records: **2,467**
 
 | kind | count |
 | --- | ---: |
-| `amendment` | 168 |
+| `amendment` | 176 |
 | `sighting` | 6 |
 | `convention` | 4 |
 | `corrective_convention` | 2 |
@@ -5112,13 +5117,13 @@ Records: **2,467**
 | `reconciliation_synthesis` | 1 |
 | `task_rotation_convention` | 1 |
 
-`kind` missing: **2,281** record(s).
+`kind` missing: **2,284** record(s).
 
 #### `supersedes` shapes
 
 | shape | count |
 | --- | ---: |
-| `absent` | 2,448 |
+| `absent` | 2,459 |
 | `list` | 19 |
 
 #### `supersedes` member shapes
@@ -5139,8 +5144,8 @@ Records: **2,467**
 
 | axis | count |
 | --- | ---: |
-| `topic` present | 326 |
-| `parent_id` present | 174 |
+| `topic` present | 331 |
+| `parent_id` present | 182 |
 | `canonical` true | 8 |
 | `canonical` false | 2 |
 | `canonical` non-bool | 0 |
@@ -5168,6 +5173,7 @@ Records: **2,467**
 | `curator-test-doubles` | 2 |
 | `curator-test-seams` | 2 |
 | `dashboard-route-clock-seam` | 2 |
+| `escalation-anchor-collision-sweep` | 2 |
 | `execution-class-operational-coercion` | 2 |
 | `falkor-edge-search-integration-tests` | 2 |
 | `fused-memory-event-queue-test-waits` | 2 |
@@ -5199,6 +5205,7 @@ Records: **2,467**
 | `credential-scrub-before-cut` | 1 |
 | `curator-corpus-search-failure` | 1 |
 | `curator-create-verdict-predicate` | 1 |
+| `curator-embedding-cut-fact` | 1 |
 | `curator-escalation-filing` | 1 |
 | `curator-pipeline` | 1 |
 | `curator-single-pipeline` | 1 |
@@ -5217,7 +5224,6 @@ Records: **2,467**
 | `doc-drift-pin-design` | 1 |
 | `elision-marker-house-style` | 1 |
 | `empty-read-diagnosis` | 1 |
-| `escalation-anchor-collision-sweep` | 1 |
 | `escalation-created-event-attribution` | 1 |
 | `eval-composite-cost-axis` | 1 |
 | `eval-test-doubles` | 1 |
@@ -5254,6 +5260,7 @@ Records: **2,467**
 | `graph-access-op-naming` | 1 |
 | `graph-read-completeness` | 1 |
 | `graphiti-active-edge-search-filter` | 1 |
+| `graphiti-extraction-route-tests` | 1 |
 | `graphiti-group-arg-sweep-table` | 1 |
 | `grep-q-pipefail-sigpipe-misread` | 1 |
 | `guard-block-excerpt-disclosure` | 1 |
@@ -5278,6 +5285,7 @@ Records: **2,467**
 | `mem0-live-probe-harness` | 1 |
 | `memory-hygiene` | 1 |
 | `memory-service-search-seam-transforms` | 1 |
+| `memory-service-test-factory` | 1 |
 | `merge-queue-ownership-invisible-in-task-table` | 1 |
 | `merge-queue-wait-budget-audit` | 1 |
 | `merge-request-bare-task-id-branch-arg` | 1 |
@@ -5311,6 +5319,7 @@ Records: **2,467**
 | `reconciliation-harness-escalation-queue-seam` | 1 |
 | `reconciliation-harness-test-factory` | 1 |
 | `reconciliation-harness-test-fixtures` | 1 |
+| `requeue-cause-threading` | 1 |
 | `review-checkpoint-test-project-root` | 1 |
 | `review-contract-test-fixtures` | 1 |
 | `review-suggested-fix-verify-before-adopting` | 1 |
@@ -5422,32 +5431,32 @@ Records: **2,467**
 
 ### `dark_factory` / `procedural_knowledge`
 
-Records: **10,060**
+Records: **10,146**
 
 #### Top-level metadata key population
 
 | key | count |
 | --- | ---: |
-| `category` | 10,060 |
-| `created_at` | 10,060 |
-| `data` | 10,060 |
-| `hash` | 10,060 |
-| `user_id` | 10,060 |
-| `agent_id` | 10,057 |
-| `updated_at` | 10,037 |
-| `role` | 9,771 |
-| `topic` | 2,626 |
-| `task_id` | 2,243 |
-| `kind` | 1,828 |
-| `parent_id` | 1,754 |
-| `x_contested` | 460 |
-| `x_contested_by_triage` | 334 |
+| `category` | 10,146 |
+| `created_at` | 10,146 |
+| `data` | 10,146 |
+| `hash` | 10,146 |
+| `user_id` | 10,146 |
+| `agent_id` | 10,143 |
+| `updated_at` | 10,123 |
+| `role` | 9,857 |
+| `topic` | 2,653 |
+| `task_id` | 2,273 |
+| `kind` | 1,871 |
+| `parent_id` | 1,797 |
+| `x_contested` | 469 |
+| `x_contested_by_triage` | 343 |
 | `task_ref` | 206 |
 | `supersedes` | 166 |
 | `commit` | 144 |
 | `canonical` | 107 |
 | `escalation_id` | 92 |
-| `source` | 77 |
+| `source` | 78 |
 | `run_id` | 48 |
 | `x_superseded_by` | 46 |
 | `tasks` | 35 |
@@ -5719,7 +5728,7 @@ Records: **10,060**
 
 | kind | count |
 | --- | ---: |
-| `amendment` | 1,707 |
+| `amendment` | 1,750 |
 | `sighting` | 54 |
 | `gotcha` | 36 |
 | `consolidated_canonical` | 2 |
@@ -5748,13 +5757,13 @@ Records: **10,060**
 | `task_dispatch_diagnosis` | 1 |
 | `task_routing_convention` | 1 |
 
-`kind` missing: **8,232** record(s).
+`kind` missing: **8,275** record(s).
 
 #### `supersedes` shapes
 
 | shape | count |
 | --- | ---: |
-| `absent` | 9,894 |
+| `absent` | 9,980 |
 | `list` | 162 |
 | `scalar` | 4 |
 
@@ -5782,8 +5791,8 @@ Records: **10,060**
 
 | axis | count |
 | --- | ---: |
-| `topic` present | 2,626 |
-| `parent_id` present | 1,754 |
+| `topic` present | 2,653 |
+| `parent_id` present | 1,797 |
 | `canonical` true | 67 |
 | `canonical` false | 40 |
 | `canonical` non-bool | 0 |
@@ -5804,7 +5813,7 @@ Records: **10,060**
 | `merge-lane-ratchet` | 22 |
 | `pyright-ruff-test-surface` | 21 |
 | `orchestrator-full-suite-runtime-budget` | 19 |
-| `dashboard-redux-cache-buster` | 17 |
+| `dashboard-redux-cache-buster` | 18 |
 | `silent-fallthrough-gate` | 16 |
 | `architect-plan-files-scope` | 14 |
 | `architect_plan_revalidation` | 14 |
@@ -5822,10 +5831,10 @@ Records: **10,060**
 | `worktree-stale-base-premise-verification` | 11 |
 | `git-rebase-defeats-ancestry-check` | 10 |
 | `orchestratorconfig-magicmock-spec-set` | 10 |
+| `merge-lane-ratchet-baseline` | 9 |
 | `recon-marker-gc-architecture` | 9 |
 | `closed-stdout-pipe-brokenpipeerror` | 8 |
 | `execution-class-operational-coercion` | 8 |
-| `merge-lane-ratchet-baseline` | 8 |
 | `pre-commit-pyright-timeout` | 8 |
 | `review-suggestion-recovery-disposition` | 8 |
 | `stale-verify-attempt-artifacts` | 8 |
@@ -5847,10 +5856,12 @@ Records: **10,060**
 | `uv-run-venv-isolation-sweep` | 6 |
 | `asyncmock-assertion-style-task-525` | 5 |
 | `dashboard-test-suite-blast-radius` | 5 |
+| `flake-debt-forensics` | 5 |
 | `flake-debt-routing` | 5 |
 | `git-ops-magicmock-await` | 5 |
 | `lock-charter-extension-allowlist` | 5 |
 | `merge-lane-fakeclock-wait-cap` | 5 |
+| `merge-lane-ratchet-private-reads` | 5 |
 | `nested-pytest-basetemp` | 5 |
 | `ruff-cache-in-worktree` | 5 |
 | `sqlite-fsync-bound-test-flakes` | 5 |
@@ -5863,7 +5874,6 @@ Records: **10,060**
 | `inv8-loop-blocking-gate-scope` | 4 |
 | `mem0-agent-id-promoted-out-of-metadata` | 4 |
 | `memory-metadata-census-report-pinned-oracle` | 4 |
-| `merge-lane-ratchet-private-reads` | 4 |
 | `merge-lane-test-seams` | 4 |
 | `merge-to-main-rc0-noop` | 4 |
 | `ratchet-baseline-keywise-rebase-driver` | 4 |
@@ -5885,7 +5895,6 @@ Records: **10,060**
 | `escalation-category-vocabulary` | 3 |
 | `find-tasks-by-metadata-type-strict-match` | 3 |
 | `flake-debt-diagnosis` | 3 |
-| `flake-debt-forensics` | 3 |
 | `flake-debt-triage` | 3 |
 | `forbid-live-mcp-guard` | 3 |
 | `fused-memory-stateless-http-identity-resolution` | 3 |
@@ -5900,6 +5909,7 @@ Records: **10,060**
 | `magicmock-verifyresult-cause-hint` | 3 |
 | `mcp-tool-denial-verification` | 3 |
 | `mem0-metadata-json-encoding` | 3 |
+| `mem0-tombstone-coverage` | 3 |
 | `merge-gate-history-leg-guard` | 3 |
 | `merge-lane-fake-verifier` | 3 |
 | `merge-lane-mutation-survivor-tests` | 3 |
@@ -5975,8 +5985,10 @@ Records: **10,060**
 | `mcp-tool-role-gating` | 2 |
 | `mem0-history-point-in-time-text` | 2 |
 | `memory-consolidator-test-patch-targets` | 2 |
+| `merge-gate-history-census` | 2 |
 | `merge-lane-ratchet-conftest-fixture-binding` | 2 |
 | `merge-status-reason-switch` | 2 |
+| `merge-worker-shutdown-drain` | 2 |
 | `milestone-scheduled-fire-time` | 2 |
 | `mimo-code-harness` | 2 |
 | `model-routing` | 2 |
@@ -5994,6 +6006,7 @@ Records: **10,060**
 | `pydantic-custom-error-templates` | 2 |
 | `pydantic-frozen-model-shallow-immutability` | 2 |
 | `qdrant-integration-collection-create-timeout` | 2 |
+| `qdrant-stub-real-socket-tests` | 2 |
 | `real-git-test-repo-isolation` | 2 |
 | `real-systemd-flake-forensics` | 2 |
 | `recon-payload-measurement` | 2 |
@@ -6023,6 +6036,7 @@ Records: **10,060**
 | `verify-absence-claims-positive-control` | 2 |
 | `verify-cli-timeout-vs-ini-per-test-timeout` | 2 |
 | `virtual-clock-test-seam` | 2 |
+| `wait-budget-auditor-scope` | 2 |
 | `wait-responsive-migration` | 2 |
 | `wall-clock-deadline-rule-c` | 2 |
 | `whole-tree-guard-family-leg-budget` | 2 |
@@ -6187,13 +6201,8 @@ Records: **10,060**
 | `dashboard-payload-sweep-prds` | 1 |
 | `dashboard-persisted-state` | 1 |
 | `dashboard-prds-cold-first-render-race` | 1 |
-| `dashboard-prds-data-layer` | 1 |
-| `dashboard-project-labels` | 1 |
-| `dashboard-project-roots-enumerator` | 1 |
-| `dashboard-route-clock-seam` | 1 |
-| `dashboard-route-test-cache-clearing` | 1 |
 
-_Showing top 400 of 1,403 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
+_Showing top 400 of 1,419 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
 
 #### `source` values
 
@@ -6212,6 +6221,7 @@ _Showing top 400 of 1,403 distinct values — this markdown view is **truncated*
 | `agent-observation` | 1 |
 | `architect-revalidation` | 1 |
 | `interactive-investigation` | 1 |
+| `interactive-team-session` | 1 |
 | `investigate-df-2186624` | 1 |
 | `orchestrator/src/orchestrator/stop_instruction.py` | 1 |
 | `reconciliation` | 1 |
@@ -6443,36 +6453,36 @@ _(none)_
 
 ### All categories
 
-Records: **41,785**
+Records: **41,909**
 
 #### Top-level metadata key population
 
 | key | count |
 | --- | ---: |
-| `category` | 41,785 |
-| `created_at` | 41,785 |
-| `data` | 41,785 |
-| `hash` | 41,785 |
-| `user_id` | 41,785 |
-| `updated_at` | 39,309 |
-| `agent_id` | 30,131 |
-| `role` | 28,247 |
-| `task_id` | 16,527 |
-| `source` | 13,803 |
-| `transition` | 12,281 |
+| `category` | 41,909 |
+| `created_at` | 41,909 |
+| `data` | 41,909 |
+| `hash` | 41,909 |
+| `user_id` | 41,909 |
+| `updated_at` | 39,433 |
+| `agent_id` | 30,234 |
+| `role` | 28,371 |
+| `task_id` | 16,575 |
+| `source` | 13,842 |
+| `transition` | 12,302 |
 | `_causation_id` | 5,593 |
 | `_deferred` | 5,558 |
-| `kind` | 3,657 |
-| `stage2_suppress` | 2,710 |
+| `kind` | 3,719 |
+| `stage2_suppress` | 2,731 |
 | `run_id` | 2,457 |
-| `echo_used_provenance` | 2,355 |
-| `topic` | 2,289 |
+| `echo_used_provenance` | 2,376 |
+| `topic` | 2,307 |
 | `stage` | 1,764 |
-| `parent_id` | 1,663 |
-| `x_contested` | 443 |
+| `parent_id` | 1,707 |
+| `x_contested` | 457 |
 | `task_ids` | 397 |
 | `commit` | 294 |
-| `x_contested_by_triage` | 272 |
+| `x_contested_by_triage` | 286 |
 | `supersedes` | 258 |
 | `flag_id` | 231 |
 | `cycle` | 219 |
@@ -6557,9 +6567,9 @@ Records: **41,785**
 | `outcome` | 25 |
 | `edge_updates` | 24 |
 | `entity_refresh_failed_uuids` | 24 |
+| `unverified_claim` | 24 |
 | `entity_uuid` | 23 |
 | `findings_addressed` | 23 |
-| `unverified_claim` | 23 |
 | `canonical_task` | 22 |
 | `flag_for_stage2` | 22 |
 | `merged_from` | 22 |
@@ -6856,9 +6866,9 @@ _Showing top 400 of 1,281 distinct values — this markdown view is **truncated*
 
 | kind | count |
 | --- | ---: |
-| `amendment` | 1,519 |
+| `amendment` | 1,563 |
 | `cycle_summary` | 879 |
-| `task_completion` | 370 |
+| `task_completion` | 388 |
 | `sighting` | 141 |
 | `cgl_eta_cross_target_rehome` | 130 |
 | `task_completion_note` | 44 |
@@ -7144,13 +7154,13 @@ _Showing top 400 of 1,281 distinct values — this markdown view is **truncated*
 | `workflow` | 1 |
 | `zombie_reset_bypass_rule` | 1 |
 
-`kind` missing: **38,128** record(s).
+`kind` missing: **38,190** record(s).
 
 #### `supersedes` shapes
 
 | shape | count |
 | --- | ---: |
-| `absent` | 41,527 |
+| `absent` | 41,651 |
 | `list` | 205 |
 | `scalar` | 53 |
 
@@ -7182,8 +7192,8 @@ _Showing top 400 of 1,281 distinct values — this markdown view is **truncated*
 
 | axis | count |
 | --- | ---: |
-| `topic` present | 2,289 |
-| `parent_id` present | 1,663 |
+| `topic` present | 2,307 |
+| `parent_id` present | 1,707 |
 | `canonical` true | 122 |
 | `canonical` false | 6 |
 | `canonical` non-bool | 1 |
@@ -7401,6 +7411,7 @@ _Showing top 400 of 1,281 distinct values — this markdown view is **truncated*
 | `run-gui-sh-sidecar-provisioning-docs` | 2 |
 | `rust-construct-ratchet-engine` | 2 |
 | `rust-test-module-extraction` | 2 |
+| `second-output-generic-specialisation` | 2 |
 | `session-resume` | 2 |
 | `slot-holder-handshake-lib-migration` | 2 |
 | `solve-elastic-static-body-e2e-cost` | 2 |
@@ -7591,16 +7602,15 @@ _Showing top 400 of 1,281 distinct values — this markdown view is **truncated*
 | `corpus_no_bare_scalar self-scan` | 1 |
 | `cost-min-material-waste-substrate` | 1 |
 | `cpsat-enumerable-domains` | 1 |
-| `cpsat-solve-ignores-objective-warm-path` | 1 |
 
-_Showing top 400 of 1,406 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
+_Showing top 400 of 1,423 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
 
 #### `source` values
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 12,043 |
-| `orchestrator_completion` | 824 |
+| `targeted_reconciliation` | 12,064 |
+| `orchestrator_completion` | 842 |
 | `consolidation` | 97 |
 | `stage1_cycle_summary` | 77 |
 | `reconciliation_stage2` | 63 |
@@ -7753,7 +7763,7 @@ _Showing top 400 of 1,406 distinct values — this markdown view is **truncated*
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 12,033 |
+| `targeted_reconciliation` | 12,054 |
 | `orchestrator_completion` | 419 |
 | `consolidation` | 96 |
 | `stage1_cycle_summary` | 69 |
@@ -7884,37 +7894,37 @@ _Showing top 400 of 1,406 distinct values — this markdown view is **truncated*
 
 ### `reify` / `observations_and_summaries`
 
-Records: **31,311**
+Records: **31,369**
 
 #### Top-level metadata key population
 
 | key | count |
 | --- | ---: |
-| `category` | 31,311 |
-| `created_at` | 31,311 |
-| `data` | 31,311 |
-| `hash` | 31,311 |
-| `user_id` | 31,311 |
-| `updated_at` | 29,092 |
-| `agent_id` | 19,663 |
-| `role` | 18,866 |
-| `task_id` | 15,391 |
-| `source` | 13,525 |
-| `transition` | 12,273 |
+| `category` | 31,369 |
+| `created_at` | 31,369 |
+| `data` | 31,369 |
+| `hash` | 31,369 |
+| `user_id` | 31,369 |
+| `updated_at` | 29,150 |
+| `agent_id` | 19,700 |
+| `role` | 18,924 |
+| `task_id` | 15,433 |
+| `source` | 13,564 |
+| `transition` | 12,294 |
 | `_causation_id` | 5,569 |
 | `_deferred` | 5,558 |
-| `stage2_suppress` | 2,707 |
-| `kind` | 2,536 |
+| `stage2_suppress` | 2,728 |
+| `kind` | 2,563 |
+| `echo_used_provenance` | 2,376 |
 | `run_id` | 2,371 |
-| `echo_used_provenance` | 2,355 |
 | `stage` | 1,764 |
-| `topic` | 768 |
-| `parent_id` | 687 |
+| `topic` | 772 |
+| `parent_id` | 696 |
 | `task_ids` | 379 |
 | `commit` | 268 |
 | `cycle` | 217 |
 | `flag_id` | 215 |
-| `x_contested` | 199 |
+| `x_contested` | 201 |
 | `memories_deleted` | 192 |
 | `memories_added` | 165 |
 | `flag_type` | 159 |
@@ -7933,7 +7943,7 @@ Records: **31,311**
 | `dst_entity` | 121 |
 | `edge_name` | 121 |
 | `src_entity` | 121 |
-| `x_contested_by_triage` | 113 |
+| `x_contested_by_triage` | 115 |
 | `date` | 112 |
 | `escalation_id` | 107 |
 | `tasks` | 99 |
@@ -8000,10 +8010,10 @@ Records: **31,311**
 | `completion_date` | 19 |
 | `merge_commit` | 19 |
 | `spawned_from` | 19 |
+| `unverified_claim` | 19 |
 | `cross_project` | 18 |
 | `flag_types` | 18 |
 | `tasks_updated` | 18 |
-| `unverified_claim` | 18 |
 | `batch` | 17 |
 | `session_date` | 17 |
 | `stash_fail_at` | 17 |
@@ -8298,8 +8308,8 @@ _Showing top 400 of 1,093 distinct values — this markdown view is **truncated*
 | kind | count |
 | --- | ---: |
 | `cycle_summary` | 879 |
-| `amendment` | 623 |
-| `task_completion` | 370 |
+| `amendment` | 632 |
+| `task_completion` | 388 |
 | `cgl_eta_cross_target_rehome` | 130 |
 | `sighting` | 64 |
 | `task_completion_note` | 44 |
@@ -8505,13 +8515,13 @@ _Showing top 400 of 1,093 distinct values — this markdown view is **truncated*
 | `unknown_provenance_note` | 1 |
 | `verify_mechanism_fact` | 1 |
 
-`kind` missing: **28,775** record(s).
+`kind` missing: **28,806** record(s).
 
 #### `supersedes` shapes
 
 | shape | count |
 | --- | ---: |
-| `absent` | 31,223 |
+| `absent` | 31,281 |
 | `list` | 50 |
 | `scalar` | 38 |
 
@@ -8536,8 +8546,8 @@ _Showing top 400 of 1,093 distinct values — this markdown view is **truncated*
 
 | axis | count |
 | --- | ---: |
-| `topic` present | 768 |
-| `parent_id` present | 687 |
+| `topic` present | 772 |
+| `parent_id` present | 696 |
 | `canonical` true | 27 |
 | `canonical` false | 0 |
 | `canonical` non-bool | 1 |
@@ -8717,6 +8727,7 @@ _Showing top 400 of 1,093 distinct values — this markdown view is **truncated*
 | `dimension-exponent-overflow-panic-sites` | 1 |
 | `dimensioned-construction-gate-state` | 1 |
 | `dimensioned-construction-param-default-ownership` | 1 |
+| `direction-typing-zeta-c-modal` | 1 |
 | `display-unit-preference-l4` | 1 |
 | `dlq-status` | 1 |
 | `doc-chunk-prose-idiom-compile` | 1 |
@@ -8748,6 +8759,7 @@ _Showing top 400 of 1,093 distinct values — this markdown view is **truncated*
 | `escalation-read-authority` | 1 |
 | `escalation-revalidation-sweep-autoclose` | 1 |
 | `eval-builtin-dispatch-shape` | 1 |
+| `eval-core-ring-reuse-cost` | 1 |
 | `eval-source-unit-registry` | 1 |
 | `expr-ladder-arm-order` | 1 |
 | `f-infra-status` | 1 |
@@ -8910,6 +8922,7 @@ _Showing top 400 of 1,093 distinct values — this markdown view is **truncated*
 | `ptodo-ratchet-merge-tier` | 1 |
 | `realization-cache-hit-return-channel` | 1 |
 | `realization-cache-keyed-eviction` | 1 |
+| `realized-world-selective-tessellate-identity` | 1 |
 | `rebase-landing-invisible-to-merge-status` | 1 |
 | `recon-flags-own-output-as-injection` | 1 |
 | `recon-phantom-citations` | 1 |
@@ -8943,18 +8956,15 @@ _Showing top 400 of 1,093 distinct values — this markdown view is **truncated*
 | `reify-lsp-handler-placement` | 1 |
 | `reify-lsp-name-token-span-binding-shadow` | 1 |
 | `reify-occt-facenormal-coaxial-discrimination` | 1 |
-| `reify-path-attribution-cost` | 1 |
-| `reify-ports-stdlib-compile-test-target-retired` | 1 |
-| `reify-stale-source-reference-comment-convention` | 1 |
 
-_Showing top 400 of 558 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
+_Showing top 400 of 562 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
 
 #### `source` values
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 12,021 |
-| `orchestrator_completion` | 824 |
+| `targeted_reconciliation` | 12,042 |
+| `orchestrator_completion` | 842 |
 | `consolidation` | 80 |
 | `stage1_cycle_summary` | 77 |
 | `reconciliation_stage2` | 63 |
@@ -9051,7 +9061,7 @@ _Showing top 400 of 558 distinct values — this markdown view is **truncated**;
 
 | source | count |
 | --- | ---: |
-| `targeted_reconciliation` | 12,011 |
+| `targeted_reconciliation` | 12,032 |
 | `orchestrator_completion` | 419 |
 | `consolidation` | 80 |
 | `stage1_cycle_summary` | 69 |
@@ -9141,25 +9151,25 @@ _Showing top 400 of 558 distinct values — this markdown view is **truncated**;
 
 ### `reify` / `preferences_and_norms`
 
-Records: **2,168**
+Records: **2,172**
 
 #### Top-level metadata key population
 
 | key | count |
 | --- | ---: |
-| `agent_id` | 2,168 |
-| `category` | 2,168 |
-| `created_at` | 2,168 |
-| `data` | 2,168 |
-| `hash` | 2,168 |
-| `user_id` | 2,168 |
-| `updated_at` | 2,046 |
-| `role` | 1,638 |
-| `topic` | 184 |
-| `task_id` | 132 |
+| `agent_id` | 2,172 |
+| `category` | 2,172 |
+| `created_at` | 2,172 |
+| `data` | 2,172 |
+| `hash` | 2,172 |
+| `user_id` | 2,172 |
+| `updated_at` | 2,050 |
+| `role` | 1,642 |
+| `topic` | 186 |
+| `task_id` | 133 |
 | `source` | 91 |
-| `kind` | 77 |
-| `parent_id` | 66 |
+| `kind` | 78 |
+| `parent_id` | 67 |
 | `escalation_id` | 48 |
 | `x_contested` | 25 |
 | `spawned_from` | 17 |
@@ -9280,7 +9290,7 @@ Records: **2,168**
 
 | kind | count |
 | --- | ---: |
-| `amendment` | 61 |
+| `amendment` | 62 |
 | `sighting` | 4 |
 | `consolidation_closure_norm` | 2 |
 | `consolidated_preference` | 1 |
@@ -9294,13 +9304,13 @@ Records: **2,168**
 | `snapshot_norm_cross_reference` | 1 |
 | `test_design_norm` | 1 |
 
-`kind` missing: **2,091** record(s).
+`kind` missing: **2,094** record(s).
 
 #### `supersedes` shapes
 
 | shape | count |
 | --- | ---: |
-| `absent` | 2,152 |
+| `absent` | 2,156 |
 | `list` | 14 |
 | `scalar` | 2 |
 
@@ -9323,8 +9333,8 @@ Records: **2,168**
 
 | axis | count |
 | --- | ---: |
-| `topic` present | 184 |
-| `parent_id` present | 66 |
+| `topic` present | 186 |
+| `parent_id` present | 67 |
 | `canonical` true | 12 |
 | `canonical` false | 0 |
 | `canonical` non-bool | 0 |
@@ -9362,6 +9372,7 @@ Records: **2,168**
 | `curator-gate-adjudication` | 1 |
 | `decision-rules-dissolve-in-graphiti-use-mem0` | 1 |
 | `dimension-checked-field-readers` | 1 |
+| `direction-typing-decoder-tests` | 1 |
 | `doc-chunk-harness-fence-tags` | 1 |
 | `doc-chunk-harness-scanners` | 1 |
 | `doc-chunk-harness-shared-scanners` | 1 |
@@ -9431,6 +9442,7 @@ Records: **2,168**
 | `tracked-ri-corpus-sweeps` | 1 |
 | `tree-sitter-generated-outputs-stamp-resweep` | 1 |
 | `tree-sitter-reify-build-grammar` | 1 |
+| `unit-resolve-diagnostic-codes` | 1 |
 | `unlimited-holder-lock-pins` | 1 |
 | `verify-merge-landing-by-content-not-status` | 1 |
 | `verify-python-bash-parity-tests` | 1 |
@@ -9506,27 +9518,27 @@ Records: **2,168**
 
 ### `reify` / `procedural_knowledge`
 
-Records: **8,225**
+Records: **8,287**
 
 #### Top-level metadata key population
 
 | key | count |
 | --- | ---: |
-| `category` | 8,225 |
-| `created_at` | 8,225 |
-| `data` | 8,225 |
-| `hash` | 8,225 |
-| `user_id` | 8,225 |
-| `agent_id` | 8,219 |
-| `updated_at` | 8,152 |
-| `role` | 7,737 |
-| `topic` | 1,337 |
-| `kind` | 1,043 |
-| `task_id` | 1,001 |
-| `parent_id` | 910 |
-| `x_contested` | 219 |
+| `category` | 8,287 |
+| `created_at` | 8,287 |
+| `data` | 8,287 |
+| `hash` | 8,287 |
+| `user_id` | 8,287 |
+| `agent_id` | 8,281 |
+| `updated_at` | 8,214 |
+| `role` | 7,799 |
+| `topic` | 1,349 |
+| `kind` | 1,077 |
+| `task_id` | 1,006 |
+| `parent_id` | 944 |
+| `x_contested` | 231 |
 | `supersedes` | 154 |
-| `x_contested_by_triage` | 142 |
+| `x_contested_by_triage` | 154 |
 | `source` | 121 |
 | `canonical` | 89 |
 | `run_id` | 71 |
@@ -9826,7 +9838,7 @@ Records: **8,225**
 
 | kind | count |
 | --- | ---: |
-| `amendment` | 835 |
+| `amendment` | 869 |
 | `sighting` | 73 |
 | `procedural_consolidation` | 19 |
 | `failure_mode` | 14 |
@@ -9904,13 +9916,13 @@ Records: **8,225**
 | `workflow` | 1 |
 | `zombie_reset_bypass_rule` | 1 |
 
-`kind` missing: **7,182** record(s).
+`kind` missing: **7,210** record(s).
 
 #### `supersedes` shapes
 
 | shape | count |
 | --- | ---: |
-| `absent` | 8,071 |
+| `absent` | 8,133 |
 | `list` | 141 |
 | `scalar` | 13 |
 
@@ -9942,8 +9954,8 @@ Records: **8,225**
 
 | axis | count |
 | --- | ---: |
-| `topic` present | 1,337 |
-| `parent_id` present | 910 |
+| `topic` present | 1,349 |
+| `parent_id` present | 944 |
 | `canonical` true | 83 |
 | `canonical` false | 6 |
 | `canonical` non-bool | 0 |
@@ -10196,6 +10208,7 @@ Records: **8,225**
 | `debug-server-tooldef-descriptions` | 1 |
 | `debugger-stale-base-verify-failure` | 1 |
 | `delivered-check-grep-substring-trap` | 1 |
+| `delivered-check-landed-correction` | 1 |
 | `delivered-check-vacuous-after-file-move` | 1 |
 | `delivered-check-vacuous-pass-on-moved-path` | 1 |
 | `delivered-checks-pin-symbols` | 1 |
@@ -10205,6 +10218,7 @@ Records: **8,225**
 | `dimensioned-construction-param-default-ownership` | 1 |
 | `dimensioned-literal-default-strictness` | 1 |
 | `direct-test-binary-bypass-cwd-caveat` | 1 |
+| `direction-typing-decode-readers` | 1 |
 | `direction-vs-position-quantity-slots` | 1 |
 | `doc-chunk-arity-probe` | 1 |
 | `doc-chunk-cite-floor-remeasure` | 1 |
@@ -10231,7 +10245,9 @@ Records: **8,225**
 | `escalation-mcp-one-client` | 1 |
 | `escalation-plan-confirmed-does-not-mean-implemented` | 1 |
 | `escalation-triage-note-races-execution` | 1 |
+| `eval-core-cross-place-reuse-tests` | 1 |
 | `eval-core-drop-unwaited-call` | 1 |
+| `eval-core-rested-on-tests` | 1 |
 | `eval-core-run-on-call-dropping` | 1 |
 | `eval-error-diagnostic-test-helper-panics` | 1 |
 | `eval-graph-value-cell-enumeration` | 1 |
@@ -10269,6 +10285,7 @@ Records: **8,225**
 | `git-diff-rename-pathspec-semantics` | 1 |
 | `git-grep-ere-escapes` | 1 |
 | `git-grep-pathspec-wildcards` | 1 |
+| `git-grep-wildcard-pathspec` | 1 |
 | `git-maintenance-shared-store` | 1 |
 | `graph-edge-reassign-apply-guard` | 1 |
 | `graphiti-edge-repair` | 1 |
@@ -10347,13 +10364,8 @@ Records: **8,225**
 | `lost-review-state-recovery` | 1 |
 | `mcp-chunk-prose-idiom-gate` | 1 |
 | `mcp-language-chunk-registry` | 1 |
-| `mem0-citation-repoint` | 1 |
-| `memberdecl-variant-exhaustive-arms` | 1 |
-| `merge-gate-evidence-sources` | 1 |
-| `merge-gate-latency-measurement` | 1 |
-| `merge-landing-truth` | 1 |
 
-_Showing top 400 of 822 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
+_Showing top 400 of 834 distinct values — this markdown view is **truncated**; the JSON artifact carries the full population, and `--top-n` widens this view._
 
 #### `source` values
 

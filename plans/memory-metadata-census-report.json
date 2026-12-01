@@ -22,80 +22,80 @@
   "projects": {
     "dark_factory": {
       "total": {
-        "records": 40584,
+        "records": 40829,
         "keys": {
           "entries": [
             {
               "value": "category",
-              "count": 40584
+              "count": 40829
             },
             {
               "value": "created_at",
-              "count": 40584
+              "count": 40829
             },
             {
               "value": "data",
-              "count": 40584
+              "count": 40829
             },
             {
               "value": "hash",
-              "count": 40584
+              "count": 40829
             },
             {
               "value": "user_id",
-              "count": 40584
+              "count": 40829
             },
             {
               "value": "updated_at",
-              "count": 39324
+              "count": 39569
             },
             {
               "value": "agent_id",
-              "count": 31716
+              "count": 31887
             },
             {
               "value": "role",
-              "count": 31404
+              "count": 31649
             },
             {
               "value": "task_id",
-              "count": 15194
+              "count": 15362
             },
             {
               "value": "source",
-              "count": 11143
+              "count": 11272
             },
             {
               "value": "transition",
-              "count": 9204
+              "count": 9278
             },
             {
               "value": "kind",
-              "count": 5170
+              "count": 5287
             },
             {
               "value": "stage2_suppress",
-              "count": 4873
+              "count": 4947
             },
             {
               "value": "echo_used_provenance",
-              "count": 4729
+              "count": 4800
             },
             {
               "value": "_causation_id",
-              "count": 3918
+              "count": 3922
             },
             {
               "value": "_deferred",
-              "count": 3892
+              "count": 3896
             },
             {
               "value": "topic",
-              "count": 3767
+              "count": 3802
             },
             {
               "value": "parent_id",
-              "count": 3387
+              "count": 3451
             },
             {
               "value": "run_id",
@@ -107,11 +107,11 @@
             },
             {
               "value": "x_contested",
-              "count": 951
+              "count": 968
             },
             {
               "value": "x_contested_by_triage",
-              "count": 705
+              "count": 722
             },
             {
               "value": "commit",
@@ -251,7 +251,7 @@
             },
             {
               "value": "echo_suppressed_stale_description",
-              "count": 87
+              "count": 88
             },
             {
               "value": "cycle_date",
@@ -283,7 +283,7 @@
             },
             {
               "value": "unverified_claim",
-              "count": 68
+              "count": 70
             },
             {
               "value": "reconciliation_stage",
@@ -342,6 +342,10 @@
               "count": 42
             },
             {
+              "value": "echo_unverified_completion",
+              "count": 39
+            },
+            {
               "value": "measured_at",
               "count": 39
             },
@@ -351,10 +355,6 @@
             },
             {
               "value": "action_needed",
-              "count": 37
-            },
-            {
-              "value": "echo_unverified_completion",
               "count": 37
             },
             {
@@ -4640,11 +4640,11 @@
           "entries": [
             {
               "value": "amendment",
-              "count": 3209
+              "count": 3273
             },
             {
               "value": "task_completion",
-              "count": 500
+              "count": 553
             },
             {
               "value": "cycle_summary",
@@ -5569,16 +5569,16 @@
           ],
           "distinct_total": 232
         },
-        "kind_missing": 35414,
+        "kind_missing": 35542,
         "source": {
           "entries": [
             {
               "value": "targeted_reconciliation",
-              "count": 9129
+              "count": 9203
             },
             {
               "value": "orchestrator_completion",
-              "count": 1479
+              "count": 1532
             },
             {
               "value": "remediation_run",
@@ -5945,6 +5945,10 @@
               "count": 1
             },
             {
+              "value": "interactive-team-session",
+              "count": 1
+            },
+            {
               "value": "journalctl dark-factory-dashboard.service + adversarial review of plans/dashboard-one-datum-one-path-prd.md",
               "count": 1
             },
@@ -5970,6 +5974,10 @@
             },
             {
               "value": "prd-decomposition-2026-11-04",
+              "count": 1
+            },
+            {
+              "value": "recon",
               "count": 1
             },
             {
@@ -6133,13 +6141,13 @@
               "count": 1
             }
           ],
-          "distinct_total": 140
+          "distinct_total": 142
         },
         "source_without_kind": {
           "entries": [
             {
               "value": "targeted_reconciliation",
-              "count": 9116
+              "count": 9190
             },
             {
               "value": "orchestrator_completion",
@@ -6624,7 +6632,7 @@
           ],
           "distinct_total": 121
         },
-        "topic_present": 3767,
+        "topic_present": 3802,
         "topic": {
           "entries": [
             {
@@ -6653,7 +6661,7 @@
             },
             {
               "value": "dashboard-redux-cache-buster",
-              "count": 37
+              "count": 38
             },
             {
               "value": "npx-pyright-eacces-agent-sandbox",
@@ -6792,6 +6800,10 @@
               "count": 9
             },
             {
+              "value": "merge-lane-ratchet-baseline",
+              "count": 9
+            },
+            {
               "value": "scripts-tests-vs-tests-scripts",
               "count": 9
             },
@@ -6825,10 +6837,6 @@
             },
             {
               "value": "fused-recall-design-2026-11-13",
-              "count": 8
-            },
-            {
-              "value": "merge-lane-ratchet-baseline",
               "count": 8
             },
             {
@@ -6940,6 +6948,10 @@
               "count": 5
             },
             {
+              "value": "flake-debt-forensics",
+              "count": 5
+            },
+            {
               "value": "flake-debt-routing",
               "count": 5
             },
@@ -6956,7 +6968,15 @@
               "count": 5
             },
             {
+              "value": "mem0-tombstone-coverage",
+              "count": 5
+            },
+            {
               "value": "merge-lane-fakeclock-wait-cap",
+              "count": 5
+            },
+            {
+              "value": "merge-lane-ratchet-private-reads",
               "count": 5
             },
             {
@@ -7033,10 +7053,6 @@
             },
             {
               "value": "memory-metadata-census-report-pinned-oracle",
-              "count": 4
-            },
-            {
-              "value": "merge-lane-ratchet-private-reads",
               "count": 4
             },
             {
@@ -7144,6 +7160,10 @@
               "count": 3
             },
             {
+              "value": "escalation-anchor-collision-sweep",
+              "count": 3
+            },
+            {
               "value": "escalation-category-vocabulary",
               "count": 3
             },
@@ -7157,10 +7177,6 @@
             },
             {
               "value": "flake-debt-diagnosis",
-              "count": 3
-            },
-            {
-              "value": "flake-debt-forensics",
               "count": 3
             },
             {
@@ -7233,10 +7249,6 @@
             },
             {
               "value": "mem0-metadata-json-encoding",
-              "count": 3
-            },
-            {
-              "value": "mem0-tombstone-coverage",
               "count": 3
             },
             {
@@ -7500,10 +7512,6 @@
               "count": 2
             },
             {
-              "value": "escalation-anchor-collision-sweep",
-              "count": 2
-            },
-            {
               "value": "escalation-dedupe-vs-info-router",
               "count": 2
             },
@@ -7748,6 +7756,10 @@
               "count": 2
             },
             {
+              "value": "merge-gate-history-census",
+              "count": 2
+            },
+            {
               "value": "merge-lane-ratchet-conftest-fixture-binding",
               "count": 2
             },
@@ -7769,6 +7781,10 @@
             },
             {
               "value": "merge-status-reason-switch",
+              "count": 2
+            },
+            {
+              "value": "merge-worker-shutdown-drain",
               "count": 2
             },
             {
@@ -7852,6 +7868,10 @@
               "count": 2
             },
             {
+              "value": "qdrant-stub-real-socket-tests",
+              "count": 2
+            },
+            {
               "value": "real-git-test-repo-isolation",
               "count": 2
             },
@@ -7913,6 +7933,10 @@
             },
             {
               "value": "scheduler-state-snapshot-fields",
+              "count": 2
+            },
+            {
+              "value": "scheduler-throughput",
               "count": 2
             },
             {
@@ -8021,6 +8045,10 @@
             },
             {
               "value": "wait-budget-audit-engine",
+              "count": 2
+            },
+            {
+              "value": "wait-budget-auditor-scope",
               "count": 2
             },
             {
@@ -8876,6 +8904,14 @@
               "count": 1
             },
             {
+              "value": "curator-dedup-outage-detector",
+              "count": 1
+            },
+            {
+              "value": "curator-embedding-cut-fact",
+              "count": 1
+            },
+            {
               "value": "curator-escalation-filing",
               "count": 1
             },
@@ -9164,6 +9200,14 @@
               "count": 1
             },
             {
+              "value": "deep-merge-ahead-test-scaffolding",
+              "count": 1
+            },
+            {
+              "value": "deep-merge-ahead-test-seams",
+              "count": 1
+            },
+            {
               "value": "deep-merge-chain-telemetry-metrics",
               "count": 1
             },
@@ -9177,6 +9221,14 @@
             },
             {
               "value": "defect-sweeps-and-filings",
+              "count": 1
+            },
+            {
+              "value": "defect-test-markers",
+              "count": 1
+            },
+            {
+              "value": "defect-tests-in-branch-defect-closure",
               "count": 1
             },
             {
@@ -9389,6 +9441,10 @@
             },
             {
               "value": "durable-queue-retry-classification",
+              "count": 1
+            },
+            {
+              "value": "durable-queue-start-lifecycle",
               "count": 1
             },
             {
@@ -9856,6 +9912,10 @@
               "count": 1
             },
             {
+              "value": "file-or-refresh-sentinel-alarm",
+              "count": 1
+            },
+            {
               "value": "final-close-out",
               "count": 1
             },
@@ -10005,6 +10065,10 @@
             },
             {
               "value": "folded-escalation-filer-table",
+              "count": 1
+            },
+            {
+              "value": "followup-filing-shape-integration-gate",
               "count": 1
             },
             {
@@ -10396,6 +10460,10 @@
               "count": 1
             },
             {
+              "value": "git-update-ref-validation",
+              "count": 1
+            },
+            {
               "value": "git-worktree-remove-semantics",
               "count": 1
             },
@@ -10433,6 +10501,10 @@
             },
             {
               "value": "graphiti-extract-text-prompt-context",
+              "count": 1
+            },
+            {
+              "value": "graphiti-extraction-route-tests",
               "count": 1
             },
             {
@@ -10896,6 +10968,10 @@
               "count": 1
             },
             {
+              "value": "link-heal-summary-contract",
+              "count": 1
+            },
+            {
               "value": "lint-command-chain-tail",
               "count": 1
             },
@@ -10913,6 +10989,10 @@
             },
             {
               "value": "live-qdrant-probe-harness",
+              "count": 1
+            },
+            {
+              "value": "live-task-facts-renderer-agreement",
               "count": 1
             },
             {
@@ -11041,6 +11121,10 @@
             },
             {
               "value": "main-health-auto-heal-halt",
+              "count": 1
+            },
+            {
+              "value": "main-probe-signature-cache-per-role",
               "count": 1
             },
             {
@@ -11340,6 +11424,10 @@
               "count": 1
             },
             {
+              "value": "memory-service-test-factory",
+              "count": 1
+            },
+            {
               "value": "memory-service-test-seams",
               "count": 1
             },
@@ -11389,10 +11477,6 @@
             },
             {
               "value": "merge-finalized-payload-shape",
-              "count": 1
-            },
-            {
-              "value": "merge-gate-history-census",
               "count": 1
             },
             {
@@ -11833,10 +11917,6 @@
             },
             {
               "value": "merge-worker-reprobe-test-observables",
-              "count": 1
-            },
-            {
-              "value": "merge-worker-shutdown-drain",
               "count": 1
             },
             {
@@ -12328,6 +12408,10 @@
               "count": 1
             },
             {
+              "value": "private-pytest-temp-root-leaks",
+              "count": 1
+            },
+            {
               "value": "probe-subprocess-helper",
               "count": 1
             },
@@ -12433,6 +12517,10 @@
             },
             {
               "value": "psi-admission-test-isolation",
+              "count": 1
+            },
+            {
+              "value": "psi-gate-arm-vocabulary",
               "count": 1
             },
             {
@@ -12549,6 +12637,10 @@
             },
             {
               "value": "pytest-fixture-teardown-order",
+              "count": 1
+            },
+            {
+              "value": "pytest-hookwrapper-interrupts",
               "count": 1
             },
             {
@@ -12693,10 +12785,6 @@
             },
             {
               "value": "qdrant-missing-collection-test-helper",
-              "count": 1
-            },
-            {
-              "value": "qdrant-stub-real-socket-tests",
               "count": 1
             },
             {
@@ -12969,6 +13057,10 @@
             },
             {
               "value": "repo-wide-test-census",
+              "count": 1
+            },
+            {
+              "value": "requeue-cause-threading",
               "count": 1
             },
             {
@@ -13272,6 +13364,10 @@
               "count": 1
             },
             {
+              "value": "sandbox-enforcement-matrix-local-run",
+              "count": 1
+            },
+            {
               "value": "sandbox-env-test-failures-fused-memory",
               "count": 1
             },
@@ -13393,10 +13489,6 @@
             },
             {
               "value": "scheduler-test-hermetic-fm-reads",
-              "count": 1
-            },
-            {
-              "value": "scheduler-throughput",
               "count": 1
             },
             {
@@ -13884,6 +13976,10 @@
               "count": 1
             },
             {
+              "value": "sweep-deletion-guard-benign-deleters",
+              "count": 1
+            },
+            {
               "value": "sys-modules-exploding-stub-dunder-guard",
               "count": 1
             },
@@ -14296,6 +14392,10 @@
               "count": 1
             },
             {
+              "value": "unverified-completion-claim-escalation-variants",
+              "count": 1
+            },
+            {
               "value": "update_edge_case_taxonomy",
               "count": 1
             },
@@ -14561,10 +14661,6 @@
             },
             {
               "value": "virtual-clock-deflake",
-              "count": 1
-            },
-            {
-              "value": "wait-budget-auditor-scope",
               "count": 1
             },
             {
@@ -14948,9 +15044,9 @@
               "count": 1
             }
           ],
-          "distinct_total": 2080
+          "distinct_total": 2102
         },
-        "parent_id_present": 3387,
+        "parent_id_present": 3451,
         "canonical_true": 85,
         "canonical_false": 45,
         "canonical_non_bool": 0,
@@ -15304,7 +15400,7 @@
           "entries": [
             {
               "value": "absent",
-              "count": 40316
+              "count": 40561
             },
             {
               "value": "list",
@@ -15373,12 +15469,12 @@
         }
       },
       "topic_coverage": {
-        "records": 40584,
-        "topic_present": 3767,
-        "topic_coverage_pct": 9.282,
-        "distinct_topics": 2080,
+        "records": 40829,
+        "topic_present": 3802,
+        "topic_coverage_pct": 9.312,
+        "distinct_topics": 2102,
         "topics_with_one_canonical": 85,
-        "topics_with_zero_canonical": 1995,
+        "topics_with_zero_canonical": 2017,
         "topics_with_multiple_canonical": 0,
         "multiple_canonical_topics": [],
         "canonical_uniqueness_enforced": false,
@@ -15406,7 +15502,7 @@
             "source": "task 3626 ([MILESTONE] memory_metadata.enforce flip gate)"
           }
         ],
-        "slug_conforming": 1989,
+        "slug_conforming": 2011,
         "slug_non_conforming": 91,
         "non_conforming_topics": [
           {
@@ -15782,72 +15878,72 @@
       },
       "categories": {
         "observations_and_summaries": {
-          "records": 28033,
+          "records": 28181,
           "keys": {
             "entries": [
               {
                 "value": "category",
-                "count": 28033
+                "count": 28181
               },
               {
                 "value": "created_at",
-                "count": 28033
+                "count": 28181
               },
               {
                 "value": "data",
-                "count": 28033
+                "count": 28181
               },
               {
                 "value": "hash",
-                "count": 28033
+                "count": 28181
               },
               {
                 "value": "user_id",
-                "count": 28033
+                "count": 28181
               },
               {
                 "value": "updated_at",
-                "count": 26894
+                "count": 27042
               },
               {
                 "value": "role",
-                "count": 19556
+                "count": 19704
               },
               {
                 "value": "agent_id",
-                "count": 19172
+                "count": 19246
               },
               {
                 "value": "task_id",
-                "count": 12714
+                "count": 12846
               },
               {
                 "value": "source",
-                "count": 11002
+                "count": 11130
               },
               {
                 "value": "transition",
-                "count": 9202
+                "count": 9276
               },
               {
                 "value": "stage2_suppress",
-                "count": 4868
+                "count": 4942
               },
               {
                 "value": "echo_used_provenance",
-                "count": 4729
+                "count": 4800
               },
               {
                 "value": "_causation_id",
-                "count": 3897
+                "count": 3901
               },
               {
                 "value": "_deferred",
-                "count": 3892
+                "count": 3896
               },
               {
                 "value": "kind",
-                "count": 3156
+                "count": 3222
               },
               {
                 "value": "run_id",
@@ -15855,7 +15951,7 @@
               },
               {
                 "value": "parent_id",
-                "count": 1459
+                "count": 1472
               },
               {
                 "value": "stage",
@@ -15863,15 +15959,15 @@
               },
               {
                 "value": "topic",
-                "count": 810
+                "count": 813
               },
               {
                 "value": "x_contested",
-                "count": 418
+                "count": 422
               },
               {
                 "value": "x_contested_by_triage",
-                "count": 312
+                "count": 316
               },
               {
                 "value": "task_ids",
@@ -15999,7 +16095,7 @@
               },
               {
                 "value": "echo_suppressed_stale_description",
-                "count": 87
+                "count": 88
               },
               {
                 "value": "cycle_date",
@@ -16031,7 +16127,7 @@
               },
               {
                 "value": "unverified_claim",
-                "count": 58
+                "count": 60
               },
               {
                 "value": "flags_for_stage2",
@@ -16082,15 +16178,15 @@
                 "count": 40
               },
               {
+                "value": "echo_unverified_completion",
+                "count": 39
+              },
+              {
                 "value": "tasks",
                 "count": 39
               },
               {
                 "value": "action_needed",
-                "count": 37
-              },
-              {
-                "value": "echo_unverified_completion",
                 "count": 37
               },
               {
@@ -19648,11 +19744,11 @@
             "entries": [
               {
                 "value": "amendment",
-                "count": 1334
+                "count": 1347
               },
               {
                 "value": "task_completion",
-                "count": 500
+                "count": 553
               },
               {
                 "value": "cycle_summary",
@@ -20457,16 +20553,16 @@
             ],
             "distinct_total": 202
           },
-          "kind_missing": 24877,
+          "kind_missing": 24959,
           "source": {
             "entries": [
               {
                 "value": "targeted_reconciliation",
-                "count": 9119
+                "count": 9193
               },
               {
                 "value": "orchestrator_completion",
-                "count": 1479
+                "count": 1532
               },
               {
                 "value": "reconciliation",
@@ -20781,6 +20877,10 @@
                 "count": 1
               },
               {
+                "value": "recon",
+                "count": 1
+              },
+              {
                 "value": "recon-stage-1",
                 "count": 1
               },
@@ -20889,13 +20989,13 @@
                 "count": 1
               }
             ],
-            "distinct_total": 107
+            "distinct_total": 108
           },
           "source_without_kind": {
             "entries": [
               {
                 "value": "targeted_reconciliation",
-                "count": 9106
+                "count": 9180
               },
               {
                 "value": "orchestrator_completion",
@@ -21260,7 +21360,7 @@
             ],
             "distinct_total": 91
           },
-          "topic_present": 810,
+          "topic_present": 813,
           "topic": {
             "entries": [
               {
@@ -21513,6 +21613,10 @@
               },
               {
                 "value": "routing-experiment-1-population",
+                "count": 2
+              },
+              {
+                "value": "scheduler-throughput",
                 "count": 2
               },
               {
@@ -21849,6 +21953,10 @@
               },
               {
                 "value": "curator-combine-defect-axes",
+                "count": 1
+              },
+              {
+                "value": "curator-dedup-outage-detector",
                 "count": 1
               },
               {
@@ -22852,6 +22960,10 @@
                 "count": 1
               },
               {
+                "value": "private-pytest-temp-root-leaks",
+                "count": 1
+              },
+              {
                 "value": "proc-group-real-proc-view",
                 "count": 1
               },
@@ -23137,10 +23249,6 @@
               },
               {
                 "value": "scheduler-state-snapshot-shape",
-                "count": 1
-              },
-              {
-                "value": "scheduler-throughput",
                 "count": 1
               },
               {
@@ -23632,9 +23740,9 @@
                 "count": 1
               }
             ],
-            "distinct_total": 592
+            "distinct_total": 594
           },
-          "parent_id_present": 1459,
+          "parent_id_present": 1472,
           "canonical_true": 10,
           "canonical_false": 3,
           "canonical_non_bool": 0,
@@ -23688,7 +23796,7 @@
             "entries": [
               {
                 "value": "absent",
-                "count": 27950
+                "count": 28098
               },
               {
                 "value": "list",
@@ -23741,68 +23849,68 @@
           }
         },
         "preferences_and_norms": {
-          "records": 2467,
+          "records": 2478,
           "keys": {
             "entries": [
               {
                 "value": "category",
-                "count": 2467
+                "count": 2478
               },
               {
                 "value": "created_at",
-                "count": 2467
+                "count": 2478
               },
               {
                 "value": "data",
-                "count": 2467
+                "count": 2478
               },
               {
                 "value": "hash",
-                "count": 2467
+                "count": 2478
               },
               {
                 "value": "user_id",
-                "count": 2467
+                "count": 2478
               },
               {
                 "value": "agent_id",
-                "count": 2463
+                "count": 2474
               },
               {
                 "value": "updated_at",
-                "count": 2369
+                "count": 2380
               },
               {
                 "value": "role",
-                "count": 2053
+                "count": 2064
               },
               {
                 "value": "topic",
-                "count": 326
+                "count": 331
               },
               {
                 "value": "task_id",
-                "count": 234
+                "count": 240
               },
               {
                 "value": "kind",
-                "count": 186
+                "count": 194
               },
               {
                 "value": "parent_id",
-                "count": 174
+                "count": 182
               },
               {
                 "value": "x_contested",
-                "count": 73
+                "count": 77
+              },
+              {
+                "value": "x_contested_by_triage",
+                "count": 63
               },
               {
                 "value": "source",
                 "count": 61
-              },
-              {
-                "value": "x_contested_by_triage",
-                "count": 59
               },
               {
                 "value": "escalation_id",
@@ -24231,7 +24339,7 @@
             "entries": [
               {
                 "value": "amendment",
-                "count": 168
+                "count": 176
               },
               {
                 "value": "sighting",
@@ -24268,7 +24376,7 @@
             ],
             "distinct_total": 9
           },
-          "kind_missing": 2281,
+          "kind_missing": 2284,
           "source": {
             "entries": [
               {
@@ -24487,7 +24595,7 @@
             ],
             "distinct_total": 26
           },
-          "topic_present": 326,
+          "topic_present": 331,
           "topic": {
             "entries": [
               {
@@ -24564,6 +24672,10 @@
               },
               {
                 "value": "dashboard-route-clock-seam",
+                "count": 2
+              },
+              {
+                "value": "escalation-anchor-collision-sweep",
                 "count": 2
               },
               {
@@ -24691,6 +24803,10 @@
                 "count": 1
               },
               {
+                "value": "curator-embedding-cut-fact",
+                "count": 1
+              },
+              {
                 "value": "curator-escalation-filing",
                 "count": 1
               },
@@ -24760,10 +24876,6 @@
               },
               {
                 "value": "empty-read-diagnosis",
-                "count": 1
-              },
-              {
-                "value": "escalation-anchor-collision-sweep",
                 "count": 1
               },
               {
@@ -24911,6 +25023,10 @@
                 "count": 1
               },
               {
+                "value": "graphiti-extraction-route-tests",
+                "count": 1
+              },
+              {
                 "value": "graphiti-group-arg-sweep-table",
                 "count": 1
               },
@@ -25004,6 +25120,10 @@
               },
               {
                 "value": "memory-service-search-seam-transforms",
+                "count": 1
+              },
+              {
+                "value": "memory-service-test-factory",
                 "count": 1
               },
               {
@@ -25136,6 +25256,10 @@
               },
               {
                 "value": "reconciliation-harness-test-fixtures",
+                "count": 1
+              },
+              {
+                "value": "requeue-cause-threading",
                 "count": 1
               },
               {
@@ -25323,9 +25447,9 @@
                 "count": 1
               }
             ],
-            "distinct_total": 208
+            "distinct_total": 212
           },
-          "parent_id_present": 174,
+          "parent_id_present": 182,
           "canonical_true": 8,
           "canonical_false": 2,
           "canonical_non_bool": 0,
@@ -25371,7 +25495,7 @@
             "entries": [
               {
                 "value": "absent",
-                "count": 2448
+                "count": 2459
               },
               {
                 "value": "list",
@@ -25408,64 +25532,64 @@
           }
         },
         "procedural_knowledge": {
-          "records": 10060,
+          "records": 10146,
           "keys": {
             "entries": [
               {
                 "value": "category",
-                "count": 10060
+                "count": 10146
               },
               {
                 "value": "created_at",
-                "count": 10060
+                "count": 10146
               },
               {
                 "value": "data",
-                "count": 10060
+                "count": 10146
               },
               {
                 "value": "hash",
-                "count": 10060
+                "count": 10146
               },
               {
                 "value": "user_id",
-                "count": 10060
+                "count": 10146
               },
               {
                 "value": "agent_id",
-                "count": 10057
+                "count": 10143
               },
               {
                 "value": "updated_at",
-                "count": 10037
+                "count": 10123
               },
               {
                 "value": "role",
-                "count": 9771
+                "count": 9857
               },
               {
                 "value": "topic",
-                "count": 2626
+                "count": 2653
               },
               {
                 "value": "task_id",
-                "count": 2243
+                "count": 2273
               },
               {
                 "value": "kind",
-                "count": 1828
+                "count": 1871
               },
               {
                 "value": "parent_id",
-                "count": 1754
+                "count": 1797
               },
               {
                 "value": "x_contested",
-                "count": 460
+                "count": 469
               },
               {
                 "value": "x_contested_by_triage",
-                "count": 334
+                "count": 343
               },
               {
                 "value": "task_ref",
@@ -25489,7 +25613,7 @@
               },
               {
                 "value": "source",
-                "count": 77
+                "count": 78
               },
               {
                 "value": "run_id",
@@ -26562,7 +26686,7 @@
             "entries": [
               {
                 "value": "amendment",
-                "count": 1707
+                "count": 1750
               },
               {
                 "value": "sighting",
@@ -26675,7 +26799,7 @@
             ],
             "distinct_total": 28
           },
-          "kind_missing": 8232,
+          "kind_missing": 8275,
           "source": {
             "entries": [
               {
@@ -26728,6 +26852,10 @@
               },
               {
                 "value": "interactive-investigation",
+                "count": 1
+              },
+              {
+                "value": "interactive-team-session",
                 "count": 1
               },
               {
@@ -26799,7 +26927,7 @@
                 "count": 1
               }
             ],
-            "distinct_total": 30
+            "distinct_total": 31
           },
           "source_without_kind": {
             "entries": [
@@ -26902,7 +27030,7 @@
             ],
             "distinct_total": 24
           },
-          "topic_present": 2626,
+          "topic_present": 2653,
           "topic": {
             "entries": [
               {
@@ -26955,7 +27083,7 @@
               },
               {
                 "value": "dashboard-redux-cache-buster",
-                "count": 17
+                "count": 18
               },
               {
                 "value": "silent-fallthrough-gate",
@@ -27026,6 +27154,10 @@
                 "count": 10
               },
               {
+                "value": "merge-lane-ratchet-baseline",
+                "count": 9
+              },
+              {
                 "value": "recon-marker-gc-architecture",
                 "count": 9
               },
@@ -27035,10 +27167,6 @@
               },
               {
                 "value": "execution-class-operational-coercion",
-                "count": 8
-              },
-              {
-                "value": "merge-lane-ratchet-baseline",
                 "count": 8
               },
               {
@@ -27126,6 +27254,10 @@
                 "count": 5
               },
               {
+                "value": "flake-debt-forensics",
+                "count": 5
+              },
+              {
                 "value": "flake-debt-routing",
                 "count": 5
               },
@@ -27139,6 +27271,10 @@
               },
               {
                 "value": "merge-lane-fakeclock-wait-cap",
+                "count": 5
+              },
+              {
+                "value": "merge-lane-ratchet-private-reads",
                 "count": 5
               },
               {
@@ -27187,10 +27323,6 @@
               },
               {
                 "value": "memory-metadata-census-report-pinned-oracle",
-                "count": 4
-              },
-              {
-                "value": "merge-lane-ratchet-private-reads",
                 "count": 4
               },
               {
@@ -27278,10 +27410,6 @@
                 "count": 3
               },
               {
-                "value": "flake-debt-forensics",
-                "count": 3
-              },
-              {
                 "value": "flake-debt-triage",
                 "count": 3
               },
@@ -27335,6 +27463,10 @@
               },
               {
                 "value": "mem0-metadata-json-encoding",
+                "count": 3
+              },
+              {
+                "value": "mem0-tombstone-coverage",
                 "count": 3
               },
               {
@@ -27638,11 +27770,19 @@
                 "count": 2
               },
               {
+                "value": "merge-gate-history-census",
+                "count": 2
+              },
+              {
                 "value": "merge-lane-ratchet-conftest-fixture-binding",
                 "count": 2
               },
               {
                 "value": "merge-status-reason-switch",
+                "count": 2
+              },
+              {
+                "value": "merge-worker-shutdown-drain",
                 "count": 2
               },
               {
@@ -27711,6 +27851,10 @@
               },
               {
                 "value": "qdrant-integration-collection-create-timeout",
+                "count": 2
+              },
+              {
+                "value": "qdrant-stub-real-socket-tests",
                 "count": 2
               },
               {
@@ -27827,6 +27971,10 @@
               },
               {
                 "value": "virtual-clock-test-seam",
+                "count": 2
+              },
+              {
+                "value": "wait-budget-auditor-scope",
                 "count": 2
               },
               {
@@ -28566,7 +28714,23 @@
                 "count": 1
               },
               {
+                "value": "deep-merge-ahead-test-scaffolding",
+                "count": 1
+              },
+              {
+                "value": "deep-merge-ahead-test-seams",
+                "count": 1
+              },
+              {
                 "value": "deep-merge-chain-telemetry-metrics",
+                "count": 1
+              },
+              {
+                "value": "defect-test-markers",
+                "count": 1
+              },
+              {
+                "value": "defect-tests-in-branch-defect-closure",
                 "count": 1
               },
               {
@@ -28675,6 +28839,10 @@
               },
               {
                 "value": "durable-queue-fake-clock-tests",
+                "count": 1
+              },
+              {
+                "value": "durable-queue-start-lifecycle",
                 "count": 1
               },
               {
@@ -29030,6 +29198,10 @@
                 "count": 1
               },
               {
+                "value": "file-or-refresh-sentinel-alarm",
+                "count": 1
+              },
+              {
                 "value": "finalise-merged-done-eval-mode-ordering",
                 "count": 1
               },
@@ -29127,6 +29299,10 @@
               },
               {
                 "value": "fm-module-fixture-lease-isolation",
+                "count": 1
+              },
+              {
+                "value": "followup-filing-shape-integration-gate",
                 "count": 1
               },
               {
@@ -29375,6 +29551,10 @@
               },
               {
                 "value": "git-test-repo-seeding",
+                "count": 1
+              },
+              {
+                "value": "git-update-ref-validation",
                 "count": 1
               },
               {
@@ -29746,6 +29926,10 @@
                 "count": 1
               },
               {
+                "value": "link-heal-summary-contract",
+                "count": 1
+              },
+              {
                 "value": "lint-command-chain-tail",
                 "count": 1
               },
@@ -29755,6 +29939,10 @@
               },
               {
                 "value": "live-openai-integration-test-credentials",
+                "count": 1
+              },
+              {
+                "value": "live-task-facts-renderer-agreement",
                 "count": 1
               },
               {
@@ -29835,6 +30023,10 @@
               },
               {
                 "value": "main-health-auto-heal-halt",
+                "count": 1
+              },
+              {
+                "value": "main-probe-signature-cache-per-role",
                 "count": 1
               },
               {
@@ -29986,10 +30178,6 @@
                 "count": 1
               },
               {
-                "value": "mem0-tombstone-coverage",
-                "count": 1
-              },
-              {
                 "value": "mem0-update-authz-gate",
                 "count": 1
               },
@@ -30075,10 +30263,6 @@
               },
               {
                 "value": "merge-finalized-payload-shape",
-                "count": 1
-              },
-              {
-                "value": "merge-gate-history-census",
                 "count": 1
               },
               {
@@ -30391,10 +30575,6 @@
               },
               {
                 "value": "merge-worker-reprobe-test-observables",
-                "count": 1
-              },
-              {
-                "value": "merge-worker-shutdown-drain",
                 "count": 1
               },
               {
@@ -30810,6 +30990,10 @@
                 "count": 1
               },
               {
+                "value": "psi-gate-arm-vocabulary",
+                "count": 1
+              },
+              {
                 "value": "push-main-failure-classification",
                 "count": 1
               },
@@ -30919,6 +31103,10 @@
               },
               {
                 "value": "pytest-fixture-teardown-order",
+                "count": 1
+              },
+              {
+                "value": "pytest-hookwrapper-interrupts",
                 "count": 1
               },
               {
@@ -31047,10 +31235,6 @@
               },
               {
                 "value": "qdrant-missing-collection-test-helper",
-                "count": 1
-              },
-              {
-                "value": "qdrant-stub-real-socket-tests",
                 "count": 1
               },
               {
@@ -31383,6 +31567,10 @@
               },
               {
                 "value": "sandbox-cherry-pick-leftover-head",
+                "count": 1
+              },
+              {
+                "value": "sandbox-enforcement-matrix-local-run",
                 "count": 1
               },
               {
@@ -31810,6 +31998,10 @@
                 "count": 1
               },
               {
+                "value": "sweep-deletion-guard-benign-deleters",
+                "count": 1
+              },
+              {
                 "value": "sys-modules-exploding-stub-dunder-guard",
                 "count": 1
               },
@@ -32074,6 +32266,10 @@
                 "count": 1
               },
               {
+                "value": "unverified-completion-claim-escalation-variants",
+                "count": 1
+              },
+              {
                 "value": "update_edge_case_taxonomy",
                 "count": 1
               },
@@ -32267,10 +32463,6 @@
               },
               {
                 "value": "wait-budget-audit-engine",
-                "count": 1
-              },
-              {
-                "value": "wait-budget-auditor-scope",
                 "count": 1
               },
               {
@@ -32518,9 +32710,9 @@
                 "count": 1
               }
             ],
-            "distinct_total": 1403
+            "distinct_total": 1419
           },
-          "parent_id_present": 1754,
+          "parent_id_present": 1797,
           "canonical_true": 67,
           "canonical_false": 40,
           "canonical_non_bool": 0,
@@ -32802,7 +32994,7 @@
             "entries": [
               {
                 "value": "absent",
-                "count": 9894
+                "count": 9980
               },
               {
                 "value": "list",
@@ -33137,52 +33329,52 @@
     },
     "reify": {
       "total": {
-        "records": 41785,
+        "records": 41909,
         "keys": {
           "entries": [
             {
               "value": "category",
-              "count": 41785
+              "count": 41909
             },
             {
               "value": "created_at",
-              "count": 41785
+              "count": 41909
             },
             {
               "value": "data",
-              "count": 41785
+              "count": 41909
             },
             {
               "value": "hash",
-              "count": 41785
+              "count": 41909
             },
             {
               "value": "user_id",
-              "count": 41785
+              "count": 41909
             },
             {
               "value": "updated_at",
-              "count": 39309
+              "count": 39433
             },
             {
               "value": "agent_id",
-              "count": 30131
+              "count": 30234
             },
             {
               "value": "role",
-              "count": 28247
+              "count": 28371
             },
             {
               "value": "task_id",
-              "count": 16527
+              "count": 16575
             },
             {
               "value": "source",
-              "count": 13803
+              "count": 13842
             },
             {
               "value": "transition",
-              "count": 12281
+              "count": 12302
             },
             {
               "value": "_causation_id",
@@ -33194,11 +33386,11 @@
             },
             {
               "value": "kind",
-              "count": 3657
+              "count": 3719
             },
             {
               "value": "stage2_suppress",
-              "count": 2710
+              "count": 2731
             },
             {
               "value": "run_id",
@@ -33206,11 +33398,11 @@
             },
             {
               "value": "echo_used_provenance",
-              "count": 2355
+              "count": 2376
             },
             {
               "value": "topic",
-              "count": 2289
+              "count": 2307
             },
             {
               "value": "stage",
@@ -33218,11 +33410,11 @@
             },
             {
               "value": "parent_id",
-              "count": 1663
+              "count": 1707
             },
             {
               "value": "x_contested",
-              "count": 443
+              "count": 457
             },
             {
               "value": "task_ids",
@@ -33234,7 +33426,7 @@
             },
             {
               "value": "x_contested_by_triage",
-              "count": 272
+              "count": 286
             },
             {
               "value": "supersedes",
@@ -33573,15 +33765,15 @@
               "count": 24
             },
             {
+              "value": "unverified_claim",
+              "count": 24
+            },
+            {
               "value": "entity_uuid",
               "count": 23
             },
             {
               "value": "findings_addressed",
-              "count": 23
-            },
-            {
-              "value": "unverified_claim",
               "count": 23
             },
             {
@@ -38271,7 +38463,7 @@
           "entries": [
             {
               "value": "amendment",
-              "count": 1519
+              "count": 1563
             },
             {
               "value": "cycle_summary",
@@ -38279,7 +38471,7 @@
             },
             {
               "value": "task_completion",
-              "count": 370
+              "count": 388
             },
             {
               "value": "sighting",
@@ -39420,16 +39612,16 @@
           ],
           "distinct_total": 287
         },
-        "kind_missing": 38128,
+        "kind_missing": 38190,
         "source": {
           "entries": [
             {
               "value": "targeted_reconciliation",
-              "count": 12043
+              "count": 12064
             },
             {
               "value": "orchestrator_completion",
-              "count": 824
+              "count": 842
             },
             {
               "value": "consolidation",
@@ -40026,7 +40218,7 @@
           "entries": [
             {
               "value": "targeted_reconciliation",
-              "count": 12033
+              "count": 12054
             },
             {
               "value": "orchestrator_completion",
@@ -40539,7 +40731,7 @@
           ],
           "distinct_total": 128
         },
-        "topic_present": 2289,
+        "topic_present": 2307,
         "topic": {
           "entries": [
             {
@@ -41376,6 +41568,10 @@
             },
             {
               "value": "rust-test-module-extraction",
+              "count": 2
+            },
+            {
+              "value": "second-output-generic-specialisation",
               "count": 2
             },
             {
@@ -42271,6 +42467,10 @@
               "count": 1
             },
             {
+              "value": "delivered-check-landed-correction",
+              "count": 1
+            },
+            {
               "value": "delivered-check-vacuous-after-file-move",
               "count": 1
             },
@@ -42332,6 +42532,18 @@
             },
             {
               "value": "direct-test-binary-bypass-cwd-caveat",
+              "count": 1
+            },
+            {
+              "value": "direction-typing-decode-readers",
+              "count": 1
+            },
+            {
+              "value": "direction-typing-decoder-tests",
+              "count": 1
+            },
+            {
+              "value": "direction-typing-zeta-c-modal",
               "count": 1
             },
             {
@@ -42555,7 +42767,19 @@
               "count": 1
             },
             {
+              "value": "eval-core-cross-place-reuse-tests",
+              "count": 1
+            },
+            {
               "value": "eval-core-drop-unwaited-call",
+              "count": 1
+            },
+            {
+              "value": "eval-core-rested-on-tests",
+              "count": 1
+            },
+            {
+              "value": "eval-core-ring-reuse-cost",
               "count": 1
             },
             {
@@ -42848,6 +43072,10 @@
             },
             {
               "value": "git-grep-pathspec-wildcards",
+              "count": 1
+            },
+            {
+              "value": "git-grep-wildcard-pathspec",
               "count": 1
             },
             {
@@ -43547,6 +43775,10 @@
               "count": 1
             },
             {
+              "value": "modal-direction-typing",
+              "count": 1
+            },
+            {
               "value": "modal-shift-frequency-surface",
               "count": 1
             },
@@ -43903,6 +44135,10 @@
               "count": 1
             },
             {
+              "value": "plinecite-baseline",
+              "count": 1
+            },
+            {
               "value": "plinecite-baseline-maintenance",
               "count": 1
             },
@@ -44116,6 +44352,14 @@
             },
             {
               "value": "realization-upstream-values-fold",
+              "count": 1
+            },
+            {
+              "value": "realized-world-selective-tessellate-identity",
+              "count": 1
+            },
+            {
+              "value": "realized-world-tessellate-values-stamp",
               "count": 1
             },
             {
@@ -44416,6 +44660,10 @@
             },
             {
               "value": "reify-eval-core-gated-toy-kernel",
+              "count": 1
+            },
+            {
+              "value": "reify-eval-core-rested-on-record",
               "count": 1
             },
             {
@@ -44911,6 +45159,10 @@
               "count": 1
             },
             {
+              "value": "rustfmt-targeted-formatting",
+              "count": 1
+            },
+            {
               "value": "rustfmt-touched-files-only-check",
               "count": 1
             },
@@ -45252,6 +45504,10 @@
             },
             {
               "value": "stdlib-gap-register-staleness",
+              "count": 1
+            },
+            {
+              "value": "stdlib-import-headers",
               "count": 1
             },
             {
@@ -45719,6 +45975,10 @@
               "count": 1
             },
             {
+              "value": "unit-resolve-diagnostic-codes",
+              "count": 1
+            },
+            {
               "value": "units-closure-guard-baseline-search",
               "count": 1
             },
@@ -46167,9 +46427,9 @@
               "count": 1
             }
           ],
-          "distinct_total": 1406
+          "distinct_total": 1423
         },
-        "parent_id_present": 1663,
+        "parent_id_present": 1707,
         "canonical_true": 122,
         "canonical_false": 6,
         "canonical_non_bool": 1,
@@ -46671,7 +46931,7 @@
           "entries": [
             {
               "value": "absent",
-              "count": 41527
+              "count": 41651
             },
             {
               "value": "list",
@@ -46752,12 +47012,12 @@
         }
       },
       "topic_coverage": {
-        "records": 41785,
-        "topic_present": 2289,
-        "topic_coverage_pct": 5.478,
-        "distinct_topics": 1406,
+        "records": 41909,
+        "topic_present": 2307,
+        "topic_coverage_pct": 5.5048,
+        "distinct_topics": 1423,
         "topics_with_one_canonical": 122,
-        "topics_with_zero_canonical": 1284,
+        "topics_with_zero_canonical": 1301,
         "topics_with_multiple_canonical": 0,
         "multiple_canonical_topics": [],
         "canonical_uniqueness_enforced": false,
@@ -46785,7 +47045,7 @@
             "source": "task 3626 ([MILESTONE] memory_metadata.enforce flip gate)"
           }
         ],
-        "slug_conforming": 1340,
+        "slug_conforming": 1357,
         "slug_non_conforming": 66,
         "non_conforming_topics": [
           {
@@ -47070,52 +47330,52 @@
       },
       "categories": {
         "observations_and_summaries": {
-          "records": 31311,
+          "records": 31369,
           "keys": {
             "entries": [
               {
                 "value": "category",
-                "count": 31311
+                "count": 31369
               },
               {
                 "value": "created_at",
-                "count": 31311
+                "count": 31369
               },
               {
                 "value": "data",
-                "count": 31311
+                "count": 31369
               },
               {
                 "value": "hash",
-                "count": 31311
+                "count": 31369
               },
               {
                 "value": "user_id",
-                "count": 31311
+                "count": 31369
               },
               {
                 "value": "updated_at",
-                "count": 29092
+                "count": 29150
               },
               {
                 "value": "agent_id",
-                "count": 19663
+                "count": 19700
               },
               {
                 "value": "role",
-                "count": 18866
+                "count": 18924
               },
               {
                 "value": "task_id",
-                "count": 15391
+                "count": 15433
               },
               {
                 "value": "source",
-                "count": 13525
+                "count": 13564
               },
               {
                 "value": "transition",
-                "count": 12273
+                "count": 12294
               },
               {
                 "value": "_causation_id",
@@ -47127,19 +47387,19 @@
               },
               {
                 "value": "stage2_suppress",
-                "count": 2707
+                "count": 2728
               },
               {
                 "value": "kind",
-                "count": 2536
+                "count": 2563
+              },
+              {
+                "value": "echo_used_provenance",
+                "count": 2376
               },
               {
                 "value": "run_id",
                 "count": 2371
-              },
-              {
-                "value": "echo_used_provenance",
-                "count": 2355
               },
               {
                 "value": "stage",
@@ -47147,11 +47407,11 @@
               },
               {
                 "value": "topic",
-                "count": 768
+                "count": 772
               },
               {
                 "value": "parent_id",
-                "count": 687
+                "count": 696
               },
               {
                 "value": "task_ids",
@@ -47171,7 +47431,7 @@
               },
               {
                 "value": "x_contested",
-                "count": 199
+                "count": 201
               },
               {
                 "value": "memories_deleted",
@@ -47247,7 +47507,7 @@
               },
               {
                 "value": "x_contested_by_triage",
-                "count": 113
+                "count": 115
               },
               {
                 "value": "date",
@@ -47514,6 +47774,10 @@
                 "count": 19
               },
               {
+                "value": "unverified_claim",
+                "count": 19
+              },
+              {
                 "value": "cross_project",
                 "count": 18
               },
@@ -47523,10 +47787,6 @@
               },
               {
                 "value": "tasks_updated",
-                "count": 18
-              },
-              {
-                "value": "unverified_claim",
                 "count": 18
               },
               {
@@ -51456,11 +51716,11 @@
               },
               {
                 "value": "amendment",
-                "count": 623
+                "count": 632
               },
               {
                 "value": "task_completion",
-                "count": 370
+                "count": 388
               },
               {
                 "value": "cgl_eta_cross_target_rehome",
@@ -52281,16 +52541,16 @@
             ],
             "distinct_total": 207
           },
-          "kind_missing": 28775,
+          "kind_missing": 28806,
           "source": {
             "entries": [
               {
                 "value": "targeted_reconciliation",
-                "count": 12021
+                "count": 12042
               },
               {
                 "value": "orchestrator_completion",
-                "count": 824
+                "count": 842
               },
               {
                 "value": "consolidation",
@@ -52663,7 +52923,7 @@
             "entries": [
               {
                 "value": "targeted_reconciliation",
-                "count": 12011
+                "count": 12032
               },
               {
                 "value": "orchestrator_completion",
@@ -53012,7 +53272,7 @@
             ],
             "distinct_total": 87
           },
-          "topic_present": 768,
+          "topic_present": 772,
           "topic": {
             "entries": [
               {
@@ -53700,6 +53960,10 @@
                 "count": 1
               },
               {
+                "value": "direction-typing-zeta-c-modal",
+                "count": 1
+              },
+              {
                 "value": "display-unit-preference-l4",
                 "count": 1
               },
@@ -53821,6 +54085,10 @@
               },
               {
                 "value": "eval-builtin-dispatch-shape",
+                "count": 1
+              },
+              {
+                "value": "eval-core-ring-reuse-cost",
                 "count": 1
               },
               {
@@ -54472,6 +54740,10 @@
                 "count": 1
               },
               {
+                "value": "realized-world-selective-tessellate-identity",
+                "count": 1
+              },
+              {
                 "value": "rebase-landing-invisible-to-merge-status",
                 "count": 1
               },
@@ -54733,6 +55005,10 @@
               },
               {
                 "value": "scratchpad-work-is-lost-work",
+                "count": 1
+              },
+              {
+                "value": "second-output-generic-specialisation",
                 "count": 1
               },
               {
@@ -55248,9 +55524,9 @@
                 "count": 1
               }
             ],
-            "distinct_total": 558
+            "distinct_total": 562
           },
-          "parent_id_present": 687,
+          "parent_id_present": 696,
           "canonical_true": 27,
           "canonical_false": 0,
           "canonical_non_bool": 1,
@@ -55372,7 +55648,7 @@
             "entries": [
               {
                 "value": "absent",
-                "count": 31223
+                "count": 31281
               },
               {
                 "value": "list",
@@ -55425,48 +55701,48 @@
           }
         },
         "preferences_and_norms": {
-          "records": 2168,
+          "records": 2172,
           "keys": {
             "entries": [
               {
                 "value": "agent_id",
-                "count": 2168
+                "count": 2172
               },
               {
                 "value": "category",
-                "count": 2168
+                "count": 2172
               },
               {
                 "value": "created_at",
-                "count": 2168
+                "count": 2172
               },
               {
                 "value": "data",
-                "count": 2168
+                "count": 2172
               },
               {
                 "value": "hash",
-                "count": 2168
+                "count": 2172
               },
               {
                 "value": "user_id",
-                "count": 2168
+                "count": 2172
               },
               {
                 "value": "updated_at",
-                "count": 2046
+                "count": 2050
               },
               {
                 "value": "role",
-                "count": 1638
+                "count": 1642
               },
               {
                 "value": "topic",
-                "count": 184
+                "count": 186
               },
               {
                 "value": "task_id",
-                "count": 132
+                "count": 133
               },
               {
                 "value": "source",
@@ -55474,11 +55750,11 @@
               },
               {
                 "value": "kind",
-                "count": 77
+                "count": 78
               },
               {
                 "value": "parent_id",
-                "count": 66
+                "count": 67
               },
               {
                 "value": "escalation_id",
@@ -55947,7 +56223,7 @@
             "entries": [
               {
                 "value": "amendment",
-                "count": 61
+                "count": 62
               },
               {
                 "value": "sighting",
@@ -56000,7 +56276,7 @@
             ],
             "distinct_total": 13
           },
-          "kind_missing": 2091,
+          "kind_missing": 2094,
           "source": {
             "entries": [
               {
@@ -56231,7 +56507,7 @@
             ],
             "distinct_total": 27
           },
-          "topic_present": 184,
+          "topic_present": 186,
           "topic": {
             "entries": [
               {
@@ -56348,6 +56624,10 @@
               },
               {
                 "value": "dimension-checked-field-readers",
+                "count": 1
+              },
+              {
+                "value": "direction-typing-decoder-tests",
                 "count": 1
               },
               {
@@ -56627,6 +56907,10 @@
                 "count": 1
               },
               {
+                "value": "unit-resolve-diagnostic-codes",
+                "count": 1
+              },
+              {
                 "value": "unlimited-holder-lock-pins",
                 "count": 1
               },
@@ -56655,9 +56939,9 @@
                 "count": 1
               }
             ],
-            "distinct_total": 105
+            "distinct_total": 107
           },
-          "parent_id_present": 66,
+          "parent_id_present": 67,
           "canonical_true": 12,
           "canonical_false": 0,
           "canonical_non_bool": 0,
@@ -56719,7 +57003,7 @@
             "entries": [
               {
                 "value": "absent",
-                "count": 2152
+                "count": 2156
               },
               {
                 "value": "list",
@@ -56764,60 +57048,60 @@
           }
         },
         "procedural_knowledge": {
-          "records": 8225,
+          "records": 8287,
           "keys": {
             "entries": [
               {
                 "value": "category",
-                "count": 8225
+                "count": 8287
               },
               {
                 "value": "created_at",
-                "count": 8225
+                "count": 8287
               },
               {
                 "value": "data",
-                "count": 8225
+                "count": 8287
               },
               {
                 "value": "hash",
-                "count": 8225
+                "count": 8287
               },
               {
                 "value": "user_id",
-                "count": 8225
+                "count": 8287
               },
               {
                 "value": "agent_id",
-                "count": 8219
+                "count": 8281
               },
               {
                 "value": "updated_at",
-                "count": 8152
+                "count": 8214
               },
               {
                 "value": "role",
-                "count": 7737
+                "count": 7799
               },
               {
                 "value": "topic",
-                "count": 1337
+                "count": 1349
               },
               {
                 "value": "kind",
-                "count": 1043
+                "count": 1077
               },
               {
                 "value": "task_id",
-                "count": 1001
+                "count": 1006
               },
               {
                 "value": "parent_id",
-                "count": 910
+                "count": 944
               },
               {
                 "value": "x_contested",
-                "count": 219
+                "count": 231
               },
               {
                 "value": "supersedes",
@@ -56825,7 +57109,7 @@
               },
               {
                 "value": "x_contested_by_triage",
-                "count": 142
+                "count": 154
               },
               {
                 "value": "source",
@@ -58010,7 +58294,7 @@
             "entries": [
               {
                 "value": "amendment",
-                "count": 835
+                "count": 869
               },
               {
                 "value": "sighting",
@@ -58319,7 +58603,7 @@
             ],
             "distinct_total": 77
           },
-          "kind_missing": 7182,
+          "kind_missing": 7210,
           "source": {
             "entries": [
               {
@@ -58754,7 +59038,7 @@
             ],
             "distinct_total": 45
           },
-          "topic_present": 1337,
+          "topic_present": 1349,
           "topic": {
             "entries": [
               {
@@ -59734,6 +60018,10 @@
                 "count": 1
               },
               {
+                "value": "delivered-check-landed-correction",
+                "count": 1
+              },
+              {
                 "value": "delivered-check-vacuous-after-file-move",
                 "count": 1
               },
@@ -59767,6 +60055,10 @@
               },
               {
                 "value": "direct-test-binary-bypass-cwd-caveat",
+                "count": 1
+              },
+              {
+                "value": "direction-typing-decode-readers",
                 "count": 1
               },
               {
@@ -59874,7 +60166,15 @@
                 "count": 1
               },
               {
+                "value": "eval-core-cross-place-reuse-tests",
+                "count": 1
+              },
+              {
                 "value": "eval-core-drop-unwaited-call",
+                "count": 1
+              },
+              {
+                "value": "eval-core-rested-on-tests",
                 "count": 1
               },
               {
@@ -60023,6 +60323,10 @@
               },
               {
                 "value": "git-grep-pathspec-wildcards",
+                "count": 1
+              },
+              {
+                "value": "git-grep-wildcard-pathspec",
                 "count": 1
               },
               {
@@ -60406,6 +60710,10 @@
                 "count": 1
               },
               {
+                "value": "modal-direction-typing",
+                "count": 1
+              },
+              {
                 "value": "move-only-partition-delivered-checks",
                 "count": 1
               },
@@ -60622,6 +60930,10 @@
                 "count": 1
               },
               {
+                "value": "plinecite-baseline",
+                "count": 1
+              },
+              {
                 "value": "plinecite-baseline-maintenance",
                 "count": 1
               },
@@ -60771,6 +61083,10 @@
               },
               {
                 "value": "realization-upstream-values-fold",
+                "count": 1
+              },
+              {
+                "value": "realized-world-tessellate-values-stamp",
                 "count": 1
               },
               {
@@ -60999,6 +61315,10 @@
               },
               {
                 "value": "reify-eval-core-gated-toy-kernel",
+                "count": 1
+              },
+              {
+                "value": "reify-eval-core-rested-on-record",
                 "count": 1
               },
               {
@@ -61350,6 +61670,10 @@
                 "count": 1
               },
               {
+                "value": "rustfmt-targeted-formatting",
+                "count": 1
+              },
+              {
                 "value": "rustfmt-touched-files-only-check",
                 "count": 1
               },
@@ -61367,6 +61691,10 @@
               },
               {
                 "value": "scripts-test-sibling-import-sys-path",
+                "count": 1
+              },
+              {
+                "value": "second-output-generic-specialisation",
                 "count": 1
               },
               {
@@ -61491,6 +61819,10 @@
               },
               {
                 "value": "stdlib-import-header-derivation",
+                "count": 1
+              },
+              {
+                "value": "stdlib-import-headers",
                 "count": 1
               },
               {
@@ -62046,9 +62378,9 @@
                 "count": 1
               }
             ],
-            "distinct_total": 822
+            "distinct_total": 834
           },
-          "parent_id_present": 910,
+          "parent_id_present": 944,
           "canonical_true": 83,
           "canonical_false": 6,
           "canonical_non_bool": 0,
@@ -62394,7 +62726,7 @@
             "entries": [
               {
                 "value": "absent",
-                "count": 8071
+                "count": 8133
               },
               {
                 "value": "list",
@@ -62897,80 +63229,80 @@
     }
   },
   "grand_total": {
-    "records": 82369,
+    "records": 82738,
     "keys": {
       "entries": [
         {
           "value": "category",
-          "count": 82369
+          "count": 82738
         },
         {
           "value": "created_at",
-          "count": 82369
+          "count": 82738
         },
         {
           "value": "data",
-          "count": 82369
+          "count": 82738
         },
         {
           "value": "hash",
-          "count": 82369
+          "count": 82738
         },
         {
           "value": "user_id",
-          "count": 82369
+          "count": 82738
         },
         {
           "value": "updated_at",
-          "count": 78633
+          "count": 79002
         },
         {
           "value": "agent_id",
-          "count": 61847
+          "count": 62121
         },
         {
           "value": "role",
-          "count": 59651
+          "count": 60020
         },
         {
           "value": "task_id",
-          "count": 31721
+          "count": 31937
         },
         {
           "value": "source",
-          "count": 24946
+          "count": 25114
         },
         {
           "value": "transition",
-          "count": 21485
+          "count": 21580
         },
         {
           "value": "_causation_id",
-          "count": 9511
+          "count": 9515
         },
         {
           "value": "_deferred",
-          "count": 9450
+          "count": 9454
         },
         {
           "value": "kind",
-          "count": 8827
+          "count": 9006
         },
         {
           "value": "stage2_suppress",
-          "count": 7583
+          "count": 7678
         },
         {
           "value": "echo_used_provenance",
-          "count": 7084
+          "count": 7176
         },
         {
           "value": "topic",
-          "count": 6056
+          "count": 6109
         },
         {
           "value": "parent_id",
-          "count": 5050
+          "count": 5158
         },
         {
           "value": "run_id",
@@ -62982,11 +63314,11 @@
         },
         {
           "value": "x_contested",
-          "count": 1394
+          "count": 1425
         },
         {
           "value": "x_contested_by_triage",
-          "count": 977
+          "count": 1008
         },
         {
           "value": "commit",
@@ -63138,7 +63470,7 @@
         },
         {
           "value": "echo_suppressed_stale_description",
-          "count": 129
+          "count": 130
         },
         {
           "value": "session",
@@ -63202,7 +63534,7 @@
         },
         {
           "value": "unverified_claim",
-          "count": 91
+          "count": 94
         },
         {
           "value": "deletions",
@@ -63365,6 +63697,10 @@
           "count": 42
         },
         {
+          "value": "echo_unverified_completion",
+          "count": 40
+        },
+        {
           "value": "session_date",
           "count": 40
         },
@@ -63379,10 +63715,6 @@
         {
           "value": "x_markup_repair_run",
           "count": 39
-        },
-        {
-          "value": "echo_unverified_completion",
-          "count": 38
         },
         {
           "value": "flags_resolved",
@@ -71131,7 +71463,7 @@
       "entries": [
         {
           "value": "amendment",
-          "count": 4728
+          "count": 4836
         },
         {
           "value": "cycle_summary",
@@ -71139,7 +71471,7 @@
         },
         {
           "value": "task_completion",
-          "count": 870
+          "count": 941
         },
         {
           "value": "sighting",
@@ -73064,16 +73396,16 @@
       ],
       "distinct_total": 483
     },
-    "kind_missing": 73542,
+    "kind_missing": 73732,
     "source": {
       "entries": [
         {
           "value": "targeted_reconciliation",
-          "count": 21172
+          "count": 21267
         },
         {
           "value": "orchestrator_completion",
-          "count": 2303
+          "count": 2374
         },
         {
           "value": "consolidation",
@@ -73860,6 +74192,10 @@
           "count": 1
         },
         {
+          "value": "interactive-team-session",
+          "count": 1
+        },
+        {
           "value": "journalctl dark-factory-dashboard.service + adversarial review of plans/dashboard-one-datum-one-path-prd.md",
           "count": 1
         },
@@ -73893,6 +74229,10 @@
         },
         {
           "value": "prd-decomposition-2026-11-04",
+          "count": 1
+        },
+        {
+          "value": "recon",
           "count": 1
         },
         {
@@ -74108,13 +74448,13 @@
           "count": 1
         }
       ],
-      "distinct_total": 260
+      "distinct_total": 262
     },
     "source_without_kind": {
       "entries": [
         {
           "value": "targeted_reconciliation",
-          "count": 21149
+          "count": 21244
         },
         {
           "value": "orchestrator_completion",
@@ -75007,7 +75347,7 @@
       ],
       "distinct_total": 223
     },
-    "topic_present": 6056,
+    "topic_present": 6109,
     "topic": {
       "entries": [
         {
@@ -75044,7 +75384,7 @@
         },
         {
           "value": "dashboard-redux-cache-buster",
-          "count": 37
+          "count": 38
         },
         {
           "value": "npx-pyright-eacces-agent-sandbox",
@@ -75283,6 +75623,10 @@
           "count": 9
         },
         {
+          "value": "merge-lane-ratchet-baseline",
+          "count": 9
+        },
+        {
           "value": "reify-printf-grep-pipefail-sigpipe-false-miss",
           "count": 9
         },
@@ -75332,10 +75676,6 @@
         },
         {
           "value": "fused-recall-design-2026-11-13",
-          "count": 8
-        },
-        {
-          "value": "merge-lane-ratchet-baseline",
           "count": 8
         },
         {
@@ -75555,6 +75895,10 @@
           "count": 5
         },
         {
+          "value": "flake-debt-forensics",
+          "count": 5
+        },
+        {
           "value": "flake-debt-routing",
           "count": 5
         },
@@ -75583,7 +75927,15 @@
           "count": 5
         },
         {
+          "value": "mem0-tombstone-coverage",
+          "count": 5
+        },
+        {
           "value": "merge-lane-fakeclock-wait-cap",
+          "count": 5
+        },
+        {
+          "value": "merge-lane-ratchet-private-reads",
           "count": 5
         },
         {
@@ -75708,10 +76060,6 @@
         },
         {
           "value": "memory-metadata-census-report-pinned-oracle",
-          "count": 4
-        },
-        {
-          "value": "merge-lane-ratchet-private-reads",
           "count": 4
         },
         {
@@ -75907,6 +76255,10 @@
           "count": 3
         },
         {
+          "value": "escalation-anchor-collision-sweep",
+          "count": 3
+        },
+        {
           "value": "escalation-category-vocabulary",
           "count": 3
         },
@@ -75920,10 +76272,6 @@
         },
         {
           "value": "flake-debt-diagnosis",
-          "count": 3
-        },
-        {
-          "value": "flake-debt-forensics",
           "count": 3
         },
         {
@@ -76004,10 +76352,6 @@
         },
         {
           "value": "mem0-metadata-json-encoding",
-          "count": 3
-        },
-        {
-          "value": "mem0-tombstone-coverage",
           "count": 3
         },
         {
@@ -76455,10 +76799,6 @@
           "count": 2
         },
         {
-          "value": "escalation-anchor-collision-sweep",
-          "count": 2
-        },
-        {
           "value": "escalation-dedupe-vs-info-router",
           "count": 2
         },
@@ -76779,6 +77119,10 @@
           "count": 2
         },
         {
+          "value": "merge-gate-history-census",
+          "count": 2
+        },
+        {
           "value": "merge-lane-ratchet-conftest-fixture-binding",
           "count": 2
         },
@@ -76808,6 +77152,10 @@
         },
         {
           "value": "merge-status-reason-switch",
+          "count": 2
+        },
+        {
+          "value": "merge-worker-shutdown-drain",
           "count": 2
         },
         {
@@ -76979,6 +77327,10 @@
           "count": 2
         },
         {
+          "value": "qdrant-stub-real-socket-tests",
+          "count": 2
+        },
+        {
           "value": "r1a-eval-unresolved-check-suppression",
           "count": 2
         },
@@ -77131,11 +77483,19 @@
           "count": 2
         },
         {
+          "value": "scheduler-throughput",
+          "count": 2
+        },
+        {
           "value": "scheduler-tick-latency",
           "count": 2
         },
         {
           "value": "scripts-checkout-binding",
+          "count": 2
+        },
+        {
+          "value": "second-output-generic-specialisation",
           "count": 2
         },
         {
@@ -77316,6 +77676,10 @@
         },
         {
           "value": "wait-budget-audit-engine",
+          "count": 2
+        },
+        {
+          "value": "wait-budget-auditor-scope",
           "count": 2
         },
         {
@@ -78923,6 +79287,14 @@
           "count": 1
         },
         {
+          "value": "curator-dedup-outage-detector",
+          "count": 1
+        },
+        {
+          "value": "curator-embedding-cut-fact",
+          "count": 1
+        },
+        {
           "value": "curator-escalation-filing",
           "count": 1
         },
@@ -79259,6 +79631,14 @@
           "count": 1
         },
         {
+          "value": "deep-merge-ahead-test-scaffolding",
+          "count": 1
+        },
+        {
+          "value": "deep-merge-ahead-test-seams",
+          "count": 1
+        },
+        {
           "value": "deep-merge-chain-telemetry-metrics",
           "count": 1
         },
@@ -79272,6 +79652,14 @@
         },
         {
           "value": "defect-sweeps-and-filings",
+          "count": 1
+        },
+        {
+          "value": "defect-test-markers",
+          "count": 1
+        },
+        {
+          "value": "defect-tests-in-branch-defect-closure",
           "count": 1
         },
         {
@@ -79304,6 +79692,10 @@
         },
         {
           "value": "delivered-check-grep-substring-trap",
+          "count": 1
+        },
+        {
+          "value": "delivered-check-landed-correction",
           "count": 1
         },
         {
@@ -79475,6 +79867,18 @@
           "count": 1
         },
         {
+          "value": "direction-typing-decode-readers",
+          "count": 1
+        },
+        {
+          "value": "direction-typing-decoder-tests",
+          "count": 1
+        },
+        {
+          "value": "direction-typing-zeta-c-modal",
+          "count": 1
+        },
+        {
           "value": "direction-vs-position-quantity-slots",
           "count": 1
         },
@@ -79636,6 +80040,10 @@
         },
         {
           "value": "durable-queue-retry-classification",
+          "count": 1
+        },
+        {
+          "value": "durable-queue-start-lifecycle",
           "count": 1
         },
         {
@@ -80019,7 +80427,19 @@
           "count": 1
         },
         {
+          "value": "eval-core-cross-place-reuse-tests",
+          "count": 1
+        },
+        {
           "value": "eval-core-drop-unwaited-call",
+          "count": 1
+        },
+        {
+          "value": "eval-core-rested-on-tests",
+          "count": 1
+        },
+        {
+          "value": "eval-core-ring-reuse-cost",
           "count": 1
         },
         {
@@ -80359,6 +80779,10 @@
           "count": 1
         },
         {
+          "value": "file-or-refresh-sentinel-alarm",
+          "count": 1
+        },
+        {
           "value": "file-regression-guard-even-at-zero-offenders",
           "count": 1
         },
@@ -80556,6 +80980,10 @@
         },
         {
           "value": "folded-escalation-filer-table",
+          "count": 1
+        },
+        {
+          "value": "followup-filing-shape-integration-gate",
           "count": 1
         },
         {
@@ -81015,6 +81443,10 @@
           "count": 1
         },
         {
+          "value": "git-grep-wildcard-pathspec",
+          "count": 1
+        },
+        {
           "value": "git-hook-signal-handling",
           "count": 1
         },
@@ -81076,6 +81508,10 @@
         },
         {
           "value": "git-test-repo-seeding",
+          "count": 1
+        },
+        {
+          "value": "git-update-ref-validation",
           "count": 1
         },
         {
@@ -81144,6 +81580,10 @@
         },
         {
           "value": "graphiti-extract-text-prompt-context",
+          "count": 1
+        },
+        {
+          "value": "graphiti-extraction-route-tests",
           "count": 1
         },
         {
@@ -82035,6 +82475,10 @@
           "count": 1
         },
         {
+          "value": "link-heal-summary-contract",
+          "count": 1
+        },
+        {
           "value": "lint-command-chain-tail",
           "count": 1
         },
@@ -82056,6 +82500,10 @@
         },
         {
           "value": "live-qdrant-probe-harness",
+          "count": 1
+        },
+        {
+          "value": "live-task-facts-renderer-agreement",
           "count": 1
         },
         {
@@ -82224,6 +82672,10 @@
         },
         {
           "value": "main-health-cited-test-paths-ratchet",
+          "count": 1
+        },
+        {
+          "value": "main-probe-signature-cache-per-role",
           "count": 1
         },
         {
@@ -82607,6 +83059,10 @@
           "count": 1
         },
         {
+          "value": "memory-service-test-factory",
+          "count": 1
+        },
+        {
           "value": "memory-service-test-seams",
           "count": 1
         },
@@ -82664,10 +83120,6 @@
         },
         {
           "value": "merge-gate-evidence-sources",
-          "count": 1
-        },
-        {
-          "value": "merge-gate-history-census",
           "count": 1
         },
         {
@@ -83167,10 +83619,6 @@
           "count": 1
         },
         {
-          "value": "merge-worker-shutdown-drain",
-          "count": 1
-        },
-        {
           "value": "merge_queue_lane_control",
           "count": 1
         },
@@ -83252,6 +83700,10 @@
         },
         {
           "value": "mock-orch-config-lifecycle-intervals",
+          "count": 1
+        },
+        {
+          "value": "modal-direction-typing",
           "count": 1
         },
         {
@@ -84015,6 +84467,10 @@
           "count": 1
         },
         {
+          "value": "plinecite-baseline",
+          "count": 1
+        },
+        {
           "value": "plinecite-baseline-maintenance",
           "count": 1
         },
@@ -84191,6 +84647,10 @@
           "count": 1
         },
         {
+          "value": "private-pytest-temp-root-leaks",
+          "count": 1
+        },
+        {
           "value": "probe-subprocess-helper",
           "count": 1
         },
@@ -84308,6 +84768,10 @@
         },
         {
           "value": "psi-admission-test-isolation",
+          "count": 1
+        },
+        {
+          "value": "psi-gate-arm-vocabulary",
           "count": 1
         },
         {
@@ -84479,6 +84943,10 @@
           "count": 1
         },
         {
+          "value": "pytest-hookwrapper-interrupts",
+          "count": 1
+        },
+        {
           "value": "pytest-host-temproot-cleanup",
           "count": 1
         },
@@ -84631,10 +85099,6 @@
           "count": 1
         },
         {
-          "value": "qdrant-stub-real-socket-tests",
-          "count": 1
-        },
-        {
           "value": "quality-dashboard-git-cost",
           "count": 1
         },
@@ -84680,6 +85144,14 @@
         },
         {
           "value": "realization-upstream-values-fold",
+          "count": 1
+        },
+        {
+          "value": "realized-world-selective-tessellate-identity",
+          "count": 1
+        },
+        {
+          "value": "realized-world-tessellate-values-stamp",
           "count": 1
         },
         {
@@ -85167,6 +85639,10 @@
           "count": 1
         },
         {
+          "value": "reify-eval-core-rested-on-record",
+          "count": 1
+        },
+        {
           "value": "reify-eval-expr-field-shadow-vs-builtin-dispatch-order",
           "count": 1
         },
@@ -85548,6 +86024,10 @@
         },
         {
           "value": "repr-within-achieved-deviation-readout",
+          "count": 1
+        },
+        {
+          "value": "requeue-cause-threading",
           "count": 1
         },
         {
@@ -85991,6 +86471,10 @@
           "count": 1
         },
         {
+          "value": "rustfmt-targeted-formatting",
+          "count": 1
+        },
+        {
           "value": "rustfmt-touched-files-only-check",
           "count": 1
         },
@@ -86016,6 +86500,10 @@
         },
         {
           "value": "sandbox-cherry-pick-leftover-head",
+          "count": 1
+        },
+        {
+          "value": "sandbox-enforcement-matrix-local-run",
           "count": 1
         },
         {
@@ -86164,10 +86652,6 @@
         },
         {
           "value": "scheduler-test-hermetic-fm-reads",
-          "count": 1
-        },
-        {
-          "value": "scheduler-throughput",
           "count": 1
         },
         {
@@ -86871,6 +87355,10 @@
           "count": 1
         },
         {
+          "value": "stdlib-import-headers",
+          "count": 1
+        },
+        {
           "value": "stdlib-loader-isolation-probe",
           "count": 1
         },
@@ -87048,6 +87536,10 @@
         },
         {
           "value": "survivorship-bias-in-guard-evaluation",
+          "count": 1
+        },
+        {
+          "value": "sweep-deletion-guard-benign-deleters",
           "count": 1
         },
         {
@@ -87835,6 +88327,10 @@
           "count": 1
         },
         {
+          "value": "unit-resolve-diagnostic-codes",
+          "count": 1
+        },
+        {
           "value": "units-closure-guard-baseline-search",
           "count": 1
         },
@@ -87852,6 +88348,10 @@
         },
         {
           "value": "unresolved-type-diagnostic-ownership",
+          "count": 1
+        },
+        {
+          "value": "unverified-completion-claim-escalation-variants",
           "count": 1
         },
         {
@@ -88296,10 +88796,6 @@
         },
         {
           "value": "vitest-mock-once-queue-leak",
-          "count": 1
-        },
-        {
-          "value": "wait-budget-auditor-scope",
           "count": 1
         },
         {
@@ -88935,9 +89431,9 @@
           "count": 1
         }
       ],
-      "distinct_total": 3481
+      "distinct_total": 3520
     },
-    "parent_id_present": 5050,
+    "parent_id_present": 5158,
     "canonical_true": 207,
     "canonical_false": 51,
     "canonical_non_bool": 1,
@@ -89775,7 +90271,7 @@
       "entries": [
         {
           "value": "absent",
-          "count": 81843
+          "count": 82212
         },
         {
           "value": "list",
@@ -89864,12 +90360,12 @@
     }
   },
   "topic_coverage": {
-    "records": 82369,
-    "topic_present": 6056,
-    "topic_coverage_pct": 7.3523,
-    "distinct_topics": 3481,
+    "records": 82738,
+    "topic_present": 6109,
+    "topic_coverage_pct": 7.3835,
+    "distinct_topics": 3520,
     "topics_with_one_canonical": 207,
-    "topics_with_zero_canonical": 3279,
+    "topics_with_zero_canonical": 3318,
     "topics_with_multiple_canonical": 0,
     "multiple_canonical_topics": [],
     "canonical_uniqueness_enforced": false,
@@ -89897,7 +90393,7 @@
         "source": "task 3626 ([MILESTONE] memory_metadata.enforce flip gate)"
       }
     ],
-    "slug_conforming": 3324,
+    "slug_conforming": 3363,
     "slug_non_conforming": 157,
     "non_conforming_topics": [
       {
@@ -90946,7 +91442,7 @@
   "kind_registry_drift": {
     "registry_total": 336,
     "measured_distinct": 483,
-    "measured_records": 8827,
+    "measured_records": 9006,
     "registered_distinct": 317,
     "unregistered_distinct": 166,
     "unregistered_records": 333,
@@ -91640,31 +92136,31 @@
     ]
   },
   "coverage_trend": {
-    "baseline": "2026-11-28T05:03:14+00:00",
-    "baseline_reason": "compared against the most recent prior run (2026-11-28T05:03:14+00:00)",
+    "baseline": "2026-11-29T05:01:16+00:00",
+    "baseline_reason": "compared against the most recent prior run (2026-11-29T05:01:16+00:00)",
     "projects": {
       "dark_factory": {
         "status": "compared",
         "columns": {
           "records": {
-            "before": 40369,
-            "after": 40584,
-            "delta": 215
+            "before": 40584,
+            "after": 40829,
+            "delta": 245
           },
           "topic_present": {
-            "before": 3733,
-            "after": 3767,
-            "delta": 34
+            "before": 3767,
+            "after": 3802,
+            "delta": 35
           },
           "topic_coverage_pct": {
-            "before": 9.2472,
-            "after": 9.282,
-            "delta": 0.0348
+            "before": 9.282,
+            "after": 9.312,
+            "delta": 0.03
           },
           "distinct_topics": {
-            "before": 2055,
-            "after": 2080,
-            "delta": 25
+            "before": 2080,
+            "after": 2102,
+            "delta": 22
           },
           "topics_with_one_canonical": {
             "before": 85,
@@ -91672,9 +92168,9 @@
             "delta": 0
           },
           "topics_with_zero_canonical": {
-            "before": 1970,
-            "after": 1995,
-            "delta": 25
+            "before": 1995,
+            "after": 2017,
+            "delta": 22
           },
           "topics_with_multiple_canonical": {
             "before": 0,
@@ -91692,9 +92188,9 @@
             "delta": 0
           },
           "slug_conforming": {
-            "before": 1964,
-            "after": 1989,
-            "delta": 25
+            "before": 1989,
+            "after": 2011,
+            "delta": 22
           },
           "slug_non_conforming": {
             "before": 91,
@@ -91737,24 +92233,24 @@
         "status": "compared",
         "columns": {
           "records": {
-            "before": 41717,
-            "after": 41785,
-            "delta": 68
+            "before": 41785,
+            "after": 41909,
+            "delta": 124
           },
           "topic_present": {
-            "before": 2274,
-            "after": 2289,
-            "delta": 15
+            "before": 2289,
+            "after": 2307,
+            "delta": 18
           },
           "topic_coverage_pct": {
-            "before": 5.451,
-            "after": 5.478,
-            "delta": 0.027
+            "before": 5.478,
+            "after": 5.5048,
+            "delta": 0.0268
           },
           "distinct_topics": {
-            "before": 1396,
-            "after": 1406,
-            "delta": 10
+            "before": 1406,
+            "after": 1423,
+            "delta": 17
           },
           "topics_with_one_canonical": {
             "before": 122,
@@ -91762,9 +92258,9 @@
             "delta": 0
           },
           "topics_with_zero_canonical": {
-            "before": 1274,
-            "after": 1284,
-            "delta": 10
+            "before": 1284,
+            "after": 1301,
+            "delta": 17
           },
           "topics_with_multiple_canonical": {
             "before": 0,
@@ -91782,9 +92278,9 @@
             "delta": 0
           },
           "slug_conforming": {
-            "before": 1330,
-            "after": 1340,
-            "delta": 10
+            "before": 1340,
+            "after": 1357,
+            "delta": 17
           },
           "slug_non_conforming": {
             "before": 66,
@@ -91841,41 +92337,41 @@
     "projects": {
       "dark_factory": {
         "collection": "fused_dark_factory",
-        "collection_points": 40584,
-        "collection_points_before": 40584,
+        "collection_points": 40829,
+        "collection_points_before": 40829,
         "collection_points_interval": [
-          40584,
-          40584
+          40829,
+          40829
         ],
-        "counted": 40584,
-        "counted_recount": 40584,
+        "counted": 40829,
+        "counted_recount": 40829,
         "counted_interval": [
-          40584,
-          40584
+          40829,
+          40829
         ],
         "uncovered_points": 0,
         "complete": true,
         "categories": {
           "observations_and_summaries": {
-            "expected": 28033,
-            "recount": 28033,
-            "scrolled": 28033,
+            "expected": 28181,
+            "recount": 28181,
+            "scrolled": 28181,
             "delta": 0,
             "complete": true,
             "churn": false
           },
           "preferences_and_norms": {
-            "expected": 2467,
-            "recount": 2467,
-            "scrolled": 2467,
+            "expected": 2478,
+            "recount": 2478,
+            "scrolled": 2478,
             "delta": 0,
             "complete": true,
             "churn": false
           },
           "procedural_knowledge": {
-            "expected": 10060,
-            "recount": 10060,
-            "scrolled": 10060,
+            "expected": 10146,
+            "recount": 10146,
+            "scrolled": 10146,
             "delta": 0,
             "complete": true,
             "churn": false
@@ -91908,41 +92404,41 @@
       },
       "reify": {
         "collection": "fused_reify",
-        "collection_points": 41785,
-        "collection_points_before": 41785,
+        "collection_points": 41909,
+        "collection_points_before": 41909,
         "collection_points_interval": [
-          41785,
-          41785
+          41909,
+          41909
         ],
-        "counted": 41785,
-        "counted_recount": 41785,
+        "counted": 41909,
+        "counted_recount": 41909,
         "counted_interval": [
-          41785,
-          41785
+          41909,
+          41909
         ],
         "uncovered_points": 0,
         "complete": true,
         "categories": {
           "observations_and_summaries": {
-            "expected": 31311,
-            "recount": 31311,
-            "scrolled": 31311,
+            "expected": 31369,
+            "recount": 31369,
+            "scrolled": 31369,
             "delta": 0,
             "complete": true,
             "churn": false
           },
           "preferences_and_norms": {
-            "expected": 2168,
-            "recount": 2168,
-            "scrolled": 2168,
+            "expected": 2172,
+            "recount": 2172,
+            "scrolled": 2172,
             "delta": 0,
             "complete": true,
             "churn": false
           },
           "procedural_knowledge": {
-            "expected": 8225,
-            "recount": 8225,
-            "scrolled": 8225,
+            "expected": 8287,
+            "recount": 8287,
+            "scrolled": 8287,
             "delta": 0,
             "complete": true,
             "churn": false
