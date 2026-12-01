@@ -1019,8 +1019,6 @@ class TestHandleAlreadyDoneReportReviewParent:
             introduced=True,
         )
         f.wf.config.delivered_checks = DeliveredChecksConfig(enabled=True)
-        mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
-        f.wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
         guard = AsyncMock(return_value=DeliveredChecksBlock(
             reason='failed', main_sha=_AD_MAIN_SHA, failed_check=_AD_DC_CHECK,
         ))
@@ -1035,10 +1033,12 @@ class TestHandleAlreadyDoneReportReviewParent:
         cast(AsyncMock, f.wf.scheduler.mark_done).assert_not_awaited()
         find_marker.assert_awaited_once_with('task/5494')
         guard.assert_awaited_once()
-        mark_blocked.assert_awaited_once()
-        assert mark_blocked.await_args is not None
-        assert 'delivered_checks are not present on main' in mark_blocked.await_args.args[0]
-        assert queue.get_by_task('50') == []
+        assert ('50', 'blocked') in _status_writes(f)
+        filed = queue.get_by_task('50')
+        assert filed
+        assert {e.category for e in filed} == {'task_failure'}
+        assert all('delivered_checks are not present on main' in e.summary for e in filed)
+        assert any(e.level == 0 for e in filed), 'the steward-facing L0 is the retry route'
 
     async def test_a_commit_the_parent_landing_did_not_bring_in_holds(
         self, tmp_path: Path,
