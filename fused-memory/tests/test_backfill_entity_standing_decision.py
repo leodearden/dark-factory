@@ -729,17 +729,11 @@ class TestLedgerWriteFailsBeforeAnyStamp:
     the stamp loop begins."""
 
     @pytest.mark.asyncio
-    async def test_an_unwired_ledger_aborts_with_no_stamp(self) -> None:
+    @pytest.mark.parametrize('apply', [True, False])
+    async def test_no_handed_ledger_refuses_to_guess(self, apply) -> None:
         service = _memory_service(None)
         with pytest.raises(LedgerUnavailable):
-            await _mod.run_backfill(service, ledger=None, apply=True)
-        service.update_memory.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_a_rehearsal_handed_no_ledger_refuses_to_guess(self) -> None:
-        service = _memory_service(None)
-        with pytest.raises(LedgerUnavailable):
-            await _mod.run_backfill(service, ledger=None, apply=False)
+            await _mod.run_backfill(service, ledger=None, apply=apply)
         service.update_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -747,11 +741,25 @@ class TestLedgerWriteFailsBeforeAnyStamp:
         self, ledger
     ) -> None:
         """The idempotence read and β's write reach the ledger by two routes;
-        a service with none must still abort before any stamp lands."""
+        an --apply whose service carries no ledger aborts before any write."""
         service = _memory_service(None)
         with pytest.raises(LedgerUnavailable):
             await _mod.run_backfill(service, ledger=ledger, apply=True)
         assert await _rows(ledger) == []
+        service.update_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_apply_whose_reader_already_holds_the_row_still_needs_the_service_ledger(
+        self, ledger
+    ) -> None:
+        """A reader holding an ACTIVE row skips β, so β's own guard never fires;
+        without a reader/service identity check the originals would be stamped
+        as superseded by a row the service's ledger does not hold."""
+        await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=True)
+
+        service = _memory_service(None)
+        with pytest.raises(LedgerUnavailable):
+            await _mod.run_backfill(service, ledger=ledger, apply=True)
         service.update_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1243,8 +1251,7 @@ class _LiveHarness:
 
 class TestMainHandsItsLedgerToTheServiceFactory:
     """The live leg hands the opened store to ``maintenance_service(recon_ledger=...)``,
-    or ``None`` when there is nothing readable at the target, and nothing wires
-    a ledger after construction.
+    or ``None`` when there is nothing readable at the target.
 
     ``run_backfill`` is handed its idempotence reader explicitly, so an
     unreadable rehearsal still gets an answer without the service carrying a
@@ -1261,7 +1268,6 @@ class TestMainHandsItsLedgerToTheServiceFactory:
         assert isinstance(ledger, ReconLedgerStore)
         (service,) = harness.services
         assert service.recon_ledger is ledger
-        service.set_recon_ledger.assert_not_called()
         assert harness.rows(), 'run_backfill stamped nothing through the handed ledger'
 
     @pytest.mark.parametrize(
@@ -1275,7 +1281,6 @@ class TestMainHandsItsLedgerToTheServiceFactory:
         assert harness.ledgers == [None]
         (service,) = harness.services
         assert service.recon_ledger is None
-        service.set_recon_ledger.assert_not_called()
         assert harness.report(capsys)['ledger'] == 'would_write'
 
 

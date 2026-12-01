@@ -527,8 +527,9 @@ async def run_backfill(
 
     Args:
         memory_service: The service the reads, the stamps and β's ``--apply``
-            write go through. β reads its own ``recon_ledger``, so on
-            ``--apply`` that must be the same ledger as *ledger*.
+            write go through. β reads its own ``recon_ledger``, so an
+            ``--apply`` whose service ledger is not *ledger* raises
+            ``LedgerUnavailable`` before anything is read.
         ledger: The reader the idempotence check consults. ``None`` raises
             ``LedgerUnavailable`` before anything is read.
         apply: ``False`` (the default everywhere) rehearses every read and
@@ -542,7 +543,7 @@ async def run_backfill(
     # The handed ledger is read for the idempotence check BEFORE β ever sees
     # the service, so a missing one would surface here as an opaque
     # ``AttributeError`` on ``None``. Raise β's own typed error rather than
-    # minting a second one, so the migration's read and its write report an
+    # minting a second one, so the migration's read and its write report a
     # missing ledger identically (INV-5).
     if ledger is None:
         raise LedgerUnavailable(
@@ -551,6 +552,18 @@ async def run_backfill(
             'tell whether the row already exists, and must not guess; hint: '
             'pass an opened ReconLedgerStore as `ledger` (main() opens one '
             'from the configured reconciliation data_dir).'
+        )
+    # A reader that already holds the row skips β, and with it β's own guard:
+    # the stamps would then cite a row the service's ledger may not hold.
+    service_ledger = getattr(memory_service, 'recon_ledger', None)
+    if apply and ledger is not service_ledger:
+        raise LedgerUnavailable(
+            'backfill_entity_standing_decision: --apply was handed the reader '
+            f'{ledger!r} but the service writes through {service_ledger!r} — '
+            'the idempotence read and the write must reach the same ledger, or '
+            'an original could be stamped superseded by a row the written '
+            'ledger does not hold; hint: build the service with '
+            '`recon_ledger=` the same store handed as `ledger`.'
         )
 
     source_record = await memory_service.get_memory_by_id(PROJECT_ID, SOURCE_MEMORY_ID)
