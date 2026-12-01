@@ -564,9 +564,9 @@ host:
   id. The orchestrator must be restarted on μ before any worktree branched from μ dispatches an agent; μ's
   signal checks it.
 
-μ also gives the one other dark-factory HTTP caller of an authority-bearing tool an identity:
-`fused-memory/scripts/cgl_eta_finalize_gate.py` calls `resolve_issue` header-less (its gate, task 2273, is
-done, so it is a no-op today, but a rerun after ο would be refused). `scripts/sitting/apply.py` already
+No dark-factory script client needs μ's header: the one header-less HTTP caller of an authority-bearing
+tool measured at `fceb951e7e`, `fused-memory/scripts/cgl_eta_finalize_gate.py` (`resolve_issue`), was
+retired by task 6884. `scripts/sitting/apply.py` already
 sends `interactive:coordinator`; `scripts/migrate_open_consolidation_gates.py` only prints the calls it
 would make (measured by grepping non-test code for the six tools' names, at `fceb951e7e`).
 
@@ -1420,7 +1420,7 @@ edge here rests only on a shared test file. `high` leaves (δ, ε, ε2, μ, ν) 
 - Files: orchestrator/src/orchestrator/mcp_lifecycle.py, orchestrator/src/orchestrator/steward.py,
   orchestrator/src/orchestrator/workflow.py, orchestrator/src/orchestrator/review_checkpoint.py,
   orchestrator/src/orchestrator/agents/briefing.py, orchestrator/src/orchestrator/evals/runner.py,
-  orchestrator/src/orchestrator/dry_run_unblock.py, fused-memory/scripts/cgl_eta_finalize_gate.py,
+  orchestrator/src/orchestrator/dry_run_unblock.py,
   .mcp.json, recon-watch/mcp.json, skills/escalation-watcher/SKILL.md,
   skills/recon-escalation-watcher/SKILL.md, orchestrator/tests/test_mcp_lifecycle_identity.py (new)
 - Keys: none stamped; its description names `fk-ece88b7661b7` (the deploy before the denial).
@@ -1436,7 +1436,7 @@ edge here rests only on a shared test file. `high` leaves (δ, ε, ε2, μ, ν) 
   watcher's skill tells its launcher to set `ESCALATION_IDENTITY=escalation-watcher`; every spawned
   agent's environment carries `ESCALATION_IDENTITY=<its dispatched agent id>` (the `env_overrides` of the
   steward, workflow, review-checkpoint and dry-run invocations), so whichever of its two `escalation`
-  entries the CLI keeps sends its id; `cgl_eta_finalize_gate.py` sends an identity header. First step:
+  entries the CLI keeps sends its id. First step:
   confirm on one live session that the CLI expands `${ESCALATION_IDENTITY:-interactive}` (read in the CLI
   2.1.322 code, not yet tried); if it does not, ship the literal `interactive` and give the watcher launcher
   `--strict-mcp-config --mcp-config <file>` whose header is `escalation-watcher` (a step of this task, not
