@@ -1048,6 +1048,112 @@ async def test_a_task_that_started_during_its_pin_is_unaffected(tmp_path: Path) 
     assert state.pin('2') is None
 
 
+CAP_OF_THREE: dict[str, Any] = {'auto_pin_max_concurrent': 3, 'auto_pin_ttl_secs': FLOOR / 4}
+
+
+async def _four_starve_behind_a_cap_of_three(rig: _Rig) -> EscalationQueue:
+    """S1-S3 starve and take all three watchdog pins; the cap turns S4 away into the cohort.
+
+    S2, S3 and S4 depend on the seed until a minute apart, each released in a
+    tick a fresh critical task wins, so none is skipped or refused there and
+    oldest first is S1, S2, S3, S4.  The young high '1' is then the top
+    candidate, so they accrue refusals but no top-skips.
+    """
+    queue = EscalationQueue(rig.scheduler.config.project_root / 'esc')
+    rig.scheduler.escalation_queue = queue
+    seed = _task('0', 'critical', *(f'hot/{m}.py' for m in 'abcdef'))
+    starving = [_task(f'S{n}', 'medium', f'hot/{m}.py') for n, m in enumerate('bcde', start=1)]
+    for task in starving[1:]:
+        task['dependencies'] = ['0']
+    rig.set_tasks([seed, *starving])
+    assert await rig.tick_id() == '0'
+    for n, task in enumerate(starving[1:], start=1):
+        rig.advance(60)
+        task['dependencies'] = []
+        winner = _task(f'C{n}', 'critical', f'free/c{n}.py')
+        rig.tasks.append(winner)
+        assert await rig.tick_id() == winner['id']
+    rig.advance(FLOOR)
+    rig.tasks.append(_task('1', 'high', 'hot/a.py'))
+    for _ in range(_COHORT_SCANS):
+        await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['S1', 'S2', 'S3']
+    [capped] = rig.detected('S4')
+    assert capped['disposition'] == 'cap_reached'
+    return queue
+
+
+def _past_the_pin_ttl(rig: _Rig) -> None:
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_never_pinned_waiter_takes_a_freed_slot_before_any_lapsed_task(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    await _four_starve_behind_a_cap_of_three(rig)
+    first_firing = len(rig.detected())
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S4', 'S1', 'S2']
+    assert [(e['task_id'], e['disposition']) for e in rig.detected()[first_firing:]] == [
+        ('S4', 'auto_pinned'), ('S1', 'auto_pinned'), ('S2', 'auto_pinned'),
+    ]
+    assert [e['disposition'] for e in rig.detected('S3')] == ['auto_pinned']
+
+
+@pytest.mark.asyncio
+async def test_after_the_next_lapse_the_least_recently_pinned_goes_first(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    await _four_starve_behind_a_cap_of_three(rig)
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S3', 'S1', 'S2']
+
+
+@pytest.mark.asyncio
+async def test_a_repin_files_no_escalation_and_never_joins_the_cap_cohort(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    queue = await _four_starve_behind_a_cap_of_three(rig)
+    [cap_l1] = _open_cap_l1s(queue)
+    assert 'task S4' in cap_l1.detail
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert sorted(rig.warned_ids()) == ['S1', 'S2', 'S3', 'S4']
+    assert _open_cap_l1s(queue) == []
+    assert all('task S3' not in e.detail for e in queue.get_by_task(AUTO_PIN_CAP_SENTINEL))
+    state = WatchdogState.load_from(tmp_path / 'scheduler_eligibility.db', rig.root)
+    assert dict(state.waiting()) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('restart', [False, True], ids=['same-process', 'across-restart'])
+async def test_a_lapse_then_a_restart_keeps_the_pin_order(tmp_path: Path, restart: bool) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    queue = await _four_starve_behind_a_cap_of_three(rig)
+    _past_the_pin_ttl(rig)
+    rig.status_faults.append(RuntimeError('fused-memory unreachable'))
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == []
+
+    if restart:
+        rig = _restart(rig, tmp_path, queue, **CAP_OF_THREE)
+        assert await rig.tick_id() == '0'
+    else:
+        await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S4', 'S1', 'S2']
+
+
 # ---------------------------------------------------------------------------
 # The cap L1 reports a change, and only behind a non-live holder (task 9636)
 # ---------------------------------------------------------------------------
