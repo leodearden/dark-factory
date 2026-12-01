@@ -1,0 +1,12 @@
+{
+  "task_id": "10446",
+  "reason": "net-additive: new merge_lane/branch_landing.py answers whether a branch's landing merge brought a commit into main (review-suggestion follow-up attribution)",
+  "measures": [
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5574,
+      "current": 5577
+    }
+  ]
+}
