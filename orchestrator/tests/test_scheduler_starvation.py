@@ -1069,6 +1069,34 @@ async def test_an_operator_unpin_of_a_watchdog_pin_is_not_undone_when_its_ttl_pa
     assert rig.warned_ids() == ['2']
 
 
+class _ProcessDied(BaseException):
+    """The process ends here: nothing after the raise runs."""
+
+
+@pytest.mark.asyncio
+async def test_a_lapse_survives_the_process_dying_once_the_ttl_sweep_deleted_its_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+    sweep = rig.overrides.clear_expired
+
+    def sweep_then_die(project_root: str, now: datetime | None = None) -> list[str]:
+        sweep(project_root, now)
+        raise _ProcessDied
+
+    monkeypatch.setattr(rig.overrides, 'clear_expired', sweep_then_die)
+    with pytest.raises(_ProcessDied):
+        await rig.tick()
+    assert '2' not in rig.override_rows()
+
+    second = _restart(rig, tmp_path)
+    assert await second.tick_id() == '0'
+    await second.tick_with_low_winner()
+
+    assert second.watchdog_pins() == ['2']
+
+
 CAP_OF_THREE: dict[str, Any] = {'auto_pin_max_concurrent': 3, 'auto_pin_ttl_secs': FLOOR / 4}
 
 

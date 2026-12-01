@@ -3873,7 +3873,8 @@ class Scheduler:
         """Per-tick starvation watchdog over the dispatch-eligible candidates.
 
         Stamps every candidate's durable eligibility anchor, then classifies
-        each not-yet-escalated candidate with the predicate in
+        each candidate not yet escalated, or escalated with a lapsed watchdog
+        pin (:meth:`_may_pin_again`), with the predicate in
         ``starvation_watchdog.py`` and delivers every finding whose task a
         live status read still shows ``pending`` (INV-3); a failed read
         delivers nothing, so the findings recur next tick.  A capped task
@@ -6932,10 +6933,11 @@ class Scheduler:
         """Load + GC this tick's priority-override snapshot.
 
         Reads: ``ctx.status_map``, ``ctx.tasks_by_id``. Writes:
-        ``ctx.overrides``. Loads the override snapshot from the override
-        store, then removes rows for tasks that are terminal/missing or
-        whose TTL has elapsed, and watchdog pins of tasks no longer
-        pending. Runs alongside the park_gc sweep so the
+        ``ctx.overrides``, and records a lapsed watchdog pin in the watchdog
+        state (:meth:`_note_watchdog_pin_lapses`). Loads the override snapshot
+        from the override store, then removes rows for tasks that are
+        terminal/missing or whose TTL has elapsed, and watchdog pins of tasks
+        no longer pending. Runs alongside the park_gc sweep so the
         rest of the tick sees post-GC state. Always continues.
         """
         read = self._read_overrides(ctx.status_map, ctx.tasks_by_id)
@@ -6969,7 +6971,8 @@ class Scheduler:
         self, read: OverrideRead, status_map: Mapping[str, str],
     ) -> dict[str, OverrideRow]:
         """The write part: ``clear_terminal`` on the read's terminal-or-missing ids, then the
-        store-side watchdog release and TTL sweep; the rows the store still holds.
+        store-side watchdog release, the record of each lapsed watchdog pin
+        (:meth:`_note_watchdog_pin_lapses`) and the TTL sweep; the rows the store still holds.
 
         The result follows what the store actually cleared or released, so a
         failed delete leaves its row in force exactly as before the split.
@@ -6985,22 +6988,34 @@ class Scheduler:
             current.pop(tid)
         # TTL sweep on the same wall clock that stamps a watchdog pin's TTL.
         now = self._wall_now()
-        expired_watchdog_pins: list[str] = []
+        self._note_watchdog_pin_lapses(store, current, status_map, now)
         for tid in store.clear_expired(self._project_root, now):
-            row = current.pop(tid, None)
-            if row is not None and row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG:
-                expired_watchdog_pins.append(tid)
-        self._note_watchdog_pin_lapses(expired_watchdog_pins, status_map, now)
+            current.pop(tid, None)
         return current
 
     def _note_watchdog_pin_lapses(
-        self, expired: Iterable[str], status_map: Mapping[str, str], now: datetime,
+        self,
+        store: OverrideStore,
+        rows: Mapping[str, OverrideRow],
+        status_map: Mapping[str, str],
+        now: datetime,
     ) -> None:
-        """Record as lapsed each expired watchdog pin whose task is still pending and not started (task 12331)."""
-        self._watchdog_state.note_lapsed(
-            [tid for tid in expired if status_map.get(tid) == 'pending' and tid not in self._dispatched],
-            now,
-        )
+        """Record as lapsed each watchdog pin whose TTL has run out at *now* with its task pending and not started (task 12331).
+
+        Runs before the TTL sweep deletes those rows: a lapse recorded after the
+        delete is lost for good if the process dies between the two, since
+        re-eligibility never reads a row's absence.
+        """
+        unstarted_pins = {
+            tid for tid, row in rows.items()
+            if row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG
+            and status_map.get(tid) == 'pending' and tid not in self._dispatched
+        }
+        if unstarted_pins:
+            self._watchdog_state.note_lapsed(
+                [tid for tid in store.expired_ids(self._project_root, now) if tid in unstarted_pins],
+                now,
+            )
 
     async def _phase_reserve_now(self, ctx: TickContext) -> object:
         """Snapshot pre-short-circuit overrides, then reserve-now.
