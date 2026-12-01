@@ -5437,6 +5437,21 @@ class OrchestratorConfig(BaseSettings):
             'reactive admit-time disk-pressure gate (warm_lane_disk_guard).'
         ),
     )
+    # The PTODO liveness sweep (task 5796): orchestrator/src/orchestrator/ptodo_liveness_sweep.py.
+    # Restart-only, like the main_tip_sweep_* family: absent from RELOADABLE_FIELDS.
+    ptodo_liveness_sweep_enabled: bool = Field(
+        default=False,
+        description=(
+            "Run reify-audit's PTODO task-DB lanes against project_root every "
+            'ptodo_liveness_sweep_interval_secs and file deduplicated healing tasks.  Enable it only in a '
+            'project that ships crates/reify-audit.  Restart-only.'
+        ),
+    )
+    ptodo_liveness_sweep_interval_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description='Seconds between PTODO liveness sweep passes (21600 s = 6 h).  Restart-only.',
+    )
     lane_stale_report_days: float = Field(
         default=7.0,
         description=(
