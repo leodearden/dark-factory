@@ -136,9 +136,15 @@ def _chain_planned(entry: InflightEntry) -> None:
 
 
 def _chain_published(entry: InflightEntry) -> None:
+    """The planned build returned a chain: the verify runs in its lane and never swaps."""
     _chain_planned(entry)
-    _published_to(_OWN_MERGE_WT)(entry)
     entry.chain = ChainResult(links=[], tip='sha-s')
+
+
+def _chain_degraded_to_cold(entry: InflightEntry) -> None:
+    """The planned build returned no chain, so the swap ran and published a cold fallback."""
+    _chain_planned(entry)
+    _published_to(Path('/fake/_merge-cold1234'))(entry)
 
 
 async def _acquire(pool: WarmLanePool) -> Path:
@@ -259,7 +265,7 @@ class TestSpecLaneLeakViolations:
     ) -> None:
         await _acquire(pool)
         entry = _acquiring_entry(config, running_verify(), _LOCAL)
-        _published_to(_OWN_MERGE_WT)(entry)
+        _not_speculative(entry)
         _chain_planned(entry)
 
         assert spec_lane_leak_violations(pool, [entry]) == []
@@ -272,8 +278,12 @@ class TestSpecLaneLeakViolations:
             _published_to(_OWN_MERGE_WT),
             _not_speculative,
             _chain_published,
+            _chain_degraded_to_cold,
         ],
-        ids=['cold_fallback', 'serial_lane', 'safety_valve_own_worktree', 'non_speculative', 'chain_built'],
+        ids=[
+            'cold_fallback', 'serial_lane', 'safety_valve_own_worktree', 'non_speculative',
+            'chain_built', 'chain_build_degraded_to_cold',
+        ],
     )
     async def test_a_running_local_verify_that_already_published_excuses_nothing(
         self, pool: WarmLanePool, config: OrchestratorConfig,

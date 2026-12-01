@@ -61,13 +61,13 @@ def _may_be_acquiring(entry: InflightEntry) -> bool:
         and not verify.done()
         and entry.lease is not None
         and entry.lease.is_local
-        and (_swap_unpublished(entry) or _chain_unpublished(entry))
+        and _nothing_published(entry)
     )
 
 
-def _swap_unpublished(entry: InflightEntry) -> bool:
-    return entry.item.speculative and entry.verify_wt is not None and not entry.verify_wt.swapped
-
-
-def _chain_unpublished(entry: InflightEntry) -> bool:
-    return entry.chain_plan is not None and entry.chain is None
+def _nothing_published(entry: InflightEntry) -> bool:
+    """The verify builds a planned chain first and swaps only when no chain came back."""
+    handle = entry.verify_wt
+    if entry.chain is not None or handle is None or handle.swapped:
+        return False
+    return entry.item.speculative or entry.chain_plan is not None
