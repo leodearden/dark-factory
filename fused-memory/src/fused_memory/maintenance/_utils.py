@@ -14,6 +14,7 @@ changes every operator script.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -175,10 +176,11 @@ async def maintenance_service(
             if config is None:
                 config = FusedMemoryConfig()
             journal = WriteJournal(resolve_data_dir(config))
+            known_projects = await asyncio.to_thread(configured_known_projects_map, config.taskmaster)
             service = memory_service.MemoryService(
                 config,
                 write_journal=journal,
-                known_projects=configured_known_projects_map(config.taskmaster),
+                known_projects=known_projects,
                 recon_ledger=recon_ledger,
             )
             await _open(service, journal, open_as)
