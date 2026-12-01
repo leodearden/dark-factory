@@ -78,6 +78,7 @@ from fused_memory.models.enums import (
     routes_to_graphiti,
     routes_to_mem0,
 )
+from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
 from fused_memory.models.memory import (
     AddEpisodeResponse,
     AddMemoryResponse,
@@ -2249,15 +2250,13 @@ class MemoryService:
             known_projects=self._known_projects,
         )
         logger.info(
-            'MemoryService constructed: %s. Remedy if unintended: register the '
-            'project in the known_projects map MemoryService is constructed with '
-            '(configured_known_projects_map: taskmaster.project_root or '
-            'DASHBOARD_KNOWN_PROJECT_ROOTS).',
+            'MemoryService constructed: %s. Remedy if unintended: %s.',
             {
                 'known_project_count': len(self._known_projects),
                 'referent_narrowing': 'active' if self._known_projects else 'permissive',
                 'task_backend': 'absent' if taskmaster is None else 'wired',
             },
+            KNOWN_PROJECTS_REMEDY,
         )
         # INV-4 storm escape for the ensure_entity_node MCP tool (task 4932),
         # keyed per `(agent_id, project_id)` for the same attribution reason as
@@ -2747,12 +2746,10 @@ class MemoryService:
                 'durable write dead-letter for operation=%r in project_id=%r '
                 '(group_id=%r, queue_item_id=%s, attempts=%s) could NOT be '
                 'escalated: the project is absent from `_known_projects`, so '
-                'no project queue can be resolved. Register the project in '
-                'the known_projects map MemoryService is constructed with '
-                '(configured_known_projects_map: taskmaster.project_root or '
-                'DASHBOARD_KNOWN_PROJECT_ROOTS) to restore this alarm. error=%r',
+                'no project queue can be resolved. %s to restore this alarm. '
+                'error=%r',
                 event.operation, project_id, event.group_id, event.item_id,
-                event.attempts, event.error,
+                event.attempts, KNOWN_PROJECTS_REMEDY, event.error,
             )
             return
 
@@ -10518,12 +10515,10 @@ class MemoryService:
                 'entity mint storm from agent_id=%r in project_id=%r '
                 '(count=%s, threshold=%s, window_seconds=%s) could NOT be '
                 'escalated: the project is absent from `_known_projects`, so '
-                'no project queue can be resolved. Register the project in '
-                'the known_projects map MemoryService is constructed with '
-                '(configured_known_projects_map: taskmaster.project_root or '
-                'DASHBOARD_KNOWN_PROJECT_ROOTS) to restore this alarm. Minting continues.',
+                'no project queue can be resolved. %s to restore this alarm. '
+                'Minting continues.',
                 label, project_id, storm['count'], storm['threshold'],
-                storm['window_seconds'],
+                storm['window_seconds'], KNOWN_PROJECTS_REMEDY,
             )
             return
 

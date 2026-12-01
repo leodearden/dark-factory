@@ -63,6 +63,8 @@ from typing import TYPE_CHECKING
 
 from shared.project_layout import escalation_queue_dir
 
+from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
+
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
 
@@ -175,12 +177,9 @@ class Mem0UpdateStormEscalator:
                 'project_id=%r (%d known project(s)); NOT escalating the '
                 'update_memory content-amend storm from agent_id=%r '
                 '(count=%d, threshold=%d, window_seconds=%s). '
-                'Register the project in the known_projects map MemoryService is '
-                'constructed with (configured_known_projects_map: '
-                'taskmaster.project_root or DASHBOARD_KNOWN_PROJECT_ROOTS) '
-                'to restore this alarm.',
+                '%s to restore this alarm.',
                 project_id, len(self._known_projects), agent_id,
-                count, threshold, window_seconds,
+                count, threshold, window_seconds, KNOWN_PROJECTS_REMEDY,
             )
             return None
 
