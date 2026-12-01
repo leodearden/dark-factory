@@ -250,6 +250,7 @@ from orchestrator.scheduler import (
     SetTaskStatusRejected,
     StaleEvidenceRejection,
 )
+from orchestrator.sentinel_l1 import file_sentinel_l1, resolve_sentinel_l1
 from orchestrator.service_restart import (
     FLEET_DEPLOY_CLOCK_RELPATH,
     FLEET_LEASE_RELPATH,
@@ -316,6 +317,8 @@ from orchestrator.task_status import (
     is_infra_held,
 )
 from orchestrator.task_verify_dispatch import TaskVerifyDispatcher, policy_from_config
+from orchestrator.unknown_tier_streak import PriorityGate, UnknownTierStreak
+from orchestrator.verify_admission_gate import AdmissionPriority
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import FailureCategory
@@ -2221,7 +2224,7 @@ class Harness:
         self._verify_cache = CacheAccess.on_dispatcher(config.project_root, deployed=deployed_sha)
         self._task_verify_dispatcher = TaskVerifyDispatcher(
             self._host_pool, self.git_ops, policy_of=policy_from_config,
-            verify_cache=self._verify_cache,
+            verify_cache=self._verify_cache, priority=self._verify_admission_priority(),
         )
         self._abandoned_member_sweep = AbandonedMemberSweep()
         # This unit's side of the restart drain (task 5371): steers the merge
@@ -12556,6 +12559,18 @@ class Harness:
         """The live scheduler's effective tier and pin for *task_id*, read through
         ``self.scheduler`` on every call (task 9908)."""
         return self.scheduler.task_priority(task_id)
+
+    def _verify_admission_priority(self) -> AdmissionPriority:
+        """Task-verify plans' priority wiring (task 8261): the scheduler lookup, and one
+        unknown-tier streak whose L1s go to the late-bound escalation queue."""
+        streak = UnknownTierStreak(
+            PriorityGate.VERIFY_ADMISSION, lookup_wired=True,
+            escalate=lambda l1: file_sentinel_l1(self._escalation_queue, l1),
+            resolve=lambda sentinel, resolution: resolve_sentinel_l1(
+                self._escalation_queue, sentinel, resolution,
+            ),
+        )
+        return AdmissionPriority(lookup=self._task_priority, note_pick=streak.note_pick)
 
     def _note_verify_host_readmitted(self, name: str) -> None:
         """The merge lane's readmission hook: re-offer *name* to the task pool's waiters."""
