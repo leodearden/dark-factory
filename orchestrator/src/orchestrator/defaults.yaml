@@ -839,6 +839,8 @@ unblock_auto:
 #   judge:
 #     ANTHROPIC_BASE_URL: "https://api.z.ai/api/anthropic"
 #     ANTHROPIC_AUTH_TOKEN: "${Z_AI_API_KEY}"
+#     # Sends the CLI to the vendor directly instead of through the vLLM bridge.
+#     DF_VLLM_BRIDGE: "off"
 role_env_overrides: {}
 
 # Usage cap handling — multi-account failover

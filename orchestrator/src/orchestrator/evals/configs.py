@@ -16,6 +16,8 @@ import os
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 
+from shared.vllm_bridge_route import bridge_off_env
+
 from orchestrator.agents.token_pricing import price_fields
 from orchestrator.config import default_price_table
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
@@ -755,6 +757,10 @@ def _claude_endpoint_config(
 
     A blank *base_url* means the endpoint is unknown, so the bundle carries no
     credential: the key is never read, let alone sent to an unknown endpoint.
+
+    Each bundle is a vendor's official Anthropic-format endpoint, so the CLI
+    reaches it directly, not through ``shared.vllm_bridge`` (which forces
+    stream off and clamps max_tokens; task 9969).
     """
     auth_token = os.environ.get(auth_token_env, '') if base_url else ''
     if not base_url:
@@ -777,6 +783,7 @@ def _claude_endpoint_config(
         env_overrides={
             'ANTHROPIC_BASE_URL': base_url,
             'ANTHROPIC_AUTH_TOKEN': auth_token,
+            **bridge_off_env(),
         },
         endpoint_kind=EndpointKind.VENDOR_CLOUD,
     )
