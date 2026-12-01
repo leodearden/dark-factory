@@ -151,6 +151,43 @@ class TestLifecycleRegistrationOrder:
             for r in caplog.records if r.levelname == 'WARNING'
         )
 
+    def test_an_enabled_ptodo_liveness_sweep_registers_after_warm_lane_gc(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.ptodo_liveness_sweep_enabled = True
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        after_gc = _CANONICAL_ORDER.index('warm-lane-gc') + 1
+        assert [s.name for s in harness._lifecycle.services] == [
+            *_CANONICAL_ORDER[:after_gc], 'ptodo-liveness-sweep', *_CANONICAL_ORDER[after_gc:],
+        ]
+        [sweep] = [s for s in harness._lifecycle.services if s.name == 'ptodo-liveness-sweep']
+        assert isinstance(sweep, BackgroundService)
+        assert sweep.interval_secs == config.ptodo_liveness_sweep_interval_secs
+
+    @pytest.mark.asyncio
+    async def test_a_ptodo_liveness_sweep_pass_without_a_binary_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.ptodo_liveness_sweep_enabled = True
+        harness = Harness(config)
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [sweep] = [s for s in harness._lifecycle.services if s.name == 'ptodo-liveness-sweep']
+        assert isinstance(sweep, BackgroundService)
+
+        with caplog.at_level('WARNING', logger='orchestrator.ptodo_liveness_sweep'):
+            await sweep.pass_fn()
+
+        missing_binary = str(tmp_path / 'target' / 'release' / 'reify-audit')
+        assert any(
+            missing_binary in r.getMessage() and 'no escalation queue' in r.getMessage()
+            for r in caplog.records if r.levelname == 'WARNING'
+        )
+
     @pytest.mark.asyncio
     async def test_the_first_service_is_a_live_loop_stall_monitor(
         self, tmp_path: Path,
