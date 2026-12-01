@@ -374,6 +374,13 @@ class _DecisionDraft:
     host_lane_kept: bool = False
     host_lane_note: str = ''
 
+    def note_remote_result(self, host: str, result: VerifyResult) -> None:
+        """Capture the remote verdict's host and lane facts, which a local re-run keeps."""
+        self.remote_runner = host
+        self.host_lane = result.host_lane
+        self.host_lane_kept = result.host_lane_kept
+        self.host_lane_note = result.host_lane_note
+
     def freeze(self, *, recorded_at: datetime) -> DispatchDecision:
         return DispatchDecision(
             runner=self.runner,
@@ -769,6 +776,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             self._pool.mark_unavailable(host, _infra_transient_unavailability(host, result))
             return 'infra_transient'
         draft.runner = host
+        draft.note_remote_result(host, result)
         return result
 
     async def _scope_or_none(self, call: _VerifyCall) -> _TaskScope | None:
