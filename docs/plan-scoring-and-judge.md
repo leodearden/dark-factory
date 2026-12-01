@@ -1114,16 +1114,26 @@ failed-collection fallback in `runner.py::_cell_metrics` stamps the same pair,
 or neither when the record is unreadable, so an unreadable record reads as
 not recorded, never as untainted.
 
-**Any refusal taints the whole cell.** Once the provider refuses one role, the
-rest of the trajectory (extra debug cycles, an early block) measures its quota
-window, not the candidate: task 3118's invariant, one role over. So
+**Any returned refusal taints the whole cell.** Once the provider refuses one
+role, the rest of the trajectory (extra debug cycles, an early block) measures
+its quota window, not the candidate: task 3118's invariant, one role over. So
 `cell_admission.py::is_unmeasurable` drops a tainted workflow cell from every
 measured pool of the composite report (composite, quality, cost, latency, CI,
 `tests_pass_rate` and the efficiency floors), and the row counts it in
 `workflow_cap_excluded`, rendered as the trailing `wf_excluded` column. That
 count is disjoint from `plan_quality_cap_excluded`, which stays architect-only.
-A timeout is not a refusal and is not recorded: as above, it is
-candidate-attributable.
+
+Only an invocation that returns is recorded. When every Claude account stays
+capped past the cap-wait bound, `invoke_with_cap_retry` raises
+`AllAccountsCappedException` out of `TaskWorkflow._invoke` instead. The cell
+then blocks with `cap_wait_exceeded_sanity_bound` and persists untainted, so it
+stays in the measured pools at composite 0.0.
+
+The cell's wall-clock `timeout` outcome is not a refusal and is not recorded:
+as above, it is candidate-attributable. A single invocation is judged on its
+own `AgentResult`, by the ladder above. One that timed out with zero transcript
+turns is a `wedge`, and one whose provider answered 5xx is a `server_error`,
+whether or not it also timed out. Either is a refusal and taints the cell.
 
 **The outcome gate.** `metrics.py::reached_done` is the one predicate. Only
 `done` is a finished run; `blocked`, `cancelled`, `timeout` and any unknown
