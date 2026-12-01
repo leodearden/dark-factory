@@ -982,8 +982,11 @@ class TestPeriodAndCli:
 class _InitRecordingService:
     """A ``MemoryService`` stand-in that records which lifecycle methods ran."""
 
-    def __init__(self, config: Any, *, fail_with: Exception | None = None) -> None:
+    def __init__(
+        self, config: Any, *, write_journal: Any, fail_with: Exception | None = None, **_collaborators: Any,
+    ) -> None:
         self.config = config
+        self.write_journal = write_journal
         self.calls: list[str] = []
         self._fail_with = fail_with
 
@@ -997,18 +1000,23 @@ class _InitRecordingService:
 
     async def close(self) -> None:
         self.calls.append('close')
+        await self.write_journal.close()
 
 
 _SERVICE_CLASS = 'fused_memory.services.memory_service.MemoryService'
 
 
+def _store_config(tmp_path: Path) -> SimpleNamespace:
+    return SimpleNamespace(reconciliation=SimpleNamespace(data_dir=str(tmp_path / 'recon')), taskmaster=None)
+
+
 class TestTheLiveFactoryOpensForReadsOnly:
-    def test_it_never_starts_the_durable_queue_or_graphiti_maintenance(self, monkeypatch):
+    def test_it_never_starts_the_durable_queue_or_graphiti_maintenance(self, monkeypatch, tmp_path):
         monkeypatch.setattr(_SERVICE_CLASS, _InitRecordingService)
         calls_inside: list[list[str]] = []
 
         async def open_then_leave() -> _InitRecordingService:
-            async with _mod().open_memory(SimpleNamespace()) as memory:
+            async with _mod().open_memory(_store_config(tmp_path)) as memory:
                 calls_inside.append(list(memory.calls))
             return memory
 
@@ -1017,18 +1025,20 @@ class TestTheLiveFactoryOpensForReadsOnly:
         assert calls_inside == [['initialize_for_reads']]
         assert memory.calls == ['initialize_for_reads', 'close']
 
-    def test_an_unopenable_store_closes_the_service_and_raises_a_named_error(self, monkeypatch):
+    def test_an_unopenable_store_closes_the_service_and_raises_a_named_error(self, monkeypatch, tmp_path):
         opened: list[_InitRecordingService] = []
 
-        def failing_service(config: Any) -> _InitRecordingService:
-            service = _InitRecordingService(config, fail_with=sqlite3.OperationalError('locked'))
+        def failing_service(config: Any, **collaborators: Any) -> _InitRecordingService:
+            service = _InitRecordingService(
+                config, fail_with=sqlite3.OperationalError('locked'), **collaborators,
+            )
             opened.append(service)
             return service
 
         monkeypatch.setattr(_SERVICE_CLASS, failing_service)
 
         async def open_the_store() -> None:
-            async with _mod().open_memory(SimpleNamespace()):
+            async with _mod().open_memory(_store_config(tmp_path)):
                 pytest.fail('the body must not run')
 
         with pytest.raises(_mod().MemoryStoreUnavailableError, match='OperationalError'):

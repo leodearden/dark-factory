@@ -256,7 +256,7 @@ class TestExitCode:
 
 
 @pytest.fixture
-def wiring(monkeypatch):
+def wiring(monkeypatch, tmp_path):
     """Stand in for the three live constructions ``main()`` makes.
 
     ``_run_live`` imports each one INSIDE the function, so patching the
@@ -267,7 +267,7 @@ def wiring(monkeypatch):
     lockstep with the script's construction order, and subclassing TestMain to
     inherit it would re-run every one of its tests under a second name.
     """
-    seen: dict[str, Any] = {'closed': []}
+    seen: dict[str, Any] = {'closed': [], 'configured_data_dir': tmp_path / 'configured-recon'}
 
     class FakeJournal:
         def __init__(self, data_dir):
@@ -281,7 +281,7 @@ def wiring(monkeypatch):
             seen['closed'].append('journal')
 
     class FakeMemory:
-        def __init__(self, config):
+        def __init__(self, config, **_collaborators):
             seen['memory_config'] = config
 
         async def initialize(self):
@@ -291,7 +291,8 @@ def wiring(monkeypatch):
             seen['closed'].append('memory')
 
     class FakeConfig:
-        reconciliation = SimpleNamespace(data_dir='/configured/recon')
+        reconciliation = SimpleNamespace(data_dir=str(seen['configured_data_dir']))
+        taskmaster = None
 
     monkeypatch.setattr('fused_memory.config.schema.FusedMemoryConfig', FakeConfig)
     monkeypatch.setattr(
@@ -345,7 +346,7 @@ class TestMain:
 
         assert _mod.main() == 0
 
-        assert wiring['data_dir'] == Path('/configured/recon')
+        assert wiring['data_dir'] == wiring['configured_data_dir']
         capsys.readouterr()
 
     def test_teardown_closes_memory_then_journal(self, monkeypatch, wiring, capsys):
@@ -389,7 +390,7 @@ class TestMainStartupFailures:
         self, monkeypatch, wiring, capsys
     ):
         class ExplodingMemory:
-            def __init__(self, config):
+            def __init__(self, config, **_collaborators):
                 wiring['memory_config'] = config
 
             async def initialize(self):
@@ -521,7 +522,7 @@ class TestMainStartupFailures:
         """The structured startup error goes through the same ``status``-keyed
         contract as every other refusal, not a bespoke exit path."""
         class ExplodingMemory:
-            def __init__(self, config):
+            def __init__(self, config, **_collaborators):
                 pass
 
             async def initialize(self):

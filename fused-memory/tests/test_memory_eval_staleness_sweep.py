@@ -2507,7 +2507,9 @@ def _seeded_double(*, search_results=None) -> _ServiceDouble:
     )
 
 
-def _install_run_band(monkeypatch, double, *, taskmaster_statuses=None, project_root='/repo'):
+def _install_run_band(
+    monkeypatch, tmp_path, double, *, taskmaster_statuses=None, project_root='/repo',
+):
     """Point the lazily-imported MemoryService and config at test stand-ins.
 
     No test-only seam in the script: ``_run`` imports both inside the function
@@ -2522,10 +2524,13 @@ def _install_run_band(monkeypatch, double, *, taskmaster_statuses=None, project_
         None if taskmaster_statuses is None
         else types.SimpleNamespace(project_root=project_root)
     )
-    monkeypatch.setattr(ms, 'MemoryService', lambda config: double)
+    monkeypatch.setattr(ms, 'MemoryService', lambda config, **_collaborators: double)
     monkeypatch.setattr(
         schema, 'FusedMemoryConfig',
-        lambda *a, **kw: types.SimpleNamespace(taskmaster=taskmaster),
+        lambda *a, **kw: types.SimpleNamespace(
+            taskmaster=taskmaster,
+            reconciliation=types.SimpleNamespace(data_dir=str(tmp_path / 'recon')),
+        ),
     )
     monkeypatch.setattr(
         sqlite_task_backend, 'SqliteTaskBackend',
@@ -2537,7 +2542,7 @@ def _run_main(monkeypatch, tmp_path, double, *extra_argv, taskmaster_statuses=No
     """Drive the real ``main()`` with the stamp pinned, returning its exit code."""
     from shared.memory_eval_metrics import RUN_STAMP_ENV_VAR
 
-    _install_run_band(monkeypatch, double, taskmaster_statuses=taskmaster_statuses)
+    _install_run_band(monkeypatch, tmp_path, double, taskmaster_statuses=taskmaster_statuses)
     monkeypatch.setenv(RUN_STAMP_ENV_VAR, STAMP)
     return _mod().main([
         '--project-id', 'dark_factory',

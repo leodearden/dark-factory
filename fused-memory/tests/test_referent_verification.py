@@ -63,7 +63,19 @@ def service(mock_config, build_memory_service):
     `async with self.graphiti._identity_lock_for(...)`, which a bare MagicMock
     cannot satisfy.
     """
-    svc = build_memory_service(mock_config, graphiti=MagicMock())
+    return _lean_service(mock_config, build_memory_service)
+
+
+@pytest.fixture
+def make_service(mock_config, build_memory_service):
+    """Factory: the ``service`` fixture's service, built with *collaborators*."""
+    def _build(**collaborators):
+        return _lean_service(mock_config, build_memory_service, **collaborators)
+    return _build
+
+
+def _lean_service(config, build_memory_service, **collaborators):
+    svc = build_memory_service(config, graphiti=MagicMock(), **collaborators)
     svc.graphiti.add_episode = AsyncMock(return_value=None)
     svc.graphiti._require_client = MagicMock()
     svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
@@ -489,7 +501,7 @@ class TestSetMembershipCheck:
         assert stats.findings[0].endpoint_referent == Referent(number='132')
 
     @pytest.mark.asyncio
-    async def test_a_cross_project_endpoint_is_a_different_referent(self, service):
+    async def test_a_cross_project_endpoint_is_a_different_referent(self, make_service):
         """The qualifier is a DIFFERENT-project signal and is never normalized
         away — flattening 'reify:132' onto 'Task 132' is precisely the
         cross-project collapse utils/cross_project_refs.py exists to detect.
@@ -502,7 +514,7 @@ class TestSetMembershipCheck:
         parse under test AND pins the guard's in-registry boundary from the
         other side.
         """
-        service.set_known_projects(
+        service = make_service(known_projects=
             {'dark_factory': '/tmp/df-root', 'reify': '/tmp/reify-root'},
         )
         result = _episode(
@@ -2171,13 +2183,6 @@ class TestReferentFindingCounters:
         assert REFERENT_FINDING_AXES == ('unresolvable', 'corroborated')
         assert not set(REFERENT_FINDING_AXES) & set(REFERENT_CHECKS)
 
-    def test_the_counter_exists_even_with_no_write_journal(self, service):
-        """Unconditional construction: the escape must not go dark in exactly
-        the degraded configuration where a finding storm is least likely to be
-        noticed any other way."""
-        service._write_journal = None
-        assert service.referent_finding_counts()
-
     @pytest.mark.asyncio
     async def test_the_buckets_are_monotonic_across_episodes(self, service):
         for expected in (1, 2):
@@ -2500,7 +2505,7 @@ class TestPerEdgeFactScanIsLazy:
 
     @pytest.mark.asyncio
     async def test_the_edge_fact_scan_stays_permissive_under_a_live_registry(
-        self, service, monkeypatch,
+        self, make_service, monkeypatch,
     ):
         """PERMISSIVE ON PURPOSE, and now a DELIBERATE ASYMMETRY.
 
@@ -2512,7 +2517,7 @@ class TestPerEdgeFactScanIsLazy:
         that citation and turn a true negative into a false pairing finding.
         """
         calls = _scan_spy(monkeypatch)
-        service.set_known_projects({'dark_factory': '/src/dark-factory'})
+        service = make_service(known_projects={'dark_factory': '/src/dark-factory'})
         result = _episode(
             edges=[_edge('e1', fact='Task 3128 supersedes Task 3129',
                          source='n-3128', target='n-3129')],
@@ -2530,14 +2535,13 @@ class TestPerEdgeFactScanIsLazy:
 
     @pytest.mark.asyncio
     async def test_a_foreign_citation_outside_the_registry_still_counts_as_evidence(
-        self, service, monkeypatch,
+        self, make_service, monkeypatch,
     ):
         """The behavioural half of the assertion above: the fact cites a task
         in a project the registry has never heard of, and that citation must
         still reach the pairing rules. Under a narrowed scan it would vanish
         and the endpoint would be reported as mis-paired."""
         _scan_spy(monkeypatch)
-        service.set_known_projects({'dark_factory': '/src/dark-factory'})
         result = _episode(
             edges=[_edge('e1', fact='mirrors unknown_proj:3129',
                          source='n-3129', target='n-mirror')],
@@ -2545,12 +2549,13 @@ class TestPerEdgeFactScanIsLazy:
                    MockNode(name='mirror', uuid='n-mirror')],
         )
 
-        narrowed_registry = await service._verify_episode_referents(
+        narrowed_registry = await make_service(
+            known_projects={'dark_factory': '/src/dark-factory'},
+        )._verify_episode_referents(
             result, group_id='dark_factory', referents=(Referent(number='3127'),),
             ambiguous=(),
         )
-        service.set_known_projects({})
-        permissive_registry = await service._verify_episode_referents(
+        permissive_registry = await make_service(known_projects={})._verify_episode_referents(
             result, group_id='dark_factory', referents=(Referent(number='3127'),),
             ambiguous=(),
         )
@@ -2558,14 +2563,14 @@ class TestPerEdgeFactScanIsLazy:
 
     @pytest.mark.asyncio
     async def test_permissiveness_and_deferral_hold_together(
-        self, service, monkeypatch,
+        self, make_service, monkeypatch,
     ):
         """Both properties of this site at once, so neither can be satisfied by
         breaking the other: with a POPULATED registry the endpointless edge is
         still never scanned (deferral) and the two-task-endpoint edge is still
         scanned exactly once, permissively (asymmetry)."""
         calls = _scan_spy(monkeypatch)
-        service.set_known_projects({'dark_factory': '/src/dark-factory'})
+        service = make_service(known_projects={'dark_factory': '/src/dark-factory'})
 
         await service._verify_episode_referents(
             _episode(
@@ -3328,6 +3333,16 @@ def _count_payload_builds(monkeypatch) -> list[str]:
     return built
 
 
+def _journalled_payload_builds(service) -> list[str]:
+    """Edge uuids of the payloads handed to the journal, which every level builds.
+
+    The journal takes each RESOLVABLE finding's `to_dict()` regardless of the
+    log level, so a log-side build is one beyond these.
+    """
+    calls = service.write_journal.log_referent_findings.await_args_list
+    return [row['edge_uuid'] for call in calls for row in call.args[0]]
+
+
 class TestTheFindingPayloadIsBuiltOnlyWhenTheLevelIsEnabled:
     """`%s` lazy formatting defers the string rendering, NEVER the `to_dict()`
     that produces its argument.
@@ -3345,7 +3360,6 @@ class TestTheFindingPayloadIsBuiltOnlyWhenTheLevelIsEnabled:
     async def test_a_disabled_level_builds_no_payload_at_all(
         self, service, caplog, monkeypatch,
     ):
-        service._write_journal = None
         built = _count_payload_builds(monkeypatch)
 
         with caplog.at_level(logging.CRITICAL,
@@ -3355,7 +3369,7 @@ class TestTheFindingPayloadIsBuiltOnlyWhenTheLevelIsEnabled:
                 referents=(Referent(number='3127'),),
             )
 
-        assert built == []
+        assert sorted(built) == sorted(_journalled_payload_builds(service))
         assert _records_for(caplog, 'e1') == []
         # THE MACHINE SURFACES ARE UNTOUCHED by the log level — INV-2. Leaf eta
         # reads this return value in-process, and it must never depend on how a
@@ -3369,7 +3383,6 @@ class TestTheFindingPayloadIsBuiltOnlyWhenTheLevelIsEnabled:
     ):
         """The uncapped INFO half's whole defence: at the default level it does
         no per-finding work, while the warn half still emits in full."""
-        service._write_journal = None
         built = _count_payload_builds(monkeypatch)
 
         with caplog.at_level(logging.WARNING,
@@ -3381,7 +3394,7 @@ class TestTheFindingPayloadIsBuiltOnlyWhenTheLevelIsEnabled:
 
         corroborated = [f.edge_uuid for f in stats.findings if f.corroborated]
         assert corroborated == ['e1']
-        assert built == ['e2']
+        assert sorted(built) == sorted([*_journalled_payload_builds(service), 'e2'])
         assert [r.levelno for r in _records_for(caplog, 'e2')] == [logging.WARNING]
 
 
@@ -3535,8 +3548,8 @@ class TestADegradedLookupIsDistinguishableFromAnAbsentNode:
             )
 
 
-async def _wired_journal(service, data_dir) -> WriteJournal:
-    """A REAL journal over *data_dir*, wired the way `server/main.py` wires it.
+async def _journalled_service(make_service, data_dir):
+    """A service constructed over a REAL journal on *data_dir*, and that journal.
 
     Real rather than mocked because the property under test is DURABILITY: a
     stub would prove only that a method was called, which is the one thing an
@@ -3544,8 +3557,7 @@ async def _wired_journal(service, data_dir) -> WriteJournal:
     """
     journal = WriteJournal(data_dir)
     await journal.initialize()
-    service.set_write_journal(journal)
-    return journal
+    return make_service(write_journal=journal), journal
 
 
 def _episode_with_identity(result, uuid: str = 'ep-real'):
@@ -3589,16 +3601,16 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_a_resolvable_finding_lands_one_row_carrying_the_full_payload(
-        self, service, tmp_path,
+        self, make_service, tmp_path,
     ):
         """The payload is the SECOND-PASS finding. `new_endpoint_uuid` is
         stamped by `dataclasses.replace` after the loop that builds the
         findings, so a row written any earlier would persist a payload missing
         the very target the replay pass exists to act on."""
+        service, journal = await _journalled_service(make_service, tmp_path)
         service.graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3127'),
         )
-        journal = await _wired_journal(service, tmp_path)
 
         stats = await service._verify_episode_referents(
             _episode_with_identity(_one_membership_finding_episode()),
@@ -3616,12 +3628,12 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_the_row_names_its_group_and_its_episode(
-        self, service, tmp_path,
+        self, make_service, tmp_path,
     ):
         """A real episode uuid, not the `''` `_episode_uuid_of` fails closed to
         — and filterable by the project discriminator the 2026-08-31 audit
         lacked."""
-        journal = await _wired_journal(service, tmp_path)
+        service, journal = await _journalled_service(make_service, tmp_path)
 
         await service._verify_episode_referents(
             _episode_with_identity(_one_membership_finding_episode()),
@@ -3639,14 +3651,14 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_an_unresolvable_finding_is_recorded_everywhere_but_here(
-        self, service, tmp_path,
+        self, make_service, tmp_path,
     ):
         """PERSIST THE ACTIONABLE. The journal's only declared consumer is the
         replay pass, which can act on nothing that names no intended referent —
         an unresolvable row would be a backlog entry nothing could ever drain.
         It costs no in-memory signal: the finding, its counter buckets and its
         WARNING all stay exactly as they were."""
-        journal = await _wired_journal(service, tmp_path)
+        service, journal = await _journalled_service(make_service, tmp_path)
 
         stats = await service._verify_episode_referents(
             _episode_with_identity(_one_resolvable_one_unresolvable_episode()),
@@ -3663,7 +3675,7 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_every_finding_is_journalled_even_past_the_warning_cap(
-        self, service, tmp_path, caplog,
+        self, make_service, tmp_path, caplog,
     ):
         """`_REFERENT_FINDING_WARN_CAP` is a log-VOLUME policy, documented as
         being on the log and on nothing else. A suppressed finding is still a
@@ -3671,7 +3683,7 @@ class TestResolvableFindingsAreJournalledDurably:
         exactly as the counters do — putting it inside would silently discard
         the rows a storm makes most worth keeping."""
         cap = _warn_cap()
-        journal = await _wired_journal(service, tmp_path)
+        service, journal = await _journalled_service(make_service, tmp_path)
 
         with caplog.at_level(logging.INFO,
                              logger='fused_memory.services.memory_service'):
@@ -3690,7 +3702,7 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_a_storm_episode_costs_one_commit_not_one_per_finding(
-        self, service, tmp_path, monkeypatch,
+        self, make_service, tmp_path, monkeypatch,
     ):
         """This loop runs INSIDE the per-group identity lock, which serializes
         same-group writes, and every journal commit is a `synchronous=FULL`
@@ -3702,7 +3714,7 @@ class TestResolvableFindingsAreJournalledDurably:
         property under test: the rows it produces are identical either way.
         """
         cap = _warn_cap()
-        journal = await _wired_journal(service, tmp_path)
+        service, journal = await _journalled_service(make_service, tmp_path)
         commits = 0
         db = journal._require_access().connection
         real_commit = db.commit
@@ -3725,50 +3737,43 @@ class TestResolvableFindingsAreJournalledDurably:
         assert commits == 1
 
     @pytest.mark.asyncio
-    async def test_the_pass_is_unchanged_by_an_absent_or_failing_journal(
-        self, service, tmp_path,
+    async def test_the_pass_is_unchanged_by_a_failing_journal(
+        self, make_service, tmp_path,
     ):
         """DEGRADES, NEVER FAILS THE WRITE.
 
         The episode write has already committed by the time this pass runs, so
-        a journal fault must cost a row and never a finding. The `None` case is
-        skipped SILENTLY — the counters remain the unconditional INV-4 escape,
-        and a per-finding warning for an unconfigured journal would be a storm
-        rather than a signal.
+        a journal fault must cost a row and never a finding.
         """
-        async def _findings() -> list[dict]:
+        async def _findings(service) -> list[dict]:
             stats = await service._verify_episode_referents(
                 _episode_with_identity(_one_membership_finding_episode()),
                 group_id='dark_factory', referents=(Referent(number='3127'),),
             )
             return [f.to_dict() for f in stats.findings]
 
-        service._write_journal = None
-        unwired = await _findings()
-
         # Never initialized, so the REAL method's own fire-and-forget guard is
         # what absorbs the fault — the call site deliberately has none.
         failing = WriteJournal(tmp_path / 'never_initialized')
-        service.set_write_journal(failing)
-        faulted = await _findings()
+        faulted = await _findings(make_service(write_journal=failing))
 
-        working = await _wired_journal(service, tmp_path / 'working')
-        journalled = await _findings()
+        service, working = await _journalled_service(make_service, tmp_path / 'working')
+        journalled = await _findings(service)
         rows = await working.get_referent_findings()
         await working.close()
 
-        assert unwired == faulted == journalled
-        assert len(unwired) == 1
+        assert faulted == journalled
+        assert len(faulted) == 1
         assert [r['payload'] for r in rows] == journalled
         assert failing.journal_drop_stats() == {
             'dropped_total': 1, 'by_operation': {'referent_finding': 1},
         }
 
     @pytest.mark.asyncio
-    async def test_the_row_survives_a_service_restart(self, service, tmp_path):
+    async def test_the_row_survives_a_service_restart(self, make_service, tmp_path):
         """End to end, not merely the journal unit: the row this PASS wrote is
         still readable by a process that never saw the episode."""
-        journal = await _wired_journal(service, tmp_path)
+        service, journal = await _journalled_service(make_service, tmp_path)
         stats = await service._verify_episode_referents(
             _episode_with_identity(_one_membership_finding_episode()),
             group_id='dark_factory', referents=(Referent(number='3127'),),
@@ -3812,11 +3817,11 @@ class TestTheUnregisteredQualifierGuard:
         )
 
     @pytest.mark.asyncio
-    async def test_an_unregistered_qualifier_is_skipped_but_counted(self, service):
+    async def test_an_unregistered_qualifier_is_skipped_but_counted(self, make_service):
         """(1) No finding — and the skip is LEGIBLE as a skip, never as an
         agreement. `endpoints_checked` counts both, so a skipped endpoint
         recorded nowhere would be indistinguishable from one that AGREED."""
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         stats = await service._verify_episode_referents(
             self._qualified_episode(), group_id='dark_factory',
@@ -3829,10 +3834,10 @@ class TestTheUnregisteredQualifierGuard:
         assert_never_repaired(service)
 
     @pytest.mark.asyncio
-    async def test_a_registered_qualifier_is_checked_exactly_as_today(self, service):
+    async def test_a_registered_qualifier_is_checked_exactly_as_today(self, make_service):
         """(2) The guard's boundary is the REGISTRY, not the qualifier's mere
         presence."""
-        service.set_known_projects(
+        service = make_service(known_projects=
             {'dark_factory': '/tmp/df-root', 'reify': '/tmp/reify-root'},
         )
 
@@ -3868,10 +3873,10 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 1
 
     @pytest.mark.asyncio
-    async def test_a_bare_own_project_endpoint_is_untouched(self, service):
+    async def test_a_bare_own_project_endpoint_is_untouched(self, make_service):
         """(4a) project_id is empty, so the guard cannot fire. The dominant
         live shape."""
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         stats = await service._verify_episode_referents(
             self._qualified_episode(name='Task 1251', uuid='n-1251'),
@@ -3883,12 +3888,12 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 0
 
     @pytest.mark.asyncio
-    async def test_a_self_qualified_endpoint_is_untouched(self, service):
+    async def test_a_self_qualified_endpoint_is_untouched(self, make_service):
         """(4b) `local_referent` reclassifies a SELF-qualified spelling to the
         bare local referent, so project_id is '' by the time the guard reads it
         — own-project endpoints can never be skipped even if the registry
         somehow lacks their own key."""
-        service.set_known_projects({})
+        service = make_service(known_projects={})
 
         stats = await service._verify_episode_referents(
             self._qualified_episode(name='dark_factory:3127', uuid='n-df3127'),
@@ -3900,11 +3905,11 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 0
 
     @pytest.mark.asyncio
-    async def test_the_pairing_arm_is_untouched(self, service):
+    async def test_the_pairing_arm_is_untouched(self, make_service):
         """(5) A foreign-qualified endpoint that IS in the declared referent
         set, on an edge whose fact cites a DIFFERENT declared referent, still
         yields a pairing finding even though its qualifier is unregistered."""
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
         declared = (Referent(number='6379', project_id='redis'),
                     Referent(number='3127'))
 
@@ -3918,11 +3923,11 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 0
 
     @pytest.mark.asyncio
-    async def test_the_counter_stays_zero_on_a_clean_episode(self, service):
+    async def test_the_counter_stays_zero_on_a_clean_episode(self, make_service):
         """(6) And it is a plain ReferentStats field defaulting to 0."""
         assert ReferentStats().endpoints_unregistered_qualifier == 0
 
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
         stats = await service._verify_episode_referents(
             self._qualified_episode(name='Task 3127', uuid='n-3127'),
             group_id='dark_factory', referents=(Referent(number='3127'),),
@@ -3932,7 +3937,7 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 0
 
     @pytest.mark.asyncio
-    async def test_the_live_regression_shape(self, service):
+    async def test_the_live_regression_shape(self, make_service):
         """(7) NAMED FOR A FUTURE READER. The reify node 'localhost:3939' is the
         only non-project qualified-shape node in the fleet, and its two edges
         differ only in whether the paraphrase happens to cite the endpoint.
@@ -3943,7 +3948,7 @@ class TestTheUnregisteredQualifierGuard:
         without it, narrowing the producer converts protected endpoints into
         repairable ones.
         """
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         stats = await service._verify_episode_referents(
             self._qualified_episode(

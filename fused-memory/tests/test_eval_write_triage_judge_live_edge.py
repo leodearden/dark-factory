@@ -523,7 +523,7 @@ class TestTheRetrievedCli:
         """Every search answers *rows*, or raises when not *searchable*."""
 
         class _LiveStore(FakeMemoryService):
-            def __init__(self, config) -> None:
+            def __init__(self, config, **_collaborators) -> None:
                 super().__init__(rows)
                 if not searchable:
                     self.search.side_effect = AssertionError('the store was searched')
@@ -535,6 +535,7 @@ class TestTheRetrievedCli:
                 return None
 
         monkeypatch.setattr('fused_memory.services.memory_service.MemoryService', _LiveStore)
+        monkeypatch.setenv('RECONCILIATION_DATA_DIR', str(tmp_path / 'recon'))
         monkeypatch.setattr(
             sys, 'argv', TestTheLimitedCli._argv(tmp_path, '--slate-mode', 'retrieved', *extra),
         )

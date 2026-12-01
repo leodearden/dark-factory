@@ -3025,7 +3025,7 @@ def _install_double(monkeypatch, double):
     """
     import fused_memory.services.memory_service as ms
 
-    monkeypatch.setattr(ms, 'MemoryService', lambda config: double)
+    monkeypatch.setattr(ms, 'MemoryService', lambda config, **_collaborators: double)
 
 
 class TestReadOnlyGuarantee:
