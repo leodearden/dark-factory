@@ -13,11 +13,13 @@ the one the next dispatch reads.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 from _amendment_delivery_scene import (
     PLAN_FILE,
+    TASK_ID,
     UNRELATED_FILE,
     AmendmentScene,
     Step,
@@ -30,6 +32,7 @@ from _amendment_delivery_scene import (
     replay,
     wipe_to,
 )
+from escalation.categories import EscalationCategory
 from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.event_store import EventType
@@ -269,3 +272,145 @@ async def test_row_10_a_duplicate_done_sha_the_revalidation_introduces_is_refuse
     assert revalidation.outcome is WorkflowOutcome.BLOCKED
     [refusal] = scene.events(EventType.done_step_integrity_refused)
     assert refusal['introduced_duplicates'] == [{'commit': shared, 'step_ids': ['step-1', 'step-2']}]
+
+
+async def _x_dropped_by_revalidation(
+    tmp_path: Path, disposition: str, x_paths: Sequence[str] | None = None,
+) -> tuple[AmendmentScene, str]:
+    """Row 8's chain with *disposition*: X is a real commit, recorded dropped by β's own plan tool.
+
+    X's files exist on main before X changes them, so each has a pre-X blob
+    and main can take a patch-equivalent of X.
+    """
+    incident = replay('2971')
+    dropped = incident['before_plan']['steps'][0]
+    after_files = incident['after_plan']['files']
+    record = incident['descope']
+    paths = list(x_paths or dropped['commit_files'])
+    scene = AmendmentScene(tmp_path)
+    scene.advance_main({path: f'{path} before X\n' for path in paths})
+    scene.rebase_onto_main()
+    x = scene.commit({path: f'{path} as X left it\n' for path in paths}, dropped['commit_subject'])
+    await scene.seed_plan(_ORIGINAL, [Step('step-1', dropped['type'], x), Step('step-2', 'impl')])
+    keeper = scene.commit({path: 'NARROWED = True\n' for path in after_files}, 'the re-applied keeper')
+    accepted = await scene.dispatch(_AMENDED, architect=[
+        wipe_to('step-1', files=after_files),
+        mark('step-1', keeper),
+        record_drop('step-1', x, disposition, record['authority'], record['note']),
+        confirm(),
+    ])
+    assert accepted.outcome is WorkflowOutcome.PLANNED
+    assert [entry['disposition'] for entry in scene.plan()[DESCOPED_STEPS_KEY]] == [disposition]
+    return scene, x
+
+
+async def _assert_refused_before_enqueue(scene: AmendmentScene, x: str, disposition: str) -> None:
+    submission = await scene.submit()
+
+    assert submission.outcome is WorkflowOutcome.BLOCKED
+    assert submission.put_calls == 0
+    assert submission.enqueued is None
+    assert submission.block_category == EscalationCategory.DESCOPE_DISPOSITION_NOT_HONOURED
+    assert submission.block_reason is not None
+    for part in (x, 'step-1', disposition):
+        assert part in submission.block_reason
+
+
+async def _assert_reaches_the_queue(scene: AmendmentScene) -> None:
+    submission = await scene.submit()
+
+    assert submission.enqueued is not None
+    assert submission.enqueued.task_id == TASK_ID
+    assert submission.block_reason is None
+
+
+@pytest.mark.parametrize('rebased', [False, True], ids=['as-recorded', 'rebased-twin'])
+async def test_row_11a_an_orphan_the_branch_still_carries_is_refused(
+    tmp_path: Path, rebased: bool,
+) -> None:
+    scene, x = await _x_dropped_by_revalidation(tmp_path, 'orphan')
+    if rebased:
+        scene.drop(x)
+        scene.cherry_pick(x)
+        assert x not in scene.branch_commits()
+
+    await _assert_refused_before_enqueue(scene, x, 'orphan')
+
+
+async def test_row_11b_a_revert_with_no_path_restored_is_refused(tmp_path: Path) -> None:
+    scene, x = await _x_dropped_by_revalidation(tmp_path, 'revert')
+
+    await _assert_refused_before_enqueue(scene, x, 'revert')
+
+
+async def test_row_11c_a_later_edit_that_does_not_restore_is_refused(tmp_path: Path) -> None:
+    scene, x = await _x_dropped_by_revalidation(tmp_path, 'revert')
+    [x_path] = replay('2971')['before_plan']['steps'][0]['commit_files']
+    scene.edit(x_path, 'a kept step edits it, restoring nothing\n')
+
+    await _assert_refused_before_enqueue(scene, x, 'revert')
+
+
+async def test_row_12a_an_orphan_absent_from_the_branch_proceeds(tmp_path: Path) -> None:
+    scene, x = await _x_dropped_by_revalidation(tmp_path, 'orphan')
+    scene.drop(x)
+    assert x not in scene.branch_commits()
+
+    await _assert_reaches_the_queue(scene)
+
+
+async def test_row_12b_the_3225_3507_partial_hand_revert_proceeds(tmp_path: Path) -> None:
+    incident = replay('3225_3507')
+    restored, rerendered = (
+        next(path for path, how in incident['revert_paths'].items() if how == wanted)
+        for wanted in ('restored_to_pre_x_blob', 're_rendered')
+    )
+    scene, x = await _x_dropped_by_revalidation(tmp_path, 'revert', x_paths=incident['x_paths'])
+    scene.restore(
+        restored, to_parent_of=x, rewrite={rerendered: 're-rendered from frozen data\n'},
+        message=incident['revert_subject'],
+    )
+    assert scene.blob('HEAD', restored) == scene.blob(f'{x}^', restored)
+    assert scene.blob('HEAD', rerendered) != scene.blob(f'{x}^', rerendered)
+
+    await _assert_reaches_the_queue(scene)
+
+
+async def test_row_12c_a_ride_along_x_on_the_branch_proceeds(tmp_path: Path) -> None:
+    scene, x = await _x_dropped_by_revalidation(tmp_path, 'ride-along')
+    assert x in scene.branch_commits()
+
+    await _assert_reaches_the_queue(scene)
+
+
+async def test_row_12d_unowned_amend_commits_without_a_descope_record_proceed(
+    tmp_path: Path,
+) -> None:
+    scene = AmendmentScene(tmp_path)
+    done = scene.commit({PLAN_FILE: 'def greet(name):\n    return f"hi {name}"\n'}, 'step-1')
+    await scene.seed_plan(_ORIGINAL, [Step('step-1', 'impl', done)])
+    scene.amend_commit({PLAN_FILE: 'def greet(name):\n    return f"hello {name}"\n'})
+    scene.amend_commit({UNRELATED_FILE: 'reviewer nit\n'})
+    assert DESCOPED_STEPS_KEY not in scene.plan()
+
+    await _assert_reaches_the_queue(scene)
+
+
+async def test_row_12e_an_orphan_main_already_carries_is_absent_after_rebase(
+    tmp_path: Path,
+) -> None:
+    scene, x = await _x_dropped_by_revalidation(tmp_path, 'orphan')
+    scene.main_cherry_pick(x)
+    scene.rebase_onto_main()
+    assert x not in scene.branch_commits()
+
+    await _assert_reaches_the_queue(scene)
+
+
+async def test_row_12f_a_restored_path_a_later_step_edits_again_proceeds(tmp_path: Path) -> None:
+    scene, x = await _x_dropped_by_revalidation(tmp_path, 'revert')
+    [x_path] = replay('2971')['before_plan']['steps'][0]['commit_files']
+    scene.restore(x_path, to_parent_of=x)
+    scene.edit(x_path, 'a kept step edits it again\n')
+
+    await _assert_reaches_the_queue(scene)
