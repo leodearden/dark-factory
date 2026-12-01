@@ -66,6 +66,7 @@ from orchestrator.merge_lane.types import (
     ChainResult,
     DecidedItem,
     DeepPlacement,
+    GroupMergeRequest,
     InflightEntry,
     InflightEntrySlot,
     InflightStatus,
@@ -891,6 +892,27 @@ def _in_order(calls: list[tuple[Any, ...]], expected: list[tuple[Any, ...]]) -> 
     return any(calls[at:at + width] == expected for at in range(len(calls) - width + 1))
 
 
+async def _no_train_callback(*args: Any) -> Any:
+    raise AssertionError('the dispatcher never calls back into a train')
+
+
+def _decided_train(item: RealMergeItem) -> DecidedItem:
+    """*item*'s request as a one-member train, carrying the outcome
+    ``worker.py::_do_train_merge`` reached in the merger."""
+    req = item.request
+    train = GroupMergeRequest(
+        task_id=req.task_id, branch=req.branch, worktree=req.worktree, pre_rebased=False,
+        task_files=None, module_configs=[], config=req.config, result=req.result,
+        train_id='train-vd', member_task_ids=[req.task_id], tip_branch=req.branch,
+        tip_task_id=req.task_id, status_check=_no_train_callback,
+        mark_member_done=_no_train_callback,
+    )
+    return DecidedItem(
+        request=train, immediate_outcome=MergeOutcome(status='done'),
+        base_sha=item.base_sha, speculative=False,
+    )
+
+
 @pytest.mark.asyncio
 class TestDispatchTimeStacking:
     """Rule (a) of task 11002: an item dispatched beside an in-flight verify
@@ -966,6 +988,23 @@ class TestDispatchTimeStacking:
 
         assert entry.item is replacement
         assert scene.ports.names().count('remerge') == 1
+
+    async def test_a_train_reaches_dispatch_decided_and_is_never_restacked(
+        self, scene: _Scene,
+    ) -> None:
+        """A train is merged, verified and landed inside the merger, so the
+        dispatcher only passes its outcome through: beside a live verify with
+        a restack answer waiting, it reads no anchor and re-merges nothing."""
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        train = _decided_train(await scene.merged_item())
+        scene.ports.in_verify = True
+        scene.ports.anchors = [_restack(_T1)]
+
+        entry = await dispatcher.dispatch(train)
+
+        assert isinstance(entry, InflightEntry)
+        assert entry.passthrough_outcome is train.immediate_outcome
+        assert scene.ports.calls == []
 
     async def test_a_dead_base_is_voided_even_when_main_could_not_be_read(
         self, scene: _Scene,

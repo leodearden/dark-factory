@@ -133,6 +133,12 @@ flight is built on the live in-flight tip, not on main.
    - With no free permit the item verifies as built, and its `merge_verify` row carries
      `anchor_reason: no_permit`. The verifier never blocks on a permit. Every `merge_verify` row names the
      base decision it ran under (`merge_verify_facts.py::MergeVerifyDispatchFacts.anchor_reason`).
+   - A train never meets the rule, so it never pays a second merge. `worker.py::_do_train_merge` rebases,
+     merges, verifies and lands it inside the merger, once its predecessor has advanced
+     (`_await_unadvanced_predecessor`). The verifier receives only the train's decided outcome, which
+     `VerifyDispatcher.dispatch` passes through before any re-merge
+     (`test_merge_lane_verify_dispatch.py::TestDispatchTimeStacking`). The fresh-dequeue offer skips a train
+     for the same reason.
 3. *The §5.3 verify-base detector* (`verify_base_detector.py::detect_verify_base_divergence`) accepts the
    newest live tip as well as the frozen-prefix tip. A deliberate walk-back past a verify-dead newer entry is
    therefore not a divergence. The frozen-prefix tip is still the recorded expected tip, so an item already
