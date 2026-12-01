@@ -194,6 +194,7 @@ from orchestrator.merge_lane.landing_evidence import (
     LandingReason,
     LandingVerdict,
     file_unattributed_landing_escalation,
+    found_on_main_note,
     is_valid_sha_40,
     validate_landing_evidence,
     validate_reported_landing,
@@ -249,6 +250,7 @@ from orchestrator.review_suggestions.amendment_scope import (
     partition_suggestions_by_delta,
 )
 from orchestrator.review_suggestions.curator_intake import (
+    review_suggestion_parent,
     review_suggestion_submit_arguments,
 )
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
@@ -8222,7 +8224,9 @@ class TaskWorkflow:
         corroborated against the task's own declared ``metadata.files`` /
         ``delivered_checks`` and the commit's effect must survive at main
         (``validate_reported_landing``); the report's prose is never
-        attribution. **Capability** (task 3057, seam 5 of eleven): when the
+        attribution. A review-suggestion follow-up may also be attributed a
+        commit its spawning task's landing merge brought into main.
+        **Capability** (task 3057, seam 5 of eleven): when the
         task declares ``metadata.delivered_checks`` those are re-checked
         against the SAME main SHA the reachability test used (forwarded as
         ``main_sha=``, so no second ``get_main_sha`` call and no risk of
@@ -8299,13 +8303,16 @@ class TaskWorkflow:
 
         metadata = self.task.get('metadata') or {}
         branch = f'{self.config.git.branch_prefix}{self.task_id}'
+        parent = review_suggestion_parent(metadata)
         verdict = await validate_reported_landing(
             self.git_ops, self.task_id, branch,
             reported_sha=commit,
             declared_files=_declared_files(metadata),
             delivered_checks=list(declared_checks(metadata).checks),
             delivered_checks_enabled=self.config.delivered_checks.enabled,
-            review_parent_branch=None,
+            review_parent_branch=(
+                None if parent is None else f'{self.config.git.branch_prefix}{parent}'
+            ),
         )
         if not verdict.accepted or verdict.evidence_sha is None:
             return await self._hold_unattributed_already_done(
@@ -8340,9 +8347,10 @@ class TaskWorkflow:
                 self.task_id,
                 kind='found_on_main',
                 sha=verdict.evidence_sha,
-                note=(
+                note=found_on_main_note(
                     f'architect-reported task already on main; '
-                    f'evidence: {evidence[:400]}'
+                    f'evidence: {evidence[:400]}',
+                    verdict,
                 ),
             )
         except SetTaskStatusRejected as exc:
