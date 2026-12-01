@@ -7910,7 +7910,7 @@ true beside a non-`aged_out` reason).
 
 **The knob.** `session_resume.enabled` (default `true`) is the off switch for
 the whole feature. With `false`, the `_run_slot` guard
-(`orchestrator/src/orchestrator/harness.py::Harness`) never injects `--resume`,
+(`orchestrator/src/orchestrator/harness.py::Harness._run_slot`) never injects `--resume`,
 so every recovered session dispatches FRESH. It emits no `session_resume*`
 event, feeds no fallback-storm streak and does no archive lookup. Its single
 definition is the field description in
