@@ -2,13 +2,18 @@
 
 A SqliteTaskBackend over a git-initialised project root, with a real EventBuffer,
 WriteJournal and TicketStore behind a TaskInterceptor and ``create_mcp_server``.
-Only the LLM is faked: pass a curator double to ``build_stack`` for submit_task.
+Only the LLM is faked: pass a curator double to ``build_stack`` for submit_task,
+and ``Stack.answer_after`` makes that double stage a race against the live store
+before it answers.
 
 Import the fixture in the explicit re-export form so pytest registers it in the
 importing module:
 
     from _task_write_stack import BuildStack, Stack, payload_of
     from _task_write_stack import build_stack as build_stack
+
+``combine_audit_records`` reads the combine audit where the conftest's autouse
+``_isolate_fm_data_dir`` pins it, ``<tmp_path>/data``.
 """
 
 from __future__ import annotations
@@ -21,10 +26,12 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest_asyncio
+from _curator_helpers import answer_each_with
 from _fm_git_repos import _init_git_repo
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.middleware.curator_types import CandidateTask, CuratorDecision
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.models.reconciliation import ReconciliationEvent
@@ -33,14 +40,23 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
+_COMBINE_AUDIT_2951 = Path(__file__).parent / 'fixtures' / 'combine_audit_2951.json'
+
+
+def recorded_combine_2951() -> dict[str, Any]:
+    """The live combine-audit record of the combine into task 2951 (PRD §10 row 15)."""
+    return json.loads(_COMBINE_AUDIT_2951.read_text())['record']
+
 
 @dataclass
 class Stack:
     root: str
+    data_dir: Path
     backend: SqliteTaskBackend
     interceptor: TaskInterceptor
     event_buffer: EventBuffer
     server: Any
+    curator: Any
 
     async def call(self, tool: str, **args: Any) -> Any:
         return await self.server._tool_manager.call_tool(
@@ -69,6 +85,24 @@ class Stack:
     async def amended_events(self) -> list[ReconciliationEvent]:
         buffered = await self.event_buffer.peek_buffered(resolve_project_id(self.root), 1000)
         return [event for event in buffered if event.type == 'task_text_amended']
+
+    def answer_after(
+        self, before_answer: Callable[[Stack], Awaitable[object]], decision: CuratorDecision,
+    ) -> None:
+        """Make the curator run ``before_answer`` on this stack, then answer each candidate."""
+        assert self.curator is not None, 'build the stack with a curator double'
+
+        async def verdict(_candidate: CandidateTask) -> CuratorDecision:
+            await before_answer(self)
+            return decision
+
+        answer_each_with(self.curator, verdict)
+
+    def combine_audit_records(self) -> list[dict[str, Any]]:
+        path = self.data_dir / 'combine_audit.jsonl'
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def payload_of(event: ReconciliationEvent) -> dict[str, Any]:
@@ -107,10 +141,12 @@ async def build_stack(tmp_path: Path) -> AsyncIterator[BuildStack]:
         server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
         return Stack(
             root=root,
+            data_dir=tmp_path / 'data',
             backend=backend,
             interceptor=interceptor,
             event_buffer=event_buffer,
             server=server,
+            curator=curator,
         )
 
     yield _build
