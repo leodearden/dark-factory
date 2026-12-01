@@ -137,6 +137,7 @@ from fused_memory.services.durable_queue import (
     DurableWriteQueue,
     release_attempt_budget,
 )
+from fused_memory.services.journaled_ops import JournaledOp, journaled_op
 from fused_memory.services.mem0_add_outcome import (
     RAISED_MEM0_ADD,
     Mem0AddOutcome,
@@ -2605,6 +2606,11 @@ class MemoryService:
     # ------------------------------------------------------------------
     # Journal helper
     # ------------------------------------------------------------------
+
+    def _journaled_op(
+        self, operation: str, params: Mapping[str, Any], **kw: Any
+    ) -> contextlib.AbstractAsyncContextManager[JournaledOp]:
+        return journaled_op(self._write_journal, operation, params, **kw)
 
     async def _journaled_backend_call(
         self,

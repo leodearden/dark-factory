@@ -17,7 +17,7 @@ async def journal(tmp_path):
     await j.close()
 
 
-def _op(journal, **overrides):
+def _op(journal, *, operation='update_edge', params=None, **overrides):
     kwargs = {
         'source': 'mcp_tool',
         'project_id': 'proj',
@@ -26,9 +26,9 @@ def _op(journal, **overrides):
         'causation_id': 'cid-1',
     }
     kwargs.update(overrides)
-    operation = kwargs.pop('operation', 'update_edge')
-    params = kwargs.pop('params', {'edge_uuid': 'e1'})
-    return journaled_op(journal, operation, params, **kwargs)
+    return journaled_op(
+        journal, operation, {'edge_uuid': 'e1'} if params is None else params, **kwargs
+    )
 
 
 async def _write_op_rows(journal, causation_id='cid-1'):
