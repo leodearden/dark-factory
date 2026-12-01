@@ -70,6 +70,7 @@ from httpx import Response
 from shared.project_id import normalize_project_id, project_id_for_root
 from shared.quality_series.git_lines import ModuleLines
 from shared.quality_series.landings import GitCrossCheck
+from shared.quality_series.rows import ReviewRoundsSource
 from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
 from shared.task_statuses import TERMINAL, TaskStatus
 
@@ -185,9 +186,13 @@ class FleetCensus:
     characters. Live cards also carry dedupe_children and amendments, about
     12% of the body; the fleet seeds neither.
 
-    The quality store was measured live on 2026-11-14 (3,072,421 bytes at
-    ``?project=dark-factory&window=all``): 3,736 landings, each a point on
-    14 metric series, across 338 modules. Only that root is budgeted.
+    The quality store was re-measured live on 2026-12-01 (task 12324):
+    3,902,351 bytes at ``?project=dark-factory&window=all``, 4,512 landings,
+    each a point on 14 metric series, and 420 module rows. Live fills 12 of
+    the 14 series (charter_blocked and reverts are all-null), and the fleet
+    fills the same 12. The module table covers only the last 28 days of
+    landings; at one module per landing, two hours apart, the fleet serves
+    337 rows of its 420-module pool. Only that root is budgeted.
 
     The snapshot diff was measured on 2026-11-14 from the pair df's snapshot
     series will hold between its committed baseline
@@ -382,7 +387,7 @@ CENSUS = FleetCensus(
         ('add_system_record', 'write'), ('find_tasks_by_metadata', 'read'), ('task_combined', 'write'),
         ('update_edge', 'write'), ('remove_dependency', 'write'),
     )),
-    quality=QualityShape(landings=3736, modules=338, snapshot_diff_chars=470_807),
+    quality=QualityShape(landings=4512, modules=420, snapshot_diff_chars=470_807),
     memory_evals=(
         MemoryEvalShape(
             'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=6,
@@ -949,9 +954,16 @@ def _seed_quality(config: DashboardConfig, shape: QualityShape, *, now: datetime
         shape.landings, start=now - timedelta(hours=1) - step * (shape.landings - 1), step=step,
         project_id=project_id,
         outcome=lambda i: replace(NO_OUTCOMES, reviewed=True, rejected=i % 5 == 0,
-                                  rejection_events=int(i % 5 == 0), review_blocking=i % 4 == 0),
+                                  rejection_events=int(i % 5 == 0), review_blocking=i % 4 == 0,
+                                  flake_confirmed=i % 9 == 0, flake_real_red=i % 13 == 0,
+                                  flake_rows=int(i % 9 == 0) + int(i % 13 == 0),
+                                  reverify_count=i % 3, verify_failed_rows=int(i % 3 > 0)),
         cost=lambda i: replace(NO_COST, all_role_usd=2.0 + (i % 7) / 3, by_role=(('implementer', 2.0),),
-                               implementer_invocations=1 + i % 3, turns=40 + i % 11),
+                               implementer_invocations=1 + i % 3, turns=40 + i % 11,
+                               execute_iterations=1 + i % 4, review_rounds=1 + i % 3,
+                               review_rounds_source=ReviewRoundsSource.REVIEW_COMPLETED,
+                               src_lines=40 + i % 97, test_lines=10 + i % 31,
+                               code_lines=(40 + i % 97) + (10 + i % 31)),
         modules=lambda i: (ModuleLines(f'module-{i % shape.modules:03d}', 40 + i % 97),),
     )
     sample = QualitySample.value(
