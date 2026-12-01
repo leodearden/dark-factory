@@ -39,7 +39,6 @@ async def service(mock_config, tmp_path, held, build_memory_service):
 
 
 async def _start_held_write(svc: MemoryService, held: HeldWrites) -> None:
-    assert svc.durable_queue is not None
     await svc.durable_queue.enqueue(queued('add_episode', {'content': 'x', 'group_id': 'proj', 'name': HELD_WRITE}, group_id='proj'))
     await poll_until(
         lambda: HELD_WRITE in held.entered_at, message='the write never began executing',

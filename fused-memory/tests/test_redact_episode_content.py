@@ -325,7 +325,7 @@ class TestMemoryServiceRedactEpisodeContent:
         service.graphiti.remove_episode.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_logs_via_write_journal_when_present(self, service):
+    async def test_logs_via_write_journal(self, service):
         mock_journal = service.write_journal
 
         await service.redact_episode_content(
@@ -339,15 +339,6 @@ class TestMemoryServiceRedactEpisodeContent:
         assert kwargs['operation'] == 'redact_episode_content'
         assert kwargs['project_id'] == _GROUP_ID
         assert kwargs['params']['episode_uuid'] == _EPISODE_UUID
-
-    @pytest.mark.asyncio
-    async def test_works_without_journal(self, service):
-        result = await service.redact_episode_content(
-            episode_uuid=_EPISODE_UUID,
-            new_content=_CLEAN_CONTENT,
-            project_id=_GROUP_ID,
-        )
-        assert result['status'] == 'redacted'
 
     @pytest.mark.asyncio
     async def test_backend_failure_propagates(self, service):

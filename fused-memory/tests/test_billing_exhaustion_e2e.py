@@ -96,9 +96,7 @@ def _records(root: Path, category: str) -> list[Escalation]:
 
 
 async def _counts(svc: MemoryService) -> dict:
-    queue = svc.durable_queue
-    assert queue is not None
-    return (await queue.get_stats())['counts']
+    return (await svc.durable_queue.get_stats())['counts']
 
 
 async def _add_episode(svc: MemoryService, content: str):

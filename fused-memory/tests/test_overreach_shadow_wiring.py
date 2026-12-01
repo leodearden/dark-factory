@@ -130,7 +130,6 @@ async def live(build_memory_service, mock_config):
 async def _completed(svc: MemoryService, count: int) -> None:
     """Every queued row has completed, at least *count* of them: add_episode queues a follow-up."""
     async def done() -> bool:
-        assert svc.durable_queue is not None
         counts = (await svc.durable_queue.get_stats())['counts']
         live_states = {state for state, rows in counts.items() if rows}
         return live_states == {'completed'} and counts['completed'] >= count
@@ -240,7 +239,6 @@ class TestTheWritePath:
         }
         if category is not None:
             payload['memory_category'] = category
-        assert live.service.durable_queue is not None
         await live.service.durable_queue.enqueue(
             queued('add_memory_graphiti', payload, group_id=GROUP),
         )
@@ -311,15 +309,16 @@ class TestLifecycle:
 
     @pytest.mark.asyncio
     async def test_a_failing_opener_leaves_no_shadow_and_initialize_completes(self, service) -> None:
-        queue = await self._initialize(service, AsyncMock(side_effect=OSError('read-only fs')))
+        queue_initialize = await self._initialize(service, AsyncMock(side_effect=OSError('read-only fs')))
         assert service.overreach_shadow is None
-        queue.initialize.assert_awaited_once()
+        queue_initialize.assert_awaited_once()
 
     @staticmethod
-    async def _initialize(service: MemoryService, opener: AsyncMock) -> MagicMock:
-        queue = service.durable_queue
-        queue.initialize = AsyncMock()
+    async def _initialize(service: MemoryService, opener: AsyncMock) -> AsyncMock:
+        """Run initialize() with the queue store's open stubbed, returning that stub."""
+        queue_initialize = AsyncMock()
+        service.durable_queue.initialize = queue_initialize
         service.graphiti.initialize = AsyncMock()
         with patch('fused_memory.services.memory_service.open_overreach_shadow', opener):
             await service.initialize()
-        return queue
+        return queue_initialize

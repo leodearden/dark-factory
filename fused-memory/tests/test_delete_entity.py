@@ -284,8 +284,8 @@ class TestMemoryServiceDeleteEntity:
         assert call_kwargs.get('force') is True
 
     @pytest.mark.asyncio
-    async def test_logs_via_write_journal_when_present(self, service):
-        """Logs write op via write journal when journal is set."""
+    async def test_logs_via_write_journal(self, service):
+        """Logs the write op via the service's write journal."""
         mock_journal = service.write_journal
         await service.delete_entity(
             entity_uuid='e-uuid',

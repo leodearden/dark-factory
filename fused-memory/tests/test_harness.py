@@ -17640,12 +17640,12 @@ class TestHarnessCheckGraphitiQueueHealth:
         )
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_durable_queue_is_none(
+    async def test_returns_none_when_memory_has_no_durable_queue(
         self, journal, event_buffer, mock_memory_service
     ):
-        """_check_graphiti_queue_health returns None when durable_queue is None — no exception."""
+        """_check_graphiti_queue_health returns None for a memory without a durable_queue — no exception."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.durable_queue = None
+        del harness.memory.durable_queue
 
         result = await harness._check_graphiti_queue_health(ProjectId('test_project'))
 

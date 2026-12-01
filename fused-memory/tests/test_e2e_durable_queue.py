@@ -46,7 +46,6 @@ async def integrated_service(mock_config, build_memory_service):
     await svc.initialize()
     await svc.start()
     queue = svc.durable_queue
-    assert queue is not None, 'MemoryService.initialize() built no DurableWriteQueue'
     # Rationale: test_integrated_service_queue_commits_do_not_wait_on_the_disk
     async with queue._require_access().write() as db:
         await db.execute('PRAGMA synchronous=OFF')
@@ -387,10 +386,8 @@ class TestFailureRecovery:
 
         await svc2.initialize()
         await svc2.start()
-        assert svc2.durable_queue is not None
 
         async def _completed():
-            assert svc2.durable_queue is not None
             s = await svc2.durable_queue.get_stats()
             return s if s['counts'].get('completed', 0) >= 1 else None
 
@@ -1521,7 +1518,6 @@ class TestUndecodableRowIsRefusedNotExecuted:
         await svc.start()
         try:
             queue = svc.durable_queue
-            assert queue is not None
 
             async def _dead():
                 items = await queue.get_dead_items()

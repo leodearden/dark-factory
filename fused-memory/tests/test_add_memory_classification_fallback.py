@@ -100,7 +100,6 @@ _DRAIN_BUDGET_S = _DRAIN_OVERRAN_UNDER_LOAD_S * UNDER_LOAD_HEADROOM_FACTOR
 
 async def _drain(service: MemoryService, *, completed: int) -> None:
     queue = service.durable_queue
-    assert queue is not None
     last_counts: dict = {}
 
     async def _reached_or_unreachable() -> bool:

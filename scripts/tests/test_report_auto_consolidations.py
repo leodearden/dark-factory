@@ -15,8 +15,8 @@ import dataclasses
 import json
 import sqlite3
 import subprocess
-from collections.abc import Mapping, Sequence
-from contextlib import closing
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -68,10 +68,12 @@ TOPICS = {
 
 
 class FakeMemoryService(fakes.FakeMemoryService):
-    """The executor suite's stateful Mem0, plus the ledger wiring the script's --revert calls."""
+    """The executor suite's stateful Mem0, opened by --revert as ``maintenance_service(recon_ledger=)`` opens the live one."""
 
-    def set_recon_ledger(self, store: Any) -> None:
-        self.recon_ledger = store
+    @asynccontextmanager
+    async def open_over(self, recon_ledger: Any) -> AsyncIterator[FakeMemoryService]:
+        self.recon_ledger = recon_ledger
+        yield self
 
 
 @dataclass(frozen=True)
@@ -171,9 +173,12 @@ def _main(capsys, argv: Sequence[str]) -> tuple[int, str, str]:
     return code, captured.out, captured.err
 
 
-def _run(argv: Sequence[str], *, now: datetime = NOW, memory: Any = None) -> int:
-    """The script's run() at a fixed *now*, with *memory* standing in for the live service."""
-    return asyncio.run(mod.run(mod.build_parser().parse_args(list(argv)), now=now, memory=memory))
+def _run(argv: Sequence[str], *, now: datetime = NOW, memory: FakeMemoryService | None = None) -> int:
+    """The script's run() at a fixed *now*, with *memory* standing in for the live service --revert opens."""
+    args = mod.build_parser().parse_args(list(argv))
+    if memory is None:
+        return asyncio.run(mod.run(args, now=now))
+    return asyncio.run(mod.run(args, now=now, open_service=memory.open_over))
 
 
 def _listing_args(world: World, *extra: str) -> list[str]:

@@ -370,7 +370,6 @@ def _proxy_chats(endpoints: _Endpoints) -> int:
 
 
 async def _counts(svc: MemoryService) -> dict:
-    assert svc.durable_queue is not None
     return (await svc.durable_queue.get_stats())['counts']
 
 
@@ -434,7 +433,6 @@ class TestACappedPlanThroughMemoryService:
             assert parked['next_retry_at'] == _epoch(capped['capped_since']) + _interval(svc)
             assert parked['attempts'] == 0
             assert (await _counts(svc)).get('dead', 0) == 0
-            assert svc.durable_queue is not None
             assert await svc.durable_queue.get_dead_items() == []
             assert _proxy_chats(endpoints) == 1
 
