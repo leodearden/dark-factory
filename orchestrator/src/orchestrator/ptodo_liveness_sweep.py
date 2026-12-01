@@ -384,8 +384,12 @@ async def _heal(project_root: Path, completed: Completed, task_client: HealingTa
     return replace(report, new_findings=len(new), filed_task_id=filed)
 
 
+def _first_stderr_line(failure: TasksDbRefused | AuditFailed) -> str:
+    return next((line.strip() for line in failure.stderr.splitlines() if line.strip()), '')
+
+
 def _failure_summary(failure: TasksDbRefused | AuditFailed) -> str:
-    first_line = next((line.strip() for line in failure.stderr.splitlines() if line.strip()), '')
+    first_line = _first_stderr_line(failure)
     summary = f'PTODO liveness sweep ran vacuous: reify-audit {failure.reason}'
     return elide_at_word(f'{summary}: {first_line}' if first_line else summary, _SUMMARY_CAP)
 
@@ -416,10 +420,13 @@ def _surface_failure(
     filing_claimant_run_id: str | None,
 ) -> None:
     """Open, or amend while it persists, the ONE escalation saying the sweep ran vacuous."""
-    summary = _failure_summary(failure)
     if queue is None:
-        logger.warning('ptodo-liveness-sweep: %s (no escalation queue is wired)', summary)
+        logger.warning(
+            'ptodo-liveness-sweep: ran vacuous, reify-audit %s: %s (no escalation queue is wired)',
+            failure.reason, _first_stderr_line(failure),
+        )
         return
+    summary = _failure_summary(failure)
     detail = _failure_detail(failure, project_root)
     pending = queue.get_by_task(ESCALATION_SENTINEL, status='pending', agent_role=ESCALATION_ROLE)
     if pending:

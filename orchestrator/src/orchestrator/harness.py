@@ -213,6 +213,7 @@ from orchestrator.pause_policy import (
 from orchestrator.proc_supervision import EscalationSpec
 from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
+from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
 from orchestrator.quarantine_provenance import QuarantineOutcome
 from orchestrator.recovered_merge_holds import RecoveredMergeHolds
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner
@@ -2438,17 +2439,17 @@ class Harness:
         loop-stall-monitor, escalation-server, merge-worker, offline-lane,
         orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
         stranded-reconcile, main-tip-sweep, no-landings-breaker,
-        deterministic-recon-sweep, warm-lane-gc, stale-service-restart,
-        merge-heartbeat, verify-admission-watch, flake-debt-drain,
-        flake-debt-resolution.
+        deterministic-recon-sweep, scheduled-deploy-settle, warm-lane-gc,
+        ptodo-liveness-sweep, stale-service-restart, merge-heartbeat,
+        verify-admission-watch, flake-debt-drain, flake-debt-resolution.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
         after ``start_all()`` returns) needs the escalation server live and the
         merge worker CONSTRUCTED, not running; ``_launch_merge_worker_loop``
         runs its loop after ``scheduler.finish_startup()``. The
-        seven sweeps are conditionally registered on their own
-        ``config.X_enabled`` gate — ``BackgroundService`` itself has no
+        gated sweeps are registered only when their ``config.X_enabled``
+        gate is on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
         absent from the registry. The last five always run: they must keep
         their cadence whatever the dispatch loop is doing (task 5344; the
@@ -2562,6 +2563,15 @@ class Harness:
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             ))
+        if self.config.ptodo_liveness_sweep_enabled:
+            registry.register(BackgroundService(
+                name='ptodo-liveness-sweep',
+                pass_fn=self._run_ptodo_liveness_sweep_pass,
+                interval_secs=self.config.ptodo_liveness_sweep_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            ))
         registry.register(BackgroundService(
             name='stale-service-restart',
             pass_fn=self._run_stale_service_restart_pass,
@@ -2622,6 +2632,15 @@ class Harness:
             self.config.fused_memory.project_id,
             task_client=task_client,
             git=self.git_ops,
+            escalation_queue=self._escalation_queue,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
+
+    async def _run_ptodo_liveness_sweep_pass(self) -> None:
+        """One PTODO liveness sweep pass (task 5796); the queue is read when the pass runs, as the drain's is."""
+        await run_ptodo_liveness_pass(
+            Path(self.config.project_root),
+            task_client=SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root),
             escalation_queue=self._escalation_queue,
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
