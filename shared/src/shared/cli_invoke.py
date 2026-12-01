@@ -447,7 +447,7 @@ class AgentResult:
       ``invoke_with_cap_retry`` was about to make, so this is the last
       attempt's result returned unretried.  Never a success: every attempt
       that triggers a retry was already judged unusable.
-    - ``bridge``: the vLLM bridge's settings when this invocation went through
+    - ``bridge_settings``: the vLLM bridge's settings when this invocation went through
       it (stamped by ``_invoke_claude``); None when the CLI reached its
       endpoint directly.
     """
@@ -501,7 +501,7 @@ class AgentResult:
     cost_delta_clamped: bool = False
     """True when a prior total was supplied for this resume and the delta over
     it was rejected as implausible, so ``cost_usd`` fell back."""
-    bridge: BridgeSettings | None = None
+    bridge_settings: BridgeSettings | None = None
 
 
 # The ``AgentResult.subtype`` the Claude CLI stamps when its own
@@ -3880,14 +3880,14 @@ async def _invoke_claude(
                 absolute_cap_secs=absolute_cap_secs,
             ),
         )
-        result = parse_claude_output(
+        agent_result = parse_claude_output(
             result,
             resumed=bool(resume_session_id),
             prior_total_cost_usd=resume_prior_total_cost_usd,
         )
         if bridge is not None:
-            return replace(result, bridge=bridge.settings)
-        return result
+            return replace(agent_result, bridge_settings=bridge.settings)
+        return agent_result
     finally:
         for path in temp_files:
             Path(path).unlink(missing_ok=True)

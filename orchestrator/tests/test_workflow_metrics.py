@@ -48,18 +48,18 @@ def test_each_invocation_adds_to_the_totals_and_records_its_route():
 
 def test_an_unbridged_run_records_no_bridge():
     metrics = WorkflowMetrics()
-    assert metrics.bridge is None
+    assert metrics.bridge_settings is None
 
     metrics.record_invocation(AgentResult(success=True, output=''), _route('implementer', 'opus'))
 
-    assert metrics.bridge is None
+    assert metrics.bridge_settings is None
 
 
 def test_a_run_records_the_most_confounded_bridge_settings_it_ran_under():
     metrics = WorkflowMetrics()
     route = _route('implementer', 'qwen')
 
-    for bridge in (BridgeSettings(True, 32768), None, BridgeSettings(True, 8192)):
-        metrics.record_invocation(AgentResult(success=True, output='', bridge=bridge), route)
+    for settings in (BridgeSettings(True, 32768), None, BridgeSettings(True, 8192)):
+        metrics.record_invocation(AgentResult(success=True, output='', bridge_settings=settings), route)
 
-    assert metrics.bridge == BridgeSettings(stream_forced_off=True, output_cap=8192)
+    assert metrics.bridge_settings == BridgeSettings(stream_forced_off=True, output_cap=8192)

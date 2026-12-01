@@ -1309,7 +1309,7 @@ class WorkflowMetrics:
     judge_early_exits: int = 0
     # One entry per returned invocation; read by evals/runner.py::collect_metrics.
     dispatched_routes: list[DispatchedRoute] = field(default_factory=list)
-    bridge: BridgeSettings | None = None
+    bridge_settings: BridgeSettings | None = None
 
     def record_invocation(self, result: AgentResult, route: DispatchedRoute) -> None:
         """Fold one returned invocation into the totals."""
@@ -1322,7 +1322,7 @@ class WorkflowMetrics:
         self.total_output_tokens += result.output_tokens or 0
         self.total_cache_read_tokens += result.cache_read_tokens or 0
         self.total_cache_create_tokens += result.cache_create_tokens or 0
-        self.bridge = combine_bridge_settings(self.bridge, result.bridge)
+        self.bridge_settings = combine_bridge_settings(self.bridge_settings, result.bridge_settings)
 
 
 class _PriorImplStatus(NamedTuple):

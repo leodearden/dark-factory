@@ -1913,7 +1913,7 @@ class TestVllmBridgeRouting:
 
         [spawn] = runner.calls
         assert spawn.env['ANTHROPIC_BASE_URL'] == 'https://vendor.invalid/anthropic'
-        assert result.bridge is None
+        assert result.bridge_settings is None
 
     async def test_a_bridged_endpoint_records_the_bridge_settings(self, tmp_path, monkeypatch):
         pytest.importorskip('aiohttp')
@@ -1931,7 +1931,7 @@ class TestVllmBridgeRouting:
         [spawn] = runner.calls
         assert spawn.env['ANTHROPIC_BASE_URL'].startswith('http://127.0.0.1:')
         assert spawn.env['ANTHROPIC_BASE_URL'] != 'http://127.0.0.1:1'
-        assert result.bridge == BridgeSettings(stream_forced_off=True, output_cap=8192)
+        assert result.bridge_settings == BridgeSettings(stream_forced_off=True, output_cap=8192)
 
     async def test_no_endpoint_records_no_bridge(self, tmp_path, monkeypatch):
         pin_claude_binary(monkeypatch, tmp_path)
@@ -1941,7 +1941,7 @@ class TestVllmBridgeRouting:
             prompt='hello', system_prompt='sys', cwd=tmp_path, env_overrides=None, runner=runner,
         )
 
-        assert result.bridge is None
+        assert result.bridge_settings is None
 
     async def test_a_malformed_marker_is_refused_before_spawning(self, tmp_path, monkeypatch):
         pin_claude_binary(monkeypatch, tmp_path)

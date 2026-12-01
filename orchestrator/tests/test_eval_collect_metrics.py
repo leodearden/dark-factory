@@ -33,7 +33,7 @@ def _workflow() -> MagicMock:
     wf.metrics.total_cost_usd = 0.0
     wf.metrics.judge_cost_usd = 0.0
     wf.metrics.dispatched_routes = []
-    wf.metrics.bridge = None
+    wf.metrics.bridge_settings = None
     wf.config.models = ModelsConfig()
     wf.config.env_overrides = {}
     wf.config.max_execute_iterations = 20
@@ -391,7 +391,7 @@ class TestBridgeConfoundIsRecorded:
     async def test_a_bridged_cell_records_the_cap_and_the_forced_stream(self, tmp_path: Path):
         repo, base = repo_with_commit(tmp_path / 'repo', {})
         wf = _workflow()
-        wf.metrics.bridge = BridgeSettings(stream_forced_off=True, output_cap=8192)
+        wf.metrics.bridge_settings = BridgeSettings(stream_forced_off=True, output_cap=8192)
 
         m = await _collect(repo, base, workflow=wf, endpoint_kind=EndpointKind.SELF_HOSTED_VLLM)
 

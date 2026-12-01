@@ -658,4 +658,4 @@ class TestEndpointBundlesReachTheVendorDirectly:
         assert runner.calls
         for spawn in runner.calls:
             assert spawn.env['ANTHROPIC_BASE_URL'] == bundle.env_overrides['ANTHROPIC_BASE_URL']
-        assert result.bridge is None
+        assert result.bridge_settings is None

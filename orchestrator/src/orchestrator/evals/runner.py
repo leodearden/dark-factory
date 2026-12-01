@@ -877,7 +877,7 @@ async def collect_metrics(
         cli_cost_untrusted=cli_cost_untrusted,
     )
     dispatched = dispatched_models(wf_metrics.dispatched_routes, workflow.config.models)
-    bridge = wf_metrics.bridge
+    bridge = wf_metrics.bridge_settings
 
     m = EvalMetrics(
         tests_pass=verification.passed if verification else False,
