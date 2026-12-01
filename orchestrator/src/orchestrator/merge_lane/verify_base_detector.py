@@ -2,7 +2,8 @@
 and how one is escalated.
 
 A real verify should start on the frozen-prefix tip (plans/two-layer-merge-queue-prd.md
-§5.3).  The rule is a DETECTOR, not an invariant: it is judged once, when the
+§5.3), or on the base policy's newest live tip beneath it
+(plans/merge-lane-policy-prd.md D1 as amended by task 11002).  The rule is a DETECTOR, not an invariant: it is judged once, when the
 verify is dispatched, against that moment's main, and a hit is recorded and
 escalated but never refused.  Refusing would be enforcement at dispatch, which
 esc-3206-3 ruled out; the soundness property belongs to INV-3, which voids a
@@ -33,20 +34,25 @@ def detect_verify_base_divergence(
     item: SpeculativeItem,
     expected_tip: str,
     *,
+    live_tip: str | None = None,
     verify_depth: int,
     observed_at: float,
 ) -> VerifyBaseDivergence | None:
-    """The divergence *item* commits by verifying off *expected_tip*, or None.
+    """The divergence *item* commits by verifying off both *expected_tip*
+    and the base policy's *live_tip*, or None.
 
     Only a real merge has a verify base.  A recovery re-merge that fell to
     main targets main by construction, so it is carved out (PRD §5.3; task
     8524 narrowed the carve-out to that case, plans/merge-lane-policy-prd.md D1).
     One re-anchored on a live tip is judged like any stacked dispatch, and a
-    hit on it is its own kind.
+    hit on it is its own kind.  The live tip may sit below the frozen-prefix
+    tip when the newest frontier entry cannot land (task 11002), so a base on
+    either is no divergence; the frozen-prefix tip stays the recorded one.
     """
     if not isinstance(item, RealMergeItem) or not item.base_sha or fell_to_main(item.remerge_base):
         return None
-    if item.base_sha.strip() == expected_tip.strip():
+    base = item.base_sha.strip()
+    if base == expected_tip.strip() or (live_tip is not None and base == live_tip.strip()):
         return None
     return VerifyBaseDivergence(
         request_id=item.request.request_id,
@@ -94,8 +100,9 @@ def alarm_verify_base_divergence(
             f'{divergence.base_sha!r}, expected {divergence.expected_tip!r}'
         ),
         detail=(
-            'A real verify started on a base that was not the frozen-prefix '
-            "tip at dispatch (PRD §5.3).  The record, also in the lane's "
+            'A real verify started on a base that was neither the frozen-prefix '
+            'tip nor the newest live tip at dispatch (PRD §5.3).  The record, '
+            "also in the lane's "
             "snapshot()['verify_base_divergences']:\n\n"
             + '\n'.join(f'- {key}: {value!r}' for key, value in wire.items())
             + '\n\nThe verify was not refused and the lane changed nothing '
@@ -123,7 +130,7 @@ def alarm_verify_base_divergence(
             "older live tip, and a fresh dequeue stacked beside the merger's "
             'own build still waiting for a host (merge_lane/'
             'speculation_controller.py::SpeculationController.on_dequeue, '
-            'merge_lane/worker.py::SpeculativeMergeWorker::_live_frozen_tip, '
+            'merge_lane/worker.py::SpeculativeMergeWorker::_newest_live_tip, '
             'merge_lane/speculation_controller.py::fresh_dequeue_offer).  '
             'A new hit names a path that still loses it, a dequeue that found '
             'no free speculation permit, or a dequeue just after the '

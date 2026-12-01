@@ -355,6 +355,10 @@ class FakeVerifier:
         """Queue *scripts* to run next, in order, ahead of the per-task and default scripts."""
         self._ordered.extend(scripts)
 
+    def worktree_of(self, task_id: str) -> Path:
+        """The worktree *task_id*'s latest recorded verify was handed."""
+        return [call.worktree for call in self.verify_calls if call.task_id == task_id][-1]
+
     def next_script(self, task_id: str | None) -> VerifyScript:
         """The script the current ``run_scoped`` call for *task_id* follows.
 
@@ -736,7 +740,7 @@ class VerifyTasks:
         self._made: list[VerifyTask | GateTask] = []
 
     def pending(self) -> VerifyTask:
-        task = asyncio.create_task(_never_verifies())
+        task = pending_verify_task()
         self._made.append(task)
         return task
 
@@ -769,6 +773,12 @@ class VerifyTasks:
             task.cancel()
         if self._made:
             await asyncio.wait(self._made)
+
+
+def pending_verify_task() -> VerifyTask:
+    """A verify that never completes.  Outside :class:`VerifyTasks`, the
+    leaked-task drain (conftest.py::_drain_leaked_tasks) cancels it."""
+    return asyncio.create_task(_never_verifies())
 
 
 async def _never_verifies() -> InflightVerifyResult:

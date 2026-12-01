@@ -50,7 +50,7 @@ from orchestrator.merge_lane.post_merge_verify import (
     placeholder_local_runner,
     run_post_merge_verify,
 )
-from orchestrator.merge_lane.remerge_base import RemergeClaim, entry_successor_base
+from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim, entry_successor_base
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
     ChainPlan,
@@ -76,6 +76,7 @@ from orchestrator.merge_pool_facts import with_chain_members
 from orchestrator.merge_verify_facts import (
     BaseRelation,
     MergeVerifyDispatchFacts,
+    RemergeReason,
     RunnerReason,
     classify_base_relation,
 )
@@ -167,6 +168,14 @@ def _passthrough(
         was_speculative=was_speculative, passthrough_outcome=item.immediate_outcome,
         started_at=started_at, permit=item.permit,
     )
+
+
+def _anchor_reason(item: RealMergeItem, remerged: bool, stacking: DispatchAnchor) -> RemergeReason:
+    """The base decision *item*'s verify runs under: its re-merge claim's
+    anchor when this dispatch re-merged it, else the base policy's answer."""
+    if remerged and item.remerge_base is not None:
+        return item.remerge_base.reason
+    return stacking.anchor.reason
 
 
 def _predispatch(item: SpeculativeItem, status: InflightStatus) -> InflightEntry:
@@ -436,7 +445,8 @@ class VerifyDispatcher:
         was_speculative = item.speculative
         in_verify = self._frontier.has_inflight_verify()
         main_sha = await self._dispatch_main_sha(item, in_verify)
-        cause = self._remerge_cause(item, main_sha, in_verify)
+        stacking = self._remerge.dispatch_anchor(item, main_sha)
+        cause = self._remerge_cause(item, main_sha, in_verify, stacking)
         if cause is not None:
             replacement = await self._remerge_stale(item, main_sha, cause)
             if isinstance(replacement, DecidedItem):
@@ -444,8 +454,9 @@ class VerifyDispatcher:
                 return _passthrough(replacement, was_speculative, self._clock.now())
             item = replacement
         self._chain_invalidated = cause is not None
+        anchor_reason = _anchor_reason(item, cause is not None, stacking)
         try:
-            return await self._launch(item, allocator, was_speculative)
+            return await self._launch(item, allocator, was_speculative, anchor_reason)
         except BaseException:
             if cause is not None:
                 await self._discard_unlaunched_replacement(item)
@@ -467,20 +478,25 @@ class VerifyDispatcher:
         return await self._main_tip.main_sha_or_empty('dispatch chain check')
 
     def _remerge_cause(
-        self, item: RealMergeItem, main_sha: str, in_verify: bool,
+        self, item: RealMergeItem, main_sha: str, in_verify: bool, stacking: DispatchAnchor,
     ) -> _DeadBase | _StaleMerge | None:
         """Why *item* must be re-merged before it is verified, if it must.
 
         INV-3 (plans/merge-verdict-integrity-prd.md §3.3) is checked
-        regardless of in-flight verifies: a straggler built on a commit
-        already re-merged away would burn a whole verify (the 5260 gap).
+        regardless of in-flight verifies, and even when main could not be
+        read: a straggler built on a commit already re-merged away would burn
+        a whole verify (the 5260 gap).  Then the stacking rule: an item whose
+        tree lacks the base policy's live tip is re-merged onto it
+        (plans/merge-lane-policy-prd.md D1 as amended by task 11002).
         Mechanism 2 waits for an empty verify frontier, since a speculative
         item stacked on an in-flight predecessor is the head-failure
         cascade's to re-merge.
         """
-        dead_link = self._dead_bases.chain_dead_link(item, main_sha) if main_sha else None
+        dead_link = self._dead_bases.chain_dead_link(item, main_sha)
         if dead_link is not None:
             return _DeadBase(dead_link, self._dead_bases)
+        if stacking.restack:
+            return _StaleMerge('not_on_live_tip', self._remerge)
         if in_verify:
             return None
         reason = self._stale_merge_reason(item, main_sha)
@@ -554,6 +570,7 @@ class VerifyDispatcher:
 
     async def _launch(
         self, item: RealMergeItem, allocator: HostAllocator, was_speculative: bool,
+        anchor_reason: RemergeReason,
     ) -> InflightEntry | NoHost:
         """Acquire a host for *item* and launch its verify; :class:`NoHost` when
         the slot seen free was taken meanwhile (the drift check takes slots too).
@@ -576,7 +593,7 @@ class VerifyDispatcher:
         if lease is None:
             return NoHost(item)
         try:
-            placement = await self._place(item, lease)
+            placement = await self._place(item, lease, anchor_reason)
         except BaseException:
             with contextlib.suppress(BaseException):
                 self._chain_planning.end_chain_reservation(item.request.request_id)
@@ -593,7 +610,9 @@ class VerifyDispatcher:
         in-flight verify warm-swaps its worktree."""
         return lambda: placeholder_local_runner(item.merge_wt, item.request, self._verifier)
 
-    async def _place(self, item: RealMergeItem, lease: HostLease) -> _Placement:
+    async def _place(
+        self, item: RealMergeItem, lease: HostLease, anchor_reason: RemergeReason,
+    ) -> _Placement:
         """Decide this held-lease dispatch's facts, depth label and deep chain plan.
 
         A firing probe relabels only the depth and attributed base, never the
@@ -615,7 +634,7 @@ class VerifyDispatcher:
         depth = probe.depth if probe is not None else self._frontier.frontier_depth()
         deep = self._chain_planning.deep_chain_placement(item, depth, lease.is_local)
         return _Placement(
-            facts=facts.with_chain_depth_reason(deep.depth_reason),
+            facts=facts.with_chain_depth_reason(deep.depth_reason).with_anchor_reason(anchor_reason),
             depth=depth,
             probe_base=probe.base if probe is not None else None,
             plan=deep.plan,

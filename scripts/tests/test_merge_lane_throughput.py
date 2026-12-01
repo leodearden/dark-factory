@@ -2720,6 +2720,7 @@ def test_main_defaults_to_the_main_checkout_when_no_project_root_is_given(capsys
 # KNOWN ANSWERS for _policy_fixture():
 #   runner_reason  prefer_remote_free 2, remote_busy 1, (unknown) 1 (pre-α row)
 #   base_relation  main 1, stacked 1, (unknown) 2 (a null and a pre-α row)
+#   anchor_reason  no_tip 1, live_tip 1, (unknown) 2 (a null and a pre-11002 row)
 #   cancelled      n 4; cascade 2, shutdown 1, operator_halt 1;
 #                  elapsed (1.8M + 3.6M + 5.4M) ms = 3.0 h (one row has none);
 #                  fraction p50 over [0.5, 1.5] = 1.0 (two rows are null)
@@ -2756,9 +2757,11 @@ def _fq(task_id, minute, state='done', **queue_to_land) -> dict[str, Any]:
 
 def _policy_fixture():
     verify = [
-        _vp('T1', 0, runner_reason='prefer_remote_free', base_relation='main'),
-        _vp('T2', 1, runner_reason='prefer_remote_free', base_relation='stacked'),
-        _vp('T3', 2, runner_reason='remote_busy', base_relation=None),
+        _vp('T1', 0, runner_reason='prefer_remote_free', base_relation='main',
+            anchor_reason='no_tip'),
+        _vp('T2', 1, runner_reason='prefer_remote_free', base_relation='stacked',
+            anchor_reason='live_tip'),
+        _vp('T3', 2, runner_reason='remote_busy', base_relation=None, anchor_reason=None),
         _vp('T4', 3),
     ]
     cancelled = [
@@ -2798,6 +2801,12 @@ def test_policy_tallies_runner_reason_with_pre_alpha_rows_as_unknown():
 def test_policy_tallies_base_relation_with_null_and_missing_as_unknown():
     assert _policy_result()['base_relation']['counts'] == {
         'main': 1, 'stacked': 1, mlt.UNKNOWN: 2,
+    }
+
+
+def test_policy_tallies_anchor_reason_with_null_and_missing_as_unknown():
+    assert _policy_result()['anchor_reason']['counts'] == {
+        'no_tip': 1, 'live_tip': 1, mlt.UNKNOWN: 2,
     }
 
 
@@ -2876,7 +2885,9 @@ def test_format_report_renders_the_policy_section_under_its_window(policy_root):
     assert CORPUS_WINDOW_LABEL in header
     for rendered in (
         'prefer_remote_free 2', 'stacked 1', 'cascade 2', 'head_failed 2',
-        'p50 20.0', 'p90 28.0',
+        'p50 20.0', 'p90 28.0', 'merge_verify anchor_reason (n=4):', 'live_tip 1',
+        'overlap-hour(s)', '% of overlap)',
+        "unstacked share of classified overlap: ", "(the share task 11002's signal reads)",
     ):
         assert rendered in report, rendered
 
@@ -2897,3 +2908,122 @@ def test_main_policy_section_is_off_by_default(capsys, policy_root):
         capsys, '--project-root', str(policy_root), '--window', CORPUS_WINDOW,
     )
     assert 'lane policy signals' not in out
+
+
+# ---------------------------------------------------------------------------
+# Unstacked overlap (task 11002): of the time two verifies ran at once on
+# different hosts, how much had the later one built on main or a stale base.
+# ---------------------------------------------------------------------------
+
+
+def _ov(task_id, runner, start, minutes, **facts) -> dict[str, Any]:
+    """A merge_verify row on *runner* that started *start* minutes after 09:00."""
+    end = start + minutes
+    return {'timestamp': _ts(11, 9 + end // 60, end % 60), 'task_id': task_id,
+            'data': {'runner': runner, 'passed': True,
+                     'duration_ms': minutes * 60_000, **facts}}
+
+
+def _oc(task_id, host, start, minutes) -> dict[str, Any]:
+    """A merge_verify_cancelled row for a verify on *host* that ran from *start*."""
+    end = start + minutes
+    return {'timestamp': _ts(11, 9 + end // 60, end % 60), 'task_id': task_id,
+            'data': {'cause': 'cascade', 'elapsed_ms': minutes * 60_000,
+                     'fraction': None, 'host': host}}
+
+
+def test_a_stacked_later_verify_is_not_unstacked():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 60, base_relation='stacked', anchor_reason='live_tip'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] == pytest.approx(0.0)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {}
+
+
+def test_an_unstacked_later_verify_lands_under_its_anchor_reason():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 60, base_relation='main', anchor_reason='no_permit'),
+    ], [])
+    assert overlap['unstacked_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_share'] == pytest.approx(1.0)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {'no_permit': pytest.approx(0.5)}
+
+
+def test_a_stale_later_verify_is_unstacked_and_a_missing_reason_is_unknown():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='stacked'),
+        _ov('B', 'local', 30, 60, base_relation='stale'),
+    ], [])
+    assert overlap['unstacked_hours_by_anchor_reason'] == {mlt.UNKNOWN: pytest.approx(0.5)}
+
+
+def test_verifies_that_do_not_overlap_have_no_overlap():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 30, base_relation='main'),
+        _ov('B', 'local', 30, 30, base_relation='main'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] is None
+
+
+def test_verifies_on_the_same_runner_are_never_paired():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'local', 0, 60, base_relation='main'),
+        _ov('B', 'local', 30, 60, base_relation='main', anchor_reason='no_permit'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_hours'] == pytest.approx(0.0)
+
+
+def test_a_three_way_overlap_counts_each_pair():
+    """(A, B) overlap 50 min with B on main; (A, C) 40 min and (B, C) 50 min
+    with C stacked, so 50 of 140 overlap-minutes are unstacked."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'local', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'laptop', 10, 60, base_relation='main', anchor_reason='no_permit'),
+        _ov('C', 'laptop2', 20, 60, base_relation='stacked', anchor_reason='live_tip'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(140 / 60)
+    assert overlap['unstacked_hours'] == pytest.approx(50 / 60)
+    assert overlap['unstacked_share'] == pytest.approx(50 / 140)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {'no_permit': pytest.approx(50 / 60)}
+
+
+def test_a_cancelled_or_unrelated_later_verify_counts_as_unknown():
+    """(A, C) overlap 30 min with C cancelled; (A, B) and (C, B) 15 min each
+    with B carrying no base_relation."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'local', 0, 60, base_relation='main'),
+        _ov('B', 'laptop2', 45, 30),
+    ], [_oc('C', 'laptop', 30, 30)])
+    assert overlap['overlap_hours'] == pytest.approx(1.0)
+    assert overlap['unknown_hours'] == pytest.approx(1.0)
+    assert overlap['unstacked_hours'] == pytest.approx(0.0)
+    assert overlap['classified_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] is None
+
+
+def test_the_unstacked_share_leaves_unknown_overlap_out_of_its_denominator():
+    """(A, B) overlap 30 min with B on main; (A, C) and (B, C) 15 min each
+    with C cancelled. A cancelled verify records no base, so its 30 minutes
+    are unknown, not stacked: B's 30 minutes are all of the classified 30."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 30, base_relation='main', anchor_reason='no_permit'),
+    ], [_oc('C', 'laptop2', 45, 15)])
+    assert overlap['overlap_hours'] == pytest.approx(1.0)
+    assert overlap['unknown_hours'] == pytest.approx(0.5)
+    assert overlap['unknown_share'] == pytest.approx(0.5)
+    assert overlap['classified_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_share'] == pytest.approx(1.0)
+
+
+def test_policy_carries_the_unstacked_overlap_of_its_rows():
+    verify, cancelled, _, _ = _policy_fixture()
+    assert _policy_result()['unstacked_overlap'] == mlt.compute_unstacked_overlap(
+        verify, cancelled,
+    )

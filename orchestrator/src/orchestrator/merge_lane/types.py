@@ -32,7 +32,7 @@ from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvi
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
-from orchestrator.merge_verify_facts import ChainDepthReason
+from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
 
@@ -1305,18 +1305,6 @@ class CapPermit:
     """
 
     released: bool = False
-
-
-class RemergeReason(StrEnum):
-    """Why a recovery re-merge was anchored where it was
-    (plans/merge-lane-policy-prd.md §6)."""
-
-    LIVE_TIP = 'live_tip'
-    NO_TIP = 'no_tip'
-    TIP_DEAD = 'tip_dead'
-    TIP_VACATED = 'tip_vacated'
-    TIP_VERIFY_DEAD = 'tip_verify_dead'
-    NO_PERMIT = 'no_permit'
 
 
 @dataclass(frozen=True)

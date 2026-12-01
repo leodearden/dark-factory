@@ -77,8 +77,12 @@ def _real_item(
     )
 
 
-def _detect(item: RealMergeItem | DecidedItem, expected_tip: str) -> VerifyBaseDivergence | None:
-    return detect_verify_base_divergence(item, expected_tip, verify_depth=2, observed_at=123.5)
+def _detect(
+    item: RealMergeItem | DecidedItem, expected_tip: str, *, live_tip: str | None = None,
+) -> VerifyBaseDivergence | None:
+    return detect_verify_base_divergence(
+        item, expected_tip, live_tip=live_tip, verify_depth=2, observed_at=123.5,
+    )
 
 
 def _divergence(config: OrchestratorConfig) -> VerifyBaseDivergence:
@@ -152,6 +156,35 @@ class TestDetectVerifyBaseDivergence:
 
     async def test_base_on_the_tip_is_no_divergence(self, config: OrchestratorConfig) -> None:
         assert _detect(_real_item(config, base_sha=' sha-tip\n'), 'sha-tip') is None
+
+    @pytest.mark.parametrize('anchor', [
+        None, RemergeBase('sha-live', RemergeReason.LIVE_TIP),
+    ], ids=['stacked', 'live-tip-reanchor'])
+    async def test_a_base_on_the_policys_live_tip_is_no_divergence(
+        self, config: OrchestratorConfig, anchor: RemergeBase | None,
+    ) -> None:
+        """Task 11002: the walk-back anchors below a newer frontier entry that
+        cannot land, so the live tip may sit under the frozen-prefix tip."""
+        item = _real_item(config, base_sha='sha-live', remerge_base=anchor)
+        assert _detect(item, 'sha-tip', live_tip=' sha-live\n') is None
+
+    @pytest.mark.parametrize(('anchor', 'kind'), [
+        (None, VerifyBaseDivergenceKind.OFF_FROZEN_TIP),
+        (
+            RemergeBase('sha-live', RemergeReason.LIVE_TIP),
+            VerifyBaseDivergenceKind.REANCHOR_ONTO_DEAD_TIP,
+        ),
+    ], ids=['stacked', 'live-tip-reanchor'])
+    @pytest.mark.parametrize('live_tip', [None, 'sha-other'], ids=['no-live-tip', 'neither'])
+    async def test_a_base_on_neither_tip_is_still_its_kind_of_divergence(
+        self, config: OrchestratorConfig,
+        anchor: RemergeBase | None, kind: VerifyBaseDivergenceKind, live_tip: str | None,
+    ) -> None:
+        item = _real_item(config, base_sha='sha-live', remerge_base=anchor)
+        divergence = _detect(item, 'sha-tip', live_tip=live_tip)
+        assert divergence is not None
+        assert divergence.kind is kind
+        assert divergence.expected_tip == 'sha-tip'
 
     async def test_divergence_records_the_dispatch_facts(
         self, config: OrchestratorConfig,

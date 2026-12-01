@@ -2319,38 +2319,37 @@ class TestChainInvalidationUnderOverlap:
             'N (ci_a.py) must NOT be on main (verify failed)'
         )
 
-    async def test_head_failure_cascade_remerge_registers_merging_then_redispatch_parked(
+    async def test_head_failure_cascade_parks_a_dead_chained_follower_and_its_dispatch_registers_merging(
         self,
         git_ops: GitOps,
         git_repo: Path,
         git_config: GitConfig,
         config: OrchestratorConfig,
     ) -> None:
-        """The head-failure cascade's remerge-and-park of a downstream entry
-        must reconcile the ItemLifecycle registry (VERIFYING -> MERGING ->
-        REDISPATCH_PARKED), not just move the item onto the redispatch park.
+        """A dead-chained follower of a failed head is parked by the cascade
+        and re-merged at its own dispatch, and the ItemLifecycle registry
+        follows every hop.
 
-        task 2441: merge_queue.py:9456-9460 re-merges N+1 and appends it to
-        the redispatch park with NO ``_note_transition`` calls, so the registry
-        stays at VERIFYING while the item is physically parked on
-        the redispatch park. The later DISPATCH-FILL drain's
-        REDISPATCH_PARKED -> DISPATCHING ``_note_transition`` (9204-9209)
-        then fails its from_state cross-check against the diverged VERIFYING
-        registry state, firing a dedup'd L1
-        ``_alarm_illegal_lifecycle_transition`` escalation.
+        req_b is stacked on the failed head req_a, so its base is dead. The
+        head-failure cascade parks it with its permit through
+        orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._park_for_reanchor,
+        moving the registry VERIFYING -> REDISPATCH_PARKED; the cascade does
+        not re-merge it. At req_b's own dispatch,
+        orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._remerge_stale
+        re-merges it under the dispatch-time rule (plans/merge-lane-policy-prd.md
+        D1 as amended by task 11002), moving the registry DISPATCHING ->
+        MERGING -> DISPATCHING.
 
-        The bug is INVISIBLE to functional assertions: ``_note_transition``
-        is best-effort (never raises), so N+1 still resolves 'done' even on
-        RED. The RED signal is therefore the missing registry transitions /
-        spurious escalation, NOT the outcome — mirrors the sibling
-        ``test_runner_unavailable_cascade_finalizing_merging_redispatch_parked``
-        (test_merge_queue_lifecycle_registry.py:1219).
+        While that re-merge runs the registry must read MERGING, never
+        VERIFYING, and no illegal-lifecycle-transition alarm may fire for
+        req_b: the registry-divergence alarm task 2441 fixed, when the cascade
+        moved an item without registry transitions.
 
-        GREEN (task 2441): the cascade's remerge-and-park site wraps
-        ``_remerge`` with ``_note_transition(VERIFYING -> MERGING)`` before
-        and ``_note_transition(MERGING -> REDISPATCH_PARKED)`` after,
-        mirroring the RUNNER_UNAVAILABLE sibling template
-        (merge_queue.py:10532-10543).
+        ``_note_transition`` is best-effort (never raises), so req_b resolves
+        'done' even when the registry diverges. The signal is therefore the
+        registry transitions and the absent alarm, not the outcome, as in the
+        sibling
+        orchestrator/tests/test_merge_queue_lifecycle_registry.py::TestFinalizeInflightRegistersFinalizingAndTerminal::test_runner_unavailable_cascade_finalizing_merging_redispatch_parked.
         """
         from orchestrator.merge_lane.worker import ItemLifecycleState
 
@@ -2456,7 +2455,8 @@ class TestChainInvalidationUnderOverlap:
                 f'Expected N to fail, got status={outcome_a.status!r}.'
             )
 
-            # Release N+1's gate so the cascade's re-dispatched verify can pass.
+            # Release N+1's gate so N+1's verify, after its dispatch-time
+            # re-merge, can pass.
             gate_b_release.set()
 
             outcome_b = await asyncio.wait_for(req_b.result, timeout=45.0)
@@ -2473,34 +2473,34 @@ class TestChainInvalidationUnderOverlap:
         )
 
         # ── RED signal 1: the registry must read MERGING (and never VERIFYING)
-        # while the cascade's _remerge() call for req_b is in flight (RED
-        # reads [VERIFYING] because merge_queue.py:9456-9460 omits the
-        # _note_transition wiring). Asserted on intent rather than exact list
-        # equality/call-count: in this harness N+1 re-merges exactly once (N
-        # failed, so main never advanced and the re-dispatch's Mechanism-2
-        # staleness check finds base_sha==main and skips a second remerge),
-        # but a future change that causes an extra remerge shouldn't fail
-        # this assertion when the lifecycle wiring under test is otherwise
-        # correct — only ever observing VERIFYING (the pre-fix stale read)
-        # is the actual defect signal.
+        # while req_b's dispatch-time re-merge (VerifyDispatcher._remerge_stale)
+        # runs. Asserted on intent rather than exact list equality/call-count:
+        # a future change that causes an extra re-merge shouldn't fail this
+        # assertion when the lifecycle wiring under test is otherwise correct
+        # — only ever observing VERIFYING (the stale registry read) is the
+        # actual defect signal.
         assert ItemLifecycleState.MERGING in mid_remerge_state, (
             f'expected the registry to read MERGING at least once while the '
-            f'cascade _remerge() ran for req_b, got {mid_remerge_state!r}'
+            f're-merge of req_b ran, got {mid_remerge_state!r}'
         )
         assert ItemLifecycleState.VERIFYING not in mid_remerge_state, (
             f'registry must never read VERIFYING (the pre-fix stale state) '
-            f'while the cascade _remerge() ran for req_b, got {mid_remerge_state!r}'
+            f'while the re-merge of req_b ran, got {mid_remerge_state!r}'
         )
 
-        # ── RED signal 2: both cascade transitions must be observed for req_b.
-        assert (ItemLifecycleState.VERIFYING, ItemLifecycleState.MERGING) in observed_b, (
-            f'expected VERIFYING -> MERGING in req_b transitions, got {observed_b!r}'
-        )
-        assert (
-            ItemLifecycleState.MERGING, ItemLifecycleState.REDISPATCH_PARKED,
-        ) in observed_b, (
-            f'expected MERGING -> REDISPATCH_PARKED in req_b transitions, got {observed_b!r}'
-        )
+        # ── RED signal 2: req_b is stacked on the failed head, so the cascade
+        # parks it straight to REDISPATCH_PARKED with its permit, and its
+        # re-merge runs at its own dispatch (task 11002,
+        # plans/merge-lane-policy-prd.md D1 as amended).
+        for transition in (
+            (ItemLifecycleState.VERIFYING, ItemLifecycleState.REDISPATCH_PARKED),
+            (ItemLifecycleState.DISPATCHING, ItemLifecycleState.MERGING),
+            (ItemLifecycleState.MERGING, ItemLifecycleState.DISPATCHING),
+        ):
+            assert transition in observed_b, (
+                f'expected {transition[0].value} -> {transition[1].value} in req_b '
+                f'transitions, got {observed_b!r}'
+            )
 
         # ── RED signal 3: no spurious illegal-transition escalation for req_b.
         # (Do NOT assert (REDISPATCH_PARKED, DISPATCHING) in observed_b as a RED

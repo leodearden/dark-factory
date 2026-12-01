@@ -22,7 +22,7 @@ from typing import Any, Protocol
 from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
-from orchestrator.merge_lane.remerge_base import RemergeClaim
+from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import (
     CapPermit,
@@ -143,6 +143,8 @@ class DispatchRemerge:
     """``(task_id, reason, anchor)``: the ``speculative_discard`` row of a stale merge."""
     remerge: Callable[[MergeRequest, float | None, RemergeClaim], Awaitable[SpeculativeItem]]
     """``(req, started_monotonic, claim)``: re-merge *req* onto the claim's anchor."""
+    dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
+    """(item, main_sha): the base policy for *item* and whether its tree lacks the live tip (merge_lane/remerge_base.py::dispatch_anchor)"""
 
 
 @dataclass(frozen=True)

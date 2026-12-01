@@ -1233,29 +1233,29 @@ class TestOnDequeueStacksOnTheLiveTip:
 
 @pytest.mark.asyncio
 class TestFreshDequeueOffer:
-    """``fresh_dequeue_offer(newest_build, dead, frozen_tip)`` offers the
-    merger's newest build awaiting dispatch, else the frozen-prefix tip, and
-    nothing while that build's commit is empty or dead."""
+    """``fresh_dequeue_offer(newest_build, dead, live_tip)`` offers the
+    merger's newest build awaiting dispatch, else the newest live frontier
+    tip, and nothing while that build's commit is empty or dead."""
 
-    async def test_with_no_build_awaiting_dispatch_the_frozen_tip_is_offered(self) -> None:
-        frozen = _tip()
+    async def test_with_no_build_awaiting_dispatch_the_live_tip_is_offered(self) -> None:
+        live = _tip()
 
-        assert fresh_dequeue_offer(None, frozenset(), frozen) is frozen
+        assert fresh_dequeue_offer(None, frozenset(), live) is live
 
-    async def test_with_no_build_and_no_live_frozen_tip_nothing_is_offered(self) -> None:
+    async def test_with_no_build_and_no_live_tip_nothing_is_offered(self) -> None:
         assert fresh_dequeue_offer(None, frozenset(), None) is None
 
-    async def test_a_live_build_is_offered_ahead_of_the_frozen_tip(self) -> None:
+    async def test_a_live_build_is_offered_ahead_of_the_live_tip(self) -> None:
         build = LiveTip('m', _make_pending_request('M'))
 
         assert fresh_dequeue_offer(build, frozenset({'older-dead'}), _tip()) is build
 
-    async def test_a_dead_build_offers_nothing_though_the_frozen_tip_is_live(self) -> None:
+    async def test_a_dead_build_offers_nothing_though_a_live_tip_exists(self) -> None:
         build = LiveTip('m', _make_pending_request('M'))
 
         assert fresh_dequeue_offer(build, frozenset({'m'}), _tip()) is None
 
-    async def test_a_build_with_no_commit_offers_nothing_though_the_frozen_tip_is_live(
+    async def test_a_build_with_no_commit_offers_nothing_though_a_live_tip_exists(
         self,
     ) -> None:
         build = LiveTip('', _make_pending_request('M'))

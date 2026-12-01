@@ -45,7 +45,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import VerifyTasks, lane_scene_config
+from _merge_lane_fakes import VerifyTasks, lane_scene_config, pending_verify_task
 from _merge_lane_fakes import verifies as verifies
 from test_merge_queue_two_layer_integration import _make_merged_item
 
@@ -71,13 +71,6 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 from orchestrator.verify_runner import HostLease
-
-# ── Module-level sentinel for verify_task in pure unit tests ─────────────────
-#
-# frozen_prefix() only checks `e.verify_task is not None`, so any non-None
-# object doubles as a verifying-entry marker (mirrors test_merge_queue_frozen_prefix.py).
-_SENTINEL_VERIFY_TASK = object()
-
 
 # ── Fixtures (mirrored from test_merge_queue_frozen_prefix.py) ───────────────
 
@@ -140,6 +133,13 @@ def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
     return SpeculativeMergeWorker(git_ops, asyncio.Queue())
 
 
+def _no_permit_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
+    """:func:`_make_worker` with no speculation slot, so an item off the live
+    tip launches as built rather than being restacked onto it first (task
+    11002's dispatch rule needs a permit)."""
+    return SpeculativeMergeWorker(git_ops, asyncio.Queue(), speculation_depth=0)
+
+
 def _make_fake_item(
     task_id: str,
     *,
@@ -195,7 +195,7 @@ def _make_inflight_entry(
     return InflightEntry(
         item=item,
         lease=None,
-        verify_task=_SENTINEL_VERIFY_TASK if verifying else None,  # type: ignore[arg-type]
+        verify_task=pending_verify_task() if verifying else None,
         merge_wt=None,
         was_speculative=False,
     )
@@ -617,6 +617,10 @@ class TestAdvisoryContractRegressionPins:
     around it) refuse a dispatch, every test here goes red — which is the
     designed outcome, not a flake to be silenced. Re-derive the evidence in
     PRD §5.3 first.
+
+    The phantom head is also the base policy's live tip, so the mismatch
+    scenes run with no speculation slot: the item launches as built, which
+    is the dispatch the detector judges.
     """
 
     async def test_phantom_frozen_tip_does_not_block_dispatch(
@@ -641,7 +645,7 @@ class TestAdvisoryContractRegressionPins:
         """
         live_main = 'LIVEMAIN'
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
-        worker = _make_worker(git_ops)
+        worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
             worker, config, git_repo, dead_commit='DEADPHANTOM',
         )
@@ -688,7 +692,7 @@ class TestAdvisoryContractRegressionPins:
 
         live_main = 'LIVEMAIN'
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
-        worker = _make_worker(git_ops)
+        worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
             worker, config, git_repo, dead_commit='DEADPHANTOM',
         )
@@ -732,7 +736,7 @@ class TestAdvisoryContractRegressionPins:
         """
         live_main = 'LIVEMAIN'
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
-        worker = _make_worker(git_ops)
+        worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
             worker, config, git_repo, dead_commit='DEADPHANTOM',
         )
