@@ -37,6 +37,7 @@ from typing import ClassVar
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from orchestrator.starvation_watchdog import StarvationGate
+from orchestrator.time_sources import resolve_wall_time_source
 
 logger = logging.getLogger(__name__)
 
@@ -108,9 +109,12 @@ class StoredWatchdogState:
 
 
 class StarvationStateStore:
-    """Connect-per-call SQLite persistence for the watchdog state, keyed by project."""
+    """Connect-per-call SQLite persistence for the watchdog state, keyed by project.
 
-    def __init__(self, db_path: Path) -> None:
+    *now* dates the pin history's upgrade (:func:`_upgrade_pins`); default the wall clock.
+    """
+
+    def __init__(self, db_path: Path, *, now: Callable[[], datetime] | None = None) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = self._connect()
@@ -120,7 +124,7 @@ class StarvationStateStore:
             ).fetchone() is not None
             conn.executescript(_SCHEMA)
             if not had_pin_history:
-                _upgrade_pins(conn)
+                _upgrade_pins(conn, resolve_wall_time_source(now)())
         finally:
             conn.close()
 
@@ -233,13 +237,13 @@ class StarvationStateStore:
         )
 
 
-def _upgrade_pins(conn: sqlite3.Connection) -> None:
-    """Record each task announced before pin history began as a lapsed pin dated now: no earlier pin was kept."""
+def _upgrade_pins(conn: sqlite3.Connection, at: datetime) -> None:
+    """Record each task announced before pin history began as a lapsed pin dated *at*: no earlier pin was kept."""
     with conn:
         conn.execute(
             'INSERT OR IGNORE INTO watchdog_pins (project_root, task_id, pinned_at, lapsed) '
             'SELECT project_root, task_id, ?, 1 FROM watchdog_announced',
-            (datetime.now(UTC).isoformat(),),
+            (at.astimezone(UTC).isoformat(),),
         )
 
 
@@ -315,12 +319,17 @@ class WatchdogState:
         self._pins: dict[str, WatchdogPin] = dict(stored.pins)
 
     @classmethod
-    def load_from(cls, db_path: Path | None, project_root: str) -> WatchdogState:
-        """*project_root*'s state in *db_path*; memory-only when None or when the file cannot be opened."""
+    def load_from(
+        cls, db_path: Path | None, project_root: str, *, now: Callable[[], datetime] | None = None,
+    ) -> WatchdogState:
+        """*project_root*'s state in *db_path*; memory-only when None or when the file cannot be opened.
+
+        *now* is the store's clock (:class:`StarvationStateStore`).
+        """
         if db_path is None:
             return cls(None, project_root)
         try:
-            store = StarvationStateStore(db_path)
+            store = StarvationStateStore(db_path, now=now)
         except (sqlite3.Error, OSError):
             logger.warning(
                 'starvation state: cannot open %s; it holds in memory for this process '

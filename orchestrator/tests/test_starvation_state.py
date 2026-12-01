@@ -398,15 +398,10 @@ class TestUpgrade:
     ) -> None:
         _pre_pin_history_file(tmp_path)
 
-        before = datetime.now(UTC)
-        state = _state(tmp_path)
-        after = datetime.now(UTC)
+        state = WatchdogState.load_from(_db(tmp_path), ROOT, now=lambda: T1)
 
-        old1, old2 = state.pin('old1'), state.pin('old2')
-        assert old1 is not None and old2 is not None
-        assert old1.lapsed and old2.lapsed
-        assert old1.pinned_at == old2.pinned_at
-        assert before <= old1.pinned_at <= after
+        assert state.pin('old1') == WatchdogPin(pinned_at=T1, lapsed=True)
+        assert state.pin('old2') == WatchdogPin(pinned_at=T1, lapsed=True)
         assert state.pin('r') is None
         assert state.refusals('r') == 7
         elsewhere = _state(tmp_path, '/other').pin('elsewhere')

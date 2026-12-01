@@ -1741,11 +1741,13 @@ class Scheduler:
         # Starvation watchdog inputs (tasks 3821, 9636), all durable in the
         # eligibility clock's file: the eligibility age, and the watchdog state
         # (lock refusals, announced tasks, the cap cohort and its last
-        # announcement).
+        # announcement, each task's latest watchdog pin, task 12331), whose
+        # pin-history upgrade is dated on this scheduler's wall clock.
         self._eligibility = EligibilityClock(eligibility_clock_store, self._project_root)
         self._watchdog_state = WatchdogState.load_from(
             None if eligibility_clock_store is None else eligibility_clock_store.db_path,
             self._project_root,
+            now=self._wall_now,
         )
         # The continuity probe's one git child (task 3820, PRD C3); git.* is
         # restart-only, so binding the branch names at construction is correct.

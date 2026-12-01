@@ -32,7 +32,7 @@ from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore
 from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
-from orchestrator.starvation_state import StarvationStateStore, WatchdogState
+from orchestrator.starvation_state import StarvationStateStore, WatchdogPin, WatchdogState
 from orchestrator.starvation_watchdog import AUTO_PIN_CAP_SENTINEL, STARVATION_WATCHDOG_ROLE
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
@@ -1095,6 +1095,25 @@ async def test_a_lapse_survives_the_process_dying_once_the_ttl_sweep_deleted_its
     await second.tick_with_low_winner()
 
     assert second.watchdog_pins() == ['2']
+
+
+def test_announced_tasks_found_when_pin_history_begins_lapse_on_the_scheduler_wall_clock(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / 'scheduler_eligibility.db'
+    StarvationStateStore(db)
+    conn = sqlite3.connect(str(db))
+    with conn:
+        conn.execute('DROP TABLE watchdog_pins')
+        conn.execute(
+            'INSERT INTO watchdog_announced (project_root, task_id) VALUES (?, ?)',
+            (str(tmp_path), '2'),
+        )
+    conn.close()
+
+    rig = _rig(tmp_path)
+
+    assert WatchdogState.load_from(db, rig.root).pin('2') == WatchdogPin(pinned_at=T0, lapsed=True)
 
 
 CAP_OF_THREE: dict[str, Any] = {'auto_pin_max_concurrent': 3, 'auto_pin_ttl_secs': FLOOR / 4}
