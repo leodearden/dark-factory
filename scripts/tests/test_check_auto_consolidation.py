@@ -12,6 +12,7 @@ executor's own filings. The fused-memory test helpers are loaded by path
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sqlite3
@@ -26,6 +27,7 @@ from typing import Any
 import check_auto_consolidation as mod
 import pytest
 import pytest_asyncio
+import yaml
 from escalation.queue import EscalationQueue
 from fused_memory.config.schema import ConsolidationAutoConfig, ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, StageReport
@@ -590,3 +592,110 @@ async def revert_failure(world: World, config: ConsolidationAutoConfig, *, run_i
     report = await stage1_cycle(world, run_id, config=config)
     assert pending_findings(world, 'closure_failed_revert_failed'), 'no revert failure was filed'
     return report
+
+
+# --------------------------------------------------------------------------- #
+# The thresholds file
+# --------------------------------------------------------------------------- #
+
+COMMITTED_THRESHOLDS = Path(__file__).resolve().parents[2] / 'fused-memory' / 'config' / 'consolidation-review.yaml'
+
+VALID_THRESHOLDS = """\
+# a comment line
+window_days: 30
+min_ruled_proposals: 20  # trailing comment
+
+rejected_share_alarm: 0.60
+reason_code_original_rejections_alarm: 25
+members_key_fresh_rejections_alarm: 3
+open_blocking_records_alarm: 1
+"""
+
+
+def thresholds_file(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / 'consolidation-review.yaml'
+    path.write_text(text)
+    return path
+
+
+class TestThresholdsFile:
+    def test_the_committed_file_reads_as_yaml_does(self):
+        read = mod.read_thresholds(COMMITTED_THRESHOLDS)
+
+        assert dataclasses.asdict(read) == yaml.safe_load(COMMITTED_THRESHOLDS.read_text())
+
+    def test_the_default_is_this_checkouts_file(self):
+        assert mod.DEFAULT_THRESHOLDS == COMMITTED_THRESHOLDS
+
+    def test_a_well_formed_file_reads_with_its_comments(self, tmp_path):
+        path = thresholds_file(tmp_path, VALID_THRESHOLDS)
+
+        assert dataclasses.asdict(mod.read_thresholds(path)) == yaml.safe_load(VALID_THRESHOLDS)
+
+    @pytest.mark.parametrize(
+        ('text', 'named'),
+        [
+            pytest.param(VALID_THRESHOLDS + 'surprise_alarm: 3\n', 'surprise_alarm', id='unknown-key'),
+            pytest.param(VALID_THRESHOLDS.replace('window_days: 30\n', ''), 'window_days', id='missing-key'),
+            pytest.param(VALID_THRESHOLDS + 'window_days: 7\n', 'window_days', id='duplicate-key'),
+            pytest.param(
+                VALID_THRESHOLDS.replace('min_ruled_proposals: 20', 'min_ruled_proposals: twenty'),
+                'min_ruled_proposals', id='non-numeric',
+            ),
+            pytest.param(
+                VALID_THRESHOLDS.replace('window_days: 30', 'window_days: 30.5'), 'window_days', id='fractional-count',
+            ),
+            pytest.param(
+                VALID_THRESHOLDS.replace('rejected_share_alarm: 0.60', 'rejected_share_alarm: 1.5'),
+                'rejected_share_alarm', id='share-above-one',
+            ),
+            pytest.param(
+                VALID_THRESHOLDS.replace('open_blocking_records_alarm: 1', 'open_blocking_records_alarm: -1'),
+                'open_blocking_records_alarm', id='negative-count',
+            ),
+            pytest.param(
+                VALID_THRESHOLDS.replace('window_days: 30', 'window_days: [30]'), 'window_days', id='flow-list',
+            ),
+            pytest.param(
+                VALID_THRESHOLDS.replace('window_days: 30\n', 'window_days:\n  days: 30\n'), 'line 2', id='nested',
+            ),
+            pytest.param(VALID_THRESHOLDS + '- 30\n', 'line 9', id='block-list'),
+        ],
+    )
+    def test_a_malformed_file_is_refused_naming_what(self, tmp_path, text, named):
+        path = thresholds_file(tmp_path, text)
+
+        with pytest.raises(mod.ThresholdsUnreadable) as refused:
+            mod.read_thresholds(path)
+
+        assert named in str(refused.value)
+        assert str(path) in str(refused.value)
+
+    def test_a_missing_file_is_refused(self, tmp_path):
+        with pytest.raises(mod.ThresholdsUnreadable):
+            mod.read_thresholds(tmp_path / 'absent.yaml')
+
+
+class TestRejectionsThresholds:
+    async def live(self, world: World) -> None:
+        config = fakes.enabled_config()
+        await seed_pass(world, config)
+        await stage1_cycle(world, 'cycle-01', config=config)
+
+    async def test_an_unreadable_thresholds_file_fails(self, world, capsys, tmp_path):
+        await self.live(world)
+        path = thresholds_file(tmp_path, VALID_THRESHOLDS + 'surprise_alarm: 3\n')
+
+        code, result = check(capsys, args('rejections', world.root, '--thresholds', str(path)))
+
+        assert code == 1
+        assert result['reasons'] == ['thresholds_unreadable']
+        assert 'surprise_alarm' in result['read']['thresholds_error']
+
+    async def test_a_missing_thresholds_file_fails(self, world, capsys, tmp_path):
+        await self.live(world)
+
+        code, result = check(capsys, args('rejections', world.root, '--thresholds', str(tmp_path / 'absent.yaml')))
+
+        assert code == 1
+        assert result['reasons'] == ['thresholds_unreadable']
