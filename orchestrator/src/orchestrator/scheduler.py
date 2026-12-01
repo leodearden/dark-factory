@@ -6988,7 +6988,7 @@ class Scheduler:
         expired_watchdog_pins: list[str] = []
         for tid in store.clear_expired(self._project_root, now):
             row = current.pop(tid, None)
-            if row is not None and row.source is OverrideSource.STARVATION_WATCHDOG:
+            if row is not None and row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG:
                 expired_watchdog_pins.append(tid)
         self._note_watchdog_pin_lapses(expired_watchdog_pins, status_map, now)
         return current

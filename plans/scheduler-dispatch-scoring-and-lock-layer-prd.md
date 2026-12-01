@@ -390,7 +390,8 @@ are restored from `scheduler_eligibility.db`'s `watchdog_pins` table; the tasks 
 announced when that table is created count as pins that lapsed then. A re-pin files no second
 per-task escalation and never joins the cap cohort, because its per-task escalation already
 speaks for it. A lapsed task with any override row standing is not pinned again until the row
-goes. The cap, TTL, thresholds, tail position and reservations are unchanged (Leo, 2026-11-13
+goes. A watchdog row an operator has unpinned is no longer a pin, so its TTL expiry is not a
+lapse and the watchdog does not pin that task again. The cap, TTL, thresholds, tail position and reservations are unchanged (Leo, 2026-11-13
 and 2026-12-01).
 
 **Cap L1 (AMENDED 2026-11-13, task 9636; D9).** One level-1 escalation under the sentinel
