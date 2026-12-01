@@ -334,6 +334,7 @@ def _wf_metrics() -> MagicMock:
     wm.judge_invocations = 0
     wm.judge_cost_usd = 0.0
     wm.judge_early_exits = 0
+    wm.bridge = None
     return wm
 
 

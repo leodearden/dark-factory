@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _eval_diff_repo import repo_with_commit
+from shared.vllm_bridge_route import BridgeSettings
 
 from orchestrator.config import ModelsConfig, PriceEntry
 from orchestrator.evals.cell_sandbox import CellSandbox
@@ -32,6 +33,7 @@ def _workflow() -> MagicMock:
     wf.metrics.total_cost_usd = 0.0
     wf.metrics.judge_cost_usd = 0.0
     wf.metrics.dispatched_routes = []
+    wf.metrics.bridge = None
     wf.config.models = ModelsConfig()
     wf.config.env_overrides = {}
     wf.config.max_execute_iterations = 20
@@ -380,3 +382,39 @@ class TestCollectMetricsRecordsDispatchedModels:
         m = await _collect(repo, base)
 
         assert m.dispatched_models == {}
+
+
+@pytest.mark.asyncio
+class TestBridgeConfoundIsRecorded:
+    """What shared.vllm_bridge did to a cell's claude calls reaches its EvalResult (task 9969)."""
+
+    async def test_a_bridged_cell_records_the_cap_and_the_forced_stream(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _workflow()
+        wf.metrics.bridge = BridgeSettings(stream_forced_off=True, output_cap=8192)
+
+        m = await _collect(repo, base, workflow=wf, endpoint_kind=EndpointKind.SELF_HOSTED_VLLM)
+
+        assert m.bridged is True
+        assert m.stream_forced_off is True
+        assert m.output_cap == 8192
+        record = m.to_dict()
+        assert record['bridged'] is True
+        assert record['stream_forced_off'] is True
+        assert record['output_cap'] == 8192
+
+    async def test_an_unbridged_cell_records_no_bridge(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base)
+
+        assert m.bridged is False
+        assert m.stream_forced_off is False
+        assert m.output_cap is None
+
+    async def test_a_legacy_cell_reads_back_as_not_recorded(self):
+        m = EvalMetrics.from_dict({})
+
+        assert m.bridged is None
+        assert m.stream_forced_off is None
+        assert m.output_cap is None
