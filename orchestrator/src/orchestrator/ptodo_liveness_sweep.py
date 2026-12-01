@@ -13,12 +13,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
 from typing import Protocol
 
+from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.elision import elide_at_word
 from shared.proc_group import spawn_group_leader, terminate_process_group
@@ -33,13 +36,19 @@ STRUCTURAL_KINDS: frozenset[str] = frozenset({'untracked', 'malformed-cite', 'ph
 
 FINGERPRINTS_KEY = 'ptodo_fingerprints'
 SPAWN_CONTEXT = 'ptodo_liveness_sweep'
+ESCALATION_SENTINEL = '__ptodo_liveness_sweep__'
+ESCALATION_ROLE = 'orchestrator-ptodo-liveness-sweep'
 AUDIT_TIMEOUT_SECS = 1800.0
+# The reify merge tier's cold-build guard: `timeout --kill-after=60 45m nice -n 5 cargo build --release -p reify-audit`.
+BUILD_TIMEOUT_SECS = 2700.0
 
 # reify-audit's exit code when --require-tasks-db cannot use the task DB.
 TASKS_DB_REFUSED_EXIT = 255
 
 _PTODO_PATTERN = 'PTodo'
 _TITLE_CAP = 100
+_SUMMARY_CAP = 200
+_STDERR_TAIL_LINES = 40
 _ASCII_WHITESPACE = frozenset(' \t\n\x0c\r')
 
 
@@ -168,11 +177,23 @@ class Completed:
 
 @dataclass(frozen=True)
 class TasksDbRefused:
+    command: str
     stderr: str
+
+    @property
+    def exit_code(self) -> int:
+        return TASKS_DB_REFUSED_EXIT
+
+    @property
+    def reason(self) -> str:
+        return f'exit {TASKS_DB_REFUSED_EXIT} (task DB unusable)'
 
 
 @dataclass(frozen=True)
 class AuditFailed:
+    """A run that proves nothing: ``exit_code`` is reify-audit's, None when it never exited on its own."""
+
+    command: str
     exit_code: int | None
     reason: str
     stderr: str
@@ -204,25 +225,63 @@ async def _run_bounded(argv: Sequence[str], *, cwd: Path, timeout_secs: float) -
     return _Exited(exit_code=proc.returncode, stderr=stderr.decode('utf-8', errors='replace'))
 
 
+def _is_executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+async def _provision(project_root: Path, build_timeout_secs: float) -> Path | AuditFailed:
+    """The reify-audit release binary, built first when absent and the checkout ships its crate.
+
+    A present binary is used as it is, however old: one too old to know --require-tasks-db exits 125, which
+    surfaces like any other vacuous run.
+    """
+    binary = project_root / 'target' / 'release' / 'reify-audit'
+    if _is_executable_file(binary):
+        return binary
+    manifest = project_root / 'crates' / 'reify-audit' / 'Cargo.toml'
+    if not manifest.is_file():
+        return AuditFailed(
+            command=shlex.join(_audit_argv(binary, project_root)), exit_code=None, reason='no binary',
+            stderr=f'{binary} is not an executable file, and {manifest} does not exist to build it from',
+        )
+    argv = ['nice', '-n', '5', 'cargo', 'build', '--release', '-p', 'reify-audit']
+    built = await _run_bounded(argv, cwd=project_root, timeout_secs=build_timeout_secs)
+    if built.exit_code is None:
+        reason = f'build timed out after {build_timeout_secs:g}s'
+    elif built.exit_code != 0:
+        reason = f'build failed (exit {built.exit_code})'
+    elif not _is_executable_file(binary):
+        reason = f'build produced no binary at {binary}'
+    else:
+        return binary
+    return AuditFailed(command=shlex.join(argv), exit_code=None, reason=reason, stderr=built.stderr)
+
+
 def _audit_argv(binary: Path, project_root: Path) -> list[str]:
     return ['nice', '-n', '5', str(binary), '--project-root', str(project_root), '--pattern', 'PTODO',
             '--require-tasks-db']
 
 
-def _classify(exited: _Exited) -> AuditOutcome:
+def _classify(exited: _Exited, command: str, timeout_secs: float) -> AuditOutcome:
     if exited.exit_code is None:
-        return AuditFailed(exit_code=None, reason='timed out', stderr=exited.stderr)
+        return AuditFailed(command=command, exit_code=None, reason=f'timed out after {timeout_secs:g}s', stderr='')
     if exited.exit_code == TASKS_DB_REFUSED_EXIT:
-        return TasksDbRefused(stderr=exited.stderr)
+        return TasksDbRefused(command=command, stderr=exited.stderr)
     entries = _first_json_array(exited.stderr)
     if entries is None:
-        return AuditFailed(exit_code=exited.exit_code, reason=f'exit {exited.exit_code}', stderr=exited.stderr)
+        return AuditFailed(
+            command=command, exit_code=exited.exit_code, reason=f'exit {exited.exit_code}', stderr=exited.stderr,
+        )
     return Completed(exit_code=exited.exit_code, total_findings=len(entries), findings=_db_dependent(entries))
 
 
-async def _audit(project_root: Path, timeout_secs: float) -> AuditOutcome:
-    binary = project_root / 'target' / 'release' / 'reify-audit'
-    return _classify(await _run_bounded(_audit_argv(binary, project_root), cwd=project_root, timeout_secs=timeout_secs))
+async def _audit(project_root: Path, *, audit_timeout_secs: float, build_timeout_secs: float) -> AuditOutcome:
+    binary = await _provision(project_root, build_timeout_secs)
+    if isinstance(binary, AuditFailed):
+        return binary
+    argv = _audit_argv(binary, project_root)
+    exited = await _run_bounded(argv, cwd=project_root, timeout_secs=audit_timeout_secs)
+    return _classify(exited, shlex.join(argv), audit_timeout_secs)
 
 
 async def _carried_fingerprints(task_client: HealingTaskStore) -> set[str] | None:
@@ -325,6 +384,73 @@ async def _heal(project_root: Path, completed: Completed, task_client: HealingTa
     return replace(report, new_findings=len(new), filed_task_id=filed)
 
 
+def _failure_summary(failure: TasksDbRefused | AuditFailed) -> str:
+    first_line = next((line.strip() for line in failure.stderr.splitlines() if line.strip()), '')
+    summary = f'PTODO liveness sweep ran vacuous: reify-audit {failure.reason}'
+    return elide_at_word(f'{summary}: {first_line}' if first_line else summary, _SUMMARY_CAP)
+
+
+def _failure_detail(failure: TasksDbRefused | AuditFailed, project_root: Path) -> str:
+    tail = '\n'.join(failure.stderr.splitlines()[-_STDERR_TAIL_LINES:]) or '(empty)'
+    return (
+        f'Command: {failure.command}\n'
+        f'Project root: {project_root}\n'
+        f'Outcome: {failure.reason}\n'
+        'No healing task was filed: this run is no evidence that the task-DB PTODO lanes are clean.\n\n'
+        f'stderr (last {_STDERR_TAIL_LINES} lines):\n{tail}'
+    )
+
+
+_SUGGESTED_ACTION = (
+    "See OPERATIONS.md 'The PTODO liveness sweep (reify)'. Exit 255: the quoted stderr names the task DB path "
+    'reify-audit could not use. Exit 125: read the quoted stderr (a known cause is reify task 10211, '
+    'fused-memory refusing get_tasks with_subtasks). A build failure: fix the reify-audit release build on main. '
+    'The next completed run resolves this record by itself.'
+)
+
+
+def _surface_failure(
+    queue: EscalationQueue | None,
+    failure: TasksDbRefused | AuditFailed,
+    project_root: Path,
+    filing_claimant_run_id: str | None,
+) -> None:
+    """Open, or amend while it persists, the ONE escalation saying the sweep ran vacuous."""
+    summary = _failure_summary(failure)
+    if queue is None:
+        logger.warning('ptodo-liveness-sweep: %s (no escalation queue is wired)', summary)
+        return
+    detail = _failure_detail(failure, project_root)
+    pending = queue.get_by_task(ESCALATION_SENTINEL, status='pending', agent_role=ESCALATION_ROLE)
+    if pending:
+        queue.amend(pending[0].id, summary=summary, detail=detail, agent_role=ESCALATION_ROLE)
+        return
+    queue.submit(Escalation(
+        id=queue.make_id(ESCALATION_SENTINEL),
+        task_id=ESCALATION_SENTINEL,
+        agent_role=ESCALATION_ROLE,
+        severity='blocking',
+        category='infra_issue',
+        summary=summary,
+        detail=detail,
+        suggested_action=_SUGGESTED_ACTION,
+        level=1,
+        filing_claimant_run_id=filing_claimant_run_id,
+    ))
+
+
+def _resolve_pending(queue: EscalationQueue | None) -> None:
+    if queue is None:
+        return
+    for escalation in queue.get_by_task(ESCALATION_SENTINEL, status='pending', agent_role=ESCALATION_ROLE):
+        queue.resolve(
+            escalation.id,
+            'auto-resolved: reify-audit completed a PTODO task-DB run',
+            resolved_by=ESCALATION_ROLE,
+            resolution_class='benign',
+        )
+
+
 def _disposition(report: PassReport) -> str:
     if report.filed_task_id is not None:
         return f'filed task {report.filed_task_id}'
@@ -346,15 +472,21 @@ async def run_ptodo_liveness_pass(
     escalation_queue: EscalationQueue | None,
     filing_claimant_run_id: str | None,
     audit_timeout_secs: float = AUDIT_TIMEOUT_SECS,
+    build_timeout_secs: float = BUILD_TIMEOUT_SECS,
 ) -> PassReport:
-    """One sweep: run the task-DB PTODO lanes on *project_root* and file one healing task for what is new."""
-    outcome = await _audit(project_root, audit_timeout_secs)
+    """One sweep: run the task-DB PTODO lanes on *project_root* and file one healing task for what is new.
+
+    A run that proves nothing files no task and holds the one infra escalation open instead.
+    """
+    outcome = await _audit(
+        project_root, audit_timeout_secs=audit_timeout_secs, build_timeout_secs=build_timeout_secs,
+    )
     match outcome:
         case Completed():
             report = await _heal(project_root, outcome, task_client)
-        case TasksDbRefused():
-            report = PassReport(exit_code=TASKS_DB_REFUSED_EXIT)
-        case AuditFailed(exit_code=exit_code):
-            report = PassReport(exit_code=exit_code)
+            _resolve_pending(escalation_queue)
+        case TasksDbRefused() | AuditFailed():
+            report = PassReport(exit_code=outcome.exit_code)
+            _surface_failure(escalation_queue, outcome, project_root, filing_claimant_run_id)
     _log_pass(report, outcome)
     return report
