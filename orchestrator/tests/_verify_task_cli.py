@@ -1,4 +1,4 @@
-"""Drive the real `orchestrator verify-task` / `cancel-verify` commands from a test.
+"""Drive the real `orchestrator verify-task` / `cancel-verify` / `verify-lanes` commands from a test.
 
 In-process through CliRunner with the host config patched in, or as a real child
 process for the cancel paths. Shared by test_cli_verify_task.py and
@@ -69,6 +69,12 @@ def invoke_cancel_verify(tmp_path: Path, request_id: str) -> Result:
     return CliRunner().invoke(
         main,
         ['cancel-verify', '--request-id', request_id, '--config', str(_dummy_config_file(tmp_path))],
+    )
+
+
+def invoke_verify_lanes(tmp_path: Path, subcommand: str) -> Result:
+    return CliRunner().invoke(
+        main, ['verify-lanes', subcommand, '--config', str(_dummy_config_file(tmp_path))],
     )
 
 

@@ -17,7 +17,7 @@ import logging
 import os
 import shutil
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,6 +44,17 @@ LANE_ROOT_MARKER = '.task-verify-lane-root'
 LANE_NAME_PREFIX = '_task-verify-'
 LANE_DRAIN_WAIT_SECS = 60.0
 LANE_DRAIN_POLL_SECS = 1.0
+
+
+@dataclass(frozen=True)
+class DrainClock:
+    """The time the drain wait reads and spends (C4 step 1)."""
+
+    monotonic: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+
+LANE_DRAIN_CLOCK = DrainClock()
 
 
 class LaneNote(enum.StrEnum):
@@ -149,7 +160,7 @@ def _read_marker(lane_root: Path, project_root: Path) -> tuple[bool, str]:
     expected = str(project_root.resolve())
     try:
         named = marker.read_text().strip()
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return False, f'cannot read {marker}: {exc}'
     if named != expected:
         return False, f'{marker} names {named!r}, not this checkout {expected!r}'
@@ -277,16 +288,17 @@ async def _wait_for_drain(lane: Path) -> None:
     """
     if not lane.is_dir():
         return
-    deadline = time.monotonic() + LANE_DRAIN_WAIT_SECS
+    clock = LANE_DRAIN_CLOCK
+    deadline = clock.monotonic() + LANE_DRAIN_WAIT_SECS
     while True:
         pgids = await asyncio.to_thread(_other_process_groups_in, lane)
         if not pgids:
             return
-        if time.monotonic() >= deadline:
+        if clock.monotonic() >= deadline:
             raise LaneStillReferencedError(
                 f'task-verify lane {lane} is still used by process groups {sorted(pgids)}'
             )
-        await asyncio.sleep(LANE_DRAIN_POLL_SECS)
+        await clock.sleep(LANE_DRAIN_POLL_SECS)
 
 
 def _other_process_groups_in(lane: Path) -> set[int]:
