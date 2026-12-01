@@ -449,7 +449,7 @@ class AmendmentScene:
             git_ops=self.git_ops,
             scheduler=scheduler,
             briefing=self.briefing,
-            mcp=FakeMcp(),  # type: ignore[arg-type]
+            mcp=FakeMcp(),
             event_store=self.event_store,
         )
         workflow.worktree = self.worktree
