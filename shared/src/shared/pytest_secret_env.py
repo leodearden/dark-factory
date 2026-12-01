@@ -12,8 +12,9 @@ the rest of its body.
 
 A root binds the fixture with
 ``from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env``
-in its tests/conftest.py. fused-memory/tests must not bind it: its live tests
-skip without a real ``OPENAI_API_KEY``.
+in its tests/conftest.py. Which test roots must bind it, and which are exempt
+and why, is enforced by
+``tests/repo_guards/test_secret_env_scrub_coverage.py::EXEMPT_ROOTS``.
 """
 
 from __future__ import annotations
