@@ -1242,10 +1242,13 @@ class _LiveHarness:
 
 
 class TestMainHandsItsLedgerToTheServiceFactory:
-    """The live leg passes its ledger as ``maintenance_service(recon_ledger=...)``.
+    """The live leg hands the opened store to ``maintenance_service(recon_ledger=...)``,
+    or ``None`` when there is nothing readable at the target, and nothing wires
+    a ledger after construction.
 
-    The service is built with it, so ``run_backfill`` reads it on
-    ``memory.recon_ledger`` and nothing wires it after construction.
+    ``run_backfill`` is handed its idempotence reader explicitly, so an
+    unreadable rehearsal still gets an answer without the service carrying a
+    ledger it does not have.
     """
 
     def test_a_live_target_hands_over_the_opened_store(
@@ -1264,16 +1267,16 @@ class TestMainHandsItsLedgerToTheServiceFactory:
     @pytest.mark.parametrize(
         'shape', [_mod.LedgerTargetState.MISSING, _mod.LedgerTargetState.NO_SCHEMA]
     )
-    def test_an_unreadable_target_hands_over_the_absent_ledger(
+    def test_an_unreadable_target_wires_no_ledger_on_the_service(
         self, shape, tmp_path, monkeypatch, capsys
     ) -> None:
         harness = _LiveHarness(tmp_path, target=shape)
         assert harness.run(monkeypatch, []) == 0
-        capsys.readouterr()
-        (ledger,) = harness.ledgers
-        assert isinstance(ledger, _mod._AbsentLedger)
+        assert harness.ledgers == [None]
         (service,) = harness.services
+        assert service.recon_ledger is None
         service.set_recon_ledger.assert_not_called()
+        assert harness.report(capsys)['ledger'] == 'would_write'
 
 
 class TestMainStoreMutationPreflight:
