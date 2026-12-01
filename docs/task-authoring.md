@@ -213,13 +213,6 @@ The residual — a deliberate spoof — is made *visible* rather than
 prevented: every `done` write, accepted or refused, leaves a write-journal
 row carrying the resolved caller and the provenance kind.
 
-The one other historical producer,
-`fused-memory/scripts/cgl_eta_finalize_gate.py::_gate_done_provenance`,
-which sends no `agent_id`, is deliberately **not** allowlisted. It is a
-finished one-shot for the already-`done` task 2273; a re-run being refused
-is the correct outcome for a retired caller, and shipping one in an
-allowlist is how an allowlist stops meaning anything.
-
 #### `stamped_at` (server-written, `found_on_main` only)
 
 `found_on_main` stamps additionally carry `stamped_at`: an ISO-8601 UTC

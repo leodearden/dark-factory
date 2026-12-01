@@ -2472,14 +2472,8 @@ class ReconciliationConfig(BaseModel):
             "back to — which is why 'orchestrator' is the "
             'sole default. DENY-ON-MISSING is the consumer contract: a caller '
             'matching no prefix is refused, and an EMPTY list denies every '
-            'caller (the live kill switch for the provenance kind). The '
-            'finished one-shot fused-memory/scripts/cgl_eta_finalize_gate.py '
-            '(which sends no agent_id; its clientInfo is '
-            "'cgl-sched-gate', advertised by "
-            'fused-memory/scripts/cgl_eta_scheduler_gate.py::McpClient) is '
-            'deliberately NOT in the default — it has '
-            'already run, and shipping a retired caller in an allowlist is how '
-            'an allowlist stops meaning anything. NOTE: the identity this bar '
+            'caller (the live kill switch for the provenance kind). '
+            'NOTE: the identity this bar '
             'reads is SELF-REPORTED, so it deters a cooperating caller rather '
             'than enforcing a boundary. Green-tier hot-reloadable via '
             'reload_config.'
