@@ -318,6 +318,7 @@ from orchestrator.task_status import (
     is_infra_held,
 )
 from orchestrator.task_verify_dispatch import TaskVerifyDispatcher, policy_from_config
+from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
 from orchestrator.unknown_tier_streak import PriorityGate, UnknownTierStreak
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
@@ -2223,10 +2224,12 @@ class Harness:
             on_unavailable=self._bench_verify_host,
         )
         self._verify_cache = CacheAccess.on_dispatcher(config.project_root, deployed=deployed_sha)
+        self._task_verify_lane_alarm = DegradedLaneAlarm()
         self._task_verify_dispatcher = TaskVerifyDispatcher(
             self._host_pool, self.git_ops, policy_of=policy_from_config,
             verify_cache=self._verify_cache,
             priority_wiring=self._verify_admission_priority_wiring(),
+            lane_alarm=self._task_verify_lane_alarm,
         )
         self._abandoned_member_sweep = AbandonedMemberSweep()
         # This unit's side of the restart drain (task 5371): steers the merge
@@ -13355,6 +13358,9 @@ class Harness:
         # without this, scheduler.escalation_queue stays None and the sweep
         # never flips anything (see Scheduler._phase_redispatch_stranded_blocked).
         self.scheduler.escalation_queue = self._escalation_queue
+
+        # Bound late like the sinks above (plans/task-verify-lanes-prd.md C9); unbound, it only counts.
+        self._task_verify_lane_alarm.bind_queue(self._escalation_queue)
 
         mcp_server = create_server(  # type: ignore[possibly-unbound]
             self._escalation_queue,
