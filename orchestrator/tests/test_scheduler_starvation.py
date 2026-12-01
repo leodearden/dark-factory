@@ -32,7 +32,7 @@ from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore
 from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
-from orchestrator.starvation_state import StarvationStateStore
+from orchestrator.starvation_state import StarvationStateStore, WatchdogState
 from orchestrator.starvation_watchdog import AUTO_PIN_CAP_SENTINEL, STARVATION_WATCHDOG_ROLE
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
@@ -955,6 +955,97 @@ async def test_an_announced_task_is_not_reannounced_after_a_restart(tmp_path: Pa
 
     assert '2' not in second.warned_ids()
     assert len(second.detected('2')) == 1
+
+
+# ---------------------------------------------------------------------------
+# A lapsed watchdog pin can be pinned again (task 12331)
+# ---------------------------------------------------------------------------
+
+
+async def _pinned_then_lapsed(rig: _Rig) -> None:
+    """'2' is pinned by the watchdog, stays pending behind the seed, and its pin's TTL runs out."""
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_pin_that_lapses_unstarted_lets_the_watchdog_pin_the_task_again(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['2']
+    ttl = rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs
+    assert rig.override_rows()['2'].ttl_until == rig.wall[0] + timedelta(seconds=ttl)
+    assert [e['disposition'] for e in rig.detected('2')] == ['auto_pinned', 'auto_pinned']
+
+
+@pytest.mark.asyncio
+async def test_a_repin_files_no_new_per_task_escalation(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['2']
+    assert rig.warned_ids() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_repinned_task_is_not_redelivered_while_its_pin_stands(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+    await rig.tick_with_low_winner()
+    assert len(rig.detected('2')) == 2
+
+    for _ in range(3):
+        rig.advance(60)
+        await rig.tick_with_low_winner()
+
+    assert len(rig.detected('2')) == 2
+    assert rig.watchdog_pins() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_lapse_with_an_operator_row_standing_is_not_repinned(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+    rig.status_faults.append(RuntimeError('fused-memory unreachable'))
+    await rig.tick_with_low_winner()
+    assert '2' not in rig.override_rows()
+    rig.overrides.set_override(rig.root, '2', boost_tier='high')
+    before = rig.override_rows()['2']
+
+    for _ in range(3):
+        await rig.tick_with_low_winner()
+
+    assert len(rig.detected('2')) == 1
+    assert rig.override_rows()['2'] == before
+    assert rig.watchdog_pins() == []
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_started_during_its_pin_is_unaffected(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.scheduler.release('0')
+    assert await rig.tick_id() == '2'
+    assert '2' not in rig.override_rows()
+
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+    await rig.tick()
+
+    assert len(rig.detected('2')) == 1
+    assert rig.warned_ids() == ['2']
+    state = WatchdogState.load_from(tmp_path / 'scheduler_eligibility.db', rig.root)
+    assert state.pin('2') is None
 
 
 # ---------------------------------------------------------------------------
