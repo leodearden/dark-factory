@@ -343,39 +343,36 @@ write_journal:
 # ceiling logs a WARNING naming the measured size and files an escalation. The
 # alarm DELETES NOTHING: rows are bounded by the write_journal prune above, and
 # the reclaim is fused-memory/scripts/roll_up_journal_reads.py's (runbook:
-# fused-memory/scripts/README_roll_up_journal_reads.md). Task 7027 re-measures
-# both ceilings one week after that reclaim.
+# fused-memory/scripts/README_roll_up_journal_reads.md).
 #
-# MEASURED BASIS (2026-10-16, post-task-5405 projection; live journal read-only,
-# keep-set rebuilt on a scratch copy; figures in the README's 'Measured'):
-#   per-row   since 5405 only writes, search and failed reads insert write_ops
-#             rows: 5.4k-38.8k/day over 2026-10-08..15, RISING; highest day
-#             38,759 (2026-10-15), trailing-7d mean 19,001
-#   size      post-reclaim 2,325,856,256 B (2.17 GiB); normal growth
-#             (write_ops + backend_ops) ~35 MB/day on the 7d mean, ~66 MB/day
-#             on the peak day
+# MEASURED BASIS (2026-12-01, task 7027; live journal opened read-only, 12 days
+# after task 7026's reclaim):
+#   per-row   write_ops inserts (writes, searches, failed reads) 3.9k-10.1k/day
+#             over 2026-11-19..30, flat to falling; trailing-7d mean 6,392
+#             (11-24..30); highest day since 2026-10-18 is 12,033 (11-02). The
+#             2026-10-11..17 burst (search plus task-interceptor
+#             update_task/set_task_status churn) peaked at 55,791 on 10-16 and
+#             ended 10-18
+#   size      task 7026's reclaim (2026-11-19 ~14:05Z) left 2,318,295,040 B;
+#             2,593,753,856 B on disk (.db + -wal + -shm) at 2026-12-01 19:53Z,
+#             i.e. ~22 MB/day of file growth
 #   regress   per-read journalling would add ~1.01M rows/day, ~477 MB/day
+#             (2026-10-16 figure)
+# Both are below task 5405's 2026-10-16 projection (19,001/day mean, 38,759
+# peak and rising; ~35 MB/day), so neither ceiling moved.
 #
-# max_file_bytes = 6 GiB is ~4.1 GB above the post-reclaim size: normal growth
-# crosses it in ~2-4 months, a per-read-journalling regression in ~8 days.
-# `auto_vacuum` is NONE, so the file never shrinks without an offline VACUUM.
-# This ceiling is BREACHED from the 5405 deploy until the operator reclaim runs
-# (task 7026). That one folded escalation is expected, and the README's reclaim
-# clears it.
+# max_file_bytes = 6 GiB is ~3.85 GB above the 2026-12-01 size: normal growth
+# crosses it in ~5-6 months (~2027-05), a per-read-journalling regression in
+# ~8 days. `auto_vacuum` is NONE, so the file never shrinks without an offline
+# VACUUM.
 #
-# max_rows_inserted_per_day = 75,000 is ~1.9x the highest post-change day and
-# ~3.9x the 7-day mean. A regression to per-read journalling crosses it within
-# ~2 h of trailing window. It clears by itself when the rate falls.
+# max_rows_inserted_per_day = 75,000 is ~7.5x the highest post-reclaim day
+# (10,055) and ~12x the 7-day mean, and still clears the 55,791 October burst.
+# A regression to per-read journalling crosses it within ~2 h of trailing
+# window. It clears by itself when the rate falls.
 #
-# SECOND EXPECTED TRANSIENT: the insert-rate ceiling ALSO fires once, for up to
-# ~24 h after fused-memory first runs the 5405 build. The sample is a ROWID
-# difference over the trailing 24 h (WriteJournal._rows_inserted_since), so the
-# ~0.8-1.1M per-read rows the OLD build inserted inside that window count even
-# after the migration deletes them; migration does not shorten it. Do NOT
-# re-anchor the 75,000 ceiling on this transient: it ends on its own once the
-# trailing window holds only 5405-build inserts, and the alarm's suggested
-# GROUP BY over write_ops shows nothing anomalous by then. A crossing that
-# persists past ~24 h after the 5405 restart is a real regression.
+# Both task-5405-deploy transients (the size breach until the reclaim, the
+# ~24 h insert-rate breach after the new build) are over: a crossing now is real.
 # ─────────────────────────────────────────────────────────────────────────────
 write_journal_growth_alarm:
   max_file_bytes: ${WRITE_JOURNAL_GROWTH_ALARM_MAX_FILE_BYTES:6442450944}
