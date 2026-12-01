@@ -143,6 +143,9 @@ if _SHARED_SRC.is_dir() and _ORCH_SRC.is_dir():
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
+from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    scrub_secret_env as scrub_secret_env,
+)
 
 # NOTE (task 3644, review finding #6): the `scripts/` path injection the
 # census<->escalation E2E contract test needs is NOT done here.  It lives in
