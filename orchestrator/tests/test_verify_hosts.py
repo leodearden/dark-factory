@@ -20,7 +20,11 @@ from orchestrator import verify_hosts
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import admission_policy
-from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, AdmissionPriority
+from orchestrator.verify_admission_gate import (
+    AdmissionPlan,
+    AdmissionPolicy,
+    AdmissionPriorityWiring,
+)
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import RemoteRunner, RunnerUnavailable
 
@@ -244,11 +248,11 @@ class TestReadmission:
         pool = _pool(quarantine=quarantine)
         gate = pool.gate('laptop')
         tiers = {'low': TaskPriority(tier='low'), 'high': TaskPriority(tier='high')}
-        wiring = AdmissionPriority(lookup=tiers.__getitem__, note_pick=lambda _priority: None)
+        wiring = AdmissionPriorityWiring(lookup=tiers.__getitem__, note_pick=lambda _priority: None)
         granted: list[str | None] = []
 
         async def wait_turn(task_id: str) -> None:
-            plan = AdmissionPlan.begin(role='task', task_id=task_id, priority=wiring)
+            plan = AdmissionPlan.begin(role='task', task_id=task_id, priority_wiring=wiring)
             async with gate.admit(
                 plan.request(module=None, scope_kind=None), lambda: pool.policy('laptop', config),
             ):

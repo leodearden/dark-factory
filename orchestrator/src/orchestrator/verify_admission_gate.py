@@ -89,7 +89,7 @@ class AdmissionPolicy:
 
 
 @dataclass(frozen=True)
-class AdmissionPriority:
+class AdmissionPriorityWiring:
     """How a task plan's legs learn their priority, and where a grant's reading is reported."""
 
     lookup: TaskPriorityLookup
@@ -116,7 +116,7 @@ class AdmissionRequest:
     scope_kind: str | None
     plan_latch: PlanLatch | None = field(default=None, compare=False, repr=False)
     plan_arrived_at: datetime | None = None
-    priority: AdmissionPriority | None = field(default=None, compare=False, repr=False)
+    priority_wiring: AdmissionPriorityWiring | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         role_class(self.role)
@@ -132,7 +132,7 @@ class AdmissionPlan:
     arrival: float
     arrived_at: datetime
     latch: PlanLatch = field(default_factory=PlanLatch, compare=False, repr=False)
-    priority: AdmissionPriority | None = field(default=None, compare=False, repr=False)
+    priority_wiring: AdmissionPriorityWiring | None = field(default=None, compare=False, repr=False)
     arrival_priority: TaskPriority | None = field(default=None, compare=False)
     """The task's priority as read when the plan began; ``None`` with no wiring or no task."""
 
@@ -144,7 +144,7 @@ class AdmissionPlan:
 
     @classmethod
     def begin(
-        cls, *, role: str, task_id: str | None, priority: AdmissionPriority | None = None,
+        cls, *, role: str, task_id: str | None, priority_wiring: AdmissionPriorityWiring | None = None,
     ) -> AdmissionPlan:
         return cls(
             plan_id=uuid.uuid4().hex,
@@ -152,8 +152,8 @@ class AdmissionPlan:
             task_id=task_id,
             arrival=time.monotonic(),
             arrived_at=datetime.now(UTC),
-            priority=priority,
-            arrival_priority=_read_plan_priority(priority, task_id),
+            priority_wiring=priority_wiring,
+            arrival_priority=_read_plan_priority(priority_wiring, task_id),
         )
 
     def request(self, *, module: str | None, scope_kind: str | None) -> AdmissionRequest:
@@ -166,16 +166,16 @@ class AdmissionPlan:
             scope_kind=scope_kind,
             plan_latch=self.latch,
             plan_arrived_at=self.arrived_at,
-            priority=self.priority,
+            priority_wiring=self.priority_wiring,
         )
 
 
 def _read_plan_priority(
-    priority: AdmissionPriority | None, task_id: str | None,
+    wiring: AdmissionPriorityWiring | None, task_id: str | None,
 ) -> TaskPriority | None:
-    if priority is None or task_id is None:
+    if wiring is None or task_id is None:
         return None
-    return read_task_priority(priority.lookup, task_id)
+    return read_task_priority(wiring.lookup, task_id)
 
 
 @dataclass(frozen=True)
@@ -207,9 +207,10 @@ class AdmissionGrant:
 
 def report_pick(grant: AdmissionGrant) -> None:
     """Tell the grant's plan wiring what its pick read. The gate's grant consumers call this; the gate never does."""
-    if grant.reading is None or grant.request.priority is None:
+    wiring = grant.request.priority_wiring
+    if grant.reading is None or wiring is None:
         return
-    grant.request.priority.note_pick(grant.reading.priority)
+    wiring.note_pick(grant.reading.priority)
 
 
 @dataclass(frozen=True)
@@ -401,7 +402,7 @@ def _priority_rank(
 def _task_leg_rank(
     request: AdmissionRequest, policy: AdmissionPolicy, *, now: datetime, waited_secs: float,
 ) -> tuple[int, tuple[int, int, float], PriorityReading]:
-    wiring = request.priority
+    wiring = request.priority_wiring
     lookup = wiring.lookup if wiring is not None and request.task_id is not None else None
     priority = read_task_priority(lookup, request.task_id)
     key = order_key(

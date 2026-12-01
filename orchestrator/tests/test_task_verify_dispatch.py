@@ -66,7 +66,11 @@ from orchestrator.task_verify_spec import (
     task_spec_from_json,
 )
 from orchestrator.verify import VerifyInfraError, VerifyResult, run_scoped_verification
-from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriority, AdmissionRequest
+from orchestrator.verify_admission_gate import (
+    AdmissionPlan,
+    AdmissionPriorityWiring,
+    AdmissionRequest,
+)
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.replay import CacheAccess
@@ -438,7 +442,7 @@ class _Harness:
     built: list[RemoteRunner]
     tiers: dict[str, TaskPriority]
     picks: list[TaskPriority]
-    wiring: AdmissionPriority
+    wiring: AdmissionPriorityWiring
     dispatcher: Any = None
 
     def kwargs(self, **overrides: Any) -> dict[str, Any]:
@@ -466,7 +470,7 @@ class _Harness:
         """*plan*, asserted to be one this dispatcher began for *task_id*, wired for priority."""
         assert isinstance(plan, AdmissionPlan)
         assert (plan.role, plan.task_id) == ('task', task_id)
-        assert plan.priority is self.wiring
+        assert plan.priority_wiring is self.wiring
         return plan
 
     def laptop_turns(self) -> tuple[int, int]:
@@ -521,7 +525,7 @@ def _harness(
     )
     tiers = {'7': TaskPriority(tier='high', pinned=False, base_tier='high')}
     picks: list[TaskPriority] = []
-    wiring = AdmissionPriority(
+    wiring = AdmissionPriorityWiring(
         lookup=lambda task_id: tiers.get(task_id, UNKNOWN_PRIORITY), note_pick=picks.append,
     )
     harness = _Harness(
@@ -541,7 +545,7 @@ def _harness(
     harness.dispatcher = task_verify_dispatch.TaskVerifyDispatcher(
         pool, GitOps(GitConfig(main_branch='main'), repo),
         policy_of=lambda _config: harness.policy, run_local=harness.local,
-        verify_cache=verify_cache, priority=wiring,
+        verify_cache=verify_cache, priority_wiring=wiring,
     )
     return harness
 
@@ -1637,7 +1641,7 @@ class TestParity:
 
         assert result is h.local.result
         [race_turn] = turns
-        assert race_turn.priority is h.wiring
+        assert race_turn.priority_wiring is h.wiring
         plan = h.only_local_call_with_a_plan()
         assert plan.plan_id != race_turn.plan_id
 

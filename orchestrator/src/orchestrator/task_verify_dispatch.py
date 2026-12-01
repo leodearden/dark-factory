@@ -42,7 +42,7 @@ from orchestrator.task_verify_spec import (
     collapsed_module_overrides,
 )
 from orchestrator.verify import VerifyResult, run_scoped_verification
-from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriority, report_pick
+from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriorityWiring, report_pick
 from orchestrator.verify_cache.remote_view import RemoteCache
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
@@ -87,8 +87,9 @@ class TaskVerifyPort(Protocol):
 
 
 class LocalVerifyPort(TaskVerifyPort, Protocol):
-    """``run_scoped_verification``'s shape with the plan a verify moved between hosts keeps,
-    and the verify-result cache a local verdict joins."""
+    """``run_scoped_verification``'s shape with the admission plan the dispatcher began,
+    which carries the priority wiring and whose arrival a verify moved between hosts
+    keeps, and the verify-result cache a local verdict joins."""
 
     async def __call__(
         self,
@@ -506,14 +507,14 @@ class TaskVerifyDispatcher(DispatchRecords):
         policy_of: Callable[[OrchestratorConfig], TaskVerifyPolicy],
         run_local: LocalVerifyPort = run_scoped_verification,
         verify_cache: CacheAccess | None = None,
-        priority: AdmissionPriority | None = None,
+        priority_wiring: AdmissionPriorityWiring | None = None,
     ) -> None:
         self._pool = pool
         self._git_ops = git_ops
         self._policy_of = policy_of
         self._run_local = run_local
         self._verify_cache = verify_cache
-        self._priority = priority
+        self._priority_wiring = priority_wiring
         self._decisions: dict[tuple[str, int], DispatchDecision] = {}
         self._warned_overrides: set[CollapsedOverride] = set()
         self._remote_verdicts = 0
@@ -555,7 +556,7 @@ class TaskVerifyDispatcher(DispatchRecords):
 
     def _begin_plan(self, task_id: str) -> AdmissionPlan:
         """Every task-role plan is born here, so each carries the priority wiring."""
-        return AdmissionPlan.begin(role='task', task_id=task_id, priority=self._priority)
+        return AdmissionPlan.begin(role='task', task_id=task_id, priority_wiring=self._priority_wiring)
 
     async def _dispatch(
         self, call: _VerifyCall, policy: TaskVerifyPolicy, draft: _DecisionDraft,

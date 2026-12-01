@@ -36,7 +36,7 @@ from orchestrator.verify import (
     run_scoped_verification,
     run_verification,
 )
-from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriority, gate_for
+from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriorityWiring, gate_for
 from orchestrator.verify_admission_record import AdmissionLeg, legs_from_wire
 from orchestrator.verify_runner import result_from_json, result_to_json
 
@@ -358,8 +358,8 @@ class TestRunVerificationAdmission:
         assert len({leg.plan_id for leg in result.admission_legs}) == 1
 
 
-def _wiring(answer: TaskPriority, picks: list[TaskPriority]) -> AdmissionPriority:
-    return AdmissionPriority(lookup=lambda _task_id: answer, note_pick=picks.append)
+def _wiring(answer: TaskPriority, picks: list[TaskPriority]) -> AdmissionPriorityWiring:
+    return AdmissionPriorityWiring(lookup=lambda _task_id: answer, note_pick=picks.append)
 
 
 def _backdated(plan: AdmissionPlan, secs: float) -> AdmissionPlan:
@@ -394,7 +394,7 @@ class TestPriorityLegRecord:
         picks: list[TaskPriority] = []
         answer = TaskPriority(tier='low', pinned=False, base_tier='low')
         plan = _backdated(
-            AdmissionPlan.begin(role='task', task_id='7', priority=_wiring(answer, picks)), 300.0,
+            AdmissionPlan.begin(role='task', task_id='7', priority_wiring=_wiring(answer, picks)), 300.0,
         )
 
         before = datetime.now(UTC)
@@ -411,7 +411,7 @@ class TestPriorityLegRecord:
         picks: list[TaskPriority] = []
         anchor = datetime.now(UTC) - timedelta(hours=1)
         answer = TaskPriority(tier='pinned', pinned=True, base_tier='medium', pin_order=2, age_anchor=anchor)
-        plan = AdmissionPlan.begin(role='task', task_id='8', priority=_wiring(answer, picks))
+        plan = AdmissionPlan.begin(role='task', task_id='8', priority_wiring=_wiring(answer, picks))
 
         before = datetime.now(UTC)
         leg = await _one_leg(tmp_path, _config(tmp_path, verify_admission_order='priority'), plan)
@@ -426,7 +426,7 @@ class TestPriorityLegRecord:
     async def test_an_arrival_grant_records_no_reading_and_reports_no_pick(self, tmp_path):
         picks: list[TaskPriority] = []
         answer = TaskPriority(tier='low', pinned=False, base_tier='low')
-        plan = AdmissionPlan.begin(role='task', task_id='9', priority=_wiring(answer, picks))
+        plan = AdmissionPlan.begin(role='task', task_id='9', priority_wiring=_wiring(answer, picks))
 
         leg = await _one_leg(tmp_path, _config(tmp_path, verify_admission_order='arrival'), plan)
 
@@ -595,7 +595,7 @@ class TestPlanEvent:
     async def test_a_wired_task_plan_records_its_priority_at_arrival_and_at_grant(self, tmp_path):
         anchor = datetime.now(UTC) - timedelta(hours=1)
         answer = TaskPriority(tier='high', pinned=False, base_tier='high', age_anchor=anchor)
-        plan = AdmissionPlan.begin(role='task', task_id='21', priority=_wiring(answer, []))
+        plan = AdmissionPlan.begin(role='task', task_id='21', priority_wiring=_wiring(answer, []))
         store = EventStore(tmp_path / 'runs.db', run_id='t')
 
         result = await run_scoped_verification(

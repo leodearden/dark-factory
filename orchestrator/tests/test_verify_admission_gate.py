@@ -29,7 +29,7 @@ from orchestrator.verify_admission_gate import (
     AdmissionOrder,
     AdmissionPlan,
     AdmissionPolicy,
-    AdmissionPriority,
+    AdmissionPriorityWiring,
     AdmissionRequest,
     PlanLatch,
     PriorityReading,
@@ -184,9 +184,9 @@ class TestAdmissionPlan:
     def test_a_plan_begun_without_wiring_carries_no_priority(self):
         plan = AdmissionPlan.begin(role='task', task_id='7')
 
-        assert plan.priority is None
+        assert plan.priority_wiring is None
         assert plan.arrival_priority is None
-        assert plan.request(module='m', scope_kind=None).priority is None
+        assert plan.request(module='m', scope_kind=None).priority_wiring is None
 
 
 class _Lookup:
@@ -205,43 +205,43 @@ def _raising_lookup(task_id: str, /) -> TaskPriority:
     raise RuntimeError(f'the lookup is broken for {task_id}')
 
 
-class TestAdmissionPriority:
+class TestAdmissionPriorityWiring:
     def test_the_wiring_is_a_frozen_value(self):
-        wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
+        wiring = AdmissionPriorityWiring(lookup=_Lookup(), note_pick=[].append)
 
         pytest.raises(dataclasses.FrozenInstanceError, setattr, wiring, 'lookup', None)
 
     def test_a_plan_keeps_its_wiring_on_itself_and_every_request(self):
-        wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
-        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+        wiring = AdmissionPriorityWiring(lookup=_Lookup(), note_pick=[].append)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
 
         first = plan.request(module='a', scope_kind=None)
         second = plan.request(module='b', scope_kind='file_scoped')
 
-        assert plan.priority is wiring
-        assert first.priority is wiring
-        assert second.priority is wiring
+        assert plan.priority_wiring is wiring
+        assert first.priority_wiring is wiring
+        assert second.priority_wiring is wiring
 
     def test_the_wiring_is_not_part_of_a_request_value(self):
-        wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
-        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+        wiring = AdmissionPriorityWiring(lookup=_Lookup(), note_pick=[].append)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
         request = plan.request(module='m', scope_kind=None)
 
-        assert request == dataclasses.replace(request, priority=None)
+        assert request == dataclasses.replace(request, priority_wiring=None)
         assert 'priority' not in repr(request)
 
     def test_the_wiring_is_not_part_of_a_plan_value(self):
-        wiring = AdmissionPriority(lookup=_Lookup(), note_pick=[].append)
-        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+        wiring = AdmissionPriorityWiring(lookup=_Lookup(), note_pick=[].append)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
 
-        assert plan == dataclasses.replace(plan, priority=None, arrival_priority=None)
+        assert plan == dataclasses.replace(plan, priority_wiring=None, arrival_priority=None)
 
     def test_a_task_plan_reads_its_priority_once_at_begin(self):
         high = TaskPriority(tier='high', pinned=False, base_tier='high')
         lookup = _Lookup({'7': high})
-        wiring = AdmissionPriority(lookup=lookup, note_pick=[].append)
+        wiring = AdmissionPriorityWiring(lookup=lookup, note_pick=[].append)
 
-        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
         plan.request(module='a', scope_kind=None)
         plan.request(module='b', scope_kind=None)
 
@@ -249,17 +249,17 @@ class TestAdmissionPriority:
         assert lookup.asked == ['7']
 
     def test_a_raising_lookup_reads_as_unknown_at_begin(self):
-        wiring = AdmissionPriority(lookup=_raising_lookup, note_pick=[].append)
+        wiring = AdmissionPriorityWiring(lookup=_raising_lookup, note_pick=[].append)
 
-        plan = AdmissionPlan.begin(role='task', task_id='7', priority=wiring)
+        plan = AdmissionPlan.begin(role='task', task_id='7', priority_wiring=wiring)
 
         assert plan.arrival_priority == UNKNOWN_PRIORITY
 
     def test_a_background_plan_reads_no_priority(self):
         lookup = _Lookup()
-        wiring = AdmissionPriority(lookup=lookup, note_pick=[].append)
+        wiring = AdmissionPriorityWiring(lookup=lookup, note_pick=[].append)
 
-        plan = AdmissionPlan.begin(role='background', task_id=None, priority=wiring)
+        plan = AdmissionPlan.begin(role='background', task_id=None, priority_wiring=wiring)
 
         assert plan.arrival_priority is None
         assert lookup.asked == []
@@ -717,8 +717,8 @@ def _cancel(task: asyncio.Task) -> asyncio.Task:
     return task
 
 
-def _wired(lookup: Callable[[str], TaskPriority], picks: list[TaskPriority] | None = None) -> AdmissionPriority:
-    return AdmissionPriority(lookup=lookup, note_pick=(picks if picks is not None else []).append)
+def _wired(lookup: Callable[[str], TaskPriority], picks: list[TaskPriority] | None = None) -> AdmissionPriorityWiring:
+    return AdmissionPriorityWiring(lookup=lookup, note_pick=(picks if picks is not None else []).append)
 
 
 def _backdated(plan: AdmissionPlan, secs: float) -> AdmissionPlan:
@@ -731,14 +731,14 @@ def _backdated(plan: AdmissionPlan, secs: float) -> AdmissionPlan:
 
 
 def _plan(
-    task_id: str | None, wiring: AdmissionPriority | None, *,
+    task_id: str | None, wiring: AdmissionPriorityWiring | None, *,
     role: str = 'task', waited_secs: float = 0.0,
 ) -> AdmissionPlan:
-    return _backdated(AdmissionPlan.begin(role=role, task_id=task_id, priority=wiring), waited_secs)
+    return _backdated(AdmissionPlan.begin(role=role, task_id=task_id, priority_wiring=wiring), waited_secs)
 
 
 def _task_leg(
-    label: str, wiring: AdmissionPriority | None, *, waited_secs: float = 0.0,
+    label: str, wiring: AdmissionPriorityWiring | None, *, waited_secs: float = 0.0,
 ) -> AdmissionRequest:
     return _plan(label, wiring, waited_secs=waited_secs).request(module=label, scope_kind=None)
 

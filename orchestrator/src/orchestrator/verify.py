@@ -10105,8 +10105,9 @@ async def run_scoped_verification(
     A gated *role* verifies as ONE admission plan, stamped here so every leg
     and retry keeps the plan's place in the admission gate's order, and
     recorded on *event_store* as a ``verify_admission_plan`` event (task 5628;
-    see :func:`_recorded_admission_plan`). A caller that moves a verify between
-    hosts passes its *admission_plan* so the plan keeps its arrival.
+    see :func:`_recorded_admission_plan`). The task-verify dispatcher passes
+    the *admission_plan* it began, which carries the priority wiring; a verify
+    it moves between hosts keeps that plan's arrival.
 
     Scoping modes (in priority order):
 
