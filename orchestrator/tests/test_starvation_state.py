@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable
-from datetime import UTC, datetime
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore
-from orchestrator.starvation_state import CapBaseline, StarvationStateStore, WatchdogState
+from orchestrator.starvation_state import (
+    CapBaseline,
+    StarvationStateStore,
+    WatchdogPin,
+    WatchdogState,
+)
 from orchestrator.starvation_watchdog import StarvationGate
 
 ROOT = '/proj'
 T0 = datetime(2026, 11, 1, tzinfo=UTC)
+T1 = datetime(2026, 11, 2, tzinfo=UTC)
+T2 = datetime(2026, 11, 3, tzinfo=UTC)
 BASELINE = CapBaseline(
     size=4, modules=frozenset({'hot/d.py', 'hot/e.py'}), subjects=frozenset({'0'}),
 )
@@ -46,6 +53,9 @@ class _BrokenWritesStore(StarvationStateStore):
         raise sqlite3.OperationalError('disk I/O error')
 
     def record_baseline(self, project_root: str, baseline: CapBaseline) -> None:
+        raise sqlite3.OperationalError('disk I/O error')
+
+    def record_pins(self, project_root: str, pins: Mapping[str, WatchdogPin]) -> None:
         raise sqlite3.OperationalError('disk I/O error')
 
 
@@ -86,6 +96,7 @@ class TestRestart:
         first.wait('b', StarvationGate.LOCK_REFUSED)
         first.wait('c', StarvationGate.DUAL)
         first.record_baseline(BASELINE)
+        first.note_pinned('d', T0)
 
         restarted = _state(tmp_path)
 
@@ -96,7 +107,8 @@ class TestRestart:
             'b': StarvationGate.LOCK_REFUSED, 'c': StarvationGate.DUAL,
         }
         assert restarted.baseline() == BASELINE
-        assert restarted.task_ids() == frozenset({'a', 'b', 'c'})
+        assert restarted.pin('d') == WatchdogPin(pinned_at=T0, lapsed=False)
+        assert restarted.task_ids() == frozenset({'a', 'b', 'c', 'd'})
 
     def test_refusals_keep_counting_after_a_restart(self, tmp_path: Path) -> None:
         _state(tmp_path).note_scan(['a'])
@@ -256,6 +268,111 @@ class TestScope:
         _state(tmp_path).note_scan(['a'])
 
         assert WatchdogState.load_from(_db(tmp_path), ROOT).refusals('a') == 1
+
+
+class TestWatchdogPins:
+    def test_a_pin_is_recorded_with_its_time(self, tmp_path: Path) -> None:
+        state = _state(tmp_path)
+        state.note_pinned('a', T0)
+
+        assert state.pin('a') == WatchdogPin(pinned_at=T0, lapsed=False)
+        assert state.pin('never') is None
+
+    def test_a_lapse_keeps_the_pin_time_and_a_repin_closes_it(self, tmp_path: Path) -> None:
+        state = _state(tmp_path)
+        state.note_pinned('a', T0)
+
+        state.note_lapsed(['a'], T1)
+        assert state.pin('a') == WatchdogPin(pinned_at=T0, lapsed=True)
+
+        state.note_pinned('a', T2)
+        assert state.pin('a') == WatchdogPin(pinned_at=T2, lapsed=False)
+
+    def test_a_lapse_of_an_unrecorded_pin_is_dated_at_the_lapse(self, tmp_path: Path) -> None:
+        state = _state(tmp_path)
+        state.note_lapsed(['b'], T1)
+
+        assert state.pin('b') == WatchdogPin(pinned_at=T1, lapsed=True)
+
+    def test_a_restart_sees_every_pin_as_an_aware_utc_time(self, tmp_path: Path) -> None:
+        first = _state(tmp_path)
+        first.note_pinned('a', T0)
+        first.note_pinned('b', T0)
+        first.note_lapsed(['b', 'c'], T1)
+
+        restarted = _state(tmp_path)
+
+        assert restarted.pin('a') == WatchdogPin(pinned_at=T0, lapsed=False)
+        assert restarted.pin('b') == WatchdogPin(pinned_at=T0, lapsed=True)
+        assert restarted.pin('c') == WatchdogPin(pinned_at=T1, lapsed=True)
+        for tid in ('a', 'b', 'c'):
+            pin = restarted.pin(tid)
+            assert pin is not None
+            assert pin.pinned_at.utcoffset() == timedelta(0)
+
+    def test_forget_drops_the_pin_durably(self, tmp_path: Path) -> None:
+        state = _state(tmp_path)
+        state.note_pinned('a', T0)
+        state.note_pinned('b', T0)
+
+        assert state.task_ids() == frozenset({'a', 'b'})
+        state.forget(['a'])
+
+        for view in (state, _state(tmp_path)):
+            assert view.pin('a') is None
+            assert view.pin('b') == WatchdogPin(pinned_at=T0, lapsed=False)
+            assert view.task_ids() == frozenset({'b'})
+
+    def test_two_projects_in_one_file_keep_their_own_pins(self, tmp_path: Path) -> None:
+        _state(tmp_path).note_pinned('a', T0)
+        other = _state(tmp_path, '/other')
+        other.note_lapsed(['a'], T1)
+        other.forget(['a'])
+
+        assert _state(tmp_path, '/other').pin('a') is None
+        assert _state(tmp_path).pin('a') == WatchdogPin(pinned_at=T0, lapsed=False)
+
+    def test_store_write_errors_leave_the_pin_in_memory(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        state = WatchdogState(_BrokenWritesStore(_db(tmp_path)), ROOT)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.starvation_state'):
+            state.note_pinned('a', T0)
+            state.note_lapsed(['a', 'b'], T1)
+
+        assert state.pin('a') == WatchdogPin(pinned_at=T0, lapsed=True)
+        assert state.pin('b') == WatchdogPin(pinned_at=T1, lapsed=True)
+        assert sum(r.levelno == logging.WARNING for r in caplog.records) == 2
+
+    def test_memory_only_pins(self) -> None:
+        state = WatchdogState(None, ROOT)
+        state.note_pinned('a', T0)
+        state.note_lapsed(['a'], T1)
+
+        assert state.pin('a') == WatchdogPin(pinned_at=T0, lapsed=True)
+        state.forget(['a'])
+        assert state.pin('a') is None
+        assert state.task_ids() == frozenset()
+
+    def test_a_pin_row_with_an_unparseable_time_is_skipped(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        state = _state(tmp_path)
+        state.note_scan(['r'])
+        state.note_pinned('a', T0)
+        state.note_pinned('b', T0)
+        conn = sqlite3.connect(str(_db(tmp_path)))
+        with conn:
+            conn.execute("UPDATE watchdog_pins SET pinned_at='not a time' WHERE task_id='b'")
+        conn.close()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.starvation_state'):
+            restarted = _state(tmp_path)
+
+        assert restarted.pin('a') == WatchdogPin(pinned_at=T0, lapsed=False)
+        assert restarted.pin('b') is None
+        assert restarted.refusals('r') == 1
+        assert any('not a time' in r.getMessage() for r in caplog.records)
 
 
 class TestFailOpen:
