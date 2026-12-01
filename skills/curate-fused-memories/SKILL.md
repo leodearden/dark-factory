@@ -1,28 +1,30 @@
 ---
 name: curate-fused-memories
-description: "Run the memory-consolidation curation sitting: batch-rule the backlog of 'Human gate: consolidate duplicate cluster' tasks and execute the resulting consolidations against the fused-memory Mem0 corpus under the gate-3200 retain-and-tag shape. Use when the user says 'run the curation sitting', 'consolidate duplicate memories', 'batch-rule the consolidation gates', 'clean up the Mem0 corpus', 'curate memories', 'adjudicate the duplicate-cluster gates', or wants the memory-consolidation backlog (task 3524 / esc-3524-1) worked. This is NOT for: ordinary memory writes (use /memory), the reconciliation escalation queues (recon-escalation-watcher), unblocking stuck tasks (/unblock), or a new duplicate cluster — new clusters go through recon Stage 1's propose_consolidation and the adjudicated auto-consolidation executor, which files no curator gate (plans/consolidation-adjudicator-prd.md E3); the gates this sitting still sees are human-owned or legacy ones."
+description: "Run the memory-consolidation curation sitting: batch-rule the open consolidation gates ('Consolidation gate: topic …', the older 'Human gate: consolidate …') and any curator-gated memory task, and execute them against the fused-memory Mem0 corpus in the ratified retain-and-tag shape as a curator- writer. Use when the user says 'run the curation sitting', 'consolidate duplicate memories', 'batch-rule the consolidation gates', 'clean up the Mem0 corpus', 'curate memories', 'adjudicate the duplicate-cluster gates', or wants the memory-consolidation backlog worked. This is NOT for: ordinary memory writes (use /memory), the reconciliation escalation queues (recon-escalation-watcher), unblocking stuck tasks (/unblock), or a new duplicate cluster — new clusters go through recon Stage 1's propose_consolidation and the adjudicated auto-consolidation executor, which files no curator gate (plans/consolidation-adjudicator-prd.md E3); the gates this sitting still sees are human-owned or legacy ones."
 ---
 
 # Memory-Consolidation Curation Sitting
 
-You are running the **batch curation sitting**: adjudicating the backlog of
-"Human gate: consolidate duplicate cluster" tasks in one pass and executing the
-resulting consolidations against the fused-memory Mem0 corpus. This is the
+You are running the **batch curation sitting**: adjudicating the open
+consolidation gates — titled "Consolidation gate: topic …", or on older gates
+"Human gate: consolidate …" — in one pass and executing the resulting
+consolidations against the fused-memory Mem0 corpus. This is the
 sitting the 2026-08-02 policy decision called for (batch-ruling, explicitly
 rejecting one-gate-at-a-time adjudication).
 
 The moving parts, and where the truth lives:
 
-- **Tracking vehicle**: task **3524** and its escalation **esc-3524-1** (born-at-L2,
-  `milestone_gate`, **pending BY DESIGN** — it holds 3524 at `blocked` and closes
-  only when the sitting is actually done).
-- **Readiness gate**: task **3625** — a pure human gate whose dispatch means every
-  precondition has landed. Its description is the authoritative statement of the
-  sequencing trap and the citation-exposure measurement; read it in full.
+- **Scope**: the open consolidation gates — every task carrying the metadata key
+  `x_recon_consolidation_gate`
+  (`fused-memory/src/fused_memory/reconciliation/consolidation_gate.py::GATE_METADATA_KEY`;
+  the auto-refusal kind also carries `human_curator_gate`,
+  `shared/src/shared/task_metadata.py::HUMAN_CURATOR_GATE_KEY`) — plus any
+  curator-gated task the user names for this sitting. Phase 0a enumerates them.
+- **Readiness gate**: task **3625's description** is the authoritative statement
+  of the sequencing trap and the citation-exposure measurement; read it in full.
 - **The primitive**: task **3133** — the transactional `consolidate_memories` MCP op
   (validate → write short canonical → retain/delete → re-query closure → return
-  survivors). As of 2026-08-11 it had **not yet landed** (3133 and 3523 still
-  pending, so 3625 had not fired) — Phase 0 re-checks this; do not assume either way.
+  survivors).
 - **The ratified shape**: gate **3200** (resolved 2026-08-11) — see "The ratified
   corpus shape" below.
 
