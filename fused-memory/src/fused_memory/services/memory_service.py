@@ -4278,9 +4278,7 @@ class MemoryService:
             # WARNING below. Widening it is a one-predicate change if phase 5
             # ever wants the operator history.
             #
-            # COLLECTED HERE, COMMITTED ONCE below the loop. The payload is
-            # built only when there is a journal to take it, so the unwired
-            # path allocates nothing.
+            # COLLECTED HERE, COMMITTED ONCE below the loop.
             if finding.resolvable:
                 to_journal.append(finding.to_dict())
             # WARNING, not DEBUG — but NOT WARNING for every finding.
@@ -6900,7 +6898,6 @@ class MemoryService:
         ``write_op_id``. It journals the caller's raw ``project_id``.
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
-        intent_id: str | None = None
         intent_id = str(uuid_mod.uuid4())
         await self._write_journal.log_mem0_intent(
             intent_id=intent_id,
@@ -6939,24 +6936,22 @@ class MemoryService:
             # The add provably raised, so mem0 did NOT persist: the reconciler
             # treats a failed intent with a failed-only backend_op as safe to
             # re-issue.
-            if intent_id:
-                await self._write_journal.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.FAILED, reason=str(e)
-                )
+            await self._write_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.FAILED, reason=str(e)
+            )
             return Mem0LegResult(RAISED_MEM0_ADD, error=str(e))
-        if intent_id:
-            if outcome.empty_result_error:
-                await self._write_journal.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.FAILED, reason=outcome.empty_result_error
-                )
-            else:
-                await self._write_journal.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.COMPLETED
-                )
+        if outcome.empty_result_error:
+            await self._write_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.FAILED, reason=outcome.empty_result_error
+            )
+        else:
+            await self._write_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.COMPLETED
+            )
         return Mem0LegResult(outcome)
 
     async def _defer_mem0_write_for_retry(
-        self, error: Exception, *, intent_id: str | None, write_op_id: str
+        self, error: Exception, *, intent_id: str, write_op_id: str
     ) -> str | None:
         """Queue a transiently failed Mem0 leg for server-side retry; return why, or None.
 
@@ -6965,7 +6960,7 @@ class MemoryService:
         reports the leg failed.
         """
         failure = classify_transient_provider_failure(error)
-        if failure is None or intent_id is None:
+        if failure is None:
             return None
         reason = retry_reason(failure, error)
         deferred = await self._write_journal.schedule_mem0_retry(
