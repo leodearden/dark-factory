@@ -11,32 +11,42 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import logging
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from _merge_deep_scene import _make_git_ops, _make_spec_git_config
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_fakes import (
-    FakeRemoteRunner,
     FakeVerifier,
+    TreeKeyedRemote,
+    TreeVerdict,
     VerifyScript,
+    fails,
     hangs_until,
     lane_scene_config,
     make_lane,
+    passes,
     running_lane,
 )
-from _orch_helpers import wait_responsive
+from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
 
 from orchestrator.config import MergeDeepConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
+from orchestrator.git_ops import GitOps, _run
+from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.types import VerifyWorktreeHandle
+from orchestrator.verify import VerifyResult
 from orchestrator.warm_lane_pool import WarmLanePool
 
 _HEAD_HOST = 'head-host'
 _POLL_SECS = 0.005
+_GREEN = passes().result
+_RED = fails(category='test_failure', summary='H is red').result
+
+#: What S's verify is doing when the teardown reaches it.
+SState = Literal['running', 'verdict_returned']
 
 
 class TestVerifyWorktreeHandleTake:
@@ -127,11 +137,26 @@ async def _request(scene: _Scene, name: str) -> MergeRequest:
     )
 
 
-async def _until(predicate: Callable[[], bool], *, label: str) -> None:
+async def _until(
+    predicate: Callable[[], bool], *, label: str, timeout: float = MERGE_RESULT_TIMEOUT,
+) -> None:
     async def _poll() -> None:
         while not predicate():
             await asyncio.sleep(_POLL_SECS)
-    await wait_responsive(_poll(), label=label)
+    await wait_responsive(_poll(), timeout=timeout, label=label)
+
+
+def _heads_first_tree(files: frozenset[str]) -> bool:
+    """H's own merge tree, before any foreign move of main: the one verify the remote holds."""
+    return 'H.txt' in files and 'foreign.txt' not in files
+
+
+def _always_green(files: frozenset[str]) -> VerifyResult:
+    return _GREEN
+
+
+def _red_with_h(files: frozenset[str]) -> VerifyResult:
+    return _RED if 'H.txt' in files else _GREEN
 
 
 @dataclasses.dataclass
@@ -142,18 +167,29 @@ class _Round:
     reqs: dict[str, MergeRequest]
     release_head: asyncio.Event
 
+    async def outcome(self, name: str) -> MergeOutcome:
+        return await wait_responsive(self.reqs[name].result, label=f'{name} outcome')
+
 
 @contextlib.asynccontextmanager
 async def _s_verifying_in_the_spec_lane(
     scene: _Scene, *, s_script: VerifyScript, s_entered: asyncio.Event,
+    head_verdict: TreeVerdict = _always_green,
 ) -> AsyncIterator[_Round]:
-    """Run a lane until S's local verify has entered while holding ``_spec-0``."""
+    """Run a lane until S's first, local verify has entered while holding ``_spec-0``.
+
+    H's first verify waits on 'head-host' for ``release_head`` and then
+    answers *head_verdict*; every later verify on either host passes.
+    """
     reqs = {name: await _request(scene, name) for name in ('H', 'S')}
     head_entered, release_head = asyncio.Event(), asyncio.Event()
-    remote = FakeRemoteRunner(_HEAD_HOST, release=release_head, entered=head_entered)
+    remote = TreeKeyedRemote(
+        _HEAD_HOST, scene.git_ops.project_root, verdict=head_verdict,
+        hold=_heads_first_tree, release=release_head, entered=head_entered,
+    )
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
-        scene.git_ops, queue, verifier=FakeVerifier(scripts={'S': s_script}),
+        scene.git_ops, queue, verifier=FakeVerifier(sequence=[s_script]),
         speculation_depth=2, remote_runners=[remote],
     )
     async with running_lane(lane):
@@ -189,3 +225,106 @@ class TestCancelledVerifyReturnsItsLane:
         assert scene.spec_lane.is_dir(), (
             f'{scene.spec_lane} must go back to the pool, not be removed'
         )
+
+
+def _s_first_verify(s_state: SState, entered: asyncio.Event) -> VerifyScript:
+    """S's first verify: still running at the teardown, or already passed and
+    waiting behind H with its lane handed on."""
+    if s_state == 'running':
+        return hangs_until(asyncio.Event(), entered=entered)
+    return VerifyScript(result=_GREEN, entered=entered)
+
+
+def _verdict_in_hand(lane: MergeLane, task_id: str) -> bool:
+    """*task_id*'s verify returned while it waits behind the head (task 8526)."""
+    return any(
+        row['task_id'] == task_id and row['activity'] == 'verified_pending_landing'
+        for row in lane.snapshot()['occupancy']['leases']
+    )
+
+
+async def _settle_s(round_: _Round, s_state: SState) -> None:
+    if s_state == 'verdict_returned':
+        await _until(
+            lambda: _verdict_in_hand(round_.lane, 'S'),
+            label="S's verdict to come back while it waits behind H",
+        )
+
+
+async def _land_foreign_commit(repo: Path) -> None:
+    """Move main by a plain non-docs commit, staging only foreign.txt, retrying
+    while the live lane holds the repo's index lock."""
+    (repo / 'foreign.txt').write_text('landed elsewhere\n')
+    for argv in (('add', 'foreign.txt'), ('commit', '-m', 'Foreign landing')):
+        while True:
+            rc, _, err = await _run(['git', *argv], cwd=repo)
+            if rc == 0:
+                break
+            assert 'index.lock' in err, err
+            await asyncio.sleep(_POLL_SECS)
+
+
+async def _assert_the_lane_comes_back(scene: _Scene, caplog: pytest.LogCaptureFixture) -> None:
+    """Every ``_spec-`` lane is FREE, and the next acquire resets ``_spec-0`` warm."""
+    await _until(
+        lambda: scene.assigned_lanes() == [],
+        label='every _spec- lane back in the pool once S has landed',
+        timeout=MERGE_GATE_BARRIER_TIMEOUT,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger='orchestrator.git_ops'):
+        lane, warm = await scene.git_ops.acquire_spec_lane(await scene.git_ops.get_main_sha())
+    try:
+        assert (lane, warm) == (scene.spec_lane, True)
+        assert 'acquire_spec_lane: reset' in caplog.text
+        assert 'pool exhausted' not in caplog.text
+    finally:
+        await scene.git_ops.release_spec_lane(lane, warm=warm)
+
+
+_S_STATES = pytest.mark.parametrize('s_state', ['running', 'verdict_returned'])
+
+
+@pytest.mark.asyncio
+class TestCascadeReturnsTheSuccessorsLane:
+    """H's FAIL cascades onto S, and S's ``_spec-0`` goes back to the pool."""
+
+    @_S_STATES
+    async def test_head_failure_cascade_releases_the_successors_spec_lane(
+        self, git_repo: Path, caplog: pytest.LogCaptureFixture, s_state: SState,
+    ) -> None:
+        scene = _scene(git_repo)
+        s_entered = asyncio.Event()
+        async with _s_verifying_in_the_spec_lane(
+            scene, s_script=_s_first_verify(s_state, s_entered), s_entered=s_entered,
+            head_verdict=_red_with_h,
+        ) as round_:
+            await _settle_s(round_, s_state)
+            round_.release_head.set()
+
+            assert (await round_.outcome('H')).status != 'done'
+            assert (await round_.outcome('S')).status == 'done'
+            await _assert_the_lane_comes_back(scene, caplog)
+
+
+@pytest.mark.asyncio
+class TestGateReanchorReturnsTheSuccessorsLane:
+    """Main moves under H, H's gate re-verify tears S down, and S's
+    ``_spec-0`` goes back to the pool."""
+
+    @_S_STATES
+    async def test_gate_reanchor_releases_the_successors_spec_lane(
+        self, git_repo: Path, caplog: pytest.LogCaptureFixture, s_state: SState,
+    ) -> None:
+        scene = _scene(git_repo)
+        s_entered = asyncio.Event()
+        async with _s_verifying_in_the_spec_lane(
+            scene, s_script=_s_first_verify(s_state, s_entered), s_entered=s_entered,
+        ) as round_:
+            await _settle_s(round_, s_state)
+            await _land_foreign_commit(git_repo)
+            round_.release_head.set()
+
+            assert (await round_.outcome('H')).status == 'done'
+            assert (await round_.outcome('S')).status == 'done'
+            await _assert_the_lane_comes_back(scene, caplog)
