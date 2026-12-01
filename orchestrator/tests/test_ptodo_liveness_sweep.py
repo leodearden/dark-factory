@@ -78,6 +78,7 @@ class TestParseAuditFindings:
             breadcrumb='reify-audit: jcodemunch seam unavailable; P1 skipped\n',
         )
         parsed = parse_audit_findings(stderr)
+        assert parsed is not None
         assert parsed == (
             PtodoFinding(
                 path='src/a.rs',
