@@ -31,21 +31,35 @@ import yaml
 from escalation.queue import EscalationQueue
 from fused_memory.config.schema import ConsolidationAutoConfig, ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.reconciliation import recon_pool_map
+from fused_memory.reconciliation.consolidation_adjudicator import Decision
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     EVAL_SET_PATH,
     MAX_UNANSWERED,
     STALL_BACKOFF,
     TRANSPORT_ATTEMPTS,
+    CalibrationFinding,
     CalibrationRecord,
+    CalibrationState,
     case_exclusion,
     load_eval_set,
     mark_stale_if_drifted,
 )
 from fused_memory.reconciliation.consolidation_auto_executor import (
     REFUSED_CATEGORY,
+    ExecutorFinding,
+    auto_consolidation_initial_stats,
     run_auto_consolidation,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+from fused_memory.reconciliation.consolidation_auto_switches import AutoMode
+from fused_memory.reconciliation.consolidation_proposal import (
+    RECORD_KIND_ADJUDICATOR_CALIBRATION,
+    RECORD_KIND_CONSOLIDATION_PROPOSAL,
+    ProposalOutcome,
+    ProposalState,
+    outcome_from_record,
+)
+from fused_memory.reconciliation.recon_ledger import SERVICE_SCOPE_PROJECT_ID, ReconLedgerStore
 from fused_memory.reconciliation.stages.memory_consolidator import write_stage1_cycle_summary
 from fused_memory.reconciliation.stages.task_knowledge_sync import write_stage2_cycle_summary
 from fused_memory_test_helpers import load_fused_memory_test_helper
@@ -699,3 +713,293 @@ class TestRejectionsThresholds:
 
         assert code == 1
         assert result['reasons'] == ['thresholds_unreadable']
+
+
+# --------------------------------------------------------------------------- #
+# rejections
+# --------------------------------------------------------------------------- #
+
+#: Topic slugs sharing no word, so no canonical one cycle mints near-collides with the next's.
+TOPICS = (
+    'retry-budget-rule', 'merge-lane-lock', 'scheduler-eviction-order',
+    'worktree-cleanup-timing', 'quota-window-reset', 'escalation-ladder-depth',
+)
+LOOSE_THRESHOLDS = {
+    'window_days': 30,
+    'min_ruled_proposals': 3,
+    'rejected_share_alarm': 0.9,
+    'reason_code_original_rejections_alarm': 5,
+    'members_key_fresh_rejections_alarm': 3,
+    'open_blocking_records_alarm': 1,
+}
+
+
+def alarm_file(tmp_path: Path, **overrides: float) -> Path:
+    """A thresholds file: :data:`LOOSE_THRESHOLDS` with *overrides*."""
+    values = {**LOOSE_THRESHOLDS, **overrides}
+    return thresholds_file(tmp_path, ''.join(f'{key}: {value}\n' for key, value in values.items()))
+
+
+def dropping(drop_ids: set[str]) -> Any:
+    """Drop a request showing any of *drop_ids*; keep every shown member of any other."""
+
+    def answer(request: Any) -> Any:
+        if set(wiring.shown_member_ids(request)) & drop_ids:
+            return doubles.verdict_reply(Decision.drop)
+        return wiring.keep_shown_reply(request)
+
+    return answer
+
+
+async def live_world(world: World) -> ConsolidationAutoConfig:
+    config = fakes.enabled_config()
+    await seed_pass(world, config)
+    return config
+
+
+async def ruled_cycle(
+    world: World,
+    config: ConsolidationAutoConfig,
+    run_id: str,
+    *,
+    executed: Sequence[str] = (),
+    dropped: Sequence[str] = (),
+    mixed: Sequence[tuple[str, Sequence[str]]] = (),
+    now: datetime = NOW,
+) -> StageReport:
+    """One live cycle ruling a proposal per topic: *executed* kept, *dropped* dropped, *mixed* refused.
+
+    A *mixed* entry is ``(topic, member_ids)``, so a test can re-propose the same members.
+    """
+    drop_ids: set[str] = set()
+    for topic in executed:
+        await fakes.propose(world.ledger, topic=topic, member_ids=world.svc.seed_many(3), run_id=run_id,
+                            now=now - timedelta(hours=1))
+    for topic in dropped:
+        members = world.svc.seed_many(3)
+        drop_ids.update(members)
+        await fakes.propose(world.ledger, topic=topic, member_ids=members, run_id=run_id, now=now - timedelta(hours=1))
+    for topic, members in mixed:
+        await fakes.propose(world.ledger, topic=topic, member_ids=list(members), run_id=run_id,
+                            now=now - timedelta(hours=1))
+    report = await stage1_cycle(world, run_id, config=config, answer=dropping(drop_ids), now=now)
+    assert report.stats['auto_consolidation_mode'] == 'live'
+    return report
+
+
+def mixed_members(world: World) -> list[str]:
+    return [*world.svc.seed_many(2), world.svc.seed(category='observations_and_summaries')]
+
+
+async def outcome_of(world: World, topic: str, run_id: str) -> ProposalOutcome:
+    row = await world.ledger.get_by_identity(PROJECT_ID, RECORD_KIND_CONSOLIDATION_PROPOSAL, '', topic, run_id)
+    assert row is not None
+    outcome = outcome_from_record(row)
+    assert outcome is not None
+    return outcome
+
+
+def rejections_args(world: World, thresholds: Path) -> list[str]:
+    return args('rejections', world.root, '--thresholds', str(thresholds))
+
+
+class TestRejections:
+    async def test_an_unstaged_project_holds(self, world, capsys, tmp_path):
+        await stage1_cycle(world, 'cycle-01', config=unstaged_config())
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)))
+
+        assert code == 0
+        assert result['reasons'] == ['not_live']
+        assert result['read']['mode'] == 'unstaged'
+
+    async def test_a_dry_run_holds(self, world, capsys, tmp_path):
+        config = fakes.enabled_config(enabled=False)
+        await seed_pass(world, config)
+        await stage1_cycle(world, 'cycle-01', config=config)
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)))
+
+        assert code == 0
+        assert result['reasons'] == ['not_live']
+        assert result['read']['mode'] == 'dry_run'
+
+    async def test_no_stage1_summary_is_never_healthy(self, world, capsys, tmp_path):
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)))
+
+        assert code == 1
+        assert result['reasons'] == ['no_producer']
+
+    async def test_no_proposal_yet_is_too_few_and_says_so(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        await ruled_cycle(world, config, 'cycle-01')
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)))
+
+        assert code == 0
+        assert result['reasons'] == ['too_few_ruled']
+        assert result['read']['digest']['ruled'] == 0
+        assert result['producers']['proposals'] == 'no_producer'
+
+    async def test_fewer_rulings_than_the_minimum_hold(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        await ruled_cycle(world, config, 'cycle-01', executed=TOPICS[:1])
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)))
+
+        assert code == 0
+        assert result['reasons'] == ['too_few_ruled']
+        assert result['read']['digest']['ruled'] == 1
+        assert result['producers']['proposals'] == 'written'
+
+    async def test_every_threshold_holding_passes_with_the_digest(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        await ruled_cycle(world, config, 'cycle-01', executed=TOPICS[:2], dropped=TOPICS[2:3])
+        path = alarm_file(tmp_path)
+
+        code, result = check(capsys, rejections_args(world, path))
+
+        assert code == 0
+        assert result['reasons'] == ['thresholds_hold']
+        digest = result['read']['digest']
+        assert (digest['ruled'], digest['rejected']) == (3, 1)
+        assert digest['rejected_share'] == pytest.approx(1 / 3)
+        assert digest['original_rejections_by_code'] == {'not_same_lesson': 1}
+        assert digest['members_keys_at_alarm'] == {}
+        assert digest['open_blocking_records'] == []
+        assert result['read']['thresholds'] == str(path)
+
+    async def test_the_rejected_share_at_its_alarm_fails(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        await ruled_cycle(world, config, 'cycle-01', executed=TOPICS[:2], dropped=TOPICS[2:4])
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path, rejected_share_alarm=0.5)))
+
+        assert code == 1
+        assert result['verdict'] == 'fail'
+        assert 'rejected_share' in result['reasons']
+        assert result['read']['digest']['rejected_share'] == 0.5
+
+    async def test_a_reason_code_at_its_alarm_fails(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        mixed = [(TOPICS[0], mixed_members(world)), (TOPICS[1], mixed_members(world)), (TOPICS[2], mixed_members(world))]
+        await ruled_cycle(world, config, 'cycle-01', mixed=mixed)
+
+        code, result = check(capsys, rejections_args(
+            world, alarm_file(tmp_path, reason_code_original_rejections_alarm=3, rejected_share_alarm=1.0),
+        ))
+
+        assert code == 1
+        assert 'reason_code_rejections' in result['reasons']
+        assert result['read']['digest']['original_rejections_by_code'] == {'mixed_category': 3}
+
+    async def test_a_memo_copy_adds_no_original_rejection(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        repeated = mixed_members(world)
+        await ruled_cycle(world, config, 'cycle-01', mixed=[(TOPICS[0], repeated), (TOPICS[1], mixed_members(world))])
+        later = NOW + timedelta(hours=1)
+        await ruled_cycle(world, config, 'cycle-02', mixed=[(TOPICS[2], repeated)], now=later)
+        assert (await outcome_of(world, TOPICS[2], 'cycle-02')).reused_from is not None
+
+        code, result = check(capsys, rejections_args(
+            world, alarm_file(tmp_path, reason_code_original_rejections_alarm=3, rejected_share_alarm=1.0),
+        ), now=later)
+
+        assert 'reason_code_rejections' not in result['reasons']
+        digest = result['read']['digest']
+        assert digest['original_rejections_by_code'] == {'mixed_category': 2}
+        assert (digest['ruled'], digest['rejected']) == (3, 3)
+
+    async def test_one_members_key_rejected_afresh_in_successive_memo_windows_fails(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        repeated = mixed_members(world)
+        step = timedelta(days=config.memo_days + 1)
+        for n in range(3):
+            await ruled_cycle(world, config, f'cycle-0{n + 1}', mixed=[(TOPICS[n], repeated)], now=NOW + n * step)
+        last = NOW + 2 * step
+        key = (await outcome_of(world, TOPICS[2], 'cycle-03')).members_key
+        assert (await outcome_of(world, TOPICS[2], 'cycle-03')).reused_from is None
+
+        code, result = check(capsys, rejections_args(
+            world, alarm_file(tmp_path, min_ruled_proposals=1, members_key_fresh_rejections_alarm=3),
+        ), now=last)
+
+        assert code == 1
+        assert 'members_key_fresh_rejections' in result['reasons']
+        assert result['read']['digest']['members_keys_at_alarm'] == {key: 3}
+        assert result['read']['digest']['ruled'] == 1
+
+    async def test_rulings_older_than_the_window_are_not_counted(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        await ruled_cycle(world, config, 'cycle-01', executed=TOPICS[:2], dropped=TOPICS[2:3])
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)), now=NOW + timedelta(days=31))
+
+        assert code == 0
+        assert result['reasons'] == ['too_few_ruled']
+        digest = result['read']['digest']
+        assert (digest['ruled'], digest['rejected'], digest['original_rejections_by_code']) == (0, 0, {})
+
+    async def test_an_open_blocking_record_fails(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        await revert_failure(world, config)
+        (blocking,) = pending_findings(world, 'closure_failed_revert_failed')
+
+        code, result = check(capsys, rejections_args(
+            world, alarm_file(tmp_path, min_ruled_proposals=1, rejected_share_alarm=1.0),
+        ))
+
+        assert code == 1
+        assert 'open_blocking_records' in result['reasons']
+        assert result['read']['digest']['open_blocking_records'] == [blocking.id]
+
+    async def test_an_info_record_is_not_blocking(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        members = world.svc.seed_many(4)
+        world.svc.update_returns[members[1]] = MEMBER_GONE
+        await fakes.propose(world.ledger, topic=TOPIC, member_ids=members)
+        await stage1_cycle(world, 'cycle-01', config=config)
+        assert pending_findings(world, 'closure_failed_reverted')
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path, min_ruled_proposals=1)))
+
+        assert 'open_blocking_records' not in result['reasons']
+        assert result['read']['digest']['open_blocking_records'] == []
+
+
+def test_every_proposal_state_is_classified_exactly_once():
+    partition = (mod.REJECTED_STATES, mod.ACCEPTED_STATES, mod.UNRULED_STATES)
+
+    classified = [state for part in partition for state in part]
+
+    assert sorted(classified) == sorted(state.value for state in ProposalState)
+
+
+@pytest.mark.parametrize(
+    ('mirrored', 'home'),
+    [
+        pytest.param(mod.CYCLE_SUMMARY_KIND, recon_pool_map.CYCLE_SUMMARY_KIND, id='cycle-summary-kind'),
+        pytest.param(mod.STAGE1_FLAG_TYPE, StageId.memory_consolidator.value, id='stage1-flag-type'),
+        pytest.param(mod.SERVICE_SCOPE_PROJECT_ID, SERVICE_SCOPE_PROJECT_ID, id='service-scope'),
+        pytest.param(mod.RECORD_KIND_ADJUDICATOR_CALIBRATION, RECORD_KIND_ADJUDICATOR_CALIBRATION, id='calibration-kind'),
+        pytest.param(mod.RECORD_KIND_CONSOLIDATION_PROPOSAL, RECORD_KIND_CONSOLIDATION_PROPOSAL, id='proposal-kind'),
+        pytest.param(mod.LIVE_MODE, AutoMode.live.value, id='live-mode'),
+        pytest.param(mod.PASS_STATE, CalibrationState.PASS.value, id='pass-state'),
+        pytest.param(mod.REFUSED_CATEGORY, REFUSED_CATEGORY, id='refused-category'),
+        pytest.param(
+            mod.CLOSURE_FAILED_REVERT_FAILED, ExecutorFinding.CLOSURE_FAILED_REVERT_FAILED.value, id='revert-failed',
+        ),
+        pytest.param(
+            mod.CALIBRATION_STALLED, CalibrationFinding.adjudicator_calibration_stalled.value, id='calibration-stalled',
+        ),
+        pytest.param(mod.EVAL_SET_INVALID, CalibrationFinding.adjudicator_eval_set_invalid.value, id='eval-set-invalid'),
+        pytest.param(mod.PROCEED_DECISION, Decision.proceed.value, id='proceed-decision'),
+    ],
+)
+def test_each_mirrored_value_equals_its_home(mirrored, home):
+    assert mirrored == home
+
+
+@pytest.mark.parametrize('stat', [mod.IDENTITY_STAT, mod.MODE_STAT])
+def test_each_mirrored_stat_is_one_the_executor_reports(stat):
+    assert stat in auto_consolidation_initial_stats()
