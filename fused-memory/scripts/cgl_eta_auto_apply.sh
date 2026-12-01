@@ -62,10 +62,6 @@ trap resume_schedulers EXIT INT TERM
 echo "[cgl-auto-apply] stamp=$CGL_RUN_STAMP config=$CONFIG_PATH"
 "$UV_BIN_RESOLVED" run --no-sync --project "$FM" python "$GATE" halt || true
 # set -e: a non-zero impl exit terminates here (trap resumes schedulers, wrapper
-# exits non-zero -> predicate escalates). The finalize line below is reached ONLY
-# on a clean exit 0.
+# exits non-zero -> predicate escalates).
 "$UV_BIN_RESOLVED" run --no-sync --project "$FM" python "$FM/scripts/cgl_eta_auto_apply_impl.py"
-# Clean apply only: auto-close the esc-2273-1 gate (best-effort; never flips the
-# predicate verdict — a finalize miss leaves the L2 for the watcher/operator).
-"$UV_BIN_RESOLVED" run --no-sync --project "$FM" python "$FM/scripts/cgl_eta_finalize_gate.py" || true
 # wrapper exits 0 -> predicate verdict = done (trap resumes schedulers first).
