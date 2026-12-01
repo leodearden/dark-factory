@@ -9262,6 +9262,38 @@ def create_mcp_server(
 
     @mcp.tool()
     @mcp_tool_errors()
+    async def get_status_counts(
+        project_root: str,
+        tag: str | None = None,
+    ) -> dict[str, Any]:
+        """Return per-status task counts: ``{'counts': {status: n}, 'total': n}``.
+
+        The preferred read for a caller that needs only counts (a census); use
+        get_statuses when you need the ``{id: status}`` map itself.
+
+        One request, no pagination: the reply grows with the number of distinct
+        statuses, not with the number of tasks.  A ``NULL`` status counts as
+        ``'unknown'``, a status with no tasks is absent from ``counts`` rather
+        than ``0``, and ``total`` is the sum of ``counts``.
+
+        Args:
+            project_root: Absolute path to project root
+            tag: Tag context (optional)
+        """
+        _normalized = _normalize_project_root(project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        counts = await task_interceptor.get_status_counts(
+            project_root=_normalized, tag=tag,
+        )
+        total = sum(counts.values())
+        await _log_read(
+            'get_status_counts', result_summary={'total': total, 'statuses': len(counts)},
+        )
+        return {'counts': counts, 'total': total}
+
+    @mcp.tool()
+    @mcp_tool_errors()
     async def get_external_statuses(deps: list[str]) -> dict[str, str]:
         """Return cross-project task statuses keyed by the verbatim dep string.
 

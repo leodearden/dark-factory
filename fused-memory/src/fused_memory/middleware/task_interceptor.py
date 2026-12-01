@@ -6877,6 +6877,13 @@ class TaskInterceptor:
         tm = await self._ensure_taskmaster()
         return await tm.get_statuses_raw(project_root, tag=tag, ids=ids)
 
+    async def get_status_counts(
+        self, project_root: str, tag: str | None = None,
+    ) -> dict[str, int]:
+        """Pure read of the backend's ``{status: n}`` counts; no events, no journal entry."""
+        tm = await self._ensure_taskmaster()
+        return await tm.get_status_counts(project_root, tag=tag)
+
     async def get_task_facts(
         self, ids: Sequence[str], project_root: str,
     ) -> dict[str, TaskFactsRow]:

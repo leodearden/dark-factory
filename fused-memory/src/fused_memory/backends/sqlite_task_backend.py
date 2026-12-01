@@ -1657,6 +1657,22 @@ async def _read_status_map(
     return {str(row['id']): _stored_status(row['status']) for row in rows}
 
 
+async def _read_status_counts(read_all: _ReadAll, tag: str) -> dict[str, int]:
+    """``{status: n}`` for *tag* from one GROUP BY, keyed as :func:`_read_status_map` reports them.
+
+    A ``NULL`` group and a literal ``'unknown'`` group land on one key, so
+    their counts add rather than overwrite.
+    """
+    rows = await read_all(
+        'SELECT status, COUNT(*) AS n FROM tasks WHERE tag = ? GROUP BY status', (tag,),
+    )
+    counts: dict[str, int] = {}
+    for row in rows:
+        status = _stored_status(row['status'])
+        counts[status] = counts.get(status, 0) + row['n']
+    return counts
+
+
 def _done_provenance_text_sql(field: str) -> str:
     """``metadata.done_provenance.<field>`` when it is a JSON string, else ``NULL``.
 
@@ -2321,6 +2337,18 @@ class SqliteTaskBackend:
         await self.ensure_connected()
         access = await self._get_read_access(project_root)
         return await _read_status_map(access.read_all, tag or DEFAULT_TAG, ids)
+
+    async def get_status_counts(
+        self, project_root: str, tag: str | None = None,
+    ) -> dict[str, int]:
+        """``{status: n}`` from one GROUP BY on the cached read access.
+
+        A ``NULL`` status counts as ``'unknown'``; a status with no tasks is
+        absent rather than ``0``.
+        """
+        await self.ensure_connected()
+        access = await self._get_read_access(project_root)
+        return await _read_status_counts(access.read_all, tag or DEFAULT_TAG)
 
     async def get_statuses(
         self,
