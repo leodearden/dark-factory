@@ -29,7 +29,7 @@ from typing import Any
 
 import pytest
 from _curator_helpers import curator_double
-from _task_write_stack import BuildStack, Stack, payload_of, recorded_combine_2951
+from _task_write_stack import BuildStack, Stack, payload_of
 from _task_write_stack import build_stack as build_stack
 from shared.task_text_fingerprint import task_text_fingerprint
 
@@ -228,6 +228,14 @@ async def test_row_14_the_tripwire_sees_the_reads_and_spawns_it_guards_against(
     assert {touch.thread for touch in reads} != {threading.get_ident()}
 
 
+_COMBINE_AUDIT_2951 = Path(__file__).parent / 'fixtures' / 'combine_audit_2951.json'
+
+
+def recorded_combine_2951() -> dict[str, Any]:
+    """The live combine-audit record of the combine into task 2951 (PRD §10 row 15)."""
+    return json.loads(_COMBINE_AUDIT_2951.read_text())['record']
+
+
 DISPATCHED_BY = 'orchestrator'
 RUN_ID = 'run-4037:sess-1:1'
 HEARTBEAT_AT = '2026-12-01T00:00:00+00:00'
@@ -275,7 +283,8 @@ def combine_into(target_id: str, *, target_title: str, title: str, description: 
 
 async def file_candidate(stack: Stack, *, title: str, description: str) -> dict[str, Any]:
     submitted = await stack.call('submit_task', title=title, description=description)
-    return await stack.call('resolve_ticket', ticket=submitted['ticket'], timeout_seconds=30)
+    assert 'ticket' in submitted, submitted
+    return await stack.resolve(submitted['ticket'])
 
 
 async def assert_refused_and_filed_apart(

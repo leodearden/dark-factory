@@ -12,13 +12,14 @@ importing module:
     from _task_write_stack import BuildStack, Stack, payload_of
     from _task_write_stack import build_stack as build_stack
 
-``combine_audit_records`` reads the combine audit where the conftest's autouse
-``_isolate_fm_data_dir`` pins it, ``<tmp_path>/data``.
+``combine_audit_records`` reads the combine audit where the interceptor writes
+it, under ``DARK_FACTORY_DATA_DIR``.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,25 +34,17 @@ from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.curator_types import CandidateTask, CuratorDecision
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.middleware.ticket_store import TicketStore
+from fused_memory.middleware.ticket_store import ResolveReason, TicketStatus, TicketStore
 from fused_memory.models.reconciliation import ReconciliationEvent
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
-_COMBINE_AUDIT_2951 = Path(__file__).parent / 'fixtures' / 'combine_audit_2951.json'
-
-
-def recorded_combine_2951() -> dict[str, Any]:
-    """The live combine-audit record of the combine into task 2951 (PRD §10 row 15)."""
-    return json.loads(_COMBINE_AUDIT_2951.read_text())['record']
-
 
 @dataclass
 class Stack:
     root: str
-    data_dir: Path
     backend: SqliteTaskBackend
     interceptor: TaskInterceptor
     event_buffer: EventBuffer
@@ -62,6 +55,19 @@ class Stack:
         return await self.server._tool_manager.call_tool(
             tool, {'project_root': self.root, **args},
         )
+
+    async def resolve(self, ticket: str) -> dict[str, Any]:
+        """The first resolve_ticket answer that is not an expired wait.
+
+        The caller rule of ``server/tools.py::resolve_ticket``: an expired wait
+        is not a decision, so ask again with the same ticket.
+        """
+        while True:
+            answer = await self.call('resolve_ticket', ticket=ticket)
+            if (answer.get('status'), answer.get('reason')) != (
+                TicketStatus.PENDING, ResolveReason.WAIT_TIMEOUT,
+            ):
+                return answer
 
     async def seed(
         self,
@@ -99,7 +105,7 @@ class Stack:
         answer_each_with(self.curator, verdict)
 
     def combine_audit_records(self) -> list[dict[str, Any]]:
-        path = self.data_dir / 'combine_audit.jsonl'
+        path = Path(os.environ['DARK_FACTORY_DATA_DIR']) / 'combine_audit.jsonl'
         if not path.exists():
             return []
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
@@ -141,7 +147,6 @@ async def build_stack(tmp_path: Path) -> AsyncIterator[BuildStack]:
         server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
         return Stack(
             root=root,
-            data_dir=tmp_path / 'data',
             backend=backend,
             interceptor=interceptor,
             event_buffer=event_buffer,
