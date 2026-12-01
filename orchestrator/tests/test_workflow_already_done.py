@@ -703,6 +703,14 @@ def _status_writes(f: _Fixture) -> list[tuple[str, str]]:
     ]
 
 
+async def _made_true_by_the_report(check, *, project_root, ref='main', runner=None):
+    """A declared check false before the reported commit and true at it and at main."""
+    return (
+        DeliveredCheckResult.FAILED if ref == f'{_AD_COMMIT}^1'
+        else DeliveredCheckResult.DELIVERED
+    )
+
+
 def _assert_held_behind_one_provenance_l1(
     f: _Fixture, queue: EscalationQueue, outcome: WorkflowOutcome,
 ):
@@ -841,14 +849,8 @@ class TestHandleAlreadyDoneReportAttribution:
         queue = _arm_queue(f, tmp_path)
         self._report(f)
 
-        async def _made_true(check, *, project_root, ref='main', runner=None):
-            return (
-                DeliveredCheckResult.FAILED if ref == f'{_AD_COMMIT}^1'
-                else DeliveredCheckResult.DELIVERED
-            )
-
         with (
-            patch(_RUN_CHECK_TARGET, _made_true),
+            patch(_RUN_CHECK_TARGET, _made_true_by_the_report),
             patch(_AD_GATE_TARGET, AsyncMock(return_value=None)),
         ):
             outcome = await f.wf._handle_already_done_report()
@@ -858,6 +860,39 @@ class TestHandleAlreadyDoneReportAttribution:
         mark_done.assert_awaited_once()
         assert mark_done.await_args is not None
         assert mark_done.await_args.kwargs['sha'] == _AD_COMMIT
+        assert queue.get_by_task('50') == []
+
+    async def test_a_rescued_accept_discloses_the_differential_in_its_note(
+        self, tmp_path: Path,
+    ):
+        """Declared files attribute the commit and its lines no longer survive at
+        main, but a declared check it made true rescues it: the done note must
+        say so rather than read as effect-verified (advisory esc-4887-6)."""
+        f = _make(
+            worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+            effect_present=False,
+        )
+        f.wf.task['metadata'] = {
+            'files': ['helpers/foo.py'], 'delivered_checks': [_AD_DC_CHECK],
+        }
+        f.wf.config.delivered_checks = DeliveredChecksConfig(enabled=True)
+        queue = _arm_queue(f, tmp_path)
+        self._report(f)
+
+        with (
+            patch(_RUN_CHECK_TARGET, _made_true_by_the_report),
+            patch(_AD_GATE_TARGET, AsyncMock(return_value=None)),
+        ):
+            outcome = await f.wf._handle_already_done_report()
+
+        assert outcome == WorkflowOutcome.DONE
+        mark_done = cast(AsyncMock, f.wf.scheduler.mark_done)
+        mark_done.assert_awaited_once()
+        assert mark_done.await_args is not None
+        note = mark_done.await_args.kwargs['note']
+        assert note.startswith('architect-reported task already on main')
+        assert 'accepted by the delivered-checks differential' in note
+        assert 'cap-x' in note
         assert queue.get_by_task('50') == []
 
     async def test_checks_only_claim_with_the_kill_switch_off_holds(
@@ -971,6 +1006,39 @@ class TestHandleAlreadyDoneReportReviewParent:
         assert 'task/5494' in kwargs['note']
         assert _PARENT_MERGE[:12] in kwargs['note']
         find_marker.assert_awaited_once_with('task/5494')
+
+    async def test_unconfirmed_checks_reach_the_parent_and_still_gate_the_stamp(
+        self, tmp_path: Path,
+    ):
+        """Declared checks the differential cannot confirm do not stop the
+        parent's landing attributing the commit, and still block the stamp when
+        they are absent at main."""
+        f, queue, find_marker = self._arrange(
+            tmp_path,
+            metadata={**_REVIEW_FOLLOWUP_METADATA, 'delivered_checks': [_AD_DC_CHECK]},
+            introduced=True,
+        )
+        f.wf.config.delivered_checks = DeliveredChecksConfig(enabled=True)
+        mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+        f.wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
+        guard = AsyncMock(return_value=DeliveredChecksBlock(
+            reason='failed', main_sha=_AD_MAIN_SHA, failed_check=_AD_DC_CHECK,
+        ))
+
+        with (
+            patch(_RUN_CHECK_TARGET, AsyncMock(return_value=DeliveredCheckResult.DELIVERED)),
+            patch(_AD_GATE_TARGET, guard),
+        ):
+            outcome = await f.wf._handle_already_done_report()
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        cast(AsyncMock, f.wf.scheduler.mark_done).assert_not_awaited()
+        find_marker.assert_awaited_once_with('task/5494')
+        guard.assert_awaited_once()
+        mark_blocked.assert_awaited_once()
+        assert mark_blocked.await_args is not None
+        assert 'delivered_checks are not present on main' in mark_blocked.await_args.args[0]
+        assert queue.get_by_task('50') == []
 
     async def test_a_commit_the_parent_landing_did_not_bring_in_holds(
         self, tmp_path: Path,
