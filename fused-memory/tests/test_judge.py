@@ -2043,11 +2043,13 @@ async def test_call_judge_cli_delegates_to_invoke_with_cap_retry(mock_journal):
 async def test_call_judge_cli_passes_judge_verdict_schema(mock_journal):
     """The judge's verdict contract rides ``output_schema``, not the system prompt.
 
-    This is the whole point of the migration: ``build_claude_argv`` emits
-    ``--json-schema`` UNCONDITIONALLY (cli_invoke.py:1552-1553) while it drops
-    ``--system-prompt-file`` on the resume path (:1501-1503).  A prose-only
-    contract is therefore droppable across a cap-retry resume; a schema-carried
-    one is not.  Pinned here at the invocation boundary:
+    This is the whole point of the migration:
+    ``shared/src/shared/cli_invoke.py::build_claude_argv`` emits
+    ``--json-schema`` UNCONDITIONALLY, while until task 3983 it dropped
+    ``--system-prompt-file`` on the resume path, so a prose-only contract was
+    droppable across a cap-retry resume and a schema-carried one was not.  Both
+    now survive every resume, and the schema stays the delivery mechanism.
+    Pinned here at the invocation boundary:
 
     - ``output_schema is JUDGE_VERDICT_SCHEMA`` — the contract is attached.
     - ``disallowed_tools == ['*']`` — the judge keeps passing the wildcard
@@ -3740,14 +3742,15 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
 
     Nothing inside judge.py is patched — the REAL _call_judge_cli drives the REAL
     invoke_with_cap_retry, with only shared.cli_invoke.invoke_claude_agent (and the
-    cap cooldown sleep) mocked. That is the point: the resume branch at
-    cli_invoke.py:1270-1272 must be exercised for real.
+    cap cooldown sleep) mocked. That is the point: the cap-hit resume branch of
+    ``shared/src/shared/cli_invoke.py::invoke_with_cap_retry`` must be exercised
+    for real.
 
     The load-bearing assertion is that the RESUMED invocation still carries
-    output_schema. build_claude_argv drops --system-prompt-file on the resume path
-    (cli_invoke.py:1501-1503) but emits --json-schema unconditionally (:1552-1553),
-    so a prose-only verdict contract evaporates on resume while a schema-carried
-    one survives. On 2026-07-25 the resumed judge answered in prose and
+    output_schema. Until task 3983, build_claude_argv dropped --system-prompt-file
+    on the resume path but emitted --json-schema unconditionally, so a prose-only
+    verdict contract evaporated on resume while a schema-carried one survived.
+    On 2026-07-25 the resumed judge answered in prose and
     _parse_verdict fabricated it into a severity=serious halt of a project nobody
     had reviewed.
 
@@ -3827,8 +3830,7 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
         assert second['resume_session_id'] == 'jsess-cap'
         assert second['prompt'] == CAP_HIT_RESUME_PROMPT
         assert second['output_schema'] is JUDGE_VERDICT_SCHEMA, (
-            'the resumed invocation must still carry the verdict schema — the '
-            'system prompt is dropped on resume, the schema is not'
+            'the resumed invocation must still carry the verdict schema'
         )
 
         # 2. A real, parseable verdict came back.
