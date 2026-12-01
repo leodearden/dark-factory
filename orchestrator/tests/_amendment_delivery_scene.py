@@ -4,12 +4,20 @@ Shared by ``test_amendment_delivery_boundary.py`` (task 4037, η), which runs
 ``plans/task-amendment-delivery-prd.md`` §10 rows 1–12 as dispatch chains.
 
 The scene holds what outlives a dispatch: a real repo and task worktree, a real
-GitOps, real TaskArtifacts, a real EventStore and a merge-faithful metadata
-store. Each ``dispatch`` builds a FRESH TaskWorkflow over them, as production
-does, and fakes only the agent subprocess: ``invoke_with_cap_retry`` is
+GitOps, the task's durable ``.task-meta`` roots, a real EventStore and a
+merge-faithful metadata store. Each ``dispatch`` builds a FRESH TaskWorkflow
+over them and fakes only the agent subprocess: ``invoke_with_cap_retry`` is
 replaced by a stand-in that records the prompt it was handed and runs scripted
 actions through the real plan tools. The real ``_invoke`` and the real
 BriefingAssembler stay in the path, so a row reads the prompt the agent got.
+
+A dispatch opens its artifacts as ``TaskWorkflow._setup_worktree_and_artifacts``
+does: fresh TaskArtifacts over the roots the workflow resolves, the prior
+dispatch's base read before ``init`` rewrites it at this dispatch's fork point,
+then the lane symlinks. The rest of that setup is not run: the scene owns the
+worktree and its rebases, so there is no worktree creation, venv sync,
+iteration-log hygiene, lineage retirement or ``_base_commit`` (the merge
+submission's plan-files gate stays off, as in γ's own workflow test).
 
 Every reach into workflow internals lives in this module, so the test file
 reads as postconditions only.
@@ -176,8 +184,8 @@ class AmendmentScene:
             self.repo, revalidation_skip_enabled=True, plan_text_fp_gate_enabled=True,
             max_execute_iterations=1,
         )
-        self.artifacts = TaskArtifacts(self.worktree)
-        self.artifacts.init(TASK_ID, TITLE, '', base_commit=self.main_sha())
+        self.artifacts = TaskArtifacts.for_task(self.worktree, TASK_ID)
+        """The plan tools' view of the task's artifacts, outside any one dispatch."""
         self.event_store = EventStore(tmp_path / 'runs.db', run_id='amendment-delivery')
         self._metadata = FakeMetadataBackend()
         self._text: _TaskText = {'description': '', 'details': None}
@@ -200,6 +208,10 @@ class AmendmentScene:
 
     def head(self) -> str:
         return git(self.worktree, 'rev-parse', 'HEAD')
+
+    def fork_point(self) -> str:
+        """Where the task branch leaves main: a reused lane's dispatch base."""
+        return git(self.worktree, 'merge-base', 'main', 'HEAD')
 
     def commit(
         self, files: Mapping[str, str], message: str, *, also: Sequence[str] = (),
@@ -429,6 +441,18 @@ class AmendmentScene:
             event_store=self.event_store,
         )
         workflow.worktree = self.worktree
-        workflow.artifacts = self.artifacts
-        workflow._old_plan_base = self.artifacts.read_base_commit()
+        self._open_artifacts(workflow)
         return workflow
+
+    def _open_artifacts(self, workflow: TaskWorkflow) -> None:
+        """The artifact half of ``TaskWorkflow._setup_worktree_and_artifacts``."""
+        artifacts = TaskArtifacts(self.worktree, *workflow._artifact_roots(self.worktree))
+        assert (artifacts.lane_root, artifacts.task_root) == (
+            self.artifacts.lane_root, self.artifacts.task_root,
+        ), 'the plan tools must open the roots the dispatch resolved'
+        workflow._old_plan_base = artifacts.read_base_commit()
+        artifacts.init(
+            TASK_ID, TITLE, workflow.task.get('description', ''), base_commit=self.fork_point(),
+        )
+        artifacts.ensure_lane_symlinks()
+        workflow.artifacts = artifacts
