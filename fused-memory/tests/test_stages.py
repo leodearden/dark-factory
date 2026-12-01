@@ -37,6 +37,7 @@ from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
 
 import fused_memory.reconciliation.stages.base as base_module
 from fused_memory.config.schema import ReconciliationConfig
+from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 from fused_memory.models.reconciliation import (
     EventSource,
     EventType,
@@ -71,6 +72,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
 from fused_memory.reconciliation.consolidation_auto_executor import (
     auto_consolidation_initial_stats,
 )
+from fused_memory.reconciliation.consolidation_auto_switches import AutoMode
 from fused_memory.reconciliation.live_workflow_section import NO_PER_TASK_SIGNAL_TOKEN
 from fused_memory.reconciliation.preservation_specimen_guard import (
     CANDIDATE_TASK_IDS_STAT,
@@ -1122,8 +1124,8 @@ class TestStage1LedgerPresenceWiring:
         )
 
     def test_stage1_prompt_checks_ledger_for_stage2_summary(self):
-        """The actionable Stage-2-summary reconstruct-trigger decision must be keyed
-        to stage='task_knowledge_sync' (the summary Stage 2 writes).
+        """The actionable Stage-2-summary presence decision must be keyed to
+        stage='task_knowledge_sync' (the summary Stage 2 writes).
 
         Asserts the semantic stage-key token rather than the full multi-line call
         signature, so harmless prompt rewording (whitespace, argument order,
@@ -1135,13 +1137,14 @@ class TestStage1LedgerPresenceWiring:
 
         assert "stage='task_knowledge_sync'" in STAGE1_SYSTEM_PROMPT, (
             "Stage 1 must key a presence check on stage='task_knowledge_sync' "
-            'for the Stage-2-summary reconstruct-trigger decision.'
+            'for the Stage-2-summary presence decision.'
         )
 
     def test_stage1_prompt_checks_ledger_for_own_prior_run_summary(self):
         """Stage 1 also audits its OWN prior-run summary (written deterministically
-        by write_stage1_cycle_summary, never LLM-reconstructed) via
-        stage='memory_consolidator' — a presence audit, not a reconstruction trigger.
+        by write_stage1_cycle_summary, never LLM-authored) via
+        stage='memory_consolidator' — a presence audit that only informs the cycle
+        report and never raises a finding.
 
         Asserts the semantic stage-key token rather than the full call signature
         (see test_stage1_prompt_checks_ledger_for_stage2_summary); the two distinct
@@ -2403,8 +2406,9 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'unlanded_path_check_flags_emitted': 0,
             # The auto-consolidation post-step's keys (task 5240). This bare
             # AsyncMock memory's enabled_projects contains nothing, so the
-            # post-step stops at its project gate.
+            # post-step stops at its project gate and publishes that mode.
             **auto_consolidation_initial_stats(),
+            'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
             # THIRTEEN keys from the two stale-edge sweeps, not the four this
             # task added (task 4386).  The count is what needs explaining: the
@@ -2630,8 +2634,9 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'unlanded_path_check_flags_emitted': 0,
             # The auto-consolidation post-step's keys (task 5240). This bare
             # AsyncMock memory's enabled_projects contains nothing, so the
-            # post-step stops at its project gate.
+            # post-step stops at its project gate and publishes that mode.
             **auto_consolidation_initial_stats(),
+            'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
             # THIRTEEN keys from the two stale-edge sweeps, not the four this
             # task added (task 4386).  The count is what needs explaining: the
@@ -3341,6 +3346,63 @@ class TestRunIdValidation(BaseStageValidationTest):
             )
         assert 'payload' in captured_kwargs
         assert f'run_id: {run_id_value}' in captured_kwargs['payload']
+
+
+class TestStageInvocationLedger(BaseStageValidationTest):
+    """Each stage hands its run's ledger keys to its CLI call and reports its tokens (task 10414)."""
+
+    _STAGES = [
+        pytest.param(MemoryConsolidator, StageId.memory_consolidator, id='stage1'),
+        pytest.param(TaskKnowledgeSync, StageId.task_knowledge_sync, id='stage2'),
+        pytest.param(IntegrityCheck, StageId.integrity_check, id='stage3'),
+    ]
+
+    async def _run_capturing(self, stage) -> tuple[dict, StageReport]:
+        captured: dict = {}
+
+        async def capture_run_stage_via_cli(**kwargs):
+            captured.update(kwargs)
+            return StageResult(
+                success=True,
+                report={'summary': 'ok'},
+                tokens_used=1500,
+                cache_read_tokens=50000,
+                cache_create_tokens=4000,
+            )
+
+        with self._patch_stage(stage, cli_side_effect=capture_run_stage_via_cli):
+            report = await stage.run(
+                events=[],
+                watermark=Watermark(project_id=stage.project_id),
+                prior_reports=[],
+                run_id='run-l',
+            )
+        return captured, report
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('stage_cls', 'stage_id'), _STAGES)
+    async def test_stage_passes_its_ledger_and_reports_its_tokens(
+        self, mock_deps, stage_cls, stage_id,
+    ):
+        store = MagicMock(name='cost_store')
+        stage = stage_cls(stage_id, **mock_deps, cost_store=store)
+
+        captured, report = await self._run_capturing(stage)
+
+        assert captured['ledger'] == InvocationLedger(
+            store, LedgerRole.for_stage(stage_id), 'run-l', stage.project_id,
+        )
+        assert report.tokens_used == 1500
+        assert report.cache_read_tokens == 50000
+        assert report.cache_create_tokens == 4000
+
+    @pytest.mark.asyncio
+    async def test_stage_without_store_passes_no_ledger(self, mock_deps):
+        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+
+        captured, _report = await self._run_capturing(stage)
+
+        assert captured['ledger'] is None
 
 
 class TestStage2GuardrailProjectIdGating:

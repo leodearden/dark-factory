@@ -15,7 +15,9 @@ from fused_memory.backends.task_backend_types import DependencyFact, TaskFactsRo
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['Lookup', 'TaskFacts', 'TaskFactsReader', 'TaskRef', 'read_task_facts']
+__all__ = ['NO_TASK_STORE', 'Lookup', 'TaskFacts', 'TaskFactsReader', 'TaskRef', 'read_task_facts']
+
+NO_TASK_STORE = 'no task store configured'
 
 
 @dataclass(frozen=True)
@@ -133,7 +135,7 @@ async def _read_project(
     if not root:
         return _could_not_check_all(refs, 'project not registered')
     if reader is None:
-        return _could_not_check_all(refs, 'no task store configured')
+        return _could_not_check_all(refs, NO_TASK_STORE)
     try:
         rows = await reader.get_task_facts(
             ids=sorted({ref.task_id for ref in refs}), project_root=root,

@@ -75,6 +75,16 @@ fi
 exit "${FAKE_SYSTEMCTL_RC:-0}"
 """
 
+_SIGHUP_RECORDER = """\
+import os, signal, sys, threading
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP})
+threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
+os.write(1, b'ready\\n')
+while True:
+    signal.sigwait({signal.SIGHUP})
+    os.write(1, b'hup\\n')
+"""
+
 
 def put_object(
     store: Path, key: str, size: int, mtime_age: float, atime_age: float | None = None
@@ -257,6 +267,16 @@ class TestPrune:
         assert report["over_cap"] is True
         assert report["remaining_bytes"] == 1000
 
+    def test_min_age_secs_zero_makes_a_minute_old_file_eligible(
+        self, world: PrunerWorld
+    ) -> None:
+        path = put_object(world.store, "abc-fresh", 100, mtime_age=60)
+        code, report = world.prune("--min-age-secs", "0", cap=0)
+        assert code == 0
+        assert not path.exists()
+        assert report["removed"] == 1
+        assert report["skipped_young"] == 0
+
     def test_directories_are_never_removed(self, world: PrunerWorld) -> None:
         emptied = put_object(world.store, "abc-one", 100, mtime_age=DAY).parent
         precreated = world.store / "f" / "f" / "f"
@@ -303,42 +323,24 @@ class TestPrune:
             f"--user show -p MainPID --value {STORE_UNIT}"
         ]
 
-    def test_signals_the_store_units_main_pid_once(
-        self, world: PrunerWorld, tmp_path: Path
-    ) -> None:
-        hups = tmp_path / "hups"
-        ready = tmp_path / "ready"
-        listener = subprocess.Popen(
-            [
-                sys.executable,
-                "-I",
-                "-c",
-                "import signal, sys, time\n"
-                "hups, ready = sys.argv[1], sys.argv[2]\n"
-                "signal.signal(signal.SIGHUP, lambda *_: open(hups, 'a').write('hup\\n'))\n"
-                "open(ready, 'w').close()\n"
-                "time.sleep(60)\n",
-                str(hups),
-                str(ready),
-            ]
-        )
-        try:
-            deadline = time.monotonic() + 10
-            while not ready.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            for key in ("abc-1", "abd-2", "abe-3"):
-                put_object(world.store, key, 100, mtime_age=3 * DAY)
+    def test_signals_the_store_units_main_pid_once(self, world: PrunerWorld) -> None:
+        for key in ("abc-1", "abd-2", "abe-3"):
+            put_object(world.store, key, 100, mtime_age=3 * DAY)
+        with subprocess.Popen(
+            [sys.executable, "-I", "-c", _SIGHUP_RECORDER],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as listener:
+            assert listener.stdin is not None
+            assert listener.stdout is not None
+            assert listener.stdout.readline() == b"ready\n"
             code, report = world.prune(cap=0, rclone_pid=listener.pid)
-            deadline = time.monotonic() + 5
-            while not hups.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-        finally:
-            listener.kill()
-            listener.wait(timeout=10)
-        assert code == 0
-        assert report["removed"] == 3
-        assert report["signalled"] == listener.pid
-        assert hups.read_text() == "hup\n"
+            assert code == 0
+            assert report["removed"] == 3
+            assert report["signalled"] == listener.pid
+            assert listener.stdout.readline() == b"hup\n"
+            listener.stdin.close()
+            assert listener.stdout.read() == b""
 
     def test_systemctl_failure_exits_one_and_removes_nothing(
         self, world: PrunerWorld
@@ -500,11 +502,9 @@ TMPFS = Path("/dev/shm")
 def tmpfs_scratch_root() -> Path | None:
     """A fresh directory on a writable, exec-allowed tmpfs, or None.
 
-    An install pre-creates 4,368 store directories. On the loaded workstation's
-    ext4 that one mkdir took 26-36s (measured 2026-11-19, load average ~130),
-    which pushed installs in the full suite past their timeout; tmpfs takes 0.1s.
-    None sends the world back to tmp_path: the landlock agent sandbox, for one,
-    cannot create entries under /dev (task 7711).
+    An install pre-creates 4,368 store directories, which is slow on a loaded
+    disk. None sends the world back to tmp_path: the landlock agent sandbox,
+    for one, cannot create entries under /dev (task 7711).
     """
     try:
         if os.statvfs(TMPFS).f_flag & (os.ST_NOEXEC | os.ST_RDONLY):
@@ -615,6 +615,32 @@ class TestStoreInstall:
         assert installed.store_pid() == pid
         rerun_calls = installed.systemctl_calls()[calls_before:]
         assert not [call for call in rerun_calls if "restart" in call]
+
+    @pytest.mark.parametrize(
+        ("drifted", "restarted"),
+        [
+            pytest.param(STORE_UNIT, {STORE_UNIT}, id="store-unit"),
+            pytest.param(PRUNE_SERVICE, set(), id="prune-service"),
+            pytest.param(PRUNE_TIMER, {PRUNE_TIMER}, id="prune-timer"),
+        ],
+    )
+    def test_a_drifted_unit_is_rewritten_and_restarts_only_what_it_runs(
+        self, installed: StoreWorld, drifted: str, restarted: set[str]
+    ) -> None:
+        rendered = installed.unit_text(drifted)
+        with (installed.unit_dir / drifted).open("a") as unit:
+            unit.write("# hand edit\n")
+        calls_before = len(installed.systemctl_calls())
+        pid = installed.store_pid()
+
+        proc = installed.install()
+
+        assert proc.returncode == 0, installed.install_report(proc)
+        assert installed.unit_text(drifted) == rendered
+        rerun_calls = installed.systemctl_calls()[calls_before:]
+        assert {call[2] for call in rerun_calls if call[1:2] == ["restart"]} == restarted
+        if STORE_UNIT not in restarted:
+            assert installed.store_pid() == pid
 
     @pytest.mark.parametrize("change", ["rotate", "recreate"])
     def test_changed_credentials_restart_the_store(

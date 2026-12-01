@@ -704,7 +704,7 @@ def deploy_clock_snapshot(
 # tests/scripts/test_restart_all_orchestrators.py and
 # tests/scripts/test_watchdog_state.py, which assert against THESE
 # objects rather than against strings of their own.
-PYTEST_SESSION_TOKEN_ENV = 'DF_PYTEST_SESSION_TOKEN'
+PYTEST_SESSION_TOKEN_ENV = 'DF_PYTEST_SESSION_ID'
 CLOCK_PROVENANCE_SOURCE_KEY = 'source'
 CLOCK_PROVENANCE_SESSION_KEY = 'pytest_session'
 
@@ -947,7 +947,7 @@ def deploy_clock_change_report(
     :attr:`~ClockVerdict.FALSIFIED`, under its own CONCURRENT-session headline
     and remedy (task 5282).  It is not a warning because the writing run may be
     killed before its own teardown reports anything, and because a nested
-    session or a test that sets ``$DF_PYTEST_SESSION_TOKEN`` itself stamps a
+    session or a test that sets ``$DF_PYTEST_SESSION_ID`` itself stamps a
     foreign token from inside this run.  Every xdist worker of one run shares
     one token (:func:`run_session_token`), so "foreign" means a writer outside
     this pytest invocation.
@@ -1720,9 +1720,27 @@ def run_in_new_session_until(
     same stop, and every exit path stops the group -- including an exception
     raised by *condition* itself, which then propagates.
     """
+    return _run_in_new_session_until(
+        cmd, condition_for=lambda _pid: condition, timeout=timeout, env=env, cwd=cwd, text=text,
+    )
+
+
+def _run_in_new_session_until(
+    cmd: list[str],
+    *,
+    condition_for: Callable[[int], Callable[[], bool]],
+    timeout: float,
+    env: dict[str, str] | None,
+    cwd: str | os.PathLike[str] | None,
+    text: bool,
+) -> RunUntilOutcome:
+    """:func:`run_in_new_session_until` on the condition ``condition_for(pid)``
+    makes for the spawned child, made inside the region that stops the group on
+    any exception, so a factory that raises leaks nothing either."""
     p, pgid = _spawn_in_new_session(cmd, env=env, cwd=cwd, text=text)
     deadline = time.monotonic() + timeout
     try:
+        condition = condition_for(p.pid)
         while True:
             try:
                 out, err = p.communicate(timeout=_CONDITION_POLL_SLICE_SECS)
@@ -1750,35 +1768,34 @@ def run_in_new_session_while_progressing(
     *,
     progress: Callable[[], object],
     stall_timeout: float,
+    stall_clock: Callable[[int], Callable[[], float]],
     env: dict[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
     text: bool = True,
 ) -> subprocess.CompletedProcess:
     """:func:`run_in_new_session` whose deadline counts only time WITHOUT progress.
 
-    The clock re-arms whenever *progress* returns a value unequal to its
-    previous one, so a slow child that is still advancing is never killed and
-    a stuck one is, *stall_timeout* seconds after its last change. *progress*
-    is called every ``_CONDITION_POLL_SLICE_SECS`` and must be cheap and safe
-    to call while the child runs.
+    The stall is measured on ``stall_clock(pid)``, made once for the spawned
+    child inside the region that stops the group on any exception. The bound
+    re-arms whenever *progress* returns a value unequal to its previous one, so
+    a slow child that is still advancing is never killed and a stuck one is,
+    *stall_timeout* clock seconds after its last change. *progress* is called
+    every ``_CONDITION_POLL_SLICE_SECS`` and must be cheap and safe to call
+    while the child runs.
+
+    Callers pass ``shared/src/shared/testing_own_time.py::OwnTimeClock``, the
+    child's own time, so time the child spends queued for a CPU on a loaded
+    host is never read as a stall. It is injected rather than imported because
+    of this module's stdlib-only import constraint (module docstring).
 
     Raises ``TimeoutExpired`` (``timeout == stall_timeout``, partial output
-    attached) on a stall; an exception from *progress* stops the group and
-    propagates.
+    attached) on a stall; an exception from *progress* or *stall_clock* stops
+    the group and propagates.
     """
-    last: object = object()
-    last_change = time.monotonic()
-
-    def stalled() -> bool:
-        nonlocal last, last_change
-        current = progress()
-        if current != last:
-            last, last_change = current, time.monotonic()
-            return False
-        return time.monotonic() - last_change >= stall_timeout
-
-    outcome = run_in_new_session_until(
-        cmd, condition=stalled, timeout=math.inf, env=env, cwd=cwd, text=text,
+    outcome = _run_in_new_session_until(
+        cmd,
+        condition_for=lambda pid: _stall_detector(progress, stall_clock(pid), stall_timeout),
+        timeout=math.inf, env=env, cwd=cwd, text=text,
     )
     if outcome.stopped_on_condition:
         raise subprocess.TimeoutExpired(
@@ -1786,6 +1803,25 @@ def run_in_new_session_while_progressing(
             output=outcome.completed.stdout, stderr=outcome.completed.stderr,
         )
     return outcome.completed
+
+
+def _stall_detector(
+    progress: Callable[[], object], clock: Callable[[], float], stall_timeout: float,
+) -> Callable[[], bool]:
+    """A condition that holds once *progress* has not changed for *stall_timeout*
+    seconds on *clock*."""
+    last: object = object()
+    last_change = clock()
+
+    def stalled() -> bool:
+        nonlocal last, last_change
+        current = progress()
+        if current != last:
+            last, last_change = current, clock()
+            return False
+        return clock() - last_change >= stall_timeout
+
+    return stalled
 
 
 def _spawn_in_new_session(
@@ -2029,7 +2065,14 @@ def wait_pid_gone(pid: int, *, timeout: float = 3.0) -> bool:
 # tags its descendants with no per-spawner change. Same mechanism and same
 # "the defect class is a spawner that forgets" reasoning as 3797's clock
 # redirect.
-LEAK_TOKEN_ENV = 'DF_PYTEST_LEAK_TOKEN'
+LEAK_TOKEN_ENV = 'DF_PYTEST_LEAK_TAG'
+
+# Every per-session marker this module's guards stamp into os.environ before any
+# test runs. A guard whose marker a test cannot see is blind, so the secret-env
+# scrub (shared/src/shared/pytest_secret_env.py) must leave each one in place;
+# shared/tests and orchestrator/tests check that over this tuple, which is where
+# a new marker joins.
+ISOLATION_ENV_MARKERS: tuple[str, ...] = (PYTEST_SESSION_TOKEN_ENV, LEAK_TOKEN_ENV)
 
 # The one script whose survivors are worth failing a run over.
 DRAIN_SCRIPT_CMDLINE_MARKER = 'restart-all-orchestrators.sh'
@@ -2183,7 +2226,7 @@ def leaked_drain_process_reason(leaks: list[tuple[int, str]]) -> str | None:
     return (
         f'this test run LEAKED {len(leaks)} drain-script process(es) (task 3798):\n'
         f'{listed}\n'
-        'Each carries this session\'s own DF_PYTEST_LEAK_TOKEN, so they are '
+        f'Each carries this session\'s own {LEAK_TOKEN_ENV}, so they are '
         'provably ours — not a concurrent worktree\'s run and not a genuine '
         'machine-operated --drain.\n'
         'Mechanism: a spawn whose timeout kill did not reach the process group. '
@@ -2892,7 +2935,7 @@ def _df_no_synthetic_heartbeats_in_live_fleet():
 
     DETECT-ONLY — it names the file and does NOT delete it, diverging from its
     sibling :func:`_df_no_leaked_drain_processes`, which reaps what it reports.
-    That guard can safely reap because its per-session ``DF_PYTEST_LEAK_TOKEN``
+    That guard can safely reap because its per-session ``DF_PYTEST_LEAK_TAG``
     proves a match belongs to THIS session.  A FILENAME carries no such token.
     ``data/fleet/`` is machine-global and cross-project, and
     ``merge_verify_breadth: "full"`` means several worktrees run this suite

@@ -1,7 +1,7 @@
 """Phase-1 integration gate for ``plans/server-side-api-error-handling-prd.md``.
 
 One simulated incident hour, driven once through the real harness, workflow,
-scheduler and escalation queue by ``_api_outage_harness.run_incident_burst``,
+scheduler and escalation queue by ``_api_outage_phase1_harness.run_incident_burst``,
 must satisfy boundary rows 1-5 together. Each assertion helper owns one row and
 prefixes its messages ``row N:`` so a failure names the row it broke.
 """
@@ -9,15 +9,17 @@ prefixes its messages ``row N:`` so a failure names the row it broke.
 from __future__ import annotations
 
 import pytest
-from _api_outage_harness import (
+from _api_outage_phase1_harness import (
     BURST_SIZE,
     KILLS_PER_TASK,
-    PROVIDER_529_ERROR,
     BurstLedger,
     DispatchRecord,
+    run_incident_burst,
+)
+from _api_outage_sim import (
+    PROVIDER_529_ERROR,
     incident_529_result,
     reify_4429_wedge_result,
-    run_incident_burst,
     sigkill_wedge_result,
 )
 from shared.cli_invoke import AgentFailureKind, classify_agent_failure, is_zero_output_timeout

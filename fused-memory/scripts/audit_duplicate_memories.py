@@ -214,12 +214,12 @@ from typing import Any
 from shared.cli_boundary import LoudArgumentParser, run_cli
 
 from fused_memory.canonical_marker import is_canonical
-from fused_memory.reconciliation.task_filter import (
+from fused_memory.reconciliation.recon_prose_grammar import (
     LIVE_TASK_STATUS_RE,
     POINT_IN_TIME_CHECK_RE,
     TASK_REF_RE,
     # `WIDE_CLAUSE_BOUNDARY_RE` is for ALLOWLISTED consumers only — an AST
-    # scan over `src/` and `scripts/` (tests/test_task_filter.py
+    # scan over `src/` and `scripts/` (tests/test_recon_prose_grammar.py
     # ::test_clause_split_re_has_no_out_of_module_consumers) enforces an
     # explicit allowlist, because the WIDENED splitter is only defensible for
     # callers that fail toward something self-healing. This module qualifies:
@@ -433,14 +433,14 @@ def _lexical_pairs_scored(
 
 
 # The live task-table fields a liveness snapshot reports, enumerated ONCE and
-# deliberately the SAME four `task_filter.LIVE_TASK_STATUS_RE` gates on, so
+# deliberately the SAME four `recon_prose_grammar.LIVE_TASK_STATUS_RE` gates on, so
 # "what counts as a live field" keeps one definition shared with the gate that
 # forces these observations into their durable point-in-time form.
 #
 # That alignment is now LOAD-BEARING, not merely tidy: both call sites below
 # prefilter on `LIVE_TASK_STATUS_RE`, which is only semantics-preserving while
 # every name here is one the imported gate also recognises in assignment form.
-# Adding a field here without the matching `task_filter` change would silently
+# Adding a field here without the matching `recon_prose_grammar` change would silently
 # start DROPPING real snapshots rather than counting them — the parametrized
 # premise guard in `TestLivenessDetectorRegexBudget` exists to catch exactly
 # that edit.
@@ -622,7 +622,7 @@ def extract_liveness_snapshot_fact(record: dict) -> str | None:
 
     * ``POINT_IN_TIME_CHECK_RE`` — the timestamped "liveness check performed
       <date>" framing. Requiring it is not incidental: gate 2628
-      (``task_filter.frames_live_task_status_as_current_fact``) BLOCKS the
+      (``recon_prose_grammar.frames_live_task_status_as_current_fact``) BLOCKS the
       bare current-fact framing in the four gated categories, so every
       liveness observation written since it landed necessarily carries this
       framing. Requiring it therefore costs no recall on the corpus this
@@ -791,9 +791,9 @@ def liveness_snapshot_subject_facts(
     unconditional *core_fact* bucket.
 
     The clause-scoped key comes from splitting the content with
-    ``task_filter.WIDE_CLAUSE_BOUNDARY_RE`` and reading each clause's task refs
+    ``recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`` and reading each clause's task refs
     (``TASK_REF_RE``) and ``<field>=<value>`` assignments separately — the
-    technique ``task_filter.find_conflicting_task_status_ids`` uses — unioned
+    technique ``recon_prose_grammar.find_conflicting_task_status_ids`` uses — unioned
     over the clauses that NAME the subject. A clause ``_readable_field_pairs``
     declines contributes nothing rather than a survivors-only fragment: the
     record-level gate has already proved every recognised field in the whole
@@ -942,7 +942,7 @@ def find_liveness_snapshot_recurrences(
 
     The core fact is keyed PER SUBJECT by ``liveness_snapshot_subject_facts``,
     which splits the content into clauses with
-    ``task_filter.WIDE_CLAUSE_BOUNDARY_RE`` and adds each subject's own
+    ``recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`` and adds each subject's own
     clause-scoped key beside the whole-record one — but only when BOTH of
     that function's gates hold: the DIVERGENCE gate
     (the record's union key names one field twice) and the FIELD-VOCABULARY
@@ -964,7 +964,7 @@ def find_liveness_snapshot_recurrences(
     (``TestLivenessSubjectFactsIsAdditive``).
 
     Clause scoping was INERT when the detector was first written:
-    ``task_filter``'s clause splitter split on EVERY ``.``, shattering
+    ``recon_prose_grammar``'s clause splitter split on EVERY ``.``, shattering
     ``dark-factory-orchestrator.yaml`` mid-sentence, and the real content
     writes ``task/94``, which ``TASK_REF_RE``'s separator did not match —
     together the EMPTY SET on all four real records. Task 3403 fixed both at

@@ -30,7 +30,8 @@ class TaskPriority:
     ``tier`` is the effective tier and ``base_tier`` the tier with pins
     ignored; :func:`read_task_priority` answers ``tier`` ``PINNED`` exactly
     when ``pin_order`` is set. ``pinned`` says the task's own override row is
-    pinned; ``age_anchor`` is when the task first became eligible.
+    pinned, and ``automatic_pin`` says that pin was set by an automatic owner,
+    not an operator; ``age_anchor`` is when the task first became eligible.
     """
 
     tier: str | None = None
@@ -38,6 +39,7 @@ class TaskPriority:
     base_tier: str | None = dataclasses.field(default=None, kw_only=True)
     pin_order: int | None = dataclasses.field(default=None, kw_only=True)
     age_anchor: datetime | None = dataclasses.field(default=None, kw_only=True)
+    automatic_pin: bool = dataclasses.field(default=False, kw_only=True)
 
 
 UNKNOWN_PRIORITY = TaskPriority()
@@ -72,6 +74,7 @@ def read_task_priority(lookup: TaskPriorityLookup | None, task_id: object) -> Ta
         base_tier=found.base_tier if isinstance(found.base_tier, str) else None,
         pin_order=_pin_order_of(tier, found.pin_order),
         age_anchor=found.age_anchor if _is_aware_datetime(found.age_anchor) else None,
+        automatic_pin=found.automatic_pin is True,
     )
 
 
@@ -122,17 +125,29 @@ def anchor_from_epoch(epoch: float) -> datetime | None:
         return None
 
 
+def tier_order(p: TaskPriority) -> tuple[int, int]:
+    """*p*'s place in the one tier order; smaller is higher. An unknown tier ranks as medium."""
+    rank = gate_rank(p.tier)
+    return (_UNKNOWN_TIER_RANK if rank is None else rank, p.pin_order or 0)
+
+
+def outranks(a: TaskPriority, b: TaskPriority) -> bool:
+    """*a* is strictly higher than *b*: a pin above every tier, the lower pin order between pins.
+
+    Age never counts.
+    """
+    return tier_order(a) < tier_order(b)
+
+
 def order_key(
     p: TaskPriority, *, now: datetime, waited_secs: float,
     promote_after_secs: float | None, fallback_anchor: datetime | None,
 ) -> tuple[int, int, float]:
     """*p*'s sort key at a later gate; smaller sorts first. Never raises."""
-    rank = gate_rank(p.tier)
-    promoted = _promoted_rank(
-        _UNKNOWN_TIER_RANK if rank is None else rank, waited_secs, promote_after_secs,
-    )
+    rank, pin_order = tier_order(p)
+    promoted = _promoted_rank(rank, waited_secs, promote_after_secs)
     age = task_age(p, now=now, fallback_anchor=fallback_anchor)
-    return (promoted, p.pin_order or 0, -age.secs)
+    return (promoted, pin_order, -age.secs)
 
 
 def _promoted_rank(rank: int, waited_secs: float, promote_after_secs: float | None) -> int:

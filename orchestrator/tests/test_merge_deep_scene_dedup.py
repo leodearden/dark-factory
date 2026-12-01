@@ -44,7 +44,6 @@ _Definition = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 
 SHARED_SCENE_LAYER: tuple[str, ...] = (
     # repo fixtures and builders
-    '_setup_repo',
     '_add_recording_seed_to_repo',
     '_commit_seed_script',
     'git_repo',
@@ -86,7 +85,6 @@ SHARED_SCENE_LAYER: tuple[str, ...] = (
 # recording seed, and a positional lane plus merge_first_enqueued_at/request_id.
 INVARIANT_GATE_LOCAL_BY_DESIGN: frozenset[str] = frozenset({
     'git_repo',
-    '_setup_repo',
     '_make_req',
 })
 

@@ -43,5 +43,8 @@
         ]
       }
     }
-  ]
+  ],
+  "task_facts": {
+    "unavailable": "no task store configured"
+  }
 }

@@ -584,9 +584,11 @@ class TestOneHost:
         result = await _bounded(rig.call())
 
         assert result.passed
-        assert rig.local.plans == [None]
+        [plan] = rig.local.plans
+        assert plan is not None and (plan.role, plan.task_id) == ('task', '7')
         [event] = rig.plan_events()
         assert (event['task_id'], event['role'], event['outcome']) == ('7', 'task', 'returned')
+        assert event['plan_id'] == plan.plan_id
         sidecar = rig.sidecar()
         assert (sidecar['reason'], sidecar['runner'], sidecar['remote_wait_secs']) == (
             'no_host', 'local', None,
@@ -1260,6 +1262,7 @@ class TestAroundTheClaim:
         await _bounded(local_holder.granted.wait())
         call = rig.start()
         await _bounded(remote.started.wait())
+        [race_turn] = rig.laptop.snapshot().holders
         younger = rig.hold_local(task_id='younger')
         await _until(lambda: _waiting(rig.local_gate, 'younger'))
 
@@ -1274,7 +1277,8 @@ class TestAroundTheClaim:
         await younger.leave()
         result = await _bounded(call)
         assert result.passed
-        assert rig.local.plans == [None]
+        [plan] = rig.local.plans
+        assert plan is not None and plan.plan_id != race_turn.request.plan_id
         sidecar = rig.sidecar()
         assert sidecar['reason'] == reason
         assert sidecar[parity_field] is not None

@@ -48,6 +48,7 @@ from types import MappingProxyType
 from typing import Any, Generic, TypeVar
 
 import httpx
+from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.process_identity import Liveness
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
@@ -82,7 +83,7 @@ PER_PROJECT_MCP_CALLS: tuple[str, ...] = (
 """The bounded OPERATIONS one project root can cost, as a roster.
 
 OPERATIONS, not HTTP requests, and the distinction is load-bearing: the status
-map is walked in :data:`~dashboard.data.tasks.STATUSES_SAFE_PAGE_SIZE` pages,
+map is walked in ``shared/src/shared/status_paging.py::STATUSES_SAFE_PAGE_SIZE`` pages,
 so ``get_statuses[walk]`` is ``ceil(N / 2000)`` requests on the wire — three on
 this repo's own tree. It is nonetheless ONE entry here because it is bounded as
 one, by a single ``asyncio.wait_for(PER_CALL_TIMEOUT)`` around the whole walk.
@@ -176,7 +177,7 @@ ROW_READ_FIELDS: tuple[str, ...] = (
     *(f'metadata.{key}' for key in (
         'files', 'train', 'external_deps', 'deferral', 'infra_hold',
         'task_kind', 'always_escalates', 'milestone', 'milestone_deps_satisfied_at',
-        'pending_since', 'pending_since_backfilled', 'source',
+        'pending_since', 'pending_since_backfilled', 'source', FOLLOWUP_HOLDER_METADATA_KEY,
         *LINEAGE_METADATA_KEYS,
     )),
 )

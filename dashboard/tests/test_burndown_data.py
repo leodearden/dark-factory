@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 import aiosqlite
 import httpx
 import pytest
+from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.task_statuses import ACTIVE, TaskStatus
 
 import dashboard.data.burndown as burndown_module
@@ -155,7 +156,7 @@ def _assert_one_gap(rows_by_project: dict[str, list], root, *reason_fragments: s
         assert fragment in (row['reason'] or ''), (
             f'{root}: reason {row["reason"]!r} does not carry {fragment!r}'
         )
-    for column in ('review', 'merge_deferred', 'infra_hold', 'in_progress_rows'):
+    for column in ('review', 'merge_deferred', 'infra_hold', 'in_progress_rows', 'held'):
         assert row[column] is None, f'{root}: gap row {column} must be NULL, got {row[column]!r}'
     return row
 
@@ -1967,6 +1968,145 @@ class TestCollectSnapshotWritesGapRows:
 
 
 # ---------------------------------------------------------------------------
+# held: pending tasks held behind the project's follow-up holder (task 8419)
+# ---------------------------------------------------------------------------
+
+_HOLDER_ID = 50
+_HOLDER_METADATA = {
+    FOLLOWUP_HOLDER_METADATA_KEY: {'project_id': 'p', 'minted_at': '2026-11-20T00:00:00+00:00'},
+}
+
+
+def _holder(task_id: int = _HOLDER_ID) -> dict:
+    return _raw_task(task_id, 'pending', metadata=_HOLDER_METADATA)
+
+
+async def _held_of(conn, root) -> int | None:
+    return _assert_one_value(await _rows_by_project(conn), root)['held']
+
+
+class TestCollectSnapshotWritesHeld:
+    """``held`` counts the PENDING rows whose dependencies name the holder.
+
+    Read from the snapshot unit's active rows, by the holder edge: NULL when no
+    holder row exists, 0 when a holder holds nothing.
+    """
+
+    async def test_held_counts_the_pending_dependents_of_the_holder(
+        self, burndown_env, dummy_client,
+    ):
+        _, config, conn = burndown_env
+        fixture = [
+            _holder(),
+            _raw_task(1, 'pending', dependencies=[_HOLDER_ID]),
+            _raw_task(2, 'pending', dependencies=[str(_HOLDER_ID), 7]),
+            _raw_task(3, 'pending', dependencies=[7, _HOLDER_ID]),
+            _raw_task(4, 'blocked', dependencies=[_HOLDER_ID]),
+            _raw_task(5, 'pending', dependencies=[7]),
+            _raw_task(7, 'pending'),
+        ]
+
+        await _collect(conn, config, dummy_client, _CannedStore({config.project_root: fixture}))
+
+        row = _assert_one_value(await _rows_by_project(conn), config.project_root)
+        assert row['held'] == 3
+        assert row['pending'] == 6
+
+    async def test_no_holder_row_is_null_beside_a_measured_pending(
+        self, burndown_env, dummy_client,
+    ):
+        _, config, conn = burndown_env
+        fixture = [_raw_task(1, 'pending', dependencies=[_HOLDER_ID]), _raw_task(2, 'pending')]
+
+        await _collect(conn, config, dummy_client, _CannedStore({config.project_root: fixture}))
+
+        row = _assert_one_value(await _rows_by_project(conn), config.project_root)
+        assert row['held'] is None
+        assert row['pending'] == 2
+
+    async def test_a_holder_with_no_dependents_holds_zero(self, burndown_env, dummy_client):
+        _, config, conn = burndown_env
+        fixture = [_holder(), _raw_task(1, 'pending')]
+
+        await _collect(conn, config, dummy_client, _CannedStore({config.project_root: fixture}))
+
+        assert await _held_of(conn, config.project_root) == 0
+
+    async def test_an_unmeasured_rows_half_is_a_gap_with_held_null(
+        self, burndown_env, dummy_client,
+    ):
+        _, config, conn = burndown_env
+        store = _CannedStore(
+            {config.project_root: [_holder(), _raw_task(1, 'pending', dependencies=[_HOLDER_ID])]},
+            fail_when=lambda root, tool: tool == 'get_tasks',
+            fail_with=PermissionError('rows denied'),
+        )
+
+        await _collect(conn, config, dummy_client, store)
+
+        _assert_one_gap(await _rows_by_project(conn), config.project_root, 'rows denied')
+
+    async def test_the_row_read_asks_for_the_holder_marker(self, burndown_env, dummy_client):
+        _, config, conn = burndown_env
+        store = _CannedStore({config.project_root: [_holder()]})
+
+        await _collect(conn, config, dummy_client, store)
+
+        (call,) = store.calls_to('get_tasks', config.project_root)
+        assert f'metadata.{FOLLOWUP_HOLDER_METADATA_KEY}' in call['args']['fields']
+
+    async def test_a_migrated_pre_eta_store_keeps_old_rows_null_and_writes_new_held(
+        self, tmp_path, dummy_client,
+    ):
+        db = tmp_path / 'pre_eta.db'
+        _pre_delta1_burndown_db(db)
+        project_root = tmp_path / 'project'
+        project_root.mkdir()
+        config = DashboardConfig(project_root=project_root)
+        store = _CannedStore({project_root: [
+            _holder(), _raw_task(1, 'pending', dependencies=[_HOLDER_ID]),
+        ]})
+
+        async with aiosqlite.connect(str(db)) as conn:
+            await ensure_snapshot_columns(conn)
+            await conn.commit()
+            await _collect(conn, config, dummy_client, store)
+            cur = await conn.execute('SELECT project_id, held FROM snapshots ORDER BY id')
+            rows = list(await cur.fetchall())
+
+        assert rows == [
+            (_PRE_DELTA1_ROW['project_id'], None),
+            (str(project_root.resolve()), 1),
+        ]
+
+    async def test_the_series_carries_held_with_null_where_unrecorded(self, tmp_path):
+        db = tmp_path / 'burndown.db'
+        _create_burndown_db(db)
+        conn = sqlite3.connect(str(db))
+        _insert_value(conn, 'proj', _hours_before_read(3), held=4)
+        _insert_value(conn, 'proj', _hours_before_read(2))
+        _insert_value(conn, 'proj', _hours_before_read(1), held=0)
+        conn.commit()
+        conn.close()
+
+        series = await _series_of(db)
+
+        assert series['held'] == [4, None, 0]
+        assert len(series['held']) == len(series['labels'])
+
+    async def test_an_unmigrated_peer_db_reads_held_none_per_row(self, tmp_path):
+        db = tmp_path / 'peer.db'
+        _migrated_pre_delta1_db(db)
+        assert 'held' not in _columns(db)
+
+        series = await _series_of(db)
+
+        assert len(series['labels']) == 1
+        assert series['held'] == [None]
+        assert series['pending'] == [_PRE_DELTA1_ROW['pending']]
+
+
+# ---------------------------------------------------------------------------
 # downsample
 # ---------------------------------------------------------------------------
 
@@ -2175,11 +2315,11 @@ class TestGetBurndownSeries:
         assert len(result['pending']) == 3
         # Exact inventory, so a key can neither vanish nor appear unnoticed.
         # The split + cap are task 3543's (see tests/test_burndown_parity_alarm.py
-        # for their semantics); the last four are task 5591's.
+        # for their semantics); the next four are task 5591's, and held is 8419's.
         assert set(result.keys()) == {
             'labels', 'done', 'cancelled', 'blocked', 'deferred', 'in_progress', 'pending',
             'in_progress_live', 'in_progress_stranded', 'concurrency_cap',
-            'review', 'merge_deferred', 'infra_hold', 'in_progress_rows',
+            'review', 'merge_deferred', 'infra_hold', 'in_progress_rows', 'held',
         }
 
     @pytest.mark.asyncio

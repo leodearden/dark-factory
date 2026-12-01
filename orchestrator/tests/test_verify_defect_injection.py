@@ -315,11 +315,15 @@ def _make_fixture_project(root: Path, *, registers_defect_marker: bool = False) 
     Without the plugin, its ``defect`` mark is unknown and ``filterwarnings =
     error`` makes that a collection error, so a run that injects nothing passes
     only when the project registers the marker itself, as every workspace member does.
+    Its sessions keep their basetemp inside the project, never in the host-wide pytest
+    temp root, whose exit-time cleanup of other sessions' dead dirs is unbounded; see
+    ``test_an_xdist_leg_resolves_its_pytest_basetemp_inside_the_fixture_project``.
     """
     root.mkdir(parents=True)
     own_defect = '    defect(ref): registered by the project\n' if registers_defect_marker else ''
     (root / 'pytest.ini').write_text(
-        '[pytest]\nmarkers =\n    own: the project\'s own marker\n'
+        '[pytest]\naddopts = --basetemp=.fixture-basetemp\n'
+        'markers =\n    own: the project\'s own marker\n'
         f'{own_defect}filterwarnings = error\npythonpath = .\n',
         encoding='utf-8',
     )
@@ -375,7 +379,10 @@ def _carries_plugin(cmd: str) -> bool:
 @pytest.mark.xdist_group('defect_plugin_real_pytest')
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 class TestVerifyLegInjectionEndToEnd:
-    @pytest.mark.parametrize('test_command', ['pytest', 'pytest -n 2'])
+    @pytest.mark.parametrize('test_command', [
+        pytest.param('pytest', id='serial'),
+        pytest.param('pytest -n 2', id='xdist'),
+    ])
     def test_shadow_mode_injects_and_the_map_lands_where_verify_looks(
         self, tmp_path, monkeypatch, test_command,
     ):
@@ -389,6 +396,53 @@ class TestVerifyLegInjectionEndToEnd:
         assert legs and all(_carries_plugin(cmd) for cmd, _ in legs), legs
         assert all(kw.get('defect_plugin') is True for _, kw in legs)
         assert json.loads(collection_map_path(report).read_text()) == _EXPECTED_FIXTURE_MAP
+
+    def test_an_xdist_leg_resolves_its_pytest_basetemp_inside_the_fixture_project(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.delenv('PYTHONPATH', raising=False)
+        contained = tmp_path / 'contained-temproot'
+        contained.mkdir()
+        monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(contained))
+        worktree = _make_fixture_project(tmp_path / 'worktree')
+        recorded = worktree / 'pkg' / 'tests' / 'session.json'
+        (recorded.parent / 'test_session.py').write_text(
+            'import json\nimport pathlib\n\nfrom xdist import get_xdist_worker_id\n\n\n'
+            'def test_records_its_session(request, tmp_path_factory):\n'
+            "    pathlib.Path(__file__).with_name('session.json').write_text(json.dumps({\n"
+            "        'basetemp': str(tmp_path_factory.getbasetemp()),\n"
+            "        'xdist_workerid': get_xdist_worker_id(request),\n"
+            "    }), encoding='utf-8')\n",
+            encoding='utf-8',
+        )
+
+        result, _ = _verify(
+            worktree, _make_config(worktree), 'pytest -n 2', junit_report=tmp_path / 'out' / 'r.xml',
+        )
+
+        assert result.passed, result.test_output
+        session = json.loads(recorded.read_text(encoding='utf-8'))
+        worker_id = session['xdist_workerid']
+        assert worker_id.startswith('gw'), (
+            'the recorder ran outside any xdist worker, so the leg was not the xdist '
+            "leg this test is about, and `.parent` below would name the session "
+            "basetemp's parent, not an xdist controller's basetemp "
+            f'(worker id {worker_id!r})'
+        )
+        worker_basetemp = Path(session['basetemp'])
+        assert worker_basetemp.name == f'popen-{worker_id}', (
+            "xdist no longer lays out a worker's basetemp as "
+            '<controller basetemp>/popen-<worker id>, so `.parent` below no longer '
+            f"names the controller's basetemp\nworker basetemp: {worker_basetemp}"
+        )
+        controller_basetemp = worker_basetemp.parent
+        assert controller_basetemp.is_relative_to(worktree.resolve()), (
+            'a nested xdist verify leg must resolve its basetemp inside the fixture '
+            'project: a basetemp under PYTEST_DEBUG_TEMPROOT makes a numbered dir '
+            "there and arms pytest's unbounded exit-time sweep of other sessions' "
+            f'dead dirs\ncontroller basetemp: {controller_basetemp}\n'
+            f'fixture project:     {worktree.resolve()}'
+        )
 
     def test_task_cost_archive_carries_the_map(self, tmp_path, monkeypatch):
         monkeypatch.delenv('PYTHONPATH', raising=False)

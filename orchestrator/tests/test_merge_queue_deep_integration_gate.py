@@ -306,6 +306,7 @@ from _merge_deep_scene import (
     _merge_commit_onto,
     _permit_census,
     _PermitCensus,
+    _record_inflight_verifies,
     _rev_parse,
     _shared_txt_with,
     _spy_advance_main,
@@ -406,9 +407,10 @@ def _conflicting_branch_content(
 
     *line* defaults to 5 — a line in the middle of the 20-line seed.  git's
     three-line diff context window makes edits near a file boundary conflict
-    with edits nominally several lines away (the gotcha :func:`_setup_repo`
-    documents), so a boundary default would hand callers accidental conflicts
-    between items this helper never named.
+    with edits nominally several lines away (the gotcha
+    ``_merge_deep_scene.py::DEEP_SCENE_SEED`` documents), so a boundary default
+    would hand callers accidental conflicts between items this helper never
+    named.
     """
     return {
         tid: ('shared.txt', _shared_txt_with(line, f'from-{tid}'))
@@ -2111,18 +2113,7 @@ async def _make_gate_scene(
 
     await scene.enqueue((*heads, *followers))
 
-    # The round recorder, installed ONCE — re-wrapping per round would capture
-    # the previous round's recorder as `real` and nest a wrapper deeper each
-    # round.
-    real_verify = worker.verify_dispatch.run_inflight_verify
-
-    async def _recording(_item, _lease, **kwargs):
-        rec = dict(kwargs)
-        scene.calls.append(rec)
-        rec['result'] = await real_verify(_item, _lease, **kwargs)
-        return rec['result']
-
-    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)
+    _record_inflight_verifies(worker, monkeypatch, scene.calls)
     scene.lane_acquires = _spy_spec_lane_acquire(git_ops, monkeypatch)
     scene.lane_releases = _spy_chain_lane_release(monkeypatch)
     scene.advance_calls = _spy_advance_main(git_ops, monkeypatch, hook=advance_hook)
@@ -2301,7 +2292,7 @@ class TestDeepScaleBuild:
 #       does not silently reprice the verify in either direction.
 #   (b) MARGIN  — the build that produces that tree finishes inside its own
 #       (much smaller) deadline with orders of magnitude to spare, and stamps
-#       what it cost where η1's dispatch-stall reader can find it.
+#       what it cost where η1's build-time reader can find it.
 #   (c) CLEAN TIMEOUT — when a deep tip verify DOES time out, it degrades
 #       through the EXISTING timeout path and no new one: the loop-breaker
 #       counter advances, nothing lands, no blocked outcome is rendered for
@@ -3592,6 +3583,11 @@ def _gate_sequence_transcript(scene: _GateScene) -> list[dict]:
 # variance is unrelated to the kill switch and would make an event-stream
 # golden flaky, so the row turns the cross-check OFF and pins a stream that was
 # then measured identical across three consecutive runs.
+#
+# A second scene choice, also NOT about the deep path: the narrow merge gate
+# (task 5411), which the live yaml turns on.  Its decision records a
+# ``merge_gate_resolution`` row the pre-PRD golden predates, so the row turns
+# the gate OFF too.
 # ═══════════════════════════════════════════════════════════════════════════
 
 _ROW7_FOLLOWERS = 7
@@ -3757,6 +3753,7 @@ class TestRow7KillSwitchByteIdentity:
         # reload does too (OrchestratorConfig is a plain mutable BaseModel), and
         # every enqueued request holds THIS object by reference.
         scene.config.verify_cross_check_remote_green = False
+        scene.config.narrow_merge_gate.enabled = False
         for tag in ('r1', 'r2', 'r3'):
             nxt = scene.worker._intake.pop_next_pickable()
             assert nxt is not None, (
@@ -4544,7 +4541,7 @@ Line 5 of 20 rather than line 1 or line 20: git's three-line diff context
 window makes edits near a file boundary conflict with edits that are nominally
 several lines away, and a conflict this file did not intend is exactly what
 would turn a "no skip-ahead" claim into an accident.  (The 20-line seed and the
-reason for it are documented on :func:`_setup_repo`.)
+reason for it are documented on ``_merge_deep_scene.py::DEEP_SCENE_SEED``.)
 """
 
 

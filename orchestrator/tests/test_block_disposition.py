@@ -109,7 +109,11 @@ class TestBlockDispositionShape:
         assert field_names == {
             'category', 'escalate_to_human', 'requeue_kind',
             'counts_against_requeue_cap', 'reason_prefix', 'block_class',
+            'requeue_cause',
         }
+
+    def test_requeue_cause_defaults_to_none(self):
+        assert self._make().requeue_cause is None
 
     def test_round_trips_its_fields(self):
         from orchestrator.unblock_types import BlockClass
@@ -907,6 +911,71 @@ class TestRunLevelRequeueOutcomeKindSingleSourced:
         assert report.outcome == WorkflowOutcome.REQUEUED
         assert report.reason == 'SENTINEL_hard_down'
 
+    async def test_requeue_cause_is_single_sourced_from_table(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """The clause stamps ``disp.requeue_cause``: a sentinel row naming a
+        cause the real WarmLanePoolExhausted row does not carry shows up on
+        the report (task 6771)."""
+        from orchestrator.git_ops import WarmLanePoolExhausted
+        from orchestrator.requeue_cause import RequeueCause
+        from orchestrator.unblock_types import BlockClass
+        from orchestrator.workflow_types import BlockDisposition, RequeueKind
+
+        sentinel = BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=False,
+            requeue_kind=RequeueKind.REQUEUE,
+            counts_against_requeue_cap=True,
+            reason_prefix='SENTINEL_cause',
+            block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.WARM_LANE_LOCK_TIMEOUT,
+        )
+        report = await self._run_forcing_warm_lane_exc(
+            tmp_path, monkeypatch,
+            WarmLanePoolExhausted('all lanes assigned'), sentinel,
+        )
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.WARM_LANE_LOCK_TIMEOUT
+
+    async def test_row_without_a_cause_requeues_unclassified(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        from orchestrator.git_ops import WarmLanePoolExhausted
+        from orchestrator.requeue_cause import RequeueCause
+        from orchestrator.unblock_types import BlockClass
+        from orchestrator.workflow_types import BlockDisposition, RequeueKind
+
+        sentinel = BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=False,
+            requeue_kind=RequeueKind.REQUEUE,
+            counts_against_requeue_cap=True,
+            reason_prefix='SENTINEL_no_cause',
+            block_class=BlockClass.AGENT_FAILURE,
+        )
+        report = await self._run_forcing_warm_lane_exc(
+            tmp_path, monkeypatch,
+            WarmLanePoolExhausted('all lanes assigned'), sentinel,
+        )
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.UNCLASSIFIED
+
+    async def test_terminal_report_without_a_cause_reads_unclassified(self):
+        """The report run() synthesizes for a REQUEUED exit that stashed none
+        passes no cause."""
+        from orchestrator.requeue_cause import RequeueCause
+        from orchestrator.workflow_types import TerminalReport, WorkflowState
+
+        report = TerminalReport(
+            outcome=WorkflowOutcome.REQUEUED,
+            reason='',
+            phase=WorkflowState.PLAN,
+            detail='',
+            category=None,
+        )
+        assert report.requeue_cause is RequeueCause.UNCLASSIFIED
+
 
 # ---------------------------------------------------------------------------
 # step-11: _mark_blocked threads disposition.block_class into the dry-run
@@ -1314,3 +1383,116 @@ class TestRestackFailureRows:
         assert disp.requeue_kind is RequeueKind.BLOCK
         assert disp.escalate_to_human is True
         assert disp.reason_prefix.startswith('Stack-base record unconfirmed')
+
+
+class TestRequeueClauseCauses:
+    """Every row the workflow's ``except (WarmLaneRequeue, RestackConflict)``
+    clause can reach names a structured :class:`RequeueCause` (task 6771).
+
+    That clause stamps ``disp.requeue_cause`` on its REQUEUED TerminalReport,
+    from where it reaches the retry_cap_exhausted escalation. A new
+    WarmLaneRequeue subclass without a cause fails here, the same way BD-2
+    catches a missing row.
+    """
+
+    @staticmethod
+    def _warm_lane_requeue_subclasses():
+        import orchestrator.git_ops as git_ops
+        from orchestrator.git_ops import WarmLaneRequeue
+
+        return [
+            t for t in _public_exception_types(git_ops)
+            if issubclass(t, WarmLaneRequeue) and t is not WarmLaneRequeue
+        ]
+
+    def test_every_warm_lane_requeue_subclass_names_a_cause(self):
+        from orchestrator.requeue_cause import RequeueCause
+        from orchestrator.workflow_types import classify_failure
+
+        subclasses = self._warm_lane_requeue_subclasses()
+        assert subclasses, 'sanity: git_ops must export WarmLaneRequeue subclasses'
+
+        missing = [
+            t.__qualname__ for t in subclasses
+            if not isinstance(classify_failure(t('x')).requeue_cause, RequeueCause)
+        ]
+        assert not missing, f'warm-lane rows with no requeue_cause: {missing}'
+
+    @staticmethod
+    def _restack_conflict_cause():
+        from orchestrator.branch_stack import RestackOutcome, RestackResult, restack_failure
+        from orchestrator.workflow_types import classify_failure
+
+        conflict = RestackResult(
+            outcome=RestackOutcome.CONFLICT, branch='task/D', worktree=Path('/wt/D'),
+            onto='b' * 40, upstream='a' * 40, old_tip='c' * 40, old_base='a' * 40,
+            conflicted_paths=('src/d.py',),
+        )
+        return classify_failure(restack_failure(conflict)).requeue_cause
+
+    def test_restack_conflict_names_its_cause(self):
+        from orchestrator.requeue_cause import RequeueCause
+
+        assert self._restack_conflict_cause() is RequeueCause.RESTACK_CONFLICT
+
+    def test_concrete_classes_map_to_pairwise_distinct_causes(self):
+        from orchestrator.workflow_types import classify_failure
+
+        causes = [
+            classify_failure(t('x')).requeue_cause
+            for t in self._warm_lane_requeue_subclasses()
+        ]
+        causes.append(self._restack_conflict_cause())
+        assert len(set(causes)) == len(causes), causes
+
+    @pytest.mark.parametrize(('exc_name', 'cause_name'), [
+        ('WarmLanePoolExhausted', 'WARM_LANE_POOL_EXHAUSTED'),
+        ('WarmLaneStealFailed', 'WARM_LANE_STEAL_FAILED'),
+        ('WarmLaneReseedContaminated', 'WARM_LANE_RESEED_CONTAMINATED'),
+        ('WarmLaneRequeue', 'WARM_LANE_DISK_PRESSURE'),
+    ])
+    def test_pinned_causes(self, exc_name: str, cause_name: str):
+        import orchestrator.git_ops as git_ops
+        from orchestrator.requeue_cause import RequeueCause
+        from orchestrator.workflow_types import classify_failure
+
+        exc = getattr(git_ops, exc_name)('x')
+        assert classify_failure(exc).requeue_cause is RequeueCause[cause_name]
+
+    def test_bare_warm_lane_requeue_aliases_the_disk_pressure_row(self):
+        from orchestrator.git_ops import WarmLaneDiskPressure, WarmLaneRequeue
+        from orchestrator.workflow_types import classify_failure
+
+        assert (
+            classify_failure(WarmLaneRequeue('x')).requeue_cause
+            is classify_failure(WarmLaneDiskPressure('x')).requeue_cause
+        )
+
+    def test_block_rows_carry_no_cause(self):
+        from shared.cli_invoke import AllAccountsCappedException
+
+        from orchestrator.branch_stack import RestackBlocked
+        from orchestrator.workflow_types import _lookup_disposition, classify_failure
+
+        assert classify_failure(RuntimeError('x')).requeue_cause is None
+        capped = AllAccountsCappedException(
+            retries=5, elapsed_secs=120.5, label='Task 7 [impl]',
+        )
+        assert classify_failure(capped).requeue_cause is None
+        restack_blocked = _lookup_disposition(RestackBlocked)
+        assert restack_blocked is not None
+        assert restack_blocked.requeue_cause is None
+
+    def test_requeue_cause_is_json_plain(self):
+        import json
+
+        from orchestrator.requeue_cause import RequeueCause
+
+        assert json.loads(json.dumps(RequeueCause.WARM_LANE_STEAL_FAILED)) == (
+            'warm_lane_steal_failed'
+        )
+        assert RequeueCause.UNCLASSIFIED == 'unclassified'
+        assert RequeueCause.MODULE_LOCK_CONFLICT == 'module_lock_conflict'
+        assert RequeueCause.PROVIDER_SERVER_ERROR == 'provider_server_error'
+        assert RequeueCause.REVIEWER_TRANSIENT == 'reviewer_transient'
+        assert RequeueCause.RESTACK_CONFLICT == 'restack_conflict'

@@ -870,7 +870,7 @@ class TestTaskTerminalStaleness:
         a regex name it would no longer be spelling.
         """
         m = _mod()
-        from fused_memory.reconciliation import task_filter
+        from fused_memory.reconciliation import recon_prose_grammar
 
         calls: list[str] = []
 
@@ -878,7 +878,7 @@ class TestTaskTerminalStaleness:
             calls.append(text)
             return True
 
-        monkeypatch.setattr(task_filter, 'frames_live_task_status_as_current_fact', _spy)
+        monkeypatch.setattr(recon_prose_grammar, 'frames_live_task_status_as_current_fact', _spy)
         obs = m.terminal_staleness([_record('rec-1', 'Task 4802 whatever')], {'4802': 'done'})
         assert calls == ['Task 4802 whatever']
         assert obs.stale == 1

@@ -310,7 +310,8 @@ live read of the owner; it stamps the task's merge commit from that read (`metad
 and a `done` task with no recorded commit still resolves, so the commit is never a precondition.
 Today the close is lazy only: `open_debt` makes it at the next suppression of the same test, which a
 real fix prevents, so a fixed test's row stays open until task θ (3792) lands the eager periodic
-sweep. The agent's duty is the same either way: keep the test's pytest node-id byte-identical, since
+sweep. (Amended 2026-11-24: the eager close landed separately as task 8409,
+`flake_debt_drain.py::DebtResolutionSweep`, hourly; 3792 keeps the health classes.) The agent's duty is the same either way: keep the test's pytest node-id byte-identical, since
 `flake_debt.test_id` is the primary key and a renamed, parametrized or re-classed test orphans the row
 and hides a recurrence.
 
@@ -340,6 +341,7 @@ first-class feed into the ledger without dark-factory reading reify's JSONL at a
 | **`await_preexisting_main_hotfix`'s wait-state instruction** | Owned by task **3774** (pending). See §7 — the fence is reciprocal and already written on 3774's side. |
 | **A quarantine lane** (known-flaky tests excluded from the merge gate entirely) | Considered and **held**: highest damage-limitation, highest rot risk. Revisit only with ledger data in hand — which this PRD produces. |
 | **A dashboard surface** | The operator read path here is the CLI report (task ι) plus the task tree and L2 queue. A dashboard panel would be a second consumer of the same tables and belongs to a dashboard PRD. |
+| **Quarantining a defect-marked test** | A defect-marked test (`plans/defect-tests-prd.md`) is ineligible for any quarantine lane, this held one included, should it ever be revisited. Ledger suppression does not shrink the defect keep-ratchet: a suppressed flake still counts as a kept defect test. |
 | **Pruning `flake_occurrence`** | Consistent with `events`, which is also unpruned (§4). Named as accepted debt in §11, not silently inherited. |
 
 ---

@@ -86,6 +86,7 @@ __all__ = [
     'ProposalLimits',
     'ProposalShapeCode',
     'build_consolidation_result',
+    'claim_problems',
     'proposal_shape_codes',
     'validate_consolidate_args',
     'validate_proposal_args',
@@ -296,7 +297,7 @@ _OP_LABELS = _ArmLabels(tool='consolidate_memories', member_arm='retain')
 _PROPOSAL_LABELS = _ArmLabels(tool='propose_consolidation', member_arm='member_ids')
 
 
-def _claim_problems(claim: str, topic: str, *, max_chars: int) -> list[str]:
+def _claim_problems(claim: str, topic: str | None, *, max_chars: int) -> list[str]:
     """The ONE home of the five claim-shape rules. Collects, never short-circuits.
 
     A claim becomes the auto-consolidated canonical's first paragraph verbatim
@@ -350,6 +351,15 @@ def _claim_problems(claim: str, topic: str, *, max_chars: int) -> list[str]:
         )
 
     return problems
+
+
+def claim_problems(claim: str, topic: str | None, limits: ProposalLimits) -> list[str]:
+    """The claim arm under *limits*: every problem with *claim*, empty when it passes.
+
+    Bound with ``functools.partial(limits=...)`` it is the adjudicator's
+    ``ClaimCheck`` (``reconciliation/consolidation_adjudicator.py::ClaimCheck``).
+    """
+    return _claim_problems(claim, topic, max_chars=limits.claim_max_chars)
 
 
 def _member_count_problems(

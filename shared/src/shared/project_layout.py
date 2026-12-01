@@ -13,6 +13,7 @@ from pathlib import Path
 __all__ = [
     'ESCALATION_QUEUE_RELPATH',
     'KNOWN_PROJECT_ROOTS_ENV',
+    'MARKUP_GUARD_JOURNAL_RELPATH',
     'CheckoutRootError',
     'StrPath',
     'agent_transcripts_dir',
@@ -20,9 +21,11 @@ __all__ = [
     'escalation_queue_dir',
     'known_project_roots',
     'main_checkout_of',
+    'markup_guard_journal_dir',
     'offline_lane_dir',
     'orchestrator_data_dir',
     'park_eviction_requests_db',
+    'reconciliation_ledger_db',
     'reconciliation_tickets_db',
     'runs_db',
     'scheduler_eligibility_db',
@@ -34,6 +37,7 @@ __all__ = [
 ]
 
 ESCALATION_QUEUE_RELPATH = 'data/escalations'
+MARKUP_GUARD_JOURNAL_RELPATH = 'data/orchestrator/markup-guard'
 KNOWN_PROJECT_ROOTS_ENV = 'DASHBOARD_KNOWN_PROJECT_ROOTS'
 
 StrPath = str | os.PathLike[str]
@@ -53,6 +57,11 @@ def agent_transcripts_dir(root: StrPath) -> Path:
 
 def offline_lane_dir(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'offline-lane'
+
+
+def markup_guard_journal_dir(root: StrPath) -> Path:
+    """Beside agent-transcripts, under the repo-root-gitignored /data/, so a journal line never reaches a diff or a verify."""
+    return Path(root) / MARKUP_GUARD_JOURNAL_RELPATH
 
 
 def verify_logs_dir(root: StrPath) -> Path:
@@ -90,6 +99,11 @@ def tasks_db(root: StrPath) -> Path:
 def reconciliation_tickets_db(root: StrPath) -> Path:
     """fused-memory's tickets.db at its DEFAULT reconciliation.data_dir; a configured data_dir moves it."""
     return Path(root) / 'data' / 'reconciliation' / 'tickets.db'
+
+
+def reconciliation_ledger_db(root: StrPath) -> Path:
+    """fused-memory's recon ledger (reconciliation.db, holding the recon_ledger table) at its DEFAULT reconciliation.data_dir; a configured data_dir moves it."""
+    return Path(root) / 'data' / 'reconciliation' / 'reconciliation.db'
 
 
 def known_project_roots(environ: Mapping[str, str] = os.environ) -> tuple[Path, ...]:

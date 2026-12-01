@@ -18,6 +18,7 @@ import json
 import logging
 import shlex
 import subprocess
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,11 +39,20 @@ from _verify_artifact_fixtures import (
     registry_config,
 )
 from _verify_cache_fixtures import TEST_CODE
+from _verify_cache_units import record_entry, unit_key
 
 from orchestrator import task_verify_dispatch
-from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, apply_reload
+from orchestrator.config import (
+    GitConfig,
+    MergeScreenConfig,
+    ModuleConfig,
+    OrchestratorConfig,
+    VerifyCacheConfig,
+    apply_reload,
+)
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
 from orchestrator.task_verify_dispatch import (
     CrossCheck,
     DispatchDecision,
@@ -56,7 +66,12 @@ from orchestrator.task_verify_spec import (
     task_spec_from_json,
 )
 from orchestrator.verify import VerifyInfraError, VerifyResult, run_scoped_verification
-from orchestrator.verify_admission_gate import AdmissionPlan
+from orchestrator.verify_admission_gate import (
+    AdmissionPlan,
+    AdmissionPriorityWiring,
+    AdmissionRequest,
+)
+from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
@@ -379,7 +394,8 @@ class _Hooks:
 class _LocalRun:
     """A recording stand-in for run_scoped_verification; *body*, when set, is
     awaited with the call's admission plan before the verdict. Each call's
-    ``verify_cache`` is kept apart in *caches*, so *calls* compares as before."""
+    ``verify_cache`` and ``admission_plan`` are kept apart in *caches* and
+    *plans*, so *calls* compares as before."""
 
     def __init__(self, observe: Callable[[], object]) -> None:
         self.result = _result(True, summary='local verdict')
@@ -388,14 +404,18 @@ class _LocalRun:
         self.body: Callable[[AdmissionPlan], Awaitable[None]] | None = None
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.caches: list[CacheAccess | None] = []
+        self.plans: list[AdmissionPlan | None] = []
         self.observed: list[object] = []
 
     async def __call__(self, *args: Any, **kwargs: Any) -> VerifyResult:
         self.caches.append(kwargs.pop('verify_cache', None))
+        plan = kwargs.pop('admission_plan', None)
+        self.plans.append(plan)
         self.calls.append((args, kwargs))
         self.observed.append(self.observe())
         if self.body is not None:
-            await self.body(kwargs['admission_plan'])
+            assert plan is not None, 'a local run with a body carries an admission plan'
+            await self.body(plan)
         if self.raises is not None:
             raise self.raises
         return self.result
@@ -420,6 +440,9 @@ class _Harness:
     archive_root: Path
     policy: TaskVerifyPolicy
     built: list[RemoteRunner]
+    tiers: dict[str, TaskPriority]
+    picks: list[TaskPriority]
+    wiring: AdmissionPriorityWiring
     dispatcher: Any = None
 
     def kwargs(self, **overrides: Any) -> dict[str, Any]:
@@ -438,12 +461,16 @@ class _Harness:
         return (self.repo, self.config, self.modules), self.kwargs(**overrides)
 
     def only_local_call_with_a_plan(self, **overrides: Any) -> AdmissionPlan:
-        """The one local run's call, which carries the race's plan; returns that plan."""
-        [(args, kwargs)] = self.local.calls
-        plan = kwargs.pop('admission_plan')
-        assert (args, kwargs) == self.expected_call(**overrides)
+        """The one local run's call and the dispatcher-born plan it carried; returns that plan."""
+        assert self.local.calls == [self.expected_call(**overrides)]
+        [plan] = self.local.plans
+        return self.born_here(plan, task_id=overrides.get('task_id', '7'))
+
+    def born_here(self, plan: AdmissionPlan | None, *, task_id: str = '7') -> AdmissionPlan:
+        """*plan*, asserted to be one this dispatcher began for *task_id*, wired for priority."""
         assert isinstance(plan, AdmissionPlan)
-        assert (plan.role, plan.task_id) == ('task', overrides.get('task_id', '7'))
+        assert (plan.role, plan.task_id) == ('task', task_id)
+        assert plan.priority_wiring is self.wiring
         return plan
 
     def laptop_turns(self) -> tuple[int, int]:
@@ -472,8 +499,9 @@ def _harness(
     runner_kwargs: dict[str, Any] | None = None,
     config: OrchestratorConfig | None = None,
     verify_cache: CacheAccess | None = None,
+    extra_seed: tuple[tuple[str, str], ...] = (),
 ) -> _Harness:
-    repo = seed_repo(tmp_path / 'repo', _SEED)
+    repo = seed_repo(tmp_path / 'repo', RepoSeed(files=(*_SEED.files, *extra_seed), message=_SEED.message))
     base = _git(repo, 'rev-parse', 'HEAD')
     _git(repo, 'checkout', '-q', '-b', 'task')
     tip = _commit_on_task_branch(repo, touch, 'CHANGED = 2\n')
@@ -495,6 +523,11 @@ def _harness(
         remotes, runner_for=runner_for, quarantine=quarantine,
         on_unavailable=hooks.on_unavailable, probe_sleep=_no_sleep,
     )
+    tiers = {'7': TaskPriority(tier='high', pinned=False, base_tier='high')}
+    picks: list[TaskPriority] = []
+    wiring = AdmissionPriorityWiring(
+        lookup=lambda task_id: tiers.get(task_id, UNKNOWN_PRIORITY), note_pick=picks.append,
+    )
     harness = _Harness(
         repo=repo, base=base, tip=tip,
         config=config if config is not None else OrchestratorConfig(
@@ -507,11 +540,12 @@ def _harness(
         quarantine=quarantine, pool=pool, hooks=hooks, transport=transport,
         local=_LocalRun(lambda: dict(pool.holders())),
         archive_root=tmp_path / 'verify-logs', policy=policy, built=built,
+        tiers=tiers, picks=picks, wiring=wiring,
     )
     harness.dispatcher = task_verify_dispatch.TaskVerifyDispatcher(
         pool, GitOps(GitConfig(main_branch='main'), repo),
         policy_of=lambda _config: harness.policy, run_local=harness.local,
-        verify_cache=verify_cache,
+        verify_cache=verify_cache, priority_wiring=wiring,
     )
     return harness
 
@@ -595,6 +629,42 @@ class TestLocalArmsJoinTheTaskCache:
         assert h.local.caches == [None]
 
 
+@pytest.mark.asyncio
+class TestTheRemoteArmShipsAViewOfTheTaskCache:
+    """Task 9123 (A5): the remote leg ships a view of the dispatcher's own cache, and none outside it."""
+
+    async def test_a_dispatcher_in_the_cache_ships_its_registrys_greens_under_the_configs_mode(
+        self, tmp_path: Path,
+    ) -> None:
+        access = _access(tmp_path)
+        assert access.registry is not None
+        green = await record_entry(access.registry, unit_key('module:orchestrator:test'))
+        config = OrchestratorConfig(
+            git=GitConfig(main_branch='main'), verify_env_probes=[],
+            verify_cache=VerifyCacheConfig(task_mode=CacheMode.ON, remote_task_mode=CacheMode.ON),
+        )
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))),
+            verify_cache=access, config=config,
+        )
+
+        await h.call()
+
+        assert h.only_sidecar()['reason'] == 'remote'
+        view = _sent_spec(h.transport).verify_cache
+        assert view is not None
+        assert view.mode is CacheMode.ON
+        assert green.candidate in view.candidates
+
+    async def test_a_dispatcher_outside_the_cache_ships_no_view(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
+
+        await h.call()
+
+        assert h.only_sidecar()['reason'] == 'remote'
+        assert _sent_spec(h.transport).verify_cache is None
+
+
 # ---------------------------------------------------------------------------
 # Routing that never reaches a remote
 # ---------------------------------------------------------------------------
@@ -608,7 +678,7 @@ class TestLocalRoutes:
         result = await h.call()
 
         assert result is h.local.result
-        assert h.local.calls == [h.expected_call()]
+        h.only_local_call_with_a_plan()
         assert not h.archive_root.exists()
         assert h.transport.log == []
         assert h.built == []
@@ -633,7 +703,7 @@ class TestLocalRoutes:
         result = await h.call(**overrides)
 
         assert result is h.local.result
-        assert h.local.calls == [h.expected_call(**overrides)]
+        h.only_local_call_with_a_plan(**overrides)
         sidecar = h.only_sidecar()
         assert sidecar['reason'] == 'not_eligible'
         assert sidecar['decision'] == 'local'
@@ -677,7 +747,7 @@ class TestLocalRoutes:
         result = await h.call(task_files=None)
 
         assert result is h.local.result
-        assert h.local.calls == [h.expected_call(task_files=None)]
+        h.only_local_call_with_a_plan(task_files=None)
         sidecar = h.only_sidecar()
         assert (sidecar['reason'], sidecar['decision']) == ('not_eligible', 'local')
         assert (sidecar['tip_sha'], sidecar['base_sha']) == (tip, None)
@@ -693,7 +763,7 @@ class TestLocalRoutes:
         result = await h.call()
 
         assert result is h.local.result
-        assert h.local.calls == [h.expected_call()]
+        h.only_local_call_with_a_plan()
         sidecar = h.only_sidecar()
         assert (sidecar['reason'], sidecar['decision'], sidecar['runner']) == (
             'dispatcher_error', 'local', 'local',
@@ -704,13 +774,13 @@ class TestLocalRoutes:
         assert warning.levelno == logging.WARNING
         assert warning.exc_info is not None
 
-    async def test_no_remote_host_runs_locally_inline_with_no_plan(self, tmp_path: Path) -> None:
+    async def test_no_remote_host_runs_locally_inline_with_a_fresh_plan(self, tmp_path: Path) -> None:
         h = _harness(tmp_path, TaskVerifyPolicy(host_policy='remote_all'), remotes=())
 
         result = await h.call()
 
         assert result is h.local.result
-        assert h.local.calls == [h.expected_call()]
+        h.only_local_call_with_a_plan()
         sidecar = h.only_sidecar()
         assert (sidecar['reason'], sidecar['decision'], sidecar['runner']) == (
             'no_host', 'local', 'local',
@@ -1058,6 +1128,129 @@ class TestArtifactConsumerWidening:
         assert (sidecar['reason'], sidecar['decision']) == ('not_eligible', 'local')
         assert h.transport.log == []
         assert h.local.calls == [h.expected_call(task_files=[UNBLOCK_SKILL])]
+
+
+# ---------------------------------------------------------------------------
+# The merge screen widens the dispatched module set (task 7920)
+# ---------------------------------------------------------------------------
+
+_SCREEN_SEED = (
+    (
+        'scripts/merge_screen.yaml',
+        'checks:\n  - id: ratchet\n    module: scripts\n    node_ids:\n'
+        '      - scripts/tests/test_gate.py::test_gate\n',
+    ),
+    ('scripts/tests/test_gate.py', 'def test_gate():\n    pass\n'),
+)
+_GHOST_CHECK = '  - id: ghost\n    module: tests/scripts\n    node_ids:\n      - tests/scripts/test_ghost.py\n'
+_UNOWNED_PY = 'skills/x.py'
+
+
+def _screen_config() -> OrchestratorConfig:
+    return registry_config(
+        ARTIFACT_MODULES, git=GitConfig(main_branch='main'), verify_env_probes=[],
+        merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml'),
+    )
+
+
+def _with_ghost(seed: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+    (manifest_path, manifest), *files = seed
+    return ((manifest_path, manifest + _GHOST_CHECK), *files)
+
+
+@pytest.mark.asyncio
+class TestMergeScreenWidening:
+    async def test_the_remote_spec_ships_the_screen_modules_an_orchestrator_diff_demands(
+        self, tmp_path: Path,
+    ) -> None:
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_all'),
+            transport=_Transport(verify=_answers(_result(True))),
+            modules=[ARTIFACT_ORCH_MC], config=_screen_config(), extra_seed=_SCREEN_SEED,
+        )
+
+        result = await h.call()
+
+        assert result.passed is True
+        assert h.only_sidecar()['reason'] == 'remote'
+        spec = _sent_spec(h.transport)
+        assert tuple(vc.prefix for vc in spec.verify_commands) == ('orchestrator', 'scripts')
+
+    async def test_the_screen_is_evaluated_off_the_event_loop_thread(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_all'),
+            transport=_Transport(verify=_answers(_result(True))),
+            modules=[ARTIFACT_ORCH_MC], config=_screen_config(), extra_seed=_with_ghost(_SCREEN_SEED),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await h.call()
+
+        screen_warnings = [record for record in caplog.records if 'merge screen' in record.getMessage()]
+        assert screen_warnings
+        assert all(record.thread != threading.get_ident() for record in screen_warnings)
+        spec = _sent_spec(h.transport)
+        assert tuple(vc.prefix for vc in spec.verify_commands) == ('orchestrator', 'scripts')
+
+    async def test_the_dispatchers_log_names_each_noted_checks_cause(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_all'),
+            transport=_Transport(verify=_answers(_result(True))),
+            modules=[ARTIFACT_ORCH_MC], config=_screen_config(), extra_seed=_with_ghost(_SCREEN_SEED),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await h.call()
+
+        messages = [record.getMessage() for record in caplog.records if 'merge screen' in record.getMessage()]
+        assert any('ghost: ' in message and 'tests/scripts/test_ghost.py is not in the tree' in message for message in messages)
+
+    async def test_remote_modules_eligibility_keys_on_the_tasks_own_modules_not_its_screen(
+        self, tmp_path: Path,
+    ) -> None:
+        orchestrator_check = (
+            '  - id: wire\n    module: orchestrator\n    node_ids:\n      - tests/test_wire.py::test_wire\n'
+        )
+        (manifest_path, manifest), *files = _SCREEN_SEED
+        scripts_py = 'scripts/tool.py'
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_modules', remote_modules=('orchestrator',)),
+            touch=scripts_py, modules=[ARTIFACT_SCRIPTS_MC], config=_screen_config(),
+            extra_seed=(
+                (manifest_path, manifest + orchestrator_check), *files,
+                ('orchestrator/tests/test_wire.py', 'def test_wire():\n    pass\n'),
+                (scripts_py, 'CHANGED = 1\n'),
+            ),
+        )
+
+        result = await h.call(task_files=[scripts_py])
+
+        assert result is h.local.result
+        sidecar = h.only_sidecar()
+        assert (sidecar['reason'], sidecar['decision']) == ('not_eligible', 'local')
+        assert h.transport.log == []
+
+    async def test_a_diff_whose_source_no_module_owns_evaluates_no_screen(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        h = _harness(
+            tmp_path, TaskVerifyPolicy(host_policy='remote_all'), touch=_UNOWNED_PY,
+            transport=_Transport(verify=_answers(_result(True))),
+            modules=[ARTIFACT_ORCH_MC], config=_screen_config(),
+            extra_seed=(*_with_ghost(_SCREEN_SEED), (_UNOWNED_PY, 'CHANGED = 1\n')),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await h.call(task_files=[_UNOWNED_PY])
+
+        assert [record for record in caplog.records if 'merge screen' in record.getMessage()] == []
+        spec = _sent_spec(h.transport)
+        assert tuple(vc.prefix for vc in spec.verify_commands) == ('orchestrator',)
+
 
 
 # ---------------------------------------------------------------------------
@@ -1426,6 +1619,32 @@ class TestParity:
         assert sidecar['cross_check'] is None
         _assert_turn_left(h)
 
+    @pytest.mark.parametrize(('knobs', 'remote'), [
+        pytest.param({'cross_check_every_n': 1}, _result(True), id='cross_check'),
+        pytest.param(
+            {'red_confirms_locally': True}, _result(False, category='test_failure'), id='red_confirm',
+        ),
+    ])
+    async def test_a_parity_rerun_takes_a_fresh_plan_of_its_own(
+        self, tmp_path: Path, knobs: dict[str, Any], remote: VerifyResult,
+    ) -> None:
+        h = _harness(tmp_path, dataclasses.replace(_ORCH_ONLY, **knobs))
+        turns: list[AdmissionRequest] = []
+
+        async def remote_verdict(argv: list[str]) -> tuple[int, str, str]:
+            turns.extend(holder.request for holder in h.pool.gate('laptop').snapshot().holders)
+            return 0, result_to_json(remote), ''
+
+        h.transport.verify = remote_verdict
+
+        result = await h.call()
+
+        assert result is h.local.result
+        [race_turn] = turns
+        assert race_turn.priority_wiring is h.wiring
+        plan = h.only_local_call_with_a_plan()
+        assert plan.plan_id != race_turn.plan_id
+
     async def test_a_remote_green_is_not_confirmed_locally(self, tmp_path: Path) -> None:
         policy = dataclasses.replace(_ORCH_ONLY, red_confirms_locally=True)
         h = _harness(tmp_path, policy, transport=_Transport(verify=_answers(_result(True))))
@@ -1575,3 +1794,39 @@ class TestStaleDecisionAfterRollback:
         assert h.local.calls == [h.expected_call(), h.expected_call()]
         assert len(h.sidecars()) == 1
         assert h.dispatcher.decision_for('7', 1) is None
+
+
+# ---------------------------------------------------------------------------
+# Task 8261: a granted remote turn reports what its priority pick read
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestRemotePriorityPick:
+    async def test_a_remote_turn_granted_under_priority_reports_one_pick(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(
+            git=GitConfig(main_branch='main'), verify_env_probes=[], verify_admission_order='priority',
+        )
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))), config=config,
+        )
+
+        result = await h.call()
+
+        assert result.passed is True
+        assert h.only_sidecar()['reason'] == 'remote'
+        assert h.picks == [h.tiers['7']]
+
+    async def test_a_remote_turn_granted_under_arrival_reports_nothing(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(
+            git=GitConfig(main_branch='main'), verify_env_probes=[], verify_admission_order='arrival',
+        )
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))), config=config,
+        )
+
+        result = await h.call()
+
+        assert result.passed is True
+        assert h.only_sidecar()['reason'] == 'remote'
+        assert h.picks == []

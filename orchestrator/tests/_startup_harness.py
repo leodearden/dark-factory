@@ -34,6 +34,7 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('1c0b', '_file_restored_pause_escalation'),
     ('1c1g', '_run_interactive_worktree_reaper_pass'),
     ('1c1h', '_run_leftover_verify_scope_reaper_pass'),
+    ('1c1h-t3-sweep', '_sweep_t3_sessions'),
     ('1c1i', '_ensure_project_slice_weight'),
     ('2c', '_recover_crashed_tasks'),
     ('2c2', '_reconcile_lane_checkouts'),
@@ -47,7 +48,7 @@ SYNC_STEPS = frozenset({
     '_file_restored_pause_escalation', '_inherit_pending_streak_alarms',
 })
 #: Table steps the fixtures run for real against their mocked services.
-UNSTUBBED_STEPS = frozenset({'1b', '1b-crash-loop', '2f'})
+UNSTUBBED_STEPS = frozenset({'1b', '1b-crash-loop', '2c0-first-eligible-seed', '2f'})
 
 _SCENE_GIT = GitConfig(
     main_branch='main', branch_prefix='task/', remote='origin',

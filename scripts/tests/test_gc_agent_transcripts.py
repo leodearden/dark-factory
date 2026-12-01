@@ -447,7 +447,7 @@ def test_default_constants_match_orchestrator_config():
     # test_max_task_dirs_is_derived_from_live_archive_rate below. Kept as exact
     # equality on both sides: this guard exists to catch one site moving
     # without the others, which an inequality would let through.
-    assert gct.DEFAULT_MAX_TASK_DIRS == RetentionConfig().max_task_dirs == 50000
+    assert gct.DEFAULT_MAX_TASK_DIRS == RetentionConfig().max_task_dirs == 100000
 
 
 # ---------------------------------------------------------------------------
@@ -777,13 +777,13 @@ def test_required_max_task_dirs_is_falsifiable_against_a_known_peak(tmp_path):
 
     # AND THE SHIPPED CAP ITSELF IS REACHABLE. The two assertions above show
     # the COMPARISON can go either way; this one shows the live guard's actual
-    # subject can. A plausible throughput rise — ~2x today's measured peak,
-    # against a peak that already moved 71 -> ~90/day in the 15 days between
-    # the PRD's measurement and this task's — really does exceed the cap we
-    # ship. Without this, raising DEFAULT_MAX_TASK_DIRS to 10**9 would leave
-    # every test in this file green while the live guard became permanently
-    # vacuous, which is the exact failure mode this section exists to rule out.
-    doubled_peak = 200
+    # subject can. A plausible throughput rise — twice the module's recorded
+    # measurement, read from the module rather than copied here so one
+    # re-derivation updates one place — really does exceed the cap we ship.
+    # Without this, raising DEFAULT_MAX_TASK_DIRS to 10**9 would leave every
+    # test in this file green while the live guard became permanently vacuous,
+    # which is the exact failure mode this section exists to rule out.
+    doubled_peak = 2 * gct.MEASURED_PEAK_PER_DAY
     required_at_doubled_peak = gct.required_max_task_dirs(
         doubled_peak, gct.DEFAULT_MAX_AGE_DAYS, gct.RETENTION_SAFETY_FACTOR
     )
@@ -794,8 +794,32 @@ def test_required_max_task_dirs_is_falsifiable_against_a_known_peak(tmp_path):
         "no realistic archive rate can trip the live derived-bound guard, "
         "which makes that guard vacuous. Either the cap was raised far beyond "
         "its derivation, or this test's reference peak needs re-deriving from "
-        "a fresh measurement (see the RETENTION_SAFETY_FACTOR comment in "
-        "scripts/gc_agent_transcripts.py)."
+        "a fresh measurement (see "
+        "scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY)."
+    )
+
+
+def test_shipped_cap_clears_the_recorded_peak_measurement():
+    """The shipped cap holds a full age window at the last RECORDED live peak.
+
+    Host-independent: the live guard skips wherever there is no archive (any
+    checkout on a host without the live archive, e.g. a fresh clone
+    elsewhere), so this checks the shipped cap against
+    the module's recorded measurement instead. With the falsifiability test
+    above it holds the cap inside [required(peak), required(2 x peak)).
+    """
+    peak = gct.MEASURED_PEAK_PER_DAY
+    assert isinstance(peak, int)
+    # A zero recorded peak would make the bound below satisfiable by any cap.
+    assert peak > 0
+
+    required = gct.required_max_task_dirs(
+        peak, gct.DEFAULT_MAX_AGE_DAYS, gct.RETENTION_SAFETY_FACTOR
+    )
+    assert required <= gct.DEFAULT_MAX_TASK_DIRS, (
+        f"the recorded peak of {peak}/day requires {required} dirs but "
+        f"DEFAULT_MAX_TASK_DIRS is {gct.DEFAULT_MAX_TASK_DIRS} — the shipped "
+        "cap would prune oldest-first at the fleet's last measured throughput."
     )
 
 
@@ -897,9 +921,9 @@ def test_max_task_dirs_is_derived_from_live_archive_rate():
         f"{rate.span_days} days ({rate.complete_days} complete)\n"
         f"  observed peak .... {rate.peak_per_day}/day "
         f"(mean {rate.mean_per_day:.1f}/day)\n"
-        f"  safety factor .... {gct.RETENTION_SAFETY_FACTOR} (provenance and "
-        "the measurement it was derived from are in the "
-        "RETENTION_SAFETY_FACTOR comment in scripts/gc_agent_transcripts.py — "
+        f"  safety factor .... {gct.RETENTION_SAFETY_FACTOR} (provenance is the "
+        "RETENTION_SAFETY_FACTOR comment; the measurement it was derived from "
+        "is scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY — "
         "re-measure before trusting it)\n"
         f"  REQUIRED cap ..... {required} = ceil({rate.peak_per_day}/day"
         f" x {gct.DEFAULT_MAX_AGE_DAYS} days x {gct.RETENTION_SAFETY_FACTOR})\n"
@@ -908,8 +932,10 @@ def test_max_task_dirs_is_derived_from_live_archive_rate():
         "plans/transcript-preservation-seam-prd.md D8) and raise ALL FIVE "
         "lock-step sites in ONE commit, or any single commit is red:\n"
         "  1. orchestrator/src/orchestrator/config.py  RetentionConfig.max_task_dirs\n"
-        "  2. scripts/gc_agent_transcripts.py  DEFAULT_MAX_TASK_DIRS (+ the "
-        "module docstring's --max-task-dirs usage example)\n"
+        "  2. scripts/gc_agent_transcripts.py  DEFAULT_MAX_TASK_DIRS and "
+        "MEASURED_PEAK_PER_DAY (record the observed peak above; never lower "
+        "it to follow a smaller re-measurement), plus the module docstring's "
+        "--max-task-dirs usage example\n"
         "  3. orchestrator/tests/test_transcript_archive_config.py  defaults test\n"
         "  4. orchestrator/tests/test_transcript_archive_config.py  whole-submodel "
         "reload rider assertion\n"

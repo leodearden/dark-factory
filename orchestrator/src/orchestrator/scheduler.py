@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import hashlib
 import json
 import logging
@@ -10,7 +11,7 @@ import math
 import random
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -36,6 +37,7 @@ from shared.locking import (
     normalize_lock,
 )
 from shared.mcp_envelope import (
+    EnvelopeParseError,
     EnvelopeShape,
     parse_tool_result,
     tool_error_text,
@@ -51,7 +53,14 @@ from shared.scheduler_state import (
     RequeueCooldown,
     SchedulerStateSnapshot,
 )
+from shared.status_paging import (
+    StatusPage,
+    read_status_page,
+    status_page_arguments,
+    walk_status_pages,
+)
 from shared.task_claimant import has_live_claimant, is_stranded_blocked
+from shared.task_fields import dependency_ids
 from shared.task_metadata import Milestone
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_read import (
@@ -85,10 +94,35 @@ from orchestrator.config import (
 )
 from orchestrator.delivered_check_owner import derive_check_owner
 from orchestrator.delivered_checks import DeliveredCheckResult, run_delivered_check
-from orchestrator.dependency_verdict import DepKind, DepState, deps_verdict, task_external_deps
+from orchestrator.dependency_verdict import (
+    DepKind,
+    DepState,
+    DepsVerdict,
+    deps_verdict,
+    task_external_deps,
+)
 from orchestrator.deploy_state import awaits_scheduled_restart
-from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore
+from orchestrator.dispatch_row import FreshRow, refresh_dispatch_row
+from orchestrator.early_start_selection import (
+    Competitor,
+    EarlyStartCandidate,
+    EarlyStartClaim,
+    EarlyStartHolds,
+    EarlyStartRefusal,
+    EarlyStartRefusalReason,
+    EarlyStartSelection,
+    EarlyStartShortlist,
+    PairReads,
+    StepReads,
+    branch_admits,
+    check_refusal,
+    higher_tier_blocker,
+    judged_row,
+    picture_deps_verdict,
+)
+from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore, SeedSource
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.first_eligible_seed import first_dispatches, seed_stamps
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.hold_history import HoldHistory
 from orchestrator.id_tie_break import id_tie_break
@@ -130,6 +164,7 @@ from orchestrator.recovery_emission import (
     veto_signature,
 )
 from orchestrator.recovery_pins import records_pin_blocked_recovery
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler_priority_lookup import LookupPins, last_written_tiers
 from orchestrator.scheduler_reads import (
@@ -274,6 +309,7 @@ __all__ = [
     'normalize_lock',
     'files_to_modules',
     'McpSessionLike',
+    'RequeueLane',
     'RequeueRecord',
     'TaskAssignment',
     'Scheduler',
@@ -287,6 +323,7 @@ __all__ = [
     'extract_structured_rejection',
     'is_transient_rejection',
     'is_transient_api_requeue',
+    'transient_api_error_status',
 ]
 
 
@@ -581,29 +618,39 @@ def is_transient_rejection(rejection: str | None) -> bool:
 
 
 # LEGACY FALLBACK ONLY as of task 3315 (PRD contract C2).  The PRIMARY
-# transient-routing signal is now the STRUCTURED ``api_error_status`` field,
+# transient-routing signal is the STRUCTURED ``api_error_status`` field,
 # threaded ``TerminalReport -> TaskReport -> Scheduler.record_requeue`` and
-# checked first by ``is_transient_api_requeue`` (INV-1 "structured field over
-# regex").  This regex survives only for reasons produced by phases that do
-# not yet carry the field — the producers land in the sibling PRD tasks γ
-# (execute), η (review) and θ (planning/simple_task) — and it is the one and
-# only site that still parses the marker.
+# checked first by ``transient_api_error_status`` (INV-1 "structured field
+# over regex").  Every 5xx REQUEUED producer now sets that field: γ
+# (execute), ι (debugfix), η (review) and θ (planning and simple_task, task
+# 3322).  This regex is the defensive fallback for a reason that carries the
+# marker without the field, and it is the one and only site that still
+# parses the marker.
 #
-# The marker itself is produced solely by
-# ``shared.cli_invoke.classify_agent_failure`` (its 5xx rule and its generic
-# ``api_error_status`` rule).  PLANNING is its sole producer in a block reason
-# today: the architect path writes it via ``_mark_blocked('Planning failed:
-# ...')`` and ``_handle_no_plan_failure``.  The EXECUTE phase never calls
-# ``classify_agent_failure`` at all (PRD background §3), and
-# ``_run_simple_task`` uses the classification only to decide its
-# fall-through to the architect path — it does not write block_reason.
+# The marker is composed by ``shared.cli_invoke.classify_agent_failure`` (its
+# 5xx rule and its generic ``api_error_status`` rule) and, on the 5xx
+# requeue paths, by
+# ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._requeue_on_server_error``.
+# A planning failure with a NON-5xx status still writes it into a block
+# reason via ``_mark_blocked('Planning failed: ...')``.
 _API_ERROR_REASON_RE = re.compile(r'agent API error: HTTP (\d{3})')
 
 
 def is_transient_api_requeue(
     reason: str | None, *, api_error_status: int | None = None,
 ) -> bool:
-    """True when a requeue was caused by a transient server-side (5xx) API error.
+    """True when :func:`transient_api_error_status` resolves a 5xx for this requeue."""
+    return transient_api_error_status(reason, api_error_status=api_error_status) is not None
+
+
+def transient_api_error_status(
+    reason: str | None, *, api_error_status: int | None = None,
+) -> int | None:
+    """The 5xx status that makes a requeue transient, or None when it is not.
+
+    Returns *api_error_status* when it is a 5xx, else the status of the
+    ``"agent API error: HTTP <status>"`` marker in *reason* when that is a
+    5xx, else None.
 
     FIELD-FIRST (task 3315, PRD contract C2 / INV-1 "structured field over
     regex"), but POSITIVE-ONLY: EITHER signal suffices and NEITHER can veto
@@ -612,32 +659,27 @@ def is_transient_api_requeue(
     1. *api_error_status* — the STRUCTURED status threaded
        ``TerminalReport -> TaskReport -> Scheduler.record_requeue`` from
        ``AgentResult.api_error_status``.  This is the primary signal and
-       needs no cooperation from the prose of *reason*: a 5xx here
-       short-circuits True before *reason* is even looked at.
-    2. The ``"agent API error: HTTP <status>"`` marker in *reason* — retained
-       ONLY as a LEGACY FALLBACK, for reasons produced by phases that do not
-       yet carry the field (the producers land in the sibling PRD tasks γ
-       (execute), η (review) and θ (planning/simple_task)).  This is the one
+       needs no cooperation from the prose of *reason*: a 5xx here is
+       returned before *reason* is even looked at.
+    2. The marker in *reason* — retained ONLY as a LEGACY FALLBACK, for a
+       reason that carries the marker without the field.  This is the one
        and only site that still parses that marker.
 
     Source 1 is consulted first, but a ``None`` OR NON-5xx status means only
-    "no evidence from the field" — never an authoritative False — so it falls
+    "no evidence from the field", never an authoritative None, so it falls
     THROUGH to source 2.  Conflicting evidence (e.g. ``api_error_status=400``
-    alongside a ``HTTP 503`` marker in *reason*) therefore resolves
-    TRANSIENT; that disagreement is pinned both ways by
+    alongside a ``HTTP 503`` marker in *reason*) therefore returns the
+    marker's 503; that disagreement is pinned both ways by
     ``test_non_5xx_field_does_not_veto_legacy_marker`` and
     ``test_5xx_field_wins_without_any_marker``.  The asymmetry is deliberate
-    (PRD resolved decision 5): the field defaults ``None`` at every product
-    construction site until tasks γ/η/θ land, so reading its absence as
-    authoritative-False would silently delete the existing planning-phase
-    transient lane.  Producers derive both signals from the same
-    ``AgentResult`` via ``classify_agent_failure``, so in practice they
-    cannot disagree today.
+    (PRD resolved decision 5): a reason that predates its producer setting
+    the field must still route transient.  Producers derive both signals
+    from the same ``AgentResult``, so in practice they cannot disagree.
 
     Both sources classify through ``shared.cli_invoke.is_server_error_status``,
     the single canonical definition of the 5xx band (INV-5) — the band is
     deliberately NOT re-encoded here.  HTTP 4xx (client/auth errors) and
-    non-API reasons return False and still count against ``requeue_cap``.
+    non-API reasons return None and still count against ``requeue_cap``.
 
     Note: HTTP 429 (rate-limit / too-many-requests) is intentionally
     classified as non-transient.  Unlike a server-side 5xx overload that
@@ -645,18 +687,16 @@ def is_transient_api_requeue(
     problem that benefits from human review.  To change this policy, also
     update the ``test_false_for_non_transient`` parametrize list and the
     PRD's resolved decision 1 (``plans/server-side-api-error-handling-prd.md``).
-
-    *api_error_status* is keyword-only and defaults ``None``, so every
-    pre-existing positional caller is source-compatible.
     """
     if is_server_error_status(api_error_status):
-        return True
+        return api_error_status
     if not reason:
-        return False
+        return None
     m = _API_ERROR_REASON_RE.search(reason)
     if m is None:
-        return False
-    return is_server_error_status(int(m.group(1)))
+        return None
+    marker_status = int(m.group(1))
+    return marker_status if is_server_error_status(marker_status) else None
 
 
 # Hard ceiling on the exponent used by `transient_requeue_cooldown` (task 3317
@@ -734,13 +774,23 @@ def transient_requeue_cooldown(
     return uniform(envelope / 2, envelope), envelope
 
 
+class RequeueLane(enum.StrEnum):
+    """Which retry-cap counter a requeue fed, as ``Scheduler.record_requeue`` decided."""
+
+    GENUINE = 'genuine'
+    TRANSIENT = 'transient'
+    NON_COUNTING = 'non_counting'
+
+
 @dataclass(frozen=True)
 class RequeueRecord:
     """A single REQUEUED outcome for a task, tracked for the retry cap.
 
     Instances accumulate in ``Scheduler._requeue_history`` until a DONE
     outcome clears them or the cap is hit and a cap-exhaust escalation is
-    submitted.  Fields mirror the cap-exhaust report layout.
+    submitted.  Fields mirror the cap-exhaust report layout.  ``lane`` and
+    ``server_error_status`` are stamped once by ``record_requeue``, so the
+    cap-exhaust breakdown reads them rather than re-deriving them.
     """
 
     attempt: int
@@ -750,6 +800,49 @@ class RequeueRecord:
     run_id: str
     cost_usd: float
     timestamp: float
+    requeue_cause: RequeueCause
+    lane: RequeueLane
+    server_error_status: int | None
+
+    def __post_init__(self) -> None:
+        if self.lane is RequeueLane.TRANSIENT and self.server_error_status is None:
+            raise ValueError(
+                f'RequeueRecord attempt {self.attempt}: lane TRANSIENT needs the '
+                f'5xx server_error_status that routed it, got None',
+            )
+        if self.lane is RequeueLane.GENUINE and self.server_error_status is not None:
+            raise ValueError(
+                f'RequeueRecord attempt {self.attempt}: lane GENUINE cannot carry '
+                f'server_error_status={self.server_error_status}, which routes TRANSIENT',
+            )
+
+
+@dataclass(frozen=True)
+class _ProviderOutage:
+    """The provider 5xx requeues in a cap-exhausted history (PRD task θ)."""
+
+    status_counts: tuple[tuple[int, int], ...]
+    last_error_detail: str
+
+    @classmethod
+    def from_history(cls, history: Sequence[RequeueRecord]) -> _ProviderOutage | None:
+        transient = [r for r in history if r.lane is RequeueLane.TRANSIENT]
+        if not transient:
+            return None
+        counts = Counter(
+            r.server_error_status for r in transient if r.server_error_status is not None
+        )
+        return cls(tuple(counts.most_common()), transient[-1].detail)
+
+    def distribution(self) -> str:
+        """Most frequent first, e.g. ``'HTTP 529 x7, HTTP 503 x3'``."""
+        return ', '.join(f'HTTP {status} x{count}' for status, count in self.status_counts)
+
+    def event_statuses(self) -> dict[str, int]:
+        return {str(status): count for status, count in self.status_counts}
+
+    def last_error_tail(self) -> str:
+        return self.last_error_detail[-500:]
 
 
 @dataclass(frozen=True)
@@ -817,6 +910,7 @@ def _render_retry_cap_report(
     cap: int,
     history: list[RequeueRecord],
     cost_usd: float,
+    outage: _ProviderOutage | None,
 ) -> str:
     """Render the markdown report artifact for a retry-cap exhaustion event.
 
@@ -832,18 +926,23 @@ def _render_retry_cap_report(
         f'- **Attempts recorded:** {len(history)}',
         f'- **Cost-to-date (this run):** ${cost_usd:.2f}',
         f'- **Exhausted at:** {exhausted_at}',
-        '',
-        '## Timeline',
-        '',
     ]
+    if outage is not None:
+        lines.append(f'- **Provider outage:** {outage.distribution()}')
+    lines.extend(['', '## Timeline', ''])
     if not history:
         lines.append('_No attempts recorded._')
         lines.append('')
     for record in history:
         iso = datetime.fromtimestamp(record.timestamp, UTC).isoformat()
+        status = (
+            f' (HTTP {record.server_error_status})'
+            if record.server_error_status is not None else ''
+        )
         lines.extend([
             f'### Attempt {record.attempt} — phase={record.phase} at {iso}',
             '- **Outcome:** REQUEUED',
+            f'- **Lane:** {record.lane.value}{status}',
             f'- **Block reason:** {record.reason}',
             f'- **Block detail:** {record.detail[:500]}',
             f'- **Cost (this attempt):** ${record.cost_usd:.2f}',
@@ -1144,6 +1243,14 @@ class TickContext:
     ``deferred_terminal_deps`` names the deps that phase's fetch budget
     deferred before their record was ever cached, so the scheduled-deploy
     arm waits on them rather than failing open.
+
+    ``dropped_at_confirmation`` names the claimed winners this tick's store
+    re-read refused (:meth:`Scheduler._confirm_claim`), so a later phase does
+    not claim and re-read a row already known to be stale.
+
+    ``tasks_read_at`` is the wall-clock instant just before this tick's
+    ``get_tasks`` read, which the claimant heartbeats in ``tasks`` are judged
+    as of; it is None only for a context no tick read built.
     """
 
     tasks: list[dict]
@@ -1166,6 +1273,8 @@ class TickContext:
     psi_hold: PsiHold | None = None
     dispatch_deferred_emitted: bool = False
     scope: DispatchScope = DispatchScope.ANY
+    dropped_at_confirmation: set[str] = field(default_factory=set)
+    tasks_read_at: datetime | None = None
 
     def tier_of(self, task_id: str, task: dict) -> str:
         """*task_id*'s tier this tick: its effective priority, else its own ``priority`` coerced."""
@@ -1208,6 +1317,21 @@ class _PinCandidate:
 
 
 @dataclass(frozen=True)
+class _ConfirmedClaim:
+    """A claimed winner the store confirmed: its current row and its dispatch-cooldown signal."""
+
+    task: dict
+    signal: str | None
+
+
+class _DispatchRefusal(enum.Enum):
+    """Why a claimed winner is not dispatched after all: the store dropped it, or could not be read."""
+
+    NO_LONGER_DISPATCHABLE = 'no_longer_dispatchable'
+    UNREADABLE = 'unreadable'
+
+
+@dataclass(frozen=True)
 class _BackfillGrant:
     """The facts behind one EASY-backfill admission (task 3823 / PRD C7).
 
@@ -1242,10 +1366,13 @@ class _BackfillScanCache:
     ``_backfill_admission`` runs for every scored candidate whose first
     ``try_acquire`` fails, on every tick, and ``_provable_assembly_delay``
     rebuilds the whole park map and re-medians every blocking holder's
-    remaining time each time it is called.  Nothing it reads is mutated inside
-    the candidate loop — ``clear_parks_for`` and ``_bump_skip_and_maybe_park``
-    are on the dispatch path, which returns immediately, or run after the loop
-    — so every candidate re-derives an identical answer.
+    remaining time each time it is called.  Between the loop's awaits nothing
+    it reads is mutated — ``clear_parks_for`` and ``_bump_skip_and_maybe_park``
+    are on the dispatch path, which returns, or run after the loop — so every
+    candidate in that stretch re-derives an identical answer.  The loop's one
+    await that resumes the scan is the confirmation of a winner the store then
+    drops (:meth:`Scheduler._confirm_claim`): a release or a concurrent pass
+    can move holds and parks during it, so the scan replaces its memo there.
 
     Scoped to ONE scan and nulled in a ``finally``, not kept on the Scheduler:
     park and hold state genuinely does move between ticks, and a memo that
@@ -1357,6 +1484,11 @@ def _reject_contradictory_metadata_mode(
 
 def _park_records(parks_by_owner: Mapping[str, Mapping[str, Any]]) -> dict[str, ParkRecord]:
     return {owner: ParkRecord.model_validate(rec) for owner, rec in parks_by_owner.items()}
+
+
+def _fallback_modules(task_id: str) -> list[str]:
+    """The lock key of a task whose files derive none: one generic key named for the task."""
+    return [f'task-{task_id or "unknown"}']
 
 
 def _psi_degradations(sample: PsiSample, cfg: PsiAdmissionConfig) -> dict[str, str]:
@@ -1556,6 +1688,8 @@ class Scheduler:
         self._backfill_scan_cache: _BackfillScanCache | None = None
         self._mcp_session = mcp_session
         self._dispatched: set[str] = set()
+        # The live early-start claim of each dependent, from its claim until release(dependent).
+        self._early_start_claims: dict[str, EarlyStartClaim] = {}
         # Tasks whose locks are a hold restore_hold took and no dispatch has
         # superseded since; _claim and release end the mark, so it never returns.
         self._restored_holds: set[str] = set()
@@ -1976,6 +2110,12 @@ class Scheduler:
         # new constructor kwarg).  Signature: () -> PsiSample.
         self._read_psi_sample: Callable[[], PsiSample] = partial(
             read_psi_sample, project_id=config.fused_memory.project_id
+        )
+        # The store re-read of a claimed dispatch winner (task 11430):
+        # conftest's _hermetic_dispatch_row patches the module-level name
+        # before construction, exactly as it does read_psi_sample above.
+        self._refresh_dispatch_row: Callable[[dict], Awaitable[FreshRow | TaskAbsent | TaskReadFailed]] = partial(
+            refresh_dispatch_row, self
         )
         # Rate-limit timestamps (monotonic, via self._time_source) for the
         # dispatch-admission gate's WARNING streams — deliberately
@@ -2837,17 +2977,25 @@ class Scheduler:
             A ``(statuses, error)`` tuple.  On success: ``({id: status}, None)``.
             On any failure: ``({}, exception)``.  Error state lives on the stack
             — no shared mutable attribute, safe under concurrent callers.
+
+        The first request is unpaged.  A reply whose ``pagination`` says more
+        remains is walked to the whole map by
+        ``shared/src/shared/status_paging.py::walk_status_pages``, and any
+        failure mid-walk is ``({}, err)``: a partial map is never returned.
         """
+        arguments: dict = {'project_root': self._project_root}
+        if ids is not None:
+            arguments['ids'] = list(ids)
+
+        async def _page(offset: int) -> StatusPage[str]:
+            return read_status_page(await self.dispatch_tool(
+                'get_statuses', status_page_arguments(arguments, offset), timeout=15,
+            ))
+
         try:
-            arguments: dict = {'project_root': self._project_root}
-            if ids is not None:
-                arguments['ids'] = list(ids)
-            result = await self.dispatch_tool('get_statuses', arguments, timeout=15)
-            statuses, err = parse_tool_result(result, 'statuses', dict)
-            if err is not None:
-                return {}, err
-            assert statuses is not None  # invariant: parse_tool_result → (None, err) | (value, None)
-            return statuses, None
+            return await walk_status_pages(_page, self._project_root), None
+        except EnvelopeParseError as e:
+            return {}, e
         except Exception as e:
             logger.exception(
                 'Failed to fetch task statuses: %s: %s', type(e).__name__, e,
@@ -3743,7 +3891,7 @@ class Scheduler:
         state = self._watchdog_state
         if not self.config.starvation_watchdog.enabled:
             state.drop_waiting(list(state.waiting()))
-            self._sync_cap_l1(ctx, now)
+            self._sync_cap_l1(ctx)
             return
         free_slots = self.config.starvation_watchdog.auto_pin_max_concurrent - sum(
             1 for row in ctx.overrides.values()
@@ -3768,18 +3916,27 @@ class Scheduler:
                     'Starvation watchdog: live status read failed (%r); delivering '
                     'none of %d finding(s) this tick', err, len(findings),
                 )
-        self._sync_cap_l1(ctx, now)
+        self._sync_cap_l1(ctx)
 
-    def _sync_cap_l1(self, ctx: TickContext, now: datetime) -> None:
+    def _sync_cap_l1(self, ctx: TickContext) -> None:
         """Bring the auto-pin cap L1 in line with the waiting cohort (task 9636).
 
         The L1 is open only while the cohort is non-empty and alarming, and
         names that cohort; a tick with no lock held changes nothing, and
-        ``starvation_cap.py`` holds the rule.  Blockers,
-        in-flight slots and held locks are read here with no await between
-        them, so the report is one snapshot of the lock state after the
-        tick's live status read; each task's blockers are read once per pass.
+        ``starvation_cap.py`` holds the rule.  The task records are the
+        tick's read at ``ctx.tasks_read_at``, and their claimant heartbeats
+        are judged as of that instant
+        (plans/scheduler-dispatch-scoring-and-lock-layer-prd.md C4 "Cap L1"
+        *Liveness*).  Blockers, in-flight slots and held locks are read here
+        with no await between them, so they are one snapshot of the lock
+        state after the tick's live status read; each task's blockers are
+        read once per pass.
         """
+        if ctx.tasks_read_at is None:
+            raise ValueError(
+                'TickContext.tasks_read_at is unset: the cap L1 judges holder '
+                'heartbeats as of the tick task read'
+            )
         known: dict[str, tuple[Blocker, ...]] = {}
 
         def blockers_of(task_id: str) -> tuple[Blocker, ...]:
@@ -3793,7 +3950,7 @@ class Scheduler:
         world = LockWorld(
             tasks=ctx.tasks_by_id,
             blockers_of=blockers_of,
-            now=now,
+            as_of=ctx.tasks_read_at,
             claimant_ttl=timedelta(seconds=self.config.claimant_liveness_ttl_secs),
             in_flight=frozenset(self._dispatched),
         )
@@ -3938,6 +4095,30 @@ class Scheduler:
             )
             return False
 
+    async def grant_main_health_fix_precedence(self, task_id: str) -> int | None:
+        """Pin the main-health fix filer's *task_id* at the queue head; the rules are ``OverrideStore.pin_main_health_fix``'s."""
+        if self._override_store is None:
+            return None
+        try:
+            pin_order = await asyncio.to_thread(
+                self._override_store.pin_main_health_fix, self._project_root, task_id,
+            )
+        except Exception:
+            logger.warning(
+                'Main-health fix precedence: pinning %s raised', task_id, exc_info=True,
+            )
+            return None
+        if pin_order is None:
+            logger.info(
+                'Main-health fix precedence: an operator override for %s stands', task_id,
+            )
+        else:
+            logger.info(
+                'Main-health fix precedence: %s pinned at pin_order %d with reserve_now',
+                task_id, pin_order,
+            )
+        return pin_order
+
     def _release_unpending_watchdog_pins(
         self, overrides: Mapping[str, OverrideRow], status_map: Mapping[str, str],
     ) -> list[str]:
@@ -4027,6 +4208,26 @@ class Scheduler:
         gone = [tid for tid in tracked if status_map.get(tid) != 'pending']
         self._eligibility.forget(gone)
         self._watchdog_state.forget(gone)
+
+    async def _drop_finished_first_eligible(self, ctx: TickContext) -> None:
+        """One status read for the stamped tasks this tick's active fetch left out.
+
+        A stamp is dropped only on a ``done`` or ``cancelled`` answer; a failed
+        read, a missing answer or any other status keeps it.
+        """
+        absent = sorted(self._eligibility.first_eligible_ids() - ctx.tasks_by_id.keys())
+        if not absent:
+            return
+        statuses, err = await self.get_statuses(absent)
+        if err is not None:
+            logger.warning(
+                'first_eligible cleanup: status read for %d stamped task(s) failed '
+                '(%s); keeping their stamps until the next tick', len(absent), err,
+            )
+            return
+        self._eligibility.drop_first_eligible(
+            [tid for tid in absent if statuses.get(tid) in TERMINAL_STATUSES],
+        )
 
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
@@ -4331,20 +4532,26 @@ class Scheduler:
         delivered_check_cache: dict[str, bool] | None = None,
         terminal_dep_records: dict[str, dict] | None = None,
         deferred_terminal_deps: Collection[str] = frozenset(),
+        set_aside: str | None = None,
     ) -> bool:
         """The boolean view of ``dependency_verdict.py::deps_verdict``: True iff SATISFIED.
 
         Dispatch reads this view, so an UNKNOWN dependency waits exactly as an
-        UNSATISFIED one does.
+        UNSATISFIED one does.  With *set_aside*, a waiting predecessor, True iff
+        it is the one unfinished dependency (``DepsVerdict.waiting_on``).
         """
-        return deps_verdict(
+        verdict = deps_verdict(
             task, status_map, tasks_by_id,
             external_status_cache=external_status_cache,
             external_resolver_failed=external_resolver_failed,
             delivered_check_cache=delivered_check_cache,
             terminal_dep_records=terminal_dep_records,
             deferred_terminal_deps=deferred_terminal_deps,
-        ).satisfied
+            waiting_predecessors=frozenset() if set_aside is None else frozenset({set_aside}),
+        )
+        if set_aside is None:
+            return verdict.satisfied
+        return verdict.waiting_predecessor == set_aside
 
     def _dispatch_cooldown_signal(self, task: dict) -> str | None:
         """Return the signal label if *task* carries a dispatch-cooldown signal.
@@ -4665,13 +4872,46 @@ class Scheduler:
         delivered_check_cache: dict[str, bool] | None = None,
         terminal_dep_records: dict[str, dict] | None = None,
         deferred_terminal_deps: Collection[str] = frozenset(),
+        set_aside: str | None = None,
     ) -> tuple[bool, str | None]:
-        """Check whether *task* passes all eligibility gates for dispatch.
+        """Whether *task* is a dispatch candidate: not started, and through :meth:`_passes_dispatch_gates`.
 
         Consolidates the duplicate gate logic that previously existed in both
         the scored-candidate loop and the pin-dispatch loop.  A single source
         of truth ensures that future gate additions (e.g. a new suppression
         signal) apply to every dispatch path automatically.
+        """
+        if tid in self._dispatched:
+            return False, None
+        return self._passes_dispatch_gates(
+            task, tid, status_map, tasks_by_id,
+            external_status_cache=external_status_cache,
+            external_resolver_failed=external_resolver_failed,
+            delivered_check_cache=delivered_check_cache,
+            terminal_dep_records=terminal_dep_records,
+            deferred_terminal_deps=deferred_terminal_deps,
+            set_aside=set_aside,
+        )
+
+    def _passes_dispatch_gates(
+        self,
+        task: dict,
+        tid: str,
+        status_map: dict[str, str],
+        tasks_by_id: dict[str, dict] | None = None,
+        *,
+        external_status_cache: dict[str, str] | None = None,
+        external_resolver_failed: bool = False,
+        delivered_check_cache: dict[str, bool] | None = None,
+        terminal_dep_records: dict[str, dict] | None = None,
+        deferred_terminal_deps: Collection[str] = frozenset(),
+        set_aside: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Check whether *task* passes every dispatch gate but the started check.
+
+        Candidacy (:meth:`_eligible_for_dispatch`) and the confirmation of a
+        claimed winner (:meth:`_confirm_claim`, whose task is started by its
+        own claim) both decide through this one predicate.
 
         This method is a **pure predicate** — it has no side effects and may be
         called any number of times without surprise.  In particular it does *not*
@@ -4707,6 +4947,11 @@ class Scheduler:
         ``dependency_verdict.py::deps_verdict`` (task 6518), so it and
         dispatch read one dependency predicate.
 
+        *set_aside* names a waiting predecessor for the early-start selection
+        and is forwarded to :meth:`_deps_satisfied`, whose gate then passes
+        exactly when that predecessor is the one unfinished dependency.
+        ``None`` (every ordinary caller) keeps the ordinary dependency gate.
+
         Returns ``(True, signal_label)`` when all gates pass.
         Returns ``(False, None)`` when any gate fails.  ``signal_label`` is
         the dispatch-cooldown signal for the task (or None), forwarded so the
@@ -4723,8 +4968,6 @@ class Scheduler:
         ``config.claimant_dispatch_gate_enabled``.
         """
         if task.get('status') != 'pending':
-            return False, None
-        if tid in self._dispatched:
             return False, None
         if self.config.claimant_dispatch_gate_enabled and has_live_claimant(
             task,
@@ -4751,6 +4994,7 @@ class Scheduler:
             delivered_check_cache=delivered_check_cache,
             terminal_dep_records=terminal_dep_records,
             deferred_terminal_deps=deferred_terminal_deps,
+            set_aside=set_aside,
         ):
             return False, None
         signal_label = self._dispatch_cooldown_signal(task)
@@ -6010,7 +6254,9 @@ class Scheduler:
         terminal-or-absent ``stale_ids`` sweep: neither has a born-at-L2
         escalation that a transient-absence reset could permanently
         suppress, so narrowing them would only keep their counters alive
-        unnecessarily. Always continues.
+        unnecessarily. It also drops the first-eligible stamp of a task that a
+        live status read shows done or cancelled, and never on absence alone
+        (plans/priority-at-later-gates-prd.md §6.2). Always continues.
         """
         stale_ids: set[str] = set()
         terminal_ids: set[str] = set()
@@ -6031,6 +6277,7 @@ class Scheduler:
                 stale_ids.add(tid_str)
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
+        await self._drop_finished_first_eligible(ctx)
         starvation_non_eligible = {
             tid for tid in self._starvation_escalated
             if ctx.status_map.get(tid) in _STARVATION_NON_ELIGIBLE
@@ -6984,16 +7231,22 @@ class Scheduler:
         if cfg_psi.enabled:
             psi_sample = self._read_psi_sample()
             self._warn_psi_degradations(_psi_degradations(psi_sample, cfg_psi))
-            in_flight = len(self._dispatched)
-            if psi_sample.saturated(cfg_psi) and in_flight >= cfg_psi.min_inflight_floor:
-                hold = PsiHold(
-                    metric=psi_sample.tripping_metric(cfg_psi),
-                    sample=psi_sample,
-                    in_flight=in_flight,
-                    floor=cfg_psi.min_inflight_floor,
-                )
+            hold = self._psi_hold(psi_sample)
         ctx.psi_hold = hold
         return _CONTINUE
+
+    def _psi_hold(self, sample: PsiSample) -> PsiHold | None:
+        """The admission hold *sample* imposes: saturated, with in-flight at or above the floor. A READ."""
+        cfg_psi = self.config.psi_admission
+        in_flight = len(self._dispatched)
+        if not (sample.saturated(cfg_psi) and in_flight >= cfg_psi.min_inflight_floor):
+            return None
+        return PsiHold(
+            metric=sample.tripping_metric(cfg_psi),
+            sample=sample,
+            in_flight=in_flight,
+            floor=cfg_psi.min_inflight_floor,
+        )
 
     def _warn_psi_degradations(self, degraded: Mapping[str, str]) -> None:
         """WARN once, naming every degraded component, when any of them is
@@ -7084,6 +7337,9 @@ class Scheduler:
         blocked pin neither reserves nor reports, as before task 6040.
         Returns ``TickOutcome(TaskAssignment)`` on a successful dispatch,
         else ``_CONTINUE`` to fall through to the timed-gate and scored loops.
+        The dispatched row is the store's row re-read after the claim
+        (:meth:`_confirm_claim`): a pin the store no longer holds dispatchable
+        is skipped, not lock-blocked, and an unreadable store ends the tick.
 
         A tick restricted to a scope other than ANY skips this phase, so it
         neither dispatches a pin the scope does not admit nor releases pin
@@ -7100,6 +7356,10 @@ class Scheduler:
         self._bound_pin_reservations(ctx, reservable)
         heads = 0
         for pin in queue:
+            if pin.task_id in self._dispatched:
+                # Started since the queue was built, while a pin's confirmation
+                # suspended this loop: not lock-blocked (invariant 11).
+                continue
             if ctx.psi_hold and not self._exempt_from_psi_hold(pin.task):
                 # Dispatch-admission gate (task 2328, DA3/DA-D5): a pin
                 # doesn't reduce host load, so a pinned candidate is deferred
@@ -7113,10 +7373,18 @@ class Scheduler:
                 continue
             modules = self._get_modules(pin.task)
             if self._claim(pin.task_id, modules):
-                await self._settle_dispatch(
-                    pin.task_id, modules, tier=pin.tier, signal=pin.signal,
-                )
-                return await self._finish_dispatch(pin.task_id, pin.task, modules, tier=pin.tier)
+                match await self._confirm_claim(ctx, pin.task_id, pin.task):
+                    case _DispatchRefusal.UNREADABLE:
+                        return TickOutcome(None)
+                    case _DispatchRefusal.NO_LONGER_DISPATCHABLE:
+                        continue
+                    case _ConfirmedClaim() as winner:
+                        await self._settle_dispatch(
+                            pin.task_id, modules, tier=pin.tier, signal=winner.signal,
+                        )
+                        return await self._finish_dispatch(
+                            pin.task_id, winner.task, modules, tier=pin.tier,
+                        )
             if not self.config.pin_reservations_enabled:
                 continue
             is_head = (
@@ -7144,21 +7412,29 @@ class Scheduler:
         The PSI hold applies through :meth:`_exempt_from_psi_hold`, as in the
         pin and scored loops; a timed gate is deterministic, so today it is
         exempt (DA-D4) and holds no module lock.  Runs after the pins, so an
-        operator pin still goes first.  Ends the tick only when it dispatches;
-        otherwise returns ``_CONTINUE``.
+        operator pin still goes first.  Ends the tick only when it dispatches
+        the store's row re-read after the claim (:meth:`_confirm_claim`), or
+        when that re-read fails; otherwise returns ``_CONTINUE``.
         """
         for task in timed_gates(ctx.candidates):
             tid = str(task.get('id', ''))
+            if tid in ctx.dropped_at_confirmation:
+                continue
             if ctx.psi_hold and not self._exempt_from_psi_hold(task):
                 self._note_heavy_deferral(ctx, ctx.psi_hold, tid)
                 continue
             modules = self._get_modules(task)
-            if self._claim(tid, modules):
-                tier = ctx.tier_of(tid, task)
-                await self._settle_dispatch(
-                    tid, modules, tier=tier, signal=ctx.candidate_signals.get(tid),
-                )
-                return await self._finish_dispatch(tid, task, modules, tier=tier)
+            if not self._claim(tid, modules):
+                continue
+            match await self._confirm_claim(ctx, tid, task):
+                case _DispatchRefusal.UNREADABLE:
+                    return TickOutcome(None)
+                case _DispatchRefusal.NO_LONGER_DISPATCHABLE:
+                    continue
+                case _ConfirmedClaim() as winner:
+                    tier = ctx.tier_of(tid, task)
+                    await self._settle_dispatch(tid, modules, tier=tier, signal=winner.signal)
+                    return await self._finish_dispatch(tid, winner.task, modules, tier=tier)
         return _CONTINUE
 
     def _note_pin_blocked(
@@ -7442,11 +7718,17 @@ class Scheduler:
         ``TickOutcome(TaskAssignment)`` on a successful dispatch, or
         ``TickOutcome(None)`` once the loop is exhausted with no acquire
         (the top candidate's skip counter is bumped either way it is
-        passed over). When every candidate was started since the ready list
-        was built it returns ``TickOutcome(None)`` at once, bumping no skip
-        and writing no snapshot. Higher score wins; equal scores dispatch the
-        numerically smaller (older) id first, and non-numeric ids after every
-        numeric one, in string order.
+        passed over, unless confirmation dropped it). When every candidate
+        was started since the ready list was built it returns
+        ``TickOutcome(None)`` at once, bumping no skip and writing no
+        snapshot. Higher score wins; equal scores dispatch the numerically
+        smaller (older) id first, and non-numeric ids after every numeric
+        one, in string order.
+
+        The dispatched row is the store's row, re-read after the claim
+        (:meth:`_confirm_claim`): a winner the store no longer holds
+        dispatchable is dropped and the scan moves on, and an unreadable
+        store ends the tick with nothing dispatched.
         """
         self._poll_work_product()
         # A scoped tick's candidates are filtered (task 8480), so only an ANY
@@ -7455,8 +7737,14 @@ class Scheduler:
             self._park_refusals.retain(str(t.get('id', '')) for t in ctx.candidates)
         # A task started since the ready list was built (by a claim that ran
         # while this pass was suspended) is neither claimed, counted as
-        # refused, nor passed over as the top (invariant 11).
-        scored = [entry for entry in self._score_candidates(ctx) if entry[1] not in self._dispatched]
+        # refused, nor passed over as the top (invariant 11).  It holds per
+        # iteration below too: confirming a winner (_confirm_claim) can
+        # suspend the scan.  A pin or timed gate the store refused earlier
+        # this tick is not claimed and re-read a second time.
+        scored = [
+            entry for entry in self._score_candidates(ctx)
+            if entry[1] not in self._dispatched and entry[1] not in ctx.dropped_at_confirmation
+        ]
         if not scored:
             return TickOutcome(None)
 
@@ -7481,11 +7769,12 @@ class Scheduler:
         top_modules = self._get_modules(top_task)
 
         # One scan, one memo for admission's read-only inputs (task 3823 /
-        # PRD C7).  Park and hold state does not move inside this loop, so
-        # every candidate would otherwise re-derive an identical park map and
-        # identical per-owner assembly delays.  Nulled in the ``finally`` so a
-        # dispatch ``return`` from inside the loop cannot leak a stale gap into
-        # the next tick — the memo must never outlive the state it read.
+        # PRD C7).  Park and hold state does not move between the loop's
+        # awaits, so every candidate would otherwise re-derive an identical
+        # park map and identical per-owner assembly delays.  Nulled in the
+        # ``finally`` so a dispatch ``return`` from inside the loop cannot leak
+        # a stale gap into the next tick — the memo must never outlive the
+        # state it read.
         self._backfill_scan_cache = _BackfillScanCache()
         # Candidates refused their locks above this scan's winner, for the
         # starvation watchdog's lock_refused gate.  PSI-deferred candidates
@@ -7493,6 +7782,8 @@ class Scheduler:
         refused: list[str] = []
         try:
             for _score, task_id, task, pri in scored:
+                if task_id in self._dispatched:
+                    continue
                 if ctx.psi_hold and not self._exempt_from_psi_hold(task):
                     # Dispatch-admission gate (DA3): a per-candidate `continue`,
                     # so exempt candidates ranked behind this one (see
@@ -7525,25 +7816,42 @@ class Scheduler:
                 if not acquired:
                     refused.append(task_id)
                     self._note_park_refusal(ctx, task_id, modules, pri)
-                if acquired:
-                    self._watchdog_state.note_scan(refused)
-                    # Settle the winner BEFORE bumping a passed-over top: the
-                    # winner's own park would otherwise block the top's install.
-                    await self._settle_dispatch(
-                        task_id, modules, tier=pri, signal=ctx.candidate_signals.get(task_id),
-                    )
-                    if task_id != top_id:
-                        self._bump_skip_and_maybe_park(top_id, top_modules, top_pri)
-                    if grant is not None:
-                        self._record_backfill_grant(grant)
-                    return await self._finish_dispatch(task_id, task, modules, tier=pri)
+                    continue
+                match await self._confirm_claim(ctx, task_id, task):
+                    case _DispatchRefusal.UNREADABLE:
+                        return TickOutcome(None)
+                    case _DispatchRefusal.NO_LONGER_DISPATCHABLE:
+                        # A grant that does not become a dispatch is discarded.
+                        # The confirmation suspended the scan, so holds and
+                        # parks may have moved: the memo starts over.
+                        self._backfill_scan_cache = _BackfillScanCache()
+                    case _ConfirmedClaim() as winner:
+                        self._watchdog_state.note_scan(refused)
+                        # Settle the winner BEFORE bumping a passed-over top: the
+                        # winner's own park would otherwise block the top's install.
+                        await self._settle_dispatch(task_id, modules, tier=pri, signal=winner.signal)
+                        if task_id != top_id:
+                            self._bump_passed_over_top(
+                                top_id, top_modules, top_pri, dropped=ctx.dropped_at_confirmation,
+                            )
+                        if grant is not None:
+                            self._record_backfill_grant(grant)
+                        return await self._finish_dispatch(task_id, winner.task, modules, tier=pri)
         finally:
             self._backfill_scan_cache = None
 
-        # Loop exhausted with no acquire — top candidate was also skipped.
-        self._bump_skip_and_maybe_park(top_id, top_modules, top_pri)
+        # Loop exhausted with no dispatch — top candidate was also skipped.
+        self._bump_passed_over_top(top_id, top_modules, top_pri, dropped=ctx.dropped_at_confirmation)
         await self._write_snapshot_best_effort()
         return TickOutcome(None)
+
+    def _bump_passed_over_top(
+        self, top_id: str, top_modules: list[str], top_pri: str, *, dropped: Collection[str],
+    ) -> None:
+        """Bump the scan's top as passed over, unless confirmation *dropped* it or it was started meanwhile (invariant 11)."""
+        if top_id in dropped or top_id in self._dispatched:
+            return
+        self._bump_skip_and_maybe_park(top_id, top_modules, top_pri)
 
     def _claim(
         self, task_id: str, modules: list[str], *, admitted_parks: frozenset[str] = frozenset(),
@@ -7561,6 +7869,79 @@ class Scheduler:
         self._dispatched.add(task_id)
         self._restored_holds.discard(task_id)
         return True
+
+    def _unclaim(self, task_id: str) -> None:
+        """Undo a :meth:`_claim` that never became a dispatch: free its keys and its started mark.
+
+        Emits no lock event, since no ``lock_acquired`` was emitted for the
+        claim, and arms no cooldown.  The keys go through
+        ``lock_table.withdraw_acquire``, which also drops a keyless gate's
+        entry and leaves a successor relation in force, since
+        ``lock_table.release`` is reserved to :meth:`release`
+        (orchestrator/tests/test_lock_release_single_writer_guard.py).
+        """
+        self.lock_table.withdraw_acquire(task_id)
+        self._dispatched.discard(task_id)
+
+    async def _confirm_claim(
+        self, ctx: TickContext, task_id: str, snapshot_row: dict,
+    ) -> _ConfirmedClaim | _DispatchRefusal:
+        """Re-read a claimed winner from the store and re-run its dispatch gates on that row.
+
+        The tick's snapshot can be minutes old by the claim (task 11430), so
+        a write that landed since (a new dependency, a gate stamp, a status
+        change) must be seen before dispatch.  The claim outlives this call
+        only when the winner is confirmed: a refused winner is unclaimed, and
+        so is one whose confirmation raised or was cancelled.  A winner the
+        store no longer holds dispatchable joins
+        ``ctx.dropped_at_confirmation``.
+        """
+        try:
+            outcome = await self._judge_claimed_row(ctx, task_id, snapshot_row)
+        except BaseException:
+            self._unclaim(task_id)
+            raise
+        if isinstance(outcome, _ConfirmedClaim):
+            return outcome
+        self._unclaim(task_id)
+        if outcome is _DispatchRefusal.NO_LONGER_DISPATCHABLE:
+            ctx.dropped_at_confirmation.add(task_id)
+        return outcome
+
+    async def _judge_claimed_row(
+        self, ctx: TickContext, task_id: str, snapshot_row: dict,
+    ) -> _ConfirmedClaim | _DispatchRefusal:
+        """The store's verdict on a claimed winner.  The fresh dependency statuses overlay the tick's status map; every other gate input is the tick's."""
+        refreshed = await self._refresh_dispatch_row(snapshot_row)
+        if isinstance(refreshed, TaskReadFailed):
+            logger.warning(
+                'Task %s not dispatched: its row could not be re-read after the claim; '
+                'dispatching nothing more this tick: %.300s',
+                task_id, refreshed.reason,
+            )
+            return _DispatchRefusal.UNREADABLE
+        if isinstance(refreshed, TaskAbsent):
+            logger.info('Task %s not dispatched: the store no longer holds it', task_id)
+            return _DispatchRefusal.NO_LONGER_DISPATCHABLE
+        fresh = refreshed.task
+        passes, signal = False, None
+        if ctx.scope.admits(fresh):
+            passes, signal = self._passes_dispatch_gates(
+                fresh, task_id, {**ctx.status_map, **refreshed.dep_statuses}, ctx.tasks_by_id,
+                external_status_cache=ctx.external_cache,
+                external_resolver_failed=ctx.external_resolver_failed,
+                delivered_check_cache=ctx.delivered_check_cache,
+                terminal_dep_records=ctx.terminal_dep_records,
+                deferred_terminal_deps=ctx.deferred_terminal_deps,
+            )
+        if not passes:
+            logger.info(
+                'Task %s not dispatched: its re-read row no longer passes the dispatch gates '
+                '(status=%r, dependencies=%r, dependency statuses=%r)',
+                task_id, fresh.get('status'), fresh.get('dependencies'), dict(refreshed.dep_statuses),
+            )
+            return _DispatchRefusal.NO_LONGER_DISPATCHABLE
+        return _ConfirmedClaim(fresh, signal)
 
     def _note_park_refusal(
         self, ctx: TickContext, task_id: str, modules: list[str], tier: str
@@ -7673,6 +8054,7 @@ class Scheduler:
         # dispatch attempts and would otherwise emit every idle_poll_secs for as
         # long as the pause lasts.
         tick_started = time.perf_counter()
+        tasks_read_at = self._wall_now()
         tasks = await self.get_tasks(
             statuses=ACTIVE_TASK_STATUSES, distinguish_failure=True,
         )
@@ -7714,6 +8096,7 @@ class Scheduler:
             tasks_by_id=index.tasks_by_id,
             max_id=index.max_id,
             scope=scope,
+            tasks_read_at=tasks_read_at,
         )
 
         # Ordering-as-data (task 2236, W10-β): drive the whole tick from
@@ -7848,9 +8231,14 @@ class Scheduler:
         The base tier is the one :meth:`get_state_snapshot` exports as
         ``effective_priorities`` (unknown for a task no tick ranked); the pin
         comes from the lookup's own pin map (unknown when no override store is
-        wired). A pure dict read: never touches the override store.
+        wired); the age anchor is the task's first-eligible stamp, also read
+        from memory (eligibility_clock.py::EligibilityClock.first_eligible_at).
+        A pure dict read: never touches the override store.
         """
-        return self._lookup_pins.priority(task_id, self._last_effective_priorities.get(task_id))
+        return replace(
+            self._lookup_pins.priority(task_id, self._last_effective_priorities.get(task_id)),
+            age_anchor=self._eligibility.first_eligible_at(task_id),
+        )
 
     def get_state_snapshot(self) -> SchedulerStateSnapshot:
         """Return a frozen copy of the scheduler's current state.
@@ -8252,6 +8640,272 @@ class Scheduler:
         )
         return True
 
+    def early_start_shortlist(
+        self, picture: TaskPicture, waiting_predecessors: Collection[str],
+    ) -> EarlyStartShortlist:
+        """Step (a) of the early-start selection: the dependents that qualify on a waiting predecessor.
+
+        ``plans/early-start-on-predecessor-branch-prd.md`` section 5.4 (a).
+        Judged on the picture and the live lock table; writes nothing.
+        """
+        return self._early_start_candidates(picture, {}, waiting_predecessors)
+
+    def _early_start_candidates(
+        self,
+        picture: TaskPicture,
+        statuses: Mapping[str, str],
+        waiting_predecessors: Collection[str],
+        rows: Mapping[str, dict] | None = None,
+    ) -> EarlyStartShortlist:
+        """Every pending dependent still waiting on a waiting predecessor, as a candidate in rank order or a refusal.
+
+        *statuses* overlay the picture's status map.  A task is judged on its
+        row in *rows* when it has one, else on the picture's row with its
+        overlaid status.  A dependent whose dependencies the overlay reports
+        all satisfied (its predecessor finished since the picture) waits on
+        nothing, so it is neither.  Synchronous, and writes nothing.
+        """
+        status_map = {**picture.status_map, **statuses}
+        candidates: list[EarlyStartCandidate] = []
+        refusals: list[EarlyStartRefusal] = []
+        for predecessor in sorted(waiting_predecessors, key=id_tie_break):
+            for picture_row in picture.tasks:
+                tid = str(picture_row.get('id', ''))
+                if status_map.get(tid) != 'pending':
+                    continue
+                row = judged_row(picture_row, status_map, rows or {})
+                if predecessor not in dependency_ids(row):
+                    continue
+                verdict = picture_deps_verdict(
+                    row, picture, status_map, waiting_predecessors=frozenset({predecessor}),
+                )
+                if verdict.satisfied:
+                    continue
+                reason = self._early_start_qualification_refusal(
+                    row, tid, predecessor, verdict, picture, status_map,
+                )
+                if reason is not None:
+                    refusals.append(EarlyStartRefusal(reason, dependent=tid, predecessor=predecessor))
+                    continue
+                candidates.append(EarlyStartCandidate(
+                    dependent=tid,
+                    predecessor=predecessor,
+                    task=row,
+                    keys=tuple(self._peek_modules(row)),
+                    priority=picture.priority_of(tid),
+                ))
+        candidates.sort(key=lambda candidate: candidate.rank_key)
+        return EarlyStartShortlist(candidates=tuple(candidates), refusals=tuple(refusals))
+
+    async def select_early_start(
+        self,
+        picture: TaskPicture,
+        reads: StepReads,
+        waiting_predecessors: Collection[str],
+        holds: EarlyStartHolds,
+    ) -> EarlyStartSelection:
+        """Step (c) of the early-start selection: claim the first qualifying pair, then its bookkeeping.
+
+        ``plans/early-start-on-predecessor-branch-prd.md`` section 5.4 (c).
+        The claim is one synchronous step (invariant 11); only a claim is
+        followed by the ordinary start's bookkeeping.  The lock event was
+        emitted by the acquire, and the store row was re-read in step (b).
+        A claim whose bookkeeping raises or is cancelled is released before
+        the exception propagates, since its caller never receives it.
+        """
+        selection = self._select_and_claim_early_start(picture, reads, waiting_predecessors, holds)
+        claim = selection.claim
+        if claim is None:
+            return selection
+        try:
+            await self._settle_dispatch(
+                claim.dependent, list(claim.keys),
+                tier=claim.tier, signal=self._dispatch_cooldown_signal(claim.task),
+            )
+            await self._write_snapshot_best_effort()
+        except BaseException:
+            self.release_early_start_claim(claim)
+            raise
+        return selection
+
+    def _select_and_claim_early_start(
+        self,
+        picture: TaskPicture,
+        reads: StepReads,
+        waiting_predecessors: Collection[str],
+        holds: EarlyStartHolds,
+    ) -> EarlyStartSelection:
+        """Re-derive the candidates against the live lock table and the reads, and claim the first that passes.
+
+        Synchronous: nothing can start a task between the checks and the claim.
+        The system holds are read before any candidate (invariant 13).  Each
+        read dependent is judged on its store row against fresh dependency
+        statuses; a candidate step (b) did not read is skipped.  The tier
+        condition is weighed before the acquire, so a refused pair takes no key.
+        """
+        held = self._early_start_hold_reasons(holds)
+        if held:
+            return EarlyStartSelection(
+                claim=None, refusals=tuple(EarlyStartRefusal(reason) for reason in held),
+            )
+        statuses = dict(reads.statuses)
+        for pair in reads.pairs.values():
+            statuses.update(pair.dependent_row.dep_statuses)
+        rows = {dependent: pair.dependent_row.task for dependent, pair in reads.pairs.items()}
+        shortlist = self._early_start_candidates(picture, statuses, waiting_predecessors, rows)
+        competitors = self._early_start_competitors(picture, statuses, rows)
+        refusals = list(shortlist.refusals)
+        for index, candidate in enumerate(shortlist.candidates):
+            dependent, predecessor = candidate.dependent, candidate.predecessor
+            pair = reads.pairs.get(dependent)
+            if pair is None or pair.predecessor != predecessor or not self.lock_table.is_held(predecessor):
+                continue
+            refusal = self._early_start_reads_refusal(candidate, pair, picture, statuses, competitors)
+            if refusal is not None:
+                refusals.append(refusal)
+                continue
+            keys = list(candidate.keys)
+            tier = candidate.priority.base_tier or coerce_tier(candidate.task.get('priority'))
+            if not self.acquire_as_successor(dependent, keys, predecessor=predecessor, priority=tier):
+                reason = (
+                    EarlyStartRefusalReason.KEY_RESERVED
+                    if self.lock_table.park_owners_blocking(dependent, keys)
+                    else EarlyStartRefusalReason.KEY_UNAVAILABLE
+                )
+                refusals.append(EarlyStartRefusal(reason, dependent=dependent, predecessor=predecessor))
+                continue
+            self._dispatched.add(dependent)
+            self._restored_holds.discard(dependent)
+            refusals.extend(
+                EarlyStartRefusal(
+                    EarlyStartRefusalReason.PREDECESSOR_HAS_DEPENDENT,
+                    dependent=other.dependent, predecessor=predecessor,
+                )
+                for other in shortlist.candidates[index + 1:]
+                if other.predecessor == predecessor
+            )
+            claim = EarlyStartClaim(
+                dependent=dependent,
+                predecessor=predecessor,
+                keys=candidate.keys,
+                stacked_commit=pair.predecessor_tip,
+                tier=tier,
+                task=pair.dependent_row.task,
+            )
+            self._early_start_claims[dependent] = claim
+            return EarlyStartSelection(claim=claim, refusals=tuple(refusals))
+        return EarlyStartSelection(claim=None, refusals=tuple(refusals))
+
+    def _early_start_competitors(
+        self, picture: TaskPicture, statuses: Mapping[str, str], rows: Mapping[str, dict],
+    ) -> tuple[Competitor, ...]:
+        """The tasks the tier condition weighs: pending in the overlaid statuses and not started."""
+        status_map = {**picture.status_map, **statuses}
+        competitors: list[Competitor] = []
+        for picture_row in picture.tasks:
+            tid = str(picture_row.get('id', ''))
+            if status_map.get(tid) != 'pending' or tid in self._dispatched:
+                continue
+            row = judged_row(picture_row, status_map, rows)
+            competitors.append(Competitor(
+                task_id=tid, task=row, keys=tuple(self._peek_modules(row)),
+                priority=picture.priority_of(tid),
+            ))
+        return tuple(competitors)
+
+    def _early_start_reads_refusal(
+        self,
+        candidate: EarlyStartCandidate,
+        pair: PairReads,
+        picture: TaskPicture,
+        statuses: Mapping[str, str],
+        competitors: tuple[Competitor, ...],
+    ) -> EarlyStartRefusal | None:
+        """Step (c)'s check of a qualified candidate: why step (b)'s reads, the started set or a higher tier refuse it; None when it may be claimed."""
+        dependent, predecessor = candidate.dependent, candidate.predecessor
+        reason = check_refusal(pair.predecessor_checks)
+        if reason is None and not branch_admits(pair.dependent_row.task, predecessor, pair.dependent_branch):
+            reason = EarlyStartRefusalReason.HAS_BRANCH
+        if reason is None and (dependent in self._dispatched or self.lock_table.is_held(dependent)):
+            reason = EarlyStartRefusalReason.NOT_ELIGIBLE
+        if reason is not None:
+            return EarlyStartRefusal(reason, dependent=dependent, predecessor=predecessor)
+        blocking = higher_tier_blocker(
+            candidate, competitors, picture=picture, statuses=statuses, lock_table=self.lock_table,
+        )
+        if blocking is None:
+            return None
+        return EarlyStartRefusal(
+            EarlyStartRefusalReason.HIGHER_TIER_WAITING,
+            dependent=dependent, predecessor=predecessor, blocking_task=blocking,
+        )
+
+    def _early_start_hold_reasons(self, holds: EarlyStartHolds) -> list[EarlyStartRefusalReason]:
+        """Every system hold on early starts: the scheduler's own, then the harness's in *holds*.
+
+        Reads only: the host-load gate is read without its degradation warning
+        and touches no state (invariant 12).
+        """
+        reasons: list[EarlyStartRefusalReason] = []
+        if not self.config.early_start.enabled:
+            reasons.append(EarlyStartRefusalReason.DISABLED)
+        if self.config.psi_admission.enabled and self._psi_hold(self._read_psi_sample()) is not None:
+            reasons.append(EarlyStartRefusalReason.HOST_LOAD)
+        if self._paused:
+            reasons.append(EarlyStartRefusalReason.SCHEDULER_PAUSED)
+        if self._warm_base_hard_down:
+            reasons.append(EarlyStartRefusalReason.WARM_BASE_DOWN)
+        return reasons + holds.reasons()
+
+    def release_early_start_claim(self, claim: EarlyStartClaim) -> bool:
+        """The release path for a claim whose launch fails (PRD section 5.4 (d)).
+
+        False when *claim* is not the scheduler's live claim for its
+        dependent: never made, already released, or superseded by a later
+        claim or an ordinary release.  A claim whose predecessor has since
+        released is still live, and is released.
+
+        Goes through :meth:`release`, which drops the keys, any relation still
+        in force and the started mark, emits ``lock_released`` and arms no
+        cooldown: :meth:`_unclaim` is for a hold no ``lock_acquired``
+        announced, and leaves a successor relation in force.
+        """
+        if (
+            self._early_start_claims.get(claim.dependent) is not claim
+            or claim.dependent not in self._dispatched
+        ):
+            return False
+        self.release(claim.dependent)
+        return True
+
+    def _early_start_qualification_refusal(
+        self,
+        row: dict,
+        tid: str,
+        predecessor: str,
+        verdict: DepsVerdict,
+        picture: TaskPicture,
+        status_map: dict[str, str],
+    ) -> EarlyStartRefusalReason | None:
+        """Step (a)'s qualification: why *row* may not start early on *predecessor*'s branch, in the PRD's check order; None when it may.
+
+        *verdict* is *row*'s dependency verdict with *predecessor* set aside.
+        """
+        if self.lock_table.successor_relation(predecessor) is not None:
+            return EarlyStartRefusalReason.PREDECESSOR_HAS_DEPENDENT
+        if self.is_deterministic(row):
+            return EarlyStartRefusalReason.NOT_CODE_TASK
+        if (row.get('metadata') or {}).get('milestone'):
+            return EarlyStartRefusalReason.HAS_MILESTONE
+        if verdict.waiting_predecessor != predecessor:
+            return EarlyStartRefusalReason.NOT_ONLY_DEPENDENCY
+        eligible, _signal = self._eligible_for_dispatch(
+            row, tid, status_map, **picture.dependency_inputs(), set_aside=predecessor,
+        )
+        if not eligible:
+            return EarlyStartRefusalReason.NOT_ELIGIBLE
+        return None
+
     async def handle_blast_radius_expansion(
         self,
         task_id: str,
@@ -8537,6 +9191,7 @@ class Scheduler:
         it would strand this task's module locks.
         """
         self._dispatched.discard(task_id)
+        self._early_start_claims.pop(task_id, None)
         self._dispatched_priority.pop(task_id, None)
         self._restored_holds.discard(task_id)
         # Consume this task's pending transient-cooldown stamp (task 3317 /
@@ -9240,6 +9895,34 @@ class Scheduler:
         if self.event_store:
             self._hold_history.seed_from_event_store(self.event_store)
 
+    async def seed_first_eligible(self) -> None:
+        """Start-up step: seed the first-eligible table once per project, before the first tick.
+
+        The planning rules live in first_eligible_seed.py
+        (plans/priority-at-later-gates-prd.md §6.2).  A raise, from the task
+        read, the dispatch history (absent, or unreadable) or the store,
+        leaves the project unseeded.  Ticks of that run still stamp, and the
+        next start's seed moves those stamps earlier where older evidence
+        exists (eligibility_clock.py::EligibilityClock.seed).
+        """
+        if self._eligibility.first_eligible_seeded:
+            return
+        if self.event_store is None:
+            raise RuntimeError('first_eligible seed: no event store holds the dispatch history; nothing seeded')
+        tasks = await self.get_tasks(statuses=ACTIVE_TASK_STATUSES, distinguish_failure=True)
+        if tasks is None:
+            raise RuntimeError('first_eligible seed: the active task read failed; nothing seeded')
+        dispatches = await asyncio.to_thread(first_dispatches, self.event_store.db_path)
+        stamps = seed_stamps(self._eligibility.anchors(), tasks, dispatches)
+        counts = self._eligibility.seed(stamps, now=self._wall_now())
+        logger.info(
+            'first_eligible seed for %s: wrote %d row(s): eligibility_anchor=%d '
+            'dispatch_event=%d updated_at=%d',
+            self._project_root, sum(counts.values()),
+            counts[SeedSource.ELIGIBILITY_ANCHOR], counts[SeedSource.DISPATCH_EVENT],
+            counts[SeedSource.UPDATED_AT],
+        )
+
     async def aclose(self) -> None:
         """Stop the scheduler's background work; call once at shutdown."""
         await self.work_product.aclose()
@@ -9257,6 +9940,7 @@ class Scheduler:
         cost_usd: float,
         counts_against_cap: bool = True,
         api_error_status: int | None = None,
+        requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED,
     ) -> int:
         """Append a requeue record and return the new *genuine* cumulative count.
 
@@ -9274,8 +9958,8 @@ class Scheduler:
            signal for the WarmLanePoolExhausted case that drives this route is
            the pool-level structural-exhaustion L2, NOT a per-task retry-cap
            escalation.
-        2. Transient API requeue (a server-side HTTP 5xx), classified by
-           ``is_transient_api_requeue`` — routed to
+        2. Transient API requeue (a server-side HTTP 5xx), resolved by
+           ``transient_api_error_status`` — routed to
            ``_transient_requeue_counts`` (feeds ``config.transient_requeue_cap``);
            does NOT increment the genuine ``_requeue_counts``.  This route is
            ALSO the sole writer of ``_pending_transient_cooldown[task_id]``
@@ -9284,10 +9968,10 @@ class Scheduler:
            is its sole reader and pops it unconditionally.  As of task
            3315 (PRD contract C2 / INV-1) this classification is FIELD-FIRST
            on the structured *api_error_status* threaded here from
-           ``TerminalReport -> TaskReport``; the ``agent API error: HTTP <n>``
-           marker in *reason* is retained only as the legacy fallback for
-           phases that do not yet carry the field.  The param defaults
-           ``None``, so every existing caller is unchanged.
+           ``TerminalReport -> TaskReport``, which every 5xx REQUEUED producer
+           sets; the ``agent API error: HTTP <n>`` marker in *reason* is the
+           defensive fallback for a reason that carries the marker without
+           the field.
         3. Genuine requeue (the default) — increments ``_requeue_counts``
            (feeds ``config.requeue_cap``); behaves exactly as before.
 
@@ -9299,13 +9983,24 @@ class Scheduler:
         (0 for a transient OR non-counting requeue on a fresh task).
         Backward-compatible: ``counts_against_cap`` defaults True, so every
         existing caller is unchanged.
+
+        *requeue_cause* (task 6771) is the producer's structured cause, kept on
+        the record in all three routes; ``trigger_retry_cap_exhausted`` reads
+        the last record's onto the escalation's ``retry_cap_trip``.  The route
+        taken is stamped on the record as its ``lane``, beside the resolved
+        5xx ``server_error_status`` (task 3322), which is what the cap-exhaust
+        breakdown counts.
         """
         history = self._requeue_history.setdefault(task_id, [])
         overall_attempt = len(history) + 1
+        server_error_status = transient_api_error_status(
+            reason, api_error_status=api_error_status,
+        )
         if not counts_against_cap:
             # Route 1: history-only — neither counter moves.
-            pass
-        elif is_transient_api_requeue(reason, api_error_status=api_error_status):
+            lane = RequeueLane.NON_COUNTING
+        elif server_error_status is not None:
+            lane = RequeueLane.TRANSIENT
             t_count = self._transient_requeue_counts.get(task_id, 0) + 1
             self._transient_requeue_counts[task_id] = t_count
             # Stamp the pending cooldown for THIS requeue (task 3317 / PRD C3).
@@ -9313,6 +10008,7 @@ class Scheduler:
             # their arming stays flat.  Consumed by ``release``.
             self._pending_transient_cooldown[task_id] = t_count
         else:
+            lane = RequeueLane.GENUINE
             g_count = self._requeue_counts.get(task_id, 0) + 1
             self._requeue_counts[task_id] = g_count
         history.append(
@@ -9324,6 +10020,9 @@ class Scheduler:
                 run_id=run_id,
                 cost_usd=cost_usd,
                 timestamp=time.time(),
+                requeue_cause=requeue_cause,
+                lane=lane,
+                server_error_status=server_error_status,
             )
         )
         return self._requeue_counts.get(task_id, 0)
@@ -9406,29 +10105,15 @@ class Scheduler:
         cap = cap if cap is not None else self.config.requeue_cap
         n_attempts = len(history)
         last_reason = history[-1].reason if history else 'unknown'
-        # Per-bucket breakdown for human-readable reports/escalations so the
-        # triaging engineer sees which ceiling fired and how many of each kind
-        # accumulated (avoids the misleading "10 iterations (cap=10)" when only
-        # 8 were transient but total history also includes genuine ones).
-        #
-        # KNOWN DIVERGENCE (task 3315, PRD contract C2) — this breakdown is
-        # REGEX-ONLY and can therefore under-count ``n_transient`` relative to
-        # the routing that actually filled ``_transient_requeue_counts``.
-        # ``record_requeue`` classifies FIELD-FIRST on the structured
-        # ``api_error_status``, but ``RequeueRecord`` does not carry that field
-        # (deliberately: the PRD assigns the cap-exhaust forensics — this
-        # breakdown and the HTTP-status distribution — to sibling task θ), so a
-        # requeue routed transient on the field alone with a MARKER-FREE reason
-        # is recounted here as genuine.  Result: the report/escalation can read
-        # ``cap=<transient_requeue_cap>`` alongside ``n_transient=0``.  Do not
-        # trust this breakdown as the bucket of record; ``cap`` and
-        # ``transient_requeue_count()`` are authoritative.  The fix (stamp
-        # ``api_error_status`` onto ``RequeueRecord`` in ``record_requeue`` and
-        # pass it through here) belongs with task θ's report rework.
-        n_transient = sum(
-            1 for r in history if is_transient_api_requeue(r.reason)
-        )
-        n_genuine = n_attempts - n_transient
+        # The requeue that crossed the ceiling (a non-counting one never can).
+        last_cause = history[-1].requeue_cause if history else RequeueCause.UNCLASSIFIED
+        # Per-lane breakdown, counted from the lane record_requeue stamped, so
+        # the triaging engineer sees which ceiling fired and how many of each
+        # kind accumulated.
+        n_transient = sum(1 for r in history if r.lane is RequeueLane.TRANSIENT)
+        n_genuine = sum(1 for r in history if r.lane is RequeueLane.GENUINE)
+        n_non_counting = n_attempts - n_transient - n_genuine
+        outage = _ProviderOutage.from_history(history)
 
         if reports_dir is None:
             reports_dir = (
@@ -9446,6 +10131,7 @@ class Scheduler:
                     cap=cap,
                     history=history,
                     cost_usd=cost_usd,
+                    outage=outage,
                 )
             )
         except Exception:
@@ -9474,26 +10160,49 @@ class Scheduler:
                     'requeue_count': n_attempts,
                     'cap': cap,
                     'last_reason': last_reason[:200],
+                    'requeue_cause': last_cause.value,
                     'report_path': str(report_path) if report_path else '',
+                    'n_genuine': n_genuine,
+                    'n_transient': n_transient,
+                    'server_error_statuses': (
+                        outage.event_statuses() if outage is not None else {}
+                    ),
                 },
             )
 
         if escalation_queue is not None:
             try:
-                from escalation.models import Escalation
+                from escalation.models import Escalation, RetryCapTripFacts
+                outage_clause = (
+                    f'provider outage: {outage.distribution()}; '
+                    if outage is not None else ''
+                )
                 summary = (
                     f'Retry cap hit: {n_attempts} REQUEUED iterations '
                     f'({n_genuine} genuine/{n_transient} transient, cap={cap}); '
-                    f'last reason: {last_reason[:120]}'
+                    f'{outage_clause}last reason: {last_reason[:120]}'
                 )
                 detail_lines = [
                     f'Task {task_id} exceeded requeue cap after {n_attempts} '
                     f'REQUEUED outcomes '
                     f'({n_genuine} genuine, {n_transient} transient; cap={cap}).',
+                ]
+                if n_non_counting:
+                    detail_lines.append(
+                        f'Non-counting requeues (history only): {n_non_counting}',
+                    )
+                if outage is not None:
+                    detail_lines.append(
+                        f'Provider outage (HTTP status per transient requeue): '
+                        f'{outage.distribution()}',
+                    )
+                detail_lines.extend([
                     f'Run: {run_id}',
                     f'Cost-to-date: ${cost_usd:.2f}',
                     f'Last reason: {last_reason}',
-                ]
+                ])
+                if outage is not None:
+                    detail_lines.append(f'Last provider error: {outage.last_error_tail()}')
                 if report_path is not None:
                     detail_lines.append(f'See report: {report_path}')
                 esc = Escalation(
@@ -9506,6 +10215,11 @@ class Scheduler:
                     detail='\n'.join(detail_lines),
                     suggested_action='investigate_and_retry',
                     level=1,
+                    retry_cap_trip=RetryCapTripFacts(
+                        requeue_cause=last_cause.value,
+                        cap=cap,
+                        requeue_count=n_attempts,
+                    ),
                 )
                 escalation_queue.submit(esc)
             except Exception:
@@ -9551,18 +10265,12 @@ class Scheduler:
             return []
 
         task_id = str(task.get('id', ''))
-        depth = self.config.lock_depth
         # Check in-memory cache first (survives metadata update failures)
         if task_id in self._module_cache:
             return self._module_cache[task_id]
-        metadata = task.get('metadata') or {}
-        if isinstance(metadata, dict):
-            files = metadata.get('files', [])
-            if isinstance(files, list) and files:
-                derived = derive_modules(files, depth, task_id=task_id)
-                if derived:
-                    return self._write_module_cache(task_id, derived)
-        # Fallback: use a generic module name based on task id
+        derived = self._modules_from_files(task)
+        if derived:
+            return self._write_module_cache(task_id, derived)
         if task_id not in self._fallback_warned:
             logger.warning(
                 'Task %s: no module metadata found — using fallback lock task-%s',
@@ -9570,7 +10278,30 @@ class Scheduler:
                 task_id or 'unknown',
             )
             self._fallback_warned.add(task_id)
-        return [f'task-{task_id or "unknown"}']
+        return _fallback_modules(task_id)
+
+    def _peek_modules(self, task: dict) -> list[str]:
+        """:meth:`_get_modules`'s answer, writing neither its memo nor its fallback warning.
+
+        For the early-start selection, which writes nothing but its claim (PRD
+        invariant 12): a memo written for a task the ordinary pass never
+        derived would fix its keys against a later ``metadata.files`` change.
+        """
+        if self.is_deterministic(task):
+            return []
+        task_id = str(task.get('id', ''))
+        if task_id in self._module_cache:
+            return self._module_cache[task_id]
+        return self._modules_from_files(task) or _fallback_modules(task_id)
+
+    def _modules_from_files(self, task: dict) -> list[str]:
+        """*task*'s lock keys derived from ``metadata.files``; empty when it lists none that derive."""
+        metadata = task.get('metadata') or {}
+        files = metadata.get('files', []) if isinstance(metadata, dict) else []
+        if not isinstance(files, list) or not files:
+            return []
+        task_id = str(task.get('id', ''))
+        return derive_modules(files, self.config.lock_depth, task_id=task_id)
 
     def seed_modules(self, task_id: str, files: list[str]) -> list[str]:
         """Public entry point for the harness module-tagger.

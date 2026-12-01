@@ -31,7 +31,7 @@ task 2107 (`degenerate_task_node_sweep`).
   is the pure lexical layer. It holds the marker alternations, the five
   anchored patterns and their one builder, the clause-break walk, the two
   subjecthood guards, and the `extract_*` entry points. It imports only the
-  standard library and `task_filter`.
+  standard library and `recon_prose_grammar`.
 - `fused-memory/src/fused_memory/reconciliation/stale_status_snapshot_edge_sweep.py`
   is selection and orchestration. It holds the two selection rules, the
   superseding write, the corpus read, the per-project lock and both public
@@ -76,7 +76,7 @@ all of them before changing any single path.
   fact, not a status snapshot. So both are matched only in copula/article
   form, never as a bare adjective; see §"Marker classes and the compound
   prefix". Same hazard and remedy as task 2824's transitive-verb caveat on
-  `task_filter.PRESENT_TENSE_COMPLETION_RE`.
+  `recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE`.
 - **Closed-class connective vs status noun.** `INDIVIDUAL_SNAPSHOT_RE`
   admits only a closed-class connective: copula or article, never the
   preposition 'in', which would let the marker bind to a noun the task is
@@ -144,7 +144,7 @@ transitive-capable arm. `_ADVERB_ALT` admits closed-class adverbs between the
 copula and the marker, so 'Task 5 is currently blocked' and 'is still
 blocked' match as readily as 'Task 5 is blocked'. It mirrors the
 `(?:been|already|now|fully)\s+` slot in
-`task_filter.PRESENT_TENSE_COMPLETION_RE`. It is deliberately an explicit
+`recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE`. It is deliberately an explicit
 closed-class list rather than a `\w+` gap: an open-class gap would re-admit
 the very readings the two arms exist to exclude.
 
@@ -500,11 +500,12 @@ containing the other.
 
 A colon-introduced segment has no closing delimiter of its own, and a bracket
 segment may be unterminated. Both are closed by
-`task_filter.py::STRICT_CLAUSE_BOUNDARY_RE`, the fail-safe-strict alphabet
-`[.;\n!?]`. It is NOT `task_filter.py::WIDE_CLAUSE_BOUNDARY_RE`, which
+`recon_prose_grammar.py::STRICT_CLAUSE_BOUNDARY_RE`, the fail-safe-strict alphabet
+`[.;\n!?]`. It is NOT `recon_prose_grammar.py::WIDE_CLAUSE_BOUNDARY_RE`, which
 narrowed its dot to `\.(?!\w)` at task 3403 so dotted technical tokens stop
 shattering a sentence. The two started out identical; the canonical
-rationale for keeping them apart lives next to `STRICT_CLAUSE_BOUNDARY_RE`.
+rationale for keeping them apart lives in
+`docs/recon-prose-grammar.md` §"STRICT_CLAUSE_BOUNDARY_RE".
 The stake here: the segment is one from which BARE DIGITS are harvested as
 task ids, and that path ends in `memory_service.update_edge(invalid_at=...)`,
 a real Graphiti edge retirement. A longer segment absorbs more incidental
@@ -935,7 +936,7 @@ assertion instead of merely losing it. (task 3037)
 `fused-memory/src/fused_memory/reconciliation/stale_status_snapshot_edge_sweep.py::_SUPERSEDE_FACT_TEMPLATE`
 is RESULTING-STATE-ONLY, and every word of it is load-bearing. Two
 independent hazards rule out the wordings a reader reaches for first. Both
-were measured on the extractor and on `task_filter`'s write guards, and both
+were measured on the extractor and on `recon_prose_grammar`'s write guards, and both
 are pinned by
 `tests/reconciliation/test_stale_status_snapshot_edge_sweep.py::TestBuildSupersedeFact`.
 
@@ -954,7 +955,7 @@ are pinned by
    extractor-SAFE (measured -> set()), so an author checking only the
    self-churn hazard would conclude it is fine. It is PRIOR-STATE framing,
    which the same resulting-state-only rule refuses. Unlike (1), NOTHING
-   executable rejects this wording: all four of `task_filter`'s write-norm
+   executable rejects this wording: all four of `recon_prose_grammar`'s write-norm
    predicates pass it (asserted in
    `TestBuildSupersedeFact::test_prior_state_negation_is_extractor_safe_but_still_not_the_template`).
    The prohibition is a prose norm, so the template's compliance rests on
@@ -963,7 +964,7 @@ are pinned by
 The chosen template states the CURRENT state and nothing else, with an
 explicit 'As of <date>' stamp so it reads as a point-in-time observation
 rather than a standing claim about a live task-table field (the distinction
-`task_filter.frames_live_task_status_as_current_fact` enforces). The
+`recon_prose_grammar.frames_live_task_status_as_current_fact` enforces). The
 timestamp is passed in, never read from a clock, so the fact carries the same
 instant the sweep used as the edge's `invalid_at`, and a replayed or
 back-dated run stays reproducible.

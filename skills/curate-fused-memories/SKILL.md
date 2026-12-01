@@ -1,6 +1,6 @@
 ---
 name: curate-fused-memories
-description: "Run the memory-consolidation curation sitting: batch-rule the backlog of 'Human gate: consolidate duplicate cluster' tasks and execute the resulting consolidations against the fused-memory Mem0 corpus under the gate-3200 retain-and-tag shape. Use when the user says 'run the curation sitting', 'consolidate duplicate memories', 'batch-rule the consolidation gates', 'clean up the Mem0 corpus', 'curate memories', 'adjudicate the duplicate-cluster gates', or wants the memory-consolidation backlog (task 3524 / esc-3524-1) worked. This is NOT for: ordinary memory writes (use /memory), the reconciliation escalation queues (recon-escalation-watcher), unblocking stuck tasks (/unblock), or a single ad-hoc near-exact dedup that recon Stage 1/2 can absorb inline — per the 2026-08-02 policy, new clusters route through inline Stage 1/2 consolidation, not new gate tasks."
+description: "Run the memory-consolidation curation sitting: batch-rule the backlog of 'Human gate: consolidate duplicate cluster' tasks and execute the resulting consolidations against the fused-memory Mem0 corpus under the gate-3200 retain-and-tag shape. Use when the user says 'run the curation sitting', 'consolidate duplicate memories', 'batch-rule the consolidation gates', 'clean up the Mem0 corpus', 'curate memories', 'adjudicate the duplicate-cluster gates', or wants the memory-consolidation backlog (task 3524 / esc-3524-1) worked. This is NOT for: ordinary memory writes (use /memory), the reconciliation escalation queues (recon-escalation-watcher), unblocking stuck tasks (/unblock), or a new duplicate cluster — new clusters go through recon Stage 1's propose_consolidation and the adjudicated auto-consolidation executor, which files no curator gate (plans/consolidation-adjudicator-prd.md E3); the gates this sitting still sees are human-owned or legacy ones."
 ---
 
 # Memory-Consolidation Curation Sitting
@@ -38,9 +38,14 @@ stamped with a date, re-derive it from the named source before acting on it.
   (port 8103), a different consumer with different semantics.
 - **Unblocking tasks** — `/unblock`. The gate tasks this sitting closes are not
   "stuck"; they are deliberate recorded debt.
-- **A single ad-hoc dedup** — a genuinely safe near-exact duplicate found in
-  passing goes through inline Stage 1/2 consolidation, not this skill and not a
-  new gate task. The 2026-08-02 policy stopped filing new consolidation gates.
+- **A new duplicate cluster** — Stage 1 proposes it through
+  `propose_consolidation` and the adjudicated auto-consolidation executor
+  rules on it; Stage 1/2 no longer call `consolidate_memories` inline
+  (`plans/memory-auto-consolidation-prd.md` D12). The automatic path files no
+  curator gate (`plans/consolidation-adjudicator-prd.md` E3), so every gate this
+  sitting still sees is human-owned or legacy;
+  `scripts/migrate_open_consolidation_gates.py` reads the builder's
+  auto-refusal arm for the legacy ones.
 - **Anything that merely wants `update_memory` authority** — see the next section.
   This skill is not a key you borrow.
 
@@ -60,11 +65,11 @@ they are short and they are the law:
 
 - `fused-memory/src/fused_memory/config/schema.py`, `Mem0UpdateConfig` — since
   2026-08-12 the `curator-` grant is the **schema default**: both arms'
-  `default_factory` lists are `['recon-stage-', 'curator-']`. In
-  `config.yaml`'s `mem0_update:` block only the metadata-patch list is active
-  (it adds `link-heal-` for the link-heal executor, task 6181); the
-  content-amend list stays at the schema default (an active override of it
-  trips a deliberate tripwire test).
+  `default_factory` lists carry `recon-stage-` and `curator-`, and the
+  metadata arm's also carries `link-heal-` (the link-heal executor, tasks
+  6181 and 6431). `config.yaml`'s `mem0_update:` block is fully commented
+  out, so both lists are the schema default (an active override of the
+  content-amend list trips a deliberate tripwire test).
   The field descriptions record Leo's ruling (b) on esc-3524-1 and why **both**
   arms must carry `curator-`: retain-and-tag needs the preserving half, not
   just the destructive half.
@@ -107,9 +112,12 @@ ruling was a **split ratification**:
 - **RATIFIED — Option C's WRITE shape**: short retained single-claim peers
   sharing `metadata.topic`, **exactly one `canonical: true` per (project, topic)**,
   **RETAIN-not-delete**.
-- **NOT RATIFIED — any read transform.** Deliberately. The read-side choice was
-  delegated to task 4004; nothing in this sitting should assume a grouped or
-  anchored read exists.
+- **NOT RATIFIED — any read transform** at gate 3200. The read side has since
+  landed one (task 3111): whenever any member of a topic lands in a `search`
+  result window, the topic's canonical is pinned first and flagged
+  `topic_anchored` (`fused-memory/src/fused_memory/services/topic_anchor.py::select_canonical_payload`).
+  So a canonical's body is paid on every such query, a further reason to keep
+  it short.
 
 What "consolidate" therefore means in this sitting:
 
@@ -117,7 +125,9 @@ What "consolidate" therefore means in this sitting:
    Long concatenated canonicals are the founding pathology: task 3133's
    `x_deferred_reason` records a ~9k-char canonical (`bbc063a7`) absent from a
    limit-10 same-topic search while ten short siblings ranked 0.66–0.76 (the
-   measurement is task 3111's).
+   measurement is task 3111's). Converge on the automatic path's shape, a claim
+   line then an index line:
+   `fused-memory/src/fused_memory/reconciliation/consolidation_auto.py::build_auto_canonical`.
 2. **RETAIN the folded entries** as topic-tagged peers via a **metadata-only
    patch** (`update_memory` `metadata_patch`), preserving their Qdrant point ids —
    this is what keeps every live task citation valid.
@@ -326,7 +336,12 @@ For each gate task, in whatever order you like (adjudication is read-only):
 2. Fetch the members (`get_memory_by_id`) and read them. Do not rule on the
    gate's summary alone: clusters drift, members get tombstoned, claims go
    stale in both directions.
-3. Classify into a disposition:
+3. Read what the automatic path did to the topic before ruling on it:
+   `python scripts/report_auto_consolidations.py --run-id <run>` (or
+   `--since <time>`), with `--json` for the text the adjudicator was shown. To
+   undo an automatic execution, run `--revert <ledger_key>`, which acts as
+   `curator-auto-consolidation-revert`; never hand-delete its canonical.
+4. Classify into a disposition:
    - **CONSOLIDATE** (retain-and-tag): the C shape — short canonical, stamp the
      retained peers with `metadata.topic`, `supersedes` only what is genuinely
      absorbed.
@@ -337,7 +352,7 @@ For each gate task, in whatever order you like (adjudication is read-only):
      permitting.
    - **NO-OP / OVERTAKEN**: already consolidated, members gone, or the ruling on
      3200's third decision makes the gate's premise moot. Record why.
-4. Draft the disposition text now, per gate — Phase 3 writes it.
+5. Draft the disposition text now, per gate — Phase 3 writes it.
 
 ### Phase 3 — Execute, per gate, in the INVERTED order
 
@@ -367,7 +382,21 @@ For each gate with real work, in this order:
    `update_task`'s append semantics resend the whole field, and a transcription
    slip silently loses text.
 3. **Close the gate by RESOLVING ITS ESCALATION — never by `set_task_status`**:
-   `resolve_issue(escalation_id=<gate esc>, action='resume', ...)`. Measured
+   first stamp the content-adjudication proof,
+   `update_task(id=<gate>, project_root=<absolute project root>, metadata={'human_curator_adjudicated_at': '<ISO-8601 now>'}, metadata_mode='merge')`;
+   without it the runner re-blocks the gate with `curator_adjudication_missing`
+   on resume (task 3341). Then
+   `resolve_issue(escalation_id=<gate esc>, action='resume', resolution_class='actionable', ...)`,
+   with no acknowledgement. A curator gate's escalation is filed with a
+   declared pin (task 3346), so expect `declared_pin_refused`; read its
+   `declared_pins`. If the only `declared_by` entry is the runner's own,
+   `task-<gate>-human-curator-gate`
+   (`shared/src/shared/human_curator_gate.py::curator_gate_declarer`), your
+   review is what that pin waits for: re-issue the same call adding
+   `acknowledge_declared_pins=[<gate esc>]`. Any other declarer is a separate
+   dependency on the same record, and acknowledging the record would spend it
+   unread, so stop and consult what it names first. A record filed before task
+   3346 carries no pin, and the first call closes it. Measured
    2026-09-03: `set_task_status(id=<gate>, status='done')` REFUSES with
    `error=done_provenance_required` (`reconciliation.require_done_provenance` is
    enabled), and the hint offers only `merged` / `found_on_main` — both false for
@@ -451,6 +480,19 @@ For each gate with real work, in this order:
   Override either with `allow_near_duplicate: True` for genuinely distinct
   content — see CLAUDE.md's Memory Usage section. A curation sitting that
   itself plants a near-duplicate is the ouroboros.
+- **Cleaning a leaked tool-call fragment out of a record: describe it, never
+  quote it.** The MCP boundary markup guard scans EVERY string argument,
+  `reason` included, so a literal closing tag or parameter opener refuses the
+  whole `update_memory` call, writes nothing and files a residue L2. Word the
+  `reason` structurally (e.g. "removed a leaked serialized tool-call fragment
+  (closing content tag + category parameter)"), as the recon stages' shared
+  norm teaches, and do not set `allow_mcp_markup`: that override is for
+  deliberate quoting, not cleanup. That norm's one home is
+  `fused-memory/src/fused_memory/reconciliation/prompts/__init__.py::STALE_KNOWLEDGE_ANNOTATION_NORM`
+  (case (e) and the describe-never-quote rule); the shape-neutral house
+  `reason`, safe to copy verbatim for any leaked fragment, is
+  `fused-memory/src/fused_memory/reconciliation/prompts/__init__.py::LEAKED_FRAGMENT_CLEANUP_REASON`.
+  Where this bullet and that norm disagree, the norm wins.
 - **Never run `git stash`** in any dark-factory checkout — `refs/stash` is
   shared across worktrees and the merge worker consumes it (incident
   `13674d3c68`). This sitting should not need git at all; if it somehow does,

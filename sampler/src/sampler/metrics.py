@@ -252,7 +252,7 @@ _PSI_CPU_FULL = MetricSpec('psi_cpu_full_avg10')
 _PSI_MEM_SOME = MetricSpec('psi_mem_some_avg10', arm='mem_some_avg10')
 _PSI_MEM_FULL = MetricSpec('psi_mem_full_avg10', arm='mem_full_avg10')
 _PSI_IO_SOME = MetricSpec('psi_io_some_avg10', arm='io_some_avg10')
-_PSI_IO_FULL = MetricSpec('psi_io_full_avg10')
+_PSI_IO_FULL = MetricSpec('psi_io_full_avg10', arm='io_full_avg10')
 
 _OCCT_QUEUE_DEPTH = MetricSpec('occt_queue_depth')
 

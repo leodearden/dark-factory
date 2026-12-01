@@ -1253,6 +1253,7 @@ class TestPostMergeVerifySeedsBaseline:
             ):
                 return await verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.py'], failing_result, probe_git_ops,
+                    role='merge',
                 )
 
         result = asyncio.run(_ask())

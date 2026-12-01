@@ -285,7 +285,7 @@ class TestCloseArchivesThisProcessesDir:
         gated = _gated_curator(tmp_path / 'tmp', config)
         kwargs = await _curate_and_sweep(gated)
         transcript = _plant_live_transcript(kwargs)
-        kwargs['config_dir'].write_credentials('secret')
+        (kwargs['config_dir'].path / '.credentials.json').write_text('{"token": "secret"}')
         _make_archive_root_unreachable(config)
 
         await gated.curator.close()

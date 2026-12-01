@@ -865,30 +865,37 @@ class TestRunProbe:
         assert result is False
 
     @pytest.mark.filterwarnings('ignore::RuntimeWarning')
-    async def test_credentials_written_before_subprocess(self):
-        """Credentials written to probe_config_dir before subprocess call."""
+    async def test_probe_spawns_with_no_credentials_file(self):
+        """No ``.credentials.json`` is in the probe's config dir when the CLI spawns."""
         gate, acct = await self._make_probing_gate()
         proc = _make_mock_proc(returncode=0, stdout=b'ok')
+        credentials_file_at_spawn: list[bool] = []
 
-        call_order: list[str] = []
-
-        original_write = gate._probe_config_dir.write_credentials
-
-        def track_write(token: str) -> None:
-            call_order.append('write_creds')
-            original_write(token)
-
-        async def track_exec(*args, **kwargs):
-            call_order.append('subprocess')
+        async def capture_exec(*args, **kwargs):
+            credentials_file = Path(kwargs['env']['CLAUDE_CONFIG_DIR']) / '.credentials.json'
+            credentials_file_at_spawn.append(credentials_file.exists())
             return proc
 
-        # Test-only monkeypatch of a method — pyright flags the assign.
-        gate._probe_config_dir.write_credentials = track_write  # type: ignore[method-assign]
-
-        with patch('asyncio.create_subprocess_exec', side_effect=track_exec):
+        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
             await gate._run_probe(acct)
 
-        assert call_order == ['write_creds', 'subprocess']
+        assert credentials_file_at_spawn == [False]
+
+    @pytest.mark.filterwarnings('ignore::RuntimeWarning')
+    async def test_a_removed_probe_config_dir_is_back_before_the_spawn(self):
+        gate, acct = await self._make_probing_gate()
+        proc = _make_mock_proc(returncode=0, stdout=b'ok')
+        gate._config_dir_for(acct).cleanup()
+        dir_present_at_spawn: list[bool] = []
+
+        async def capture_exec(*args, **kwargs):
+            dir_present_at_spawn.append(Path(kwargs['env']['CLAUDE_CONFIG_DIR']).is_dir())
+            return proc
+
+        with patch('asyncio.create_subprocess_exec', side_effect=capture_exec):
+            await gate._run_probe(acct)
+
+        assert dir_present_at_spawn == [True]
 
     async def test_env_oauth_token_set(self):
         """Env var CLAUDE_CODE_OAUTH_TOKEN set to acct.token."""

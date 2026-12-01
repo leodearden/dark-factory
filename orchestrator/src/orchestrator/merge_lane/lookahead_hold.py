@@ -1,13 +1,16 @@
 """The merger waits here, before its look-ahead pop, for the verifier to dispatch the item it just queued.
 
-The decision is what the item's successors stack on, as its dispatch left it
-(its chain tip when it chained), or None. The contract is
-``plans/deep-merge-ahead-prd.md`` (dispatch contract).
+The decision is what the item's successors stack on (its chain tip when it
+chained), or None. It is published at dispatch or, for a dispatch that
+reserved a chain, by its verify task once the build returns and its chain
+and tested tree are on the entry; if that task ends first, the decision is
+None. The contract is ``plans/deep-merge-ahead-prd.md`` (dispatch contract).
 """
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+from typing import Any
 
 
 @dataclasses.dataclass(frozen=True)
@@ -34,6 +37,27 @@ class LookaheadHold:
         decision = self._decisions.get(request_id)
         if decision is not None and not decision.done():
             decision.set_result(successor_base)
+
+    def decide_on_exit(self, request_id: str, task: asyncio.Future[Any] | None) -> None:
+        """Decide None on *request_id*'s current hold if *task* ends first.
+
+        No *task* has ended already, so its hold is decided None at once and a
+        merger is never left waiting on a task that does not exist. The hold
+        registered now is captured, so a later hold for the same id is never
+        decided by this *task*; a no-op when nothing holds it.
+        """
+        decision = self._decisions.get(request_id)
+        if decision is None:
+            return
+        if task is None:
+            self.decide(request_id, None)
+            return
+
+        def _undecided_at_exit(_task: asyncio.Future[Any]) -> None:
+            if not decision.done():
+                decision.set_result(None)
+
+        task.add_done_callback(_undecided_at_exit)
 
     def is_held(self, request_id: str) -> bool:
         return request_id in self._decisions

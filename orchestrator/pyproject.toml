@@ -88,7 +88,6 @@ extend-select = ["TID251"]
 "asyncio.events.get_event_loop".msg = "Raises 'no current event loop' once asyncio.run() has cleared it (task 1711): use asyncio.get_running_loop() in an async body or helper, asyncio.run(coro) in a sync driver, or make_placeholder_future() from orchestrator/tests/_orch_helpers.py for a sync test's placeholder future."
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = ["F811"]
 # src/ still calls asyncio.get_event_loop(), outside the retired AST guard's tests-only scope.
 # Its owner is recorded in shared/tests/test_shared_governed_lists.py::RUFF_CONFIG_SUPPRESSIONS.
 "src/**/*.py" = ["TID251"]
@@ -308,6 +307,10 @@ dev = [
     # shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT).
     # Do not relax to >=6 or drop the <7 ceiling without re-measuring.
     "complexipy>=6.2,<7",
+    # lizard — per-function cyclomatic complexity for Cargo projects, read by
+    # its one consumer scripts/rust_metrics_snapshot.py (run as
+    # `python -m lizard`, its version recorded in the snapshot's params).
+    "lizard>=1.26,<1.27",
     # mutmut — the mutation-score baseline of task 5035 ([tool.mutmut] below).
     # <3.8 because 3.8.0 requires click>=8.4.2 and uv.lock pins click 8.3.2.
     "mutmut>=3.7,<3.8",

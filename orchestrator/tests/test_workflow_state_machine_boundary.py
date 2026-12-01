@@ -96,6 +96,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.harness import TaskReport
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.module_charter import derive_modules
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import BlastRadiusResult, SetTaskStatusRejected, TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.unblock_types import BlockClass
@@ -470,6 +471,33 @@ def _force_blocked_exit_over_a_done_row(
     )
 
 
+def _land_abandon_after_the_yield_read(
+    scheduler: FakeScheduler, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An abandon that stamped before the workflow blocked, but whose
+    'cancelled' write lands only after the workflow's yield read: that read
+    sees the claimed row, every later read sees 'cancelled'.
+    """
+    real_set = scheduler.set_task_status
+    real_get = scheduler.get_status
+    armed = {'abandon': False}
+
+    async def set_task_status(task_id, status, **kwargs):
+        if status == 'blocked' and scheduler.blocked_writes_suppressed(task_id):
+            armed['abandon'] = True
+        await real_set(task_id, status, **kwargs)
+
+    async def get_status(task_id):
+        status = await real_get(task_id)
+        if armed['abandon']:
+            armed['abandon'] = False
+            await real_set(task_id, 'cancelled')
+        return status
+
+    monkeypatch.setattr(scheduler, 'set_task_status', set_task_status)
+    monkeypatch.setattr(scheduler, 'get_status', get_status)
+
+
 class _WideningArchitectStub(AgentStub):
     """Architect whose plan.files reaches a module the task does not lock, so
     ``_plan`` must ask the scheduler for an additional lock."""
@@ -500,6 +528,7 @@ class _WideningReplanStub(AgentStub):
             self._blocked = True
             review = _make_review(role, 'ISSUES_FOUND', [{
                 'severity': 'blocking',
+                'kind': 'test_quality',
                 'location': 'lib.py:5',
                 'category': 'missing_edge_case',
                 'description': 'No test for empty name',
@@ -803,10 +832,12 @@ class TestStateMachineLegalityAndConsistency:
     async def test_row6_exit_while_an_action_teardown_owns_the_row_is_unjudged(
         self, config, git_ops, task_assignment, monkeypatch, caplog,
     ):
-        """A Table-B restart tears the slot down mid-run: the harness writes
-        'pending' and absorbs this workflow's own 'blocked' write.  The row is
-        the teardown's, so the outcome<->status half goes unjudged — the same
-        carve-out as eval mode and a hard cancel."""
+        """A Table-B abandon tears the slot down mid-run: it absorbs this
+        workflow's own 'blocked' write, and its 'cancelled' write lands only
+        after the workflow's yield read.  The SOFT_CANCELLED exit then sits
+        over a 'cancelled' row, and only the teardown carve-out leaves the
+        outcome<->status half unjudged — the same carve-out as eval mode and a
+        hard cancel."""
         from shared.cli_invoke import AllAccountsCappedException
 
         stub = AgentStub()
@@ -817,7 +848,6 @@ class TestStateMachineLegalityAndConsistency:
 
         async def raise_cap_exc(*args, **kwargs):
             scheduler.blocked_write_suppressed_ids.add(tid)
-            await scheduler.set_task_status(tid, 'pending')
             raise AllAccountsCappedException(
                 retries=3, elapsed_secs=120.0, label='Task 42 [architect]',
             )
@@ -827,12 +857,16 @@ class TestStateMachineLegalityAndConsistency:
             'orchestrator.workflow.run_scoped_verification',
             AsyncMock(side_effect=AssertionError('run_scoped_verification must not be called')),
         )
+        _land_abandon_after_the_yield_read(scheduler, monkeypatch)
         caplog.set_level(logging.WARNING, logger=_EXIT_CONTRACT_LOGGER)
 
         report = await workflow.run()
 
-        assert report.outcome == WorkflowOutcome.BLOCKED
-        assert scheduler.statuses[tid][-1] == 'pending'
+        assert report.outcome == WorkflowOutcome.SOFT_CANCELLED
+        assert report.phase == workflow.machine.state
+        last = scheduler.statuses[tid][-1]
+        assert last == 'cancelled'
+        assert not outcome_allows_status(report.outcome, last)
         assert _exit_contract_records(caplog, 'violation') == []
         assert _exit_contract_events(event_store) == []
 
@@ -1039,6 +1073,7 @@ class TestStateMachineLegalityAndConsistency:
         report = await workflow.run()
 
         assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
         assert scheduler.statuses[workflow.task_id][-1] == 'pending'
         assert _exit_contract_records(caplog, 'store_unavailable') == []
         assert _exit_contract_records(caplog, 'violation') == []

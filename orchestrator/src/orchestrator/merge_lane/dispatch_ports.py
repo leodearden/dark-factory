@@ -23,8 +23,11 @@ from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
+from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import (
     CapPermit,
+    ChainPlan,
+    ChainResult,
     DeepPlacement,
     InflightEntrySlot,
     InflightVerifyResult,
@@ -84,6 +87,8 @@ class VerifyFrontier:
     """``(stacked_on, rebased_heads)`` of the frozen verify frontier."""
     verify_base_divergence: Callable[[SpeculativeItem, str], VerifyBaseDivergence | None]
     """The frozen-tip detector: it observes, logs and escalates, never refuses."""
+    live_trees: Callable[[], tuple[TestedTree, ...]]
+    """The tested trees of the frozen in-flight entries, those already published."""
 
 
 @dataclass(frozen=True)
@@ -92,8 +97,15 @@ class ChainPlanning:
     feeds (λ, ``ChainPlanner``)."""
 
     probe_placement: Callable[[RealMergeItem], ProbeAttribution | None]
-    deep_chain_placement: Callable[[RealMergeItem, int, bool], Awaitable[DeepPlacement]]
-    """``(item, frontier_depth, verify_is_local)``; an external cancel propagates."""
+    deep_chain_placement: Callable[[RealMergeItem, int, bool], DeepPlacement]
+    """``(item, frontier_depth, verify_is_local)``: decide the chain and
+    reserve its links; never awaits."""
+    build_planned_chain: Callable[[RealMergeItem, ChainPlan], Awaitable[ChainResult | None]]
+    """Build a planned chain, bounded by ``chain_build_timeout_secs``; None
+    is the adjacent verify. The reservation is confirmed or released before
+    it returns, and an external cancel propagates after releasing it."""
+    decide_successor_base: Callable[[InflightEntrySlot], None]
+    """Decide what the merger held on the slot's entry stacks on."""
     note_tip_result: Callable[[ChainDepthReason | None, int, MergeOutcome | None], None]
     mark_next_dispatch_unchained: Callable[[Iterable[str]], None]
     end_chain_reservation: Callable[[str], None]

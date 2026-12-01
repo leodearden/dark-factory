@@ -79,7 +79,7 @@ def test_a_call_runs_as_the_leased_account_never_the_operator_login(
     config_dir = Path(call['env']['CLAUDE_CONFIG_DIR'])
     assert config_dir != sentinel_login / '.claude'
     assert not config_dir.is_relative_to(sentinel_login)
-    assert call['credentials'] == {'claudeAiOauth': {'accessToken': pool_roster.token('a')}}
+    assert call['credentials'] is None
     assert call['env']['CLAUDE_CODE_OAUTH_TOKEN'] == pool_roster.token('a')
     assert call['env']['ANTHROPIC_API_KEY_present'] is False
 

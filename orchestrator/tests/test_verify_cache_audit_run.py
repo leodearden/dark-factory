@@ -7,6 +7,7 @@ pins ``ORCH_PROJECT_ROOT`` to ``tmp_path``, so the fixture tree IS ``tmp_path``.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import sys
@@ -37,6 +38,10 @@ with (root / 'order.txt').open('a') as order:
 if (module / 'grandchild').exists():
     child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
     (module / 'grandchild.pid').write_text(str(child.pid))
+if (module / 'progress').exists():
+    sys.stdout.write((module / 'progress').read_text())
+    sys.stdout.flush()
+    (module / 'progress.flushed').touch()
 if (module / 'sleep').exists():
     time.sleep(float((module / 'sleep').read_text()))
 if (module / 'signal').exists():
@@ -153,6 +158,7 @@ async def _lane_record(tmp_path: Path, report: str) -> RunRecord:
     launched = await launch(
         ['sh', '-c', f'cat {report_path}; exit 1'], cwd=tmp_path, env={'PATH': '/usr/bin:/bin'},
         store=store, lane_pass=lane_pass, phase=Phase.DETECT, output_format=OutputFormat.PYTEST,
+        timeout_secs=60.0,
     )
     return launched.record
 
@@ -170,6 +176,27 @@ def _with_section(run: audit_run.ModuleRun, section: str) -> audit_run.ModuleRun
 
 def _has_summary(lines: list[str]) -> bool:
     return any(line.startswith('== ') and line.endswith(' ==') for line in lines)
+
+
+_QUOTED = '#   | '
+
+
+def _no_verdict_header(module: str) -> str:
+    return f'# {module} reached no verdict; its output ended:'
+
+
+def _tail_under(report: str, module: str) -> list[str]:
+    """The quoted lines under *module*'s no-verdict header in *report*."""
+    lines = report.splitlines()
+    after = lines[lines.index(_no_verdict_header(module)) + 1:]
+    return list(itertools.takewhile(lambda line: line.startswith(_QUOTED), after))
+
+
+def _timed_out_cause(tree: _Tree, module: str) -> str:
+    """The quoted verify.py::_run_cmd message for *module*'s test command timing out on its budget."""
+    config = tree.config()
+    mc = config.module_configs_or_empty[module]
+    return f'{_QUOTED}Command timed out after {audit_run.module_timeout(config, mc)}s: {mc.test_command}'
 
 
 def _logged(report: str, module: str) -> Path:
@@ -244,6 +271,67 @@ class TestRunAudit:
         assert not _has_summary(report.splitlines()), report
         grandchild = int((alpha / 'grandchild.pid').read_text())
         await poll_responsive(lambda: not pid_running(grandchild), label=f'grandchild {grandchild} to be reaped')
+
+    @pytest.mark.timing(reason='the module verify timeout expiring is the behaviour under test')
+    async def test_a_timed_out_modules_output_so_far_is_quoted_into_the_report(self, tree, capsys, tmp_path):
+        alpha = tree.module('alpha', output=_GREEN, rc=0, verify_command_timeout_secs=5)
+        (alpha / 'progress').write_text('..F. [ 40%]\nFAILED tests/t.py::hung - echoed\n== 1 failed in 1.0s ==\n')
+        (alpha / 'sleep').write_text('60')
+
+        _, report = await _audit(tree, capsys)
+
+        assert (alpha / 'progress.flushed').exists(), f'the fake session was starved of its 5s budget:\n{report}'
+        assert _tail_under(report, 'alpha') == [
+            f'{_QUOTED}..F. [ 40%]', f'{_QUOTED}FAILED tests/t.py:hung - echoed', f'{_QUOTED}== 1 failed in 1.0s ==',
+            _timed_out_cause(tree, 'alpha'),
+        ], report
+        record = await _lane_record(tmp_path, report)
+        assert [failure.node for failure in record.failures] == ['alpha::tests/t.py::hung'], report
+        assert record.session_complete is False
+
+    @pytest.mark.timing(reason='the module verify timeout expiring is the behaviour under test')
+    async def test_a_timed_out_module_that_printed_nothing_quotes_why_it_ended(self, tree, capsys):
+        alpha = tree.module('alpha', output=_GREEN, rc=0, verify_command_timeout_secs=5)
+        (alpha / 'sleep').write_text('60')
+
+        _, report = await _audit(tree, capsys)
+
+        assert _tail_under(report, 'alpha') == [_timed_out_cause(tree, 'alpha')], report
+
+    async def test_a_no_verdict_modules_quote_is_the_last_lines_of_its_output(self, tree, capsys):
+        output = ''.join(f'line {n}\n' for n in range(audit_run.TAIL_MAX_LINES + 5))
+        tree.module('alpha', output=output, rc=2)
+
+        _, report = await _audit(tree, capsys)
+
+        assert _tail_under(report, 'alpha') == [
+            f'{_QUOTED}line {n}' for n in range(5, audit_run.TAIL_MAX_LINES + 5)
+        ], report
+
+    async def test_a_long_tail_line_is_cut_and_counts_what_it_hid(self, tree, capsys):
+        tree.module('alpha', output='x' * (audit_run.TAIL_LINE_MAX_CHARS + 7) + '\n', rc=2)
+
+        _, report = await _audit(tree, capsys)
+
+        assert _tail_under(report, 'alpha') == [f'{_QUOTED}{"x" * audit_run.TAIL_LINE_MAX_CHARS}... 7 more chars'], report
+
+    async def test_a_module_that_reached_a_verdict_quotes_no_output_tail(self, tree, capsys):
+        tree.module('alpha', output=_ALPHA_RED, rc=1)
+
+        _, report = await _audit(tree, capsys)
+
+        lines = report.splitlines()
+        assert not [line for line in lines if 'reached no verdict' in line], report
+        assert not [line for line in lines if line.startswith(_QUOTED)], report
+
+    async def test_a_module_whose_log_could_not_be_written_quotes_why_it_failed(self, tree, tmp_path):
+        mc = tree.config().module_configs_or_empty['alpha']
+
+        run = await audit_run.run_module(tree.root, mc, {}, 30.0, tmp_path / 'missing-dir')
+
+        assert not run.completed
+        lines = audit_run.render_report([run], 1.0)
+        assert any(line.startswith(f'{_QUOTED}Command failed:') for line in lines), lines
 
     async def test_a_module_killed_by_a_signal_leaves_the_session_incomplete(self, tree, capsys, tmp_path):
         tree.module('alpha', output=_ALPHA_RED, rc=1)
@@ -417,6 +505,23 @@ class TestRenderReport:
         report = '\n'.join(audit_run.render_report([run], 1.0)) + '\n'
 
         assert (await _lane_record(tmp_path, report)).session_complete is False
+
+    @pytest.mark.parametrize(('rc', 'failures'), [(0, ()), (1, (_FAILED_ONE,))])
+    def test_a_completed_runs_tail_is_never_quoted(self, rc, failures):
+        run = audit_run.ModuleRun(
+            'alpha', rc, audit_run.ModuleEnd.EXIT, failures, Path('/logs/alpha.log'), {}, ('== 3 passed in 1.0s ==',),
+        )
+
+        lines = audit_run.render_report([run], 1.0)
+
+        assert run.completed
+        assert not [line for line in lines if line.startswith(_QUOTED)], lines
+
+    def test_a_no_verdict_run_with_no_tail_renders_no_tail_header(self):
+        lines = audit_run.render_report([_run('alpha', 1, audit_run.ModuleEnd.TIMEOUT)], 1.0)
+
+        assert _no_verdict_header('alpha') not in lines, lines
+        assert not [line for line in lines if line.startswith(_QUOTED)], lines
 
     def test_a_long_section_is_cut_and_points_at_the_log(self):
         section = ''.join(f'line {n}\n' for n in range(audit_run.SECTION_MAX_LINES + 5))

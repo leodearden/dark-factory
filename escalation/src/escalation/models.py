@@ -29,6 +29,11 @@ Pause-detector trip facts (default None; task 4686):
               EwaRateTripFacts / ParkStopTripFacts carried by the escalation
               a non-halting pause detector files instead of halting
 
+Retry-cap trip facts (default None; task 6771):
+  retry_cap_trip:
+              RetryCapTripFacts of a `retry_cap_exhausted` record: the
+              structured cause of the requeue that tripped the cap
+
 Human-gate payload (default None; task 6390):
   review_due: ReviewDueState of a `review_due` record, the trigger chain's
               human gate (PRD completion-driven-triggers C4)
@@ -135,9 +140,11 @@ Declared-dependency marker (default-empty; task 4377):
   being CLOSED.  This marker is protection AT RESOLUTION TIME, driven by
   an explicit declaration; the two are deliberately separate seams.
 
-  SOLE WRITER: `queue.declare_pin`.  Enforcement:
-  `escalation/declared_pins.py::blocking_pin_declarations` consulted by
-  `escalation/server.py::resolve_issue`.
+  WRITERS: a filer may construct a record already declared
+  (`orchestrator/src/orchestrator/deterministic_runner.py::curator_gate_pin`,
+  task 3346); after filing, `queue.declare_pin` is the only writer.
+  Enforcement: `escalation/declared_pins.py::blocking_pin_declarations`
+  consulted by `escalation/server.py::resolve_issue`.
 """
 
 from __future__ import annotations
@@ -269,6 +276,21 @@ class ParkStopTripFacts(TypedDict):
     blocked_in_window: int     # tasks that transitioned to blocked in the window
     window_secs: float         # the sliding window those transitions were counted in
     threshold: int             # the configured trip threshold
+
+
+class RetryCapTripFacts(TypedDict):
+    """The retry cap's facts at the moment a task exhausted it.
+
+    Carried as FIRST-CLASS FIELDS so no consumer scrapes the summary prose for
+    the requeue cause the scheduler already had in a variable (INV-2).
+
+    TypedDict at runtime is a plain dict; existing from_dict / to_dict /
+    asdict() paths are unaffected — round-trip fidelity is unchanged.
+    """
+
+    requeue_cause: str         # orchestrator RequeueCause value of the requeue that tripped the cap
+    cap: int                   # the ceiling that fired
+    requeue_count: int         # requeue history length at the trip
 
 
 class EvidenceEntry(TypedDict):
@@ -827,8 +849,10 @@ class Escalation:
     # why and is NOT itself a marker (a reason without a declarer blocks
     # nothing).
     #
-    # SOLE WRITER: `queue.declare_pin` (append-order, de-duplicating, blanks
-    # dropped).  Zero migration, same pattern as members / evidence /
+    # WRITERS: a filer may construct the record already declared
+    # (`orchestrator/src/orchestrator/deterministic_runner.py::curator_gate_pin`,
+    # task 3346); after filing, `queue.declare_pin` is the only writer
+    # (append-order, de-duplicating, blanks dropped).  Zero migration, same pattern as members / evidence /
     # train_state / the triage quad / granted_files / filing_claimant_run_id /
     # amendments / root_cause_variants above: legacy JSON without these keys
     # deserialises to []/'' via the from_dict __dataclass_fields__ filter
@@ -863,6 +887,9 @@ class Escalation:
     # __dataclass_fields__ filter.
     ewa_rate_trip: EwaRateTripFacts | None = None
     park_stop_trip: ParkStopTripFacts | None = None
+    # Sole writer: orchestrator/src/orchestrator/scheduler.py::Scheduler.trigger_retry_cap_exhausted.
+    # None for every other escalation; zero migration via the from_dict filter.
+    retry_cap_trip: RetryCapTripFacts | None = None
     # Cancel-with-children facts as plain JSON (contract:
     # shared/src/shared/cancel_dispositions.py). Writers: the residue record (γ)
     # and the abandon persistence (δ). cancel_children holds rows_to_json

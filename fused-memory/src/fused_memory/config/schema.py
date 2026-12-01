@@ -23,6 +23,7 @@ from fused_memory.config.overlay import (
     load_overlay,
     merge_overlay,
 )
+from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
 
 # The ONE topic-slug namespace (task 3198, PRD D4). Imported from the
@@ -312,6 +313,44 @@ class LLMProvidersConfig(BaseModel):
     anthropic: AnthropicProviderConfig | None = None
 
 
+# The graphiti_core 0.28.2 prompts a route may carry (node_operations.py::_call_extraction_llm, edge_operations.py::extract_edges, node_operations.py::_process_summary_flight).
+RoutedPromptName = Literal[
+    'extract_nodes.extract_message',
+    'extract_nodes.extract_text',
+    'extract_nodes.extract_json',
+    'extract_edges.edge',
+    'extract_nodes.extract_summaries_batch',
+]
+
+
+class ExtractionRouteConfig(BaseModel):
+    """One category's graphiti route: the prompts it carries, and the model, effort, endpoint and key they ride."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    model: str = Field(description="Model the route's prompts are sent to.")
+    reasoning_effort: Literal['low', 'medium', 'high'] = Field(
+        description='reasoning.effort sent on every routed call, with no temperature.',
+    )
+    prompt_names: frozenset[RoutedPromptName] = Field(
+        min_length=1,
+        description='The graphiti prompt_names this route carries; every other prompt stays on llm.model.',
+    )
+    api_url: str | None = Field(
+        default=None,
+        description=(
+            'Base URL of the route; it is built only when this is the plan proxy the plan-route gate '
+            'gates and both api_url and api_key are set (graphiti_client.py::build_llm_client).'
+        ),
+    )
+    api_key: str | None = Field(default=None, description='Bearer key for api_url; blank is unset.')
+
+    @field_validator('api_url', 'api_key')
+    @classmethod
+    def _blank_is_unset(cls, value: str | None) -> str | None:
+        return blank_means_inherit(value)
+
+
 class LLMConfig(BaseModel):
     """LLM configuration — shared by both backends."""
 
@@ -344,6 +383,14 @@ class LLMConfig(BaseModel):
     # restart-tier — absent from config/reload.py's RELOADABLE_FIELDS).
     max_tokens: int = Field(default=4096)
     providers: LLMProvidersConfig = Field(default_factory=LLMProvidersConfig)
+    extraction_routes: dict[str, ExtractionRouteConfig] = Field(
+        default_factory=dict,
+        description=(
+            'Keyed by a MemoryCategory value, validated where consumed '
+            '(graphiti_client.py::build_llm_client): schema.py cannot import fused_memory.models '
+            'without an import cycle.'
+        ),
+    )
 
     # Which graphiti-core LLM client to construct on the `provider='openai'`
     # branch (it does NOT affect the anthropic branch).
@@ -420,9 +467,43 @@ class EmbedderConfig(BaseModel):
     model: str = Field(default='text-embedding-3-small')
     dimensions: int = Field(default=1536)
     providers: EmbedderProvidersConfig = Field(default_factory=EmbedderProvidersConfig)
+    request_attempts: RequestAttemptsConfig = Field(
+        default_factory=RequestAttemptsConfig,
+        description=(
+            'Per-attempt deadline and attempt count of every embedder client. '
+            'FusedMemoryConfig rejects a schedule whose stalled ceiling reaches '
+            'queue.backend_write_timeout_seconds. Read at client construction, '
+            'so a change needs a restart.'
+        ),
+    )
 
 
 # --- Graphiti backend ---
+
+class FalkorServerAlarmConfig(BaseModel):
+    """Cadence and patience of ``services/falkor_server_alarm.py``.
+
+    Restart-only: absent from ``config/reload.py::RELOADABLE_FIELDS``, because
+    the alarm captures these at construction.
+    """
+
+    check_interval_seconds: float = Field(
+        default=60.0, gt=0,
+        description='Seconds between two reads of the FalkorDB server identity and settings.',
+    )
+    unreadable_alarm_after_seconds: float = Field(
+        default=600.0, gt=0,
+        description=(
+            'Seconds the reads must keep failing before an unreadable alarm files. '
+            "A restart's LOADING window answers errors for its whole length: 165 s "
+            "measured 2026-10-30 at that day's data size."
+        ),
+    )
+    read_timeout_seconds: float = Field(
+        default=10.0, gt=0,
+        description='Bound on each read; a read that outlasts it counts as a read error.',
+    )
+
 
 class FalkorDBProviderConfig(BaseModel):
     uri: str = 'redis://localhost:6379'
@@ -440,6 +521,7 @@ class FalkorDBProviderConfig(BaseModel):
             'its named budget rather than on a socket error.'
         ),
     )
+    server_alarm: FalkorServerAlarmConfig = Field(default_factory=FalkorServerAlarmConfig)
 
 
 class GraphitiBackendConfig(BaseModel):
@@ -536,6 +618,27 @@ class RoutingConfig(BaseModel):
         return self
 
 
+# --- Plan route ---
+
+class PlanRouteConfig(BaseModel):
+    """The ChatGPT-plan proxy that every plan-routed call goes through (task 9944)."""
+
+    proxy_url: str | None = Field(
+        default=None,
+        description='Base URL of the plan proxy; a call whose base_url equals it is gated on the cap.',
+    )
+    probe_interval_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        description='Longest wait between probes of a capped plan, however far off its reset is.',
+    )
+
+    @field_validator('proxy_url')
+    @classmethod
+    def _blank_proxy_url_is_unset(cls, value: str | None) -> str | None:
+        return blank_means_inherit(value)
+
+
 # --- Queue ---
 
 class QueueConfig(BaseModel):
@@ -566,12 +669,20 @@ class QueueConfig(BaseModel):
         'ConnectionResetError',
         'ServerDisconnectedError',
         'OperationalError',
+        'APITimeoutError',
     ])
     write_timeout_seconds: float = Field(default=120.0)
     backend_read_timeout_seconds: float = Field(default=30.0)
     backend_write_timeout_seconds: float = Field(default=120.0)
     search_timeout_seconds: float = Field(default=15.0)
-    data_dir: str = Field(default='./data/queue')
+    # A relative value is anchored at the checkout root at load
+    # (config/checkout_anchor.py::anchor_at_checkout), never the process CWD (task 10210).
+    data_dir: str = Field(default='./data/queue', validate_default=True)
+
+    @field_validator('data_dir')
+    @classmethod
+    def _anchor_data_dir(cls, value: str) -> str:
+        return anchor_at_checkout(value)
 
     @model_validator(mode='after')
     def _validate_transient_max_attempts(self) -> 'QueueConfig':
@@ -750,6 +861,19 @@ class FollowupHoldConfig(BaseModel):
             'known project, before the server serves (server/main.py::'
             'backfill_followup_holds_at_startup). A second start adds nothing.'
         ),
+    )
+    repromote_enabled: bool = Field(
+        default=True,
+        description=(
+            'RESTART-ONLY: when True, fused-memory re-drives, in every known project, each '
+            'follow-up promotion whose trigger\'s write landed without it, at startup and then '
+            'every repromote_interval_seconds (server/main.py::start_followup_repromote_sweep).'
+        ),
+    )
+    repromote_interval_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        description='RESTART-ONLY: seconds between two passes of the follow-up repromote sweep.',
     )
 
 
@@ -1904,6 +2028,20 @@ class ReconciliationConfig(BaseModel):
             'Basis: plans/recon-stage-startup-wedge-rca-2026-09-27.md.'
         ),
     )
+    cycle_progress_stall_threshold_seconds: float = Field(
+        default=3000.0,
+        gt=0,
+        description=(
+            'How long (s) an in-flight full cycle may go without PROGRESS (a '
+            'stage transition, or a write to the executing stage CLI\'s '
+            'transcript) before the cycle-progress alarm files one '
+            'recon_cycle_stalled escalation. Not total elapsed time. Must '
+            'exceed stage_startup_grace_secs plus the 1800s stage cap-wait '
+            'bound plus the 600s stage pre-spawn allowance; that floor is enforced by '
+            'reconciliation/cycle_progress_alarm.py::minimum_stall_threshold_seconds. '
+            'Restart-required.'
+        ),
+    )
     @model_validator(mode='after')
     def _validate_cli_timeouts_within_stage(self) -> 'ReconciliationConfig':
         """Enforce timeout hierarchy: per-CLI budgets and the stage startup grace
@@ -2665,30 +2803,38 @@ class CuratorConfig(BaseModel):
     deferral_backoff_base_seconds: float = Field(default=60.0, gt=0)
     deferral_backoff_max_seconds: float = Field(default=1800.0, gt=0)
 
-    # Cancelled-premise blocklist: path (absolute, or relative to server cwd)
-    # of a YAML file listing premises proven wrong by revert. Matching
-    # candidates are dropped before any LLM call. None disables the guard.
+    # Cancelled-premise blocklist: path (absolute, or relative to the
+    # TaskCurator's cwd, which the server sets to taskmaster.project_root; the
+    # process cwd only when a curator is built without one) of a YAML file
+    # listing premises proven wrong by revert. Matching candidates are dropped
+    # before any LLM call. None disables the guard.
     # See fused-memory/config/cancelled_premise_blocklist.yaml for the schema.
     cancelled_premise_blocklist_path: str | None = Field(
         default=None,
         description=(
-            "Path (absolute or relative to server cwd) of a YAML file listing "
+            "Path (absolute, or relative to the TaskCurator's cwd, which the server "
+            "sets to taskmaster.project_root; the process cwd only when a curator "
+            "is built without one) of a YAML file listing "
             "premises proven wrong by revert; matching candidates are dropped "
             "before any LLM call. None disables the guard."
         ),
     )
 
     # Recon code-fix premise-verification registry: path (absolute, or relative
-    # to server cwd) of a YAML registry of self-referential recon code-fix
-    # premises. Matching candidates are dropped BEFORE any LLM call ONLY WHILE
-    # the live source/tests still refute the premise (self-correcting — unlike
+    # to the TaskCurator's cwd, which the server sets to taskmaster.project_root;
+    # the process cwd only when a curator is built without one) of a YAML
+    # registry of self-referential recon code-fix premises. Matching candidates
+    # are dropped BEFORE any LLM call ONLY WHILE the live source/tests still
+    # refute the premise (self-correcting — unlike
     # cancelled_premise_blocklist_path's unconditional forever-drop). None
     # disables the guard. See
     # fused-memory/config/recon_code_fix_premise_registry.yaml for the schema.
     recon_code_fix_premise_registry_path: str | None = Field(
         default=None,
         description=(
-            "Path (absolute or relative to server cwd) of a YAML registry of "
+            "Path (absolute, or relative to the TaskCurator's cwd, which the server "
+            "sets to taskmaster.project_root; the process cwd only when a curator "
+            "is built without one) of a YAML registry of "
             "self-referential recon code-fix premises; matching candidates are "
             "dropped BEFORE any LLM call only while the live source/tests still "
             "refute the premise. None disables the guard."
@@ -2716,8 +2862,10 @@ class CuratorConfig(BaseModel):
         ),
     )
 
-    # Operational-ask registry: path (absolute, or relative to server cwd) of a
-    # YAML registry of recurring operational live-data/live-mutation asks —
+    # Operational-ask registry: path (absolute, or relative to the TaskCurator's
+    # cwd, which the server sets to taskmaster.project_root; the process cwd
+    # only when a curator is built without one) of a YAML registry of recurring
+    # operational live-data/live-mutation asks —
     # deliverables that are already-built+unit-tested scripts whose remaining
     # work is dry-run -> human-review -> apply against live external stores,
     # modifying ZERO repo files. The TDD architect cannot author a RED->GREEN
@@ -2728,7 +2876,9 @@ class CuratorConfig(BaseModel):
     operational_ask_registry_path: str | None = Field(
         default=None,
         description=(
-            "Path (absolute or relative to server cwd) of a YAML registry of "
+            "Path (absolute, or relative to the TaskCurator's cwd, which the server "
+            "sets to taskmaster.project_root; the process cwd only when a curator "
+            "is built without one) of a YAML registry of "
             "recurring operational live-data/live-mutation asks; matching "
             "candidates are routed BEFORE any LLM call to a deterministic "
             "PURE-GATE instead of the TDD architect. None disables the gate."
@@ -3313,10 +3463,10 @@ class Mem0UpdateConfig(BaseModel):
         ),
     )
     metadata_patch_allowed_agent_prefixes: list[str] = Field(
-        default_factory=lambda: ['recon-stage-', 'curator-'],
+        default_factory=lambda: ['recon-stage-', 'curator-', 'link-heal-'],
         description=(
-            'agent_id prefixes authorized to PATCH METADATA in place. Ships '
-            'identical to the content-amend list but is independently '
+            'agent_id prefixes authorized to PATCH METADATA in place. Ships as '
+            'the content-amend list plus link-heal-, and is independently '
             'configurable, and that is the point: widening THIS list alone '
             'remains the supported way to admit a new interactive tagging flow '
             'without granting content-amend authority. A mistagged patch is '
@@ -3325,7 +3475,15 @@ class Mem0UpdateConfig(BaseModel):
             'this one: gate 3200 ratified retain-and-tag, whose folded entries '
             'are retained as topic-stamped peers via a metadata-only patch — '
             'content_amend alone would be the destructive half without the '
-            'preserving half. Green-tier hot-reloadable via reload_config.'
+            'preserving half. link-heal- admits the link-heal executor\'s '
+            'metadata-only heals (fused-memory/scripts/link_heal.py, agent_id '
+            'link-heal-<run8>; plans/write-triage-link-healing-prd.md H1, task '
+            '6181) and the window backfill of the triage-contest marker '
+            '(fused-memory/scripts/mark_window_triage_contests.py, task 6840, '
+            'same agent_id shape); task 6431 made it a schema default on this arm only, '
+            'mirroring curator-\'s 2026-08-12 ruling, so no config.yaml '
+            'override is needed on any deployment. Green-tier hot-reloadable '
+            'via reload_config.'
         ),
     )
     agent_prefix_sanctioned_use: dict[str, str] = Field(
@@ -3343,8 +3501,11 @@ class Mem0UpdateConfig(BaseModel):
             ),
             'link-heal-': (
                 'the link-heal executor (fused-memory/scripts/link_heal.py), which '
-                'writes metadata-only heals as agent_id link-heal-<run>; no '
-                'session adopts it by hand'
+                'writes metadata-only heals as agent_id link-heal-<run>, and the '
+                'window backfill of the triage-contest marker '
+                '(fused-memory/scripts/mark_window_triage_contests.py), which writes '
+                'that marker under the same agent_id shape; no session adopts it '
+                'by hand'
             ),
         },
         description=(
@@ -3641,26 +3802,15 @@ class ConsolidationAutoConfig(BaseModel):
             "supervised dry-run posture. Green-tier hot-reloadable."
         ),
     )
-    max_gate_filings_per_cycle: int = Field(
-        default=3,
-        ge=0,
-        description=(
-            'Most human gates filed in one cycle for refused clusters. Without '
-            'it a systematically-refusing predicate would file a gate per '
-            'cluster per cycle and bury the human sitting it is meant to '
-            'serve. 0 is a legal off switch (refusals are still recorded, no '
-            'gate is filed). Green-tier hot-reloadable.'
-        ),
-    )
     backlog_multiplier: int = Field(
         default=5,
         ge=1,
         description=(
-            'Proposals above (max_auto_per_cycle + max_gate_filings_per_cycle) '
-            'x this trip the backlog regime: the cycle executes and files '
-            'nothing and emits ONE aggregate escalation, so a flooding proposer '
-            'costs one human-visible record per cycle rather than a gate per '
-            'cluster. Applied by '
+            'Proposals above max_adjudications_per_cycle x this trip the '
+            'backlog regime: the cycle adjudicates and executes nothing and '
+            'emits ONE aggregate escalation, so a flooding proposer costs one '
+            'human-visible record per cycle rather than one per cluster. '
+            'Applied by '
             'reconciliation/consolidation_flood_control.py::rank_and_cap. '
             'Green-tier hot-reloadable.'
         ),
@@ -4026,6 +4176,7 @@ class FusedMemoryConfig(BaseSettings):
     graphiti: GraphitiBackendConfig = Field(default_factory=GraphitiBackendConfig)
     mem0: Mem0BackendConfig = Field(default_factory=Mem0BackendConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
+    plan_route: PlanRouteConfig = Field(default_factory=PlanRouteConfig)
     queue: QueueConfig = Field(default_factory=QueueConfig)
     # Bare submodel for the same per-leaf-reload reason as write_triage below —
     # here it buys the INVERSE disposition: reload.py descends into it and
@@ -4112,6 +4263,15 @@ class FusedMemoryConfig(BaseSettings):
                 f'({self.queue.backend_write_timeout_seconds}): otherwise a slow Cypher '
                 'call fails on a socket error instead of its named budget.'
             )
+        return self
+
+    @model_validator(mode='after')
+    def _validate_embedder_attempts_fit_write_budget(self) -> 'FusedMemoryConfig':
+        self.embedder.request_attempts.check_fits_within(
+            self.queue.backend_write_timeout_seconds,
+            owner='embedder.request_attempts',
+            budget_name='queue.backend_write_timeout_seconds',
+        )
         return self
 
     model_config = SettingsConfigDict(

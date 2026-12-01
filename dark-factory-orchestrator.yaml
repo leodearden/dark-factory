@@ -973,15 +973,17 @@ verify_admission_pytest_n: "8"
 # the in-flight work this knob protects.
 verify_admission_task_slots: 3
 
-# TASK-VERIFY ADMISSION ORDER (arrival; 2026-10-16, task 5629, PRD task beta of
-# plans/verify-admission-fifo-prd.md). Grant waiters in arrival order within a
-# role class instead of the unordered poll. This is a TAIL fix only, not a
-# mean-duration or throughput change. Prediction to check against the recorded
-# verify_admission_plan events (rows with order='arrival'): mean plan completion
-# unchanged, median about +35% (the expected cost, not a regression), p90 about
-# -30%, maximum wait about 34h -> 12h. Revert by setting 'unordered' (green
-# tier: applies at the next reload_config or restart).
-verify_admission_order: arrival
+# TASK-VERIFY ADMISSION ORDER (priority; 2026-12-01, task 8261,
+# plans/priority-at-later-gates-prd.md 6.3). Within a role class, waiters go by
+# task_priority.order_key: tier, pin order, then age. Until the scheduler's lookup
+# supplies age_anchor (that PRD's α2), age runs from the plan's arrival, so a task
+# back for another verify re-enters its tier at the back. A leg below 'high' rises
+# one tier per verify_admission_priority_age_secs waited since its plan arrived. That
+# period is what scripts/verify_admission_promotion_period.py printed for
+# 2026-11-17..2026-12-01: n=784 task-role legs, p95 2404 s, rounded up to the hour.
+# Roll back by setting 'arrival' (green tier: applies at the next reload_config).
+verify_admission_order: priority
+verify_admission_priority_age_secs: 3600
 
 # Run each verify leg in its own weighted cgroup scope, a sibling of this unit
 # under app.slice, so agents stop losing thread-for-thread to verify xdist
@@ -1334,7 +1336,11 @@ models:
   # in half the turns (p50 17 vs 24) and half the wall clock (p50 7 min vs 14), with no
   # drop-guard violation and +23% per run ($1.64 vs $1.33 median) on ~18-79 runs/month.
   # Cache read is $0.25/Mtok (measured), so the swap premium is output + cache-create only.
-  merger: claude-fable-5-1
+  # Moved to claude-fable-5-2 (Leo ruling, 2026-11-17): a replay of the same 16 conflicts per
+  # model resolved 15/16 on 5.2 vs 16/16 on 5.1, neither dropped a file; on the 15 both
+  # resolved, 5.2 cost 72% of 5.1 and took 77% of the time. claude-fable-5-1 stays admitted
+  # (routing.allowed_models), so rollback is this one line plus a reload.
+  merger: claude-fable-5-2
 
 # Every role that runs Opus here drops effort max -> xhigh (Leo, 2026-09-24): early
 # reports on the newly released Opus show max burning many times the reasoning tokens
@@ -1351,12 +1357,12 @@ effort:
   merger: high
   deep_reviewer: xhigh
 
-# Model routing (Leo ruling D6, 2026-09-10; applied 2026-09-12). Admits claude-fable-5-1
-# for exactly two roles: the merger (via models.merger above) and the steward on its
-# second attempt (the steward rule below). The reviewer stays opus: the D5 campaign's
-# pre-registered paired three-repeat F1 rule FAILED for Fable (Δ +0.028 / -0.062 /
-# -0.052); task 5438 reruns it on the D2 briefing. The architect and implementer are
-# out of scope by ruling.
+# Model routing (Leo ruling D6, 2026-09-10; applied 2026-09-12). Admits Fable for exactly
+# one role: the merger (via models.merger above). Since Leo's 2026-11-17 ruling the merger
+# runs on claude-fable-5-2; claude-fable-5-1 stays admitted for rollback. The reviewer
+# stays opus: the D5 campaign's pre-registered paired three-repeat F1 rule FAILED for
+# Fable (Δ +0.028 / -0.062 / -0.052); task 5438 reruns it on the D2 briefing. The
+# architect and implementer are out of scope by ruling.
 #
 # DELIBERATE DEVIATION from P4-06's "ladder top = fable": the ladder is left at
 # [haiku, sonnet, opus] because the shipped `retry-tier-up` rule bumps implementer,
@@ -1364,15 +1370,17 @@ effort:
 # excluded roles' retries to fable. Absolute model strings are used instead.
 #
 # A project-level `rules:` list REPLACES the fleet default list (config._deep_merge only
-# recurses into dicts), so the four shipped rules from orchestrator/defaults.yaml are
-# restated verbatim here ahead of the steward rule; keep them in step with that file.
+# recurses into dicts), so the pre-experiment-1 rule table from
+# orchestrator/src/orchestrator/defaults.yaml is restated here (dark-factory is out of
+# experiment 1; see the comment above `large-plan-modules-4` there).
 # `usage_cap.scoped_cap_models` (restart-tier) is set below so Fable's cap hits stay
 # scoped once the daemon restarts. Green-tier fields hot-reload.
 routing:
-  allowed_models: [haiku, sonnet, opus, claude-fable-5-1]
+  allowed_models: [haiku, sonnet, opus, claude-fable-5-1, claude-fable-5-2]
   ladder: [haiku, sonnet, opus]
   per_model_daily_ceiling_usd:
     claude-fable-5-1: 150.0
+    claude-fable-5-2: 150.0
   rules:
     - id: large-plan-steps
       match:
@@ -1417,10 +1425,23 @@ watcher_daily_cost_ceiling_usd: 150.0
 usage_cap:
   enabled: true
   accounts_file: "${USAGE_ACCOUNTS_FILE:/home/leo/src/dark-factory/config/usage-accounts.yaml}"
-  # Restart-tier (not hot-reloadable): keeps claude-fable-5-1 cap hits scoped to that
-  # model per account instead of marking the whole account capped (ruling D6, 2026-09-12).
-  # Until the next restart a Fable cap hit counts against the general scope.
-  scoped_cap_models: [claude-fable-5, claude-fable-5-1]
+  # Restart-tier (not hot-reloadable): keeps claude-fable-5-1 and claude-fable-5-2 cap hits
+  # scoped to that model per account instead of marking the whole account capped (ruling D6,
+  # 2026-09-12; 5-2 added 2026-11-17). shared/src/shared/usage_gate.py::scope_for matches
+  # by exact string, so every Fable id that models.* can dispatch must be listed here; an
+  # id added here stays in the general scope until the next restart.
+  scoped_cap_models: [claude-fable-5, claude-fable-5-1, claude-fable-5-2]
+
+# One-week trial (task 10452, caching-gap study 2026-11-16 lever 3, approved by
+# Leo): reviewer sessions write message content to the prompt cache at the
+# five-minute rate instead of the one-hour rate. Tools and the system prompt
+# stay at one hour, so the role prefix other sessions read is unaffected.
+# Do not add `judge` (see the judge comment in
+# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke) and do not
+# set CLAUDE_CODE_PROMPT_CACHE_TTL, which would shorten the role prefix too.
+role_env_overrides:
+  reviewer_comprehensive:
+    CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
 
 # Project root (absolute path)
 project_root: "${PROJECT_ROOT:/home/leo/src/dark-factory}"
@@ -1594,11 +1615,22 @@ merge_train_max_members: 3
 # serialized), accepted against the oversubscription-flake churn it removes.
 merge_verify_max_concurrent_modules: 1
 
+# Detached merge-lane main-health probes run one at a time
+# (orchestrator/src/orchestrator/main_probe_turns.py::MainProbeTurns). The
+# merge verify and the synchronous probe are not counted, and the probes run at
+# role merge, so they never wait on task admission. Green tier: live-tunable
+# via mcp__escalation__reload_config. Design:
+# plans/verify-oversubscription-control-prd.md §10.
+deferred_main_probe_max_concurrent: 1
+
 # Verify-result cache in log mode for both roles: plans/verify-result-cache-prd.md § Modes and rollout, A3.
 # The code default stays off; merge 'on' waits for epsilon (task 5655).
+# Remote replay logs first (A5.2); 'on' is an operator action after three days in log, and remote_merge_mode on also waits for epsilon (task 5655).
 verify_cache:
   task_mode: log
   merge_mode: log
+  remote_task_mode: log
+  remote_merge_mode: log
 
 # ── Lever C (multi-host post-merge verify): laptop runner, prefer_remote ──────
 # ENABLED 2026-09-30 (task 5053 = D1; plans/merge-lane-throughput-prd.md). leo-laptop
@@ -1636,14 +1668,7 @@ verify_cache:
 # ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config);
 # enabled: false, or dropping this block, needs a restart (verify_runners and
 # verify_drift_check_every_n_lands are restart-only).
-verify_runners:
-  - name: laptop
-    ssh_host: leo-laptop
-    git_remote: leo-laptop
-    config_path: /home/leo/.config/orchestrator/dark-factory-laptop.yaml
-    df_checkout_path: /home/leo/src/dark-factory
-    gate_checkouts_path: /home/leo/src/dark-factory-gate
-    enabled: true
+# Remote verify hosts come from the private roster file (dark-factory SETUP.md §12), not from this file.
 verify_host_policy: prefer_remote
 verify_drift_check_every_n_lands: 20
 verify_cross_check_remote_green: false
@@ -1658,16 +1683,20 @@ verify_cross_check_remote_green: false
 # precedent). The laptop side (verify_admission_task_slots: 3 since 2026-11-15,
 # verify_admission_pytest_n: "8") lives in leo-laptop's dark-factory-laptop.yaml.
 # 2026-11-13, gate 6673 step 6, Leo's ruling (esc-6673-1): keep remote legs on, turn
-# red-confirm off, and keep the cross-check at 5 until task 7030 lands. 7030 gives the
-# laptop a pinned reify checkout; until then three reify-dependent guards can skip
-# there silently. The cross-check then goes to 0. Measurements:
+# red-confirm off, and keep the cross-check at 5 until reify state could no longer split
+# verdicts between the workstation and leo-laptop. 2026-11-27 (esc-11681-1): that
+# condition is met without task 7030 (cancelled as superseded), so the cross-check is
+# off. Tasks 11623 and 11630 took the lock-charter and verify-plan reify reads off the
+# merge gate. The one reify read left, the watchdog port test, always skips on the
+# workstation, so it can red only the laptop: not the false-green the cross-check samples.
+# Measurements:
 # plans/merge-lane-throughput-prd.measurements/2026-11-10-task-6673-remote-task-leg-window.md.
 # 2026-11-15, Leo: remote_modules [orchestrator] -> remote_all. Every task verify is
 # eligible for leo-laptop, whose dark-factory-laptop.yaml went to 3 task slots.
 verify_task_host_policy: remote_all            # local | remote_modules | remote_all
 verify_task_remote_modules: [orchestrator]     # read only under remote_modules
 verify_task_remote_red_confirms_locally: false # off after the window (2 raw / 0 adjudicated splits)
-verify_task_remote_cross_check_every_n: 5      # kept until task 7030 lands, then 0
+verify_task_remote_cross_check_every_n: 0      # off: reify can no longer cause a false laptop green (11623, 11630); esc-6673-1
 # ROLLBACK: verify_task_host_policy: local (or delete the keys) + mcp__escalation__reload_config.
 
 # Pre-merge rebase: the merge phase only REBASES (Leo, 2026-10-09, task 6580).
@@ -1830,10 +1859,11 @@ starvation_watchdog:
 psi_admission:           # PRD plans/load-throttle-harmonisation-prd.md §6.2 (2026-09-08)
   mem_some_avg10: 15.0
   mem_full_avg10: 3.0
-  io_some_avg10: 40.0
+  io_full_avg10: 8.0      # PRD §6.2 amendment of 2026-11-26 (Leo's ruling, task 11899)
   runqueue_ratio: 6.0     # calibrated: plans/load-threshold-calibration-2026-11-03.md (esc-5219-1)
   min_inflight_floor: 3
   # cpu_some_avg10 and own_cpu_some_avg10 deliberately absent: off (D1, D2)
+  # io_some_avg10 absent: off by code default since the 2026-11-26 amendment (io_full replaces it)
 
 # Task 5057 (deep-chain canary; plans/deep-merge-ahead-prd.md), Leo's ruling B of
 # 2026-10-20: carry the flip (carrier 7619) one week after reify's canary 3189.
@@ -1851,6 +1881,34 @@ merge_deep:
   chain_cap: 6
   # No warm spec pool here, so builds are git-only (8 builds, max 31 s).
   chain_build_timeout_secs: 300
+
+# Merge pre-verify screen (task 7919). Kill switch: a hot reload of manifest: null.
+# It fails open; a streak of errored screens files merge_screen_unavailable.
+# See plans/merge-pre-verify-screen-prd.md decisions 3, 4 and 8.
+merge_screen:
+  manifest: scripts/merge_screen.yaml
+
+# Narrow merge gate (ruling R4, no shadow since Leo's 2026-11-19 ruling; task
+# 5411). A docs-only or comments-only merge runs its narrow command set instead
+# of the full gate. Rationale and what stays on the full gate:
+# docs/narrow-merge-gate.md. Green tier: to roll back, set enabled: false and
+# apply it with mcp__escalation__reload_config. Docs and comments merges still
+# keep FIFO order; the docs lane is task 10996.
+# reverify_docs_delta (task 6661; Leo's ruling, gate task 10572 Q8): when main
+# moves under a verified request by a docs-only change, the re-verify gate runs
+# the docs checks on the rebased tree instead of the full gate, and the verifies
+# stacked on that request are kept. To roll back only this, set it false and
+# apply it with mcp__escalation__reload_config.
+narrow_merge_gate:
+  enabled: true
+  reverify_docs_delta: true
+  docs_paths:
+    - "*.md"
+    - "docs/**/*.md"
+    - "plans/*.md"
+    - "README*"
+    - "plans/*.capability-manifest.yaml"
+    - "skills/**/*.md"
 
 # TRIAL (Leo 2026-11-14, lock hand-off study): the automatic file reservation
 # is off. A task earns one when its count of skips reaches its tier's threshold,

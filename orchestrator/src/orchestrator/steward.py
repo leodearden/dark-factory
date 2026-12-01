@@ -57,6 +57,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from escalation.classify import closed_by_non_sweep_resolver
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import (
     AllAccountsCappedException,
     invoke_with_cap_retry,
@@ -1007,6 +1008,10 @@ class TaskSteward:
             task_id=self.task_id,
             project_id=self.config.fused_memory.project_id,
             role='steward',
+            work_class=WorkClass(
+                kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
+                role='steward', task_id=self.task_id,
+            ),
             **kwargs,
         )
 
@@ -1192,6 +1197,10 @@ class TaskSteward:
                 task_id=self.task_id,
                 project_id=self.config.fused_memory.project_id,
                 role='triage',
+                work_class=WorkClass(
+                    kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
+                    role='triage', task_id=self.task_id,
+                ),
             )
         except AllAccountsCappedException as e:
             # BD-1: the reason text is single-sourced from the SAME

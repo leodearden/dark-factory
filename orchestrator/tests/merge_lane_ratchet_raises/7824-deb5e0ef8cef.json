@@ -1,0 +1,42 @@
+{
+  "task_id": "7824",
+  "reason": "review amendments add three guards: LookaheadHold.decide_on_exit decides a hold with no verify task None at once so no merger is stranded; InflightEntrySlot.publish_chain refuses a second publication as publish_tree does; VerifyDispatcher._publish_chain logs a refused chain so the build's publish hook stays never-raising",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/lookahead_hold.py",
+      "baseline": 13,
+      "current": 14
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/lookahead_hold.py::LookaheadHold::decide_on_exit",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 104,
+      "current": 105
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::InflightEntrySlot::publish_chain",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 52,
+      "current": 53
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5475,
+      "current": 5478
+    }
+  ]
+}

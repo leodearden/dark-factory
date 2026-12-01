@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 from unittest.mock import AsyncMock, MagicMock
@@ -35,13 +35,19 @@ from orchestrator.task_priority import (
     anchor_from_epoch,
     gate_rank,
     order_key,
+    outranks,
     read_task_priority,
     task_age,
+    tier_order,
 )
 
 _ANCHOR = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 _NOW = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)
 _PERIOD = 3600.0
+
+
+# The scenes' wall clock: a task a tick ranks as a candidate is first eligible here.
+_TICK_AT = datetime(2026, 11, 1, tzinfo=UTC)
 
 
 def _pending(
@@ -68,6 +74,7 @@ def _scheduler(
     store = store_type(tmp_path / 'overrides.db') if with_store else None
     scheduler = Scheduler(
         config, event_store, override_store=store, time_source=time_source,
+        wall_time_source=lambda: _TICK_AT,
         state_snapshot_path=tmp_path / 'scheduler_state.json',
     )
     scheduler.finish_startup()
@@ -172,14 +179,28 @@ class TestSchedulerTaskPriority:
         await scheduler.acquire_next()
 
         assert scheduler.task_priority('P') == TaskPriority(
-            tier=PINNED, pinned=True, base_tier='low', pin_order=1,
+            tier=PINNED, pinned=True, base_tier='low', pin_order=1, age_anchor=_TICK_AT,
         )
         assert scheduler.task_priority('A') == TaskPriority(
-            tier='high', pinned=False, base_tier='high',
+            tier='high', pinned=False, base_tier='high', age_anchor=_TICK_AT,
         )
         assert scheduler.task_priority('unranked') == TaskPriority(tier=None, pinned=False)
         effective = scheduler.get_state_snapshot().effective_priorities
         assert (effective['A'], effective['P']) == ('high', 'low')
+
+    @pytest.mark.asyncio
+    async def test_a_watchdog_pin_reads_pinned_and_automatic(self, tmp_path: Path) -> None:
+        scheduler, store = _scheduler(tmp_path, with_store=True)
+        assert store is not None
+        store.create_watchdog_pin(
+            str(tmp_path), 'W', ttl_until=datetime.now(UTC) + timedelta(days=1),
+        )
+        scheduler.get_tasks = AsyncMock(return_value=[_pending('W', 'low'), _pending('A', 'medium')])
+
+        await scheduler.acquire_next()
+
+        found = scheduler.task_priority('W')
+        assert (found.tier, found.base_tier, found.automatic_pin) == (PINNED, 'low', True)
 
     @pytest.mark.asyncio
     async def test_pin_order_is_the_rows_order(self, tmp_path: Path) -> None:
@@ -203,7 +224,7 @@ class TestSchedulerTaskPriority:
         await scheduler.acquire_next()
 
         assert scheduler.task_priority('A') == TaskPriority(
-            tier='medium', pinned=None, base_tier='medium',
+            tier='medium', pinned=None, base_tier='medium', age_anchor=_TICK_AT,
         )
 
     @pytest.mark.asyncio
@@ -231,7 +252,7 @@ class TestSchedulerTaskPriority:
 
         await scene.poll_after(60.0)
         assert scene.scheduler.task_priority('A') == TaskPriority(
-            tier=PINNED, pinned=True, base_tier='high', pin_order=1,
+            tier=PINNED, pinned=True, base_tier='high', pin_order=1, age_anchor=_TICK_AT,
         )
 
     @pytest.mark.asyncio
@@ -312,6 +333,23 @@ class TestReadTaskPriority:
 
         assert read_task_priority(lambda task_id: answer, '7') == answer
 
+    def test_an_automatic_pin_survives_the_guard(self) -> None:
+        answer = TaskPriority(
+            tier=PINNED, pinned=True, base_tier='low', pin_order=3, automatic_pin=True,
+        )
+
+        assert read_task_priority(lambda task_id: answer, '7') == answer
+
+    @pytest.mark.parametrize('odd_value', [1, 'yes', MagicMock()])
+    def test_an_automatic_pin_that_is_not_a_bool_reads_as_not_automatic(self, odd_value: Any) -> None:
+        answer = TaskPriority(
+            tier=PINNED, pinned=True, base_tier='low', pin_order=3, automatic_pin=odd_value,
+        )
+
+        assert read_task_priority(lambda task_id: answer, '7') == dataclasses.replace(
+            answer, automatic_pin=False,
+        )
+
     @pytest.mark.parametrize('field, odd_value', [
         ('base_tier', MagicMock()),
         ('age_anchor', datetime(2026, 11, 1, 12, 0)),
@@ -346,11 +384,13 @@ class TestReadTaskPriority:
             tier='high', pinned=False, base_tier=None, pin_order=None, age_anchor=None,
         )
 
-    def test_unknown_priority_has_every_field_unknown(self) -> None:
+    def test_unknown_priority_has_every_field_unknown_and_no_automatic_pin(self) -> None:
         assert all(
             getattr(UNKNOWN_PRIORITY, f.name) is None
             for f in dataclasses.fields(UNKNOWN_PRIORITY)
+            if f.name != 'automatic_pin'
         )
+        assert UNKNOWN_PRIORITY.automatic_pin is False
 
 
 def _key(
@@ -460,6 +500,52 @@ class TestOrderKey:
         naive = datetime(2026, 11, 1, 12, 0)
 
         assert _key(TaskPriority(tier='low'), fallback=naive) == (gate_rank('low'), 0, 0.0)
+
+
+class TestTierOrder:
+    """The one tier order: gate rank, then pin order; age never counts."""
+
+    def test_a_pin_outranks_critical(self) -> None:
+        pin = TaskPriority(tier=PINNED, pinned=True, pin_order=5)
+        critical = TaskPriority(tier='critical', pinned=False)
+
+        assert outranks(pin, critical)
+        assert not outranks(critical, pin)
+
+    def test_the_lower_pin_order_outranks_between_pins(self) -> None:
+        first = TaskPriority(tier=PINNED, pinned=True, pin_order=1)
+        second = TaskPriority(tier=PINNED, pinned=True, pin_order=2)
+
+        assert outranks(first, second)
+        assert not outranks(second, first)
+
+    def test_equal_tiers_do_not_outrank_each_other(self) -> None:
+        a = TaskPriority(tier='high', pinned=False, age_anchor=_ANCHOR)
+        b = TaskPriority(tier='high', pinned=False)
+
+        assert not outranks(a, b)
+        assert not outranks(b, a)
+
+    def test_an_unknown_tier_ranks_as_medium(self) -> None:
+        unknown = TaskPriority(tier=None)
+
+        assert tier_order(unknown) == tier_order(TaskPriority(tier='medium'))
+        assert outranks(TaskPriority(tier='high'), unknown)
+        assert not outranks(TaskPriority(tier='medium'), unknown)
+        assert not outranks(unknown, TaskPriority(tier='medium'))
+
+    def test_the_order_is_rank_then_pin_order(self) -> None:
+        assert tier_order(TaskPriority(tier=PINNED, pin_order=3)) == (gate_rank(PINNED), 3)
+        assert tier_order(TaskPriority(tier='low')) == (gate_rank('low'), 0)
+
+    @pytest.mark.parametrize('p', [
+        TaskPriority(tier=PINNED, pin_order=2),
+        TaskPriority(tier='polish'),
+        TaskPriority(tier=None),
+        TaskPriority(tier='low', age_anchor=_ANCHOR),
+    ])
+    def test_order_key_builds_on_it_without_promotion(self, p: TaskPriority) -> None:
+        assert _key(p, waited=10 * _PERIOD, period=None)[:2] == tier_order(p)
 
 
 class TestTaskAge:

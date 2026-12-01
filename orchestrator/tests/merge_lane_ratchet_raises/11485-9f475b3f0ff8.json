@@ -1,0 +1,18 @@
+{
+  "task_id": "11485",
+  "reason": "VerifyWorktreeHandle.take() adds the take-once guard (one branch) that makes the handle the single release record of an entry's verify worktree, so every teardown path can give a _spec- lane back exactly once; net-additive defect fix, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 105,
+      "current": 106
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5478,
+      "current": 5479
+    }
+  ]
+}

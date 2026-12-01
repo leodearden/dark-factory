@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterable, Mapping
+from enum import StrEnum
 
 __all__ = [
     'DESCOPED_STEPS_KEY',
     'DESCOPE_DISPOSITIONS',
     'DESCOPE_PLAN_KEYS',
+    'DescopeDisposition',
     'RESCOPED_AT_KEY',
     'RESCOPED_BY_KEY',
     'RESCOPED_BY_UNKNOWN',
@@ -22,6 +24,7 @@ __all__ = [
     'descope_record_of',
     'done_step_items',
     'done_step_records',
+    'parse_descoped_steps',
     'same_done_record',
 ]
 
@@ -37,7 +40,16 @@ DESCOPE_PLAN_KEYS: tuple[str, ...] = (
 )
 RESCOPED_BY_UNKNOWN = 'unknown'
 
-DESCOPE_DISPOSITIONS: frozenset[str] = frozenset({'orphan', 'revert', 'ride-along'})
+
+class DescopeDisposition(StrEnum):
+    """What a descope record says became of the dropped step's commit."""
+
+    ORPHAN = 'orphan'
+    REVERT = 'revert'
+    RIDE_ALONG = 'ride-along'
+
+
+DESCOPE_DISPOSITIONS: frozenset[str] = frozenset(member.value for member in DescopeDisposition)
 
 _MIN_PREFIX_LEN = 7
 
@@ -165,7 +177,7 @@ def check_done_step_integrity(before: Mapping, after: Mapping) -> DoneStepIntegr
     """C5: every dropped done record is disposed, and no done commit is newly shared."""
     before_records = done_step_records(before)
     after_records = done_step_records(after)
-    descoped, invalid = _parse_descoped_steps(after)
+    descoped, invalid = parse_descoped_steps(after.get(DESCOPED_STEPS_KEY))
     dropped = [record for record in before_records if not _has_match(record, after_records)]
     added = [record for record in after_records if not _has_match(record, before_records)]
     return DoneStepIntegrityVerdict(
@@ -190,8 +202,12 @@ def _is_disposed(record: DoneRecord, descoped: Iterable[DescopedStep]) -> bool:
     return _has_match(record, (entry.done_record for entry in descoped))
 
 
-def _parse_descoped_steps(plan: Mapping) -> tuple[tuple[DescopedStep, ...], tuple[str, ...]]:
-    entries = plan.get(DESCOPED_STEPS_KEY) or []
+def parse_descoped_steps(
+    entries: object,
+) -> tuple[tuple[DescopedStep, ...], tuple[str, ...]]:
+    """The valid entries of a raw ``_descoped_steps`` value, and one message per invalid one."""
+    if not entries:
+        return (), ()
     if not isinstance(entries, list):
         return (), (str(InvalidDescopeRecord(DESCOPED_STEPS_KEY, entries, 'must be a list')),)
     valid: list[DescopedStep] = []

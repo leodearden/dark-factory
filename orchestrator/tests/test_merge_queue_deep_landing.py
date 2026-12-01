@@ -86,13 +86,15 @@ from _merge_deep_scene import (
     _merge_commit_onto,
     _permit_census,
     _placed_facts,
+    _record_inflight_verifies,
     _rev_parse,
     _shared_txt_with,
     _spy_advance_main,
     _spy_chain_lane_release,
     _verify_row,
-    git_repo,  # noqa: F401 — pytest fixture used by name, resolved from the shared deep scene
+    place_and_build,
 )
+from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import (
     ALL_LANES,
     lanes_by_task,
@@ -598,7 +600,7 @@ class TestTipPassAdoptionSignal:
             _make_req('101', '101', config, git_repo), head,
             _ephemeral_merge_wt(git_ops, 'adopt'),
         )
-        chain = (await worker._deep_chain_placement(item)).chain
+        chain = (await place_and_build(worker, item)).chain
         assert chain is not None and len(chain.links) == 2
 
         releases = _spy_chain_lane_release(monkeypatch)
@@ -717,7 +719,7 @@ class TestTipPassAdoptionSignal:
             _make_req('101', '101', config, git_repo), head,
             _ephemeral_merge_wt(git_ops, 'feed'),
         )
-        placement = await worker._deep_chain_placement(item)
+        placement = await place_and_build(worker, item)
         chain = placement.chain
         assert chain is not None and len(chain.links) == 2
 
@@ -725,7 +727,7 @@ class TestTipPassAdoptionSignal:
             item, _local_lease(), chain=chain, dispatch_facts=_placed_facts(placement),
         )
 
-        reason = (await worker._deep_chain_placement(item)).depth_reason
+        reason = (await place_and_build(worker, item)).depth_reason
         assert reason is not None
         assert reason.pass_estimate == pytest.approx(0.5 ** (1 / 2))
 
@@ -747,7 +749,7 @@ class TestTipPassAdoptionSignal:
             git_repo, monkeypatch, verdict=_red_tip(),
         )
         assert worker.chain_snapshot() == ()
-        assert await worker._deep_chain_placement(item) == NO_DEEP_PLACEMENT
+        assert worker._deep_chain_placement(item) == NO_DEEP_PLACEMENT
 
         assert res.status == InflightStatus.REQUEUED
         assert res.outcome is None, 'a defer renders no MergeOutcome at all'
@@ -899,7 +901,7 @@ async def _prefix_scene_upto_finalize(
         speculative=True,
     )
     permits_before_build = _permit_census(worker)
-    placement = await worker._deep_chain_placement(item)
+    placement = await place_and_build(worker, item)
     chain = placement.chain
     permits_after_build = _permit_census(worker)
     assert chain is not None
@@ -907,7 +909,7 @@ async def _prefix_scene_upto_finalize(
     assert chain.truncated_at == _DELTA_TRUNCATOR
     assert chain.truncated_reason == 'conflict'
 
-    # Installed AFTER `_deep_chain_placement`, deliberately: the lane the chain
+    # Installed AFTER `place_and_build`, deliberately: the lane the chain
     # build acquired is held across the verify and returned on the way OUT of
     # `_run_inflight_verify` (its `finally`), so a spy armed here sees exactly
     # the releases attributable to the EXIT — which is the thing δ adds a
@@ -1364,7 +1366,7 @@ class TestStaleCasAbortLeavesTheRestAlone:
         item2 = dataclasses.replace(
             s['item'], merge_wt=_ephemeral_merge_wt(git_ops, 'tipfail2'),
         )
-        assert await worker._deep_chain_placement(item2) == NO_DEEP_PLACEMENT, (
+        assert worker._deep_chain_placement(item2) == NO_DEEP_PLACEMENT, (
             "the head's re-dispatch verifies its own tree, un-chained"
         )
         assert [r.task_id for r in worker.chain_snapshot()] == [_DELTA_TRUNCATOR], (
@@ -1828,7 +1830,7 @@ async def _head_and_prefix_scene(
         # would be the SECOND entry (merge_queue.py:13504-13508).
         worker._inflight_popleft()
 
-    chain = (await worker._deep_chain_placement(spec_item)).chain
+    chain = (await place_and_build(worker, spec_item)).chain
     assert chain is not None
     assert [tid for tid, _ in chain.links] == list(_DELTA_LINKS)
     assert chain.truncated_at == _DELTA_TRUNCATOR
@@ -2409,22 +2411,18 @@ def _spy_release_or_cleanup(
     return calls
 
 
-def _spy_refresh_warm_base(git_ops: GitOps, monkeypatch) -> list:
-    """Record ``refresh_warm_base`` calls; STUBBED, not passthrough.
+def _spy_promote_warm_base_if_due(git_ops: GitOps, monkeypatch) -> list[tuple[Path, str | None]]:
+    """Record ``promote_warm_base_if_due`` offers; STUBBED, not passthrough.
 
-    The real implementation shells out to ``scripts/refresh-warm-base.sh`` in
-    the ``_merge-verify`` lane, which the fixture repo does not carry.  What is
-    under test is whether the D10 promote-provenance gate
-    (``merge_wt.name == PERSISTENT_MERGE_WORKTREE_NAME``) MATCHES for an
-    adopted head at all — not what the script does once it fires.
+    What is under test is which lane and which build a landing offers, not
+    what the promote does with them.
     """
-    calls: list = []
+    calls: list[tuple[Path, str | None]] = []
 
-    async def _recording(landed_commit=None):
-        calls.append(landed_commit)
-        return True
+    async def _recording(lane, built_commit):
+        calls.append((lane, built_commit))
 
-    monkeypatch.setattr(git_ops, 'refresh_warm_base', _recording)
+    monkeypatch.setattr(git_ops, 'promote_warm_base_if_due', _recording)
     return calls
 
 
@@ -2579,30 +2577,23 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
             'loop would raise WorktreeMissing instead of rebasing'
         )
 
-    async def test_the_warm_base_refresh_fires_for_an_adopted_head(
+    async def test_an_adopted_head_offers_no_build_for_promotion(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
     ) -> None:
-        """D10 promote-provenance is gated on the lane NAME, so it must match.
-
-        The gate is ``merge_wt.name == PERSISTENT_MERGE_WORKTREE_NAME``.  Fed
-        the pre-verify ``_merge-<uuid>`` it can never match, so the rolling warm
-        base silently stops advancing after every adopted-head landing — a
-        fail-quiet degradation of the warm-verify provenance chain, invisible
-        because ``refresh_warm_base`` is best-effort and never raises.
+        """An adopted head's own verify never passed, so its lane may hold a
+        partial build: it offers the post-verify lane with no build (task 6696
+        ruling 1 condition (1)), never the pre-verify ``_merge-<uuid>``.
         """
         s = await _adopted_warm_head_scene(
             git_repo, tmp_path, monkeypatch, db_name='delta-warm-refresh.db',
         )
-        refreshed = _spy_refresh_warm_base(s['git_ops'], monkeypatch)
+        offers = _spy_promote_warm_base_if_due(s['git_ops'], monkeypatch)
         await _adopt_and_land(s)
 
         assert s['post_verify_wt'].name == PERSISTENT_MERGE_WORKTREE_NAME, (
             'staging check: this scene really is on the serial warm lane'
         )
-        assert len(refreshed) == 1, (
-            'refresh_warm_base must fire for an adopted head exactly as it '
-            f'does for an ordinary warm-verified land; got {refreshed}'
-        )
+        assert [offer for offer in offers if offer[0] == s['post_verify_wt']] == [(s['post_verify_wt'], None)]
 
     async def test_the_release_router_gets_the_warm_lane_not_the_corpse(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
@@ -3422,18 +3413,7 @@ async def _make_delta_scene(
     scene = _DeltaScene(git_ops, config, worker, repo, store, db_path, queue)
     await scene.enqueue((*heads, *_DELTA_E2E_FOLLOWERS))
 
-    # The round recorder, installed ONCE — re-wrapping per round would capture
-    # the previous round's recorder as `real` and nest a wrapper deeper each
-    # round (γ's note at test_merge_queue_deep_dispatch.py:2398-2401).
-    real_verify = worker.verify_dispatch.run_inflight_verify
-
-    async def _recording(_item, _lease, **kwargs):
-        rec = dict(kwargs)
-        scene.calls.append(rec)
-        rec['result'] = await real_verify(_item, _lease, **kwargs)
-        return rec['result']
-
-    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)
+    _record_inflight_verifies(worker, monkeypatch, scene.calls)
     scene.lane_releases = _spy_chain_lane_release(monkeypatch)
 
     real_build = merge_queue.build_chain

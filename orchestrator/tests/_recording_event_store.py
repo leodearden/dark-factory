@@ -6,11 +6,14 @@ triggering sys.modules['conftest'] collisions across subprojects.
 """
 from __future__ import annotations
 
+from orchestrator.event_store import EventStore
 
-class _RecordingEventStore:
-    """Minimal EventStore stand-in capturing emit() calls in-memory."""
+
+class _RecordingEventStore(EventStore):
+    """An EventStore capturing emit() calls in-memory; opens no sqlite file."""
 
     def __init__(self, run_id: str = 'run-test') -> None:
+        object.__init__(self)
         self.events: list[tuple[str, dict]] = []
         # Several dispatch sites read ``event_store.run_id`` unconditionally
         # when threading cost telemetry into ``invoke_with_cap_retry`` (e.g.

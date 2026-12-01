@@ -35,6 +35,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.memory_metadata import RECONCILIATION_COMPLETION_ECHO_MARKER
+from fused_memory.models.invocation_ledger import LedgerRole
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     EventSource,
@@ -605,7 +606,7 @@ async def test_harness_construction_has_no_vestigial_stages(
         ),
         patch(
             'fused_memory.reconciliation.harness.create_escalation_server',
-            return_value=MagicMock(run_http_async=AsyncMock()),
+            return_value=MagicMock(),
         ),
         patch('fused_memory.reconciliation.harness._sleep', AsyncMock()),
         patch('fused_memory.reconciliation.harness.HAS_ESCALATION', True),
@@ -2629,17 +2630,19 @@ class TestStage2CycleSummaryHarnessBackstop:
 #
 # Stage 3's presence check is LEDGER-PRIMARY (get_cycle_summary_presence ->
 # ReconLedgerStore.get_by_identity), and its prompt rules
-# `ledger_available:true, present:false` GENUINELY ABSENT ->
-# missing_knowledge / actionable / reconstruct — which _maybe_remediate turns
-# into a real Stage 1 + Stage 2 LLM pass. Today the re-attempt that would have
-# landed the row runs in the driver's `finally`, i.e. AFTER Stage 3 and after
-# remediation, so a transient in-stage write failure burns a whole remediation
-# pass for a row that was there for the taking.
+# `present:false, expected:true` (reason='missing') GENUINELY ABSENT ->
+# missing_knowledge / actionable / carry_forward_ledger_write_gap — which
+# _maybe_remediate turns into a real Stage 1 + Stage 2 LLM pass. Before task
+# 4186 the re-attempt that would have landed the row ran in the driver's
+# `finally`, i.e. AFTER Stage 3 and after remediation, so a transient
+# in-stage write failure burned a whole remediation pass for a row that was
+# there for the taking.
 #
 # These tests observe the ledger AT STAGE 3'S DISPATCH — the exact row the
 # production presence check would see — rather than asserting on call order.
 #
-# RED — the flush does not exist yet, so Stage 3 observes None.
+# The flush lives in run_full_cycle and _run_remediation_pass via
+# _flush_cycle_summaries.
 # ---------------------------------------------------------------------------
 
 
@@ -2743,7 +2746,8 @@ class TestPreStage3CycleSummaryFlush:
         assert observed[0] is not None, (
             "the write-recovered re-attempt must land the Stage 2 cycle_summary row "
             "BEFORE Stage 3 is dispatched — Stage 3's ledger-primary presence check "
-            'reads present:false as genuine absence and files a reconstruct finding'
+            'reads present:false as genuine absence and files an actionable '
+            'missing_knowledge finding'
         )
 
         payload = json.loads(observed[0].payload_json)
@@ -2834,10 +2838,10 @@ class TestPreStage3CycleSummaryFlush:
         self, journal, event_buffer, mock_memory_service, ledger_store
     ):
         """The negative control: the flush must not SUPPRESS a genuine
-        reconstruct. When the transient fault has not cleared, the re-attempt
-        fails too, Stage 3 still observes absence, and the driver's finally
-        still gets a last-chance attempt — now separated from the flush by a
-        whole Stage-3 turn.
+        missing-row finding. When the transient fault has not cleared, the
+        re-attempt fails too, Stage 3 still observes absence, and the driver's
+        finally still gets a last-chance attempt — now separated from the flush
+        by a whole Stage-3 turn.
         """
         from fused_memory.models.reconciliation import StageId
 
@@ -2871,7 +2875,7 @@ class TestPreStage3CycleSummaryFlush:
         assert run.status == RunStatus.completed
         assert observed == [None], (
             'a genuinely lost row must still reach Stage 3 as ABSENT so the '
-            'reconstruct ruling still fires — the flush reorders the existing '
+            'missing-row ruling still fires — the flush reorders the existing '
             're-attempt, it must never manufacture presence'
         )
         assert stage2_report.stats.get(
@@ -4739,6 +4743,67 @@ async def test_make_stages_returns_clean_instances(journal, event_buffer, mock_m
     assert stage1.cycle_fence_time is None
     assert stage1.assembled_payload is None
     assert stage2.remediation_mode is False
+
+
+@pytest.mark.asyncio
+async def test_make_stages_hands_the_cost_store_to_every_stage(
+    journal, event_buffer, mock_memory_service,
+):
+    """Every stage's CLI call carries the harness's invocations ledger store (task 10414)."""
+    from fused_memory.models.reconciliation import Watermark
+    from fused_memory.reconciliation.cli_stage_runner import StageResult
+
+    store = MagicMock(name='cost_store')
+    harness = make_harness(
+        journal=journal,
+        event_buffer=event_buffer,
+        memory_service=mock_memory_service,
+        taskmaster=AsyncMock(),
+        cost_store=store,
+    )
+    ledgers = []
+
+    async def capture_run_stage_via_cli(**kwargs):
+        ledgers.append(kwargs['ledger'])
+        return StageResult(success=True, report={'summary': 'ok'})
+
+    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
+    for stage in stages:
+        with (
+            patch.object(stage, 'assemble_payload', AsyncMock(return_value='payload')),
+            patch(
+                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
+                side_effect=capture_run_stage_via_cli,
+            ),
+        ):
+            await stage.run(
+                events=[],
+                watermark=Watermark(project_id='test-project'),
+                prior_reports=[],
+                run_id='run-h',
+            )
+
+    assert [ledger.cost_store for ledger in ledgers] == [store] * len(stages)
+    assert [ledger.role for ledger in ledgers] == [
+        LedgerRole.for_stage(stage.stage_id) for stage in stages
+    ]
+
+
+def test_harness_builds_its_judge_with_the_cost_store(journal, event_buffer, mock_memory_service):
+    """The judge writes its LLM call to the harness's invocations ledger (task 10414)."""
+    store = MagicMock(name='cost_store')
+
+    with patch('fused_memory.reconciliation.harness.Judge') as judge_cls:
+        make_harness(
+            journal=journal,
+            event_buffer=event_buffer,
+            memory_service=mock_memory_service,
+            taskmaster=AsyncMock(),
+            config=make_harness_config(judge_enabled=True),
+            cost_store=store,
+        )
+
+    assert judge_cls.call_args.kwargs['cost_store'] is store
 
 
 @pytest.mark.asyncio
@@ -10417,7 +10482,7 @@ async def test_backlog_iterator_run_hard_binds_via_known_projects(
 
     captured: dict = {}
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10447,6 +10512,35 @@ async def test_backlog_iterator_run_hard_binds_via_known_projects(
     )
 
 
+@pytest.mark.asyncio
+async def test_backlog_iterator_hands_the_harness_registry_to_the_assembler(
+    journal, event_buffer, mock_memory_service
+):
+    """The assembler reads live task facts against the harness's project registry."""
+    registry = {
+        'autopilot_video': '/home/leo/src/autopilot-video',
+        'dark_factory': '/home/leo/src/dark-factory',
+    }
+    harness = _make_harness_with_known_projects(journal, event_buffer, mock_memory_service, registry)
+    await event_buffer.push(_make_event('dark_factory'))
+    captured: dict = {}
+
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
+        captured['known_projects'] = known_projects
+        inst = MagicMock()
+        inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
+        return inst
+
+    with patch(
+        'fused_memory.reconciliation.context_assembler.ContextAssembler',
+        side_effect=fake_assembler_factory,
+    ):
+        iterator = BacklogIterator(harness.config, harness.journal, harness.buffer, harness)
+        await iterator.run('dark_factory')
+
+    assert dict(captured['known_projects']) == dict(harness.known_projects) == registry
+
+
 # ── Tests for Task 927: BacklogIterator project_root fallback ─────────
 
 
@@ -10474,7 +10568,7 @@ async def test_backlog_iterator_uses_harness_project_root_when_events_lack_overr
     captured: dict = {}
 
     # Stub ContextAssembler: records project_root kwarg; assemble returns events=[] to exit loop
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10533,7 +10627,7 @@ async def test_backlog_iterator_registry_wins_regardless_of_mixed_event_payloads
 
     captured: dict = {}
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10581,7 +10675,7 @@ async def test_known_project_roots_wins_over_event_payload_in_backlog_iterator(
 
     captured: dict = {}
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10609,7 +10703,7 @@ async def test_known_project_roots_wins_over_event_payload_in_backlog_iterator(
     )
 
 
-def _one_event_per_chunk_assembler(memory_service, taskmaster, config, project_root=''):
+def _one_event_per_chunk_assembler(memory_service, taskmaster, config, project_root='', *, known_projects):
     """A ContextAssembler stand-in whose every chunk is the oldest peeked event."""
     inst = MagicMock()
 
@@ -18489,7 +18583,7 @@ class TestHarnessReconcileStatusCorrection:
         # (2) the corrected content must NOT match the count-snapshot regex —
         # it must survive strip_snapshot_lines / filter_stale_count_snapshot_corrections
         # when it re-enters a future Stage 1 payload.
-        from fused_memory.reconciliation.task_filter import is_count_snapshot
+        from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
         assert not is_count_snapshot(add_kwargs['content']), (
             f"Corrected memory content must not match the count-snapshot regex; "
             f"got {add_kwargs['content']!r}"

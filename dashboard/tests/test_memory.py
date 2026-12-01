@@ -21,6 +21,7 @@ from _dashboard_helpers import (
 )
 from shared.mcp_post import MCP_POST_HEADERS, mcp_endpoint_url
 from shared.testing_virtual_clock import virtual_clock_test
+from shared.write_queue_statuses import CLAIMABLE, WriteQueueStatus
 
 from dashboard.data.datum import Datum, DatumState, unknown_datum, validate_datum
 from dashboard.data.memory import get_curator_state
@@ -961,7 +962,7 @@ class TestWriteQueueDatum:
         'oldest_pending_age_seconds': 12.5,
     }
 
-    def test_reachable_answer_is_a_fresh_datum_of_the_four_counts(self):
+    def test_reachable_answer_is_a_fresh_datum_of_the_shown_counts(self):
         from dashboard.data.memory import (
             WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
             write_queue_datum,
@@ -970,12 +971,57 @@ class TestWriteQueueDatum:
         datum = write_queue_datum(self.REACHABLE, measured_at=self.MEASURED_AT)
 
         assert datum == Datum(
-            {'pending': 4, 'retry': 1, 'dead': 0, 'oldest_pending_age_seconds': 12.5},
+            {
+                'pending': 4, 'retry': 1, 'parked': 0, 'dead': 0,
+                'awaiting_operator': 0, 'oldest_pending_age_seconds': 12.5,
+            },
             self.MEASURED_AT,
             DatumState.FRESH,
             None,
             WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
         )
+
+    def test_a_parked_backlog_is_shown(self):
+        from dashboard.data.memory import write_queue_datum
+
+        datum = write_queue_datum(
+            {'counts': {'parked': 111, 'completed': 40}, 'oldest_pending_age_seconds': 86400.0},
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.FRESH
+        assert datum.value is not None
+        assert (datum.value['parked'], datum.value['pending']) == (111, 0)
+        assert datum.value['oldest_pending_age_seconds'] == 86400.0
+
+    def test_awaiting_operator_counts_the_parked_and_dead_rows(self):
+        from dashboard.data.memory import write_queue_datum
+
+        datum = write_queue_datum(
+            {
+                'counts': {
+                    'pending': 4, 'retry': 1, 'parked': 111, 'in_flight': 3,
+                    'completed': 40, 'dead': 2,
+                },
+                'oldest_pending_age_seconds': 86400.0,
+            },
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.value is not None
+        assert datum.value['awaiting_operator'] == 113
+
+    def test_the_shown_counts_follow_the_shared_vocabulary(self):
+        from dashboard.data.memory import write_queue_datum
+
+        datum = write_queue_datum(self.REACHABLE, measured_at=self.MEASURED_AT)
+
+        assert datum.value is not None
+        shown = [
+            key for key in datum.value
+            if key not in ('awaiting_operator', 'oldest_pending_age_seconds')
+        ]
+        assert shown == [s.value for s in (*CLAIMABLE, WriteQueueStatus.DEAD)]
 
     def test_offline_answer_is_unknown_with_the_verbatim_error(self):
         from dashboard.data.memory import (
@@ -1002,6 +1048,122 @@ class TestWriteQueueDatum:
         from dashboard.data.memory import write_queue_datum
 
         datum = write_queue_datum(stats, measured_at=self.MEASURED_AT)
+
+        validate_datum(datum, self.MEASURED_AT)
+
+
+class TestPlanRouteDatum:
+    """plan_route_datum: the one normaliser of get_status's plan_route for /memory."""
+
+    MEASURED_AT = datetime(2026, 10, 3, 12, 0, tzinfo=UTC)
+    CAPPED = {
+        'state': 'capped',
+        'proxy_host': 'plan-proxy.internal',
+        'capped_since': '2026-10-03T11:40:00+00:00',
+        'resets_at': '2026-10-03T16:00:00+00:00',
+        'next_probe_at': '2026-10-03T12:10:00+00:00',
+        'parked_items': 3,
+        'judge_fail_opens_since_latch': 2,
+        'escalation_id': 'esc-plan-route-capped-1',
+    }
+    OK = {
+        'state': 'ok',
+        'proxy_host': 'plan-proxy.internal',
+        'capped_since': None,
+        'resets_at': None,
+        'next_probe_at': None,
+        'parked_items': 0,
+        'judge_fail_opens_since_latch': 0,
+        'escalation_id': None,
+    }
+
+    @staticmethod
+    def _status(plan_route: object) -> dict:
+        return {'graphiti': {}, 'mem0': {}, 'projects': {}, 'plan_route': plan_route}
+
+    def test_a_capped_route_is_a_fresh_datum_of_exactly_its_fields(self):
+        from dashboard.data.memory import PLAN_ROUTE_FRESHNESS_BOUND_SECONDS, plan_route_datum
+
+        datum = plan_route_datum(
+            self._status({**self.CAPPED, 'a_newer_servers_field': 1}),
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == Datum(
+            self.CAPPED,
+            self.MEASURED_AT,
+            DatumState.FRESH,
+            None,
+            PLAN_ROUTE_FRESHNESS_BOUND_SECONDS,
+        )
+
+    def test_an_ok_route_is_a_fresh_datum(self):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum(self._status(self.OK), measured_at=self.MEASURED_AT)
+
+        assert datum.state is DatumState.FRESH
+        assert datum.value == self.OK
+
+    @pytest.mark.parametrize('plan_route', ['capped', None, ['ok']], ids=['str', 'null', 'list'])
+    def test_a_plan_route_that_is_not_an_object_is_unknown(self, plan_route):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum(self._status(plan_route), measured_at=self.MEASURED_AT)
+
+        assert datum.state is DatumState.UNKNOWN
+        assert 'plan_route' in (datum.reason or '')
+
+    def test_the_servers_own_failure_to_read_the_route_is_unknown_with_its_error(self):
+        from dashboard.data.memory import PLAN_ROUTE_FRESHNESS_BOUND_SECONDS, plan_route_datum
+
+        datum = plan_route_datum(
+            self._status({'error': 'latch read failed'}), measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum('latch read failed', PLAN_ROUTE_FRESHNESS_BOUND_SECONDS)
+
+    def test_an_offline_status_is_unknown_with_the_verbatim_error(self):
+        from dashboard.data.memory import PLAN_ROUTE_FRESHNESS_BOUND_SECONDS, plan_route_datum
+
+        datum = plan_route_datum(
+            {'offline': True, 'error': 'X'}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum('X', PLAN_ROUTE_FRESHNESS_BOUND_SECONDS)
+
+    def test_an_offline_status_without_an_error_still_says_why(self):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum({'offline': True}, measured_at=self.MEASURED_AT)
+
+        assert datum.state is DatumState.UNKNOWN
+        assert 'get_status' in (datum.reason or '')
+
+    def test_a_server_that_reports_no_plan_route_is_unknown(self):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum(
+            {'graphiti': {}, 'mem0': {}, 'projects': {}}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.UNKNOWN
+        assert 'plan_route' in (datum.reason or '')
+
+    @pytest.mark.parametrize(
+        'status',
+        [
+            {'plan_route': CAPPED},
+            {'plan_route': 'capped'},
+            {'offline': True, 'error': 'X'},
+            {},
+        ],
+        ids=['capped', 'not-an-object', 'offline', 'absent'],
+    )
+    def test_result_passes_the_datum_contract(self, status):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum(status, measured_at=self.MEASURED_AT)
 
         validate_datum(datum, self.MEASURED_AT)
 

@@ -43,11 +43,13 @@ from fused_memory.middleware import _folded_escalation
 from fused_memory.middleware._folded_escalation import (
     file_folded_escalation,
     pending_folded_escalations,
+    refresh_folded_escalation,
     resolve_folded_escalations,
 )
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import BacklogKind, DeferReason
 from fused_memory.middleware.ticket_store import CurationBacklog
-from fused_memory.services.provider_billing import classify_billing_exhaustion
+from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
+from fused_memory.services.provider_billing import classify_billing_exhaustion, plan_cap_of
 from fused_memory.services.write_journal import JournalGrowthSample, Mem0RetryBacklog
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -583,6 +585,78 @@ class TestReadingAndResolvingUnderAnAnchor:
         ]
 
 
+def _refresh(project_root: str | None, escalation_id: str, **overrides) -> bool:
+    kwargs = {
+        'escalation_id': escalation_id,
+        'level': 2,
+        'summary': 's2',
+        'detail': 'd2',
+        'logger': logger,
+        'log_label': 'folded_escalation_test',
+    }
+    kwargs.update(overrides)
+    return refresh_folded_escalation(project_root, **kwargs)
+
+
+@_needs_escalation
+class TestRefreshingAFoldedRecordInPlace:
+    """A sustained condition folds into its one open record, counted (task 9944)."""
+
+    def test_a_pending_record_is_refreshed_and_counted(self, tmp_path):
+        filed = _emit(tmp_path, level=2)
+        assert filed is not None
+
+        assert _refresh(str(tmp_path), filed) is True
+
+        record = _every_record_by_id(tmp_path)[filed]
+        assert (record['summary'], record['detail'], record['dedupe_count']) == ('s2', 'd2', 1)
+        assert list(_every_record_by_id(tmp_path)) == [filed]
+
+    def test_an_unknown_id_is_not_refreshed(self, tmp_path):
+        _emit(tmp_path, level=2)
+
+        assert _refresh(str(tmp_path), 'esc-no-such-record') is False
+
+    def test_a_resolved_record_is_not_refreshed(self, tmp_path):
+        filed = _emit(tmp_path, level=2)
+        assert filed is not None
+        _resolve(str(tmp_path))
+
+        assert _refresh(str(tmp_path), filed) is False
+        assert _every_record_by_id(tmp_path)[filed]['status'] == 'resolved'
+
+    def test_a_record_at_another_level_is_not_refreshed(self, tmp_path):
+        filed = _emit(tmp_path, level=1)
+        assert filed is not None
+
+        assert _refresh(str(tmp_path), filed) is False
+        assert _every_record_by_id(tmp_path)[filed]['summary'] == 'a folded summary'
+
+    def test_a_none_root_is_not_refreshed(self, tmp_path):
+        assert _refresh(None, 'esc-anything') is False
+        assert not escalation_queue_dir(tmp_path).exists()
+
+    def test_an_invalid_root_never_raises(self, tmp_path):
+        not_a_directory = tmp_path / 'a-file'
+        not_a_directory.write_text('')
+
+        assert _refresh(str(not_a_directory), 'esc-anything') is False
+
+    def test_without_the_escalation_package_it_warns_on_the_callers_logger(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        filed = _emit(tmp_path, level=2)
+        assert filed is not None
+        monkeypatch.setattr(_folded_escalation, 'HAS_ESCALATION', False)
+        caplog.clear()
+
+        with caplog.at_level(logging.DEBUG):
+            assert _refresh(str(tmp_path), filed) is False
+        assert [r.levelno for r in caplog.records if r.name == logger.name] == [
+            logging.WARNING,
+        ]
+
+
 @_needs_escalation
 class TestNeverRaises:
     """Called from live write paths: a raise here fails a write because the
@@ -874,6 +948,14 @@ def _journal_growth(ceiling: str) -> Callable[[Any, str], object]:
     return fire
 
 
+def _falkor_server_alarm(kind: str) -> Callable[[Any, str], object]:
+    def fire(module: Any, project_root: str) -> object:
+        alarm = module.FalkorAlarm(module.FalkorAlarmKind[kind], 's', 'd', 'a')
+        return module.file_falkor_alarm(project_root, alarm)
+
+    return fire
+
+
 def _mem0_retry_backlog(module: Any, project_root: str) -> object:
     now = datetime(2026, 11, 3, 12, tzinfo=UTC)
     return module.emit_mem0_retry_backlog_escalation(
@@ -906,10 +988,12 @@ class _OneCurationBacklogStore:
     async def summarise_awaiting_curation(self) -> list[CurationBacklog]:
         return [CurationBacklog(
             project_id='dark_factory', defer_reason=DeferReason.ALL_ACCOUNTS_CAPPED,
-            count=1, oldest_created_at='2026-10-08T00:00:00+00:00', max_attempts=2,
+            kind=BacklogKind.NOTHING_CURATED, count=1,
+            oldest_created_at='2026-10-08T00:00:00+00:00', max_attempts=2,
+            max_reason_attempts=2, curated_meanwhile=0,
         )]
 
-    async def oldest_awaiting_curation(self, project_id, *, defer_reason, limit) -> list[dict]:
+    async def oldest_awaiting_curation(self, project_id, *, defer_reason, kind, limit) -> list[dict]:
         return []
 
 
@@ -924,6 +1008,24 @@ def _billing_exhaustion(module: Any, project_root: str) -> object:
     exhaustion = classify_billing_exhaustion(make_insufficient_quota_error())
     alarm = module.BillingExhaustionAlarm(resolve_project_root=lambda: project_root)
     return asyncio.run(alarm.record_exhausted(exhaustion, site='durable_queue:add_episode'))
+
+
+async def _no_parked_or_in_flight_writes() -> int:
+    return 0
+
+
+def _plan_cap(module: Any, project_root: str) -> object:
+    since = datetime(2026, 11, 24, 12, tzinfo=UTC)
+    snapshot = PlanRouteSnapshot(
+        state=PlanRouteStateName.CAPPED, proxy_host='127.0.0.1:8317',
+        capped_since=since, next_probe_at=since + timedelta(minutes=15),
+        exhaustion=plan_cap_of(b'{"error": {"code": "usage_limit_reached"}}'),
+    )
+    alarm = module.PlanCapAlarm(
+        resolve_project_root=lambda: project_root,
+        count_parked_or_in_flight=_no_parked_or_in_flight_writes,
+    )
+    return asyncio.run(alarm.on_capped(snapshot))
 
 
 #: THE SINGLE POINT OF TRUTH (heuristic 11) for the escalation level each
@@ -1024,6 +1126,24 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         1,
     ),
     _Filer(
+        'falkor_server_alarm restart',
+        'fused_memory.services.falkor_server_alarm',
+        _falkor_server_alarm('RESTART'),
+        1,
+    ),
+    _Filer(
+        'falkor_server_alarm settings-shortfall',
+        'fused_memory.services.falkor_server_alarm',
+        _falkor_server_alarm('SETTINGS_SHORTFALL'),
+        1,
+    ),
+    _Filer(
+        'falkor_server_alarm unreadable',
+        'fused_memory.services.falkor_server_alarm',
+        _falkor_server_alarm('UNREADABLE'),
+        1,
+    ),
+    _Filer(
         'link_heal_executor',
         'fused_memory.maintenance.link_heal_executor',
         lambda m, root: m.FoldedEscapeFiler(root)(
@@ -1044,6 +1164,21 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         # Born at L2 on purpose: exhausted credits clear only when a human
         # pays, so the page skips the watcher, which can do nothing about it.
         2,
+    ),
+    _Filer(
+        'plan_cap_alarm',
+        'fused_memory.services.plan_cap_alarm',
+        _plan_cap,
+        # L2 on purpose: only Leo can upgrade the ChatGPT plan (task 9944).
+        2,
+    ),
+    _Filer(
+        'followup_promotion_escalation',
+        'fused_memory.middleware.followup_promotion_escalation',
+        lambda m, root: m.file_followup_promotion_failure(
+            root, stage=m.PromotionStage.DEPENDENCIES, task_id='42', error=RuntimeError('x'),
+        ),
+        1,
     ),
 )
 
@@ -1244,10 +1379,11 @@ class TestEveryFilerPinsItsLevels:
         }
         assert not_l1 == {
             'markup_tripwire residue': 2, 'completion_claim_gate': 0,
-            'billing_exhaustion_alarm': 2,
+            'billing_exhaustion_alarm': 2, 'plan_cap_alarm': 2,
         }, (
             'L1 is the house escalation level; residue (L2), '
-            'billing_exhaustion_alarm (L2: only a human can buy credits) and '
+            'billing_exhaustion_alarm (L2: only a human can buy credits), '
+            'plan_cap_alarm (L2: only Leo can upgrade the plan) and '
             f'completion_claim_gate (L0) are its exceptions. {not_l1!r} says '
             'another filer moved'
         )
@@ -1303,6 +1439,9 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.middleware.entity_mint_storm_escalator import (
         _ANCHOR_TASK_ID as ENTITY_MINT_ANCHOR,
     )
+    from fused_memory.middleware.followup_promotion_escalation import (
+        ANCHOR_TASK_ID as FOLLOWUP_PROMOTION_ANCHOR,
+    )
     from fused_memory.middleware.mem0_update_storm_escalator import (
         _ANCHOR_TASK_ID as MEM0_UPDATE_ANCHOR,
     )
@@ -1348,6 +1487,10 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.services.completion_claim_gate import (
         _ANCHOR_PREFIX as UNVERIFIED_CLAIM_PREFIX,
     )
+    from fused_memory.services.falkor_server_alarm import (
+        ANCHOR_TASK_IDS as FALKOR_ANCHORS,
+    )
+    from fused_memory.services.falkor_server_alarm import FalkorAlarmKind
     from fused_memory.services.journal_growth_alarm import (
         _FILE_SIZE_ANCHOR_TASK_ID as JOURNAL_SIZE_ANCHOR,
     )
@@ -1362,6 +1505,9 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     )
     from fused_memory.services.memory_metadata_census import (
         writer_anchor_task_id,
+    )
+    from fused_memory.services.plan_cap_alarm import (
+        ANCHOR_TASK_ID as PLAN_CAP_ANCHOR,
     )
 
     return {
@@ -1380,7 +1526,14 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'journal_growth_alarm insert_rate': JOURNAL_RATE_ANCHOR,
         'classification_fallback_alarm': CLASSIFICATION_FALLBACK_ANCHOR,
         'mem0_retry_backlog_alarm': MEM0_RETRY_BACKLOG_ANCHOR,
+        'falkor_server_alarm restart': FALKOR_ANCHORS[FalkorAlarmKind.RESTART],
+        'falkor_server_alarm settings-shortfall': (
+            FALKOR_ANCHORS[FalkorAlarmKind.SETTINGS_SHORTFALL]
+        ),
+        'falkor_server_alarm unreadable': FALKOR_ANCHORS[FalkorAlarmKind.UNREADABLE],
         'billing_exhaustion_alarm': BILLING_EXHAUSTION_ANCHOR,
+        'plan_cap_alarm': PLAN_CAP_ANCHOR,
+        'followup_promotion_escalation': FOLLOWUP_PROMOTION_ANCHOR,
         # -- markup_guard, which CALLS the tripwire's filers with anchors of
         #    its own rather than carrying a copy of the skeleton -------------
         'markup_guard storm': GUARD_STORM_ANCHOR,
@@ -1393,10 +1546,12 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'link_heal adjudicator': LINK_HEAL_ADJUDICATOR_ANCHOR,
         'link_heal calibration': LINK_HEAL_CALIBRATION_ANCHOR,
         'link_heal run-report': LINK_HEAL_RUN_REPORT_ANCHOR,
-        # -- the ticket janitor's curation backlog, one anchor per defer reason
+        # -- the ticket janitor's curation backlog, one anchor per defer
+        #    reason and backlog kind
         **{
-            f'ticket_janitor curation-backlog {reason}': curation_backlog_anchor(reason)
+            f'ticket_janitor curation-backlog {reason} {kind}': curation_backlog_anchor(reason, kind)
             for reason in DeferReason
+            for kind in BacklogKind
         },
         # -- the non-member neighbours. They dedupe on content fingerprints
         #    via `submit_or_dedupe`, not on a pending anchor, so they are NOT
@@ -1536,7 +1691,11 @@ class TestNoTwoFilersShareAnAnchor:
             'journal_growth_alarm file_size',
             'journal_growth_alarm insert_rate',
             'classification_fallback_alarm',
+            'falkor_server_alarm restart',
+            'falkor_server_alarm settings-shortfall',
+            'falkor_server_alarm unreadable',
             'billing_exhaustion_alarm',
+            'plan_cap_alarm',
             'markup_guard storm',
             'markup_guard residue',
             'mem0_update_storm_escalator',

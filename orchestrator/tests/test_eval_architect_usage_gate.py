@@ -292,6 +292,22 @@ class TestArchitectEvalCapPatience:
         assert 'cap_wait_sanity_secs' not in wrapper.call_args.kwargs
         assert 'max_cap_retries' not in wrapper.call_args.kwargs
 
+    async def test_architect_call_declares_background_work(self):
+        """The allowance reserve hears an eval architect is background work (task 10430)."""
+        from shared.account_reserve import WorkKind, resolve_work_class
+
+        wrapper = AsyncMock(return_value=_healthy_agent_result())
+        await run_architect_eval_hermetic(
+            self._cfg(),
+            produced_plan=well_formed_plan(),
+            usage_gate=_one_account_gate(),
+            cap_retry=wrapper,
+        )
+
+        declared = resolve_work_class(wrapper.call_args.kwargs['work_class'])
+        assert declared.kind is WorkKind.BACKGROUND
+        assert declared.role == 'architect_eval'
+
     async def test_fully_capped_pool_fails_loud_into_cap_tainted(self):
         result, _mocks = await run_architect_eval_hermetic(
             self._cfg(),

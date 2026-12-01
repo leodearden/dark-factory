@@ -30,7 +30,7 @@ from fused_memory.backends.falkor_indices import (
     expected_index_set,
     normalize_index_records,
 )
-from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.mcp_tools.scheduler_state import read_scheduler_state
 from fused_memory.models.reconciliation import (
     AssembledPayload,
@@ -53,7 +53,13 @@ from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
     gc_run_config_dir,
+    newest_transcript_write,
     recon_archive_root,
+)
+from fused_memory.reconciliation.cycle_progress_alarm import (
+    CycleProgressAlarm,
+    CycleStall,
+    file_cycle_stall,
 )
 from fused_memory.reconciliation.dangling_citation import dangling_citation_identity
 from fused_memory.reconciliation.drained_event_restore import (
@@ -116,6 +122,7 @@ from fused_memory.reconciliation.task_filter import (
     filter_task_tree,
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
+from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
 from fused_memory.services.id_resolver import IdResolver
 from fused_memory.services.live_workflow_detector import (
     TaskLiveness,
@@ -131,6 +138,8 @@ from fused_memory.services.orchestrator_detector import (
 )
 
 if TYPE_CHECKING:
+    from shared.cost_store import CostStore
+
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.services.overreach_shadow import OverreachFlagPage
 
@@ -544,6 +553,16 @@ def _finding_is_live_actionable(finding: dict) -> bool:
 # the global asyncio namespace.
 _sleep = asyncio.sleep
 
+_ESCALATION_SERVER_GRACE_SECS = 5
+"""uvicorn's ``timeout_graceful_shutdown`` for the escalation server: its tool
+calls are queue-file writes, so in-flight requests finish well inside it."""
+
+_ESCALATION_SERVER_STOP_BOUND_SECS = 2 * _ESCALATION_SERVER_GRACE_SECS
+"""How long :meth:`ReconciliationHarness._stop_escalation_server` waits for a
+clean uvicorn shutdown before cancelling; it must stay below
+``fused_memory/server/main.py::_HARNESS_CANCEL_TIMEOUT``, as
+``fused-memory/tests/reconciliation/test_escalation_server_lifecycle.py`` pins."""
+
 
 class UnknownProjectError(ValueError):
     """Raised when a project_id has no entry in the KNOWN_PROJECT_ROOTS registry.
@@ -798,6 +817,11 @@ def _log_dropped_escalation(category: str, run_id: str, summary: str, *, reason:
     )
 
 
+def build_reconciliation_usage_gate(config: ReconciliationConfig) -> UsageGate | None:
+    """The reconciliation subsystem's usage gate; the harness given it owns its shutdown."""
+    return UsageGate(config.usage_cap) if config.usage_cap.enabled else None
+
+
 class ReconciliationHarness:
     """Orchestrates the three-stage reconciliation pipeline."""
 
@@ -829,6 +853,8 @@ class ReconciliationHarness:
         full_cycle_deadline: Callable[[float], asyncio.Timeout] = asyncio.timeout,
         escalation_queue: EscalationQueue | None = None,
         usage_gate: UsageGate | None = None,
+        cost_store: CostStore | None = None,
+        active_runs: ActiveRunRegistry | None = None,
     ):
         self.memory = memory_service
         # systemd-held listening socket for the escalation port, so it stays
@@ -936,10 +962,12 @@ class ReconciliationHarness:
 
         # Usage gate (multi-account cap failover): the injected one, else one from config.
         # Either way the harness owns it and shuts it down with itself.
-        self.usage_gate: UsageGate | None = usage_gate
-        if self.usage_gate is None and hasattr(self.config, 'usage_cap') and self.config.usage_cap.enabled:
-            self.usage_gate = UsageGate(self.config.usage_cap)
+        self.usage_gate: UsageGate | None = (
+            usage_gate if usage_gate is not None else build_reconciliation_usage_gate(self.config)
+        )
         self._reserve_step_aside = ReserveStepAside(self.usage_gate)
+        # The invocations ledger the stages and judge write their LLM calls to; not the gate's.
+        self._cost_store = cost_store
 
         # Judge — receives a callback that clears _halt_escalated so a
         # subsequent halt in the same process re-fires the escalation.
@@ -948,6 +976,7 @@ class ReconciliationHarness:
                 self.config, journal,
                 usage_gate=self.usage_gate,
                 on_unhalt_cb=self._on_judge_unhalt,
+                cost_store=self._cost_store,
             )
             if self.config.judge_enabled else None
         )
@@ -955,6 +984,7 @@ class ReconciliationHarness:
         # Escalation support
         self._escalation_queue: EscalationQueue | None = escalation_queue
         self._escalation_task: asyncio.Task | None = None
+        self._escalation_server: EmbeddedUvicornServer | None = None
         self._escalation_url: str | None = None
 
         # Per-project concurrent loops
@@ -981,11 +1011,23 @@ class ReconciliationHarness:
         self._drain_complete_logged: bool = False
 
         # In-flight full-cycle registry — source of the machine-readable
-        # `recon_busy` signal on /health (task 2703 δ). Updated only inside
+        # `recon_busy` signal on /health (task 2703 δ) and of the progress the
+        # cycle-progress alarm ages (task 3767). Entries open only inside
         # run_full_cycle via `with self._active_runs.track(...)`, so an entry
         # clears on every exit path (return / Exception / the CancelledError a
         # drain or timeout raises mid-stage), never leaking a phantom-busy run.
-        self._active_runs = ActiveRunRegistry()
+        self._active_runs = active_runs if active_runs is not None else ActiveRunRegistry()
+        self._cycle_progress_alarm = CycleProgressAlarm(
+            read_cycles=self._active_runs.progress_snapshot,
+            read_transcript_write=lambda run_id: newest_transcript_write(
+                self.journal.data_dir, run_id,
+            ),
+            file_stall=self._file_cycle_stall,
+            threshold_seconds=self.config.cycle_progress_stall_threshold_seconds,
+            stage_startup_grace_secs=self.config.stage_startup_grace_secs,
+            clock=self._active_runs.clock,
+        )
+        self._cycle_progress_task: asyncio.Task | None = None
 
         # Q4 (task 3709): last-reported set of UNEXPECTED (operator-added)
         # indices per graph, so `_detect_index_drift` logs one at INFO only when
@@ -1268,6 +1310,7 @@ class ReconciliationHarness:
             scope=scope, known_projects=self._known_projects,
             recon_report_port=self._recon_report_port,
             recon_report_state=self._recon_report_state,
+            cost_store=self._cost_store,
         )
         stage2 = TaskKnowledgeSync(
             StageId.task_knowledge_sync, self.memory, self.taskmaster, self.journal,
@@ -1275,6 +1318,7 @@ class ReconciliationHarness:
             scope=scope, known_projects=self._known_projects,
             recon_report_port=self._recon_report_port,
             recon_report_state=self._recon_report_state,
+            cost_store=self._cost_store,
         )
         stage3 = IntegrityCheck(
             StageId.integrity_check, self.memory, self.taskmaster, self.journal,
@@ -1282,6 +1326,7 @@ class ReconciliationHarness:
             scope=scope, known_projects=self._known_projects,
             recon_report_port=self._recon_report_port,
             recon_report_state=self._recon_report_state,
+            cost_store=self._cost_store,
         )
         stages = [stage1, stage2, stage3]
         self._propagate_escalation_queue(stages)
@@ -1533,13 +1578,14 @@ class ReconciliationHarness:
             return {}
 
     async def _check_graphiti_queue_health(self, project_id: ProjectId) -> dict | None:
-        """Read the Graphiti async-queue dead-letter count for project_id.
+        """Read the Graphiti async-queue health (dead and parked counts) for project_id.
 
         Uses DurableWriteQueue.get_stats(group_id=project_id) to classify the
-        queue state via summarize_graphiti_queue_health.  When dead_count > 0,
-        emits a WARNING-level log carrying per-operation attribution
-        (dead_by_operation) — this is the observable signal for the silent
-        drop that add_memory's success=True at enqueue time hides.
+        queue state via summarize_graphiti_queue_health.  While the queue is
+        unhealthy, emits one WARNING-level log covering both kinds of write
+        that wait on an operator: dead letters, the silent drop that
+        add_memory's success=True at enqueue time hides (attributed per
+        operation by dead_by_operation), and parked writes (parked_count).
 
         Args:
             project_id: Project identifier, used as the queue group_id.
@@ -1561,6 +1607,7 @@ class ReconciliationHarness:
                         'project_id': project_id,
                         'dead_count': health['dead_count'],
                         'pending_count': health['pending_count'],
+                        'parked_count': health['parked_count'],
                         'oldest_pending_age_seconds': health['oldest_pending_age_seconds'],
                         'dead_by_operation': health['dead_by_operation'],
                     },
@@ -2552,16 +2599,19 @@ class ReconciliationHarness:
         port = self.config.escalation_port
 
         listener = self._escalation_listener
+        server = EmbeddedUvicornServer(
+            embedded_uvicorn_config(
+                mcp_server.http_app(),
+                host=host,
+                port=port,
+                timeout_graceful_shutdown=_ESCALATION_SERVER_GRACE_SECS,
+            )
+        )
+        self._escalation_server = server
 
         async def _serve():
             try:
-                if listener is None:
-                    await mcp_server.run_http_async(host=host, port=port)
-                else:
-                    import uvicorn
-
-                    config = uvicorn.Config(mcp_server.http_app(), log_level='warning')
-                    await uvicorn.Server(config).serve(sockets=[listener])
+                await server.serve(sockets=[listener] if listener is not None else None)
             except Exception as e:
                 logger.error(f'Escalation server error: {e}')
 
@@ -2575,14 +2625,38 @@ class ReconciliationHarness:
         escalation_url = f'http://{host}:{port}/mcp'
         self._escalation_url = escalation_url
 
-    async def _stop_escalation_server(self) -> None:
-        """Stop the escalation server."""
-        if self._escalation_task is not None:
-            self._escalation_task.cancel()
+    async def _stop_escalation_server(
+        self, *, stop_bound_secs: float = _ESCALATION_SERVER_STOP_BOUND_SECS
+    ) -> None:
+        """Stop the escalation server: a started one through uvicorn's own shutdown, otherwise by cancelling it.
+
+        Cancelling a live uvicorn server leaves its lifespan pending, which
+        logs a CancelledError traceback at loop teardown. A started server
+        still running after *stop_bound_secs*, or when this stop is itself
+        cancelled, is cancelled.
+        """
+        task, server = self._escalation_task, self._escalation_server
+        if task is None:
+            return
+        self._escalation_task = None
+        self._escalation_server = None
+        if server is not None and server.started:
+            server.should_exit = True
+            try:
+                await asyncio.wait({task}, timeout=stop_bound_secs)
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
+            if not task.done():
+                logger.warning(
+                    'Reconciliation escalation server did not shut down within %s s; cancelling it',
+                    stop_bound_secs,
+                )
+        if not task.done():
+            task.cancel()
             with suppress(asyncio.CancelledError):
-                await self._escalation_task
-            self._escalation_task = None
-            logger.info('Reconciliation escalation server stopped')
+                await task
+        logger.info('Reconciliation escalation server stopped')
 
     async def _shutdown_usage_gate(self) -> None:
         """Tear down the usage gate, best-effort: the one built from config or the one injected."""
@@ -3018,6 +3092,18 @@ class ReconciliationHarness:
         except Exception as e:
             logger.warning(f'_check_index_health_at_startup at startup failed: {e}')
 
+        self._cycle_progress_task = asyncio.create_task(
+            self._cycle_progress_alarm.run_forever(), name='recon-cycle-progress-alarm',
+        )
+
+    async def _stop_cycle_progress_alarm(self) -> None:
+        task, self._cycle_progress_task = self._cycle_progress_task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._cycle_progress_alarm.close()
+
     async def run_loop(self) -> None:
         """Management loop — discover active projects, spawn per-project loops.
 
@@ -3090,6 +3176,7 @@ class ReconciliationHarness:
                     *self._project_tasks.values(), return_exceptions=True,
                 )
             self._project_tasks.clear()
+            await self._stop_cycle_progress_alarm()
             # Drain in-flight judge tasks too (task 2708). Cancelled judges leave
             # their judge_pending markers intact for startup re-run, so no verdict
             # is silently dropped by the shutdown.
@@ -3506,9 +3593,18 @@ class ReconciliationHarness:
         accepted trade-off, since the expensive, interruption-sensitive work a
         cycle-aware restart must protect is the stage pipeline, not the judge.
         The inline remediation pass runs inside the same ``track(...)`` block, so
-        it reuses the parent cycle's entry rather than opening its own.
+        it reuses the parent cycle's entry rather than opening its own, and
+        advances that entry's stage through ``enter_stage``.
         """
         return self._active_runs.snapshot()
+
+    async def check_cycle_progress(self) -> list[CycleStall]:
+        """Run one cycle-progress alarm check; return the stalls it filed."""
+        return await self._cycle_progress_alarm.check_once()
+
+    def _file_cycle_stall(self, stall: CycleStall) -> bool:
+        # Read at file time: _start_escalation_server may create the queue lazily.
+        return file_cycle_stall(self._escalation_queue, stall)
 
     async def run_full_cycle(
         self,
@@ -3661,9 +3757,10 @@ class ReconciliationHarness:
                     # (1) WHY BEFORE STAGE 3, not in the finally: Stage 3's
                     #     presence check is ledger-PRIMARY
                     #     (get_cycle_summary_presence -> get_by_identity) and its
-                    #     prompt rules `ledger_available:true, present:false`
-                    #     GENUINELY ABSENT -> missing_knowledge / actionable /
-                    #     reconstruct, which _maybe_remediate below turns into a
+                    #     prompt rules `present:false, expected:true`
+                    #     (reason='missing') GENUINELY ABSENT -> missing_knowledge /
+                    #     actionable / carry_forward_ledger_write_gap, which
+                    #     _maybe_remediate below turns into a
                     #     real Stage 1 + Stage 2 LLM pass. A CURRENT-cycle in-stage
                     #     write failure must therefore be re-attempted before Stage
                     #     3 is dispatched; the finally's re-attempt lands after both
@@ -5496,6 +5593,9 @@ class ReconciliationHarness:
             reports = []
             for stage in stages:
                 current_stage_name = stage.stage_id.value
+                self._active_runs.enter_stage(
+                    parent_run_id, current_stage_name, stage_run_id=run_id,
+                )
 
                 # Task 4186 — pre-Stage-3 cycle_summary flush, the very same
                 # call run_full_cycle makes (see the long WHY comment there);
@@ -6094,6 +6194,12 @@ class ReconciliationHarness:
             await self._flush_cycle_summaries(
                 run, run_id, project_id, current_stage_name, run.started_at,
             )
+            # Hand the parent's entry back before the GC deletes this run's
+            # transcripts, so the cycle's tail ages from this pass's end.
+            if current_stage_name is not None:
+                self._active_runs.enter_stage(
+                    parent_run_id, current_stage_name, stage_run_id=parent_run_id,
+                )
             await self._persist_stage_reports_then_gc_config_dir(run)
 
 
@@ -6166,6 +6272,7 @@ class BacklogIterator:
             taskmaster=self.harness.taskmaster,
             config=self.config,
             project_root=scope.project_root,
+            known_projects=self.harness.known_projects,
         )
 
         async with self._iteration_deadline(self.config.cycle_timeout_seconds):

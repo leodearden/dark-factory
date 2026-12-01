@@ -17,10 +17,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
+from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
 from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, load_program_dotenv, pass_config
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.verify_cancel import (
@@ -794,6 +795,22 @@ def check_config(config_path: Path | None):
     sys.exit(1)
 
 
+@main.command('describe-config-key')
+@click.argument('path')
+def describe_config_key_cmd(path: str):
+    """Say whether PATH is an orchestrator config key, and what kind.
+
+    PATH is a dotted YAML path such as git.spare_warm_lanes. The command reads
+    the OrchestratorConfig schema and no config file, so it answers the same for
+    any project. The reload tier comes from config.py::RELOADABLE_FIELDS. Exits 0
+    for a key or section and 1 when no such key exists. To lint a whole config
+    file, use check-config.
+    """
+    result = describe_config_key(path, OrchestratorConfig, RELOADABLE_FIELDS)
+    click.echo(render_config_key_lookup(result))
+    sys.exit(0 if isinstance(result, ConfigKey) else 1)
+
+
 def _hand_exit_to_fired_watchdog(
     fired: threading.Event | None, thread: threading.Thread | None,
 ) -> None:
@@ -1242,6 +1259,55 @@ def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id
         parse_spec=functools.partial(_task_spec_for_sha, sha),
         body=functools.partial(_verify_task_body, sha),
     )
+
+
+@main.command('verify-host-preflight')
+@click.option('--runner', required=True, help='A declared verify runner, enabled or not')
+@click.option('--sha', default=None, help='Commit to verify (default: the tip of git.main_branch)')
+@click.option('--reference', default=None,
+              help='A second declared runner verifying the same commit, for skip parity')
+@click.option('--json', 'as_json', is_flag=True, help="Print the runner's record as JSON")
+@pass_config()
+def verify_host_preflight(
+    runner: str, sha: str | None, reference: str | None, as_json: bool, config: OrchestratorConfig,
+):
+    """Run the full merge gate on one verify host through the production remote path.
+
+    Exit 0 when the gate passed and, with --reference, skip parity holds; 1
+    when the gate is red, vacuous or produced no verdict, or parity is broken
+    or undetermined; 2 when refused before any dispatch.  The record lands in
+    data/verify-logs/preflight/<runner>-<sha>.json; see
+    docs/verify-host-preflight.md.
+    """
+    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
+
+    # The gate the preflight builds is this process's own wire path (task 6565 D1).
+    deployed_sha = capture_deployed_sha(
+        resolve_code_checkout(),
+        lambda: importlib.import_module('orchestrator.verify_host_preflight'),
+    )
+    from orchestrator import verify_host_preflight as preflight
+
+    if deployed_sha is None:
+        click.echo(
+            'Error: this process cannot read the commit it runs (no readable git checkout '
+            'above its code), and the remote gate is built from that sha (task 6565)',
+            err=True,
+        )
+        sys.exit(2)
+    try:
+        outcome = asyncio.run(preflight.run_preflight(
+            config, runner=runner, sha=sha, reference=reference, deployed_sha=deployed_sha,
+            build_runner=preflight.production_runner_builder(config, deployed_sha),
+        ))
+    except (preflight.PreflightRefused, preflight.SkipParityExceptionsError) as exc:
+        click.echo(f'Error: {exc}', err=True)
+        sys.exit(2)
+    if as_json:
+        click.echo(preflight.record_json(outcome.primary, outcome.parity))
+    else:
+        click.echo(preflight.render_summary(outcome))
+    sys.exit(0 if outcome.ok else 1)
 
 
 def _recorded_merge_worktree_remover(git_ops: 'GitOps') -> Callable[[Path], None]:

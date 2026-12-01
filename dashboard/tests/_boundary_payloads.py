@@ -83,6 +83,7 @@ T0 = datetime(2026, 10, 4, 9, 0, 0, tzinfo=UTC)
 TASKS = '/api/v2/dashboard/tasks'
 BURNDOWN = '/api/v2/dashboard/burndown'
 COSTS = '/api/v2/dashboard/costs'
+PERFORMANCE = '/api/v2/dashboard/performance'
 MERGE_QUEUE = '/api/v2/dashboard/merge-queue'
 ESCALATIONS = '/api/v2/dashboard/escalations'
 ESCALATION_ANALYTICS = '/api/v2/dashboard/escalation-analytics'
@@ -484,6 +485,28 @@ def _window_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     return bodies
 
 
+def _write_completions(root: Path) -> None:
+    """*root*'s runs.db holding done completions in two hours before :data:`T0`, beside an empty queue."""
+    write_runs_db(root, task_results=[
+        ('1', 'done', T0 - timedelta(hours=2)),
+        ('2', 'done', T0 - timedelta(hours=1, minutes=30)),
+        ('3', 'done', T0 - timedelta(minutes=30)),
+    ])
+    (root / 'data' / 'escalations').mkdir(parents=True, exist_ok=True)
+
+
+def _performance_family(client: TestClient, workdir: Path) -> dict[str, Any]:
+    """/performance over every hour a project completed in, its history included."""
+    with (
+        _canned_roots(
+            client, workdir / 'performance', {'dark-factory': _substrate(REIFY_COUNTS)},
+            furnish={'dark-factory': _write_completions},
+        ),
+        installed_clock(app, fixed_clock(T0)),
+    ):
+        return {'performance_all': _get(client, PERFORMANCE, window='all')}
+
+
 def _file_escalations(config: DashboardConfig) -> None:
     """File :data:`ESCALATIONS_FILED` pending records, then move the last few under the archive.
 
@@ -656,12 +679,12 @@ def _render_prds(client: TestClient, at: datetime) -> dict[str, Any]:
 
 
 _SETTLE_RENDERS = 5
-"""Livelock guard on :func:`_render_prds_settled`: each render after the first follows a join, so
+"""Livelock guard on :func:`render_prds_settled`: each render after the first follows a join, so
 the deepest chain of dependent reads (run-ledger walk → activity, lineage → documents) settles by
 the third."""
 
 
-def _render_prds_settled(client: TestClient, at: datetime) -> dict[str, Any]:
+def render_prds_settled(client: TestClient, at: datetime) -> dict[str, Any]:
     """GET /prds at *at* from a render in which every read answered within its request wait."""
     assert client.portal is not None, 'a settled render joins its reads inside a live TestClient'
     joined: list[tuple[str, ...]] = []
@@ -711,7 +734,7 @@ def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     ``prd_view_map_failed_tasks`` is the /tasks body served at the same
     instant as ``prd_view_map_failed``, so its census reason is the one the
     failed map half carried. Every /prds render is settled
-    (:func:`_render_prds_settled`): no body is shaped by a read that missed its
+    (:func:`render_prds_settled`): no body is shaped by a read that missed its
     request wait.
     """
     bodies: dict[str, Any] = {}
@@ -720,26 +743,26 @@ def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     with _canned_roots(
         client, workdir / 'prd_view_fresh', two_projects, furnish=_quietly(two_projects),
     ):
-        bodies['prd_view_fresh'] = _render_prds_settled(client, T0)
+        bodies['prd_view_fresh'] = render_prds_settled(client, T0)
 
     growing = prd_tree()
     with _canned_roots(
         client, workdir / 'prd_view_overlay', {'dark-factory': growing},
         furnish=_quietly(['dark-factory']),
     ):
-        _render_prds_settled(client, T0)
+        render_prds_settled(client, T0)
         _grow_past_lineage(growing)
-        bodies['prd_view_overlay'] = _render_prds_settled(client, T0 + timedelta(seconds=20))
+        bodies['prd_view_overlay'] = render_prds_settled(client, T0 + timedelta(seconds=20))
 
     failing = prd_tree()
     with _canned_roots(
         client, workdir / 'prd_view_map_failed', {'dark-factory': failing},
         furnish=_quietly(['dark-factory']),
     ) as render_tasks:
-        _render_prds_settled(client, T0)
+        render_prds_settled(client, T0)
         _fail_status_map(failing)
         failed_at = T0 + timedelta(seconds=20)
-        bodies['prd_view_map_failed'] = _render_prds_settled(client, failed_at)
+        bodies['prd_view_map_failed'] = render_prds_settled(client, failed_at)
         bodies['prd_view_map_failed_tasks'] = render_tasks(failed_at)
 
     return bodies
@@ -874,7 +897,7 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     ``prd_lanes_contended`` adds :data:`CONTENDED_IDS` under a scheduler whose
     lock :data:`CARRIER` holds; ``prd_lanes_queueless`` lays out no escalation
     queue, so its view is a lower bound that still draws every row. Every /prds
-    body is a settled render (:func:`_render_prds_settled`): none is shaped by a
+    body is a settled render (:func:`render_prds_settled`): none is shaped by a
     read that missed its request wait.
     """
     bodies: dict[str, Any] = {}
@@ -904,7 +927,7 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             with _canned_roots(
                 client, workdir / name, substrates, schedulers=schedulers, furnish=furnish,
             ) as render_tasks:
-                bodies[name] = _render_prds_settled(client, T0)
+                bodies[name] = render_prds_settled(client, T0)
                 if tasks_body is not None:
                     bodies[tasks_body] = render_tasks(T0)
 
@@ -1235,6 +1258,7 @@ def build_all(workdir: Path) -> dict[str, Any]:
             **_census_family(client, workdir),
             **_burndown_family(client, workdir),
             **_window_family(client, workdir),
+            **_performance_family(client, workdir),
             **_corpus_family(client, workdir),
             **_check_owner_family(client, workdir),
             **prd_view_family(client, workdir),

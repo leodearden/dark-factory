@@ -86,6 +86,78 @@ class TestLookup:
         assert ledger
 
 
+class TestReleaseLandedModuloDocs:
+    """Task 6661: a commit whose content landed through a docs-only rebase is released, and stays known as released."""
+
+    def test_a_released_commit_leaves_the_dead_set_but_keeps_its_provenance(self) -> None:
+        ledger = DeadBaseLedger(cap=3)
+        ledger.record('c0', _GATE)
+        ledger.record('c1', _HEAD)
+
+        ledger.release_landed_modulo_docs('c0')
+
+        assert 'c0' not in ledger
+        assert list(ledger) == ['c1']
+        assert len(ledger) == 1
+        assert ledger.landed_modulo_docs('c0')
+        assert ledger.killer_of('c0') == _GATE
+
+    def test_several_commits_are_released_at_once(self) -> None:
+        ledger = DeadBaseLedger(cap=3)
+        for sha in ('c0', 'c1', 'c2'):
+            ledger.record(sha, _GATE)
+
+        ledger.release_landed_modulo_docs('c0', 'c2')
+
+        assert list(ledger) == ['c1']
+        assert [sha for sha in ('c0', 'c1', 'c2') if ledger.landed_modulo_docs(sha)] == ['c0', 'c2']
+
+    @pytest.mark.parametrize('sha', ['', '   \n', 'never'])
+    def test_a_blank_or_unknown_sha_is_a_no_op(self, sha: str) -> None:
+        ledger = DeadBaseLedger(cap=3)
+        ledger.record('c0', _GATE)
+
+        ledger.release_landed_modulo_docs(sha)
+
+        assert list(ledger) == ['c0']
+        assert not ledger.landed_modulo_docs(sha)
+
+    def test_a_padded_sha_is_stripped_like_record(self) -> None:
+        ledger = DeadBaseLedger(cap=3)
+        ledger.record('c0', _GATE)
+
+        ledger.release_landed_modulo_docs(' c0\n')
+
+        assert 'c0' not in ledger
+        assert ledger.landed_modulo_docs('c0 ')
+
+    def test_a_dead_commit_never_released_is_not_landed(self) -> None:
+        ledger = DeadBaseLedger(cap=3)
+        ledger.record('c0', _GATE)
+
+        assert not ledger.landed_modulo_docs('c0')
+
+    def test_a_later_record_makes_it_dead_again_with_the_new_killer(self) -> None:
+        ledger = DeadBaseLedger(cap=3)
+        ledger.record('c0', _GATE)
+        ledger.release_landed_modulo_docs('c0')
+
+        ledger.record('c0', _HEAD)
+
+        assert 'c0' in ledger
+        assert not ledger.landed_modulo_docs('c0')
+        assert ledger.killer_of('c0') == _HEAD
+
+    def test_past_the_cap_the_oldest_release_is_evicted(self) -> None:
+        ledger = DeadBaseLedger(cap=2)
+        for sha in ('c0', 'c1', 'c2'):
+            ledger.record(sha, _GATE)
+            ledger.release_landed_modulo_docs(sha)
+
+        assert [sha for sha in ('c0', 'c1', 'c2') if ledger.landed_modulo_docs(sha)] == ['c1', 'c2']
+        assert ledger.killer_of('c0') is None
+
+
 class TestKillerWire:
     def test_to_wire_is_plain_strings(self) -> None:
         wire = DeadBaseKiller(DeadBaseSite.GATE_REBASED, '42').to_wire()

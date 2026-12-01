@@ -1985,6 +1985,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
         victim_created_at='2026-07-01T00:00:00+00:00',
         deleter='stage1_cycle_summary_trim',
         deleting_run_id='run-deleter',
+        deleting_agent_id='claude-interactive',
         now=datetime(2026, 7, 20, tzinfo=UTC),
     )
 
@@ -1996,6 +1997,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     assert set(tombstone) == {
         'deleter',
         'deleting_run_id',
+        'deleting_agent_id',
         'deleted_at',
         'absorbed_by',
         'kind',
@@ -2009,6 +2011,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     }
     assert tombstone['deleter'] == 'stage1_cycle_summary_trim'
     assert tombstone['deleting_run_id'] == 'run-deleter'
+    assert tombstone['deleting_agent_id'] == 'claude-interactive'
     assert tombstone['deleted_at'] == '2026-07-20T00:00:00+00:00'
     # A TRIM sweep absorbs nothing into anything, so the reverse pointer is
     # present and None (task 3133). Present, because only presence tells an

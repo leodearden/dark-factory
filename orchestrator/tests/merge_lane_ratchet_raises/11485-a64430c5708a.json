@@ -1,0 +1,24 @@
+{
+  "task_id": "11485",
+  "reason": "stop()'s shutdown drain now gives back the worktree a drained entry's verify still holds (a finished verify's _spec- lane), skipping a path its parked gate already released: one take-once release arm in _release_drained_worktrees, net-additive defect coverage, not a failed refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1496,
+      "current": 1499
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_release_drained_worktrees",
+      "baseline": 2,
+      "current": 5
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5506,
+      "current": 5509
+    }
+  ]
+}

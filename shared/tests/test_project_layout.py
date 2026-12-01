@@ -19,15 +19,18 @@ import shared.project_layout
 from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
     KNOWN_PROJECT_ROOTS_ENV,
+    MARKUP_GUARD_JOURNAL_RELPATH,
     CheckoutRootError,
     agent_transcripts_dir,
     default_project_root,
     escalation_queue_dir,
     known_project_roots,
     main_checkout_of,
+    markup_guard_journal_dir,
     offline_lane_dir,
     orchestrator_data_dir,
     park_eviction_requests_db,
+    reconciliation_ledger_db,
     reconciliation_tickets_db,
     runs_db,
     scheduler_eligibility_db,
@@ -49,6 +52,7 @@ _ORCHESTRATOR_STORES = (
     (scheduler_eligibility_db, 'scheduler_eligibility.db'),
     (startup_failures_json, 'startup_failures.json'),
     (offline_lane_dir, 'offline-lane'),
+    (markup_guard_journal_dir, 'markup-guard'),
 )
 
 
@@ -80,11 +84,25 @@ class TestStoreLocators:
     def test_scheduler_eligibility_db_is_exported(self) -> None:
         assert 'scheduler_eligibility_db' in shared.project_layout.__all__
 
+    def test_markup_guard_journal_dir_is_exported(self) -> None:
+        assert 'markup_guard_journal_dir' in shared.project_layout.__all__
+
+    def test_markup_guard_journal_relpath(self, root: str | Path) -> None:
+        assert markup_guard_journal_dir(root) == Path(root) / MARKUP_GUARD_JOURNAL_RELPATH
+        assert MARKUP_GUARD_JOURNAL_RELPATH == 'data/orchestrator/markup-guard'
+        assert 'MARKUP_GUARD_JOURNAL_RELPATH' in shared.project_layout.__all__
+
     def test_reconciliation_tickets_db(self, root: str | Path) -> None:
         assert reconciliation_tickets_db(root) == Path(root) / 'data' / 'reconciliation' / 'tickets.db'
 
     def test_reconciliation_tickets_db_is_exported(self) -> None:
         assert 'reconciliation_tickets_db' in shared.project_layout.__all__
+
+    def test_reconciliation_ledger_db(self, root: str | Path) -> None:
+        assert reconciliation_ledger_db(root) == Path(root) / 'data' / 'reconciliation' / 'reconciliation.db'
+
+    def test_reconciliation_ledger_db_is_exported(self) -> None:
+        assert 'reconciliation_ledger_db' in shared.project_layout.__all__
 
     def test_tasks_db_is_the_real_store_not_the_decoy(self, root: str | Path) -> None:
         assert tasks_db(root) == Path(root) / '.taskmaster' / 'tasks' / 'tasks.db'
@@ -95,6 +113,7 @@ class TestStoreLocators:
             escalation_queue_dir,
             orchestrator_data_dir,
             *(locator for locator, _ in _ORCHESTRATOR_STORES),
+            reconciliation_ledger_db,
             reconciliation_tickets_db,
             tasks_db,
             verify_logs_dir,
@@ -117,6 +136,7 @@ class TestLocatorsArePure:
             escalation_queue_dir,
             orchestrator_data_dir,
             *(locator for locator, _ in _ORCHESTRATOR_STORES),
+            reconciliation_ledger_db,
             reconciliation_tickets_db,
             tasks_db,
             verify_logs_dir,

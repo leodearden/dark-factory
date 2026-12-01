@@ -32,6 +32,7 @@ from _recording_event_store import _RecordingEventStore
 
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness, TaskReport
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import TerminalReport, WorkflowOutcome, WorkflowState
 
@@ -82,6 +83,7 @@ def _terminal(
     reason: str = '',
     detail: str = '',
     blocked_from_phase: WorkflowState | None = None,
+    requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED,
 ) -> TerminalReport:
     """Build a ``TerminalReport`` for ``workflow.run()`` to return."""
     return TerminalReport(
@@ -91,6 +93,7 @@ def _terminal(
         detail=detail,
         category=None,
         blocked_from_phase=blocked_from_phase,
+        requeue_cause=requeue_cause,
     )
 
 
@@ -175,6 +178,20 @@ class TestTaskCompletedBlockContext:
         data = payloads[0]
         assert data['reason'] == 'warm_lane_pool_hard_down'
         assert data['block_phase'] == WorkflowState.PLAN.value
+
+    async def test_requeued_report_carries_the_requeue_cause(self, harness: Harness):
+        """_run_slot maps TerminalReport.requeue_cause onto the TaskReport
+        (task 6771)."""
+        terminal = _terminal(
+            WorkflowOutcome.REQUEUED,
+            reason='warm_lane_steal_failed (pool pressure)',
+            blocked_from_phase=WorkflowState.PLAN,
+            requeue_cause=RequeueCause.WARM_LANE_STEAL_FAILED,
+        )
+
+        report = await _drive_slot(harness, terminal)
+
+        assert report.requeue_cause is RequeueCause.WARM_LANE_STEAL_FAILED
 
     async def test_done_emits_both_keys_as_empty_strings(self, harness: Harness):
         """A clean DONE emits BOTH keys present-and-empty, never omitted.

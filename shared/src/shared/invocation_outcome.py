@@ -55,6 +55,7 @@ __all__ = [
     'Failure',
     'auth_failure_reason',
     'classify_invocation',
+    'scrub_credentials',
 ]
 
 
@@ -125,6 +126,13 @@ _CREDENTIAL_SCRUBS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+def scrub_credentials(text: str) -> str:
+    """Mask every ``_CREDENTIAL_SCRUBS`` shape in ``text``, in order."""
+    for pattern, replacement in _CREDENTIAL_SCRUBS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def _sanitise_auth_body(text: str, *, limit: int = 120) -> str:
     """Collapse ``text`` to one scrubbed line of at most ``limit`` characters.
 
@@ -140,10 +148,7 @@ def _sanitise_auth_body(text: str, *, limit: int = 120) -> str:
     ``{12,}`` match floor (``sk-ant-api03-abc`` cut to ``sk-ant-a``), which
     would silently leak the surviving prefix past a scrub applied afterwards.
     """
-    snippet = ' '.join(text.split())
-    for pattern, replacement in _CREDENTIAL_SCRUBS:
-        snippet = pattern.sub(replacement, snippet)
-    return snippet[:limit]
+    return scrub_credentials(' '.join(text.split()))[:limit]
 
 
 def auth_failure_reason(outcome: AuthFailed) -> str:

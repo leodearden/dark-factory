@@ -113,9 +113,15 @@ export function burndownBlock(vocab, sampleCount, { alarm, cap, peak, breachCoun
 // fields, with its label row sent as label_spans over an aggregate block of
 // `unionSampleCount` labels. Both rows end at WIRE_AS_OF, so the project's
 // `sampleCount` labels are the union's newest ones: one span over its tail.
-export function burndownProjectBlock(vocab, sampleCount, unionSampleCount, verdict) {
-  const { labels, ...block } = burndownBlock(vocab, sampleCount, verdict);
-  return { ...block, label_spans: [[unionSampleCount - labels.length, unionSampleCount]] };
+// `held` is the follow-up held count, served only as latest.value.counts.held
+// (null: no holder minted); the aggregate block carries none.
+export function burndownProjectBlock(vocab, sampleCount, unionSampleCount, verdict, { held = null } = {}) {
+  const { labels, latest, ...block } = burndownBlock(vocab, sampleCount, verdict);
+  return {
+    ...block,
+    latest: { ...latest, value: { ...latest.value, counts: { ...latest.value.counts, held } } },
+    label_spans: [[unionSampleCount - labels.length, unionSampleCount]],
+  };
 }
 
 // One open escalation, as data/escalation_analytics.py::_lifespan_block lists
@@ -331,6 +337,21 @@ export function orchestratorRow({ pid, project, running }) {
 // One PROJECTS row, as /orchestrators serves it.
 export function projectRow(id) {
   return { id, name: id };
+}
+
+// One PERFORMANCE[label] entry, as data/redux_api.py::shape_performance serves
+// it: the project's cards Datum beside the keys
+// data/performance.py::PerformanceHistory.to_wire() emits, every series on the
+// one history_labels axis. A series left out is 0 at every hour.
+export function performanceEntry({ cards, labels = [], p50, p95, onePass, escalation } = {}) {
+  const series = values => values ?? labels.map(() => 0);
+  return {
+    cards,
+    history_labels: labels,
+    time_centiles_history: { p50: series(p50), p95: series(p95) },
+    one_pass_history: { values: series(onePass) },
+    escalation_history: { values: series(escalation) },
+  };
 }
 
 // The MEMORY_EVALS builders below are not yet checked by
