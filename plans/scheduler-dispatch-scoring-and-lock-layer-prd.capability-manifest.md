@@ -151,13 +151,20 @@ so both bind to real gates rather than to already-satisfied greps.
 
 ## θ — Durable fairness state across restarts
 
+**CANCELLED 2026-12-01 (Leo's ruling).** Task θ (3824) and its follow-on 6952 are cancelled. The
+reasons are recorded once, in the annotation at θ in the PRD; task 11063 (the scheduler restart-state
+gate) owns the restart disposition of what remains. κ (3826) no longer depends on θ and no longer covers
+boundary row 7. Every capability below is `OPEN` and MOOT, and the block is retained as the record of
+the original design. The sidecar keeps the `scheduler_fairness_state` grep check unchanged, although
+that table will never exist, so that it still agrees with task 3824's record. The check gates nothing.
+
 | Capability | Binding | Verdict |
 |---|---|---|
-| Durable per-project orchestrator SQLite store to extend | `grep:orchestrator/src/orchestrator/run_store.py:70` — `scheduler_state` is the 4-column pause-only table (`project_id, pause_reason, pause_at, set_by_run_id`), so a **sibling** table is right and a migration would be wrong | PASS |
-| No restore path exists today (the premise being fixed) | `grep:orchestrator/src/orchestrator/scheduler.py:6829` writes `scheduler_state.json`; the only reader is fused-memory's `read_scheduler_state` — confirmed absent restore | PASS |
-| New snapshot keys reach `get_scheduler_state` | `producer:θ` + pass-through precedent: `read_scheduler_state()` returns the on-disk JSON verbatim via `json.loads`, so a new key surfaces without a fused-memory change (established by task 1869) | PASS |
-| Restored parks are re-corroborated | owner-state park-GC runs immediately after rehydrate, emitting `reservation_expired` (INV-3/INV-7) | PASS |
-| Ordering: backfill lands before park persistence | `producer:η` — **upstream** (θ depends η), enforced as a real edge per D10, not a config flag | PASS |
+| Durable per-project orchestrator SQLite store to extend | `grep:orchestrator/src/orchestrator/run_store.py:70` — `scheduler_state` is the 4-column pause-only table (`project_id, pause_reason, pause_at, set_by_run_id`), so a **sibling** table is right and a migration would be wrong | OPEN (MOOT 2026-12-01: task cancelled) |
+| No restore path exists today (the premise being fixed) | `grep:orchestrator/src/orchestrator/scheduler.py:6829` writes `scheduler_state.json`; the only reader is fused-memory's `read_scheduler_state` — confirmed absent restore | OPEN (MOOT 2026-12-01: task cancelled) |
+| New snapshot keys reach `get_scheduler_state` | `producer:θ` + pass-through precedent: `read_scheduler_state()` returns the on-disk JSON verbatim via `json.loads`, so a new key surfaces without a fused-memory change (established by task 1869) | OPEN (MOOT 2026-12-01: task cancelled) |
+| Restored parks are re-corroborated | owner-state park-GC runs immediately after rehydrate, emitting `reservation_expired` (INV-3/INV-7) | OPEN (MOOT 2026-12-01: task cancelled) |
+| Ordering: backfill lands before park persistence | `producer:η` — **upstream** (θ depends η), enforced as a real edge per D10, not a config flag | OPEN (MOOT 2026-12-01: task cancelled) |
 
 ## ι — Below-rank-1 passed-over counting (observability only)
 
@@ -173,14 +180,14 @@ so both bind to real gates rather than to already-satisfied greps.
 
 | Capability | Binding | Verdict |
 |---|---|---|
-| Every leg produced upstream | `producer:β,γ,δ,η,θ,ι` — all six are **upstream** of κ; DAG-direction verified, no inversion | PASS |
+| Every leg produced upstream | `producer:β,γ,δ,η,ι` — all five are **upstream** of κ; DAG-direction verified, no inversion (θ removed 2026-12-01: task 3824 cancelled and κ's edge on it dropped) | PASS |
 | `max_concurrent_tasks` is the dispatch-window bound | red-tier config field (restart-only per CLAUDE.md), read directly — the rank comparison is against a real bound | PASS |
 | A qualifying chain head is observable at run time | **resolved at decompose, see R3** — live queue with a documented fallback to β's regenerated fixture; the script reports which source it used | PASS (resolved) |
-| Boundary-test sketch is the named signal (G5 B+H closure) | PRD §6 rows 1–9; κ drives rows 1/2/6/7/8 through the **real** scheduler | PASS |
+| Boundary-test sketch is the named signal (G5 B+H closure) | PRD §6 rows 1–9; κ drives rows 1/2/6/8 through the **real** scheduler (row 7 removed 2026-12-01 with task θ) | PASS |
 
 ---
 
-**Gate result: 10/10 task blocks PASS.** Three bindings (R1 β-baseline, R2 δ-pin-source,
+**Gate result: 10/10 task blocks PASS at decompose (θ cancelled 2026-12-01; its block is now OPEN/MOOT).** Three bindings (R1 β-baseline, R2 δ-pin-source,
 R3 κ-live-candidate) did not clear as authored and were resolved before filing — by relaxing
 a bound to the reproducible figure, by adding the missing producer to a task's scope, and by
 naming the configuration that makes the assertion observable. One G7 addition (γ / INV-4)
