@@ -13738,23 +13738,18 @@ class SpeculativeMergeWorker:
         head.chain_adopted = True
 
         if not head.verify_task.done():
-            # ── task 3186 (PRD δ), review fix #3: ADOPT THE LIVE WORKTREE ──
-            # `head.merge_wt` is the PRE-verify ephemeral, and on the LOCAL
-            # warm path `_acquire_warm_verify_worktree` already deregistered it
-            # from the liveness ledger and `git worktree remove`d it.  The
-            # cancel below leaves this entry with no `vr`, so `merge_wt` is the
-            # ONLY handle `_finalize_inflight` will have — publish the one the
-            # verify was really sitting in, together with its warmth, or the
-            # head lands from a corpse (see VerifyWorktreeHandle's docstring
-            # for the three concrete harms).
-            #
-            # Written BEFORE the teardown for the same reason `chain_adopted`
-            # is: in topology 2 or the pop race, the cancel resumes a
-            # `_finalize_inflight` parked at `await entry.verify_task`, and
-            # after that point this entry is no longer ours to mutate.
-            if head.verify_wt is not None and head.verify_wt.merge_wt is not None:
-                head.merge_wt = head.verify_wt.merge_wt
-                head.spec_warm = head.verify_wt.spec_warm
+            # ── tasks 3186 (PRD δ) and 11485: TAKE THE LIVE WORKTREE ──
+            # The cancel below leaves this entry with no `vr`, so `merge_wt`
+            # is the ONLY worktree `_finalize_inflight` will land from and
+            # release: publish the one the verify really holds, with its
+            # warmth (VerifyWorktreeHandle).  The take is the hand-off that
+            # stops the cancelled head's verify from releasing the lane it
+            # lands from.  Taken BEFORE the teardown, with no await between,
+            # for the same reason `chain_adopted` is set first.
+            held = head.verify_wt.take() if head.verify_wt is not None else None
+            if held is not None:
+                head.merge_wt = held.merge_wt
+                head.spec_warm = held.spec_warm
             logger.info(
                 'Task %s: deep tip passed — cancelling head task %s\'s '
                 'in-flight verify and landing it on the tip\'s authority '
