@@ -19,6 +19,7 @@ from _fm_helpers import mock_memory_backends, seed_queue_store
 from _fm_polling import poll_until, poll_until_stable
 from _queued_write_fixtures import envelope, episode_write
 from shared.project_layout import escalation_queue_dir
+from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 
 from fused_memory.middleware.dead_letter_escalator import HAS_ESCALATION
 from fused_memory.models.enums import SourceStore
@@ -27,6 +28,9 @@ from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistr
 from fused_memory.services.write_journal import WriteJournal
 
 SERVICE_LOGGER = 'fused_memory.services.memory_service'
+#: A write escalates only after every retry attempt has failed, so the wait
+#: outlasts poll_until's default before it is scaled for a loaded host.
+_DEAD_LETTER_ESCALATION_BUDGET_S = 20.0 * UNDER_LOAD_HEADROOM_FACTOR
 
 
 def _worker_tasks() -> list[asyncio.Task]:
@@ -200,7 +204,7 @@ async def test_constructed_known_projects_reach_the_dead_letter_alarm(
 
         filed = await poll_until(
             lambda: _filed_escalations(root),
-            timeout=20.0,
+            timeout=_DEAD_LETTER_ESCALATION_BUDGET_S,
             message='the dead-lettered write never escalated into proj_x',
         )
         assert len(filed) == 1, filed
