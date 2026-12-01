@@ -639,8 +639,11 @@ summary_rebuild:
 #   #
 #   # link-heal- is owned by plans/write-triage-link-healing-prd.md H1, tasks
 #   # 6181 and 6431: the link-heal executor (fused-memory/scripts/link_heal.py)
-#   # writes metadata-only heals as agent_id link-heal-<run8>, so it holds only
-#   # this arm and never the content-amend arm.
+#   # writes metadata-only heals as agent_id link-heal-<run8>, and the window
+#   # backfill of the triage-contest marker
+#   # (fused-memory/scripts/mark_window_triage_contests.py, task 6840) writes that
+#   # marker under the same agent_id shape, so the prefix holds only this arm and
+#   # never the content-amend arm.
 #   metadata_patch_allowed_agent_prefixes: ['recon-stage-', 'curator-', 'link-heal-']
 #   # The role each prefix above declares, rendered into the
 #   # Mem0UpdateNotAuthorized refusal for the refusing arm's prefixes. The
