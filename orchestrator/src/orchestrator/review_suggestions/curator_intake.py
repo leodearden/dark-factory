@@ -9,6 +9,8 @@ from orchestrator.agents.triage import suggestion_hash
 
 _DETAIL_FIELDS = ('reviewer', 'severity', 'category', 'location', 'suggested_fix')
 
+REVIEW_SUGGESTIONS_SPAWN_CONTEXT = 'review_suggestions'
+
 
 def render_suggestion_details(suggestion: Mapping[str, Any], *, task_id: str) -> str:
     # Never a JSON document: FastMCP json-decodes such strings for non-`str` parameters.
@@ -39,8 +41,15 @@ def review_suggestion_submit_arguments(
         'project_root': project_root,
         'metadata': {
             'spawned_from': task_id,
-            'spawn_context': 'review_suggestions',
+            'spawn_context': REVIEW_SUGGESTIONS_SPAWN_CONTEXT,
             'escalation_id': f'review-suggestions-{task_id}',
             'suggestion_hash': suggestion_hash(dict(suggestion)),
         },
     }
+
+
+def review_suggestion_parent(metadata: Mapping[str, Any]) -> str | None:
+    """The task whose review spawned this follow-up, or None for any other task."""
+    if metadata.get('spawn_context') != REVIEW_SUGGESTIONS_SPAWN_CONTEXT:
+        return None
+    return str(metadata.get('spawned_from') or '').strip() or None
