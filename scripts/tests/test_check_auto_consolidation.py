@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -51,6 +52,7 @@ from fused_memory.reconciliation.consolidation_auto_executor import (
     auto_consolidation_initial_stats,
     run_auto_consolidation,
 )
+from fused_memory.reconciliation.consolidation_auto_memo import MEMO_STATES
 from fused_memory.reconciliation.consolidation_auto_switches import AutoMode
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_ADJUDICATOR_CALIBRATION,
@@ -304,6 +306,17 @@ class TestUnreadableLedger:
         assert result['reasons'] == ['ledger_unreadable']
 
 
+class TestUnresolvedProject:
+    def test_a_checkout_naming_no_project_is_unresolved_not_unreadable(self, monkeypatch, capsys):
+        monkeypatch.setattr(mod, 'default_project_root', lambda: Path('/'))
+
+        code, result = check(capsys, ['code-live'])
+
+        assert code == 1
+        assert result['reasons'] == ['project_unresolved']
+        assert '--project-id' in result['read']['error']
+
+
 class TestStandalone:
     async def test_it_runs_on_the_standard_library_alone(self, world):
         await stage1_cycle(world, 'cycle-01', config=unstaged_config())
@@ -395,6 +408,18 @@ async def seed_pass(world: World, config: ConsolidationAutoConfig) -> Calibratio
     )
 
 
+async def live_world(world: World) -> ConsolidationAutoConfig:
+    """An enabled config whose identity already holds a ``pass`` calibration, so its cycles run live."""
+    config = fakes.enabled_config()
+    await seed_pass(world, config)
+    return config
+
+
+def remove_queue(world: World) -> None:
+    """Remove the recon queue directory, as a moved or deleted queue leaves it."""
+    shutil.rmtree(reconciliation_escalation_queue_dir(world.root))
+
+
 def pending_findings(world: World, finding: str) -> list[Any]:
     """The pending executor records naming *finding* (test-side, as the e2e suite reads them)."""
     return [esc for esc in world.queue.get_pending() if esc.category == REFUSED_CATEGORY and finding in esc.summary]
@@ -457,8 +482,7 @@ class TestLiveClean:
         assert result['producers']['stage1_summaries'] == 'written'
 
     async def test_a_newer_backstop_does_not_hide_the_live_summary(self, world, capsys):
-        config = fakes.enabled_config()
-        await seed_pass(world, config)
+        config = await live_world(world)
         await stage1_cycle(world, 'cycle-01', config=config)
         await backstop_summary(world, 'cycle-02')
 
@@ -557,8 +581,7 @@ class TestLiveClean:
         assert result['read']['open_records'][0]['id'] == invalid.id
 
     async def test_an_open_revert_failure_fails(self, world, capsys):
-        config = fakes.enabled_config()
-        await seed_pass(world, config)
+        config = await live_world(world)
         await revert_failure(world, config)
 
         code, result = check(capsys, args('live-clean', world.root))
@@ -572,12 +595,8 @@ class TestLiveClean:
         }]
 
     async def test_an_info_record_of_another_finding_does_not_fail(self, world, capsys):
-        config = fakes.enabled_config()
-        await seed_pass(world, config)
-        members = world.svc.seed_many(4)
-        world.svc.update_returns[members[1]] = MEMBER_GONE
-        await fakes.propose(world.ledger, topic=TOPIC, member_ids=members)
-        await stage1_cycle(world, 'cycle-01', config=config)
+        config = await live_world(world)
+        await failed_closure(world, config)
         (reverted,) = pending_findings(world, 'closure_failed_reverted')
         assert reverted.severity == 'info'
 
@@ -586,16 +605,38 @@ class TestLiveClean:
         assert code == 0
         assert result['reasons'] == ['live_and_clean']
 
+    async def test_a_missing_queue_is_unreadable_not_clean(self, world, capsys):
+        config = await live_world(world)
+        live = await stage1_cycle(world, 'cycle-01', config=config)
+        assert live.stats['auto_consolidation_mode'] == 'live'
+        remove_queue(world)
 
-async def revert_failure(world: World, config: ConsolidationAutoConfig, *, run_id: str = 'cycle-01') -> StageReport:
-    """A live cycle whose execution leaves the topic unclosed and whose revert cannot delete the canonical.
+        code, result = check(capsys, args('live-clean', world.root))
 
-    The second member cannot be tagged, so closure fails; every canonical the
-    cycle mints refuses its delete, so the revert fails and the executor files
-    ``closure_failed_revert_failed``.
+        assert code == 1
+        assert result['reasons'] == ['queue_unreadable']
+        assert result['producers']['queue'] == 'no_producer'
+        assert not reconciliation_escalation_queue_dir(world.root).exists()
+
+
+async def failed_closure(world: World, config: ConsolidationAutoConfig, *, run_id: str = 'cycle-01') -> StageReport:
+    """A live cycle over one proposal whose execution leaves the topic unclosed.
+
+    The second member cannot be tagged, so closure fails and the executor
+    reverts it, filing ``closure_failed_reverted`` when the revert succeeds.
     """
     members = world.svc.seed_many(4)
     world.svc.update_returns[members[1]] = MEMBER_GONE
+    await fakes.propose(world.ledger, topic=TOPIC, member_ids=members)
+    return await stage1_cycle(world, run_id, config=config)
+
+
+async def revert_failure(world: World, config: ConsolidationAutoConfig, *, run_id: str = 'cycle-01') -> StageReport:
+    """A :func:`failed_closure` whose revert cannot delete the canonical.
+
+    Every canonical the cycle mints refuses its delete, so the revert fails and
+    the executor files ``closure_failed_revert_failed``.
+    """
     add = world.svc.add_memory.side_effect
 
     async def add_undeletable(*a: Any, **kw: Any) -> Any:
@@ -605,8 +646,7 @@ async def revert_failure(world: World, config: ConsolidationAutoConfig, *, run_i
         return added
 
     world.svc.add_memory.side_effect = add_undeletable
-    await fakes.propose(world.ledger, topic=TOPIC, member_ids=members)
-    report = await stage1_cycle(world, run_id, config=config)
+    report = await failed_closure(world, config, run_id=run_id)
     assert pending_findings(world, 'closure_failed_revert_failed'), 'no revert failure was filed'
     return report
 
@@ -644,10 +684,21 @@ class TestThresholdsFile:
     def test_the_default_is_this_checkouts_file(self):
         assert mod.DEFAULT_THRESHOLDS == COMMITTED_THRESHOLDS
 
-    def test_a_well_formed_file_reads_with_its_comments(self, tmp_path):
-        path = thresholds_file(tmp_path, VALID_THRESHOLDS)
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param(VALID_THRESHOLDS, id='as-written'),
+            pytest.param(VALID_THRESHOLDS.replace('window_days: 30\n', 'window_days: 30   \n'), id='trailing-space'),
+            pytest.param(
+                VALID_THRESHOLDS.replace('# trailing comment\n', '# trailing comment  \n'),
+                id='trailing-space-after-comment',
+            ),
+        ],
+    )
+    def test_a_well_formed_file_reads_as_yaml_does(self, tmp_path, text):
+        path = thresholds_file(tmp_path, text)
 
-        assert dataclasses.asdict(mod.read_thresholds(path)) == yaml.safe_load(VALID_THRESHOLDS)
+        assert dataclasses.asdict(mod.read_thresholds(path)) == yaml.safe_load(text)
 
     @pytest.mark.parametrize(
         ('text', 'named'),
@@ -677,6 +728,12 @@ class TestThresholdsFile:
                 VALID_THRESHOLDS.replace('window_days: 30\n', 'window_days:\n  days: 30\n'), 'line 2', id='nested',
             ),
             pytest.param(VALID_THRESHOLDS + '- 30\n', 'line 9', id='block-list'),
+            pytest.param(
+                VALID_THRESHOLDS.replace('window_days: 30\n', 'window_days: 30\t\n'), 'line 2', id='trailing-tab',
+            ),
+            pytest.param(
+                VALID_THRESHOLDS.replace('window_days: 30\n', 'window_days:\t30\n'), 'line 2', id='tab-separator',
+            ),
         ],
     )
     def test_a_malformed_file_is_refused_naming_what(self, tmp_path, text, named):
@@ -695,9 +752,7 @@ class TestThresholdsFile:
 
 class TestRejectionsThresholds:
     async def live(self, world: World) -> None:
-        config = fakes.enabled_config()
-        await seed_pass(world, config)
-        await stage1_cycle(world, 'cycle-01', config=config)
+        await stage1_cycle(world, 'cycle-01', config=await live_world(world))
 
     async def test_an_unreadable_thresholds_file_fails(self, world, capsys, tmp_path):
         await self.live(world)
@@ -752,12 +807,6 @@ def dropping(drop_ids: set[str]) -> Any:
         return wiring.keep_shown_reply(request)
 
     return answer
-
-
-async def live_world(world: World) -> ConsolidationAutoConfig:
-    config = fakes.enabled_config()
-    await seed_pass(world, config)
-    return config
 
 
 async def ruled_cycle(
@@ -978,16 +1027,24 @@ class TestRejections:
 
     async def test_an_info_record_is_not_blocking(self, world, capsys, tmp_path):
         config = await live_world(world)
-        members = world.svc.seed_many(4)
-        world.svc.update_returns[members[1]] = MEMBER_GONE
-        await fakes.propose(world.ledger, topic=TOPIC, member_ids=members)
-        await stage1_cycle(world, 'cycle-01', config=config)
+        await failed_closure(world, config)
         assert pending_findings(world, 'closure_failed_reverted')
 
         code, result = check(capsys, rejections_args(world, alarm_file(tmp_path, min_ruled_proposals=1)))
 
         assert 'open_blocking_records' not in result['reasons']
         assert result['read']['digest']['open_blocking_records'] == []
+
+    async def test_a_missing_queue_is_unreadable_not_clear(self, world, capsys, tmp_path):
+        config = await live_world(world)
+        await ruled_cycle(world, config, 'cycle-01', executed=TOPICS[:3])
+        remove_queue(world)
+
+        code, result = check(capsys, rejections_args(world, alarm_file(tmp_path)))
+
+        assert code == 1
+        assert result['reasons'] == ['queue_unreadable']
+        assert result['producers']['queue'] == 'no_producer'
 
 
 def test_every_proposal_state_is_classified_exactly_once():
@@ -996,6 +1053,12 @@ def test_every_proposal_state_is_classified_exactly_once():
     classified = [state for part in partition for state in part]
 
     assert sorted(classified) == sorted(state.value for state in ProposalState)
+
+
+def test_the_ruled_states_are_those_the_memo_reuses_a_decision_from():
+    ruled = mod.REJECTED_STATES | mod.ACCEPTED_STATES
+
+    assert ruled == {state.value for state in MEMO_STATES}
 
 
 @pytest.mark.parametrize(

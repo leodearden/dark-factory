@@ -17,8 +17,9 @@ identity: the harness writes a backstop summary without executor stats when
 Stage 1 raised early, so the newest row alone can say nothing. A project with no
 Stage 1 summary at all fails every check as ``no_producer`` (INV-13), a window
 with no executor summary fails live-clean and rejections as
-``no_executor_stats``, and ``reasons`` lists every failed condition, not only
-the first.
+``no_executor_stats``, a missing recon queue fails live-clean and a live
+rejections as ``queue_unreadable``, and ``reasons`` lists every failed
+condition, not only the first.
 
 Standard library only: the predicate runner calls it with the system
 interpreter. It reads the fused-memory server's recon ledger and recon
@@ -30,7 +31,7 @@ and ``--project-id`` picks the project.
 
 EXIT CODES
   0  pass
-  1  fail, including a ledger that could not be read
+  1  fail, including a ledger that could not be read or a project id that could not be derived
   2  usage error, with nothing on stdout
 
 Design: plans/consolidation-adjudicator-prd.md N8 (task chi), gates Gamma and phi,
@@ -59,6 +60,7 @@ from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
+from escalation.categories import EscalationCategory
 from escalation.dedupe import compute_content_fingerprint
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -75,6 +77,9 @@ from shared.sqlite_readonly import connect_readonly
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
+
+#: The category the executor files every record under.
+REFUSED_CATEGORY = EscalationCategory.RECON_AUTO_CONSOLIDATION_REFUSED
 
 #: How many of the project's newest Stage 1 summaries the executor summary is looked for in.
 SUMMARY_WINDOW = 5
@@ -102,8 +107,6 @@ RECORD_KIND_CONSOLIDATION_PROPOSAL = 'consolidation_proposal'
 LIVE_MODE = 'live'
 #: fused_memory/reconciliation/consolidation_adjudicator_calibration.py::CalibrationState.PASS
 PASS_STATE = 'pass'
-#: fused_memory/reconciliation/consolidation_auto_executor.py::REFUSED_CATEGORY
-REFUSED_CATEGORY = 'recon_auto_consolidation_refused'
 #: fused_memory/reconciliation/consolidation_adjudicator_calibration.py::CalibrationFinding.adjudicator_calibration_stalled
 CALIBRATION_STALLED = 'adjudicator_calibration_stalled'
 #: fused_memory/reconciliation/consolidation_adjudicator_calibration.py::CalibrationFinding.adjudicator_eval_set_invalid
@@ -134,12 +137,14 @@ class Verdict(StrEnum):
 
 class Reason(StrEnum):
     LEDGER_UNREADABLE = 'ledger_unreadable'
+    PROJECT_UNRESOLVED = 'project_unresolved'
     NO_PRODUCER = 'no_producer'
     IDENTITY_PUBLISHED = 'identity_published'
     IDENTITY_ABSENT = 'identity_absent'
     NO_EXECUTOR_STATS = 'no_executor_stats'
     NOT_LIVE = 'not_live'
     NO_PASS_CALIBRATION = 'no_pass_calibration'
+    QUEUE_UNREADABLE = 'queue_unreadable'
     OPEN_RECORD = 'open_record'
     LIVE_AND_CLEAN = 'live_and_clean'
     THRESHOLDS_UNREADABLE = 'thresholds_unreadable'
@@ -275,9 +280,25 @@ def _summary_stats(payload_json: str) -> Mapping[str, Any]:
     return stats if isinstance(stats, dict) else {}
 
 
-def executor_summary(summaries: Sequence[Stage1Summary]) -> Stage1Summary | None:
-    """The newest summary the executor filled: the newest carrying an identity."""
-    return next((summary for summary in summaries if summary.identity is not None), None)
+@dataclass(frozen=True)
+class ExecutorSummary:
+    """The newest Stage 1 summary the executor filled: the identity it ran and the mode it reported."""
+
+    run_id: str
+    identity: str
+    mode: str | None
+
+
+def executor_summary(summaries: Sequence[Stage1Summary]) -> ExecutorSummary | None:
+    """The newest of *summaries* carrying an identity; None when none does."""
+    for summary in summaries:
+        identity = summary.identity
+        if identity is not None:
+            mode = summary.stats.get(MODE_STAT)
+            return ExecutorSummary(
+                run_id=summary.run_id, identity=identity, mode=mode if isinstance(mode, str) else None,
+            )
+    return None
 
 
 def calibration_state(conn: sqlite3.Connection, identity: str) -> str | None:
@@ -517,7 +538,8 @@ class Thresholds:
 
 
 _BLANK_OR_COMMENT = re.compile(r'[ \t]*(?:#.*)?')
-_ENTRY = re.compile(r'(?P<key>[A-Za-z_][A-Za-z0-9_]*):[ \t]+(?P<value>[^\s#]+)(?:[ \t]+#.*)?')
+#: Spaces only: PyYAML refuses a tab beside a value, so a tab here would read a line YAML cannot.
+_ENTRY = re.compile(r'(?P<key>[A-Za-z_][A-Za-z0-9_]*): +(?P<value>[^\s#]+)(?: +#.*)? *')
 _INTEGER = re.compile(r'-?(?:0|[1-9][0-9]*)')
 _DECIMAL = re.compile(r'-?(?:[0-9]+\.[0-9]*|\.[0-9]+)')
 
@@ -597,8 +619,7 @@ class Target:
     project_id: str
 
 
-def _summaries_read(summaries: Sequence[Stage1Summary]) -> dict[str, Any]:
-    found = executor_summary(summaries)
+def _summaries_read(summaries: Sequence[Stage1Summary], found: ExecutorSummary | None) -> dict[str, Any]:
     return {
         'summaries': [summary.run_id for summary in summaries],
         'executor_summary': None if found is None else found.run_id,
@@ -606,8 +627,8 @@ def _summaries_read(summaries: Sequence[Stage1Summary]) -> dict[str, Any]:
     }
 
 
-def code_live(summaries: Sequence[Stage1Summary]) -> CheckResult:
-    published = executor_summary(summaries) is not None
+def code_live(found: ExecutorSummary | None) -> CheckResult:
+    published = found is not None
     return CheckResult(
         check=Check.CODE_LIVE,
         verdict=Verdict.PASS if published else Verdict.FAIL,
@@ -619,19 +640,17 @@ def _written(found: bool) -> ProducerState:
     return ProducerState.WRITTEN if found else ProducerState.NO_PRODUCER
 
 
-def live_clean(conn: sqlite3.Connection, target: Target, executor: Stage1Summary) -> CheckResult:
-    identity = executor.identity
-    assert identity is not None, 'executor_summary returns only a summary carrying an identity'
-    mode = executor.stats.get(MODE_STAT)
-    state = calibration_state(conn, identity)
+def live_clean(conn: sqlite3.Connection, target: Target, executor: ExecutorSummary) -> CheckResult:
+    state = calibration_state(conn, executor.identity)
     subjects = watched_subjects(conn, target.project_id)
     pending = pending_executor_records(target.queue_dir)
     records = () if pending is None else open_watched_records(pending, subjects)
     failed = tuple(
         reason
         for reason, fails in (
-            (Reason.NOT_LIVE, mode != LIVE_MODE),
+            (Reason.NOT_LIVE, executor.mode != LIVE_MODE),
             (Reason.NO_PASS_CALIBRATION, state != PASS_STATE),
+            (Reason.QUEUE_UNREADABLE, pending is None),
             (Reason.OPEN_RECORD, bool(records)),
         )
         if fails
@@ -645,7 +664,7 @@ def live_clean(conn: sqlite3.Connection, target: Target, executor: Stage1Summary
             'queue': _written(pending is not None),
         },
         read={
-            'mode': mode,
+            'mode': executor.mode,
             'calibration_state': state,
             'open_records': [dataclasses.asdict(record) for record in records],
             'queue_dir': str(target.queue_dir),
@@ -738,15 +757,17 @@ class RejectionDigest:
 def rejections(
     conn: sqlite3.Connection,
     target: Target,
-    executor: Stage1Summary,
+    executor: ExecutorSummary,
     *,
     now: datetime,
     thresholds_path: Path,
 ) -> CheckResult:
-    """The monthly alarm: it holds while the executor reports the service not live, else every threshold must hold."""
-    mode = executor.stats.get(MODE_STAT)
-    read: dict[str, Any] = {'mode': mode, 'thresholds': str(thresholds_path)}
-    if mode != LIVE_MODE:
+    """The monthly alarm: it holds while the executor reports the service not live.
+
+    Else the recon queue must be readable and every threshold must hold.
+    """
+    read: dict[str, Any] = {'mode': executor.mode, 'thresholds': str(thresholds_path)}
+    if executor.mode != LIVE_MODE:
         return CheckResult(check=Check.REJECTIONS, verdict=Verdict.PASS, reasons=(Reason.NOT_LIVE,), read=read)
     try:
         thresholds = read_thresholds(thresholds_path)
@@ -766,11 +787,12 @@ def rejections(
     digest = RejectionDigest.of(rulings.ruled, blocking=blocking, thresholds=thresholds, now=now)
     too_few = digest.ruled < thresholds.min_ruled_proposals
     tripped = () if too_few else digest.tripped(thresholds)
+    failed = ((Reason.QUEUE_UNREADABLE,) if pending is None else ()) + tripped
     holding = Reason.TOO_FEW_RULED if too_few else Reason.THRESHOLDS_HOLD
     return CheckResult(
         check=Check.REJECTIONS,
-        verdict=Verdict.FAIL if tripped else Verdict.PASS,
-        reasons=tripped or (holding,),
+        verdict=Verdict.FAIL if failed else Verdict.PASS,
+        reasons=failed or (holding,),
         producers={'proposals': _written(rulings.rows > 0), 'queue': _written(pending is not None)},
         read={
             **read,
@@ -792,7 +814,8 @@ def evaluate(
     holds no executor summary fails live-clean and rejections as ``no_executor_stats``.
     """
     summaries = read_stage1_summaries(conn, target.project_id)
-    base_read = {'ledger': str(target.ledger), 'project_id': target.project_id, **_summaries_read(summaries)}
+    found = executor_summary(summaries)
+    base_read = {'ledger': str(target.ledger), 'project_id': target.project_id, **_summaries_read(summaries, found)}
     if not summaries:
         return CheckResult(
             check=check,
@@ -801,9 +824,8 @@ def evaluate(
             producers={'stage1_summaries': ProducerState.NO_PRODUCER},
             read=base_read,
         )
-    found = executor_summary(summaries)
     if check is Check.CODE_LIVE:
-        result = code_live(summaries)
+        result = code_live(found)
     elif found is None:
         result = CheckResult(check=check, verdict=Verdict.FAIL, reasons=(Reason.NO_EXECUTOR_STATS,))
     elif check is Check.LIVE_CLEAN:
@@ -847,6 +869,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class ProjectUnresolved(Exception):
+    """No ``--project-id`` was given and none derives from the main checkout."""
+
+
 def resolve_target(args: argparse.Namespace) -> Target:
     """The main checkout's ledger and the project to check, from ``--project-root``/``--project-id``."""
     try:
@@ -856,7 +882,7 @@ def resolve_target(args: argparse.Namespace) -> Target:
     try:
         project_id = args.project_id if args.project_id is not None else project_id_for_root(checkout)
     except ValueError as exc:
-        raise LedgerUnreadable(f'{exc}, or pass --project-id') from exc
+        raise ProjectUnresolved(f'{exc}, or pass --project-id') from exc
     return Target(
         ledger=reconciliation_ledger_db(checkout),
         queue_dir=reconciliation_escalation_queue_dir(checkout),
@@ -874,19 +900,20 @@ def check_target(check: Check, target: Target, *, now: datetime, thresholds_path
         conn.close()
 
 
+def _not_run(check: Check, reason: Reason, exc: Exception) -> CheckResult:
+    return CheckResult(check=check, verdict=Verdict.FAIL, reasons=(reason,), read={'error': str(exc)})
+
+
 def run(args: argparse.Namespace, *, now: datetime) -> int:
     """Run the check named in *args* at *now*, print its one JSON line, and return its exit code."""
     check = Check(args.check)
     try:
         target = resolve_target(args)
         result = check_target(check, target, now=now, thresholds_path=args.thresholds)
+    except ProjectUnresolved as exc:
+        result = _not_run(check, Reason.PROJECT_UNRESOLVED, exc)
     except LedgerUnreadable as exc:
-        result = CheckResult(
-            check=check,
-            verdict=Verdict.FAIL,
-            reasons=(Reason.LEDGER_UNREADABLE,),
-            read={'error': str(exc)},
-        )
+        result = _not_run(check, Reason.LEDGER_UNREADABLE, exc)
     print(result.to_json_line())
     return result.exit_code
 
