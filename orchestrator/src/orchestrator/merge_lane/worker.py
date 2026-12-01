@@ -15489,7 +15489,9 @@ class SpeculativeMergeWorker:
     async def _tear_down_inflight_entry(
         self, entry: InflightEntry, cause: VerifyCancelCause,
     ) -> InflightStatus | None:
-        """End *entry*'s verify (cancelled for *cause*), its lease and its chain reservation.
+        """End *entry*'s verify (cancelled for *cause*), its lease and its chain reservation,
+        and give back the worktree a finished verify handed on with a verdict
+        no finalize will now consume (task 11485).
 
         Returns the status the verify had already finished with, if any, so
         a caller can see a REQUEUED request that is back on the queue.  The
@@ -15512,9 +15514,16 @@ class SpeculativeMergeWorker:
             if entry.lease is not None and self._host_allocator is not None:
                 await self._cancel_and_release_tracked(entry.lease)
                 entry.lease = None
+            await self._release_verify_worktree(entry)
         finally:
             self._end_chain_reservation(entry.item.request.request_id, all_landed=False)
         return status
+
+    async def _release_verify_worktree(self, entry: InflightEntry) -> None:
+        """Release the worktree *entry*'s verify still holds, once (see VerifyWorktreeHandle)."""
+        held = entry.verify_wt.take() if entry.verify_wt is not None else None
+        if held is not None:
+            await self._release_or_cleanup(held.merge_wt, spec_warm=held.spec_warm)
 
     def _frontier_base_commits(self) -> tuple[set[str], set[str]]:
         """The frozen prefix's merge commits, chain tips and gate-rebased heads a
