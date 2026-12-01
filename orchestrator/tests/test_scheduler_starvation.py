@@ -1048,6 +1048,27 @@ async def test_a_task_that_started_during_its_pin_is_unaffected(tmp_path: Path) 
     assert state.pin('2') is None
 
 
+@pytest.mark.asyncio
+async def test_an_operator_unpin_of_a_watchdog_pin_is_not_undone_when_its_ttl_passes(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.overrides.clear_override(rig.root, '2', field='pinned')
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == []
+
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+    await rig.tick_with_low_winner()
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == []
+    assert [e['disposition'] for e in rig.detected('2')] == ['auto_pinned']
+    assert rig.warned_ids() == ['2']
+
+
 CAP_OF_THREE: dict[str, Any] = {'auto_pin_max_concurrent': 3, 'auto_pin_ttl_secs': FLOOR / 4}
 
 
