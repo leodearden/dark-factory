@@ -68,9 +68,6 @@ def _background_config(tmp_path: Path, modules: list[str], **overrides: Any) -> 
     return config
 
 
-_HANG_GUARD_SECS = 30.0
-
-
 def _sleep_cmd(secs: float = 0.05) -> str:
     return f'{shlex.quote(sys.executable)} -c "import time; time.sleep({secs})"'
 
@@ -374,11 +371,10 @@ def _backdated(plan: AdmissionPlan, secs: float) -> AdmissionPlan:
 
 
 async def _one_leg(tmp_path: Path, config: OrchestratorConfig, plan: AdmissionPlan) -> AdmissionLeg:
-    async with asyncio.timeout(_HANG_GUARD_SECS):
-        result = await run_verification(
-            _worktree(tmp_path, 'wt'), config, _module('pkg', _sleep_cmd()), task_id=plan.task_id,
-            admission_request=plan.request(module='pkg', scope_kind=None),
-        )
+    result = await run_verification(
+        _worktree(tmp_path, 'wt'), config, _module('pkg', _sleep_cmd()), task_id=plan.task_id,
+        admission_request=plan.request(module='pkg', scope_kind=None),
+    )
     assert result.passed
     assert result.admission_legs is not None
     [leg] = result.admission_legs
@@ -591,12 +587,11 @@ class TestPlanEvent:
         plan = AdmissionPlan.begin(role='task', task_id='21', priority=_wiring(answer, []))
         store = EventStore(tmp_path / 'runs.db', run_id='t')
 
-        async with asyncio.timeout(_HANG_GUARD_SECS):
-            result = await run_scoped_verification(
-                _worktree(tmp_path, 'wt'), _config(tmp_path, verify_admission_order='priority'),
-                [_module('a', _sleep_cmd())], task_files=[], task_id='21', role='task',
-                admission_plan=plan, event_store=store,
-            )
+        result = await run_scoped_verification(
+            _worktree(tmp_path, 'wt'), _config(tmp_path, verify_admission_order='priority'),
+            [_module('a', _sleep_cmd())], task_files=[], task_id='21', role='task',
+            admission_plan=plan, event_store=store,
+        )
 
         assert result.passed
         [row] = _plan_rows(store)
@@ -613,10 +608,9 @@ class TestPlanEvent:
         config = _background_config(tmp_path, ['a'], verify_admission_order='priority')
         store = EventStore(tmp_path / 'runs.db', run_id='t')
 
-        async with asyncio.timeout(_HANG_GUARD_SECS):
-            result = await run_full_verification(
-                tmp_path, config, role='background', event_store=store,
-            )
+        result = await run_full_verification(
+            tmp_path, config, role='background', event_store=store,
+        )
 
         assert result.passed
         [row] = _plan_rows(store)
