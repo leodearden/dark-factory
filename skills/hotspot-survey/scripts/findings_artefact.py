@@ -5,8 +5,10 @@ Implements docs/quality-findings-contract.md for this survey's artefacts; the
 survey-specific field mapping it enforces is references/report-format.md, whose
 `kind-tags` JSON block this script loads rather than restating. The shared
 implementation of the contract §2 finding key is shared/src/shared/finding_key.py;
-`key` is this skill's local copy, kept as skill-local tooling, and
-shared/tests/test_finding_key.py holds the two to one fixture.
+`key` is this skill's local copy, kept as skill-local tooling, and both are
+held to one committed fixture (shared/tests/finding_key_parity_fixture.json)
+by shared/tests/test_finding_key.py and
+tests/repo_guards/test_finding_key_cli_fixture.py.
 
     key     print the contract key for one area / anchor / primary tag
     check   assert a findings JSON (and optionally its md report) conforms;

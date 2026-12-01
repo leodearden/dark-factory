@@ -203,7 +203,7 @@ Not line coverage: whether the tests that matter would catch breakage. Over the 
 
 ## Step 8: Write the findings
 
-Every finding from Steps 0–7 goes into the report's one `findings` list with the schema in `references/run-record.md`; mint each key per contract §2 from the plain `area`, the normalised `anchor` and `tags[0]` with the one key implementation — `shared/src/shared/finding_key.py::finding_key`, or from a shell `python skills/hotspot-survey/scripts/findings_artefact.py key <area> <anchor> <primary_tag>` in a dark-factory checkout (both mint the same key; `shared/tests/test_finding_key.py` holds them to one fixture); never a hand-rolled hash. Set `verdict` from your own verification: `confirmed`, `weakened` (true but smaller than first claimed), `refuted` (kept with the refutation), `unverified` only when verification did not run, with the reason in `method.extra`. Fill `method.verification`.
+Every finding from Steps 0–7 goes into the report's one `findings` list with the schema in `references/run-record.md`; mint each key per contract §2 from the plain `area`, the normalised `anchor` and `tags[0]` with the one key implementation — `shared/src/shared/finding_key.py::finding_key`, or from a shell `python skills/hotspot-survey/scripts/findings_artefact.py key <area> <anchor> <primary_tag>` in a dark-factory checkout (both mint the same key; the parity fixture holds them to one answer); never a hand-rolled hash. Set `verdict` from your own verification: `confirmed`, `weakened` (true but smaller than first claimed), `refuted` (kept with the refutation), `unverified` only when verification did not run, with the reason in `method.extra`. Fill `method.verification`.
 
 Display:
 
