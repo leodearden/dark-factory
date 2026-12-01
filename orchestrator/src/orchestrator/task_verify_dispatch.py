@@ -36,6 +36,7 @@ from shared.git_async import run_git
 from shared.safe_io import atomic_write_text
 
 from orchestrator.config import VerifyTaskHostPolicy
+from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
 from orchestrator.task_verify_spec import (
     CollapsedOverride,
     build_task_verify_spec,
@@ -456,10 +457,12 @@ class _Left(enum.Enum):
 
 @dataclass(frozen=True)
 class _RemoteVerdict:
-    """The claiming attempt's verdict, with the policy read at its grant, which settles it."""
+    """The claiming attempt's verdict, with the policy read at its grant, which settles it,
+    and the host that returned it."""
 
     result: VerifyResult
     policy: TaskVerifyPolicy
+    host: str
 
 
 _AttemptOutcome = _RemoteVerdict | FallbackReason | Literal[_Left.LEFT]
@@ -531,7 +534,9 @@ class TaskVerifyDispatcher(DispatchRecords):
 
     Shared by every workflow of one orchestrator, so decisions are keyed by
     ``(task_id, attempt_id)`` and the policy is read on every call and at every
-    grant.  Each routed call leaves a dispatch sidecar beside its verify logs.
+    grant.  Each routed call leaves a dispatch sidecar beside its verify logs,
+    and each remote verdict is reported to *lane_alarm* (an unbound one when
+    none is given, which only counts).
     """
 
     def __init__(
@@ -543,6 +548,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         run_local: LocalVerifyPort = run_scoped_verification,
         verify_cache: CacheAccess | None = None,
         priority_wiring: AdmissionPriorityWiring | None = None,
+        lane_alarm: DegradedLaneAlarm | None = None,
     ) -> None:
         self._pool = pool
         self._git_ops = git_ops
@@ -550,6 +556,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         self._run_local = run_local
         self._verify_cache = verify_cache
         self._priority_wiring = priority_wiring
+        self._lane_alarm = lane_alarm if lane_alarm is not None else DegradedLaneAlarm()
         self._decisions: dict[tuple[str, int], DispatchDecision] = {}
         self._warned_overrides: set[CollapsedOverride] = set()
         self._remote_verdicts = 0
@@ -618,6 +625,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         if isinstance(outcome, _RemoteVerdict):
             draft.reason = 'remote'
             draft.remote_wait_secs = race.remote_wait_secs
+            await self._lane_alarm.observe(outcome.host, outcome.result)
             return await self._settle_remote(call, outcome.policy, outcome.result, draft)
         draft.reason = outcome
         return await call.run(self._run_local, admission_plan=race.plan)
@@ -695,7 +703,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             return 'not_eligible'
         outcome = await self._run_remote(call, scope, host, draft)
         if isinstance(outcome, VerifyResult):
-            return _RemoteVerdict(outcome, policy)
+            return _RemoteVerdict(outcome, policy, host)
         return outcome
 
     async def _settle_remote(
