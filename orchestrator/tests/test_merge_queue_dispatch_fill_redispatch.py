@@ -66,6 +66,7 @@ from _fill_drive_harness import (  # noqa: F401,E402
 from _merge_lane_fakes import FakeVerifier, VerifyScript, fails, hangs_until, passes
 from _merge_worker_drive import make_merge_request
 from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
+from _stacked_repo import rev_parse
 from test_merge_queue_concurrent_verify import (
     _inject_host_allocator,
     _make_branch_with_file,
@@ -1165,7 +1166,7 @@ class TestGateReverifyDoesNotParkTheLoop:
         async with _running_lane(git_ops, config, verifier=verifier, event_store=events) as lane:
             lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await _gate_head(lane, verifier)
-            first_rebased_sha = await _rev_parse(_latest_worktree(verifier, GATED_HEAD), 'HEAD')
+            first_rebased_sha = await rev_parse(verifier.worktree_of(GATED_HEAD), 'HEAD')
             await lane.enqueue(GATE_WAITER)
             await lane.settle(
                 lambda: _hosts_of(lane).get(lane.remote.name) == [GATE_WAITER],
@@ -1179,7 +1180,7 @@ class TestGateReverifyDoesNotParkTheLoop:
                 verifier.regate_entered.wait(),
                 label=f'{GATED_HEAD} gate re-verify after main moved again',
             )
-            rebased_sha = await _rev_parse(_latest_worktree(verifier, GATED_HEAD), 'HEAD')
+            rebased_sha = await rev_parse(verifier.worktree_of(GATED_HEAD), 'HEAD')
             await lane.settle(
                 lambda: lane.remote.run_merge_verify.await_count >= 2,
                 expected=f"{GATE_WAITER}'s next verify on the laptop",
@@ -1239,21 +1240,6 @@ async def _land_another_foreign_commit(repo: Path) -> None:
     (repo / 'foreign_again.txt').write_text('landed elsewhere again\n')
     await _git_until_it_takes(repo, 'add', 'foreign_again.txt')
     await _git_until_it_takes(repo, 'commit', '-m', 'Second foreign landing')
-
-
-def _latest_worktree(verifier: FakeVerifier, task_id: str) -> Path:
-    """The worktree *task_id*'s latest local verify was handed."""
-    return [call.worktree for call in verifier.verify_calls if call.task_id == task_id][-1]
-
-
-async def _rev_parse(cwd: Path, rev: str) -> str:
-    proc = await asyncio.create_subprocess_exec(
-        'git', 'rev-parse', rev, cwd=cwd,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-    )
-    stdout, _ = await proc.communicate()
-    assert proc.returncode == 0, f'git rev-parse {rev} exited {proc.returncode} in {cwd}'
-    return stdout.decode().strip()
 
 
 async def _git_rc(repo: Path, *args: str) -> int:
