@@ -54,8 +54,10 @@ async def mirror_plan_text_fp(stack: Stack, task_id: str, description: str) -> d
     )
 
 
-async def seed_planned(stack: Stack, description: str = ORIGINAL) -> str:
-    task_id = await stack.seed(description=description, details=DETAILS)
+async def seed_planned(
+    stack: Stack, description: str = ORIGINAL, *, title: str = 'Greet the caller',
+) -> str:
+    task_id = await stack.seed(title=title, description=description, details=DETAILS)
     mirrored = await mirror_plan_text_fp(stack, task_id, description)
     assert mirrored['updated'] is True, mirrored
     return task_id
@@ -169,7 +171,10 @@ async def test_row_14_the_advisory_path_reads_no_plan_file_and_spawns_no_git_und
 ) -> None:
     stack = await build_stack()
     descriptions = [f'{ORIGINAL} Variant {n}.' for n in range(LOAD)]
-    task_ids = [await seed_planned(stack, description) for description in descriptions]
+    task_ids = [
+        await seed_planned(stack, description, title=f'Greet caller {n}')
+        for n, description in enumerate(descriptions)
+    ]
     root = Path(stack.root)
     trap_dirs = [root / '.worktrees' / '.task-meta', root / '.task']
     plant_trap(root / '.task' / 'plan.json', task_text_fingerprint('the worktree plan', None))
@@ -178,7 +183,7 @@ async def test_row_14_the_advisory_path_reads_no_plan_file_and_spawns_no_git_und
             root / '.worktrees' / '.task-meta' / task_id / 'plan.json',
             task_text_fingerprint(f'the task-meta plan of {task_id}', None),
         )
-    warm_up = await seed_planned(stack, 'A warm-up task.')
+    warm_up = await seed_planned(stack, 'A warm-up task.', title='Warm up')
     await stack.call('update_task', id=warm_up, description='A warmed-up task.', agent_id=AGENT)
     tripwire = IoTripwire()
 
@@ -196,3 +201,24 @@ async def test_row_14_the_advisory_path_reads_no_plan_file_and_spawns_no_git_und
     assert tripwire.spawns() == []
     trap_reads = [touch for touch in tripwire.paths_touched() if is_trap_read(touch, trap_dirs)]
     assert trap_reads == []
+
+
+async def test_row_14_the_tripwire_sees_the_reads_and_spawns_it_guards_against(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trap = tmp_path / '.task' / 'plan.json'
+    plant_trap(trap, task_text_fingerprint('the worktree plan', None))
+    tripwire = IoTripwire()
+
+    with monkeypatch.context() as armed:
+        tripwire.arm(armed)
+        await asyncio.to_thread(trap.read_text)
+        git = await asyncio.create_subprocess_exec(
+            'git', '--version', stdout=asyncio.subprocess.DEVNULL,
+        )
+        await git.wait()
+
+    assert len(tripwire.spawns()) == 1
+    reads = [touch for touch in tripwire.paths_touched() if is_trap_read(touch, [trap.parent])]
+    assert {touch.call for touch in reads} >= {'open'}
+    assert {touch.thread for touch in reads} != {threading.get_ident()}
