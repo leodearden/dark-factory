@@ -17,19 +17,19 @@ reads as postconditions only.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, TypedDict
+from typing import Any, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _briefing_helpers import memory_transport
 from _git_fixtures import RepoSeed, seed_repo
 from _merged_in_branch import git
+from _raising_merge_queue import Enqueued, QueuedRequest, RaisingMergeQueue
 from _workflow_helpers import (
     FakeMcp,
     FakeMetadataBackend,
@@ -74,30 +74,6 @@ Action = Callable[['AmendmentScene'], object]
 class _TaskText(TypedDict):
     description: str
     details: str | None
-
-
-class _Request(Protocol):
-    task_id: str
-
-
-class Enqueued(Exception):
-    """Raised by :class:`RaisingMergeQueue` when a submission reaches the merge queue."""
-
-    def __init__(self, request: _Request) -> None:
-        super().__init__('the submission reached the merge queue')
-        self.request = request
-
-
-class RaisingMergeQueue(asyncio.Queue[_Request]):
-    """A merge queue that observes the first put by raising :class:`Enqueued` with the request."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.put_calls = 0
-
-    async def put(self, item: _Request) -> None:
-        self.put_calls += 1
-        raise Enqueued(item)
 
 
 def _ok(envelope: Mapping[str, Any]) -> None:
@@ -184,7 +160,7 @@ class Submission:
     """A merge submission: refused with a block, or observed reaching the queue."""
 
     outcome: WorkflowOutcome | None
-    enqueued: _Request | None
+    enqueued: QueuedRequest | None
     put_calls: int
     block_reason: str | None
     block_category: str | None

@@ -13,9 +13,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from _amendment_delivery_scene import Enqueued, RaisingMergeQueue
 from _git_fixtures import RepoSeed, seed_repo
 from _merged_in_branch import git
+from _raising_merge_queue import Enqueued, RaisingMergeQueue
 from _workflow_helpers import _make, _make_git_ops
 from escalation.categories import EscalationCategory
 from shared.task_metadata import RetryLedger
