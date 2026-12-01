@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from fused_memory.reconciliation.mem0_tombstone import (
     MEM0_TOMBSTONE_TTL_DAYS,
@@ -316,6 +317,7 @@ class TestReconPoolMapIsImportFreeLeaf:
             capture_output=True,
             text=True,
             timeout=60,
+            env=workspace_child_env(),
         )
 
         # (a) A probe that died on import must fail LOUDLY. Checking this

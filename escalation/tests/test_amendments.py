@@ -18,10 +18,10 @@ import json
 import logging
 import subprocess
 import sys
-from pathlib import Path
 from typing import Any
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from escalation.amendments import (
     MAX_AMENDMENT_DETAIL_CHARS,
@@ -66,11 +66,9 @@ class TestAmendmentsModuleIsALeaf:
         and falsely tripped by prose.  ``escalation.models`` is stdlib-only, so
         it is the one intra-package import this module may carry.
         """
-        src_dir = Path(__file__).resolve().parent.parent / 'src'
         probe = (
             'import json\n'
             'import sys\n'
-            f'sys.path.insert(0, {str(src_dir)!r})\n'
             'import escalation\n'
             "before = {m for m in sys.modules if m.startswith('escalation')}\n"
             'import escalation.amendments\n'
@@ -82,6 +80,7 @@ class TestAmendmentsModuleIsALeaf:
             capture_output=True,
             text=True,
             timeout=60,
+            env=workspace_child_env(),
         )
         # A probe that dies during import reports nothing and would otherwise
         # pass vacuously, so survival is asserted first.

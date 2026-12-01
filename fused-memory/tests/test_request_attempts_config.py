@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 
 from fused_memory.config.request_attempts import (
@@ -137,6 +138,8 @@ def test_loading_the_config_schema_imports_neither_openai_nor_httpx():
         "assert 'httpx' not in sys.modules, sorted(k for k in sys.modules if 'httpx' in k)"
     )
 
-    result = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True)
+    result = subprocess.run(
+        [sys.executable, '-c', probe], capture_output=True, text=True, env=workspace_child_env(),
+    )
 
     assert result.returncode == 0, result.stderr

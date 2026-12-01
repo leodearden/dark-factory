@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 FORBIDDEN_ROOTS = frozenset({'orchestrator', 'fused_memory', 'dashboard', 'escalation'})
 ALLOWED_SHARED_MODULES = ('shared.defects', 'shared.project_layout', 'shared.task_metadata')
@@ -143,7 +144,8 @@ print('\\n'.join(loaded), end='')
 
 def test_the_vendorable_contract_loads_no_shared_module() -> None:
     probe = subprocess.run(
-        [sys.executable, '-c', _CONTRACT_LOAD_PROBE], check=False, capture_output=True, text=True
+        [sys.executable, '-c', _CONTRACT_LOAD_PROBE],
+        check=False, capture_output=True, text=True, env=workspace_child_env(),
     )
 
     assert probe.returncode == 0, probe.stderr

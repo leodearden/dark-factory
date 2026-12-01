@@ -37,6 +37,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import make_placeholder_future, wait_responsive
 from _verify_cache_fixtures import TEST_CODE
+from df_pytest_child_env import workspace_child_env
 
 import orchestrator.merge_lane as merge_lane
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -156,7 +157,7 @@ def test_no_submodule_but_the_worker_loads_the_worker() -> None:
     """Why the façade resolves lazily; a fresh interpreter, since this suite loads the worker."""
     completed = subprocess.run(
         [sys.executable, '-c', _FIRST_SUBMODULE_TO_LOAD_THE_WORKER],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True, text=True, timeout=120, env=workspace_child_env(),
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == '', f'importing {completed.stdout.strip()} loaded the worker'
