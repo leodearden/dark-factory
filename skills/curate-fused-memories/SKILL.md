@@ -72,7 +72,7 @@ they are short and they are the law:
   6181 and 6431). `config.yaml`'s `mem0_update:` block is fully commented
   out, so both lists are the schema default (an active override of the
   content-amend list trips a deliberate tripwire test).
-  The field descriptions record Leo's ruling (b) on esc-3524-1 and why **both**
+  The field descriptions record Leo's 2026-08-11 ruling (b) and its escalation, and why **both**
   arms must carry `curator-`: retain-and-tag needs the preserving half, not
   just the destructive half.
 - `fused-memory/src/fused_memory/server/mem0_update_authz.py` — the resolver.
@@ -91,13 +91,13 @@ role**, not a password. That cuts both ways, and both directions are binding:
 
 - **It is legitimate** to adopt `curator-` while actually executing this skill
   as a sanctioned sitting — that is precisely what the prefix was minted for
-  (esc-3524-1 triage addendum, 2026-08-11).
+  (the 2026-08-11 ruling the field descriptions cite).
 - **It is NOT legitimate** to adopt it because you hit `Mem0UpdateNotAuthorized`
   in the middle of unrelated work and want past it. Renaming yourself to clear
   the gate is self-authorization for a silent-rewrite primitive. Stop, leave the
   record alone, and escalate to an operator. (The precedent to imitate: the
   2026-08-03 session that was refused as `claude-interactive` and correctly fell
-  back rather than spoofing a prefix — recorded in esc-3524-1's triage note.)
+  back rather than spoofing a prefix — recorded in that ruling's triage note.)
 
 Also for orientation: `recon-stage-` holds the same grant by a completely
 different route (reconciliation Stage 1/2 runs automatically under it). It has
@@ -312,21 +312,14 @@ Read the result by `error_type`:
 
 ### Phase 1 — Derive the scope (read the field, never a number in prose)
 
-- **DF scope count**: task **3524's `metadata.gate_task_count`** is the SINGLE
-  SOURCE OF TRUTH (30 as of 2026-08-10 — snapshot). Task 3625's description
-  carries a long history of superseded counts (14, 18, 22, 23, 25, 29, 30) and
-  its own final addendum says they are historical snapshots that must NOT be
-  treated as current. Never copy a count out of prose — including this skill's.
-- **DF membership**: the gate tasks are wired `depends_on=3524`. Enumerate them
-  by reading the dependency graph (e.g. `get_tasks` and filter for tasks whose
-  `dependencies` include 3524), and cross-check the member count against
-  `gate_task_count`. A mismatch means the scope drifted — reconcile (re-read
-  3524/3625's latest addenda) before ruling on anything.
-- **Reify side**: ~7 curator gates (5773, 5821, 5824, 5901, 5914, 5943, 5965 —
-  2026-08-05 snapshot, explicitly pending re-verification). Re-enumerate against
-  the reify checkout's own `project_root`. Note 3625's warning: these are mostly
-  **stale-claim corrections, not dedups** — 5773's own text is itself stale (it
-  predates the `update_memory` tool). Re-read each before ruling.
+- **The scope is exactly the gates Phase 0a found**, plus any curator-gated task
+  the user named for this sitting. Never copy a count out of prose — including
+  this skill's.
+- **Re-read each gate before ruling.** Clusters drift, and many reify gates are
+  **stale-claim corrections, not dedups** — a gate's own text can itself be
+  stale.
+- **Re-enumerate reify, and any other project, against its own
+  `project_root`** — never against dark-factory's.
 
 ### Phase 2 — Adjudicate each gate
 
@@ -453,20 +446,21 @@ For each gate with real work, in this order:
 
 - **Per-gate ledger**: gate id → disposition, canonical id, retained-peer count,
   deleted count, any `CitationRepointRequired` hits and how each was repointed.
-  This ledger lives durably in the gate tasks (Phase 3 step 2) and in task
-  3524's details — the escalation records below summarize it, they are not its
-  only home.
-- **Resolve 3625's born-at-L2 escalation** recording the per-gate dispositions
-  (its RESOLUTION clause asks for exactly this; `action='resume'` flips the
-  deterministic gate).
-- **Resolve esc-3524-1 LAST, and only if the sitting is genuinely done.** It is
-  pending BY DESIGN and holds 3524 at `blocked`; a partial sitting leaves it
+  This ledger lives durably in the gate tasks (Phase 3 step 2), and in the
+  sitting's tracking task if it has one — an escalation record summarizes it,
+  it is not its only home.
+- **Each gate closes through its own born-at-L2 escalation**, resolved as
+  Phase 3 step 3 describes and as the gate's own closure paragraph asks.
+- **A task whose `set_task_status(done)` refuses with
+  `done_provenance_required`** is closed by resolving its escalation and letting
+  DeterministicRunner stamp the provenance. Never invent a provenance kind.
+- **A tracking task or escalation, if the sitting has one, is resolved LAST**,
+  and only when the sitting is genuinely done; a partial sitting leaves it
   pending with a triage-note addendum instead. When you do close it: draft the
   resolution prose first, then resolve in the very next call — the post-`done`
   revalidation sweep can overwrite a slowly-written resolution (~1 minute race).
-- Flip **3524** to `done`. Same correction as the gates: if `set_task_status`
-  refuses with `done_provenance_required`, do NOT invent a provenance kind —
-  resolve its escalation and let DeterministicRunner stamp it. Then `/reflect`.
+
+Then `/reflect`.
 
 ---
 
