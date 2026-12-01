@@ -333,9 +333,7 @@ class InflightVerifyRun:
         except Exception as exc:
             return await self._on_verify_error(exc)
         finally:
-            await self._reap_orphaned_verify()
-            await self._release_chain_resources()
-            await self._release_unless_handed_on()
+            await complete_despite_cancellation(self._release_on_exit())
         self._close_per_task_streaks()
         if self._chain is not None:
             return await self._settle_chain(verdict.out)
@@ -839,13 +837,16 @@ class InflightVerifyRun:
         self._chain_item_wt_dropped = True
         await self._lane.worktrees.cleanup_owned(self._item.merge_wt)
 
-    async def _release_unless_handed_on(self) -> None:
-        """Give back the worktree this run still holds, on every exit that
-        did not hand it on, so a verify cancelled from outside returns its lane
-        too (task 11485). Runs after the orphan reap, so the inner verify is no
-        longer using it; a second cancel cannot strand the release."""
+    async def _release_on_exit(self) -> None:
+        """Every exit's clean-up, run as one unit so a second cancel landing
+        anywhere in it is deferred rather than skipping the rest (task 11485):
+        reap the inner verify, return the chain's resources, then give back
+        the worktree this run still holds unless the exit handed it on. The
+        release follows the reap, so the inner verify is no longer using it."""
+        await self._reap_orphaned_verify()
+        await self._release_chain_resources()
         if not self._verify_wt_handed_on:
-            await complete_despite_cancellation(self._dispose_verify_worktree())
+            await self._dispose_verify_worktree()
 
     async def _dispose_verify_worktree(self) -> None:
         """Give back the worktree this verify ran in: a chain's pooled lane goes
