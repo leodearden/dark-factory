@@ -15,7 +15,6 @@ interpolation, rounded up to the whole hour. The runs.db is opened read-only.
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import sqlite3
 import statistics
@@ -26,9 +25,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-# Copied from orchestrator/src/orchestrator/event_store.py::EventType.verify_admission_plan, not
-# imported: scripts/tests run under `uv run --project shared`, which installs no orchestrator.
-PLAN_EVENT_TYPE = 'verify_admission_plan'
+from _admission_plan_rows import plan_rows
+
 TASK_ROLE = 'task'
 BACKGROUND_ROLE = 'background'
 SECS_PER_HOUR = 3600
@@ -63,16 +61,9 @@ def _at(iso: str) -> datetime:
 
 
 def _plan_payloads(db_path: Path, window: Window) -> Iterator[dict[str, Any]]:
-    conn = sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True)
-    try:
-        rows = conn.execute(
-            'SELECT timestamp, data FROM events WHERE event_type = ? ORDER BY id', (PLAN_EVENT_TYPE,),
-        ).fetchall()
-    finally:
-        conn.close()
-    for timestamp, data in rows:
+    for timestamp, payload in plan_rows(db_path):
         if window.holds(_at(timestamp), grace=ROW_GRACE):
-            yield json.loads(data)
+            yield payload
 
 
 def load_task_waits(db_path: Path, window: Window) -> Sample:
