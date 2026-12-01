@@ -1714,6 +1714,114 @@ class TestParity:
 
 
 # ---------------------------------------------------------------------------
+# Lane facts on the dispatch record (PRD plans/task-verify-lanes-prd.md C8)
+# ---------------------------------------------------------------------------
+
+
+def _with_lane(
+    result: VerifyResult, *, lane: str = '', kept: bool = False, note: str = '',
+) -> VerifyResult:
+    return dataclasses.replace(result, host_lane=lane, host_lane_kept=kept, host_lane_note=note)
+
+
+def _lane_facts(sidecar: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        sidecar['remote_runner'], sidecar['host_lane'], sidecar['host_lane_kept'],
+        sidecar['host_lane_note'],
+    )
+
+
+def _sidecar_path(h: _Harness, attempt_id: int = 1) -> Path:
+    [path] = (h.archive_root / '7').glob(f'attempt-{attempt_id}.dispatch-*.json')
+    return path
+
+
+def _recorded_at(sidecar: dict[str, Any]) -> datetime:
+    recorded_at = datetime.fromisoformat(sidecar['recorded_at'])
+    assert recorded_at.tzinfo is not None
+    return recorded_at
+
+
+@pytest.mark.asyncio
+class TestLaneFactsOnTheRecord:
+    async def test_row18_a_remote_verdict_records_its_lane_facts_and_time(
+        self, tmp_path: Path,
+    ) -> None:
+        remote = _with_lane(_result(True), lane='_task-verify-0', note='lane_recreated')
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(remote)))
+
+        before = datetime.now(UTC)
+        await h.call()
+        after = datetime.now(UTC)
+
+        sidecar = h.only_sidecar()
+        assert (sidecar['decision'], sidecar['runner']) == ('remote', 'laptop')
+        assert _lane_facts(sidecar) == ('laptop', '_task-verify-0', False, 'lane_recreated')
+        recorded_at = _recorded_at(sidecar)
+        assert before <= recorded_at <= after
+        assert _sidecar_path(h).name == (
+            f"attempt-1.dispatch-{recorded_at.strftime('%Y%m%dT%H%M%S_%fZ')}.json"
+        )
+
+    @pytest.mark.parametrize(('knobs', 'remote', 'reason'), [
+        pytest.param(
+            {'cross_check_every_n': 1},
+            _with_lane(_result(True), lane='_task-verify-0', kept=True),
+            'cross_check', id='cross_check',
+        ),
+        pytest.param(
+            {'red_confirms_locally': True},
+            _with_lane(_result(False, category='test_failure'), note='no_free_lane'),
+            'red_confirm', id='red_confirm',
+        ),
+    ])
+    async def test_row19_a_local_rerun_keeps_the_remote_results_lane_facts(
+        self, tmp_path: Path, knobs: dict[str, Any], remote: VerifyResult, reason: str,
+    ) -> None:
+        policy = dataclasses.replace(_ORCH_ONLY, **knobs)
+        h = _harness(tmp_path, policy, transport=_Transport(verify=_answers(remote)))
+
+        result = await h.call()
+
+        assert result is h.local.result
+        sidecar = h.only_sidecar()
+        assert (sidecar['runner'], sidecar['reason']) == ('local', reason)
+        assert _lane_facts(sidecar) == (
+            'laptop', remote.host_lane, remote.host_lane_kept, remote.host_lane_note,
+        )
+        _recorded_at(sidecar)
+
+    @pytest.mark.parametrize(('policy', 'touch', 'verify', 'reason'), [
+        pytest.param(
+            TaskVerifyPolicy(host_policy='remote_modules', remote_modules=('fused_memory',)),
+            _A_PY, _never_called, 'not_eligible', id='not-eligible',
+        ),
+        pytest.param(_ORCH_ONLY, _A_PY, _exits(255), 'runner_unavailable', id='unavailable'),
+        pytest.param(
+            _ORCH_ONLY, _A_PY,
+            _answers(_with_lane(
+                _result(False, category=sorted(INFRA_TRANSIENT_CATEGORIES)[0]),
+                lane='_task-verify-0',
+            )),
+            'infra_transient', id='infra-transient',
+        ),
+    ])
+    async def test_a_dispatch_with_no_remote_result_records_the_lane_defaults(
+        self, tmp_path: Path, policy: TaskVerifyPolicy, touch: str, verify: VerifyAnswer,
+        reason: str,
+    ) -> None:
+        h = _harness(tmp_path, policy, touch=touch, transport=_Transport(verify=verify))
+
+        result = await h.call()
+
+        assert result is h.local.result
+        sidecar = h.only_sidecar()
+        assert sidecar['reason'] == reason
+        assert _lane_facts(sidecar) == (None, '', False, '')
+        _recorded_at(sidecar)
+
+
+# ---------------------------------------------------------------------------
 # The harness's seams: the policy read from config, and the green's runner
 # ---------------------------------------------------------------------------
 
