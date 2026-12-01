@@ -35,6 +35,7 @@ from _amendment_delivery_scene import (
 from escalation.categories import EscalationCategory
 from shared.task_text_fingerprint import task_text_fingerprint
 
+from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY
 from orchestrator.event_store import EventType
 from orchestrator.plan_descope import (
     DESCOPED_STEPS_KEY,
@@ -73,9 +74,9 @@ async def test_the_authoring_dispatch_mirrors_the_fingerprint_it_stamped(tmp_pat
     await scene.dispatch(_ORIGINAL, architect=_AUTHORING)
 
     plan = scene.plan()
-    assert plan['_task_text_fp'] == task_text_fingerprint(_ORIGINAL, None)
+    assert plan[PLAN_TASK_TEXT_FP_KEY] == task_text_fingerprint(_ORIGINAL, None)
     assert plan['_base_commit'] == scene.main_sha()
-    mirror = {'plan_text_fp': plan['_task_text_fp'], 'plan_authored_at': plan['_created_at']}
+    mirror = {'plan_text_fp': plan[PLAN_TASK_TEXT_FP_KEY], 'plan_authored_at': plan['_created_at']}
     assert mirror in scene.metadata_writes()
     assert {key: scene.metadata()[key] for key in mirror} == mirror
 
@@ -144,7 +145,7 @@ async def test_row_3_a_mid_execute_amendment_does_not_self_clear(tmp_path: Path)
     restamped = scene.plan()
     assert restamped['_session_id'] == execution.session_id != authored['_session_id']
     assert restamped['_created_at'] != authored['_created_at']
-    assert restamped['_task_text_fp'] == _FP_ORIGINAL
+    assert restamped[PLAN_TASK_TEXT_FP_KEY] == _FP_ORIGINAL
     assert scene.metadata()['plan_text_fp'] == _FP_ORIGINAL
 
     replan = await scene.dispatch(_AMENDED, architect=[confirm()])
@@ -159,7 +160,7 @@ async def test_row_4_a_missing_fingerprint_is_a_fault_counted_per_dispatch(tmp_p
     scene = await _authored(tmp_path)
     scene.strip_fingerprint()
     unstamped = scene.plan()
-    assert '_task_text_fp' not in unstamped
+    assert PLAN_TASK_TEXT_FP_KEY not in unstamped
     assert all(key in unstamped for key in _PROVENANCE_KEYS)
 
     for dispatches in (1, 2):
@@ -201,7 +202,7 @@ async def test_row_7_a_silent_done_step_wipe_is_refused_naming_the_drop(tmp_path
 
 async def test_row_8_the_2971_recorded_descope_is_accepted(tmp_path: Path) -> None:
     incident = replay('2971')
-    dropped, _pending = incident['before_plan']['steps']
+    dropped, pending = incident['before_plan']['steps']
     [kept] = incident['after_plan']['steps']
     after_files = incident['after_plan']['files']
     record = incident['descope']
@@ -211,7 +212,7 @@ async def test_row_8_the_2971_recorded_descope_is_accepted(tmp_path: Path) -> No
         dropped['commit_subject'],
     )
     await scene.seed_plan(
-        _ORIGINAL, [Step('step-1', dropped['type'], x), Step('step-2', _pending['type'])],
+        _ORIGINAL, [Step('step-1', dropped['type'], x), Step('step-2', pending['type'])],
     )
     keeper = scene.commit({path: 'NARROWED = True\n' for path in after_files}, 'the re-applied keeper')
 
