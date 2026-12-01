@@ -391,8 +391,11 @@ announced when that table is created count as pins that lapsed then. A re-pin fi
 per-task escalation and never joins the cap cohort, because its per-task escalation already
 speaks for it. A lapsed task with any override row standing is not pinned again until the row
 goes. A watchdog row an operator has unpinned is no longer a pin, so its TTL expiry is not a
-lapse and the watchdog does not pin that task again. The cap, TTL, thresholds, tail position and reservations are unchanged (Leo, 2026-11-13
-and 2026-12-01).
+lapse and the watchdog does not pin that task again. That rule does not cover a task announced
+before `watchdog_pins` existed: the earlier store kept no record of which announced tasks were
+pinned or which pins an operator removed, so every such task counts as a lapsed pin, and the
+watchdog may pin it again once no override row stands. The cap, TTL, thresholds, tail position
+and reservations are unchanged (Leo, 2026-11-13 and 2026-12-01).
 
 **Cap L1 (AMENDED 2026-11-13, task 9636; D9).** One level-1 escalation under the sentinel
 `__starvation_auto_pin_cap__` reports a CHANGE in the waiting cohort, and only when the watchdog
