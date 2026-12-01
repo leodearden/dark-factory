@@ -41,7 +41,6 @@ from orchestrator.verify import VerifyResult
 from orchestrator.warm_lane_pool import WarmLanePool
 
 _HEAD_HOST = 'head-host'
-_POLL_SECS = 0.005
 _GREEN = passes().result
 _RED = fails(category='test_failure', summary='H is red').result
 
@@ -142,7 +141,7 @@ async def _until(
 ) -> None:
     async def _poll() -> None:
         while not predicate():
-            await asyncio.sleep(_POLL_SECS)
+            await asyncio.sleep(0)
     await wait_responsive(_poll(), timeout=timeout, label=label)
 
 
@@ -261,7 +260,7 @@ async def _land_foreign_commit(repo: Path) -> None:
             if rc == 0:
                 break
             assert 'index.lock' in err, err
-            await asyncio.sleep(_POLL_SECS)
+            await asyncio.sleep(0)
 
 
 async def _assert_the_lane_comes_back(scene: _Scene, caplog: pytest.LogCaptureFixture) -> None:
