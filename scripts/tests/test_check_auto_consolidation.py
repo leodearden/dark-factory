@@ -19,7 +19,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,15 +27,27 @@ import check_auto_consolidation as mod
 import pytest
 import pytest_asyncio
 from escalation.queue import EscalationQueue
-from fused_memory.config.schema import ConsolidationAutoConfig
+from fused_memory.config.schema import ConsolidationAutoConfig, ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, StageReport
-from fused_memory.reconciliation.consolidation_adjudicator_calibration import EVAL_SET_PATH
-from fused_memory.reconciliation.consolidation_auto_executor import run_auto_consolidation
+from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
+    EVAL_SET_PATH,
+    MAX_UNANSWERED,
+    STALL_BACKOFF,
+    TRANSPORT_ATTEMPTS,
+    CalibrationRecord,
+    case_exclusion,
+    load_eval_set,
+    mark_stale_if_drifted,
+)
+from fused_memory.reconciliation.consolidation_auto_executor import (
+    REFUSED_CATEGORY,
+    run_auto_consolidation,
+)
 from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.stages.memory_consolidator import write_stage1_cycle_summary
 from fused_memory.reconciliation.stages.task_knowledge_sync import write_stage2_cycle_summary
 from fused_memory_test_helpers import load_fused_memory_test_helper
-from shared.project_layout import reconciliation_ledger_db
+from shared.project_layout import reconciliation_escalation_queue_dir, reconciliation_ledger_db
 
 fakes = load_fused_memory_test_helper('_auto_consolidation_fakes')
 doubles = load_fused_memory_test_helper('_adjudicator_doubles')
@@ -57,6 +69,11 @@ def identity_of(config: ConsolidationAutoConfig) -> str:
     return wiring.scripted_wiring(config=config).identity
 
 
+def calibrating_answer() -> Any:
+    """Calibration requests answered as the eval set expects; any other request kept whole."""
+    return wiring.answer_eval_cases(doubles.EvalAnswerKey(load_eval_set()))
+
+
 # --------------------------------------------------------------------------- #
 # The world: a fake main checkout holding the live stores
 # --------------------------------------------------------------------------- #
@@ -74,10 +91,6 @@ class World:
         return reconciliation_ledger_db(self.root)
 
 
-def queue_dir(root: Path) -> Path:
-    return root / 'data' / 'reconciliation' / 'escalations'
-
-
 async def open_world(root: Path) -> World:
     """The recon ledger and queue of the main checkout *root*, created empty."""
     db = reconciliation_ledger_db(root)
@@ -88,7 +101,7 @@ async def open_world(root: Path) -> World:
         root=root,
         ledger=ledger,
         svc=fakes.FakeMemoryService(ledger),
-        queue=EscalationQueue(queue_dir(root)),
+        queue=EscalationQueue(reconciliation_escalation_queue_dir(root)),
     )
 
 
@@ -336,3 +349,244 @@ class TestLedgerResolution:
         assert code == 0
         assert result['read']['ledger'] == str(reconciliation_ledger_db(main))
         assert not (worktree / 'data').exists()
+
+
+# --------------------------------------------------------------------------- #
+# live-clean
+# --------------------------------------------------------------------------- #
+
+TOPIC = 'retry-budget-rule'
+#: More eval cases than MAX_UNANSWERED time out on every transport attempt of three runs.
+UNANSWERED_CASES = MAX_UNANSWERED + 1
+TIMED_OUT_RUNS = 3
+MEMBER_GONE = {'error': 'gone', 'error_type': 'MemoryNotFound'}
+
+
+def test_the_recon_queue_lives_where_the_server_puts_it_by_default(tmp_path):
+    queue = reconciliation_escalation_queue_dir(tmp_path)
+
+    assert queue == tmp_path / Path(ReconciliationConfig().escalation_queue_dir)
+    assert queue.parent == reconciliation_ledger_db(tmp_path).parent
+
+
+async def seed_pass(world: World, config: ConsolidationAutoConfig) -> CalibrationRecord:
+    """The ``pass`` calibration row of *config*'s identity, as the calibration writes it."""
+    return await wiring.seed_passed_calibration(
+        world.ledger, wiring.settings_for(config), now=NOW - timedelta(hours=2),
+    )
+
+
+def pending_findings(world: World, finding: str) -> list[Any]:
+    """The pending executor records naming *finding* (test-side, as the e2e suite reads them)."""
+    return [esc for esc in world.queue.get_pending() if esc.category == REFUSED_CATEGORY and finding in esc.summary]
+
+
+def open_record_findings(result: dict[str, Any]) -> list[str]:
+    return [record['finding'] for record in result['read']['open_records']]
+
+
+class TestLiveClean:
+    async def test_a_calibrated_live_project_is_clean(self, world, capsys):
+        config = fakes.enabled_config()
+        answer = calibrating_answer()
+        first = await stage1_cycle(world, 'cycle-01', config=config, answer=answer)
+        assert first.stats['auto_consolidation_calibration'] == 'pass'
+        second = await stage1_cycle(world, 'cycle-02', config=config, answer=answer)
+        assert second.stats['auto_consolidation_mode'] == 'live'
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 0
+        assert result['check'] == 'live-clean'
+        assert result['verdict'] == 'pass'
+        assert result['reasons'] == ['live_and_clean']
+        assert result['read']['mode'] == 'live'
+        assert result['read']['calibration_state'] == 'pass'
+        assert result['read']['open_records'] == []
+        assert result['read']['executor_summary'] == 'cycle-02'
+        assert result['producers']['calibrations'] == 'written'
+
+    async def test_an_unstaged_project_is_not_live(self, world, capsys):
+        await stage1_cycle(world, 'cycle-01', config=unstaged_config())
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert 'not_live' in result['reasons']
+        assert result['read']['mode'] == 'unstaged'
+
+    async def test_a_dry_run_is_not_live(self, world, capsys):
+        config = fakes.enabled_config(enabled=False)
+        await seed_pass(world, config)
+        await stage1_cycle(world, 'cycle-01', config=config)
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert result['reasons'] == ['not_live']
+        assert result['read']['mode'] == 'dry_run'
+        assert result['read']['calibration_state'] == 'pass'
+
+    async def test_backstop_summaries_alone_carry_no_executor_stats(self, world, capsys):
+        await backstop_summary(world, 'cycle-01')
+        await backstop_summary(world, 'cycle-02')
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert result['reasons'] == ['no_executor_stats']
+        assert result['producers']['stage1_summaries'] == 'written'
+
+    async def test_a_newer_backstop_does_not_hide_the_live_summary(self, world, capsys):
+        config = fakes.enabled_config()
+        await seed_pass(world, config)
+        await stage1_cycle(world, 'cycle-01', config=config)
+        await backstop_summary(world, 'cycle-02')
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 0
+        assert result['read']['executor_summary'] == 'cycle-01'
+
+    async def test_an_empty_ledger_has_no_producer(self, world, capsys):
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert result['reasons'] == ['no_producer']
+
+    async def test_a_stale_calibration_is_not_a_pass(self, world, capsys):
+        config = fakes.enabled_config()
+        record = await seed_pass(world, config)
+        await stage1_cycle(world, 'cycle-01', config=config)
+        assert await mark_stale_if_drifted(world.ledger, record, 'gpt-drifted-model', now=NOW)
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert result['reasons'] == ['no_pass_calibration']
+        assert result['read']['calibration_state'] == 'stale'
+
+    async def test_no_calibration_row_at_all(self, world, capsys):
+        await stage1_cycle(world, 'cycle-01', config=unstaged_config())
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert 'no_pass_calibration' in result['reasons']
+        assert result['read']['calibration_state'] is None
+        assert result['producers']['calibrations'] == 'no_producer'
+
+    async def test_another_identitys_calibration_is_not_the_running_ones(self, world, capsys):
+        await seed_pass(world, fakes.enabled_config(adjudicator_reasoning_effort='high'))
+        await stage1_cycle(world, 'cycle-01', config=unstaged_config())
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert 'no_pass_calibration' in result['reasons']
+        assert result['read']['calibration_state'] is None
+        assert result['producers']['calibrations'] == 'written'
+
+    async def test_an_open_stall_record_fails_until_resolved(self, world, capsys):
+        config = fakes.enabled_config()
+        cases = load_eval_set()
+        settings = wiring.settings_for(config)
+        adjudicated = [case.case_id for case in cases if case_exclusion(case, settings) is None]
+        assert len(adjudicated) >= UNANSWERED_CASES
+        timeouts = [doubles.sdk_timeout()] * (TRANSPORT_ATTEMPTS * TIMED_OUT_RUNS)
+        key = doubles.EvalAnswerKey(cases, deviations={cid: timeouts for cid in adjudicated[:UNANSWERED_CASES]})
+        answer = wiring.answer_eval_cases(key)
+        for n in (1, 2, 3):
+            await stage1_cycle(world, f'cycle-0{n}', config=config, answer=answer)
+        (stalled,) = pending_findings(world, 'adjudicator_calibration_stalled')
+        restart = NOW + STALL_BACKOFF
+        await stage1_cycle(world, 'cycle-04', config=config, answer=answer, now=restart)
+        live = await stage1_cycle(world, 'cycle-05', config=config, answer=answer, now=restart + timedelta(minutes=5))
+        assert live.stats['auto_consolidation_mode'] == 'live'
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert result['reasons'] == ['open_record']
+        assert result['read']['open_records'] == [
+            {'id': stalled.id, 'finding': 'adjudicator_calibration_stalled', 'subject': identity_of(config)},
+        ]
+
+        world.queue.resolve(stalled.id, 'calibration restarted and passed')
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 0
+        assert result['reasons'] == ['live_and_clean']
+
+    async def test_an_open_eval_set_record_fails(self, world, capsys, tmp_path):
+        config = fakes.enabled_config()
+        tampered = tmp_path / 'eval.jsonl'
+        tampered.write_bytes(EVAL_SET_PATH.read_bytes() + b'\n')
+        answer = calibrating_answer()
+        await stage1_cycle(world, 'cycle-01', config=config, answer=answer, eval_set_path=tampered)
+        (invalid,) = pending_findings(world, 'adjudicator_eval_set_invalid')
+        await stage1_cycle(world, 'cycle-02', config=config, answer=answer)
+        live = await stage1_cycle(world, 'cycle-03', config=config, answer=answer)
+        assert live.stats['auto_consolidation_mode'] == 'live'
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert result['reasons'] == ['open_record']
+        assert open_record_findings(result) == ['adjudicator_eval_set_invalid']
+        assert result['read']['open_records'][0]['id'] == invalid.id
+
+    async def test_an_open_revert_failure_fails(self, world, capsys):
+        config = fakes.enabled_config()
+        await seed_pass(world, config)
+        await revert_failure(world, config)
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 1
+        assert result['reasons'] == ['open_record']
+        assert result['read']['open_records'] == [{
+            'id': pending_findings(world, 'closure_failed_revert_failed')[0].id,
+            'finding': 'closure_failed_revert_failed',
+            'subject': f'{PROJECT_ID}:{TOPIC}',
+        }]
+
+    async def test_an_info_record_of_another_finding_does_not_fail(self, world, capsys):
+        config = fakes.enabled_config()
+        await seed_pass(world, config)
+        members = world.svc.seed_many(4)
+        world.svc.update_returns[members[1]] = MEMBER_GONE
+        await fakes.propose(world.ledger, topic=TOPIC, member_ids=members)
+        await stage1_cycle(world, 'cycle-01', config=config)
+        (reverted,) = pending_findings(world, 'closure_failed_reverted')
+        assert reverted.severity == 'info'
+
+        code, result = check(capsys, args('live-clean', world.root))
+
+        assert code == 0
+        assert result['reasons'] == ['live_and_clean']
+
+
+async def revert_failure(world: World, config: ConsolidationAutoConfig, *, run_id: str = 'cycle-01') -> StageReport:
+    """A live cycle whose execution leaves the topic unclosed and whose revert cannot delete the canonical.
+
+    The second member cannot be tagged, so closure fails; every canonical the
+    cycle mints refuses its delete, so the revert fails and the executor files
+    ``closure_failed_revert_failed``.
+    """
+    members = world.svc.seed_many(4)
+    world.svc.update_returns[members[1]] = MEMBER_GONE
+    add = world.svc.add_memory.side_effect
+
+    async def add_undeletable(*a: Any, **kw: Any) -> Any:
+        added = await add(*a, **kw)
+        for memory_id in added.memory_ids:
+            world.svc.delete_errors[memory_id] = RuntimeError('delete refused')
+        return added
+
+    world.svc.add_memory.side_effect = add_undeletable
+    await fakes.propose(world.ledger, topic=TOPIC, member_ids=members)
+    report = await stage1_cycle(world, run_id, config=config)
+    assert pending_findings(world, 'closure_failed_revert_failed'), 'no revert failure was filed'
+    return report
