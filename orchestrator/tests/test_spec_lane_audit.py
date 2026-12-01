@@ -20,6 +20,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.spec_lane_audit import spec_lane_leak_violations
 from orchestrator.merge_lane.types import (
+    ChainPlan,
     ChainResult,
     InflightEntry,
     LandingCandidate,
@@ -114,6 +115,30 @@ def _acquiring_entry(
     entry.verify_task = verify_task
     entry.lease = lease
     return entry
+
+
+def _published_to(path: Path) -> Callable[[InflightEntry], None]:
+    """The swap published *path*: a cold fallback, the serial lane, or the item's own (safety valve)."""
+    def _publish(entry: InflightEntry) -> None:
+        assert entry.verify_wt is not None
+        entry.verify_wt.merge_wt = path
+        entry.verify_wt.swapped = True
+    return _publish
+
+
+def _not_speculative(entry: InflightEntry) -> None:
+    assert isinstance(entry.item, RealMergeItem)
+    entry.item.speculative = False
+
+
+def _chain_planned(entry: InflightEntry) -> None:
+    entry.chain_plan = ChainPlan(links=(entry.item.request,), base='sha-tip', verify_is_local=True)
+
+
+def _chain_published(entry: InflightEntry) -> None:
+    _chain_planned(entry)
+    _published_to(_OWN_MERGE_WT)(entry)
+    entry.chain = ChainResult(links=[], tip='sha-s')
 
 
 async def _acquire(pool: WarmLanePool) -> Path:
@@ -225,6 +250,39 @@ class TestSpecLaneLeakViolations:
         await _acquire(pool)
 
         entry = _acquiring_entry(config, running_verify(), _LOCAL)
+
+        assert len(spec_lane_leak_violations(pool, [entry])) == 1
+
+    async def test_a_running_local_verify_with_an_unbuilt_chain_excuses_one_unnamed_lane(
+        self, pool: WarmLanePool, config: OrchestratorConfig,
+        running_verify: Callable[[], asyncio.Task[None]],
+    ) -> None:
+        await _acquire(pool)
+        entry = _acquiring_entry(config, running_verify(), _LOCAL)
+        _published_to(_OWN_MERGE_WT)(entry)
+        _chain_planned(entry)
+
+        assert spec_lane_leak_violations(pool, [entry]) == []
+
+    @pytest.mark.parametrize(
+        'published',
+        [
+            _published_to(Path('/fake/_merge-cold1234')),
+            _published_to(Path('/fake/_merge-verify')),
+            _published_to(_OWN_MERGE_WT),
+            _not_speculative,
+            _chain_published,
+        ],
+        ids=['cold_fallback', 'serial_lane', 'safety_valve_own_worktree', 'non_speculative', 'chain_built'],
+    )
+    async def test_a_running_local_verify_that_already_published_excuses_nothing(
+        self, pool: WarmLanePool, config: OrchestratorConfig,
+        running_verify: Callable[[], asyncio.Task[None]],
+        published: Callable[[InflightEntry], None],
+    ) -> None:
+        await _acquire(pool)
+        entry = _acquiring_entry(config, running_verify(), _LOCAL)
+        published(entry)
 
         assert len(spec_lane_leak_violations(pool, [entry])) == 1
 

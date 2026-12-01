@@ -1833,10 +1833,14 @@ class VerifyWorktreeHandle:
                 by ``take()``.
     spec_warm : ``True`` when *merge_wt* is a warm-seeded lane, i.e. it goes
                 back to the POOL instead of being removed.
+    swapped   : ``True`` once the warm swap has published, whatever worktree
+                it chose; before that the verify may hold a pool lane it does
+                not name yet (``spec_lane_audit``).
     """
 
     merge_wt: Path | None = None
     spec_warm: bool = False
+    swapped: bool = False
 
     def take(self) -> HeldWorktree | None:
         """Hand the held worktree's release to the caller, once; ``None`` when none is held."""

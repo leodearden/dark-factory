@@ -396,6 +396,7 @@ class InflightVerifyRun:
             lane.worktrees.deregister_owned(item.merge_wt)
         self._verify_wt.merge_wt = merge_wt
         self._verify_wt.spec_warm = self._spec_warm
+        self._verify_wt.swapped = True
         self._is_warm_path = (
             (req.config.git.persistent_merge_worktree and not due)
             or (req.config.git.merge_spec_warm_lane_pool and self._spec_warm)
