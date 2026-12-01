@@ -131,7 +131,8 @@ Four coupled changes, one batch:
    consequence (auto-pin via the override store, the only restart-durable prioritization
    state) plus an emitted event.
 3. **Make the lock layer truthful and durable** — one bypassing release site routed through
-   the emitting path; skip counts and parks persisted across restarts.
+   the emitting path; skip counts and parks persisted across restarts (θ cancelled
+   2026-12-01 — see the annotation at θ).
 4. **Let narrow work through parks when it provably fits** — EASY-backfill gated on the one
    predictor that works, plus below-rank-1 skip *counting* for observability.
 
@@ -214,7 +215,7 @@ parks at era boundaries exactly as production does — so its benefit is an infe
 measurement, and it should not land ahead of its compensator. A real dependency edge, not a
 config flag, enforces the order.
 
-**Annotation (2026-12-01) on D10.** The park persistence this decision orders behind backfill is not being built: task θ (3824) was cancelled by Leo's ruling of 2026-12-01, together with its follow-on 6952. Three reasons: the skip-triggered automatic reservation is retired (gate 10128, task 12326); pin reservations are rebuilt from the durable pin queue on the first scheduler pass; and the remaining counters get their restart disposition at the scheduler restart-state gate (task 11063), which owns what remains. The original text above is kept as the record of the design. The η → θ edge no longer exists.
+**Annotation (2026-12-01) on D10.** Task θ (3824) was cancelled 2026-12-01 — see the annotation at θ. The park persistence this decision orders behind backfill is not being built, so the η → θ edge no longer exists. The original text above is kept as the record of the design.
 
 **D11 — Truthful lock events are a prerequisite for the predictor, not just hygiene.** The
 predictor reads hold durations from `lock_acquired` → `lock_released` pairs. A missing
@@ -540,7 +541,7 @@ terminal / deps-unsatisfied / missing is dropped with the usual `reservation_exp
 (INV-3, INV-7). `scheduler_state.json` keeps its current role as a reader-facing snapshot and
 is not repurposed.
 
-**Annotation (2026-12-01) on C6.** Task θ (3824), the sole implementer of this contract, was cancelled by Leo's ruling of 2026-12-01, together with its follow-on 6952. Three reasons: the skip-triggered automatic reservation is retired (gate 10128, task 12326); pin reservations are rebuilt from the durable pin queue on the first scheduler pass; and the remaining counters get their restart disposition at the scheduler restart-state gate (task 11063), which owns what remains. The original text above is kept as the record of the design. No `scheduler_fairness_state` table will be added to `run_store.py`.
+**Annotation (2026-12-01) on C6.** Task θ (3824), the sole implementer of this contract, was cancelled 2026-12-01 — see the annotation at θ. No `scheduler_fairness_state` table will be added to `run_store.py`. The original text above is kept as the record of the design.
 
 ### C7 — EASY-backfill through parks
 
@@ -578,7 +579,7 @@ passes over, surfaced in the state snapshot and in `scheduler_fairness_state`. I
 feed `_bump_skip_and_maybe_park` — a test asserts that, because feeding it would silently
 convert observability into below-rank-1 park installation, which §7 rejects.
 
-**Annotation (2026-12-01) on the durable half of C8.** Persisting the counter in `scheduler_fairness_state` depended on C6; task θ (3824) was cancelled by Leo's ruling of 2026-12-01, together with its follow-on 6952. Three reasons: the skip-triggered automatic reservation is retired (gate 10128, task 12326); pin reservations are rebuilt from the durable pin queue on the first scheduler pass; and the remaining counters get their restart disposition at the scheduler restart-state gate (task 11063), which owns what remains. The original text above is kept as the record of the design. Only the in-snapshot surfacing, delivered by task ι (3825), stands.
+**Annotation (2026-12-01) on the durable half of C8.** Persisting the counter in `scheduler_fairness_state` depended on C6, whose implementer, task θ (3824), was cancelled 2026-12-01 — see the annotation at θ. Only the in-snapshot surfacing, delivered by task ι (3825), stands. The original text above is kept as the record of the design.
 
 **Storm escape (INV-4).** ~291 candidates × 4 ticks/min makes per-tick-per-task events a
 storm. A task emits `task_passed_over` only when its count crosses a configurable stride
@@ -601,7 +602,7 @@ Each row faces **both** sides of a seam. Rows 1–3 face the fused-memory ↔ or
 | 8 | Backfill admits only what fits, and every release is observable | A park whose beneficiary is blocked on a long-held module; one narrow candidate with ≥3 module-history samples and one with none | The predicted-fit candidate is granted with `park_backfill_granted`; the sample-less candidate is refused; a park older than the cutoff refuses; and across the whole run, every module leaving `_held` has exactly one matching `lock_released` |
 | 9 | New scorer refuses to run un-anchored | Candidate set where only 50% carry `pending_since` (the orchestrator-ahead-of-fused-memory deployment order) | The tick scores with the **legacy** formula — not with every age at 0 — and emits `scoring_anchor_coverage_low` with the measured fraction; at 100% coverage the new formula runs and the event stops |
 
-**Annotation (2026-12-01) on boundary row 7.** Row 7 ("Fairness state survives a restart") was driven by task θ (3824), cancelled by Leo's ruling of 2026-12-01, together with its follow-on 6952. Three reasons: the skip-triggered automatic reservation is retired (gate 10128, task 12326); pin reservations are rebuilt from the durable pin queue on the first scheduler pass; and the remaining counters get their restart disposition at the scheduler restart-state gate (task 11063), which owns what remains. The original text above is kept as the record of the design. Row 7 was removed from task κ (3826), which no longer depends on θ; rows 1/2/6/8 remain κ's.
+**Annotation (2026-12-01) on boundary row 7.** Row 7 ("Fairness state survives a restart") was driven by task θ (3824), cancelled 2026-12-01 — see the annotation at θ. Row 7 was removed from task κ (3826), which no longer depends on θ; rows 1/2/6/8 remain κ's. The original text above is kept as the record of the design.
 
 ## 7. Explicitly rejected — do not re-propose
 
@@ -844,7 +845,8 @@ Walked against `docs/legibility/design-invariants.md`. **No waivers required.**
   predicted vs realized rather than requiring a log reconstruction.
 - **INV-3 `corroborate-before-acting`** — auto-pin re-reads live task status before acting;
   backfill still acquires through `try_acquire` under the lock; restored parks are
-  re-corroborated by the existing owner-state GC on the first tick; the new scorer arms on
+  re-corroborated by the existing owner-state GC on the first tick (θ cancelled 2026-12-01 —
+  see the annotation at θ); the new scorer arms on
   *measured* anchor coverage rather than assuming a deployment order (D12).
 - **INV-4 `storm-escape-required`** — absent `pending_since` fails safe **and** counts
   toward a rate-threshold escalation, with the bulk case caught by the I-6 arming gate and
@@ -858,7 +860,8 @@ Walked against `docs/legibility/design-invariants.md`. **No waivers required.**
   `_dispatched` discard and park clear that the bypass skipped.
 - **INV-7 `holds-owned-and-bounded`** — the auto-pin names its owner (`source`) and carries
   a TTL, a cap, and an auto-release on dispatch; a restored park is bounded by the GC on
-  restore and by `backfill_max_park_age_secs`; a backfill grant is bounded by its admission
+  restore and by `backfill_max_park_age_secs` (θ cancelled 2026-12-01 — see the annotation
+  at θ); a backfill grant is bounded by its admission
   bound with an overstay event when the bound is exceeded.
 
 ## 12. Out of scope
