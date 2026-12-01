@@ -2060,12 +2060,13 @@ class Scheduler:
         # _external_hold_streak / _external_hold_cause.
         # ALIASED to _streak_resolver_degraded.counts (task 2124).
         self._external_resolver_degraded_counts = self._streak_resolver_degraded.counts
-        # --- Starvation watchdog state (tasks 1880, 3821, 9636) ---
+        # --- Starvation watchdog state (tasks 1880, 3821, 9636, 12331) ---
         # The eligibility age lives in self._eligibility and the lock
-        # refusals, announced tasks and cap cohort in self._watchdog_state,
-        # both durable; the streak counter holds the escalated set, seeded
-        # from the durable announced set so a restart re-announces nothing.
-        # Cleared when the task dispatches or is GC'd.
+        # refusals, announced tasks, cap cohort and each task's latest
+        # watchdog pin record in self._watchdog_state, all durable; the streak
+        # counter holds the escalated set, seeded from the durable announced
+        # set so a restart re-announces nothing.  Cleared when the task
+        # dispatches or is GC'd.
         # ALIASED to _streak_starvation.escalated (task 2124).
         self._starvation_escalated = self._streak_starvation.escalated
         for tid in self._watchdog_state.announced():
@@ -3897,7 +3898,7 @@ class Scheduler:
             1 for row in ctx.overrides.values()
             if row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG
         )
-        all_findings = self._starvation_findings(candidates, now)
+        all_findings = self._starvation_findings(candidates, ctx.overrides, now)
         firing = {f.facts.task_id for f in all_findings if f.gate.pins}
         state.drop_waiting([
             tid for tid in state.waiting() if tid in candidates and tid not in firing
@@ -3965,14 +3966,22 @@ class Scheduler:
             self._last_cap_report = report
 
     def _starvation_findings(
-        self, candidates: Mapping[str, dict[str, Any]], now: datetime,
+        self,
+        candidates: Mapping[str, dict[str, Any]],
+        overrides: Mapping[str, OverrideRow],
+        now: datetime,
     ) -> list[Finding]:
-        """Classify every not-yet-escalated candidate; the predicate's firings."""
+        """Classify every candidate not yet escalated or free to be pinned again; the predicate's firings.
+
+        An escalated task free to be pinned again counts only on a pinning
+        gate: its first escalation still speaks for anything else.
+        """
         cfg = self.config.starvation_watchdog
         parks = self.lock_table.snapshot_parks()
         findings: list[Finding] = []
         for tid, task in candidates.items():
-            if self._streak_starvation.is_escalated(tid):
+            escalated = self._streak_starvation.is_escalated(tid)
+            if escalated and not self._may_pin_again(tid, overrides):
                 continue
             facts = CandidateFacts(
                 task_id=tid,
@@ -3982,10 +3991,16 @@ class Scheduler:
                 park_block=self._park_blocked(tid, parks, now),
             )
             gate = classify(facts, cfg)
-            if gate is not None:
-                blockers = tuple(self.lock_table.blockers(tid, self._get_modules(task)))
-                findings.append(Finding(facts, gate, blockers))
+            if gate is None or (escalated and not gate.pins):
+                continue
+            blockers = tuple(self.lock_table.blockers(tid, self._get_modules(task)))
+            findings.append(Finding(facts, gate, blockers))
         return findings
+
+    def _may_pin_again(self, task_id: str, overrides: Mapping[str, OverrideRow]) -> bool:
+        """Whether *task_id*'s last watchdog pin lapsed unstarted and no override row stands for it."""
+        pin = self._watchdog_state.pin(task_id)
+        return pin is not None and pin.lapsed and task_id not in overrides
 
     def _awaits_pin_slot(self, finding: Finding, overrides: Mapping[str, OverrideRow]) -> bool:
         """Whether *finding* is a capped task that only a free watchdog pin slot can serve."""
@@ -4074,6 +4089,7 @@ class Scheduler:
         pin_order = store.create_watchdog_pin(self._project_root, task_id, ttl_until=ttl_until)
         if pin_order is None:
             return PinOutcome(StarvationDisposition.OPERATOR_OVERRIDE)
+        self._watchdog_state.note_pinned(task_id, now)
         return PinOutcome(
             StarvationDisposition.AUTO_PINNED,
             pin_order=pin_order,
@@ -4162,7 +4178,9 @@ class Scheduler:
         """Emit ``starvation_detected``, then file the task's escalation trail.
 
         A finding the cap turned away is not escalated: it joins the durable
-        waiting cohort and is delivered again once a slot frees.
+        waiting cohort and is delivered again once a slot frees.  A task
+        already escalated (one pinned again after its pin lapsed) files
+        nothing more: its first escalation still stands.
         """
         facts, gate = finding.facts, finding.gate
         data: dict[str, Any] = {
@@ -4183,6 +4201,8 @@ class Scheduler:
             self._watchdog_state.wait(facts.task_id, gate)
             return
         self._watchdog_state.drop_waiting([facts.task_id])
+        if self._streak_starvation.is_escalated(facts.task_id):
+            return
         if self._callbacks.on_starvation_warn is not None:
             summary, detail = escalation_text(
                 facts, gate, self.config.starvation_watchdog, finding.blockers,
@@ -6946,9 +6966,23 @@ class Scheduler:
         for tid in self._release_unpending_watchdog_pins(current, status_map):
             current.pop(tid)
         # TTL sweep on the same wall clock that stamps a watchdog pin's TTL.
-        for tid in store.clear_expired(self._project_root, self._wall_now()):
-            current.pop(tid, None)
+        now = self._wall_now()
+        expired_watchdog_pins: list[str] = []
+        for tid in store.clear_expired(self._project_root, now):
+            row = current.pop(tid, None)
+            if row is not None and row.source is OverrideSource.STARVATION_WATCHDOG:
+                expired_watchdog_pins.append(tid)
+        self._note_watchdog_pin_lapses(expired_watchdog_pins, status_map, now)
         return current
+
+    def _note_watchdog_pin_lapses(
+        self, expired: Iterable[str], status_map: Mapping[str, str], now: datetime,
+    ) -> None:
+        """Record as lapsed each expired watchdog pin whose task is still pending and not started (task 12331)."""
+        self._watchdog_state.note_lapsed(
+            [tid for tid in expired if status_map.get(tid) == 'pending' and tid not in self._dispatched],
+            now,
+        )
 
     async def _phase_reserve_now(self, ctx: TickContext) -> object:
         """Snapshot pre-short-circuit overrides, then reserve-now.
