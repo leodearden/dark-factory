@@ -190,9 +190,9 @@ class TestTaskRoles:
                 sandbox=SandboxConfig(enabled=False),
             ),
             git_ops=MagicMock(),
-            scheduler=FakeScheduler(),  # type: ignore[arg-type]
-            briefing=FakeBriefing(),  # type: ignore[arg-type]
-            mcp=FakeMcp(),  # type: ignore[arg-type]
+            scheduler=FakeScheduler(),
+            briefing=FakeBriefing(),
+            mcp=FakeMcp(),
             usage_gate=gate,
             task_priority=_answering('critical'),
         )
