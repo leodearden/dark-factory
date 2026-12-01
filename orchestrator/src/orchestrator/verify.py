@@ -5578,6 +5578,11 @@ class VerifyResult:
     cache_report: CacheReport | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None
+    # Task 10736: lane facts of a remote task verify (plans/task-verify-lanes-prd.md
+    # C7); the note vocabulary is orchestrator/src/orchestrator/task_verify_lane.py::LaneNote.
+    host_lane: str = ''
+    host_lane_kept: bool = False
+    host_lane_note: str = ''
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(

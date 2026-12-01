@@ -9146,6 +9146,12 @@ class GitOps:
         )
         return True
 
+    async def clean_retaining_build_artifacts(
+        self, worktree: Path, *, caller: str,
+    ) -> tuple[bool, str]:
+        """:meth:`_clean_lane_retaining_artifacts` for task_verify_lane.py's task-verify lanes."""
+        return await self._clean_lane_retaining_artifacts(worktree, caller=caller)
+
     async def _clean_lane_retaining_artifacts(
         self, cwd: Path, *, caller: str = 'git_ops', also_retain: tuple[str, ...] = (),
     ) -> tuple[bool, str]:
