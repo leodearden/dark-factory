@@ -378,11 +378,17 @@ For each gate with real work, in this order:
    `update_task`'s append semantics resend the whole field, and a transcription
    slip silently loses text.
 3. **Close the gate by RESOLVING ITS ESCALATION — never by `set_task_status`**:
-   first confirm the cluster is closed:
+   for a task carrying `x_recon_consolidation_gate`, first confirm the cluster
+   is closed:
    `python scripts/check_consolidation_closure.py --task-id <gate> --project-root <root>`
    must exit 0. It is the check the gate's closure paragraph names, and the one
    its `done` transition re-runs; exit 1 names the ids still malformed, exit 2
-   means it could not check, and neither lets the gate close. Then stamp the
+   means it could not check, and neither lets the gate close.
+   A task with no gate block (a curator-gated task the user named, or a legacy
+   'Human gate: consolidate …' gate) makes the script exit 2 by design, with
+   "not a consolidation gate"; skip the check for such a task, because its
+   `done` seam does not run the check either, and verify its cluster through
+   Phase 4's closure re-query instead. Then stamp the
    content-adjudication proof,
    `update_task(id=<gate>, project_root=<absolute project root>, metadata={'human_curator_adjudicated_at': '<ISO-8601 now>'}, metadata_mode='merge')`;
    without it the runner re-blocks the gate with `curator_adjudication_missing`
