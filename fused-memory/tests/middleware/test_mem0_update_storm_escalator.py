@@ -37,17 +37,15 @@ def _read_escalations(tmp_path):
 )
 class TestStormEscalationEnabled:
     def test_constructs_zero_arg(self):
-        """Constructed unconditionally inside MemoryService.__init__ — no deps to hand it.
+        """Constructed inside MemoryService.__init__ with the service's registry.
 
-        The map is delivered by a setter: MemoryService hands it the env seed at
-        construction, and server startup replaces that with the full snapshot.
+        The map is a constructor keyword; a bare construction holds an empty one.
         """
         esc = Mem0UpdateStormEscalator()
         assert esc._queues == {}
 
     def test_writes_blocking_escalation_under_project_root(self, tmp_path):
-        esc = Mem0UpdateStormEscalator()
-        esc.set_known_projects({'dark_factory': str(tmp_path)})
+        esc = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
 
         esc_id = esc.report_storm(
             project_id='dark_factory',
@@ -74,8 +72,7 @@ class TestStormEscalationEnabled:
     def test_files_into_the_layout_escalation_queue_when_relocated(
         self, tmp_path, escalation_queue_relocation,
     ):
-        esc = Mem0UpdateStormEscalator()
-        esc.set_known_projects({'dark_factory': str(tmp_path)})
+        esc = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
         esc_id = esc.report_storm(
             project_id='dark_factory',
             agent_id='recon-stage-1',
@@ -97,8 +94,7 @@ class TestStormEscalationEnabled:
         """
         from escalation.dedupe import compute_content_fingerprint
 
-        esc = Mem0UpdateStormEscalator()
-        esc.set_known_projects({'dark_factory': str(tmp_path)})
+        esc = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
         esc.report_storm(
             project_id='dark_factory',
             agent_id='recon-stage-1',
@@ -116,8 +112,7 @@ class TestStormEscalationEnabled:
         assert payload['dedupe_fingerprint'] == expected
 
         # And it is genuinely count/window independent.
-        other = Mem0UpdateStormEscalator()
-        other.set_known_projects({'dark_factory': str(tmp_path)})
+        other = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
         other.report_storm(
             project_id='dark_factory',
             agent_id='recon-stage-1',
@@ -133,8 +128,7 @@ class TestStormEscalationEnabled:
 
     def test_sustained_storm_from_one_agent_folds_into_one_parent(self, tmp_path):
         """A sustained storm pages ONCE, not once per breach."""
-        esc = Mem0UpdateStormEscalator()
-        esc.set_known_projects({'dark_factory': str(tmp_path)})
+        esc = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
 
         first = esc.report_storm(
             project_id='dark_factory',
@@ -170,8 +164,7 @@ class TestStormEscalationEnabled:
 
     def test_distinct_agents_do_not_fold_together(self, tmp_path):
         """Attribution is the point: two runaway agents are two incidents."""
-        esc = Mem0UpdateStormEscalator()
-        esc.set_known_projects({'dark_factory': str(tmp_path)})
+        esc = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
 
         first = esc.report_storm(
             project_id='dark_factory',
@@ -199,8 +192,7 @@ class TestStormEscalationEnabled:
         So the scope of the count must be readable from the summary alone
         (escalation/src/escalation/server.py::_COMPACT_ESCALATION_FIELDS).
         """
-        esc = Mem0UpdateStormEscalator()
-        esc.set_known_projects({'dark_factory': str(tmp_path)})
+        esc = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
 
         esc.report_storm(
             project_id='dark_factory',
@@ -215,10 +207,11 @@ class TestStormEscalationEnabled:
         assert 'recon-stage-memory_consolidator' in summary
 
     def test_caches_one_queue_per_project_root(self, tmp_path):
-        esc = Mem0UpdateStormEscalator()
         root_a = tmp_path / 'a'
         root_b = tmp_path / 'b'
-        esc.set_known_projects({'proj_a': str(root_a), 'proj_b': str(root_b)})
+        esc = Mem0UpdateStormEscalator(
+            known_projects={'proj_a': str(root_a), 'proj_b': str(root_b)}
+        )
 
         esc.report_storm(
             project_id='proj_a', agent_id='recon-stage-1',
@@ -241,7 +234,7 @@ class TestStormEscalationEnabled:
         assert len(_read_escalations(root_b)) == 1
 
     def test_unset_map_warns_and_submits_nothing(self, tmp_path, caplog):
-        """Setter never called → structured WARN, no submission, no cwd fallback."""
+        """No map given → structured WARN, no submission, no cwd fallback."""
         esc = Mem0UpdateStormEscalator()
         with caplog.at_level(logging.WARNING, logger=storm_mod.__name__):
             result = esc.report_storm(
@@ -268,8 +261,7 @@ class TestStormEscalationEnabled:
         defaults to ``'.'`` and would file into the server's cwd where no
         operator is watching.
         """
-        esc = Mem0UpdateStormEscalator()
-        esc.set_known_projects({'dark_factory': str(tmp_path)})
+        esc = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
         with caplog.at_level(logging.WARNING, logger=storm_mod.__name__):
             result = esc.report_storm(
                 project_id='some_other_project',
@@ -292,8 +284,7 @@ class TestStormEscalationEnabled:
             raise RuntimeError('disk full')
 
         monkeypatch.setattr(EscalationQueue, 'submit', boom)
-        esc = Mem0UpdateStormEscalator()
-        esc.set_known_projects({'dark_factory': str(tmp_path)})
+        esc = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
 
         result = esc.report_storm(
             project_id='dark_factory',
@@ -313,8 +304,7 @@ class TestStormEscalationDisabled:
         degraded behaviour, not two.
         """
         monkeypatch.setattr(storm_mod, 'HAS_ESCALATION', False)
-        esc = Mem0UpdateStormEscalator()
-        esc.set_known_projects({'dark_factory': str(tmp_path)})
+        esc = Mem0UpdateStormEscalator(known_projects={'dark_factory': str(tmp_path)})
 
         result = esc.report_storm(
             project_id='dark_factory',

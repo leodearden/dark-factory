@@ -124,16 +124,6 @@ class Mem0UpdateStormEscalator:
         # from under a later resolution.
         self._known_projects: dict[str, str] = dict(known_projects or {})
 
-    def set_known_projects(self, known_projects: Mapping[str, str] | None) -> None:
-        """Inject the ``{project_id: project_root}`` registry snapshot.
-
-        Follows the ``MemoryService.set_event_buffer`` / ``set_write_journal``
-        injection shape. Passing ``None`` clears the map, restoring the
-        unresolvable-root no-op posture rather than leaving a stale registry in
-        place.
-        """
-        self._known_projects = dict(known_projects or {})
-
     def _queue_for(self, project_root: str) -> EscalationQueue | None:
         """Return the (cached) :class:`EscalationQueue` for *project_root*.
 
