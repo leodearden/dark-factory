@@ -21,6 +21,7 @@ they are what makes the kind half of the selection predicate load-bearing.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from dataclasses import FrozenInstanceError
@@ -1097,6 +1098,7 @@ class _LiveHarness:
         self.trace: list[str] = []
         self.operations: list[str] = []
         self.services: list[AsyncMock] = []
+        self.ledgers: list[object] = []
         self.stamps: list[dict] = []
         self.ledger_enabled = ledger_enabled
         self.target = target
@@ -1129,12 +1131,9 @@ class _LiveHarness:
         self.stamps.append(kwargs)
         return dict(self.update_response)
 
-    def _make_service(self, _config_obj) -> AsyncMock:
+    def _make_service(self, recon_ledger) -> AsyncMock:
         self.trace.append('service_constructed')
-        service = _memory_service(None)
-        service.set_recon_ledger = lambda ledger: setattr(
-            service, 'recon_ledger', ledger
-        )
+        service = _memory_service(recon_ledger)
         service.get_memory_by_id = AsyncMock(
             side_effect=self._reader(SOURCE_RECORD, 'source_fetch')
         )
@@ -1144,6 +1143,19 @@ class _LiveHarness:
         service.update_memory = AsyncMock(side_effect=self._stamp)
         self.services.append(service)
         return service
+
+    @contextlib.asynccontextmanager
+    async def _maintenance_service(
+        self, config_path=None, *, config=None, open_as=None, recon_ledger=None,
+    ):
+        """The service factory, recording the ledger the live leg hands it.
+
+        Faked at the factory rather than the class: the real factory also opens
+        the write journal under the configured ``data_dir``, which is a store
+        this suite does not own.
+        """
+        self.ledgers.append(recon_ledger)
+        yield config, self._make_service(recon_ledger)
 
     def run(self, monkeypatch, argv: list[str], *, denied: bool = False) -> int:
         """Install the fakes and drive the real ``main(argv)``.
@@ -1164,8 +1176,8 @@ class _LiveHarness:
                 'fused_memory.config.schema.FusedMemoryConfig', self._make_config
             )
             patch.setattr(
-                'fused_memory.services.memory_service.MemoryService',
-                self._make_service,
+                'fused_memory.maintenance._utils.maintenance_service',
+                self._maintenance_service,
             )
             return _mod.main(argv)
 
@@ -1196,6 +1208,41 @@ class _LiveHarness:
             finally:
                 await store.close()
         return asyncio.run(_read())
+
+
+class TestMainHandsItsLedgerToTheServiceFactory:
+    """The live leg passes its ledger as ``maintenance_service(recon_ledger=...)``.
+
+    The service is built with it, so ``run_backfill`` reads it on
+    ``memory.recon_ledger`` and nothing wires it after construction.
+    """
+
+    def test_a_live_target_hands_over_the_opened_store(
+        self, tmp_path, monkeypatch, capsys
+    ) -> None:
+        harness = _LiveHarness(tmp_path)
+        assert harness.run(monkeypatch, ['--apply']) == 0
+        capsys.readouterr()
+        (ledger,) = harness.ledgers
+        assert isinstance(ledger, ReconLedgerStore)
+        (service,) = harness.services
+        assert service.recon_ledger is ledger
+        service.set_recon_ledger.assert_not_called()
+        assert harness.rows(), 'run_backfill stamped nothing through the handed ledger'
+
+    @pytest.mark.parametrize(
+        'shape', [_mod.LedgerTargetState.MISSING, _mod.LedgerTargetState.NO_SCHEMA]
+    )
+    def test_an_unreadable_target_hands_over_the_absent_ledger(
+        self, shape, tmp_path, monkeypatch, capsys
+    ) -> None:
+        harness = _LiveHarness(tmp_path, target=shape)
+        assert harness.run(monkeypatch, []) == 0
+        capsys.readouterr()
+        (ledger,) = harness.ledgers
+        assert isinstance(ledger, _mod._AbsentLedger)
+        (service,) = harness.services
+        service.set_recon_ledger.assert_not_called()
 
 
 class TestMainStoreMutationPreflight:

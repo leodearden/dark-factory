@@ -36,6 +36,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from _queued_write_fixtures import envelope, episode_write, insert_raw_row
 from openai import RateLimitError
 from pydantic import BaseModel
 from shared.project_layout import tasks_db
@@ -755,6 +756,23 @@ def make_retry_budget_queue(tmp_path, execute, **overrides) -> DurableWriteQueue
     )
     kwargs.update(overrides)
     return DurableWriteQueue(**kwargs)
+
+
+async def seed_queue_store(data_dir, *, pending: int = 0, dead: int = 0) -> None:
+    """Leave the queue store under *data_dir* holding the rows a previous process wrote."""
+    queue = DurableWriteQueue(data_dir=data_dir, execute_write=MagicMock())
+    await queue.initialize()
+    await queue.close()
+    db_path = pathlib.Path(data_dir) / 'write_queue.db'
+    for status, count in (('pending', pending), ('dead', dead)):
+        for n in range(count):
+            await insert_raw_row(
+                db_path,
+                group_id='test',
+                operation='add_episode',
+                payload_text=episode_write(envelope=envelope(), name=f'{status}-{n}').to_json(),
+                status=status,
+            )
 
 
 # ---------------------------------------------------------------------------

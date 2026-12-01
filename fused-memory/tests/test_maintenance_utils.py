@@ -1,13 +1,21 @@
 """Tests for fused_memory.maintenance._utils: override_config_path and maintenance_service."""
 
+import asyncio
+import functools
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _fm_helpers import pydantic_spec
+from _fm_helpers import seed_queue_store
+from _fm_polling import poll_until_stable
 
-from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.maintenance._utils import override_config_path
+from fused_memory.models.scope import configured_known_projects_map
+from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.write_journal import WriteJournal
+
+SERVICE_CLASS = 'fused_memory.services.memory_service.MemoryService'
 
 
 class TestOverrideConfigPath:
@@ -71,6 +79,30 @@ class TestOverrideConfigPath:
         assert os.environ.get('CONFIG_PATH') == '/original/config.yaml'
 
 
+def _service_class(service: AsyncMock) -> MagicMock:
+    """A MemoryService class double whose one instance is *service*.
+
+    The instance closes the journal it was constructed with before its own
+    close runs, as MemoryService.close() does, so an opened journal is never
+    leaked.
+    """
+    def construct(config, *, write_journal, **_collaborators):
+        own_close = service.close
+
+        async def close():
+            await write_journal.close()
+            await own_close()
+
+        service.close = AsyncMock(side_effect=close)
+        return service
+
+    return MagicMock(side_effect=construct)
+
+
+def _service_class_patch(service: AsyncMock):
+    return patch(SERVICE_CLASS, _service_class(service))
+
+
 # ---------------------------------------------------------------------------
 # TestMaintenanceService: maintenance_service async context manager
 # ---------------------------------------------------------------------------
@@ -79,34 +111,34 @@ class TestMaintenanceService:
     """maintenance_service encapsulates the full service lifecycle as an async context manager."""
 
     @pytest.mark.asyncio
-    async def test_yields_config_and_service_tuple(self):
+    async def test_yields_config_and_service_tuple(self, mock_config):
         """maintenance_service yields a (FusedMemoryConfig, MemoryService) tuple."""
         from fused_memory.maintenance._utils import maintenance_service
 
-        mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
+        mock_cfg = mock_config
         mock_service = AsyncMock()
 
         with (
             patch('fused_memory.maintenance._utils.FusedMemoryConfig', return_value=mock_cfg),
-            patch('fused_memory.services.memory_service.MemoryService', return_value=mock_service),
+            _service_class_patch(mock_service),
         ):
             async with maintenance_service(None) as (cfg, svc):
                 assert cfg is mock_cfg
                 assert svc is mock_service
 
     @pytest.mark.asyncio
-    async def test_calls_initialize_before_yield(self):
+    async def test_calls_initialize_before_yield(self, mock_config):
         """maintenance_service calls service.initialize() before yielding."""
         from fused_memory.maintenance._utils import maintenance_service
 
         call_order = []
-        mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
+        mock_cfg = mock_config
         mock_service = AsyncMock()
         mock_service.initialize = AsyncMock(side_effect=lambda: call_order.append('initialize'))
 
         with (
             patch('fused_memory.maintenance._utils.FusedMemoryConfig', return_value=mock_cfg),
-            patch('fused_memory.services.memory_service.MemoryService', return_value=mock_service),
+            _service_class_patch(mock_service),
         ):
             async with maintenance_service(None):
                 call_order.append('body')
@@ -114,16 +146,16 @@ class TestMaintenanceService:
         assert call_order == ['initialize', 'body']
 
     @pytest.mark.asyncio
-    async def test_calls_close_on_normal_exit(self):
+    async def test_calls_close_on_normal_exit(self, mock_config):
         """maintenance_service calls service.close() when the body exits normally."""
         from fused_memory.maintenance._utils import maintenance_service
 
-        mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
+        mock_cfg = mock_config
         mock_service = AsyncMock()
 
         with (
             patch('fused_memory.maintenance._utils.FusedMemoryConfig', return_value=mock_cfg),
-            patch('fused_memory.services.memory_service.MemoryService', return_value=mock_service),
+            _service_class_patch(mock_service),
         ):
             async with maintenance_service(None):
                 pass
@@ -131,16 +163,16 @@ class TestMaintenanceService:
         mock_service.close.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_calls_close_on_exception(self):
+    async def test_calls_close_on_exception(self, mock_config):
         """maintenance_service calls service.close() even when the body raises."""
         from fused_memory.maintenance._utils import maintenance_service
 
-        mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
+        mock_cfg = mock_config
         mock_service = AsyncMock()
 
         with (
             patch('fused_memory.maintenance._utils.FusedMemoryConfig', return_value=mock_cfg),
-            patch('fused_memory.services.memory_service.MemoryService', return_value=mock_service),
+            _service_class_patch(mock_service),
             pytest.raises(RuntimeError, match='body error'),
         ):
             async with maintenance_service(None):
@@ -149,17 +181,17 @@ class TestMaintenanceService:
         mock_service.close.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_close_exception_does_not_mask_original_error(self):
+    async def test_close_exception_does_not_mask_original_error(self, mock_config):
         """When both the body and close() raise, the original body error propagates."""
         from fused_memory.maintenance._utils import maintenance_service
 
-        mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
+        mock_cfg = mock_config
         mock_service = AsyncMock()
         mock_service.close = AsyncMock(side_effect=RuntimeError('close error'))
 
         with (
             patch('fused_memory.maintenance._utils.FusedMemoryConfig', return_value=mock_cfg),
-            patch('fused_memory.services.memory_service.MemoryService', return_value=mock_service),
+            _service_class_patch(mock_service),
             pytest.raises(RuntimeError, match='original'),
         ):
             async with maintenance_service(None):
@@ -175,7 +207,7 @@ class TestMaintenanceService:
                 'fused_memory.maintenance._utils.FusedMemoryConfig',
                 side_effect=RuntimeError('config failed'),
             ),
-            patch('fused_memory.services.memory_service.MemoryService') as mock_svc_cls,
+            patch(SERVICE_CLASS) as mock_svc_cls,
             pytest.raises(RuntimeError, match='config failed'),
         ):
             async with maintenance_service(None):
@@ -184,7 +216,7 @@ class TestMaintenanceService:
         mock_svc_cls.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_config_path_set_during_config_construction(self, monkeypatch):
+    async def test_config_path_set_during_config_construction(self, mock_config, monkeypatch):
         """FusedMemoryConfig is called with CONFIG_PATH set to config_path."""
         from fused_memory.maintenance._utils import maintenance_service
 
@@ -193,13 +225,13 @@ class TestMaintenanceService:
 
         def capture_config(*args, **kwargs):
             captured['value'] = os.environ.get('CONFIG_PATH')
-            return MagicMock()
+            return mock_config
 
         mock_service = AsyncMock()
 
         with (
             patch('fused_memory.maintenance._utils.FusedMemoryConfig', side_effect=capture_config),
-            patch('fused_memory.services.memory_service.MemoryService', return_value=mock_service),
+            _service_class_patch(mock_service),
         ):
             async with maintenance_service('/tmp/custom.yaml'):
                 pass
@@ -207,7 +239,7 @@ class TestMaintenanceService:
         assert captured['value'] == '/tmp/custom.yaml'
 
     @pytest.mark.asyncio
-    async def test_config_path_restored_on_normal_exit(self, monkeypatch):
+    async def test_config_path_restored_on_normal_exit(self, mock_config, monkeypatch):
         """CONFIG_PATH is restored to its original value after the context manager exits."""
         from fused_memory.maintenance._utils import maintenance_service
 
@@ -215,8 +247,8 @@ class TestMaintenanceService:
         mock_service = AsyncMock()
 
         with (
-            patch('fused_memory.maintenance._utils.FusedMemoryConfig', return_value=MagicMock()),
-            patch('fused_memory.services.memory_service.MemoryService', return_value=mock_service),
+            patch('fused_memory.maintenance._utils.FusedMemoryConfig', return_value=mock_config),
+            _service_class_patch(mock_service),
         ):
             async with maintenance_service('/tmp/custom.yaml'):
                 pass
@@ -224,7 +256,7 @@ class TestMaintenanceService:
         assert 'CONFIG_PATH' not in os.environ
 
     @pytest.mark.asyncio
-    async def test_config_path_none_does_not_touch_env(self, monkeypatch):
+    async def test_config_path_none_does_not_touch_env(self, mock_config, monkeypatch):
         """When config_path is None, CONFIG_PATH is not modified."""
         from fused_memory.maintenance._utils import maintenance_service
 
@@ -232,8 +264,8 @@ class TestMaintenanceService:
         mock_service = AsyncMock()
 
         with (
-            patch('fused_memory.maintenance._utils.FusedMemoryConfig', return_value=MagicMock()),
-            patch('fused_memory.services.memory_service.MemoryService', return_value=mock_service),
+            patch('fused_memory.maintenance._utils.FusedMemoryConfig', return_value=mock_config),
+            _service_class_patch(mock_service),
         ):
             async with maintenance_service(None):
                 assert os.environ.get('CONFIG_PATH') == '/existing/config.yaml'
@@ -273,68 +305,76 @@ def _as_an_unchecked_caller(**kwargs):
     return maintenance_service(**kwargs)
 
 
+def _assert_built_with_the_live_collaborators(service_cls, config, *, recon_ledger=None):
+    """The service is built with the server's journal location and project registry (S26-4)."""
+    ((args, kwargs),) = service_cls.call_args_list
+    assert args == (config,)
+    journal = kwargs.pop('write_journal')
+    assert isinstance(journal, WriteJournal)
+    assert journal.data_dir == resolve_data_dir(config)
+    assert kwargs == {
+        'known_projects': configured_known_projects_map(config.taskmaster),
+        'recon_ledger': recon_ledger,
+    }
+
+
 class TestServiceOpen:
     """maintenance_service opens the service as its open_as mode says, and closes it once."""
 
     @pytest.mark.asyncio
-    async def test_default_opening_awaits_initialize_only(self):
+    async def test_default_opening_awaits_initialize_only(self, mock_config):
         from fused_memory.maintenance._utils import maintenance_service
 
         calls: list[str] = []
         service = _recording_service(calls)
-        config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
 
-        with patch('fused_memory.services.memory_service.MemoryService', return_value=service):
-            async with maintenance_service(config=config):
+        with _service_class_patch(service):
+            async with maintenance_service(config=mock_config):
                 assert calls == ['initialize']
 
         service.initialize.assert_awaited_once_with()
         service.initialize_for_reads.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_reads_opening_awaits_initialize_for_reads_only(self):
+    async def test_reads_opening_awaits_initialize_for_reads_only(self, mock_config):
         from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
 
         calls: list[str] = []
         service = _recording_service(calls)
-        config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
 
-        with patch('fused_memory.services.memory_service.MemoryService', return_value=service):
-            async with maintenance_service(config=config, open_as=ServiceOpen.READS):
+        with _service_class_patch(service):
+            async with maintenance_service(config=mock_config, open_as=ServiceOpen.READS):
                 assert calls == ['initialize_for_reads']
 
         service.initialize_for_reads.assert_awaited_once_with()
         service.initialize.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_none_opening_awaits_nothing_and_yields_the_constructed_service(self):
+    async def test_none_opening_awaits_nothing_and_yields_the_constructed_service(self, mock_config):
         from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
 
         calls: list[str] = []
         service = _recording_service(calls)
-        config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
 
-        with patch(
-            'fused_memory.services.memory_service.MemoryService', return_value=service,
-        ) as service_cls:
-            async with maintenance_service(config=config, open_as=ServiceOpen.NONE) as (_, svc):
+        with patch(SERVICE_CLASS, _service_class(service)) as service_cls:
+            async with maintenance_service(config=mock_config, open_as=ServiceOpen.NONE) as (_, svc):
                 assert calls == []
                 assert svc is service
 
-        service_cls.assert_called_once_with(config)
+        _assert_built_with_the_live_collaborators(service_cls, mock_config)
         service.initialize.assert_not_awaited()
         service.initialize_for_reads.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('open_as', ['full', 'reads', 'none'])
-    async def test_close_is_awaited_once_on_a_normal_exit(self, open_as):
+    async def test_close_is_awaited_once_on_a_normal_exit(self, mock_config, open_as):
         from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
 
         calls: list[str] = []
         service = _recording_service(calls)
 
-        with patch('fused_memory.services.memory_service.MemoryService', return_value=service):
-            async with maintenance_service(config=MagicMock(), open_as=ServiceOpen(open_as)):
+        with _service_class_patch(service):
+            async with maintenance_service(config=mock_config, open_as=ServiceOpen(open_as)):
                 pass
 
         service.close.assert_awaited_once_with()
@@ -346,7 +386,7 @@ class TestServiceOpen:
         [('full', 'initialize'), ('reads', 'initialize_for_reads')],
     )
     async def test_a_failed_opening_still_closes_and_propagates_its_own_error(
-        self, open_as, opening,
+        self, mock_config, open_as, opening,
     ):
         from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
 
@@ -354,35 +394,32 @@ class TestServiceOpen:
         service = _recording_service(calls, failing=opening)
 
         with (
-            patch('fused_memory.services.memory_service.MemoryService', return_value=service),
+            _service_class_patch(service),
             pytest.raises(RuntimeError, match=f'{opening} failed'),
         ):
-            async with maintenance_service(config=MagicMock(), open_as=ServiceOpen(open_as)):
+            async with maintenance_service(config=mock_config, open_as=ServiceOpen(open_as)):
                 calls.append('body')
 
         assert calls == [opening, 'close']
 
     @pytest.mark.asyncio
-    async def test_a_given_config_is_used_untouched(self, monkeypatch):
+    async def test_a_given_config_is_used_untouched(self, mock_config, monkeypatch):
         from fused_memory.maintenance._utils import maintenance_service
 
         monkeypatch.setenv('CONFIG_PATH', '/existing/config.yaml')
-        config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
         service = _recording_service([])
 
         with (
             patch('fused_memory.maintenance._utils.FusedMemoryConfig') as config_cls,
-            patch(
-                'fused_memory.services.memory_service.MemoryService', return_value=service,
-            ) as service_cls,
+            patch(SERVICE_CLASS, _service_class(service)) as service_cls,
         ):
-            async with maintenance_service(config=config) as (cfg, svc):
-                assert cfg is config
+            async with maintenance_service(config=mock_config) as (cfg, svc):
+                assert cfg is mock_config
                 assert svc is service
                 assert os.environ.get('CONFIG_PATH') == '/existing/config.yaml'
 
         config_cls.assert_not_called()
-        service_cls.assert_called_once_with(config)
+        _assert_built_with_the_live_collaborators(service_cls, mock_config)
         assert os.environ.get('CONFIG_PATH') == '/existing/config.yaml'
 
     @pytest.mark.asyncio
@@ -390,7 +427,7 @@ class TestServiceOpen:
         from fused_memory.maintenance._utils import maintenance_service
 
         with (
-            patch('fused_memory.services.memory_service.MemoryService') as service_cls,
+            patch(SERVICE_CLASS) as service_cls,
             pytest.raises(ValueError, match='config_path') as excinfo,
         ):
             async with maintenance_service('/tmp/custom.yaml', config=MagicMock()):
@@ -405,7 +442,7 @@ class TestServiceOpen:
 
         with (
             patch('fused_memory.maintenance._utils.FusedMemoryConfig') as config_cls,
-            patch('fused_memory.services.memory_service.MemoryService') as service_cls,
+            patch(SERVICE_CLASS) as service_cls,
             pytest.raises(ValueError, match='write'),
         ):
             async with _as_an_unchecked_caller(open_as='write'):
@@ -413,3 +450,89 @@ class TestServiceOpen:
 
         config_cls.assert_not_called()
         service_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_given_recon_ledger_reaches_the_constructor(self, mock_config):
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+
+        ledger = MagicMock()
+
+        with patch(SERVICE_CLASS, _service_class(_recording_service([]))) as service_cls:
+            async with maintenance_service(
+                config=mock_config, open_as=ServiceOpen.NONE, recon_ledger=ledger,
+            ):
+                pass
+
+        _assert_built_with_the_live_collaborators(service_cls, mock_config, recon_ledger=ledger)
+
+
+# ---------------------------------------------------------------------------
+# Boundary row 5c: what each opening opens, on a REAL service over doubles
+# ---------------------------------------------------------------------------
+
+
+def _worker_tasks() -> list[asyncio.Task]:
+    return [t for t in asyncio.all_tasks() if t.get_name().startswith('dq-worker-')]
+
+
+def _journal_db(config) -> bool:
+    return (resolve_data_dir(config) / 'write_journal.db').exists()
+
+
+async def _queue_counts(service) -> dict[str, int]:
+    return (await service.durable_queue.get_stats())['counts']
+
+
+@pytest.fixture
+def graphiti(monkeypatch) -> AsyncMock:
+    """maintenance_service builds a real MemoryService whose backends are doubles."""
+    graphiti = AsyncMock()
+    monkeypatch.setattr(
+        SERVICE_CLASS, functools.partial(MemoryService, graphiti=graphiti, mem0=AsyncMock()),
+    )
+    return graphiti
+
+
+class TestEachOpeningOnARealService:
+    """FULL opens the journal and the queue store; READS and NONE open no queue store."""
+
+    @pytest.mark.asyncio
+    async def test_full_opens_the_journal_and_the_queue_store_and_runs_no_worker(
+        self, graphiti, mock_config,
+    ):
+        from fused_memory.maintenance._utils import maintenance_service
+
+        await seed_queue_store(mock_config.queue.data_dir, pending=2)
+
+        async with maintenance_service(config=mock_config) as (_, service):
+            assert _journal_db(mock_config)
+            graphiti.initialize.assert_awaited_once()
+            counts = await poll_until_stable(lambda: _queue_counts(service), settle=0.3)
+            assert counts == {'pending': 2}
+            assert _worker_tasks() == []
+
+    @pytest.mark.asyncio
+    async def test_reads_opens_no_queue_store_and_cannot_start(self, graphiti, mock_config):
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+
+        async with maintenance_service(
+            config=mock_config, open_as=ServiceOpen.READS,
+        ) as (_, service):
+            graphiti.initialize.assert_awaited_once_with(skip_maintenance=True)
+            with pytest.raises(RuntimeError):
+                await service.durable_queue.get_stats()
+            with pytest.raises(RuntimeError):
+                await service.start()
+            assert _worker_tasks() == []
+
+    @pytest.mark.asyncio
+    async def test_none_opens_nothing_and_cannot_start(self, graphiti, mock_config):
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+
+        async with maintenance_service(
+            config=mock_config, open_as=ServiceOpen.NONE,
+        ) as (_, service):
+            graphiti.initialize.assert_not_awaited()
+            assert not _journal_db(mock_config)
+            with pytest.raises(RuntimeError):
+                await service.start()

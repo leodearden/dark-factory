@@ -7733,80 +7733,20 @@ class TestSearchIncludePlannedPassthrough:
         )
 
 
-class TestInitializeLifecycleConflict:
-    """step-29/30: initialize() must not overwrite an externally-set registry."""
-
-    @pytest.mark.asyncio
-    async def test_external_registry_preserved_after_initialize(self, service, mock_config):
-        """If set_planned_registry() was called before initialize(), the external
-        registry must be preserved. Currently FAILS because initialize() unconditionally
-        creates a new registry, replacing the external one.
-        """
-        # Simulate external wiring via set_planned_registry()
-        external_registry = MagicMock()
-        external_registry.initialize = AsyncMock()
-        service.set_planned_registry(external_registry)
-
-        # Patch DurableWriteQueue and PlannedEpisodeRegistry so we can call initialize()
-        # without real backends. The key contract: when planned_episode_registry is already
-        # set externally, initialize() must NOT create a new one.
-        mock_registry_inst = MagicMock()
-        mock_registry_inst.initialize = AsyncMock()
-        MockRegistryCls = MagicMock(return_value=mock_registry_inst)
-
-        mock_dq_inst = MagicMock()
-        mock_dq_inst.initialize = AsyncMock()
-        mock_dq_inst.register_callback = MagicMock()
-
-        with (
-            patch.object(service.graphiti, 'initialize', new_callable=AsyncMock),
-            patch('fused_memory.services.memory_service.DurableWriteQueue', return_value=mock_dq_inst),
-            patch(
-                'fused_memory.services.planned_episode_registry.PlannedEpisodeRegistry',
-                MockRegistryCls,
-            ),
-        ):
-            await service.initialize()
-
-        # The externally-set registry must be the one that's still in place
-        assert service.planned_episode_registry is external_registry, (
-            'initialize() must not replace an externally-set registry'
-        )
-        # PlannedEpisodeRegistry constructor must NOT have been called
-        MockRegistryCls.assert_not_called()
-
-
-class TestInitializeQueueTransientConfigWiring:
-    """Task 1936: initialize() must forward QueueConfig's error-aware retry
+class TestQueueTransientConfigWiring:
+    """Task 1936: the constructor forwards QueueConfig's error-aware retry
     fields (transient_max_attempts, transient_error_names) into the
-    DurableWriteQueue construction.
+    DurableWriteQueue it builds.
     """
 
-    @pytest.mark.asyncio
-    async def test_transient_retry_config_forwarded(self, service, mock_config):
+    def test_transient_retry_config_forwarded(self, mock_config, build_memory_service):
         mock_config.queue.transient_max_attempts = 999
         mock_config.queue.transient_error_names = ['SentinelTransientError']
 
-        mock_registry_inst = MagicMock()
-        mock_registry_inst.initialize = AsyncMock()
-        MockRegistryCls = MagicMock(return_value=mock_registry_inst)
-
-        mock_dq_inst = MagicMock()
-        mock_dq_inst.initialize = AsyncMock()
-        mock_dq_inst.register_callback = MagicMock()
-
-        with (
-            patch.object(service.graphiti, 'initialize', new_callable=AsyncMock),
-            patch(
-                'fused_memory.services.memory_service.DurableWriteQueue',
-                return_value=mock_dq_inst,
-            ) as MockDurableWriteQueueCls,
-            patch(
-                'fused_memory.services.planned_episode_registry.PlannedEpisodeRegistry',
-                MockRegistryCls,
-            ),
-        ):
-            await service.initialize()
+        with patch(
+            'fused_memory.services.memory_service.DurableWriteQueue',
+        ) as MockDurableWriteQueueCls:
+            build_memory_service(mock_config)
 
         MockDurableWriteQueueCls.assert_called_once()
         kwargs = MockDurableWriteQueueCls.call_args.kwargs
@@ -15246,18 +15186,15 @@ class TestReferentScanNarrowsWithTheProjectRegistry:
         assert self._batched_refs(service) == [self.REIFY_REF]
 
 
-class TestSetKnownProjectsLogsTheWireUp:
-    """One INFO line per wire-up, naming whether referent narrowing is ACTIVE.
+class TestConstructionLogsTheProjectRegistry:
+    """One INFO line at construction, naming whether referent narrowing is ACTIVE.
 
-    `set_known_projects` is the single injection point every caller goes
-    through (the constructor's env seed, `server/main.py` and tests), so a
-    future second caller cannot bypass the report by wiring the registry
-    somewhere else.
-
-    The PERMISSIVE arm is logged too, and is the one an operator most needs:
-    with DASHBOARD_KNOWN_PROJECT_ROOTS unset the constructor's seed is empty
-    until startup wiring, so an empty registry is a real and easily-missed
-    window — and while it lasts, every producer scan silently stays permissive.
+    The registry is a constructor argument, so the line describes the state the
+    service runs with for its whole life.  The PERMISSIVE arm is logged too, and
+    is the one an operator most needs: while the registry is empty every
+    producer referent scan silently stays permissive.  The line also says
+    whether a task backend is wired, since the dependency-direction check is
+    skipped without one.
     """
 
     @staticmethod
@@ -15274,42 +15211,46 @@ class TestSetKnownProjectsLogsTheWireUp:
         Mirrors the sibling `logger.info` in `_verify_episode_referents`'
         unregistered-qualifier arm: a message template plus ONE dict argument.
         """
-        assert record.args, f'no structured argument on the wire-up record: {record!r}'
+        assert record.args, f'no structured argument on the construction record: {record!r}'
         fields = record.args[0] if isinstance(record.args, tuple) else record.args
         assert isinstance(fields, dict), f'expected a structured dict, got {fields!r}'
         return fields
 
-    def test_a_populated_registry_reports_narrowing_active(self, service, caplog):
+    def _built_with(self, caplog, build_memory_service, mock_config, **collaborators) -> dict:
         with caplog.at_level(logging.INFO):
-            service.set_known_projects({f'proj{n}': f'/root/proj{n}' for n in range(9)})
-
+            build_memory_service(mock_config, **collaborators)
         records = self._records(caplog)
         assert len(records) == 1, records
-        fields = self._fields(records[0])
+        return self._fields(records[0])
+
+    def test_a_populated_registry_reports_narrowing_active(
+        self, caplog, build_memory_service, mock_config,
+    ):
+        fields = self._built_with(
+            caplog, build_memory_service, mock_config,
+            known_projects={f'proj{n}': f'/root/proj{n}' for n in range(9)},
+        )
+
         assert fields['known_project_count'] == 9
         assert fields['referent_narrowing'] == 'active'
 
-    @pytest.mark.parametrize('registry', [{}, None], ids=['empty', 'none'])
-    def test_an_unpopulated_registry_still_reports_and_says_permissive(
-        self, service, caplog, registry
+    def test_an_empty_registry_still_reports_and_says_permissive(
+        self, caplog, build_memory_service, mock_config,
     ):
-        with caplog.at_level(logging.INFO):
-            service.set_known_projects(registry)
+        fields = self._built_with(caplog, build_memory_service, mock_config, known_projects={})
 
-        records = self._records(caplog)
-        assert len(records) == 1, records
-        fields = self._fields(records[0])
         assert fields['known_project_count'] == 0
         assert fields['referent_narrowing'] == 'permissive'
 
-    def test_a_rewire_reports_the_last_call_not_a_stale_one(self, service, caplog):
-        """Called twice, the second report describes the state the second call
-        left behind — a re-wire must not read stale."""
-        with caplog.at_level(logging.INFO):
-            service.set_known_projects({'proj1': '/root/proj1'})
-            service.set_known_projects({})
+    @pytest.mark.parametrize(
+        ('taskmaster', 'reported'), [(None, 'absent'), (MagicMock(), 'wired')],
+        ids=['absent', 'wired'],
+    )
+    def test_the_task_backend_is_reported(
+        self, caplog, build_memory_service, mock_config, taskmaster, reported,
+    ):
+        fields = self._built_with(
+            caplog, build_memory_service, mock_config, taskmaster=taskmaster,
+        )
 
-        records = self._records(caplog)
-        assert len(records) == 2, records
-        assert self._fields(records[-1])['known_project_count'] == 0
-        assert self._fields(records[-1])['referent_narrowing'] == 'permissive'
+        assert fields['task_backend'] == reported

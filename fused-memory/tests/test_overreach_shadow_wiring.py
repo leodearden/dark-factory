@@ -28,13 +28,14 @@ from fused_memory.services.overreach_shadow import (
     ShadowJob,
     open_overreach_shadow,
 )
+from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 
 RULING = 'RULING (Leo, 2026-09-01, esc-1-2): the angular gate narrows to ANGLE only.'
 GROUP = 'dark_factory'
 
 
-def _service(build_memory_service, config) -> MemoryService:
-    svc = build_memory_service(config, graphiti=MagicMock(), mem0=MagicMock())
+def _service(build_memory_service, config, **collaborators) -> MemoryService:
+    svc = build_memory_service(config, graphiti=MagicMock(), mem0=MagicMock(), **collaborators)
     svc.graphiti.initialize = AsyncMock()
     svc.graphiti.close = AsyncMock()
     svc.graphiti.add_episode = AsyncMock(return_value=SimpleNamespace(
@@ -48,7 +49,9 @@ def _service(build_memory_service, config) -> MemoryService:
 
 @pytest.fixture
 def service(build_memory_service, mock_config):
-    svc = _service(build_memory_service, mock_config)
+    registry = MagicMock(spec=PlannedEpisodeRegistry)
+    registry.close = AsyncMock()
+    svc = _service(build_memory_service, mock_config, planned_registry=registry)
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     svc.durable_queue.close = AsyncMock()
@@ -314,16 +317,9 @@ class TestLifecycle:
 
     @staticmethod
     async def _initialize(service: MemoryService, opener: AsyncMock) -> MagicMock:
-        queue = MagicMock()
+        queue = service.durable_queue
         queue.initialize = AsyncMock()
-        registry = MagicMock()
-        registry.initialize = AsyncMock()
         service.graphiti.initialize = AsyncMock()
-        with (
-            patch('fused_memory.services.memory_service.DurableWriteQueue', return_value=queue),
-            patch('fused_memory.services.planned_episode_registry.PlannedEpisodeRegistry',
-                  MagicMock(return_value=registry)),
-            patch('fused_memory.services.memory_service.open_overreach_shadow', opener),
-        ):
+        with patch('fused_memory.services.memory_service.open_overreach_shadow', opener):
             await service.initialize()
         return queue
