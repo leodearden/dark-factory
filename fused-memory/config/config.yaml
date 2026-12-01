@@ -364,10 +364,16 @@ write_journal:
 # max_file_bytes = 6 GiB is ~3.85 GB above the 2026-12-01 size: normal growth
 # crosses it in ~5-6 months (~2027-05), a per-read-journalling regression in
 # ~8 days. `auto_vacuum` is NONE, so the file never shrinks without an offline
-# VACUUM.
+# VACUUM. At a normal-growth crossing, though, the freelist is near zero (1,013
+# pages at 2026-12-01), so a VACUUM only repacks live pages: the 2026-11-19 one
+# took 2.65 GB of them to 2.32 GB (~12%), about a month of growth for ~20-30 min
+# of fused-memory downtime. Answer that crossing by re-measuring and
+# re-anchoring here (or revisiting the write_journal retention above), not by a
+# reclaim.
 #
-# max_rows_inserted_per_day = 75,000 is ~7.5x the highest post-reclaim day
-# (10,055) and ~12x the 7-day mean, and still clears the 55,791 October burst.
+# max_rows_inserted_per_day = 75,000 is ~6.2x the highest day since the October
+# burst ended (12,033, 11-02) and ~12x the 7-day mean, and still clears the
+# 55,791 October burst.
 # A regression to per-read journalling crosses it within ~2 h of trailing
 # window. It clears by itself when the rate falls.
 #

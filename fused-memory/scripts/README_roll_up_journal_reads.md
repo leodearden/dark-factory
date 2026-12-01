@@ -241,7 +241,10 @@ systemctl --user enable --now fused-memory.service
 ## Expected task-3311 growth-alarm behaviour
 
 The `write_journal_growth_alarm` ceilings in `fused-memory/config/config.yaml`
-were re-anchored on the post-5405 volume:
+were re-anchored on the post-5405 volume. The two bullets below record the
+one-time 5405 deploy, from fused-memory's first run of the 5405 build
+(2026-10-19) to the reclaim (2026-11-19). Both transients are over: a crossing
+now is real.
 
 - **Insert rate** (`max_rows_inserted_per_day`): clears by itself once
   fused-memory runs the 5405 build, because counted reads insert no
@@ -262,7 +265,8 @@ were re-anchored on the post-5405 volume:
 Task 7027 re-measured on 2026-12-01, 12 days after the reclaim. Bytes/day
 (~22 MB) and inserts/day (trailing-7d mean 6,392) were both below the
 projection under Measured, and neither ceiling moved. The current measured
-basis lives in the `write_journal_growth_alarm` block of
+basis, including why a normal-growth size crossing calls for a re-measure
+rather than this reclaim, lives in the `write_journal_growth_alarm` block of
 `fused-memory/config/config.yaml`.
 
 ---
