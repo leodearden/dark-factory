@@ -1804,6 +1804,28 @@ class SearchResults(list):
         )
 
 
+def _search_result_summary(results: SearchResults, project_id: str) -> dict[str, Any]:
+    """The journaled ``result_summary`` of a causation-tagged ``MemoryService.search``.
+
+    The second producer of the shape whose single home is
+    ``read_telemetry.py::summarize_search_results`` (INV-5). It summarises the
+    RAW results, unlike the MCP tool site's GROUPED payload: grouping is applied
+    only at the MCP boundary, so below it the raw list is what the caller gets.
+    A telemetry fault must never break a search, so a raising summariser falls
+    back to the full envelope marked ``telemetry_error``, never a bare count.
+    """
+    try:
+        return summarize_search_results(results, failed_stores=results.failed_stores)
+    except Exception:
+        logger.warning(
+            'search telemetry FAILED for project=%s; journalling the '
+            'telemetry_error envelope',
+            project_id,
+            exc_info=True,
+        )
+        return fallback_search_summary(len(results), failed_stores=results.failed_stores)
+
+
 @dataclass
 class ReconcileStats:
     """Aggregated counts from one ``_reconcile_episode_identity`` run.
@@ -7553,7 +7575,40 @@ class MemoryService:
         searches are anchored too, unlike the SUPPRESSING grouped read, which
         PRD V2 bars from this seam precisely because it would blind these same
         machine consumers with no way to opt out.
+
+        A call carrying ``causation_id`` (the reconciliation paths) journals
+        one ``kind='read'`` row; a degraded, raising or cancelled search
+        journals it as failed.
         """
+        run_search = functools.partial(
+            self._search_unjournaled, query, project_id, categories, stores, limit,
+            agent_id, session_id, include_planned, anchor_topics,
+        )
+        if not causation_id:
+            return await run_search()
+        async with self._journaled_op(
+            'search', {**summarize_search_query(query), 'limit': limit},
+            kind='read', source='mcp_tool', project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            results = await run_search()
+            op.result_summary = _search_result_summary(results, project_id)
+            if results.degraded:
+                op.fail('degraded: ' + ', '.join(results.failed_stores))
+        return results
+
+    async def _search_unjournaled(
+        self,
+        query: str,
+        project_id: str,
+        categories: list[str] | None,
+        stores: list[str] | None,
+        limit: int,
+        agent_id: str | None,
+        session_id: str | None,
+        include_planned: bool,
+        anchor_topics: bool,
+    ) -> SearchResults:
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
 
         # Determine routing
@@ -7876,53 +7931,6 @@ class MemoryService:
 
         degraded = bool(failed_stores)
         final = results[:limit]
-
-        # Log search when causation_id is present (recon paths)
-        if causation_id:
-            # The SECOND producer of the shape whose single home is
-            # fused_memory/services/read_telemetry.py::summarize_search_results
-            # (INV-5).  This site summarises the RAW `final` list, unlike the MCP
-            # tool site which summarises the GROUPED payload — correct in both
-            # places, because grouping is applied only at the MCP boundary, so
-            # below it the raw list IS what the caller receives.
-            #
-            # failed_stores is handed to the summariser rather than bolted onto
-            # its output: read_telemetry owns degraded/failed_stores so all
-            # three producers stamp it by one rule (it used to be added here
-            # unconditionally, only-when-degraded at the MCP site, and never at
-            # the hint site).
-            degraded_stores = [s.value for s in failed_stores]
-            try:
-                search_summary: dict[str, Any] = summarize_search_results(
-                    final, failed_stores=degraded_stores,
-                )
-            except Exception:
-                # A telemetry fault must never break a search.  The fallback is
-                # the FULL envelope marked telemetry_error, not a bare count, so
-                # a consumer can tell a broken summariser from a search that
-                # showed nothing.
-                logger.warning(
-                    'search telemetry FAILED for project=%s; journalling the '
-                    'telemetry_error envelope',
-                    project_id,
-                    exc_info=True,
-                )
-                search_summary = fallback_search_summary(
-                    len(final), failed_stores=degraded_stores,
-                )
-            await self._write_journal.log_write_op(
-                write_op_id=str(uuid_mod.uuid4()),
-                causation_id=causation_id,
-                source='mcp_tool',
-                operation='search',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                kind='read',
-                params={**summarize_search_query(query), 'limit': limit},
-                result_summary=search_summary,
-                success=not degraded,
-            )
 
         return SearchResults(
             final,
