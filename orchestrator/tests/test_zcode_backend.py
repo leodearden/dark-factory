@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from _operator_home_fixture import OPERATOR_EMAIL, OPERATOR_IGNORED_FILE, write_operator_home
 from _plan_tools_mcp_fixture import plan_tools_mcp
-from _zcode_fixture import BASE_URL, measured_output
+from _zcode_fixture import BASE_URL, measured_output, refused_stderr
 from shared.cli_invoke import SubprocessResult, is_timed_out_with_progress
 from shared.process_cost import ProcessCostBasis
 
@@ -301,6 +301,42 @@ class TestParseZCodeOutput:
         assert 'boom' in result.output
         assert 'partial reply text' not in result.output
         assert result.stderr == 'Error: boom'
+
+    def test_an_error_exit_carries_the_provider_response_status(self):
+        cost_of, _ = _recording_cost_of()
+        result = parse_zcode_output(
+            _subprocess_result(stdout='', stderr=refused_stderr(429), returncode=1),
+            cost_of=cost_of,
+        )
+        assert result.success is False
+        assert result.api_error_status == 429
+
+    def test_the_last_response_status_in_stderr_wins(self):
+        cost_of, _ = _recording_cost_of()
+        result = parse_zcode_output(
+            _subprocess_result(
+                stdout='', stderr=refused_stderr(503) + refused_stderr(429), returncode=1,
+            ),
+            cost_of=cost_of,
+        )
+        assert result.api_error_status == 429
+
+    def test_an_error_exit_without_a_response_status_carries_none(self):
+        cost_of, _ = _recording_cost_of()
+        result = parse_zcode_output(
+            _subprocess_result(stdout='', stderr='Error: boom', returncode=1),
+            cost_of=cost_of,
+        )
+        assert result.api_error_status is None
+
+    def test_a_timed_out_run_carries_the_provider_response_status(self):
+        cost_of, _ = _recording_cost_of()
+        result = parse_zcode_output(
+            _subprocess_result(stderr=refused_stderr(529), returncode=-9, timed_out=True),
+            cost_of=cost_of,
+        )
+        assert result.success is False
+        assert result.api_error_status == 529
 
     def test_empty_stdout_is_an_empty_output_failure(self):
         cost_of, _ = _recording_cost_of()
