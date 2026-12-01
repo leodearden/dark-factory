@@ -183,7 +183,11 @@ from orchestrator.merge_halt_escalation import (
     build_merge_halt_escalation_text,
     submit_halt_owning_escalation,
 )
-from orchestrator.merge_lane.gates import PlanFilesTouchedResult, declaration_coverage
+from orchestrator.merge_lane.gates import (
+    PlanFilesTouchedResult,
+    check_descope_dispositions,
+    declaration_coverage,
+)
 from orchestrator.merge_lane.landed_outbox import LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     LandingReason,
@@ -12674,6 +12678,28 @@ class TaskWorkflow:
 
         return True
 
+    async def _refuse_unhonoured_descope(self, *, merge_phase: bool) -> WorkflowOutcome | None:
+        """γ: block a submission whose orphan/revert descope records the branch contradicts (PRD C6/D13)."""
+        assert self.worktree is not None
+        verdict = await check_descope_dispositions(
+            self.plan or {}, self.worktree, self.config.git.main_branch,
+            escalation_queue=self.escalation_queue, task_id=self.task_id,
+        )
+        if verdict.passed:
+            return None
+        reason = verdict.reason()
+        self._last_merge_block_reason = reason
+        self._last_merge_failure_category = EscalationCategory.DESCOPE_DISPOSITION_NOT_HONOURED.value
+        self._last_merge_failure_cause_hint = reason
+        return await self._mark_blocked(
+            reason,
+            detail=verdict.detail(),
+            merge_phase=merge_phase,
+            category=EscalationCategory.DESCOPE_DISPOSITION_NOT_HONOURED,
+            suggested_action='honour_descope_disposition_on_branch',
+            evidence=verdict.evidence(),
+        )
+
     async def _try_narrow_plan(self, not_touched: list[str]) -> bool:
         """Give the architect ONE chance to narrow the plan after the
         merge gate flagged declared-but-untouched files.
@@ -13170,6 +13196,10 @@ class TaskWorkflow:
                         self.event_store, self.task_id,
                         OutcomeKind.plan_files_narrowed,
                     )
+
+        refused = await self._refuse_unhonoured_descope(merge_phase=merge_phase)
+        if refused is not None:
+            return refused
 
         # Belt-and-braces rebind (task-1923): re-assert refs/heads/task/<id>
         # == self.worktree HEAD immediately before every enqueue so the named

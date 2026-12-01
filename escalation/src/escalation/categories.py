@@ -39,6 +39,8 @@ class EscalationCategory(StrEnum):
     CURATOR_ZOT_DUPLICATE = 'curator_zot_duplicate'
     DEPENDENCY_CAPABILITY = 'dependency_capability'
     DEPENDENCY_DISCOVERED = 'dependency_discovered'
+    DESCOPE_DISPOSITION_NOT_HONOURED = 'descope_disposition_not_honoured'
+    DESCOPE_GATE_GIT_ERROR = 'descope_gate_git_error'
     DESIGN_CONCERN = 'design_concern'
     DURABLE_WRITE_DEAD_LETTER = 'durable_write_dead_letter'
     ENTITY_MINT_STORM = 'entity_mint_storm'

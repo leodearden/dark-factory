@@ -25,15 +25,28 @@ import posixpath
 import re
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation, EvidenceEntry
+from shared.storm_counter import StormCounter
+
+from orchestrator import plan_descope
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import _INDEX_LOCK_STALE_FLOOR_S, GitOps, _run
 from orchestrator.index_lock_liveness import GitProcessScan, diagnose_index_lock
+from orchestrator.merge_lane.branch_range import (
+    BranchRange,
+    RestorationProbe,
+    patch_id_of,
+    snapshot_branch_range,
+)
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
+from orchestrator.merge_lane.git_read import GitReadFailed, resolve_commit_or_none_in
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence
 from orchestrator.merge_lane.reverify_gate_decision import (
     MAX_LOGGED_OVERLAP_PATHS,
@@ -56,6 +69,8 @@ from orchestrator.verify_evidence import GREEN_OUTCOMES, Leg, module_leg_name, u
 from orchestrator.verify_plan import full_suite_type_check_modules, merge_breadth_is_full
 
 if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+
     from orchestrator.config import ModuleConfig, OrchestratorConfig
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -3031,6 +3046,332 @@ async def _attribute_rebase_drops(
         if covering:
             attributed[entry] = covering
     return attributed
+
+
+DESCOPE_NOT_HONOURED_REASON_PREFIX = 'descope disposition not honoured'
+_DESCOPE_REMEDIES: Mapping[str, str] = MappingProxyType({
+    plan_descope.DescopeDisposition.ORPHAN: (
+        'remove the commit, and any rebased twin of it, from the branch'
+    ),
+    plan_descope.DescopeDisposition.REVERT: (
+        'in a later commit, restore at least one file it changed to its content before it'
+    ),
+})
+_DESCOPE_CHECKED_DISPOSITIONS: frozenset[str] = frozenset(_DESCOPE_REMEDIES)
+_DESCOPE_UNCHECKED_DISPOSITIONS: frozenset[str] = frozenset({
+    plan_descope.DescopeDisposition.RIDE_ALONG,
+})
+
+
+def _require_every_disposition_classified() -> None:
+    unclassified = (
+        plan_descope.DESCOPE_DISPOSITIONS
+        - _DESCOPE_CHECKED_DISPOSITIONS - _DESCOPE_UNCHECKED_DISPOSITIONS
+    )
+    if unclassified:
+        raise RuntimeError(
+            f'descope disposition(s) {sorted(unclassified)} have no γ ruling: give each a '
+            'remedy in _DESCOPE_REMEDIES or list it in _DESCOPE_UNCHECKED_DISPOSITIONS'
+        )
+
+
+_require_every_disposition_classified()
+
+
+@dataclass(frozen=True)
+class UnhonouredDescope:
+    """A descope record the branch contradicts: *commit* still lands, as *landed_as*."""
+
+    step_id: str
+    commit: str
+    disposition: str
+    landed_as: str
+
+    def to_evidence(self, head: str | None) -> EvidenceEntry:
+        return {
+            'observation': (
+                f'descoped step {self.step_id} records commit {self.commit} as '
+                f'{self.disposition}, yet the branch lands it as {self.landed_as}'
+            ),
+            'measured_at': f'HEAD={head}',
+            'ref': self.landed_as,
+        }
+
+
+@dataclass(frozen=True)
+class DescopeDispositionVerdict:
+    """:func:`check_descope_dispositions`' answer; :meth:`reason` is rebase-stable."""
+
+    unhonoured: tuple[UnhonouredDescope, ...] = ()
+    unresolvable: tuple[plan_descope.DescopedStep, ...] = ()
+    invalid_records: tuple[str, ...] = ()
+    fail_open: GitReadFailed | None = None
+    head: str | None = None
+
+    @property
+    def passed(self) -> bool:
+        return not self.unhonoured
+
+    def reason(self) -> str:
+        records = sorted(
+            f'step {u.step_id} commit {u.commit} disposition {u.disposition}'
+            for u in self.unhonoured
+        )
+        remedies = ' '.join(
+            f'To honour {disposition}: {_DESCOPE_REMEDIES[disposition]}.'
+            for disposition in sorted({u.disposition for u in self.unhonoured})
+        )
+        return f'{DESCOPE_NOT_HONOURED_REASON_PREFIX}: {"; ".join(records)}. {remedies}'
+
+    def detail(self) -> str:
+        lines = [self.reason(), '', f'Measured at HEAD={self.head}.']
+        lines += [
+            f'- step {u.step_id}: recorded {u.commit} ({u.disposition}) lands as {u.landed_as}'
+            for u in self.unhonoured
+        ]
+        lines += [
+            f'- step {e.step_id}: recorded {e.commit} does not resolve; not checked'
+            for e in self.unresolvable
+        ]
+        lines += [f'- invalid descope record: {msg}' for msg in self.invalid_records]
+        return '\n'.join(lines)
+
+    def evidence(self) -> list[EvidenceEntry]:
+        return [u.to_evidence(self.head) for u in self.unhonoured]
+
+
+class DescopeGateTally:
+    """Process-lifetime counts behind :func:`check_descope_dispositions`; fail-opens feed its storm escape."""
+
+    WINDOW_SECS = 86400.0
+    STORM_THRESHOLD = 2
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._unresolvable = 0
+        self._fail_opens = StormCounter(time_provider=clock)
+
+    def record_unresolvable(self, n: int) -> None:
+        self._unresolvable += n
+
+    @property
+    def unresolvable_total(self) -> int:
+        return self._unresolvable
+
+    def record_fail_open(self) -> int:
+        """Charge one fail-open; return how many fall in the trailing window."""
+        return self._fail_opens.observe(window_seconds=self.WINDOW_SECS)
+
+
+DESCOPE_GATE_TALLY = DescopeGateTally()
+DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL = '__descope_gate_git_error_storm__'
+_DESCOPE_GATE_STORM_ROLE = 'orchestrator-descope-gate'
+_DESCOPE_STORM_STDERR_CHARS = 1000
+
+
+def _descope_gate_storm_escalation(
+    escalation_queue: EscalationQueue, *, observed: int, failure: GitReadFailed,
+) -> Escalation:
+    window_hours = DescopeGateTally.WINDOW_SECS / 3600.0
+    summary = (
+        f'Descope-disposition gate failed open {observed} times in the trailing '
+        f'{window_hours:.0f}h (threshold {DescopeGateTally.STORM_THRESHOLD}): '
+        'orphan/revert dispositions are NOT being checked'
+    )
+    detail = (
+        f'Fail-opens in the window: {observed}\n'
+        f'Window: {DescopeGateTally.WINDOW_SECS:.0f}s; threshold: '
+        f'{DescopeGateTally.STORM_THRESHOLD}\n'
+        f'Latest failing command: {" ".join(failure.command)}\n'
+        f'Its stderr: {failure.stderr.strip()[:_DESCOPE_STORM_STDERR_CHARS]}\n'
+        '\n'
+        'While this holds, the gate at merge submission '
+        '(orchestrator/src/orchestrator/merge_lane/gates.py::check_descope_dispositions, '
+        'PRD plans/task-amendment-delivery-prd.md C6) is NOT checking orphan/revert '
+        'descope dispositions: a descoped commit can land. Filed against a synthetic '
+        f'sentinel ({DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL}), never a real task.'
+    )
+    return Escalation(
+        id=escalation_queue.make_id(DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL),
+        task_id=DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL,
+        agent_role=_DESCOPE_GATE_STORM_ROLE,
+        severity='blocking',
+        category=EscalationCategory.DESCOPE_GATE_GIT_ERROR,
+        summary=summary,
+        detail=detail,
+        suggested_action=(
+            'Investigate git health in the task worktrees (unresolvable main ref, '
+            'index locks, corrupt objects), then resolve this escalation.'
+        ),
+        level=1,
+    )
+
+
+def file_descope_gate_git_error_storm(
+    escalation_queue: EscalationQueue | None, *, observed: int, failure: GitReadFailed,
+) -> bool:
+    """Best-effort, deduped L1 once γ's fail-opens reach the storm threshold (INV-4); True iff filed."""
+    if observed < DescopeGateTally.STORM_THRESHOLD:
+        return False
+    if escalation_queue is None:
+        return False
+    try:
+        if escalation_queue.has_open_l1(
+            DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL,
+            category=EscalationCategory.DESCOPE_GATE_GIT_ERROR,
+        ):
+            return False
+        esc = _descope_gate_storm_escalation(
+            escalation_queue, observed=observed, failure=failure,
+        )
+        escalation_queue.submit(esc)
+    except Exception:
+        logger.warning(
+            'descope-dispositions: failed to file the git-error storm escalation '
+            '(%d fail-opens observed); continuing without it', observed, exc_info=True,
+        )
+        return False
+    logger.warning(
+        'descope-dispositions: filed storm escalation %s (%d fail-opens in %.0fs)',
+        esc.id, observed, DescopeGateTally.WINDOW_SECS,
+    )
+    return True
+
+
+def _failed_open(
+    failure: GitReadFailed,
+    *,
+    task_id: str,
+    tally: DescopeGateTally,
+    escalation_queue: EscalationQueue | None,
+    unresolvable: tuple[plan_descope.DescopedStep, ...],
+    invalid: tuple[str, ...],
+) -> DescopeDispositionVerdict:
+    logger.warning(
+        'descope-dispositions: git error, failing open task_id=%s command=%r stderr=%s',
+        task_id, failure.command, failure.stderr.strip()[:_DESCOPE_STORM_STDERR_CHARS],
+    )
+    observed = tally.record_fail_open()
+    file_descope_gate_git_error_storm(escalation_queue, observed=observed, failure=failure)
+    return DescopeDispositionVerdict(
+        fail_open=failure, unresolvable=unresolvable, invalid_records=invalid,
+    )
+
+
+def _checked_entries(
+    entries: Iterable[plan_descope.DescopedStep],
+) -> tuple[plan_descope.DescopedStep, ...]:
+    return tuple(e for e in entries if e.disposition in _DESCOPE_CHECKED_DISPOSITIONS)
+
+
+def _log_invalid_records(task_id: str, invalid: tuple[str, ...]) -> None:
+    for message in invalid:
+        logger.warning(
+            'descope-dispositions: invalid descope record, not checked task_id=%s: %s',
+            task_id, message,
+        )
+
+
+def _count_unresolvable(
+    unresolvable: tuple[plan_descope.DescopedStep, ...], *, task_id: str, tally: DescopeGateTally,
+) -> None:
+    tally.record_unresolvable(len(unresolvable))
+    for entry in unresolvable:
+        logger.warning(
+            'descope-dispositions: recorded commit does not resolve, not checked '
+            'task_id=%s step_id=%s commit=%s disposition=%s unresolvable_total=%d',
+            task_id, entry.step_id, entry.commit, entry.disposition, tally.unresolvable_total,
+        )
+
+
+async def _resolve_entries(
+    checkout: Path, entries: tuple[plan_descope.DescopedStep, ...],
+) -> tuple[tuple[tuple[plan_descope.DescopedStep, str], ...], tuple[plan_descope.DescopedStep, ...]]:
+    resolved: list[tuple[plan_descope.DescopedStep, str]] = []
+    unresolvable: list[plan_descope.DescopedStep] = []
+    for entry in entries:
+        sha = await resolve_commit_or_none_in(checkout, entry.commit)
+        if sha is None:
+            unresolvable.append(entry)
+        else:
+            resolved.append((entry, sha))
+    return tuple(resolved), tuple(unresolvable)
+
+
+def _landings(
+    entry: plan_descope.DescopedStep, pid: str | None, branch: BranchRange,
+) -> tuple[str, ...]:
+    twins = branch.twins(pid)
+    return tuple(
+        sha for sha in branch.commits
+        if plan_descope.commits_match(entry.commit, sha) or sha in twins
+    )
+
+
+async def _judge(
+    entry: plan_descope.DescopedStep, sha: str, branch: BranchRange,
+    checkout: Path, probe: RestorationProbe,
+) -> UnhonouredDescope | None:
+    landings = _landings(entry, await patch_id_of(checkout, sha), branch)
+    if not landings:
+        return None
+    reverted = entry.disposition == plan_descope.DescopeDisposition.REVERT
+    if reverted and await probe.any_path_restored_after(landings[0]):
+        return None
+    return UnhonouredDescope(
+        step_id=entry.step_id, commit=entry.commit,
+        disposition=entry.disposition, landed_as=landings[0],
+    )
+
+
+async def _judge_all(
+    resolved: tuple[tuple[plan_descope.DescopedStep, str], ...],
+    checkout: Path, main_ref: str,
+) -> tuple[tuple[UnhonouredDescope, ...], str]:
+    branch = await snapshot_branch_range(checkout, main_ref)
+    probe = RestorationProbe(checkout, branch.head)
+    judged = [await _judge(entry, sha, branch, checkout, probe) for entry, sha in resolved]
+    return tuple(u for u in judged if u is not None), branch.head
+
+
+async def check_descope_dispositions(
+    plan: Mapping,
+    checkout: Path,
+    main_ref: str,
+    *,
+    escalation_queue: EscalationQueue | None,
+    task_id: str,
+    tally: DescopeGateTally = DESCOPE_GATE_TALLY,
+) -> DescopeDispositionVerdict:
+    """γ: every orphan/revert descope record is true of ``merge-base(main, HEAD)..HEAD`` (PRD C6)."""
+    entries, invalid = plan_descope.parse_descoped_steps(plan.get(plan_descope.DESCOPED_STEPS_KEY))
+    _log_invalid_records(task_id, invalid)
+    checked = _checked_entries(entries)
+    if not checked:
+        return DescopeDispositionVerdict(invalid_records=invalid)
+    failing_open = functools.partial(
+        _failed_open, task_id=task_id, tally=tally,
+        escalation_queue=escalation_queue, invalid=invalid,
+    )
+    try:
+        resolved, unresolvable = await _resolve_entries(checkout, checked)
+    except GitReadFailed as exc:
+        return failing_open(exc, unresolvable=())
+    _count_unresolvable(unresolvable, task_id=task_id, tally=tally)
+    if not resolved:
+        return DescopeDispositionVerdict(unresolvable=unresolvable, invalid_records=invalid)
+    try:
+        unhonoured, head = await _judge_all(resolved, checkout, main_ref)
+    except GitReadFailed as exc:
+        return failing_open(exc, unresolvable=unresolvable)
+    if unhonoured:
+        logger.warning(
+            'descope-dispositions: not honoured task_id=%s head=%s unhonoured=%r',
+            task_id, head, unhonoured,
+        )
+    return DescopeDispositionVerdict(
+        unhonoured=unhonoured, unresolvable=unresolvable,
+        invalid_records=invalid, head=head,
+    )
 
 
 async def _rename_aware_compare_set(
