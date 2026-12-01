@@ -356,6 +356,10 @@ tasks:
       only reader is fused-memory read_scheduler_state. Confirmed absent restore at
       decompose [MOOT 2026-12-01: task cancelled; task 11063 owns the restart disposition.]'
     verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: task 3824 cancelled 2026-12-01 (Leo); nothing to confirm, task 11063 owns
+        the restart disposition
   - name: restored-parks-re-corroborated
     binding: 'corroborate-before-acting (INV-3/INV-7) — owner-state park-GC runs immediately
       after rehydrate, dropping a now-terminal owner''s park with reservation_expired
@@ -371,6 +375,10 @@ tasks:
       first, enforced by a real edge rather than a config flag [MOOT 2026-12-01: task
       cancelled; no park persistence is being built.]'
     verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: task 3824 cancelled 2026-12-01 (Leo); no park persistence will be built,
+        so there is no ordering to confirm
 - label: ι
   task_id: 3825
   title: Below-rank-1 passed-over counting (observability only)
