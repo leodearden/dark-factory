@@ -2275,6 +2275,10 @@ class MemoryService:
         # leaves read back valid, so a green-tier hot reload that fixes and
         # later re-breaks them earns a second line.
         self._entity_mint_storm_config_warned = False
+        # Log-ONCE latch for the dependency-direction sub-pass running with no
+        # task backend: it is reached on every episode that extracts a
+        # dependency fact, so one line says the check is off (INV-11).
+        self._dependency_direction_skip_logged = False
         # INV-4 storm escape for WriteClassifier LLM fallbacks on the unlabelled
         # write path: services/classification_fallback_alarm.py.
         self._classification_fallback_alarm = ClassificationFallbackAlarm()
@@ -3440,9 +3444,10 @@ class MemoryService:
         - A finding that contradicts ground truth retires its edge with
           ``invalid_at`` only; the fact text is never rewritten. An UNSUPPORTED
           finding is reported and its edge stays valid.
-        - Best-effort: a missing Taskmaster, a failed read or a failed retire
-          never raises. ``CancelledError``, ``KeyboardInterrupt`` and
-          ``SystemExit`` propagate.
+        - Best-effort: a failed read or a failed retire never raises, and a
+          missing Taskmaster is logged once and never raises.
+          ``CancelledError``, ``KeyboardInterrupt`` and ``SystemExit``
+          propagate.
 
         Returns:
             One record (``DependencyDirectionFinding.to_dict()``) per reported
@@ -3457,7 +3462,15 @@ class MemoryService:
             or []
         )
         facts = extract_dependency_facts(edges)
-        if not facts or self.taskmaster is None:
+        if not facts:
+            return []
+        if self.taskmaster is None:
+            if not self._dependency_direction_skip_logged:
+                self._dependency_direction_skip_logged = True
+                logger.info(
+                    'dependency_direction_check_skipped: reason=%s facts=%d',
+                    'no task backend wired (config.taskmaster absent)', len(facts),
+                )
             return []
         project_root = self._known_projects.get(group_id)
         if not project_root:
