@@ -6194,8 +6194,8 @@ def create_mcp_server(
                 (closing content tag + category parameter)'), never by its
                 literal tags, or the whole call is refused and nothing is
                 written. The neutral house wording is
-                prompts.LEAKED_FRAGMENT_CLEANUP_REASON. Do not reach for
-                metadata={'allow_mcp_markup': True} to quote it.
+                ``fused_memory/reconciliation/prompts/__init__.py::LEAKED_FRAGMENT_CLEANUP_REASON``.
+                Do not reach for metadata={'allow_mcp_markup': True} to quote it.
             agent_id: Which agent is updating (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)

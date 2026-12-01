@@ -487,7 +487,12 @@ For each gate with real work, in this order:
   `reason` structurally (e.g. "removed a leaked serialized tool-call fragment
   (closing content tag + category parameter)"), as the recon stages' shared
   norm teaches, and do not set `allow_mcp_markup`: that override is for
-  deliberate quoting, not cleanup.
+  deliberate quoting, not cleanup. That norm's one home is
+  `fused-memory/src/fused_memory/reconciliation/prompts/__init__.py::STALE_KNOWLEDGE_ANNOTATION_NORM`
+  (case (e) and the describe-never-quote rule); the shape-neutral house
+  `reason`, safe to copy verbatim for any leaked fragment, is
+  `fused-memory/src/fused_memory/reconciliation/prompts/__init__.py::LEAKED_FRAGMENT_CLEANUP_REASON`.
+  Where this bullet and that norm disagree, the norm wins.
 - **Never run `git stash`** in any dark-factory checkout — `refs/stash` is
   shared across worktrees and the merge worker consumes it (incident
   `13674d3c68`). This sitting should not need git at all; if it somehow does,
