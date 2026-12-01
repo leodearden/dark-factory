@@ -286,3 +286,22 @@ snapshot; fixing `evals/metrics.py`'s default role.
    should consider granting a plan's cheapest leg first — an ordering *inside* a plan moves
    no wait between plans. Decide in δ's follow-up, not here.
 4. Retire `'unordered'` once arrival order has run for a quarter without a rollback.
+
+## Delta note (2026-12-01, task 8261): priority order
+
+`verify_admission_order: priority` (plans/priority-at-later-gates-prd.md 6.3; Leo's rulings of
+2026-11-02 and 2026-11-13) amends this PRD as follows. Under `arrival` and `unordered` the gate is
+unchanged.
+
+- **Decision 7 ("no priority key") is reversed.** Under `priority` the gate orders waiters by
+  `orchestrator/src/orchestrator/task_priority.py::order_key` within a role class, ahead of the
+  plan's arrival. The "priority-aware ordering (declined)" item under Out of scope is superseded.
+- **Decision 3 is amended.** Under `priority` a promoted background leg is class 0 and ranks as the
+  oldest `high` waiter, so only pinned and critical legs go before it. Its promotion clock starts at
+  the plan's arrival, not the leg's.
+- **Decision 2 ("no task-level aging") is amended.** A task that fails its verify and comes back
+  keeps its age (R4, uncapped), so within its tier it moves back towards the head.
+- **The wait alarm stays at 12 h** (`verify_admission_wait_alarm_secs`), independent of the
+  promotion period. The alarm reports how long a leg has waited, while promotion only limits its
+  rank. The period is derived as the p95 wait, so an alarm tied to it would fire for about one leg
+  in twenty.
