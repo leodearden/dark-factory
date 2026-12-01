@@ -656,3 +656,65 @@ class TestBinaryProvisioning:
         assert 'timed out' in escalation.summary
         assert not pid_running(int(pid_file.read_text(encoding='utf-8')))
         assert rig.store.submitted == []
+
+
+def _pass_line(caplog: pytest.LogCaptureFixture) -> str:
+    [record] = [
+        record for record in caplog.records
+        if record.levelno == logging.INFO
+        and record.getMessage().startswith('ptodo-liveness-sweep: reify-audit exit=')
+    ]
+    return record.getMessage()
+
+
+@pytest.mark.asyncio
+class TestPassLogLine:
+    @pytest.mark.parametrize(
+        ('stderr', 'code', 'reason'),
+        [(TASKS_DB_REFUSED_STDERR, 255, 'exit 255'), (SETUP_ERROR_STDERR, 125, 'exit 125')],
+        ids=['refused', 'setup-error'],
+    )
+    async def test_a_vacuous_run_logs_unknown_counts_and_names_the_failure(
+        self, rig: SweepRig, caplog: pytest.LogCaptureFixture, stderr: str, code: int, reason: str,
+    ):
+        rig.set_audit(stderr, code)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.ptodo_liveness_sweep'):
+            report = await rig.run_pass()
+
+        line = _pass_line(caplog)
+        assert 'nothing new' not in line
+        assert 'vacuous' in line
+        assert reason in line
+        assert 'findings=unknown' in line
+        assert report.exit_code == code
+        assert report.total_findings is None
+        assert report.db_dependent_findings is None
+        assert report.new_findings is None
+        assert report.filed_task_id is None
+
+    async def test_a_run_with_no_binary_logs_as_vacuous(self, rig: SweepRig, caplog: pytest.LogCaptureFixture):
+        rig.binary.unlink()
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.ptodo_liveness_sweep'):
+            report = await rig.run_pass()
+
+        line = _pass_line(caplog)
+        assert 'vacuous' in line
+        assert 'no binary' in line
+        assert 'nothing new' not in line
+        assert report.exit_code is None
+        assert report.total_findings is None
+
+    async def test_a_completed_run_logs_its_counts(self, rig: SweepRig, caplog: pytest.LogCaptureFixture):
+        rig.set_audit(_stderr_with([UNTRACKED_A]), 0)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.ptodo_liveness_sweep'):
+            await rig.run_pass()
+
+        line = _pass_line(caplog)
+        assert 'findings=1' in line
+        assert 'db_dependent=0' in line
+        assert 'new=0' in line
+        assert line.endswith('-> nothing new')
+        assert 'vacuous' not in line
