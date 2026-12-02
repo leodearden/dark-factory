@@ -1010,13 +1010,15 @@ class TestHarnessIntegration:
 
     @pytest.mark.usefixtures('code_default_config')
     @pytest.mark.asyncio
-    async def test_shipped_default_cap_fires_on_tenth_requeue(self, tmp_path: Path):
+    async def test_shipped_default_cap_fires_on_tenth_requeue(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
         from orchestrator.workflow import WorkflowOutcome
 
         cfg = OrchestratorConfig(max_per_module=1, project_root=tmp_path)
         harness = _make_harness(cfg)
         trigger = AsyncMock()
-        harness.scheduler.trigger_retry_cap_exhausted = trigger  # type: ignore[method-assign]
+        monkeypatch.setattr(harness.scheduler, 'trigger_retry_cap_exhausted', trigger)
 
         for _ in range(9):
             requeued = await harness._apply_retry_cap(
