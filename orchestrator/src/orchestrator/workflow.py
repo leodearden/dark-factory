@@ -1073,7 +1073,8 @@ def _session_took_turn(result: AgentResult) -> bool:
 # `--allowed-tools` as None and the synthetic `StructuredOutput` schema tool is
 # not gated out), driven by a system prompt that asks ONLY for the decisions
 # schema.  It borrows REVIEWER_COMPREHENSIVE's model/budget/max-turns so the
-# routing cost profile is unchanged.  Defined here rather than in
+# routing cost profile is unchanged; its timeout is NOT borrowed but is its own
+# `timeouts.resettled_adjudicator`.  Defined here rather than in
 # agents/roles.py because this amendment is scoped to workflow.py; it is a
 # local role object, never registered in the ROLES registry (an unknown role
 # name resolves safely to its `role_default` layer in routing.resolve_route).
@@ -15344,7 +15345,14 @@ class TaskWorkflow:
         # timeout_val/backend_val are resolver-external (route resolution
         # owns model/effort/budget_usd/max_turns only — see this task's plan
         # design_decisions).
-        timeout_val = getattr(timeouts_cfg, role_key, self.config.invocation_timeout)
+        timeout_val = getattr(timeouts_cfg, role_key, None)
+        if timeout_val is None:
+            timeout_val = self.config.invocation_timeout
+            logger.warning(
+                'Task %s: role %s has no timeouts.%s field; its per-role '
+                'ceiling falls back to invocation_timeout=%ss',
+                self.task_id, role.name, role_key, timeout_val,
+            )
         backend_val = self._backend_for(role)
 
         scope = invocation_scope(self.config, role)

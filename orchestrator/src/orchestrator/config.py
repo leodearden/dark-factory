@@ -389,14 +389,13 @@ class TimeoutsConfig(BaseModel):
     steward: float = Field(default=1800.0)
     triage: float = Field(default=300.0)
     module_tagger: float = Field(default=300.0)
-    deep_reviewer: float = Field(default=2400.0)
     judge: float = Field(default=300.0, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
-    # Dedicated per-role knob (deliberately decoupled from
-    # OrchestratorConfig.invocation_timeout — see that field's docstring):
-    # today simple_task's timeout comes from the getattr(timeouts_cfg,
-    # role_key, self.config.invocation_timeout) fallback, so at stock config
-    # (invocation_timeout=7200.0) this literal is byte-equivalent.
+    # Dedicated per-role knob, deliberately decoupled from
+    # OrchestratorConfig.invocation_timeout.
     simple_task: float = Field(default=7200.0)
+    # Per-invocation ceiling of the classification-only adjudicator
+    # dispatched through workflow.py::TaskWorkflow._invoke.
+    resettled_adjudicator: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
         description=(
@@ -5955,22 +5954,22 @@ class OrchestratorConfig(BaseSettings):
     )
 
     # Two LIVE uses: (1) per-role timeout FALLBACK — workflow._invoke reads
-    # `getattr(timeouts_cfg, role_key, self.config.invocation_timeout)` keyed
-    # on the role's FULL name (role_key = role.name; routing alpha, task
-    # 2531 retired the old split('_')[0] derivation), so this only engages
-    # for a role whose full name has no matching TimeoutsConfig field —
-    # every role _invoke currently routes (architect/implementer/debugger/
-    # judge/merger/reviewer_*/simple_task) has one, so today this is a
-    # defensive catch-all for a future role added without a submodel field,
-    # not a live fallback. module_tagger and deep_reviewer never reach this
-    # path at all — both are dispatched out-of-band (harness.py /
-    # review_checkpoint.py) via their own full-name config lookups, not
-    # through _invoke; (2) the working-regime ABSOLUTE CAP — the outer
-    # bound on the post-turn-1 progress extension (see
-    # TimeoutsConfig.working_idle_secs), regardless of how much the
-    # transcript keeps advancing. Default 7200.0 matches defaults.yaml,
-    # which has shipped this value since before this scalar was repurposed
-    # as the absolute cap.
+    # `timeouts.<role_key>` keyed on the role's FULL name (role_key =
+    # role.name; routing alpha, task 2531 retired the old split('_')[0]
+    # derivation), so this only engages for a role whose full name has no
+    # matching TimeoutsConfig field — every role _invoke currently routes
+    # (architect/implementer/debugger/judge/merger/reviewer_*/simple_task/
+    # resettled_adjudicator) has one, so today this is a defensive
+    # catch-all for a future role added without a submodel field, not a
+    # live fallback, and _invoke logs a WARNING whenever it engages.
+    # module_tagger and deep_reviewer never reach this path at all — both
+    # are dispatched out-of-band (harness.py / review_checkpoint.py) via
+    # their own full-name config lookups, not through _invoke; (2) the
+    # working-regime ABSOLUTE CAP — the outer bound on the post-turn-1
+    # progress extension (see TimeoutsConfig.working_idle_secs), regardless
+    # of how much the transcript keeps advancing. Default 7200.0 matches
+    # defaults.yaml, which has shipped this value since before this scalar
+    # was repurposed as the absolute cap.
     invocation_timeout: float = Field(default=7200.0)
 
     # Models, budgets, turns, timeouts per role

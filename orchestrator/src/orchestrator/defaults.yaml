@@ -201,7 +201,8 @@ suggestion_triage_threshold: 10
 # uses: (1) per-role timeout fallback for a role whose FULL name (routing
 # alpha, task 2531 retired the old split('_')[0] derivation) has no
 # matching field below — every role _invoke currently routes has one, so
-# today this is a defensive catch-all rather than a live fallback;
+# today this is a defensive catch-all rather than a live fallback, and
+# _invoke logs a WARNING whenever it engages;
 # module_tagger/deep_reviewer never reach this path at all, since both are
 # dispatched out-of-band via their own full-name config lookups, not
 # through _invoke; (2) the working-regime absolute cap on the post-turn-1
@@ -218,8 +219,8 @@ timeouts:
   steward: 1800
   triage: 300
   module_tagger: 300
-  deep_reviewer: 2400
   judge: 300
+  resettled_adjudicator: 1200
   # Dedicated per-role knob, deliberately decoupled from invocation_timeout
   # above (see that field's comment) — byte-equivalent at stock config.
   simple_task: 7200.0

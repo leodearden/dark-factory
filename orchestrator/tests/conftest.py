@@ -1202,6 +1202,7 @@ def make_steward(tmp_path: Path):
         config.escalation.host = '127.0.0.1'
         config.escalation.port = 8100
         config.timeouts.steward = 1800.0
+        config.timeouts.triage = 300.0
         config.steward_completion_timeout = 300.0
         config.fused_memory.url = 'http://localhost:8002'
         config.fused_memory.project_id = 'dark_factory'
