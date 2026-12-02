@@ -21,7 +21,6 @@ from shared.process_identity import Liveness
 from shared.task_deferral import NeedsHumanReason
 from shared.task_statuses import TERMINAL
 
-from dashboard.data.census import build_census
 from dashboard.data.datum import Datum, DatumState
 from dashboard.data.deferral_summary import read_liveness, session_holders
 from dashboard.data.escalation_corpus import HUMAN_LEVEL
@@ -95,8 +94,7 @@ def lanes_inputs(tree: Mapping[str, Scenario]) -> PrdViewInputs:
     )
     return PrdViewInputs(
         project_root=ROOT,
-        status_map=status_map,
-        census=_fresh(build_census(status_map)),
+        population=_fresh(MappingProxyType(status_map)),
         rows=_fresh(rows),
         lineage=_fresh(MappingProxyType({
             task_id: lineage_entry(task.metadata, ROOT) for task_id, task in tasks.items()

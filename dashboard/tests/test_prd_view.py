@@ -14,7 +14,7 @@ from _prd_tree import PRD_A, PRD_B, prd_tree_tasks
 from shared.task_statuses import TaskStatus
 
 from dashboard.data import prd_view
-from dashboard.data.census import CensusVocabularyError, TaskCensus, build_census
+from dashboard.data.census import CensusVocabularyError, build_census
 from dashboard.data.datum import (
     Datum,
     DatumContractError,
@@ -236,7 +236,7 @@ def _inputs(
     tasks: _Tasks = _TASKS,
     *,
     status_map: dict[int, str] | None = None,
-    census: Datum[TaskCensus] | None = None,
+    population: Datum[Mapping[int, str]] | None = None,
     rows: Datum[list[dict]] | None = None,
     lineage: Datum[Any] | None = None,
     escalations: Datum[Any] | None = None,
@@ -250,8 +250,9 @@ def _inputs(
     )
     return PrdViewInputs(
         project_root=ROOT,
-        status_map=status_map,
-        census=census or _fresh(build_census(status_map), SNAPSHOT_AS_OF, SNAPSHOT_BOUND),
+        population=population or _fresh(
+            MappingProxyType(status_map), SNAPSHOT_AS_OF, SNAPSHOT_BOUND,
+        ),
         rows=rows or _fresh(_rows(tasks), SNAPSHOT_AS_OF, SNAPSHOT_BOUND),
         lineage=lineage or _fresh(MappingProxyType(_lineage(tasks)), LINEAGE_AS_OF, LINEAGE_BOUND),
         escalations=escalations or _fresh(
@@ -564,38 +565,54 @@ def test_unknown_lineage_makes_an_unknown_view_naming_the_lineage_reason():
     validate_datum(datum, NOW)
 
 
-def test_an_unknown_census_makes_an_unknown_view_with_the_census_reason():
-    census = unknown_datum('status map read failed: connection refused', SNAPSHOT_BOUND)
-    datum = build_prd_view(_inputs(census=census), now=NOW)
+def test_an_unknown_population_makes_an_unknown_view_with_its_reason():
+    population = unknown_datum('active rows: active rows read raised OSError: x', SNAPSHOT_BOUND)
+    datum = build_prd_view(_inputs(population=population), now=NOW)
     assert datum.state is DatumState.UNKNOWN
-    assert datum.reason == 'status map read failed: connection refused'
+    assert datum.reason == 'active rows: active rows read raised OSError: x'
 
 
-def test_a_failed_map_half_beside_a_last_good_census_is_unknown_with_the_maps_reason():
-    census = Datum(
-        build_census(STATUS_MAP), NOW - timedelta(seconds=40), DatumState.STALE,
-        'status map read failed: timeout', SNAPSHOT_BOUND,
+def test_a_stale_population_makes_a_stale_view_naming_it():
+    population = Datum(
+        MappingProxyType(STATUS_MAP), SNAPSHOT_AS_OF, DatumState.STALE,
+        'population confirmation read exceeded its 4.4s budget', SNAPSHOT_BOUND,
     )
-    datum = build_prd_view(_inputs(status_map={}, census=census), now=NOW)
-    assert datum.state is DatumState.UNKNOWN
-    assert datum.reason == 'status map read failed: timeout'
+    datum = build_prd_view(_inputs(population=population), now=NOW)
+    assert datum.state is DatumState.STALE
+    assert 'population confirmation read exceeded its 4.4s budget' in (datum.reason or '')
+    validate_datum(datum, NOW)
 
 
-def test_an_empty_map_beside_a_fresh_census_is_unknown():
-    census = _fresh(build_census({}), SNAPSHOT_AS_OF, SNAPSHOT_BOUND)
-    datum = build_prd_view(_inputs(status_map={}, census=census), now=NOW)
+def test_an_empty_population_is_unknown():
+    population = _fresh(MappingProxyType({}), SNAPSHOT_AS_OF, SNAPSHOT_BOUND)
+    datum = build_prd_view(_inputs(population=population), now=NOW)
     assert datum.state is DatumState.UNKNOWN
-    assert datum.reason == 'the status map measured no tasks'
+    assert datum.reason == 'the task population holds no tasks'
 
 
 def test_an_off_vocabulary_status_makes_an_unknown_view_with_the_census_error():
     status_map = {**STATUS_MAP, 99: 'bogus'}
     with pytest.raises(CensusVocabularyError) as drift:
         build_census(status_map)
-    census = _fresh(build_census(STATUS_MAP), SNAPSHOT_AS_OF, SNAPSHOT_BOUND)
-    datum = build_prd_view(_inputs(status_map=status_map, census=census), now=NOW)
+    datum = build_prd_view(_inputs(status_map=status_map), now=NOW)
     assert datum.state is DatumState.UNKNOWN
     assert datum.reason == str(drift.value)
+
+
+def test_the_view_holds_against_a_population_a_count_read_would_contradict():
+    """Lineage lag: the population lacks a done task the store's census counts.
+
+    validate_prd_view checks the very map the view was drawn from, so a
+    population that trails the store cannot trip the census identity or the
+    open-ids-once rule.
+    """
+    done_ids = [task_id for task_id, status in STATUS_MAP.items() if status == 'done']
+    assert done_ids, 'the fixture must hold a done task'
+    lagging = {task_id: s for task_id, s in STATUS_MAP.items() if task_id != done_ids[0]}
+    datum = build_prd_view(_inputs(status_map=lagging), now=NOW)
+    assert datum.state is DatumState.FRESH, datum.reason
+    assert datum.value is not None
+    validate_prd_view(datum.value, lagging)
 
 
 # --- row 12: every figure carries its rule --------------------------------

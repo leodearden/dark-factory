@@ -22,7 +22,6 @@ from shared.capability_manifest import (
 )
 
 from dashboard.data import prd_signal
-from dashboard.data.census import build_census
 from dashboard.data.datum import Datum, DatumState
 from dashboard.data.prd_attribution import lineage_entry
 from dashboard.data.prd_signal import clear_prd_documents, read_prd_documents
@@ -312,8 +311,7 @@ def signal_view(documents: Mapping[str, PrdDocument]) -> PrdView:
     lineage = {task_id: lineage_entry(metadata, ROOT) for task_id, (_, metadata) in TREE.items()}
     inputs = PrdViewInputs(
         project_root=ROOT,
-        status_map=status_map,
-        census=fresh(build_census(status_map)),
+        population=fresh(MappingProxyType(status_map)),
         rows=fresh(rows),
         lineage=fresh(MappingProxyType(lineage)),
         escalations=fresh(MappingProxyType({})),
