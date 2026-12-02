@@ -132,8 +132,8 @@ def test_an_id_only_the_status_walk_knows_waits_for_the_next_lineage_read(bodies
 
 def test_a_failed_census_read_leaves_the_view_drawn(bodies):
     """The census and the PRD population are separate reads, so one failing spares the other."""
-    view = bodies['prd_view_map_failed']['PRD_VIEW'][ROOT]
-    census = bodies['prd_view_map_failed_tasks']['TASKS_SNAPSHOT'][ROOT]['census']
+    view = bodies['prd_view_count_failed']['PRD_VIEW'][ROOT]
+    census = bodies['prd_view_count_failed_tasks']['TASKS_SNAPSHOT'][ROOT]['census']
     assert census['state'] == 'stale'
     assert view['state'] == 'fresh', view['reason']
     assert _row(view, PRD_A)['segments'][Segment.DONE.value] == 2

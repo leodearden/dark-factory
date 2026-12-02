@@ -731,8 +731,8 @@ def canned_prd_roots(
 def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     """Boundary rows 8, 9 and 12: the PRD view over the census join.
 
-    ``prd_view_map_failed_tasks`` is the /tasks body served at the same
-    instant as ``prd_view_map_failed``, so its census reason is the one the
+    ``prd_view_count_failed_tasks`` is the /tasks body served at the same
+    instant as ``prd_view_count_failed``, so its census reason is the one the
     failed count read carried. Every /prds render is settled
     (:func:`render_prds_settled`): no body is shaped by a read that missed its
     request wait.
@@ -756,14 +756,14 @@ def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
 
     failing = prd_tree()
     with _canned_roots(
-        client, workdir / 'prd_view_map_failed', {'dark-factory': failing},
+        client, workdir / 'prd_view_count_failed', {'dark-factory': failing},
         furnish=_quietly(['dark-factory']),
     ) as render_tasks:
         render_prds_settled(client, T0)
         _fail_count_read(failing)
         failed_at = T0 + timedelta(seconds=20)
-        bodies['prd_view_map_failed'] = render_prds_settled(client, failed_at)
-        bodies['prd_view_map_failed_tasks'] = render_tasks(failed_at)
+        bodies['prd_view_count_failed'] = render_prds_settled(client, failed_at)
+        bodies['prd_view_count_failed_tasks'] = render_tasks(failed_at)
 
     return bodies
 

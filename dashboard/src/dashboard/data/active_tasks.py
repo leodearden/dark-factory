@@ -101,7 +101,7 @@ from dashboard.data.task_snapshot import (
     TaskSnapshot,
     acquire_snapshot,
     clear_snapshot_cache,
-    measured_statuses,
+    known_statuses_if_referenced_read,
     unmeasured_snapshot,
     withhold_rows,
 )
@@ -665,7 +665,7 @@ def _unit_rows(
     # Lookup table for dep title/status resolution within the same project.
     by_id: dict[int, dict] = {t['id']: t for t in tasks if isinstance(t.get('id'), int)}
     hold_reads = HoldReads(
-        carrier_statuses=measured_statuses(snapshot),
+        carrier_statuses=known_statuses_if_referenced_read(snapshot),
         holder_liveness=snapshot.holder_liveness,
     )
     unit_rows: list[UnitRow] = []

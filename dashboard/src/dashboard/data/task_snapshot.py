@@ -306,7 +306,7 @@ class TaskSnapshot:
             skipping it silently drops dependency chips. ``None`` means not
             measured: the read failed, this refresh's rows read failed, or
             the unit is an :func:`unmeasured_snapshot`. Read it through
-            :func:`known_statuses` or :func:`measured_statuses`.
+            :func:`known_statuses` or :func:`known_statuses_if_referenced_read`.
         failure: Why this unit is not wholly measured; see
             :class:`SnapshotFailure`.
         holder_liveness: Each deferred held_by_session row's holder liveness,
@@ -905,7 +905,7 @@ def known_statuses(snapshot: TaskSnapshot) -> Mapping[int, str] | None:
     })
 
 
-def measured_statuses(snapshot: TaskSnapshot) -> Mapping[int, str] | None:
+def known_statuses_if_referenced_read(snapshot: TaskSnapshot) -> Mapping[int, str] | None:
     """:func:`known_statuses`, or ``None`` when the referenced read was not measured.
 
     For a reader that takes an absent id as an absent task, as carrier

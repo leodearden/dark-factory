@@ -1265,7 +1265,7 @@ class TestCountAndReferencedReads:
         self, project_root, dashboard_config, dummy_client,
     ):
         """(f) The rows' own statuses, plus the outside tasks they name."""
-        from dashboard.data.task_snapshot import known_statuses, measured_statuses
+        from dashboard.data.task_snapshot import known_statuses, known_statuses_if_referenced_read
 
         rows, status_map = _referencing_tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
@@ -1277,7 +1277,7 @@ class TestCountAndReferencedReads:
         }
         known = known_statuses(snapshot)
         assert known is not None and dict(known) == expected
-        measured = measured_statuses(snapshot)
+        measured = known_statuses_if_referenced_read(snapshot)
         assert measured is not None and dict(measured) == expected
 
     async def test_a_failed_referenced_read_is_unmeasured_and_spares_both_halves(
@@ -1285,7 +1285,7 @@ class TestCountAndReferencedReads:
     ):
         """(f, g) Its failure offers no statuses, so no carrier reads as missing."""
         from dashboard.data.datum import DatumState
-        from dashboard.data.task_snapshot import known_statuses, measured_statuses
+        from dashboard.data.task_snapshot import known_statuses, known_statuses_if_referenced_read
 
         rows, status_map = _referencing_tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
@@ -1294,7 +1294,7 @@ class TestCountAndReferencedReads:
 
         assert len(_ids_reads(canned)) == 1
         assert snapshot.referenced_statuses is None
-        assert measured_statuses(snapshot) is None, (
+        assert known_statuses_if_referenced_read(snapshot) is None, (
             'an unread map must not offer an empty one, or every carrier reads as missing'
         )
         known = known_statuses(snapshot)
@@ -1307,7 +1307,7 @@ class TestCountAndReferencedReads:
     ):
         """(h) With no rows there is nothing to reference."""
         from dashboard.data.datum import DatumState
-        from dashboard.data.task_snapshot import measured_statuses
+        from dashboard.data.task_snapshot import known_statuses_if_referenced_read
 
         rows, status_map = _referencing_tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
@@ -1317,7 +1317,7 @@ class TestCountAndReferencedReads:
         assert snapshot.rows.state is DatumState.UNKNOWN
         assert canned.calls_to('get_statuses') == []
         assert snapshot.referenced_statuses is None
-        assert measured_statuses(snapshot) is None
+        assert known_statuses_if_referenced_read(snapshot) is None
 
     async def test_last_good_rows_after_a_failed_rows_read_issue_no_referenced_read(
         self, project_root, dashboard_config, dummy_client, monkeypatch,
