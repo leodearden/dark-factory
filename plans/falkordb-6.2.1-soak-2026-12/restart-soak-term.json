@@ -1,0 +1,377 @@
+{
+  "name": "falkordb-soak-12459-shape",
+  "stop_mode": "term",
+  "restarts": 30,
+  "deadline_secs": 120.0,
+  "cycles": [
+    {
+      "cycle": 1,
+      "command_secs": 1.335,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.182,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 2,
+      "command_secs": 1.206,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.241,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 3,
+      "command_secs": 1.252,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.252,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 4,
+      "command_secs": 1.355,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.265,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 5,
+      "command_secs": 2.747,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.506,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 6,
+      "command_secs": 1.948,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.91,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 7,
+      "command_secs": 1.602,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.533,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 8,
+      "command_secs": 1.407,
+      "outcome": {
+        "kind": "served",
+        "seconds": 1.018,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 9,
+      "command_secs": 2.635,
+      "outcome": {
+        "kind": "served",
+        "seconds": 1.97,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 10,
+      "command_secs": 1.863,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.496,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 11,
+      "command_secs": 1.631,
+      "outcome": {
+        "kind": "served",
+        "seconds": 1.114,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 12,
+      "command_secs": 4.376,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.352,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 13,
+      "command_secs": 1.675,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.531,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 14,
+      "command_secs": 2.023,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.188,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 15,
+      "command_secs": 1.458,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.682,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 16,
+      "command_secs": 2.62,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.176,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 17,
+      "command_secs": 1.369,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.396,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 18,
+      "command_secs": 1.86,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.404,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 19,
+      "command_secs": 1.982,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.585,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 20,
+      "command_secs": 1.797,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.367,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 21,
+      "command_secs": 1.745,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.364,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 22,
+      "command_secs": 1.362,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.928,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 23,
+      "command_secs": 1.671,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.433,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 24,
+      "command_secs": 1.633,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.734,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 25,
+      "command_secs": 1.393,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.619,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 26,
+      "command_secs": 1.855,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.342,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 27,
+      "command_secs": 2.202,
+      "outcome": {
+        "kind": "served",
+        "seconds": 1.727,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 28,
+      "command_secs": 1.447,
+      "outcome": {
+        "kind": "served",
+        "seconds": 2.622,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 29,
+      "command_secs": 2.035,
+      "outcome": {
+        "kind": "served",
+        "seconds": 1.662,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 30,
+      "command_secs": 1.709,
+      "outcome": {
+        "kind": "served",
+        "seconds": 1.053,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    }
+  ],
+  "tallies": {
+    "served": 30,
+    "exited": 0,
+    "stalled": 0
+  },
+  "manifest_before": "file appendonly.aof.1.base.rdb seq 1 type b\nfile appendonly.aof.1.incr.aof seq 1 type i startoffset 0\n",
+  "manifest_after": "file appendonly.aof.1.base.rdb seq 1 type b\nfile appendonly.aof.1.incr.aof seq 1 type i startoffset 0\n",
+  "manifest_unchanged": true,
+  "crashed_by_signal_lines": 0
+}

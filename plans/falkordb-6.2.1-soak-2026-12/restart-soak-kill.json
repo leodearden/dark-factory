@@ -1,0 +1,137 @@
+{
+  "name": "falkordb-soak-12459-shape",
+  "stop_mode": "kill",
+  "restarts": 10,
+  "deadline_secs": 120.0,
+  "cycles": [
+    {
+      "cycle": 1,
+      "command_secs": 2.507,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.668,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 2,
+      "command_secs": 2.394,
+      "outcome": {
+        "kind": "served",
+        "seconds": 1.208,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 3,
+      "command_secs": 3.201,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.474,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 4,
+      "command_secs": 4.176,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.946,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 5,
+      "command_secs": 4.949,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.503,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 6,
+      "command_secs": 2.704,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.697,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 7,
+      "command_secs": 1.884,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.657,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 8,
+      "command_secs": 2.403,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.561,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 9,
+      "command_secs": 3.547,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.343,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 10,
+      "command_secs": 2.84,
+      "outcome": {
+        "kind": "served",
+        "seconds": 0.429,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    }
+  ],
+  "tallies": {
+    "served": 10,
+    "exited": 0,
+    "stalled": 0
+  },
+  "manifest_before": "file appendonly.aof.1.base.rdb seq 1 type b\nfile appendonly.aof.1.incr.aof seq 1 type i startoffset 0\n",
+  "manifest_after": "file appendonly.aof.1.base.rdb seq 1 type b\nfile appendonly.aof.1.incr.aof seq 1 type i startoffset 0\n",
+  "manifest_unchanged": true,
+  "crashed_by_signal_lines": 0
+}
