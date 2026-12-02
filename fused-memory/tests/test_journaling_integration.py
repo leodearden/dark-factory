@@ -24,6 +24,7 @@ from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.memory import ClassificationResult
 from fused_memory.services.queued_writes import QueuedMem0Fact
 from fused_memory.services.write_journal import WriteJournal
+from fused_memory.utils.validation import InputValidationError
 
 
 @pytest_asyncio.fixture
@@ -1026,6 +1027,40 @@ async def test_a_failed_graphiti_enqueue_journals_add_memory_as_failed(
     assert rows[0]['operation'] == 'add_memory'
     assert rows[0]['success'] == 0
     assert rows[0]['error'] == 'RuntimeError: boom'
+
+
+_MALFORMED_DECLARATION = [{'kind': 'task', 'id': 2500, 'project_id': 'task'}]
+_WELL_FORMED_DECLARATION = [{'kind': 'task', 'id': 2500}]
+
+REFERENT_PRODUCERS: dict[str, Callable[[Any, str, list[dict]], Awaitable[Any]]] = {
+    'add_memory': lambda svc, cid, declared: svc.add_memory(
+        content='Task 2500 landed',
+        category='entities_and_relations',
+        project_id='test',
+        causation_id=cid,
+        declared_referents=declared,
+    ),
+    'add_episode': lambda svc, cid, declared: svc.add_episode(
+        'Task 2500 landed', project_id='test', causation_id=cid, declared_referents=declared,
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', sorted(REFERENT_PRODUCERS))
+async def test_a_malformed_referent_declaration_is_a_gate_that_leaves_no_row(
+    service, write_journal, operation,
+):
+    produce = REFERENT_PRODUCERS[operation]
+    rejected, accepted = str(uuid.uuid4()), str(uuid.uuid4())
+
+    with pytest.raises(InputValidationError):
+        await produce(service, rejected, _MALFORMED_DECLARATION)
+    await produce(service, accepted, _WELL_FORMED_DECLARATION)
+
+    assert await _write_op_rows(write_journal, rejected) == []
+    rows = await _write_op_rows(write_journal, accepted)
+    assert [(row['operation'], row['success']) for row in rows] == [(operation, 1)]
 
 
 @pytest.mark.asyncio

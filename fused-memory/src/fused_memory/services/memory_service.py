@@ -137,7 +137,7 @@ from fused_memory.services.durable_queue import (
     DurableWriteQueue,
     release_attempt_budget,
 )
-from fused_memory.services.journaled_ops import JournaledOp, journaled_op
+from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.services.mem0_add_outcome import (
     RAISED_MEM0_ADD,
     Mem0AddOutcome,
@@ -2629,10 +2629,14 @@ class MemoryService:
     # Journal helper
     # ------------------------------------------------------------------
 
-    def _journaled_op(
-        self, operation: str, params: Mapping[str, Any], **kw: Any
-    ) -> contextlib.AbstractAsyncContextManager[JournaledOp]:
-        return journaled_op(self._write_journal, operation, params, **kw)
+    @property
+    def _journaled_op(self):
+        """:func:`journaled_op` on this service's journal.
+
+        Unannotated on purpose: pyright infers the partial's remaining
+        signature, so every call site's keywords stay checked.
+        """
+        return functools.partial(journaled_op, self._write_journal)
 
     async def _journaled_backend_call(
         self,
@@ -6681,6 +6685,44 @@ class MemoryService:
         # `write_mem0` is computed above, hoisted to feed the validation
         # seam's `reaches_mem0`. See the comment at that call site.
 
+        # Resolve WHICH referents this write is about (task 3670, PRD leaf
+        # epsilon), so leaf zeta can verify the resulting edges against it.
+        #
+        # Placement is load-bearing at every end:
+        #   ONLY for a Graphiti-bound write — a Mem0-only write never reaches
+        #   Graphiti, so it pays for no scan;
+        #   BEFORE the journaled block, like add_episode's: gamma raises
+        #   InputValidationError on structural inputs (a non-str content or
+        #   group_id) precisely so a wiring bug is loud, and a rejected input
+        #   is a pre-write gate that leaves no write_ops row;
+        #   OUTSIDE the enqueue's `try:` below, which degrades to
+        #   `_graphiti_error` and DROPS the Graphiti write, so resolving inside
+        #   it would convert that loud signal into a silently skipped write.
+        #
+        # `meta` is read AFTER _normalize_task_id_metadata has coerced
+        # task_id to a scalar str, which is the contract gamma's metadata
+        # bridge documents itself against.
+        #
+        # The seam leaf delta (task 3669) fills: `declared_referents` is
+        # the `entities` parameter on the add_memory MCP tool, forwarded
+        # verbatim. Its `entities_gate` has already rejected any declaration
+        # the content contradicts and any malformed entry, so neither can
+        # reach here FROM THAT PATH — a direct service caller still gets
+        # gamma's raise, which is the intended loud failure.
+        graphiti_referents = (
+            DecodedReferents.from_resolution(
+                resolve_referents(
+                    declared=declared_referents,
+                    metadata=meta,
+                    content=content,
+                    group_id=scope.graphiti_group_id,
+                    known_project_ids=self._known_projects,
+                )
+            )
+            if write_graphiti
+            else None
+        )
+
         _graphiti_error = None
         _mem0_error = None
         _mem0_pending = None
@@ -6697,37 +6739,7 @@ class MemoryService:
             session_id=session_id, causation_id=causation_id,
         ) as op:
             # Graphiti: enqueue via durable queue (async, but durably persisted)
-            if write_graphiti:
-                # Resolve WHICH referents this write is about (task 3670, PRD leaf
-                # epsilon), so leaf zeta can verify the resulting edges against it.
-                #
-                # Placement is load-bearing at BOTH ends:
-                #   INSIDE `if write_graphiti:` — a Mem0-only write never reaches
-                #   Graphiti, so it pays for no scan;
-                #   OUTSIDE the `try:` below, which degrades to `_graphiti_error`
-                #   and DROPS the Graphiti write. gamma raises InputValidationError
-                #   on structural inputs (a non-str content or group_id) precisely
-                #   so a wiring bug is loud; resolving inside that try would
-                #   convert that loud signal into a silently skipped Graphiti
-                #   write.
-                #
-                # `meta` is read AFTER _normalize_task_id_metadata has coerced
-                # task_id to a scalar str, which is the contract gamma's metadata
-                # bridge documents itself against.
-                #
-                # The seam leaf delta (task 3669) fills: `declared_referents` is
-                # the `entities` parameter on the add_memory MCP tool, forwarded
-                # verbatim. Its `entities_gate` has already rejected any declaration
-                # the content contradicts and any malformed entry, so neither can
-                # reach here FROM THAT PATH — a direct service caller still gets
-                # gamma's raise, which is the intended loud failure.
-                resolution = resolve_referents(
-                    declared=declared_referents,
-                    metadata=meta,
-                    content=content,
-                    group_id=scope.graphiti_group_id,
-                    known_project_ids=self._known_projects,
-                )
+            if graphiti_referents is not None:
                 try:
                     await self.durable_queue.enqueue(
                         QueuedGraphitiMemoryWrite(
@@ -6744,7 +6756,7 @@ class MemoryService:
                             source='text',
                             source_description=f'add_memory:{resolved_category.value}',
                             memory_category=resolved_category.value,
-                            referents=DecodedReferents.from_resolution(resolution),
+                            referents=graphiti_referents,
                             unverified_claim=unverified_claim,
                         ),
                         callback=QueueCallback.REFRESH_ENTITY_SUMMARIES,
@@ -7542,8 +7554,16 @@ class MemoryService:
         journals it as failed.
         """
         run_search = functools.partial(
-            self._search_unjournaled, query, project_id, categories, stores, limit,
-            agent_id, session_id, include_planned, anchor_topics,
+            self._search_unjournaled,
+            query,
+            project_id=project_id,
+            categories=categories,
+            stores=stores,
+            limit=limit,
+            agent_id=agent_id,
+            session_id=session_id,
+            include_planned=include_planned,
+            anchor_topics=anchor_topics,
         )
         if not causation_id:
             return await run_search()
@@ -7561,6 +7581,7 @@ class MemoryService:
     async def _search_unjournaled(
         self,
         query: str,
+        *,
         project_id: str,
         categories: list[str] | None,
         stores: list[str] | None,
