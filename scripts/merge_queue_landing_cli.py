@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""The merge-queue landing command a target project's own script calls to
+land a file change on its main through its own merge queue, without waiting
+for the queue to settle it.
+
+    uv run --no-sync --project /home/leo/src/dark-factory/shared python \\
+        /home/leo/src/dark-factory/scripts/merge_queue_landing_cli.py <op> ...
+
+`submit` lands each `--file PATH CONTENT_FILE` pair as one commit through one
+merge request and returns as soon as the queue has it, leaving the request
+in flight. `status` reports, for every deploy of a label, whether it landed,
+is still in flight, or settled without landing.
+
+Stdout carries exactly one JSON object; the operator narration goes to
+stderr. Exit 0: the operation answered. Exit 1: it was refused, and the
+object's `failure` names why. Exit 2: a usage error. The implementation is
+scripts/_merge_queue_landing.py's.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from dataclasses import asdict
+from pathlib import Path
+
+from _merge_queue_landing import LandingFailure, LandingNotConfirmed, Submitted, submit_files
+
+EXIT_ANSWERED = 0
+EXIT_REFUSED = 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        answer = args.operation(args)
+    except LandingNotConfirmed as refusal:
+        print(refusal.detail, file=sys.stderr)
+        _answer(_refused(refusal))
+        return EXIT_REFUSED
+    _answer(answer)
+    return EXIT_ANSWERED
+
+
+def _submit(args: argparse.Namespace) -> dict:
+    outcome = submit_files(
+        args.repo, _contents(args.file), args.base,
+        port=args.port, label=args.label, message=args.message, main_branch=args.main_branch,
+    )
+    return {"outcome": "submitted" if isinstance(outcome, Submitted) else "landed",
+            **asdict(outcome)}
+
+
+def _contents(pairs: list[list[str]]) -> dict[str, bytes]:
+    """Each landed path's new content, read from its content file."""
+    contents: dict[str, bytes] = {}
+    for path, content_file in pairs:
+        if path in contents:
+            raise LandingNotConfirmed(LandingFailure.INVALID_CHANGE, f"{path} is given twice")
+        try:
+            contents[path] = Path(content_file).read_bytes()
+        except OSError as exc:
+            raise LandingNotConfirmed(
+                LandingFailure.INVALID_CHANGE,
+                f"cannot read the content file {content_file} for {path}: {exc}",
+            ) from exc
+    return contents
+
+
+def _refused(refusal: LandingNotConfirmed) -> dict:
+    return {
+        "outcome": "refused",
+        "failure": refusal.failure.value,
+        "state": refusal.state,
+        "reason": refusal.reason,
+        "detail": refusal.detail,
+    }
+
+
+def _answer(answer: dict) -> None:
+    print(json.dumps(answer))
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Land a file change through a target project's merge queue.",
+    )
+    operations = parser.add_subparsers(required=True)
+
+    submit = operations.add_parser(
+        "submit", help="submit a file change and return with its request in flight",
+    )
+    _target_arguments(submit)
+    submit.add_argument("--base", required=True, help="the commit the change branches from")
+    submit.add_argument("--message", required=True, help="the deploy commit's message")
+    submit.add_argument(
+        "--file", nargs=2, action="append", required=True, metavar=("PATH", "CONTENT_FILE"),
+        help="land CONTENT_FILE's bytes as PATH, relative to the checkout (repeatable)",
+    )
+    submit.set_defaults(operation=_submit)
+    return parser
+
+
+def _target_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--repo", required=True, help="the target project's checkout")
+    parser.add_argument("--port", required=True,
+                        help="the port of the target orchestrator's escalation MCP")
+    parser.add_argument("--label", required=True, help="names the deploy branch: task/deploy-<label>-<stamp>")
+    parser.add_argument("--main-branch", default="main", help="the target's main branch")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

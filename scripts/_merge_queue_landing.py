@@ -79,7 +79,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from _config_reload_gate import load_transport, transport_not_importable_remedy
 
@@ -169,6 +169,18 @@ class Landing:
     landed_as: str
 
 
+@dataclass(frozen=True)
+class Submitted:
+    """A request submitted and left in flight: its id (None when the submit's
+    reply was lost), the deploy branch and commit it lands from, kept until
+    the request can no longer land, and the state the submit left it in."""
+
+    request_id: str | None
+    branch: str
+    tip_sha: str
+    state: str
+
+
 def land_files(
     repo: str, files: Mapping[str, bytes], base_sha: str, *,
     port: str, label: str, message: str,
@@ -190,16 +202,34 @@ def land_files(
     plus its git teardown, after the deadline. *clock* is the monotonic clock
     the deadline is measured on, time.monotonic by default.
     """
-    queue = _MergeQueue.connect(port)
-    target = _Target.of(Path(repo), files, main_branch)
-    target.check_change(base_sha)
-    target.check_checkout_clean()
+    queue, target = _prepared(repo, files, base_sha, port=port, main_branch=main_branch)
     deadline = _Deadline.after(float(timeout_secs or DEFAULT_LANDING_TIMEOUT_SECS), clock)
-    with (
-        _stop_signals_held() as stop,
-        _deploy_branch(target, base_sha, label=label, message=message) as deploy,
-    ):
-        return _land(queue, target, deploy, deadline, stop, description=message)
+    with _stop_signals_held() as stop:
+        return _on_deploy_branch(
+            target, base_sha, label=label, message=message,
+            step=lambda deploy: _land(queue, target, deploy, deadline, stop, description=message),
+        )
+
+
+def submit_files(
+    repo: str, files: Mapping[str, bytes], base_sha: str, *,
+    port: str, label: str, message: str, main_branch: str = "main",
+) -> Submitted | Landing:
+    """Submit *files* as land_files would, and return as soon as the queue has
+    the request, without waiting for it to settle.
+
+    Every refusal land_files makes before or at the submit is made here too.
+    The request is left in flight, never cancelled, and its deploy branch and
+    worktree are kept for the merge worker to read; `deploy_statuses` later
+    reports how it settled. A submit the queue already settled as landed
+    returns its confirmed Landing.
+    """
+    queue, target = _prepared(repo, files, base_sha, port=port, main_branch=main_branch)
+    with _stop_signals_held() as stop:
+        return _on_deploy_branch(
+            target, base_sha, label=label, message=message,
+            step=lambda deploy: _left_in_flight(queue, target, deploy, stop, description=message),
+        )
 
 
 def land_file(
@@ -254,24 +284,56 @@ def _reclaim(repo: Path, branch: str) -> None:
     _tear_down(repo, branch, worktree=placed, scratch=scratch)
 
 
+def _prepared(repo: str, files: Mapping[str, bytes], base_sha: str, *,
+              port: str, main_branch: str) -> tuple[_MergeQueue, _Target]:
+    """The queue to submit to and the checked change: every refusal made
+    before a deploy branch exists."""
+    queue = _MergeQueue.connect(port)
+    target = _Target.of(Path(repo), files, main_branch)
+    target.check_change(base_sha)
+    target.check_checkout_clean()
+    return queue, target
+
+
 def _land(queue: _MergeQueue, target: _Target, deploy: _DeployBranch, deadline: _Deadline,
           stop: _StopSignals, *, description: str) -> Landing:
+    submitted = _submit(queue, target, deploy, stop,
+                        description=description, wait_secs=SUBMIT_WAIT_SECS)
+    if isinstance(submitted, Landing):
+        return submitted
+    print(f"{_LOG_PREFIX} polling {submitted.handle} until it settles", file=sys.stderr)
+    return _confirmed(target, deploy,
+                      _poll_until_landed(queue, target, deploy, submitted, deadline, stop))
+
+
+def _left_in_flight(queue: _MergeQueue, target: _Target, deploy: _DeployBranch,
+                    stop: _StopSignals, *, description: str) -> Submitted | Landing:
+    submitted = _submit(queue, target, deploy, stop, description=description, wait_secs=0)
+    if isinstance(submitted, Landing):
+        return submitted
+    print(f"{_LOG_PREFIX} left {deploy.branch}'s request in flight, with its deploy worktree "
+          f"{deploy.worktree}; deploy_statuses reports how it settles", file=sys.stderr)
+    return Submitted(request_id=submitted.request_id, branch=deploy.branch,
+                     tip_sha=deploy.tip, state=str(submitted.state))
+
+
+def _submit(queue: _MergeQueue, target: _Target, deploy: _DeployBranch, stop: _StopSignals, *,
+            description: str, wait_secs: int) -> Landing | _Pending:
+    """The deploy's request submitted, holding its reply for up to
+    *wait_secs*: the Landing of a submit that settled as landed, or the
+    request still to be polled. Raises for any other settlement."""
     stop.check()
     try:
-        submitted = queue.submit(deploy, description=description)
+        submitted = queue.submit(deploy, description=description, wait_secs=wait_secs)
     except _ReplyLost as lost:
-        print(f"{_LOG_PREFIX} {lost.detail}; asking the queue about {deploy.branch} instead",
+        print(f"{_LOG_PREFIX} {lost.detail}; the queue may hold it under {deploy.branch}",
               file=sys.stderr)
-        pending = _Pending.after_lost_submit(deploy)
-    else:
-        if not _submit_pending(submitted, target, deploy):
-            return _confirmed(target, deploy, submitted)
-        pending = _Pending.submitted(submitted, deploy)
-        print(f"{_LOG_PREFIX} merge_request answered {submitted['status']} for {deploy.branch} "
-              f"(request_id={submitted.get('request_id')}); waiting for it to settle",
-              file=sys.stderr)
-    return _confirmed(target, deploy,
-                      _poll_until_landed(queue, target, deploy, pending, deadline, stop))
+        return _Pending.after_lost_submit(deploy)
+    if not _submit_pending(submitted, target, deploy):
+        return _confirmed(target, deploy, submitted)
+    print(f"{_LOG_PREFIX} merge_request answered {submitted['status']} for {deploy.branch} "
+          f"(request_id={submitted.get('request_id')})", file=sys.stderr)
+    return _Pending.submitted(submitted, deploy)
 
 
 # ---------------------------------------------------------------------------
@@ -655,23 +717,29 @@ class _DeployBranch:
         )
 
 
-@contextlib.contextmanager
-def _deploy_branch(target: _Target, base_sha: str, *,
-                   label: str, message: str) -> Iterator[_DeployBranch]:
-    """The deploy branch, torn down on the way out unless a refusal says its
-    request may still land."""
+_Outcome = TypeVar("_Outcome", bound=Landing | Submitted)
+
+
+def _on_deploy_branch(target: _Target, base_sha: str, *, label: str, message: str,
+                      step: Callable[[_DeployBranch], _Outcome]) -> _Outcome:
+    """*step*'s outcome on a newly created deploy branch. The branch and its
+    worktree are kept exactly when the request may still land, as a returned
+    Submitted's state or an escaping refusal's state says; otherwise they are
+    torn down."""
     deploy = _DeployBranch.create(target, base_sha, label=label, message=message)
-    retained = False
     try:
-        yield deploy
+        outcome = step(deploy)
     except LandingNotConfirmed as refusal:
-        retained = _may_still_land(refusal.state)
-        if retained:
+        if _may_still_land(refusal.state):
             raise deploy.retained(refusal) from None
+        deploy.tear_down()
         raise
-    finally:
-        if not retained:
-            deploy.tear_down()
+    except BaseException:
+        deploy.tear_down()
+        raise
+    if not (isinstance(outcome, Submitted) and _may_still_land(outcome.state)):
+        deploy.tear_down()
+    return outcome
 
 
 def _worktree_in(scratch: Path) -> Path:
@@ -753,13 +821,13 @@ class _MergeQueue:
         reply_lost = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
         return cls(f"http://127.0.0.1:{port}", mcp_session.SyncMcpSession, reply_lost)
 
-    def submit(self, deploy: _DeployBranch, *, description: str) -> dict:
+    def submit(self, deploy: _DeployBranch, *, description: str, wait_secs: int) -> dict:
         return self._call("merge_request", {
             "task_id": deploy.bare_id,
             "branch": deploy.bare_id,
             "worktree": str(deploy.worktree),
             "description": description,
-            "wait_secs": SUBMIT_WAIT_SECS,
+            "wait_secs": wait_secs,
             "verified_green": False,
             "lane": "normal",
         }, timeout=SUBMIT_REPLY_TIMEOUT_SECS)
@@ -833,11 +901,13 @@ def _submit_says_landed(status: str | None) -> bool:
 @dataclass(frozen=True)
 class _Pending:
     """A request still to be polled: the merge_status handle naming it, the
-    state it was last seen in, the queue's estimate of the wait (None when it
-    gave none), and the wait before the first poll (None: that estimate, else
-    the backoff)."""
+    request id the submit's reply named (None when it named none), the state
+    it was last seen in, the queue's estimate of the wait (None when it gave
+    none), and the wait before the first poll (None: that estimate, else the
+    backoff)."""
 
     handle: dict[str, str]
+    request_id: str | None
     state: str
     eta: float | None
     first_wait: float | None
@@ -845,13 +915,13 @@ class _Pending:
     @classmethod
     def submitted(cls, reply: dict, deploy: _DeployBranch) -> _Pending:
         eta = _eta(reply)
-        return cls(_poll_handle(reply, deploy), reply["status"], eta, eta)
+        return cls(_poll_handle(reply, deploy), reply.get("request_id"), reply["status"], eta, eta)
 
     @classmethod
     def after_lost_submit(cls, deploy: _DeployBranch) -> _Pending:
         """A submit whose reply was lost: asked at once, by the deploy
         branch, what the queue made of it."""
-        return cls(deploy.status_handle, MergeState.unknown, None, 0.0)
+        return cls(deploy.status_handle, None, MergeState.unknown, None, 0.0)
 
 
 def _poll_until_landed(queue: _MergeQueue, target: _Target, deploy: _DeployBranch,
