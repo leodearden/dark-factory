@@ -10,6 +10,7 @@ and no private name is reached into.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import threading
 from collections import Counter
@@ -1316,6 +1317,55 @@ class TestCountAndReferencedReads:
         assert canned.calls_to('get_statuses') == []
         assert snapshot.referenced_statuses is None
         assert measured_statuses(snapshot) is None
+
+    async def test_last_good_rows_after_a_failed_rows_read_issue_no_referenced_read(
+        self, project_root, dashboard_config, dummy_client, monkeypatch,
+    ):
+        """(h) A refresh whose rows read failed does not ask the same store about its last good."""
+        import dashboard.data.task_snapshot as snapshot_mod
+        from dashboard.data.datum import DatumState
+
+        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+        await self._acquire(canned, dummy_client, dashboard_config, project_root)
+        canned.fail_when = lambda call: call['tool'] == 'get_tasks'
+        snapshot = await self._acquire(
+            canned, dummy_client, dashboard_config, project_root, now=NOW + timedelta(seconds=20),
+        )
+
+        assert snapshot.rows.state is DatumState.STALE
+        assert len(_ids_reads(canned)) == 1, 'only the first, measured refresh read its references'
+        assert snapshot.referenced_statuses is None
+
+    async def test_a_run_of_failed_referenced_reads_warns_once(
+        self, project_root, dashboard_config, dummy_client, monkeypatch, caplog,
+    ):
+        """(g) WARNING when a root's run of failures opens, DEBUG while it lasts, re-armed by a success."""
+        import dashboard.data.task_snapshot as snapshot_mod
+
+        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+
+        def warnings() -> int:
+            return sum(
+                1 for record in caplog.records
+                if record.name == snapshot_mod.__name__ and record.levelno == logging.WARNING
+                and 'referenced status read' in record.getMessage()
+            )
+
+        async def refresh(fails: bool) -> None:
+            canned.fail_when = lambda call: fails and call['tool'] == 'get_statuses'
+            await self._acquire(canned, dummy_client, dashboard_config, project_root)
+
+        with caplog.at_level(logging.DEBUG, logger=snapshot_mod.__name__):
+            for _ in range(3):
+                await refresh(fails=True)
+            assert warnings() == 1
+            await refresh(fails=False)
+            await refresh(fails=True)
+            assert warnings() == 2
 
 
 def test_the_stage_roster_runs_the_referenced_read_after_rows_and_counts():

@@ -57,6 +57,7 @@ from typing import Any, Generic, TypeVar
 import httpx
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.process_identity import Liveness
+from shared.streak import KeyedStreaks
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
 from dashboard.config import DashboardConfig
@@ -303,8 +304,8 @@ class TaskSnapshot:
             ``active_tasks._resolve_deps`` needs it in-process as its only
             bounded source for a dependency outside the fetched rows, and
             skipping it silently drops dependency chips. ``None`` means not
-            measured: the read failed, the rows were never measured, or the
-            unit is an :func:`unmeasured_snapshot`. Read it through
+            measured: the read failed, this refresh's rows read failed, or
+            the unit is an :func:`unmeasured_snapshot`. Read it through
             :func:`known_statuses` or :func:`measured_statuses`.
         failure: Why this unit is not wholly measured; see
             :class:`SnapshotFailure`.
@@ -366,14 +367,15 @@ _last_good: dict[str, dict[str, _LastGood]] = {}
 
 
 def clear_snapshot_cache() -> None:
-    """Clear the snapshot unit cache AND the last-good store.
+    """Clear the snapshot unit cache AND the last-good store, and the referenced-read failure runs.
 
-    Both, because a test that clears only the TTL would still be served the
-    previous test's values as ``stale`` — the one thing a clear hook exists to
-    prevent. ``active_tasks.reset_task_snapshot_state`` composes it.
+    Both stores, because a test that clears only the TTL would still be served
+    the previous test's values as ``stale`` — the one thing a clear hook exists
+    to prevent. ``active_tasks.reset_task_snapshot_state`` composes it.
     """
     _snapshot_cache.clear()
     _last_good.clear()
+    _referenced_failures.forget(_referenced_failures.tracked_keys)
 
 
 async def _bounded(coro: Awaitable[Any], *, label: str) -> _HalfRead[Any]:
@@ -589,7 +591,8 @@ async def _read_unit(
     """Read the unit's stages in order and assemble one stamped unit.
 
     The rows and the counts are read concurrently (:data:`UNIT_MCP_STAGES`'
-    first stage); the referenced read then asks about the ids those rows name.
+    first stage); the referenced read then asks about the ids those rows name,
+    if this refresh measured any (:func:`_read_referenced`).
 
     *project_root* reaches every read EXACTLY as the caller spelled it — each
     accepts ``str | bytes | PathLike`` — while the last-good store is keyed by
@@ -615,7 +618,7 @@ async def _read_unit(
     root = str(project_root)
     rows = _datum(rows_half, now=now, project_root=root, name='rows')
     referenced_statuses, holder_liveness = await asyncio.gather(
-        _read_referenced(client, config, project_root, rows),
+        _read_referenced(client, config, project_root, rows_half),
         _read_holder_liveness(rows),
     )
     return _assemble(
@@ -640,35 +643,49 @@ def referenced_ids(rows: list[dict]) -> frozenset[int]:
     return frozenset((named | carrier_ids(rows)) - held)
 
 
+_referenced_failures: KeyedStreaks[str] = KeyedStreaks(threshold=1)
+"""Each root's run of failed referenced reads; :func:`_read_referenced` owns it."""
+
+
 async def _read_referenced(
     client: httpx.AsyncClient,
     config: DashboardConfig,
     project_root: str | bytes | os.PathLike[str],
-    rows: Datum[list[dict]],
+    rows_half: _HalfRead[list[dict]],
 ) -> Mapping[int, str] | None:
     """The statuses of :func:`referenced_ids`, ``{}`` when there are none, ``None`` when unread.
 
-    Issues no call when the rows were never measured (nothing to reference)
-    or reference nothing outside themselves. Its failure is logged and left
-    off the wire: the census and the rows are unaffected, and every reader
-    takes ``None`` as "not measured".
+    Reads only the rows THIS refresh measured. After a failed rows read the
+    unit serves its last good rows, and asking the same struggling store about
+    them would spend a second ``PER_CALL_TIMEOUT`` on a unit that is already
+    degraded; its outside dependency chips and carrier verdicts are unknown
+    instead. No call either when the rows reference nothing outside themselves.
+
+    Its failure stays off the wire: the census and the rows are unaffected,
+    and every reader takes ``None`` as "not measured". So it is logged, at
+    WARNING when a root's run of failures opens and at DEBUG while the run
+    lasts, since every unit refresh of a root in an outage fails again.
     """
-    if rows.value is None:
+    if rows_half.value is None:
         return None
-    ids = referenced_ids(rows.value)
+    ids = referenced_ids(rows_half.value)
     if not ids:
         return {}
     half = await _bounded(
         fetch_statuses(client, config, project_root, ids=ids, timeout=PER_CALL_TIMEOUT),
         label='referenced statuses',
     )
-    if half.value is None:
-        logger.warning(
-            'project root %s: the referenced status read for %d id(s) failed, so '
-            'outside dependency chips and carrier verdicts are unknown for this unit: %s',
-            project_root, len(ids), half.reason,
-        )
-    return half.value
+    root = str(project_root)
+    if half.value is not None:
+        _referenced_failures.success(root)
+        return half.value
+    log = logger.warning if _referenced_failures.failure(root).fired else logger.debug
+    log(
+        'project root %s: the referenced status read for %d id(s) failed, so '
+        'outside dependency chips and carrier verdicts are unknown for this unit: %s',
+        project_root, len(ids), half.reason,
+    )
+    return None
 
 
 async def _read_holder_liveness(rows: Datum[list[dict]]) -> Mapping[int, Liveness | None]:
