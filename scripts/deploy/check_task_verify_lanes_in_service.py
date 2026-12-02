@@ -26,8 +26,11 @@ The table is evaluated in order and the first match wins:
   75  not yet: too few lane runs, or no compared lane run yet
   64  usage error
 
-One JSON line on stdout carries the verdict; a one-line summary goes to
-stderr.
+One JSON line on stdout carries the verdict, the counts (``compared_with_local``,
+``agreed`` and ``disagreed`` are over lane runs), the latest record, and the
+median ``remote_wall_secs`` of the lane runs and of the host's records before
+--since, for the operator to read: no threshold on them changes the exit. A
+one-line summary goes to stderr.
 """
 from __future__ import annotations
 
@@ -35,6 +38,7 @@ import argparse
 import enum
 import json
 import logging
+import statistics
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -251,6 +255,42 @@ def decide(window: Sequence[DispatchRecord], min_runs: int) -> tuple[Verdict, st
     )
 
 
+def counts_of(
+    window: Sequence[DispatchRecord], before_since: Sequence[DispatchRecord], malformed: int
+) -> dict[str, int]:
+    lane_runs = [record for record in window if record.ran_in_lane]
+    compared = [record for record in lane_runs if record.local_agreement is not None]
+    return {
+        "records": len(window),
+        "lane_configured": sum(record.lane_configured for record in window),
+        "lane_runs": len(lane_runs),
+        "kept_lane_runs": sum(record.host_lane_kept for record in lane_runs),
+        "fallbacks": sum(record.is_fallback for record in window),
+        "without_lane_keys": sum(not record.lane_keys_present for record in window),
+        "compared_with_local": len(compared),
+        "agreed": sum(record.local_agreement is True for record in compared),
+        "disagreed": sum(record.local_agreement is False for record in compared),
+        "before_since": len(before_since),
+        "malformed": malformed,
+    }
+
+
+def median_wall_secs(records: Iterable[DispatchRecord]) -> float | None:
+    values = [record.remote_wall_secs for record in records if record.remote_wall_secs is not None]
+    return statistics.median(values) if values else None
+
+
+def _latest_report(latest: DispatchRecord | None) -> dict[str, object] | None:
+    if latest is None:
+        return None
+    return {
+        RECORDED_AT: latest.recorded_at.isoformat(),
+        HOST_LANE: latest.host_lane,
+        HOST_LANE_KEPT: latest.host_lane_kept,
+        HOST_LANE_NOTE: latest.host_lane_note,
+    }
+
+
 class _UsageExitParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
@@ -298,11 +338,25 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    records, _malformed = read_host_records(args.verify_logs, args.host)
+    records, malformed = read_host_records(args.verify_logs, args.host)
     window = [record for record in records if record.recorded_at >= args.since]
+    before_since = [record for record in records if record.recorded_at < args.since]
     verdict, reason = decide(window, args.min_runs)
     exit_code = EXIT_CODE_OF[verdict]
-    print(json.dumps({"verdict": verdict.value, "exit_code": exit_code, "reason": reason}))
+    report = {
+        "verdict": verdict.value,
+        "exit_code": exit_code,
+        "reason": reason,
+        "host": args.host,
+        "since": args.since.isoformat(),
+        "counts": counts_of(window, before_since, malformed),
+        "latest": _latest_report(latest_of(window)),
+        "median_remote_wall_secs": {
+            "lane_runs": median_wall_secs(record for record in window if record.ran_in_lane),
+            "before_since": median_wall_secs(before_since),
+        },
+    }
+    print(json.dumps(report))
     _log.info(
         "%s %s (exit %d) for host %s since %s: %s",
         _LOG_PREFIX,
