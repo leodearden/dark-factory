@@ -1,0 +1,38 @@
+# docker logs falkordb-soak-12459-v621 (AOF mode, production copy): every line except per-graph decode progress and DocTable growth
+INFO: No AUTH_SECRET provided, generated a random one for this container session.
+WARNING: Every session is invalidated if the container is recreated without persisting the secret.
+INFO: No ENCRYPTION_KEY provided, generated a random one for this container session.
+WARNING: Encrypted credentials will be lost if the container is recreated without persisting the key.
+1:C 02 Dec 2026 14:44:49.652 # WARNING Memory overcommit must be enabled! Without it, a background save or replication may fail under low memory condition. Being disabled, it can also cause failures without low memory condition, see https://github.com/jemalloc/jemalloc/issues/1328. To fix this issue add 'vm.overcommit_memory = 1' to /etc/sysctl.conf and then reboot or run the command 'sysctl vm.overcommit_memory=1' for this to take effect.
+1:C 02 Dec 2026 14:44:49.654 * oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0Oo
+1:C 02 Dec 2026 14:44:49.654 * Redis version=8.10.2, bits=64, commit=498ecd0d, modified=1, pid=1, just started
+1:C 02 Dec 2026 14:44:49.654 * Configuration loaded
+1:M 02 Dec 2026 14:44:49.655 * Increased maximum number of open files to 10032 (it was originally set to 1024).
+1:M 02 Dec 2026 14:44:49.655 * monotonic clock: POSIX clock_gettime
+1:M 02 Dec 2026 14:44:49.660 * Running mode=standalone, port=6379.
+1:M 02 Dec 2026 14:44:49.730 * <graph> Created new data type 'graphdata'
+1:M 02 Dec 2026 14:44:49.730 * <graph> Created new data type 'graphmeta'
+1:M 02 Dec 2026 14:44:49.743 * <graph> Disabled workers threadpool of size 0
+1:M 02 Dec 2026 14:44:49.743 * <graph> Subscribe to config changes
+1:M 02 Dec 2026 14:44:49.743 * <graph> Enabled role change notification
+1:M 02 Dec 2026 14:44:49.743 * <graph> RediSearch initialized successfully.
+1:M 02 Dec 2026 14:44:49.823 * Module 'graph' loaded from /var/lib/falkordb/bin/falkordb.so
+1:M 02 Dec 2026 14:44:49.824 * Server initialized
+1:M 02 Dec 2026 14:44:49.826 * Reading RDB base file on AOF loading...
+1:M 02 Dec 2026 14:44:49.835 * Loading RDB produced by version 8.6.2
+1:M 02 Dec 2026 14:44:49.835 * RDB age 254240 seconds
+1:M 02 Dec 2026 14:44:49.835 * RDB memory usage when created 4340.66 Mb
+1:M 02 Dec 2026 14:44:49.835 * RDB is base AOF
+▲ Next.js 16.4.6
+- Local:         http://localhost:3000
+- Network:       http://0.0.0.0:3000
+✓ Ready in 0ms
+✓ Running next.config took 3ms
+1:M 02 Dec 2026 14:46:29.177 * Done loading RDB, keys loaded: 40, keys expired: 0.
+1:M 02 Dec 2026 14:46:29.179 * DB loaded from base file appendonly.aof.20.base.rdb: 99.355 seconds
+1:M 02 Dec 2026 14:46:29.297 # <module> Diverged applying GRAPH.EFFECT on graph 'reify' while loading from disk: effects buffer is version 1, this build reads 3. A full resync cannot repair already-loaded state, shutting down.
+1:M 02 Dec 2026 14:46:29.297 # <module> Diverged payload on 'reify': 65 bytes on the wire
+1:M 02 Dec 2026 14:46:29.297 # <module> Diverged payload on 'reify': version 1: no format in this build reads it, so nothing below is decoded
+1:M 02 Dec 2026 14:46:29.297 # <module> Diverged payload on 'reify': bytes[0x0000] 0106000000fccc0200000000000100000086f8000000000000c0050000000000
+1:M 02 Dec 2026 14:46:29.297 # <module> Diverged payload on 'reify': bytes[0x0020] 0006000000fecc02000000000001000000dff500000000000084f80000000000
+1:M 02 Dec 2026 14:46:29.297 # <module> Diverged payload on 'reify': bytes[0x0040] 00

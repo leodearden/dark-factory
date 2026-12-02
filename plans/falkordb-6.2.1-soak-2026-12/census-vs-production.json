@@ -1,0 +1,1735 @@
+{
+  "production_read": {
+    "read_started_at": "2026-12-02T14:39:16Z",
+    "read_finished_at": "2026-12-02T14:39:34Z"
+  },
+  "copy_finished_at_note": "copy-out.json seconds=63.7, finished just before the production read",
+  "graphs": {
+    "_probe": {
+      "production": {
+        "nodes": 0,
+        "edges": 0
+      },
+      "v418": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [
+          [
+            "Community",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "summary",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "content",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source_description",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "HAS_MEMBER",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "expired_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "fact",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "invalid_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ]
+        ],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [
+          [
+            "Community",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "summary",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "content",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source_description",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "HAS_MEMBER",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "expired_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "fact",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "invalid_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ]
+        ],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "autopilot_video": {
+      "production": {
+        "nodes": 1836,
+        "edges": 4253
+      },
+      "v418": {
+        "nodes": 1836,
+        "edges": 4253,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 1836,
+        "edges": 4253,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "autotrade": {
+      "production": {
+        "nodes": 0,
+        "edges": 0
+      },
+      "v418": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "dark_factory": {
+      "production": {
+        "nodes": 90060,
+        "edges": 294037
+      },
+      "v418": {
+        "nodes": 90060,
+        "edges": 294037,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 90060,
+        "edges": 294037,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "default_db": {
+      "production": {
+        "nodes": 0,
+        "edges": 0
+      },
+      "v418": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [
+          [
+            "Community",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "summary",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "content",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source_description",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "HAS_MEMBER",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "expired_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "fact",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "invalid_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ]
+        ],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [
+          [
+            "Community",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "summary",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "content",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source_description",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "HAS_MEMBER",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "expired_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "fact",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "invalid_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ]
+        ],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "evalmem_lme_ref_incumbent_a": {
+      "production": {
+        "nodes": 1834,
+        "edges": 3101
+      },
+      "v418": {
+        "nodes": 1834,
+        "edges": 3101,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 1834,
+        "edges": 3101,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "know_live": {
+      "production": {
+        "nodes": 3192,
+        "edges": 6865
+      },
+      "v418": {
+        "nodes": 3192,
+        "edges": 6865,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 3192,
+        "edges": 6865,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "knowlive": {
+      "production": {
+        "nodes": 0,
+        "edges": 0
+      },
+      "v418": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [
+          [
+            "Community",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "summary",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "content",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source_description",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "HAS_MEMBER",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "expired_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "fact",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "invalid_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ]
+        ],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [
+          [
+            "Community",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Community",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "summary",
+            "FULLTEXT"
+          ],
+          [
+            "Entity",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "content",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "source_description",
+            "FULLTEXT"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "Episodic",
+            "NODE",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "HAS_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "HAS_MEMBER",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "MENTIONS",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "NEXT_EPISODE",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "created_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "expired_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "fact",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "invalid_at",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "FULLTEXT"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "name",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "uuid",
+            "RANGE"
+          ],
+          [
+            "RELATES_TO",
+            "RELATIONSHIP",
+            "valid_at",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "group_id",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "name",
+            "RANGE"
+          ],
+          [
+            "Saga",
+            "NODE",
+            "uuid",
+            "RANGE"
+          ]
+        ],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "market_predictor": {
+      "production": {
+        "nodes": 37,
+        "edges": 60
+      },
+      "v418": {
+        "nodes": 37,
+        "edges": 60,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 37,
+        "edges": 60,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "mission_control": {
+      "production": {
+        "nodes": 0,
+        "edges": 0
+      },
+      "v418": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 0,
+        "edges": 0,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "pump_web_ui": {
+      "production": {
+        "nodes": 2487,
+        "edges": 6611
+      },
+      "v418": {
+        "nodes": 2487,
+        "edges": 6611,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 2487,
+        "edges": 6611,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "reify": {
+      "production": {
+        "nodes": 68068,
+        "edges": 202164
+      },
+      "v418": {
+        "nodes": 68068,
+        "edges": 202164,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 68068,
+        "edges": 202164,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "scoping_intake": {
+      "production": {
+        "nodes": 18380,
+        "edges": 75571
+      },
+      "v418": {
+        "nodes": 18380,
+        "edges": 75571,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 18380,
+        "edges": 75571,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "solar_challenge": {
+      "production": {
+        "nodes": 32518,
+        "edges": 183427
+      },
+      "v418": {
+        "nodes": 32518,
+        "edges": 183427,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 32518,
+        "edges": 183427,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "solar_challenge_platform": {
+      "production": {
+        "nodes": 31639,
+        "edges": 112164
+      },
+      "v418": {
+        "nodes": 31639,
+        "edges": 112164,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 31639,
+        "edges": 112164,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    },
+    "stream_touch": {
+      "production": {
+        "nodes": 14663,
+        "edges": 52775
+      },
+      "v418": {
+        "nodes": 14663,
+        "edges": 52775,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v621": {
+        "nodes": 14663,
+        "edges": 52775,
+        "missing_expected_indexes": [],
+        "unsettled_indexes": [],
+        "read_errors": []
+      },
+      "v418_equals_v621": true,
+      "drift_vs_production": {
+        "nodes": 0,
+        "edges": 0
+      }
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "source_container": "docker-falkordb-1",
+  "host_dir": "/home/leo/src/dark-factory/fused-memory/data/falkordb",
+  "dest": "/tmp/falkordb-soak-12459/copy",
+  "manifest": "file appendonly.aof.20.base.rdb seq 20 type b\nfile appendonly.aof.20.incr.aof seq 20 type i startoffset 3173656613\n",
+  "files": {
+    "dump.rdb": 2730313485,
+    "appendonlydir/appendonly.aof.20.base.rdb": 2548637101,
+    "appendonlydir/appendonly.aof.20.incr.aof": 2073963877,
+    "appendonlydir/appendonly.aof.manifest": 115
+  },
+  "before": {
+    "loading": "0",
+    "aof_enabled": "1",
+    "rdb_bgsave_in_progress": "0",
+    "aof_rewrite_in_progress": "0",
+    "aof_rewrite_scheduled": "0",
+    "rdb_saves": 881,
+    "aof_rewrites": 2,
+    "rdb_last_bgsave_status": "ok",
+    "aof_last_bgrewrite_status": "ok",
+    "aof_last_write_status": "ok"
+  },
+  "after": {
+    "loading": "0",
+    "aof_enabled": "1",
+    "rdb_bgsave_in_progress": "0",
+    "aof_rewrite_in_progress": "0",
+    "aof_rewrite_scheduled": "0",
+    "rdb_saves": 881,
+    "aof_rewrites": 2,
+    "rdb_last_bgsave_status": "ok",
+    "aof_last_bgrewrite_status": "ok",
+    "aof_last_write_status": "ok"
+  },
+  "rdb_saved_during_copy": false,
+  "seconds": 63.695
+}

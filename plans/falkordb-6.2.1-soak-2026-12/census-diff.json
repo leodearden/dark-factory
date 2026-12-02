@@ -1,0 +1,24 @@
+{
+  "left": "plans/falkordb-6.2.1-soak-2026-12/census-v418.json",
+  "right": "plans/falkordb-6.2.1-soak-2026-12/census-v621.json",
+  "differences": [
+    {
+      "scope": "server",
+      "field": "graph_config.EFFECTS_COMPRESSION",
+      "left": null,
+      "right": 0
+    },
+    {
+      "scope": "server",
+      "field": "graph_config.INDEX_WORKER_THREADS",
+      "left": null,
+      "right": 0
+    },
+    {
+      "scope": "server",
+      "field": "graph_config.WRITE_LOCK_POLL_INTERVAL",
+      "left": null,
+      "right": 5
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "falkordb-soak-12459-v621",
+  "image": "falkordb/falkordb@sha256:50f95836dbd6b6624f407ffdf1372dfc076bd0c57588a7eb3c610345a431dc0c",
+  "image_id": "sha256:7bf6fde3f92b8914558575fad404f8acbb6ce6da5ebec54daf2b15e0334e1bc0",
+  "host_port": null,
+  "redis_args": "--appendonly yes --appendfsync everysec",
+  "falkordb_args": "MAX_QUEUED_QUERIES 25 TIMEOUT 30000 RESULTSET_SIZE 10000",
+  "data": "/tmp/falkordb-soak-12459/copy",
+  "outcome": {
+    "kind": "exited",
+    "seconds": 102.323,
+    "last_reply": "OCI runtime exec failed: exec failed: cannot exec in a stopped container",
+    "status": "exited",
+    "exit_code": 1,
+    "oom_killed": false
+  },
+  "seconds": 102.323
+}
