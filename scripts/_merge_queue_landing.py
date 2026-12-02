@@ -333,14 +333,15 @@ def reclaim_retained_deploys(repo: str, label: str, *, port: str,
 def _deploy_statuses(repo: Path, label: str, main_branch: str, *,
                      queue: Callable[[], _MergeQueue]) -> tuple[DeployStatus, ...]:
     """deploy_statuses, asking the merge queue *queue* gives, which it calls
-    only once a deploy needs asking about."""
-    statuses: list[DeployStatus] = []
-    for branch in _deploy_branches_of(repo, label):
-        status = _status_of(repo, branch, main_branch, queue)
+    only once a deploy needs asking about. Every deploy is classified before
+    any is torn down, so a classification that raises tears nothing down and
+    the next call still reports every deploy."""
+    statuses = tuple(_status_of(repo, branch, main_branch, queue)
+                     for branch in _deploy_branches_of(repo, label))
+    for status in statuses:
         if status.outcome is not DeployOutcome.IN_FLIGHT:
-            _reclaim(repo, branch)
-        statuses.append(status)
-    return tuple(statuses)
+            _reclaim(repo, status.branch)
+    return statuses
 
 
 def _status_of(repo: Path, branch: str, main_branch: str,

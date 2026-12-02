@@ -364,6 +364,58 @@ def test_a_deploy_that_settled_without_landing_names_the_queues_reason(repo, scr
     _assert_torn_down(repo, scratch)
 
 
+def _hand_made_deploy(repo, tmp_path, stamp):
+    """A deploy branch of LABEL stamped *stamp*, carrying a commit main does
+    not, with no worktree left holding it."""
+    branch = f"task/deploy-{LABEL}-{stamp}"
+    worktree = tmp_path / f"hand-made-{stamp}"
+    git(repo, "worktree", "add", "-q", "-b", branch, str(worktree), "main")
+    (worktree / "later.txt").write_text("a later deploy\n")
+    git(worktree, "add", "later.txt")
+    git(worktree, "commit", "-q", "-m", "a later deploy")
+    git(repo, "worktree", "remove", str(worktree))
+    return branch
+
+
+def _removing_main_after(handler, repo):
+    """*handler*, deleting *repo*'s main once it has a reply and before that
+    reply goes out."""
+    def answer_then_remove_main(arguments):
+        reply = handler(arguments)
+        git(repo, "update-ref", "-d", "refs/heads/main")
+        return reply
+    return answer_then_remove_main
+
+
+def test_a_status_that_fails_partway_loses_no_deploys_result(repo, scratch, tmp_path, capsys):
+    """status tears a deploy down only once every deploy of the label is
+    classified, so one that fails to classify costs no earlier result."""
+    landed = _submitted(repo, FakeMergeQueue(repo, states=["verifying"]), tmp_path, capsys)
+    git(repo, "merge", "--no-ff", "-q", "-m", "land the deploy", landed["branch"])
+    merge = _main(repo)
+    later = _hand_made_deploy(repo, tmp_path, "29991231T000000Z")
+    queue = FakeMergeQueue(repo, states={
+        later.removeprefix("task/"): [{"state": "abandoned", "reason": "cancelled by operator"}],
+    })
+    handlers = queue.handlers()
+    handlers["merge_status"] = _removing_main_after(handlers["merge_status"], repo)
+
+    with FakeEscalationMcp(tool_handlers=handlers) as server:
+        code = merge_queue_landing_cli.main(
+            ["status", "--repo", str(repo), "--port", str(server.port), "--label", LABEL])
+    failed = _answer(capsys)
+    git(repo, "update-ref", "refs/heads/main", merge)
+
+    assert code == 1, failed
+    assert failed["failure"] == "git_failed", failed
+    deploys, _ = _status(repo, queue, capsys)
+    assert [(deploy["branch"], deploy["outcome"]) for deploy in deploys] == [
+        (landed["branch"], "landed"), (later, "not_landed"),
+    ], deploys
+    assert deploys[0]["landed_as"] == merge
+    _assert_torn_down(repo, scratch)
+
+
 def test_a_checkout_without_a_deploy_of_the_label_reports_none_and_asks_nothing(repo, scratch,
                                                                                 tmp_path, capsys):
     other = f"task/deploy-{LABEL}-x-20261114T050000Z"
