@@ -31,6 +31,7 @@ _TARGET = 'shared.declared_scope'
 _TARGET_PACKAGE, _, _TARGET_NAME = _TARGET.rpartition('.')
 _DECISION_8 = 'plans/follow-up-filing-shape-prd.md §3 decision 8'
 _PACKING_PRD = 'plans/followup-packing-sweep-prd.md §3 decision 7 (task 8451)'
+_PACK_SWEEP = 'plans/followup-packing-sweep-prd.md §4.3, member assembly (task 8452)'
 _OUTCOME_EVENT = 'plans/follow-up-filing-shape-prd.md §6 row η, decision 17 (task 8419)'
 
 
@@ -46,6 +47,7 @@ ALLOWED_IMPORTERS: Mapping[str, Allowed] = MappingProxyType({
     'fused-memory/src/fused_memory/middleware/task_curator.py': Allowed('reader (γ)', _DECISION_8),
     'scripts/followup_filing_shape_report.py': Allowed('reader (θ)', _DECISION_8),
     'fused-memory/src/fused_memory/middleware/followup_packing.py': Allowed('reader (packing P0)', _PACKING_PRD),
+    'fused-memory/src/fused_memory/middleware/pack_sweep.py': Allowed('reader (packing P1)', _PACK_SWEEP),
     'fused-memory/src/fused_memory/middleware/curator_types.py': Allowed(
         'reader (γ: pool and candidate render)', _DECISION_8,
     ),
