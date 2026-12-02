@@ -1089,3 +1089,38 @@ class TestHoldReads:
         assert measured_status_map(degraded) is None, (
             'an unread map must not offer an empty one, or every carrier reads as missing'
         )
+
+
+# ---------------------------------------------------------------------------
+# known_statuses — the statuses the unit itself measured (task 9310)
+# ---------------------------------------------------------------------------
+
+
+class TestKnownStatuses:
+    async def test_a_measured_unit_knows_its_rows_statuses(
+        self, project_root, dashboard_config, dummy_client,
+    ):
+        from dashboard.data.task_snapshot import acquire_snapshot, known_statuses
+
+        rows, status_map = _tree(((4, 'pending'), (9, 'in-progress'), (12, 'blocked')))
+        canned = CannedMCP(rows=rows, status_map=status_map)
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            snapshot = await acquire_snapshot(
+                dummy_client, dashboard_config, project_root, now=NOW,
+            )
+
+        known = known_statuses(snapshot)
+        assert known is not None
+        assert dict(known) == {4: 'pending', 9: 'in-progress', 12: 'blocked'}
+
+    def test_a_unit_whose_rows_were_never_measured_knows_nothing(self, project_root):
+        from dashboard.data.task_snapshot import (
+            SnapshotFailure,
+            known_statuses,
+            unmeasured_snapshot,
+        )
+
+        snapshot = unmeasured_snapshot(
+            project_root, now=NOW, reason='budget', failure=SnapshotFailure.BUDGET,
+        )
+        assert known_statuses(snapshot) is None
