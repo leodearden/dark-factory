@@ -87,7 +87,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from fused_memory.config.checkout_anchor import CHECKOUT_ROOT, anchor_at_checkout
 from fused_memory.reconciliation.standing_decision_constants import (
@@ -100,6 +100,9 @@ from fused_memory.reconciliation.standing_decision_writer import (
 )
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 from fused_memory.utils.validation import is_full_uuid
+
+if TYPE_CHECKING:
+    from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord
 
 logger = logging.getLogger(__name__)
 
@@ -492,7 +495,18 @@ WRITE_REASON = (
 ERROR_OUTCOMES = frozenset({'stamp_error'})
 
 
-async def run_backfill(memory_service: Any, *, apply: bool) -> dict[str, Any]:
+class ActiveStandingDecisionReader(Protocol):
+    """The one ledger read the migration's idempotence check makes: is there
+    already an active standing decision for this entity?"""
+
+    async def get_active_entity_standing_decision(
+        self, project_id: str, entity_uuid: str
+    ) -> ReconLedgerRecord | None: ...
+
+
+async def run_backfill(
+    memory_service: Any, *, ledger: ActiveStandingDecisionReader | None, apply: bool
+) -> dict[str, Any]:
     """Read the live state, plan, then (when applying) write the row and stamps.
 
     ORDER IS LOAD-BEARING and NOT reversible: **the ledger row is written
@@ -512,7 +526,12 @@ async def run_backfill(memory_service: Any, *, apply: bool) -> dict[str, Any]:
     rows in a report that otherwise reads as a completed sweep.
 
     Args:
-        memory_service: A live service with ``recon_ledger`` attached.
+        memory_service: The service the reads, the stamps and β's ``--apply``
+            write go through. β reads its own ``recon_ledger``, so an
+            ``--apply`` whose service ledger is not *ledger* raises
+            ``LedgerUnavailable`` before anything is read.
+        ledger: The reader the idempotence check consults. ``None`` raises
+            ``LedgerUnavailable`` before anything is read.
         apply: ``False`` (the default everywhere) rehearses every read and
             decision and withholds only the writes.
 
@@ -521,20 +540,30 @@ async def run_backfill(memory_service: Any, *, apply: bool) -> dict[str, Any]:
         (``would_write`` / ``written`` / ``already_migrated``) and one row per
         stamp target (``would_stamp`` / ``stamped`` / ``stamp_error``).
     """
-    # The ledger is read for the idempotence check BEFORE β ever sees the
-    # service, so an unwired one would surface here as an opaque
-    # ``AttributeError`` on ``None`` — precisely the failure β's typed
-    # LedgerUnavailable was introduced to replace for η's direct callers. Raise
-    # β's own error rather than minting a second one, so both the migration's
-    # read and its write report an unwired ledger identically (INV-5).
-    ledger = getattr(memory_service, 'recon_ledger', None)
+    # The handed ledger is read for the idempotence check BEFORE β ever sees
+    # the service, so a missing one would surface here as an opaque
+    # ``AttributeError`` on ``None``. Raise β's own typed error rather than
+    # minting a second one, so the migration's read and its write report a
+    # missing ledger identically (INV-5).
     if ledger is None:
         raise LedgerUnavailable(
-            'backfill_entity_standing_decision: no recon_ledger wired on '
-            f'memory_service for project {PROJECT_ID!r} — the migration cannot '
+            'backfill_entity_standing_decision: no recon ledger was handed to '
+            f'run_backfill for project {PROJECT_ID!r} — the migration cannot '
             'tell whether the row already exists, and must not guess; hint: '
-            'attach a ReconLedgerStore before calling (main() does this from '
-            'the configured reconciliation data_dir).'
+            'pass an opened ReconLedgerStore as `ledger` (main() opens one '
+            'from the configured reconciliation data_dir).'
+        )
+    # A reader that already holds the row skips β, and with it β's own guard:
+    # the stamps would then cite a row the service's ledger may not hold.
+    service_ledger = getattr(memory_service, 'recon_ledger', None)
+    if apply and ledger is not service_ledger:
+        raise LedgerUnavailable(
+            'backfill_entity_standing_decision: --apply was handed the reader '
+            f'{ledger!r} but the service writes through {service_ledger!r} — '
+            'the idempotence read and the write must reach the same ledger, or '
+            'an original could be stamped superseded by a row the written '
+            'ledger does not hold; hint: build the service with '
+            '`recon_ledger=` the same store handed as `ledger`.'
         )
 
     source_record = await memory_service.get_memory_by_id(PROJECT_ID, SOURCE_MEMORY_ID)
@@ -903,20 +932,18 @@ def warn_unreadable_ledger_target(state: LedgerTargetState, db_path: Path) -> No
 
 
 class _AbsentLedger:
-    """The ledger of a database that is not there, for a rehearsal to read.
+    """The reader a rehearsal hands :func:`run_backfill` when nothing readable
+    is at the target.
 
     NOT a test stub standing in for the real thing: ``None`` is the CORRECT
     answer to "is there an active standing decision for this entity" when the
     file that would hold the rows does not exist or was never seeded. Serving
     that answer from here rather than from a ``ReconLedgerStore`` is what makes
-    a dry run non-creating, and it leaves :func:`run_backfill` and its
-    ``LedgerUnavailable`` guard completely untouched — what that guard refuses
-    is an UNWIRED ledger (the attribute is ``None``), which this is not.
+    a dry run non-creating. The service itself is built with no ledger at all,
+    so ``MemoryService``'s own ledger consumers take their unwired branch.
 
-    ONE method, because ``run_backfill`` consults exactly one. If it ever
-    consults a second, this raises ``AttributeError`` rather than answering —
-    the right direction for a rehearsal, whose entire value is that its report
-    is trustworthy.
+    It satisfies :class:`ActiveStandingDecisionReader` and nothing more: it is
+    deliberately NOT a ``ReconLedgerStore``, and is never wired onto a service.
     """
 
     async def get_active_entity_standing_decision(
@@ -1034,17 +1061,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if store is not None:
                 await store.initialize()
-            ledger = store if store is not None else _AbsentLedger()
-            # ``_AbsentLedger`` is deliberately NOT a ``ReconLedgerStore`` (see its
-            # docstring), so the keyword's annotation rejects it. Suppressed at this
-            # one call site rather than widened on ``MemoryService``, which would
-            # license every OTHER caller to wire a partial ledger — the stand-in is
-            # sound only because ``run_backfill`` consults exactly one method.
-            async with maintenance_service(
-                config=config,
-                recon_ledger=ledger,  # pyright: ignore[reportArgumentType]  # debt: ticket tkt_0RXKZGEJD99YYJKK10805NVG3Q
-            ) as (_, memory):
-                report = await run_backfill(memory, apply=args.apply)
+            reader = store if store is not None else _AbsentLedger()
+            async with maintenance_service(config=config, recon_ledger=store) as (_, memory):
+                report = await run_backfill(memory, ledger=reader, apply=args.apply)
             # Which file, what was at it, and whether anything reads it —
             # carried in the ARTIFACT, on every run. A report that named none of
             # these could not tell a landed migration from one that seeded an

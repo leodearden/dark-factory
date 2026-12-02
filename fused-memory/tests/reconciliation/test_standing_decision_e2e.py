@@ -182,12 +182,12 @@ async def make_ledger(tmp_path, name: str = 'reconciliation.db') -> ReconLedgerS
 async def backfilled_decision(tmp_path):
     """The migration itself, RUN once against a real ledger: ``(ledger, service)``.
 
-    ``run_backfill(service, apply=True)`` is the script's whole write leg — it
-    fetches and validates the source, derives the entity, plans, and writes the
-    row through β with its own authorization label and evidence. Seeding this
-    way rather than re-spelling the β call is what lets the legs below claim
-    "the BACKFILLED row drives both hooks": a hand-copied call would go on
-    passing after the migration's label, evidence set or ordering changed,
+    ``run_backfill(service, ledger=ledger, apply=True)`` is the script's whole
+    write leg — it fetches and validates the source, derives the entity, plans,
+    and writes the row through β with its own authorization label and evidence.
+    Seeding this way rather than re-spelling the β call is what lets the legs
+    below claim "the BACKFILLED row drives both hooks": a hand-copied call would
+    go on passing after the migration's label, evidence set or ordering changed,
     certifying a row the script no longer writes.
 
     ``main()``'s two run-wide refusals — the store-mutation probe and the
@@ -198,7 +198,7 @@ async def backfilled_decision(tmp_path):
     ledger = await make_ledger(tmp_path)
     service = make_memory_service(ledger)
     try:
-        report = await _mod.run_backfill(service, apply=True)
+        report = await _mod.run_backfill(service, ledger=ledger, apply=True)
         assert report['ledger'] == 'written', report
         yield ledger, service
     finally:
