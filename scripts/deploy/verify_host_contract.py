@@ -64,7 +64,8 @@ GENERATED_HEADER = (
 _TEMPLATE_TOKEN = re.compile(r'@@[A-Z_]+@@')
 _UNSAFE_IN_DOUBLE_QUOTES = re.compile(r'["$`\\]')
 
-VerdictValue = Literal['ok', 'fail', 'warn']
+FindingValue = Literal['ok', 'fail', 'warn']
+VerdictValue = Literal['ok', 'fail', 'warn', 'waived']
 
 
 class ContractError(ValueError):
@@ -76,6 +77,7 @@ class Verdict:
     verdict: VerdictValue
     observed: str
     needed: str
+    waiver_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,7 @@ class HostSpec:
     gate_checkouts_path: str
     wrapper_path: str
     wrapper_env: Mapping[str, str]
+    waived: Mapping[str, str]
     projects: tuple[ProjectSpec, ...]
 
     @classmethod
@@ -105,6 +108,7 @@ class HostSpec:
         host = roster.host(host_name)
         if not host.projects:
             raise ContractError(f'host {host_name!r}: names no project, so nothing would verify there')
+        _require_known_waivers(host_name, host.waived)
         gate_roots = {_gate_root(roster, host_name, project_id) for project_id in host.projects}
         _require_double_quote_safe(host_name, 'df_checkout_path', host.df_checkout_path)
         _require_double_quote_safe(host_name, 'wrapper path', wrapper_path)
@@ -117,6 +121,7 @@ class HostSpec:
             gate_checkouts_path=gate_root,
             wrapper_path=wrapper_path,
             wrapper_env=dict(host.wrapper_env),
+            waived=dict(host.waived),
             projects=tuple(
                 _project_spec(host_name, project_id, project.config_path, project.host_config,
                               project.disk_footprint_gib)
@@ -131,6 +136,15 @@ def _gate_root(roster: Roster, host_name: str, project_id: str) -> str:
         return VerifyRunnerConfig.model_validate(asdict(runner)).gate_paths().root
     except ValueError as exc:
         raise ContractError(f'host {host_name!r} project {project_id!r}: {exc}') from exc
+
+
+def _require_known_waivers(host_name: str, waived: Mapping[str, str]) -> None:
+    known = [row.id for row in REQUIREMENTS]
+    unknown = sorted(set(waived) - set(known))
+    if unknown:
+        raise ContractError(
+            f'host {host_name!r}: waived names no requirement: {unknown} (requirement ids: {", ".join(known)})'
+        )
 
 
 def _require_double_quote_safe(host_name: str, what: str, value: str) -> None:
@@ -238,7 +252,7 @@ class Observation:
 
 @dataclass(frozen=True)
 class Finding:
-    verdict: VerdictValue
+    verdict: FindingValue
     observed: str
 
 
@@ -256,7 +270,9 @@ class Requirement:
 
     def evaluate(self, observation: Observation, reference: EnvironmentFacts, spec: HostSpec) -> Verdict:
         finding = self.judge(observation, reference, spec)
-        return Verdict(finding.verdict, finding.observed, self.needed(reference, spec))
+        reason = spec.waived.get(self.id) if finding.verdict == 'fail' else None
+        verdict: VerdictValue = 'waived' if reason is not None else finding.verdict
+        return Verdict(verdict, finding.observed, self.needed(reference, spec), reason)
 
 
 REQUIRED_OS = ('ubuntu', '24.04')
