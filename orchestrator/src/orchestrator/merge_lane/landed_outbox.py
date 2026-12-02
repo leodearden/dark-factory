@@ -43,6 +43,8 @@ from typing import Any
 from shared import safe_io
 from shared.safe_io import load_json_or_warn
 
+from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+
 logger = logging.getLogger('orchestrator.merge_lane')
 
 
@@ -53,12 +55,43 @@ class LandedRow:
     Frozen — landed rows are immutable value objects; a re-record for the
     same ``task_id`` replaces the LandedOutbox entry wholesale (WA-2) rather
     than mutating a field in place.
+
+    ``request_id``, ``landed_via_chain`` and ``vouched_by`` say which request
+    landed and on whose verdict, so startup recovery can finalize a landing
+    cut off before its request resolved (task 7810). A row journaled before
+    they existed loads with all three ``None``.
     """
 
     task_id: str
     branch_tip_sha: str
     advanced_sha: str
     landed_at: float
+    request_id: str | None = None
+    landed_via_chain: int | None = None
+    vouched_by: VouchingVerdict | None = None
+
+
+def _encode_row(row: LandedRow) -> dict[str, Any]:
+    """The journal form of *row*, keyed under its ``task_id`` by the outbox."""
+    return {
+        'branch_tip_sha': row.branch_tip_sha,
+        'advanced_sha': row.advanced_sha,
+        'landed_at': row.landed_at,
+        'request_id': row.request_id,
+        'landed_via_chain': row.landed_via_chain,
+        'vouched_by': row.vouched_by.to_wire() if row.vouched_by else None,
+    }
+
+
+def _decode_row(task_id: str, raw: dict[str, Any]) -> LandedRow:
+    """Rebuild the row :func:`_encode_row` wrote; ``TypeError``/``ValueError`` on drift."""
+    fields = dict(raw)
+    vouch = fields.pop('vouched_by', None)
+    return LandedRow(
+        task_id=task_id,
+        vouched_by=None if vouch is None else VouchingVerdict.from_wire(vouch),
+        **fields,
+    )
 
 
 class LandedOutbox:
@@ -94,11 +127,7 @@ class LandedOutbox:
         Flushes through :meth:`_save_raw` before returning — fsync'd durable
         (WA-1).
         """
-        self._cache[row.task_id] = {
-            'branch_tip_sha': row.branch_tip_sha,
-            'advanced_sha': row.advanced_sha,
-            'landed_at': row.landed_at,
-        }
+        self._cache[row.task_id] = _encode_row(row)
         self._save_raw(self._cache)
 
     def lookup(self, task_id: str) -> LandedRow | None:
@@ -106,11 +135,11 @@ class LandedOutbox:
         value = self._cache.get(task_id)
         if value is None:
             return None
-        return LandedRow(task_id=task_id, **value)
+        return _decode_row(task_id, value)
 
     def all(self) -> list[LandedRow]:
         """Return every landed row currently in the outbox (for the startup reconciler)."""
-        return [LandedRow(task_id=k, **v) for k, v in self._cache.items()]
+        return [_decode_row(k, v) for k, v in self._cache.items()]
 
     def consume(self, task_id: str) -> None:
         """Idempotently prune *task_id* from the outbox (WA-3).
@@ -131,13 +160,13 @@ class LandedOutbox:
     def _load_raw(self) -> dict[str, dict[str, Any]]:
         """Load the JSON map from disk; return {} on any error (fail-open).
 
-        A row that is valid JSON but schema-drifted (not a dict, or missing/
-        extra keys relative to :class:`LandedRow`'s fields) is dropped
-        individually with a WARNING rather than left in the cache — without
-        this guard, ``lookup()``/``all()`` would raise ``TypeError`` the
-        first time they reconstructed that row via
-        ``LandedRow(task_id=k, **v)``, defeating the fail-open contract for
-        callers like the scheduler's consult-before-dispatch gate.
+        A row that is valid JSON but schema-drifted (not a dict, missing/
+        extra keys relative to :class:`LandedRow`'s fields, or a
+        ``vouched_by`` that does not decode) is dropped individually with a
+        WARNING rather than left in the cache — without this guard,
+        ``lookup()``/``all()`` would raise the first time they decoded that
+        row, defeating the fail-open contract for callers like the
+        scheduler's consult-before-dispatch gate.
         """
         data, ok = load_json_or_warn(self._path, default={}, on_corrupt='warn')
         if not ok or not isinstance(data, dict):
@@ -150,8 +179,8 @@ class LandedOutbox:
                 )
                 continue
             try:
-                LandedRow(task_id=task_id, **value)
-            except TypeError as exc:
+                _decode_row(task_id, value)
+            except (TypeError, ValueError) as exc:
                 logger.warning(
                     'landed_outbox: dropping schema-drifted row for task_id=%r: %s',
                     task_id, exc,

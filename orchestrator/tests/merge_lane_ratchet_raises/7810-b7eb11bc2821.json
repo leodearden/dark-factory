@@ -1,0 +1,18 @@
+{
+  "task_id": "7810",
+  "reason": "Net-additive: the landed-outbox row now journals which request landed and on whose verdict (request_id, landed_via_chain, vouched_by), so startup recovery can finalize a chain-link landing cut off by SIGTERM. The rise is the new leaf module vouching_verdict.py (the VouchingVerdict wire codec) and the outbox's single encode/decode pair; no existing function's cognitive rose.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landed_outbox.py",
+      "baseline": 13,
+      "current": 14
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5596,
+      "current": 5605
+    }
+  ]
+}
