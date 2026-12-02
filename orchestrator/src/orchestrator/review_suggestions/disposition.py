@@ -1,6 +1,6 @@
-"""Which sink one ``TaskWorkflow._route_review_suggestions_to_curator`` call
-handed a batch of review suggestions to — the ``[suggestions → <value>]``
-suffix a steward reads on a ``review_issues`` escalation.
+"""Where one review-loop exit, or ``TaskWorkflow._route_review_suggestions_to_curator``,
+sent a batch of review suggestions — the ``[suggestions → <value>]`` suffix a
+steward reads on a ``review_issues`` escalation.
 """
 
 from __future__ import annotations
@@ -27,6 +27,12 @@ class SuggestionDisposition(StrEnum):
     ``review_issues`` detail is its only copy.  Out-of-delta suggestions,
     which the amendment-delta scope routes on its own, are not part of the
     batch and may already be with the curator.
+    DEFERRED: at least one suggestion is queued to be filed once the task
+    merges, after the merge-time re-check (task 8031).
+    NOT_FILED: no suggestion is fileable. Each targeted this branch's commit
+    messages or a task record this task edited, or the task's later commits
+    rewrote it. Those are noted in the task's ``review_suggestions_not_filed``
+    metadata; ones naming a commit main already contains are dropped outright.
     """
 
     NONE = 'none'
@@ -36,3 +42,5 @@ class SuggestionDisposition(StrEnum):
     ESCALATION_QUEUE = 'escalation_queue'
     DROPPED = 'dropped'
     ERROR = 'error'
+    DEFERRED = 'deferred'
+    NOT_FILED = 'not_filed'

@@ -253,8 +253,19 @@ from orchestrator.review_suggestions.curator_intake import (
     review_suggestion_parent,
     review_suggestion_submit_arguments,
 )
+from orchestrator.review_suggestions.deferral import DeferredSuggestion
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.review_suggestions.location import location_file
+from orchestrator.review_suggestions.not_filed import (
+    NOT_FILED_METADATA_KEY,
+    UnfiledSuggestion,
+)
+from orchestrator.review_suggestions.target import (
+    CommitStanding,
+    named_commit_tokens,
+    partition_by_target,
+    resolve_commit_standings,
+)
 from orchestrator.reviewer_failure import (
     ReviewerFailure,
     classify_reviewer_exception,
@@ -19271,6 +19282,85 @@ class TaskWorkflow:
             arguments_list,
             context=f'curator submit_task for task {self.task_id}',
         )
+
+    async def _hold_unfileable_suggestions(
+        self, suggestions: list[dict], *, branch_tip: str,
+    ) -> list[dict]:
+        """The *suggestions* a standalone task could deliver, noting the rest on the task.
+
+        Ones naming a commit main already contains are dropped outright. When
+        git cannot place a named commit, undeclared suggestions stay fileable.
+        """
+        tokens = list(dict.fromkeys(
+            token for suggestion in suggestions for token in named_commit_tokens(suggestion)
+        ))
+        standings: dict[str, CommitStanding] = {}
+        if tokens and branch_tip:
+            try:
+                standings = await resolve_commit_standings(
+                    self.git_ops, tokens,
+                    branch_tip=branch_tip, main_branch=self.config.git.main_branch,
+                )
+            except Exception as exc:
+                logger.warning(
+                    'Task %s: could not place commits %s named by review suggestions; '
+                    'filing them as usual: %s',
+                    self.task_id, tokens, exc,
+                )
+        partition = partition_by_target(suggestions, standings)
+        if partition.unfiled:
+            await self._note_unfiled_suggestions(partition.unfiled)
+        for dropped in partition.dropped:
+            logger.info(
+                'Task %s: dropping review suggestion at %r: main already contains the '
+                'commit it names',
+                self.task_id, dropped.get('location'),
+            )
+        return list(partition.fileable)
+
+    async def _note_unfiled_suggestions(self, unfiled: Sequence[UnfiledSuggestion]) -> None:
+        notes = [u.note() for u in unfiled]
+        try:
+            await self.scheduler.update_task(
+                self.task_id, {NOT_FILED_METADATA_KEY: notes}, append=True,
+            )
+        except Exception as exc:  # best-effort
+            logger.warning(
+                'Task %s: failed to note %d unfiled review suggestion(s): %s',
+                self.task_id, len(notes), exc,
+            )
+        metadata = self._mutable_task_metadata()
+        existing = metadata.get(NOT_FILED_METADATA_KEY)
+        mirrored = existing if isinstance(existing, list) else []
+        seen = {note.get('suggestion_hash') for note in mirrored if isinstance(note, dict)}
+        mirrored.extend(note for note in notes if note['suggestion_hash'] not in seen)
+        metadata[NOT_FILED_METADATA_KEY] = mirrored
+
+    async def _defer_review_suggestions(
+        self, reviews: ReviewAggregation,
+    ) -> SuggestionDisposition:
+        """Queue the fileable suggestions until the task merges (task 8031).
+
+        They are filed by ``_route_deferred_review_suggestions`` once the
+        branch is final, so a later amend round can still overtake them.
+        """
+        if not reviews.suggestions:
+            return SuggestionDisposition.NONE
+        assert self.artifacts is not None
+        raised_at = await self._get_head_commit()
+        fileable = await self._hold_unfileable_suggestions(
+            reviews.suggestions, branch_tip=raised_at,
+        )
+        if not fileable:
+            return SuggestionDisposition.NOT_FILED
+        self.artifacts.append_deferred_suggestions(
+            [DeferredSuggestion(s, raised_at).to_record() for s in fileable],
+        )
+        logger.info(
+            'Task %s: deferred %d review suggestion(s) raised at %s until the task merges',
+            self.task_id, len(fileable), raised_at or '<unknown HEAD>',
+        )
+        return SuggestionDisposition.DEFERRED
 
     async def _route_review_suggestions_to_curator(
         self, reviews: ReviewAggregation,
