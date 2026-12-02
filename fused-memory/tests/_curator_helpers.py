@@ -6,8 +6,13 @@ A plain module rather than conftest.py, for the reason ``_fm_helpers.py`` gives.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
@@ -144,6 +149,21 @@ def candidate_titles(prompt: str) -> list[str]:
     ]
 
 
+_POOL_ENTRY_HEADER = re.compile(r'^\[Task (?P<task_id>\S+)\] status=\S+ priority=\S+ source=(?P<stream>\S+) ')
+
+
+def pooled_task_ids(prompt: str) -> dict[str, str]:
+    """Each task id a curator *prompt* pools, mapped to the stream that pooled it.
+
+    Reads the header line ``curator_types.PoolEntry.render`` writes for each pool entry.
+    """
+    return {
+        found['task_id']: found['stream']
+        for found in map(_POOL_ENTRY_HEADER.match, prompt.splitlines())
+        if found is not None
+    }
+
+
 InvokeArm = AgentResult | BaseException | Callable[[dict[str, Any]], AgentResult]
 
 
@@ -189,6 +209,50 @@ def invoke_by_role(*, single: InvokeArm, batch: InvokeArm) -> AsyncMock:
     return AsyncMock(side_effect=invoke)
 
 
+@dataclass
+class CuratorLlm:
+    """The curator's scripted LLM boundary: every curator stage before the call runs for real.
+
+    ``single`` holds single-call verdicts and ``batch`` batch verdicts (``{'decisions': [...]}``),
+    each consumed first in, first out. An empty ``single`` answers create, and an empty ``batch``
+    creates every candidate the call carries. ``invoke`` is the ``invoke_with_cap_retry`` stand-in
+    to inject, and it records every call it answers.
+    """
+
+    single: list[dict[str, Any]] = field(default_factory=list)
+    batch: list[dict[str, Any]] = field(default_factory=list)
+    invoke: AsyncMock = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.invoke = invoke_by_role(single=self._single_verdict, batch=self._batch_verdict)
+
+    def _single_verdict(self, _call: dict[str, Any]) -> AgentResult:
+        if self.single:
+            return agent_result(self.single.pop(0))
+        return agent_result({'action': 'create', 'justification': 'CuratorLlm default: create'})
+
+    def _batch_verdict(self, call: dict[str, Any]) -> AgentResult:
+        if self.batch:
+            return agent_result(self.batch.pop(0))
+        return batch_create_result(candidates_in(call['prompt']))
+
+    def prompts(self, role: str) -> list[str]:
+        """The prompt of every recorded call of ledger *role*, in call order."""
+        return [call.kwargs['prompt'] for call in self.invoke.call_args_list if call.kwargs.get('role') == role]
+
+
+def combine_audit_records() -> list[dict[str, Any]]:
+    """Every record of the combine audit, oldest first; none when no combine has been audited.
+
+    Reads where ``TaskInterceptor`` appends it: ``combine_audit.jsonl`` under
+    ``DARK_FACTORY_DATA_DIR``, which ``conftest.py`` pins under each test's tmp_path.
+    """
+    path = Path(os.environ['DARK_FACTORY_DATA_DIR']) / 'combine_audit.jsonl'
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
 def must_not_invoke() -> AsyncMock:
     """An ``invoke_with_cap_retry`` stand-in for paths that must never reach the LLM."""
     return AsyncMock(side_effect=tripwire('the curator must not call the LLM'))
@@ -225,18 +289,19 @@ def in_memory_corpus_curator(
     *,
     taskmaster: TaskBackendProtocol | None = None,
     qdrant_client: AsyncQdrantClient | None = None,
+    invoke: AsyncMock | None = None,
 ) -> TaskCurator:
     """A real TaskCurator over an in-memory Qdrant corpus embedded by *embedder*.
 
-    Its corpus also reads *taskmaster*'s store when one is given. It never
-    calls the LLM. *qdrant_client* replaces the fresh in-memory client, for a
-    test that records or refuses corpus writes. The caller awaits
-    ``curator.close()``.
+    Its corpus also reads *taskmaster*'s store when one is given. *invoke* is
+    its LLM boundary, :func:`must_not_invoke` by default. *qdrant_client*
+    replaces the fresh in-memory client, for a test that records or refuses
+    corpus writes. The caller awaits ``curator.close()``.
     """
     return TaskCurator(
         config=config or make_config(),
         taskmaster=taskmaster,
-        invoke=must_not_invoke(),
+        invoke=must_not_invoke() if invoke is None else invoke,
         embedder=embedder,
         qdrant_client=(
             AsyncQdrantClient(location=':memory:') if qdrant_client is None else qdrant_client
@@ -381,16 +446,16 @@ def hold_first_prepare(curator: Any) -> asyncio.Event:
     return release
 
 
-async def submit_as_one_batch(
-    interceptor: TaskInterceptor,
-    curator: Any,
-    submissions: Sequence[Mapping[str, Any]],
-    *,
-    project_root: str = '/project',
-) -> list[str]:
-    """Submit every entry of *submissions* so the curator worker judges them in one batch.
+SubmitStep = Callable[[Mapping[str, Any]], Awaitable[Mapping[str, Any]]]
 
-    The worker drains its queue only after the first ticket's prepare step
+
+async def file_as_one_batch(
+    curator: Any, submissions: Sequence[Mapping[str, Any]], submit: SubmitStep,
+) -> list[str]:
+    """File every entry of *submissions* through *submit* so *curator*'s worker judges them in one batch.
+
+    *submit* files one submission and returns the submit_task answer. The
+    worker drains its queue only after the first ticket's prepare step
     returns, and that step is held until every submission is queued. The
     first submission must therefore carry a title, so that its prepare step
     reaches ``curator.prepare_candidate``. Returns the ticket ids in
@@ -400,9 +465,22 @@ async def submit_as_one_batch(
     ticket_ids: list[str] = []
     try:
         for submission in submissions:
-            response = await interceptor.submit_task(project_root, **submission)
+            response = await submit(submission)
             assert 'ticket' in response, f'submit_task returned no ticket: {response!r}'
             ticket_ids.append(response['ticket'])
     finally:
         release.set()
     return ticket_ids
+
+
+async def submit_as_one_batch(
+    interceptor: TaskInterceptor,
+    curator: Any,
+    submissions: Sequence[Mapping[str, Any]],
+    *,
+    project_root: str = '/project',
+) -> list[str]:
+    """:func:`file_as_one_batch` through ``interceptor.submit_task`` at *project_root*."""
+    return await file_as_one_batch(
+        curator, submissions, lambda submission: interceptor.submit_task(project_root, **submission),
+    )

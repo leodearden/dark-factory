@@ -3,7 +3,7 @@
 Import the fixtures in the explicit re-export form so pytest registers them in the importing module
 (the autouse ``passthrough_main_checkout`` included):
 
-    from _submit_stack import Stack, TwoProjects
+    from _submit_stack import Stack, TwoProjects, built_stack
     from _submit_stack import curator_creates as curator_creates
     from _submit_stack import curator_script as curator_script
     from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
@@ -24,13 +24,21 @@ A test uses one of the two, never both.
 The stack's curator reads the store and an in-memory Qdrant corpus embedded to one constant vector,
 never reaches a network service or the LLM, and takes its decisions from ``curator_creates`` /
 ``curator_script``.
+
+``built_stack(tmp_path, invoke=...)`` builds the same stack without a fixture. Its *invoke* is the
+curator's LLM boundary, so a test that hands it ``_curator_helpers.CuratorLlm().invoke`` runs every
+curator stage for real and scripts only the LLM's verdicts:
+
+    llm = CuratorLlm()
+    async with built_stack(tmp_path, invoke=llm.invoke) as stack:
+        ...
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,9 +47,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from _curator_helpers import ExhaustibleEmbedder, in_memory_corpus_curator
+from _curator_helpers import ExhaustibleEmbedder, file_as_one_batch, in_memory_corpus_curator
+from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from orchestrator.dependency_verdict import deps_verdict
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.project_layout import escalation_queue_dir
 
@@ -108,11 +118,41 @@ class Stack:
         """The task's local dependency ids, as strings."""
         return [str(dependency) for dependency in (await self.row(task_id)).get('dependencies') or []]
 
+    async def dependencies_satisfied(self, task_id: str) -> bool:
+        """Whether the scheduler's own dependency predicate finds *task_id*'s dependencies satisfied."""
+        statuses = {str(task['id']): task['status'] for task in (await self.call('get_tasks'))['tasks']}
+        return deps_verdict(await self.row(task_id), statuses).satisfied
+
     async def holder_ids(self) -> list[str]:
         """Every task carrying the follow-up holder marker, in any status."""
         found = await self.call('find_tasks_by_metadata', key=FOLLOWUP_HOLDER_METADATA_KEY)
         assert 'error' not in found, found
         return [str(row['task_id']) for row in found['results']]
+
+    async def held_ids(self) -> list[str]:
+        """Every task with a dependency edge on a follow-up holder: the edge is what holds a task now."""
+        holders = set(await self.holder_ids())
+        return [
+            str(task['id']) for task in (await self.call('get_tasks'))['tasks']
+            if holders.intersection(str(dependency) for dependency in task.get('dependencies') or [])
+        ]
+
+    def escalation_queue(self) -> EscalationQueue:
+        """This project's escalation queue."""
+        return EscalationQueue(escalation_queue_dir(self.root))
+
+    def pending_escalations(self) -> list[Escalation]:
+        """Every pending escalation in this project's queue."""
+        return self.escalation_queue().get_pending()
+
+    def file_resolved_gate(self, task_id: str, resolution: str) -> str:
+        """The id of a human gate on *task_id*, filed in this project's queue already resolved by *resolution*."""
+        queue = self.escalation_queue()
+        gate = Escalation(
+            id=queue.make_id(task_id), task_id=task_id, agent_role='interactive', severity='blocking',
+            category=EscalationCategory.MILESTONE_GATE, summary=f'Confirm task {task_id} landed', level=2,
+        )
+        return queue.submit_resolved(gate, resolution, resolved_by='interactive', resolution_class='addressed').id
 
     async def seed(self, title: str, metadata: dict[str, Any], **fields: str) -> str:
         """A row written straight to the store, past every submit-boundary guard.
@@ -129,6 +169,17 @@ class Stack:
         submitted = await self.call('submit_task', **args)
         assert 'ticket' in submitted, submitted
         return submitted['ticket'], await self.resolve(submitted['ticket'])
+
+    async def submit_as_one_batch(self, filings: Sequence[Mapping[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+        """File each of *filings* through submit_task as one curator worker batch.
+
+        Returns each ticket with its resolve_ticket answer, in filing order. The batch is formed by
+        ``_curator_helpers.file_as_one_batch``, so the first filing must carry a title.
+        """
+        tickets = await file_as_one_batch(
+            self.curator, filings, lambda filing: self.call('submit_task', **filing),
+        )
+        return [(ticket, await self.resolve(ticket)) for ticket in tickets]
 
     async def resolve(self, ticket: str, *, wait_seconds: float | None = None) -> dict[str, Any]:
         """The first resolve_ticket answer that is not an expired wait.
@@ -168,13 +219,18 @@ class TwoProjects:
 
 
 @asynccontextmanager
-async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry | None = None) -> AsyncIterator[Stack]:
+async def built_stack(
+    tmp_path: Path, *, invoke: AsyncMock | None = None, prefix_registry: ProjectPrefixRegistry | None = None,
+) -> AsyncIterator[Stack]:
     """A stack at ``tmp_path/'proj'``; with no *prefix_registry* its interceptor knows that root alone.
 
     The interceptor's own default knows the real dark-factory checkout, so a project id in a
-    test's ``external_deps`` could otherwise open and write the production task store.
+    test's ``external_deps`` could otherwise open and write the production task store. *invoke*
+    is the curator's LLM boundary, one that must never be reached by default. The root is a real
+    directory, as a deployed project's is, so no startup pass skips it as a phantom root.
     """
     root = str(tmp_path / 'proj')
+    Path(root).mkdir(parents=True, exist_ok=True)
     if prefix_registry is None:
         prefix_registry = ProjectPrefixRegistry(project_to_root={resolve_project_id(root): root})
     backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)), task_metadata_enforce=True)
@@ -187,7 +243,7 @@ async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry
     config.taskmaster = None
     config.curator = CuratorConfig()
     curator = in_memory_corpus_curator(
-        ExhaustibleEmbedder(config.embedder.dimensions), config, taskmaster=backend,
+        ExhaustibleEmbedder(config.embedder.dimensions), config, taskmaster=backend, invoke=invoke,
     )
     interceptor = TaskInterceptor(
         backend, None, event_buffer, config,
@@ -207,7 +263,7 @@ async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry
 
 @pytest_asyncio.fixture
 async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
-    async with _built_stack(tmp_path) as built:
+    async with built_stack(tmp_path) as built:
         yield built
 
 
@@ -218,7 +274,7 @@ async def two_projects(tmp_path: Path) -> AsyncIterator[TwoProjects]:
     registry = ProjectPrefixRegistry(
         project_to_root={resolve_project_id(root): root for root in (home_root, other_root)},
     )
-    async with _built_stack(tmp_path, prefix_registry=registry) as home:
+    async with built_stack(tmp_path, prefix_registry=registry) as home:
         yield TwoProjects(home=home, other=dataclasses.replace(home, root=other_root))
 
 
