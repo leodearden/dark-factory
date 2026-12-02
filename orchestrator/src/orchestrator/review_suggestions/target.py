@@ -6,17 +6,18 @@ reviewed branch's, and the record edit leaves nothing on any branch. The
 reviewer declares the target in ``location_kind``. An undeclared suggestion is
 read as a commit-message one only when its location LEADS with a sha that git
 places on this branch; a suggestion naming a commit main already contains is
-moot and dropped. Pure: the git standings are passed in.
+moot and dropped. The partition is pure; resolve_commit_standings asks git.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
 
+from orchestrator.git_ops import GitQueryFailed
 from orchestrator.review_issue_contract import LocationKind, location_kind_of
 from orchestrator.review_suggestions.not_filed import NotFiledReason, UnfiledSuggestion
 
@@ -46,6 +47,36 @@ class CommitStanding(StrEnum):
     BRANCH_ONLY = 'branch_only'
     ON_MAIN = 'on_main'
     ELSEWHERE = 'elsewhere'
+
+
+class CommitQueries(Protocol):
+    async def commits_named(self, tokens: Sequence[str]) -> dict[str, str]: ...
+
+    async def is_ancestor_checked(self, ancestor: str, descendant: str) -> bool | None: ...
+
+
+async def _contains(git: CommitQueries, token: str, commit: str, ref: str) -> bool:
+    answer = await git.is_ancestor_checked(commit, ref)
+    if answer is None:
+        raise GitQueryFailed(f'git could not say whether {ref!r} contains commit {token!r}')
+    return answer
+
+
+async def resolve_commit_standings(
+    git: CommitQueries, tokens: Sequence[str], *, branch_tip: str, main_branch: str,
+) -> dict[str, CommitStanding]:
+    """Where git places each of *tokens* that names a commit; raises GitQueryFailed when it cannot say."""
+    if not tokens:
+        return {}
+    standings: dict[str, CommitStanding] = {}
+    for token, commit in (await git.commits_named(tokens)).items():
+        if await _contains(git, token, commit, main_branch):
+            standings[token] = CommitStanding.ON_MAIN
+        elif await _contains(git, token, commit, branch_tip):
+            standings[token] = CommitStanding.BRANCH_ONLY
+        else:
+            standings[token] = CommitStanding.ELSEWHERE
+    return standings
 
 
 @dataclass(frozen=True)
