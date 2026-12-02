@@ -175,5 +175,6 @@ class TestReportNeverRaises:
 def test_the_record_is_frozen(stores: ReportedStores) -> None:
     record = _report_exhausted(stores.reporter)
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        record.commit = _COMMIT_B  # type: ignore[misc]
+    for field in dataclasses.fields(record):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(record, field.name, _COMMIT_B)
