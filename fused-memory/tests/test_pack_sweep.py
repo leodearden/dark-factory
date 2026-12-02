@@ -406,7 +406,7 @@ class TestJudgeStops:
         assert world.invoke.await_count == 2
         assert _judged_packs(world) == [pool.pack_a, pool.pack_b]
 
-    @pytest.mark.defect('review:8452-cancelled-tick-finished')
+    @pytest.mark.defect('review:8452:7588b29b41e7')
     @pytest.mark.asyncio
     async def test_a_cancellation_during_a_judge_call_leaves_the_run_unfinished(
         self, world: SweepWorld, pool: ObservePool,
@@ -730,7 +730,7 @@ class TestRunLoop:
         [run] = world.ledger.runs(world.project_id)
         assert run.started_at == world.sweep_now + timedelta(seconds=DAY)
 
-    @pytest.mark.defect('review:8452-cancelled-tick-finished')
+    @pytest.mark.defect('review:8452:7588b29b41e7')
     @pytest.mark.asyncio
     async def test_a_cancellation_inside_a_tick_ends_the_loop(self, world: SweepWorld) -> None:
         async def cancelled() -> Collection[str]:
