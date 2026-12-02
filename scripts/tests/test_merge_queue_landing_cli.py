@@ -1,0 +1,251 @@
+"""Tests for scripts/merge_queue_landing_cli.py, the landing command another
+project's script calls, driven at its public interface: main(argv) in-process
+over a real loopback socket against the stateful escalation MCP fake, with a
+FakeMergeQueue behind it that lands for real in a temp git repo, plus one run
+of the script by path."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+import merge_queue_landing_cli
+import pytest
+from config_reload_script_fakes import FakeEscalationMcp, commit_config, git, init_repo
+from merge_queue_fakes import FakeMergeQueue, assert_no_landing_left_behind, deploy_tmpdir_env
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+
+SCRIPT = pathlib.Path(merge_queue_landing_cli.__file__).resolve()
+
+LABEL = "docs-demo"
+MESSAGE = "docs(test): decompose the demo PRD"
+PRD = "plans/demo-prd.md"
+PRD_SEED = b"# Demo PRD\n\nDraft.\n"
+NEW = "plans/new.yaml"
+DOCS = {
+    PRD: b"# Demo PRD\n\nDecomposed.\n",
+    NEW: b"capabilities: []\n",
+}
+DEPLOY_BRANCH = re.compile(rf"task/deploy-{LABEL}-\d{{8}}T\d{{6}}Z")
+REFUSAL_KEYS = {"outcome", "failure", "state", "reason", "detail"}
+
+
+@pytest.fixture
+def scratch(tmp_path, monkeypatch):
+    """The fresh, empty directory every tempfile call lands in."""
+    path = deploy_tmpdir_env(tmp_path)["TMPDIR"]
+    monkeypatch.setattr(tempfile, "tempdir", path)
+    return path
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A target checkout with main checked out, tracking PRD as PRD_SEED; NEW
+    is new to it."""
+    checkout = init_repo(tmp_path)
+    commit_config(checkout, "project_root: /nowhere\n")
+    (checkout / PRD).parent.mkdir()
+    (checkout / PRD).write_bytes(PRD_SEED)
+    git(checkout, "add", PRD)
+    git(checkout, "commit", "-q", "-m", "seed the PRD")
+    return checkout
+
+
+def _main(repo):
+    return git(repo, "rev-parse", "main").strip()
+
+
+def _content_files(tmp_path, files):
+    """`--file PATH CONTENT_FILE` arguments for *files*, each content written
+    under *tmp_path*, outside the target checkout."""
+    authored = tmp_path / "authored"
+    authored.mkdir(exist_ok=True)
+    argv = []
+    for index, (path, content) in enumerate(files.items()):
+        content_file = authored / f"content-{index}"
+        content_file.write_bytes(content)
+        argv += ["--file", path, str(content_file)]
+    return argv
+
+
+def _submit_argv(repo, port, file_args, *, label=LABEL):
+    return ["submit", "--repo", str(repo), "--port", str(port), "--label", label,
+            "--base", _main(repo), "--message", MESSAGE, *file_args]
+
+
+def _answer(capsys):
+    """The one JSON object the command printed on stdout."""
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1, f"expected exactly one stdout line, got {lines}"
+    return json.loads(lines[0])
+
+
+def _run(queue, argv_of_port, capsys):
+    """main() of the argv *argv_of_port* builds from the fake server's port,
+    with *queue* behind it. Returns (exit code, answer, the tool calls)."""
+    with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
+        code = merge_queue_landing_cli.main(argv_of_port(server.port))
+        calls = server.tool_calls()
+    return code, _answer(capsys), calls
+
+
+def _submit(repo, queue, tmp_path, capsys, files=DOCS, *, label=LABEL):
+    file_args = _content_files(tmp_path, files)
+    return _run(queue, lambda port: _submit_argv(repo, port, file_args, label=label), capsys)
+
+
+def _assert_scratch_empty(scratch):
+    assert os.listdir(scratch) == [], f"the deploy scratch dir was left: {os.listdir(scratch)}"
+
+
+def _branch_exists(repo, branch):
+    return subprocess.run(
+        ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+    ).returncode == 0
+
+
+# ---------------------------------------------------------------------------
+# submit: the request is left in flight
+# ---------------------------------------------------------------------------
+
+def test_submit_returns_at_once_with_the_request_in_flight(repo, scratch, tmp_path, capsys):
+    base = _main(repo)
+    queue = FakeMergeQueue(repo, states=["verifying"])
+
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys)
+
+    assert code == 0, answer
+    assert DEPLOY_BRANCH.fullmatch(answer["branch"]), answer
+    assert answer == {
+        "outcome": "submitted",
+        "request_id": queue.request_id,
+        "branch": answer["branch"],
+        "tip_sha": answer["tip_sha"],
+        "state": "queued",
+    }
+    (submitted,) = queue.calls_to("merge_request")
+    assert submitted["wait_secs"] == 0
+    assert submitted["lane"] == "normal"
+    assert submitted["verified_green"] is False
+    assert queue.calls_to("merge_status") == []
+    assert queue.calls_to("merge_cancel") == []
+    assert not queue.has_landed()
+    assert _main(repo) == base
+    assert _branch_exists(repo, answer["branch"])
+    worktree = pathlib.Path(submitted["worktree"])
+    assert worktree.is_dir(), "the submitted worktree was removed while its request is in flight"
+    assert git(worktree, "rev-parse", "HEAD").strip() == answer["tip_sha"]
+    tip = answer["tip_sha"]
+    assert sorted(git(repo, "show", "--name-only", "--format=", tip).split()) == sorted(DOCS)
+    assert _blob(repo, base, NEW) is None, f"{NEW} must be new to the base"
+    for path, content in DOCS.items():
+        assert _blob(repo, tip, path) == content
+
+
+def _blob(repo, rev, path):
+    """*path*'s content at *rev*, or None when *rev* has no such file."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "blob", f"{rev}:{path}"], capture_output=True,
+    )
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def test_a_submit_whose_reply_was_lost_is_reported_in_flight(repo, scratch, tmp_path, capsys):
+    queue = FakeMergeQueue(repo, lose_submit_reply=True)
+
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys)
+
+    assert code == 0, answer
+    assert answer["outcome"] == "submitted"
+    assert answer["request_id"] is None
+    assert answer["state"] == "unknown"
+    assert _branch_exists(repo, answer["branch"])
+    (submitted,) = queue.calls_to("merge_request")
+    assert pathlib.Path(submitted["worktree"]).is_dir()
+
+
+# ---------------------------------------------------------------------------
+# submit: refusals
+# ---------------------------------------------------------------------------
+
+def _assert_refused(code, answer, failure, repo, scratch):
+    assert code == 1, answer
+    assert set(answer) == REFUSAL_KEYS, answer
+    assert answer["outcome"] == "refused"
+    assert answer["failure"] == failure, answer
+    assert answer["detail"], answer
+    assert_no_landing_left_behind(repo)
+    _assert_scratch_empty(scratch)
+
+
+def test_content_equal_to_the_base_is_refused_before_any_call(repo, scratch, tmp_path, capsys):
+    queue = FakeMergeQueue(repo)
+
+    code, answer, calls = _submit(repo, queue, tmp_path, capsys, {PRD: PRD_SEED})
+
+    _assert_refused(code, answer, "invalid_change", repo, scratch)
+    assert calls == []
+
+
+def test_a_content_file_that_does_not_exist_is_refused_before_any_call(repo, scratch, tmp_path,
+                                                                       capsys):
+    queue = FakeMergeQueue(repo)
+    missing = tmp_path / "authored" / "never-written"
+    file_args = ["--file", PRD, str(missing)]
+
+    code, answer, calls = _run(queue, lambda port: _submit_argv(repo, port, file_args), capsys)
+
+    _assert_refused(code, answer, "invalid_change", repo, scratch)
+    assert str(missing) in answer["detail"], answer
+    assert calls == []
+
+
+def test_uncommitted_state_at_a_landed_path_is_refused_before_any_call(repo, scratch, tmp_path,
+                                                                       capsys):
+    (repo / PRD).write_bytes(b"# Demo PRD\n\nAn uncommitted edit.\n")
+    queue = FakeMergeQueue(repo)
+
+    code, answer, calls = _submit(repo, queue, tmp_path, capsys)
+
+    assert code == 1, answer
+    assert answer["failure"] == "checkout_dirty", answer
+    assert calls == []
+    assert_no_landing_left_behind(repo)
+    _assert_scratch_empty(scratch)
+
+
+def test_a_submit_the_server_refuses_names_its_reason(repo, scratch, tmp_path, capsys):
+    refusal = "worktree is not a git checkout"
+    queue = FakeMergeQueue(repo, submit={"error": refusal})
+
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys)
+
+    _assert_refused(code, answer, "submit_rejected", repo, scratch)
+    assert answer["reason"] == refusal, answer
+
+
+# ---------------------------------------------------------------------------
+# The cross-project invocation form: the script run by path
+# ---------------------------------------------------------------------------
+
+def test_the_script_run_by_path_submits_and_answers_one_json_line(repo, tmp_path):
+    env = deploy_tmpdir_env(tmp_path)
+    queue = FakeMergeQueue(repo, states=["verifying"])
+    file_args = _content_files(tmp_path, DOCS)
+
+    with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), *_submit_argv(repo, server.port, file_args)],
+            capture_output=True, text=True, env=env, timeout=120,
+        )
+
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert len(lines) == 1, proc.stdout
+    assert json.loads(lines[0])["outcome"] == "submitted"
