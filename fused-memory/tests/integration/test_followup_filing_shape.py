@@ -7,13 +7,15 @@ stage behind it runs for real, and what the curator showed the LLM is read from 
 
 from __future__ import annotations
 
+import json
+import os
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
 import pytest_asyncio
-from _curator_helpers import CuratorLlm
+from _curator_helpers import CuratorLlm, pooled_task_ids
 from _submit_stack import Stack, built_stack
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
@@ -28,6 +30,21 @@ _I1 = {'summary': 'The retry loop swallows the timeout', 'files': ['src/app/a.py
 _I2 = {'summary': 'The cache key ignores the tenant', 'files': ['src/app/b.py']}
 _I3 = {'summary': 'The lock is never released on error', 'files': ['src/app/c.py']}
 _BUNDLE_ITEMS = (_I1, _I2, _I3)
+_I4 = {'summary': 'The retry budget is read twice per attempt', 'files': ['src/app/a.py']}
+_REWRITE = {
+    'title': 'Harden the src/app request path',
+    'description': 'The request-path follow-ups as one task.',
+    'details': '- retry timeout\n- tenant cache key\n- lock release',
+    'files_to_modify': list(_AREA_FILES),
+    'priority': 'low',
+}
+
+_BATCH_ITEMS = {
+    'A': {'summary': 'The retry loop swallows its timeout', 'files': ['src/app/retry.py']},
+    'B': {'summary': 'The retry loop never backs off', 'files': ['src/app/retry.py']},
+    'C': {'summary': 'The lock leaks on error', 'files': ['src/app/lock.py']},
+}
+_BATCH_TITLES = {'A': 'Retry loop swallows its timeout', 'B': 'Retry loop never backs off', 'C': 'Lock leaks on error'}
 
 
 class ScenarioOne(NamedTuple):
@@ -116,6 +133,65 @@ async def _scenario_one(stack: Stack) -> ScenarioOne:
     bundle = await _file_bundle(stack, parent)
     [holder] = await stack.holder_ids()
     return ScenarioOne(parent=parent, bundle=bundle, holder=holder)
+
+
+def _combine_onto(target_id: str, target_title: str) -> dict[str, Any]:
+    return {
+        'action': 'combine', 'target_id': target_id, 'target_fingerprint': target_title,
+        'rewritten_task': dict(_REWRITE), 'justification': 'the same request path',
+    }
+
+
+def _batch_filing(parent: str, name: str) -> dict[str, Any]:
+    """A low follow-up of *parent* carrying batch item *name*, its files that item's area."""
+    item = _BATCH_ITEMS[name]
+    return {
+        'title': _BATCH_TITLES[name], 'description': f'Follow-up {name} of {parent}.', 'priority': 'low',
+        'metadata': {
+            'source': 'agent-followup', 'spawn_context': 'agent_followup', 'spawned_from': parent,
+            'files': list(item['files']), FOLLOWUP_ITEMS_METADATA_KEY: [dict(item)],
+        },
+    }
+
+
+def _batch_create() -> dict[str, Any]:
+    return {'action': 'create', 'justification': 'new work'}
+
+
+def _batch_drop_onto(index: int) -> dict[str, Any]:
+    return {
+        'action': 'drop', 'target_id': None, 'batch_target_index': index,
+        'justification': f'a duplicate of batch item {index}',
+    }
+
+
+def _batch_combine_onto(index: int, sibling: str) -> dict[str, Any]:
+    return {
+        'action': 'combine', 'target_id': None, 'batch_target_index': index,
+        'target_fingerprint': _BATCH_TITLES[sibling], 'rewritten_task': dict(_REWRITE),
+        'justification': f'the same retry loop as batch item {index}',
+    }
+
+
+def _batch_verdict(*decisions: dict[str, Any]) -> dict[str, Any]:
+    return {'decisions': [{'candidate_index': index, **decision} for index, decision in enumerate(decisions)]}
+
+
+def _batch_key(parent: str, name: str) -> str:
+    return _key(_BATCH_ITEMS[name], parent)
+
+
+def _audit_rows() -> list[dict[str, Any]]:
+    path = Path(os.environ['DARK_FACTORY_DATA_DIR']) / 'combine_audit.jsonl'
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+async def _started_parent(stack: Stack) -> str:
+    parent = await _file_parent(stack)
+    await _start(stack, parent)
+    return parent
 
 
 async def _assert_held(stack: Stack, task_id: str, holder: str) -> None:
@@ -224,3 +300,94 @@ async def test_row_20_a_task_filed_with_no_files_is_undeclared_and_the_curator_s
     [prompt] = llm.prompts('task_curator')
     rendered = render_declared_scope(DeclaredScope.model_validate(stored))
     assert f'  declared_scope: {rendered}' in prompt.splitlines(), prompt
+
+
+@pytest.mark.asyncio
+async def test_row_4_two_combinable_siblings_in_one_worker_batch_resolve_as_one_task(
+    gate: tuple[Stack, CuratorLlm],
+) -> None:
+    stack, llm = gate
+    parent = await _started_parent(stack)
+    llm.batch.append(_batch_verdict(_batch_create(), _batch_combine_onto(0, 'A'), _batch_create()))
+
+    answered = await stack.submit_as_one_batch([_batch_filing(parent, name) for name in 'ABC'])
+
+    assert len(llm.prompts('task_curator_batch')) == 1
+    (_ticket_a, a), (_ticket_b, b), (_ticket_c, c) = answered
+    assert [answer['status'] for answer in (a, b, c)] == ['created', 'combined', 'created'], answered
+    survivor = str(a['task_id'])
+    assert str(b['task_id']) == survivor
+    assert str(c['task_id']) != survivor
+    assert await _stored_keys(stack, survivor) == [_batch_key(parent, 'A'), _batch_key(parent, 'B')]
+    assert (await stack.metadata(survivor))[DECLARED_SCOPE_METADATA_KEY]['basis'] == 'combine'
+    [audit] = [row for row in _audit_rows() if row.get('action') == 'combine']
+    assert {key: audit.get(key) for key in ('batch_internal', 'items_before', 'items_after')} == {
+        'batch_internal': True,
+        'items_before': [_batch_key(parent, 'A')],
+        'items_after': [_batch_key(parent, 'A'), _batch_key(parent, 'B')],
+    }
+
+
+@pytest.mark.asyncio
+async def test_row_5_a_combine_onto_a_dropped_sibling_is_created_on_its_own(gate: tuple[Stack, CuratorLlm]) -> None:
+    stack, llm = gate
+    parent = await _started_parent(stack)
+    llm.batch.append(_batch_verdict(_batch_create(), _batch_drop_onto(0), _batch_combine_onto(1, 'B')))
+
+    answered = await stack.submit_as_one_batch([_batch_filing(parent, name) for name in 'CBA'])
+
+    assert len(llm.prompts('task_curator_batch')) == 1
+    (_ticket_c, c), (_ticket_b, b), (_ticket_a, a) = answered
+    assert (c['status'], b['status'], a['status']) == ('created', 'combined', 'created'), answered
+    assert str(a['task_id']) not in {str(c['task_id']), str(b['task_id'])}
+    assert 'batch-target-not-create' in a['reason'], a
+    [refusal] = [row for row in _audit_rows() if row.get('refused_reason')]
+    assert {key: refusal.get(key) for key in ('action', 'refused_reason', 'batch_internal')} == {
+        'action': 'combine', 'refused_reason': 'batch-target-not-create', 'batch_internal': True,
+    }
+    assert await _stored_keys(stack, str(a['task_id'])) == [_batch_key(parent, 'A')]
+
+
+@pytest.mark.asyncio
+async def test_row_12_a_medium_candidate_combining_into_a_held_target_promotes_it(
+    gate: tuple[Stack, CuratorLlm],
+) -> None:
+    stack, llm = gate
+    parent, bundle, holder = await _scenario_one(stack)
+    bundle_title = (await stack.row(bundle))['title']
+    llm.single.append(_combine_onto(bundle, bundle_title))
+
+    ticket, resolved = await stack.submit(
+        title='The retry budget is read twice', description='One more observation in src/app.',
+        priority='medium', metadata=_followup_bundle(parent, _I4),
+    )
+
+    assert {key: resolved.get(key) for key in ('status', 'task_id')} == {'status': 'combined', 'task_id': bundle}
+    hold = (await stack.metadata(bundle))[FOLLOWUP_HOLD_METADATA_KEY]
+    assert hold['promoted']['by'] == 'combine', hold
+    assert holder not in await stack.dependencies(bundle)
+    assert await _stored_keys(stack, bundle) == [*_keys(_BUNDLE_ITEMS, parent), _key(_I4, parent)]
+    promoted = await stack.events(EventType.followup_promoted)
+    assert [(event['task_id'], event['by']) for event in promoted] == [(bundle, 'combine')], promoted
+
+
+@pytest.mark.asyncio
+async def test_row_16_the_holder_is_in_no_pool_stream_and_never_a_combine_target(
+    gate: tuple[Stack, CuratorLlm],
+) -> None:
+    stack, llm = gate
+    _parent, bundle, holder = await _scenario_one(stack)
+    holder_before = await stack.row(holder)
+    llm.single.append(_combine_onto(holder, holder_before['title']))
+
+    _ticket, resolved = await stack.submit(
+        title='The lock leak has a second path', description='An observation anchored on the held bundle.',
+        priority='low', metadata=_followup_bundle(bundle, _I3),
+    )
+
+    pools = [pooled_task_ids(prompt) for prompt in llm.prompts('task_curator')]
+    assert all(holder not in pooled for pooled in pools), pools
+    assert pools[-1].get(bundle) == 'anchor', pools[-1]
+    assert resolved.get('status') == 'created', resolved
+    assert str(resolved['task_id']) != holder
+    assert await stack.row(holder) == holder_before
