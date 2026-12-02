@@ -9,7 +9,7 @@ TimeoutsConfig/BackendsConfig), so simple_task silently fell back to its
 AgentRole dataclass defaults / the getattr fallbacks and could never be
 tuned via ``models.simple_task`` et al. in orchestrator.yaml.
 
-This module locks two things across that retirement:
+This module locks four things, the first two across that retirement:
 
 - TestInvokeResolvesSimpleTaskBySubmodelField (RED until workflow.py's
   ``_invoke`` switches to full-name lookup): simple_task's OWN
@@ -23,6 +23,12 @@ This module locks two things across that retirement:
   from redundant (under the old split-derivation, 'reviewer_comprehensive'.
   split('_')[0] == 'reviewer' already matched) to load-bearing (under
   full-name lookup, the override is the ONLY thing that still resolves it).
+- TestInvokeResettledAdjudicatorTimeout (task 7382): resettled_adjudicator
+  reaches its own ``timeouts.resettled_adjudicator`` seat, and a role with
+  no seat falls back to ``invocation_timeout`` with a WARNING.
+- TestEveryInvokeDispatchedRoleHasTimeoutsSeat (task 7382): every role
+  ``_invoke`` dispatches has a TimeoutsConfig field, so a new role added
+  without one fails here rather than only warning in production.
 
 Mirrors the TaskWorkflow-construction + invoke_with_cap_retry-patch pattern
 from test_agent_capability_wiring.py's ``_invoke_probe`` (including its
@@ -45,7 +51,7 @@ from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, SIMPLE_TASK
+from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, ROLES, SIMPLE_TASK
 from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
@@ -60,6 +66,7 @@ from orchestrator.config import (
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
+from orchestrator.routing import _config_key
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import _RESETTLED_ADJUDICATOR, TaskWorkflow
@@ -325,6 +332,35 @@ class TestInvokeResettledAdjudicatorTimeout:
             'a role with no TimeoutsConfig field must log exactly one WARNING '
             'naming the role, the missing timeouts.<key> field and '
             f'invocation_timeout; got {[r.getMessage() for r in caplog.records]!r}'
+        )
+
+
+_OUT_OF_BAND_ROLE_NAMES = frozenset({'steward', 'deep_reviewer'})
+_INVOKE_DISPATCHED_ROLES = [
+    *(role for name, role in ROLES.items() if name not in _OUT_OF_BAND_ROLE_NAMES),
+    _RESETTLED_ADJUDICATOR,
+]
+
+
+class TestEveryInvokeDispatchedRoleHasTimeoutsSeat:
+    """Every role ``TaskWorkflow._invoke`` dispatches owns a TimeoutsConfig
+    field, so none reaches the ``invocation_timeout`` fallback in production.
+    steward (steward.py) and deep_reviewer (review_checkpoint.py) are
+    dispatched out-of-band and read no seat through ``_invoke``.
+    """
+
+    def test_out_of_band_exclusions_name_registered_roles(self):
+        assert _OUT_OF_BAND_ROLE_NAMES.issubset(ROLES)
+
+    @pytest.mark.parametrize(
+        'role', _INVOKE_DISPATCHED_ROLES, ids=lambda role: role.name,
+    )
+    def test_role_has_own_timeouts_field(self, role):
+        key = _config_key(role.name)
+        assert key in TimeoutsConfig.model_fields, (
+            f'role {role.name!r} is dispatched through TaskWorkflow._invoke but '
+            f'TimeoutsConfig has no timeouts.{key} field, so it would inherit '
+            'invocation_timeout as its per-role ceiling'
         )
 
 
