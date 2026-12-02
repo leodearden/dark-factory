@@ -50,7 +50,8 @@ def _filed(root):
 
 def _emit(root, *, project_id=_PROJECT, operation='add_episode',
           group_id=_PROJECT, item_id=7, attempts=5,
-          error: str | None = 'NodeNotFoundError: node abc not found', post_execute=False,
+          error: str = 'NodeNotFoundError: node abc not found',
+          error_class: str = 'NodeNotFoundError', post_execute=False,
           # Annotated to what the SUBJECT tolerates, not to what the defaults
           # happen to be: `content_preview` is whatever JSON a queue row held,
           # and `write_op_id` is absent for every operation carrying no
@@ -65,6 +66,7 @@ def _emit(root, *, project_id=_PROJECT, operation='add_episode',
         item_id=item_id,
         attempts=attempts,
         error=error,
+        error_class=error_class,
         post_execute=post_execute,
         content_preview=content_preview,
         write_op_id=write_op_id,
@@ -74,8 +76,8 @@ def _emit(root, *, project_id=_PROJECT, operation='add_episode',
 class TestImportsCleanlyOnItsOwn:
     """This module must be importable FIRST, before the service layer.
 
-    `memory_service` imports this module, and this module imports services
-    leaves (`durable_queue`, `queued_writes`) at module scope. Until task 6635
+    `memory_service` imports this module, and this module imports the
+    services leaf `queued_writes` at module scope. Until task 6635
     emptied `services/__init__`, which eagerly imported `MemoryService`, that
     formed a cycle through the package init. This class pins that every entry
     order still imports cleanly.
@@ -130,19 +132,6 @@ class TestImportsCleanlyOnItsOwn:
             'from fused_memory.middleware.dead_letter_escalator import ('
             '    emit_dead_letter_escalation,\n)\n'
             'assert DurableWriteQueue is not None and callable(emit_dead_letter_escalation)\n'
-            'print("ok")\n'
-        )
-        assert proc.returncode == 0, f'stderr:\n{proc.stderr}'
-        assert 'ok' in proc.stdout
-
-    def test_the_escalator_first_still_strips_the_prefix(self):
-        """With the escalator imported first, `_error_class` strips the real
-        POST_EXECUTE_DEAD_PREFIX."""
-        proc = self._run(
-            'from fused_memory.middleware.dead_letter_escalator import _error_class\n'
-            'from fused_memory.services.durable_queue import POST_EXECUTE_DEAD_PREFIX\n'
-            "assert _error_class(POST_EXECUTE_DEAD_PREFIX + 'TimeoutError: slow') == "
-            "'TimeoutError'\n"
             'print("ok")\n'
         )
         assert proc.returncode == 0, f'stderr:\n{proc.stderr}'
@@ -355,30 +344,55 @@ class TestDedupeFold:
         28 separate escalations and reproduced the paging storm the fold exists
         to prevent.
         """
-        first = _emit(tmp_path, error='NodeNotFoundError: node abc not found')
-        second = _emit(tmp_path, error='NodeNotFoundError: node def not found')
+        first = _emit(
+            tmp_path, error='NodeNotFoundError: node abc not found',
+            error_class='NodeNotFoundError',
+        )
+        second = _emit(
+            tmp_path, error='NodeNotFoundError: node def not found',
+            error_class='NodeNotFoundError',
+        )
 
         assert second == first
         assert len(_filed(tmp_path)) == 1
 
     def test_the_post_execute_prefix_does_not_defeat_the_fold(self, tmp_path):
-        """`POST_EXECUTE_DEAD_PREFIX` is prepended to the error text, so the
-        class parse has to strip it or a post-execute death would never fold
-        with anything."""
+        """`POST_EXECUTE_DEAD_PREFIX` is prepended to the reported error text,
+        but the class arrives structurally, so a post-execute death folds with
+        a plain death of the same class."""
         from fused_memory.services.durable_queue import POST_EXECUTE_DEAD_PREFIX
 
-        plain = _emit(tmp_path, error='RuntimeError: callback keeps failing')
+        plain = _emit(
+            tmp_path, error='RuntimeError: callback keeps failing',
+            error_class='RuntimeError',
+        )
         prefixed = _emit(
             tmp_path,
             error=f'{POST_EXECUTE_DEAD_PREFIX}RuntimeError: callback keeps failing',
+            error_class='RuntimeError',
             post_execute=True,
         )
 
         assert prefixed == plain
         assert len(_filed(tmp_path)) == 1
-        assert dle_mod._error_class(
-            f'{POST_EXECUTE_DEAD_PREFIX}TimeoutError: too slow'
-        ) == 'TimeoutError'
+
+    def test_the_fold_and_summary_key_on_the_supplied_class_not_the_error_text(
+        self, tmp_path,
+    ):
+        from escalation.dedupe import compute_content_fingerprint
+
+        _emit(tmp_path, error='SomethingElse: text', error_class='NodeNotFoundError')
+
+        [filed] = _filed(tmp_path)
+        assert filed['dedupe_fingerprint'] == compute_content_fingerprint(
+            dle_mod._CATEGORY,
+            dle_mod._FINDING_CATEGORY,
+            affected_ids=[
+                f'project:{_PROJECT}', 'operation:add_episode', 'error:NodeNotFoundError',
+            ],
+        )
+        assert filed['summary'].endswith('— NodeNotFoundError'), filed['summary']
+        assert "error='SomethingElse: text'" in filed['detail'], filed['detail']
 
     def test_a_different_operation_mints_a_new_escalation(self, tmp_path):
         """add_memory's Graphiti leg dying is not the same news as add_episode
@@ -391,8 +405,14 @@ class TestDedupeFold:
         assert len(_filed(tmp_path)) == 2
 
     def test_a_different_error_class_mints_a_new_escalation(self, tmp_path):
-        first = _emit(tmp_path, error='NodeNotFoundError: node abc not found')
-        second = _emit(tmp_path, error='TimeoutError: backend did not respond')
+        first = _emit(
+            tmp_path, error='NodeNotFoundError: node abc not found',
+            error_class='NodeNotFoundError',
+        )
+        second = _emit(
+            tmp_path, error='TimeoutError: backend did not respond',
+            error_class='TimeoutError',
+        )
 
         assert first is not None and second is not None
         assert second != first
@@ -422,20 +442,6 @@ class TestDedupeFold:
 
         assert second == first
         assert len(_filed(tmp_path)) == 1
-
-    def test_an_unparseable_error_still_files(self, tmp_path):
-        """`None` or a message with no class prefix is a reason to fold under
-        `'unknown'`, never a reason to drop the alarm."""
-        from escalation.dedupe import compute_content_fingerprint
-
-        assert _emit(tmp_path, error=None) is not None
-        assert _filed(tmp_path)[0]['dedupe_fingerprint'] == compute_content_fingerprint(
-            dle_mod._CATEGORY,
-            dle_mod._FINDING_CATEGORY,
-            affected_ids=[
-                f'project:{_PROJECT}', 'operation:add_episode', 'error:unknown',
-            ],
-        )
 
 
 class TestTheRecordIsSelfSufficientForTriage:

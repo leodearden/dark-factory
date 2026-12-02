@@ -14901,6 +14901,8 @@ class TestDeadLetterAlarmWiring:
         assert kwargs['attempts'] == 5
         assert kwargs['write_op_id'] == 'W1'
         assert kwargs['post_execute'] is False
+        assert kwargs['error_class'] == 'RuntimeError'
+        assert kwargs['error'] == 'RuntimeError: boom'
         assert kwargs['content_preview'] == 'lost content'
         assert kwargs['caller_reference'] == 'corr-1'
         assert dead_letter_escalator.emit_dead_letter_escalation in threads, (

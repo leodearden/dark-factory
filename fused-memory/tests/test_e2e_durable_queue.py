@@ -1534,3 +1534,4 @@ class TestUndecodableRowIsRefusedNotExecuted:
         assert dead[0]['error'].startswith('UnknownQueueOperation: '), dead[0]['error']
         graphiti_add_episode.assert_not_awaited()
         assert [call['content_preview'] for call in filed] == [body]
+        assert [call['error_class'] for call in filed] == ['UnknownQueueOperation']
