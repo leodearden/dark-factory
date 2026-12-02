@@ -128,6 +128,18 @@ class Stack:
         assert 'error' not in found, found
         return [str(row['task_id']) for row in found['results']]
 
+    async def held_ids(self) -> list[str]:
+        """Every task with a dependency edge on a follow-up holder: the edge is what holds a task now."""
+        holders = set(await self.holder_ids())
+        return [
+            str(task['id']) for task in (await self.call('get_tasks'))['tasks']
+            if holders.intersection(str(dependency) for dependency in task.get('dependencies') or [])
+        ]
+
+    def pending_escalations(self) -> list[Escalation]:
+        """Every pending escalation in this project's queue."""
+        return EscalationQueue(escalation_queue_dir(self.root)).get_pending()
+
     async def seed(self, title: str, metadata: dict[str, Any], **fields: str) -> str:
         """A row written straight to the store, past every submit-boundary guard.
 
@@ -207,9 +219,11 @@ async def built_stack(
 
     The interceptor's own default knows the real dark-factory checkout, so a project id in a
     test's ``external_deps`` could otherwise open and write the production task store. *invoke*
-    is the curator's LLM boundary, one that must never be reached by default.
+    is the curator's LLM boundary, one that must never be reached by default. The root is a real
+    directory, as a deployed project's is, so no startup pass skips it as a phantom root.
     """
     root = str(tmp_path / 'proj')
+    Path(root).mkdir(parents=True, exist_ok=True)
     if prefix_registry is None:
         prefix_registry = ProjectPrefixRegistry(project_to_root={resolve_project_id(root): root})
     backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)), task_metadata_enforce=True)

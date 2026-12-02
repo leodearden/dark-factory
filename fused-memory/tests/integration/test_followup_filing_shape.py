@@ -740,4 +740,4 @@ async def test_rows_17_and_14_the_deploy_day_stock_is_held_once_and_its_holder_r
         ), refused
         assert (await restarted.row(holder))['status'] == 'pending'
         assert len(await restarted.events(EventType.followup_holder_protected)) == 1
-        assert await restarted.pending_escalations() == []
+        assert restarted.pending_escalations() == []
