@@ -1286,15 +1286,12 @@ class RunStore:
         Raises:
             ValueError: *window_end* is naive; nothing is written.
         """
-        if window_end.tzinfo is None:
-            raise ValueError(
-                f'window_end must be timezone-aware; got naive {window_end.isoformat()!r}'
-            )
+        window_end_iso = _utc_iso(window_end)
         conn = self._connect()
         try:
             conn.execute(
                 'INSERT OR REPLACE INTO digest_window (singleton, window_end_iso) VALUES (1, ?)',
-                (window_end.astimezone(UTC).isoformat(),),
+                (window_end_iso,),
             )
             conn.commit()
         finally:
@@ -1311,10 +1308,7 @@ class RunStore:
             conn.close()
         if row is None:
             return None
-        window_end = datetime.fromisoformat(row[0])
-        if window_end.tzinfo is None:
-            return window_end.replace(tzinfo=UTC)
-        return window_end
+        return datetime.fromisoformat(row[0])
 
     # ------------------------------------------------------------------ #
     # Shadow-eval cells (plans/live-shadow-eval-prd.md C1, task 5382)    #

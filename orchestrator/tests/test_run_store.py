@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 import sqlite3
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import pytest
@@ -882,6 +883,17 @@ class TestMainSweepColdVerdictLedger:
         assert store.load_main_sweep_last_cold_verdict('proj-a') == verdict_at
 
 
+class _OffsetlessZone(tzinfo):
+    def utcoffset(self, dt):
+        return None
+
+    def dst(self, dt):
+        return None
+
+    def tzname(self, dt):
+        return 'offsetless'
+
+
 class TestDigestWindowLedger:
     """task 8560: the end of the last digest window, restart-durable in runs.db."""
 
@@ -926,8 +938,18 @@ class TestDigestWindowLedger:
         store = RunStore(tmp_path / 'runs.db')
         naive = datetime(2026, 11, 30, 6, 0)
 
-        with pytest.raises(ValueError, match=naive.isoformat()):
+        with pytest.raises(ValueError, match=re.escape(repr(naive))):
             store.save_digest_window_end(naive)
+
+        assert store.load_digest_window_end() is None
+
+    def test_a_tzinfo_with_no_offset_is_refused_as_naive(self, tmp_path):
+        """A tzinfo whose utcoffset() is None names no instant; storing it would read host-local time."""
+        store = RunStore(tmp_path / 'runs.db')
+        offsetless = datetime(2026, 11, 30, 6, 0, tzinfo=_OffsetlessZone())
+
+        with pytest.raises(ValueError, match='timezone-aware'):
+            store.save_digest_window_end(offsetless)
 
         assert store.load_digest_window_end() is None
 
