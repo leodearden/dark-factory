@@ -400,7 +400,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         _stub_architect(wf, narrowed)
 
-        result = await wf._try_narrow_plan(['a/b/c/d/f.py'])
+        result = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['a/b/c/d/f.py']))
 
         assert result is True
         assert backend.blast_radius_calls == []
@@ -438,7 +438,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         _stub_architect(wf, rewrite, success=success)
 
-        result = await wf._try_narrow_plan(['pkg_b/mod/y.py'])
+        result = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['pkg_b/mod/y.py']))
 
         assert result is False
         await _assert_declined_pass_left_scope_untouched(wf, backend, pre)
@@ -461,7 +461,7 @@ class TestSubmitToMergeQueuePlanTightening:
         )
 
         with pytest.raises(asyncio.CancelledError):
-            await wf._try_narrow_plan(['pkg_b/mod/y.py'])
+            await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['pkg_b/mod/y.py']))
 
         await _assert_declined_pass_left_scope_untouched(wf, backend, pre)
 
@@ -489,7 +489,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         _stub_architect(wf, candidate)
 
-        result = await wf._try_narrow_plan(['pkg_b/mod/y.py'])
+        result = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['pkg_b/mod/y.py']))
 
         assert result is False
         await _assert_declined_pass_left_scope_untouched(wf, backend, pre)
@@ -589,8 +589,8 @@ class TestSubmitToMergeQueuePlanTightening:
 
         invocations = _stub_architect(wf, ['b.py', 'c.py'])
 
-        first = await wf._try_narrow_plan(['a.py'])
-        second = await wf._try_narrow_plan(['a.py'])
+        first = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['a.py']))
+        second = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['a.py']))
 
         assert first is True
         assert second is False
@@ -856,13 +856,90 @@ class TestSubmitToMergeQueueRebaseDroppedMessage:
     (the 3490 cache-buster bump), so the gate's ``base..HEAD`` read sees the
     file untouched.  The gate is handed the branch, attributes the entry to
     the dropped commit, and the block reason says so instead of listing it
-    among the files no commit touched.  Routing is unchanged.  When the
-    architect narrowing pass reports a narrowed plan, the gate runs a second
-    time, and that re-check is handed the branch too.
+    among the files no commit touched.  Routing is unchanged.  Since task
+    10102 a rebase-dropped entry skips the architect narrowing pass, so it
+    can never be narrowed away.  When a check with no dropped entry runs the
+    pass and it reports a narrowed plan, the gate runs a second time, and
+    that re-check is handed the branch too, so a drop it finds is attributed.
     """
 
     _SHA = 'c2e8f8c14d' + '0' * 30
     _SUBJECT = 'chore(3490): bump the redux cache-buster uniformly, 43 -> 44'
+
+    def _dropped_check(self, not_touched: list[str]) -> PlanFilesTouchedResult:
+        """The gate's answer when a rebase dropped the commit touching index.html."""
+        return PlanFilesTouchedResult(
+            not_touched=not_touched,
+            dropped_by_rebase={'index.html': (
+                DroppedCommit(sha=self._SHA, subject=self._SUBJECT, paths=('index.html',)),
+            )},
+        )
+
+    @pytest.mark.parametrize(
+        ('plan', 'not_touched'),
+        [
+            pytest.param(['index.html', 'b.py'], ['index.html'], id='3490-shape'),
+            pytest.param(
+                ['a.py', 'index.html', 'b.py'], ['a.py', 'index.html'],
+                id='mixed-with-unwritten',
+            ),
+        ],
+    )
+    async def test_a_rebase_dropped_entry_skips_the_narrowing_pass(
+        self, tmp_path: Path, monkeypatch, plan: list[str], not_touched: list[str],
+    ):
+        """An architect that would narrow every flagged entry away is never
+        run, so the re-check that would then pass is never reached and the
+        merge blocks with the rebase-dropped attribution."""
+        wf = _make_workflow(tmp_path=tmp_path)
+        _wire_scope_backend(wf, plan)
+        invocations = _stub_architect(wf, ['b.py'])
+
+        submission = await _drive_merge_submission(wf, monkeypatch, [
+            self._dropped_check(not_touched),
+            PlanFilesTouchedResult(not_touched=[]),
+        ])
+
+        assert invocations == []
+        assert submission.requests == []
+        assert submission.gate_calls == 1
+        submission.mark_blocked.assert_awaited_once()
+        args, kwargs = submission.mark_blocked.call_args
+        assert kwargs.get('escalate_to_human') is True
+        reason = args[0] if args else kwargs['reason']
+        assert 'c2e8f8c14d00' in reason
+        assert self._SUBJECT in reason
+        assert 'dropped by a rebase' in reason
+        assert 'plan_files_narrowed' not in submission.merge_attempt_outcomes
+        assert 'plan_files_not_touched' in submission.merge_attempt_outcomes
+        assert wf.artifacts is not None
+        assert wf.plan['files'] == plan == wf.artifacts.read_plan()['files']
+
+    async def test_a_skipped_pass_leaves_the_one_shot_unspent(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """Once the dropped change is back on the branch, a re-entered
+        submission still gets its one narrowing pass."""
+        wf = _make_workflow(tmp_path=tmp_path)
+        _wire_scope_backend(wf, ['a.py', 'index.html', 'b.py'])
+        invocations = _stub_architect(wf, ['index.html', 'b.py'])
+
+        skipped = await _drive_merge_submission(wf, monkeypatch, [
+            self._dropped_check(['a.py', 'index.html']),
+        ])
+
+        assert invocations == []
+        assert skipped.requests == []
+
+        narrowed = await _drive_merge_submission(wf, monkeypatch, [
+            PlanFilesTouchedResult(not_touched=['a.py']),
+            PlanFilesTouchedResult(not_touched=[]),
+        ])
+
+        assert narrowed.outcome == WorkflowOutcome.DONE
+        assert len(invocations) == 1
+        assert 'plan_files_narrowed' in narrowed.merge_attempt_outcomes
+        assert wf.plan['files'] == ['index.html', 'b.py']
 
     @pytest.mark.parametrize(
         ('narrowed', 'gate_calls'), [(False, 1), (True, 2)],
@@ -875,14 +952,10 @@ class TestSubmitToMergeQueueRebaseDroppedMessage:
 
         wf = _make_workflow(tmp_path=tmp_path)
         wf.plan = {'files': ['index.html']}
-        result = PlanFilesTouchedResult(
-            not_touched=['index.html'],
-            dropped_by_rebase={'index.html': (
-                DroppedCommit(sha=self._SHA, subject=self._SUBJECT, paths=('index.html',)),
-            )},
-        )
+        dropped = self._dropped_check(['index.html'])
+        first = PlanFilesTouchedResult(not_touched=['index.html']) if narrowed else dropped
         check_seq, events, mark_blocked = _wire_plan_files_gate(
-            wf, monkeypatch, [result, result], narrowed=narrowed,
+            wf, monkeypatch, [first, dropped], narrowed=narrowed,
         )
 
         outcome = await wf._submit_to_merge_queue('task/2656', pre_rebased=False)

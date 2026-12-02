@@ -92,7 +92,7 @@ async def _submit(
     wf.merge_queue = MagicMock()
     submitted = Submitted(
         mark_blocked=AsyncMock(return_value=WorkflowOutcome.BLOCKED),
-        narrow=AsyncMock(side_effect=lambda not_touched: narrow(wf)),
+        narrow=AsyncMock(side_effect=lambda _check: narrow(wf)),
     )
     monkeypatch.setattr(wf, '_mark_blocked', submitted.mark_blocked)
     monkeypatch.setattr(wf, '_try_narrow_plan', submitted.narrow)
