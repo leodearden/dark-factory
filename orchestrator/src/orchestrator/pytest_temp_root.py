@@ -36,8 +36,17 @@ _LEG_DIR_NAME_BYTES = 2
 _LEG_DIR_NAME_ATTEMPTS = 100
 
 
+def _roots_dir_named(prefix: str) -> Path:
+    return Path(tempfile.gettempdir()) / f'{prefix}-{os.getuid()}'
+
+
 def private_roots_dir() -> Path:
-    return Path(tempfile.gettempdir()) / f'dfpt-{os.getuid()}'
+    return _roots_dir_named('dfpt')
+
+
+def _legacy_roots_dir() -> Path:
+    """Where roots were allocated before task 12494; reaped like the current one and removed once empty."""
+    return _roots_dir_named('df-pytest-temproots')
 
 
 @dataclass(frozen=True)
@@ -149,6 +158,20 @@ def _claim_if_stale(entry: os.DirEntry[str], cutoff: float) -> Path | None:
         return None
 
 
+def _retire_legacy_roots_dir() -> None:
+    legacy = _legacy_roots_dir()
+    if not os.path.lexists(legacy):
+        return
+    _reap_stale_roots(legacy)
+    with contextlib.suppress(OSError):
+        os.rmdir(legacy)
+
+
+def _reap_on_leg_exit(parent: Path) -> None:
+    _reap_stale_roots(parent)
+    _retire_legacy_roots_dir()
+
+
 async def _remove_through_cancels(loop: asyncio.AbstractEventLoop, path: Path) -> None:
     removal = loop.run_in_executor(None, _remove_tree, path)
     try:
@@ -177,4 +200,4 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
         if allocation.done() and (path := allocation.result()) is not None:
             await _remove_through_cancels(loop, path)
     if root.path is not None:
-        await loop.run_in_executor(None, _reap_stale_roots, root.path.parent)
+        await loop.run_in_executor(None, _reap_on_leg_exit, root.path.parent)
