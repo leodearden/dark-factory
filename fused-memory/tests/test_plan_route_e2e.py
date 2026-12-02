@@ -383,6 +383,10 @@ async def _drained(svc: MemoryService) -> dict | None:
     return counts if counts.get('completed', 0) >= 1 and not counts.get('parked') else None
 
 
+async def _escalation_id(svc: MemoryService) -> str | None:
+    return (await svc.get_status())['plan_route']['escalation_id']
+
+
 async def _recovered_and_drained(svc: MemoryService) -> bool:
     state = (await svc.get_status())['plan_route']['state']
     return state == 'ok' and await _drained(svc) is not None
@@ -400,8 +404,8 @@ def _epoch(iso: str) -> float:
     return datetime.fromisoformat(iso).timestamp()
 
 
-#: The page's count of the one write: in flight while a gated call trips the
-#: cap, parked by the time an ungated cap reaches the park policy.
+#: The page's count of the one write: counted as in flight or as parked,
+#: whichever it is when its page is written.
 _ONE_WRITE_WAITING = 'parked_or_in_flight_writes=1'
 
 
@@ -442,7 +446,10 @@ class TestACappedPlanThroughMemoryService:
             )
             assert page['level'] == 2
             assert page['severity'] == 'blocking'
-            assert capped['escalation_id'] == page['id']
+            escalation_id = await poll_until(
+                lambda: _escalation_id(svc), message='the status never named the page',
+            )
+            assert escalation_id == page['id']
             assert _ONE_WRITE_WAITING in page['detail'].splitlines()
 
             clock.advance(_interval(svc))
@@ -464,6 +471,50 @@ class TestACappedPlanThroughMemoryService:
             assert _proxy_chats(endpoints) == 3
             assert [r['status'] for r in _capped_records(root)] == ['pending']
             assert endpoints.api_llm_requests() == []
+
+    @pytest.mark.asyncio
+    async def test_a_reprobe_reparks_while_its_page_is_still_being_written(
+        self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
+        build_memory_service: Any,
+    ) -> None:
+        from escalation.queue import escalation_id_lock
+
+        endpoints.cap()
+        clock = FakeClock(start=_CLOCK_START)
+        async with _routed_service(
+            mock_config, tmp_path, endpoints,
+            clock=clock, graphiti_stand_in=_extract_on_the_plan_route,
+            build_memory_service=build_memory_service,
+        ) as svc:
+            await _add_a_graphiti_write(svc)
+            await poll_until(lambda: _parked(svc), message='nothing parked')
+            root = _primary_root(svc)
+            [page] = await poll_until(
+                lambda: _capped_records(root) or None, message='no plan_route_capped page was filed',
+            )
+            escalation_id = await poll_until(
+                lambda: _escalation_id(svc), message='the status never named the page',
+            )
+            assert escalation_id == page['id']
+
+            with escalation_id_lock(escalation_queue_dir(root), page['id']):
+                clock.advance(_interval(svc))
+                await poll_until(
+                    lambda: _proxy_chats(endpoints) == 2, message='the re-probe never reached the proxy',
+                )
+                await poll_until(
+                    lambda: _parked(svc), message='the re-probe did not re-park while its page was held',
+                )
+                reparked = _parked_row(tmp_path)
+                assert reparked['attempts'] == 0
+                assert reparked['next_retry_at'] == clock() + _interval(svc)
+                assert _refreshed(root, page) is None
+
+            [confirmed] = await poll_until(
+                lambda: _refreshed(root, page), message='the released page was never refreshed',
+            )
+            assert confirmed['id'] == page['id']
+            assert _ONE_WRITE_WAITING in confirmed['detail'].splitlines()
 
     @pytest.mark.asyncio
     async def test_an_ungated_cap_reprobes_once_per_period_and_clears_when_its_write_lands(
