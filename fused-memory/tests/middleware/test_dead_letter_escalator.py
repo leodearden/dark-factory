@@ -379,20 +379,24 @@ class TestDedupeFold:
     def test_the_fold_and_summary_key_on_the_supplied_class_not_the_error_text(
         self, tmp_path,
     ):
-        from escalation.dedupe import compute_content_fingerprint
+        """The class arrives structurally and is never parsed back out of
+        `error`: deaths that agree on the class fold whatever their text says,
+        deaths that share a text but not a class do not, and the text reaches
+        the detail line only."""
+        first = _emit(tmp_path, error='SomethingElse: text', error_class='NodeNotFoundError')
+        same_class = _emit(tmp_path, error='NodeNotFoundError: x', error_class='NodeNotFoundError')
 
-        _emit(tmp_path, error='SomethingElse: text', error_class='NodeNotFoundError')
-
+        assert first is not None
+        assert same_class == first
         [filed] = _filed(tmp_path)
-        assert filed['dedupe_fingerprint'] == compute_content_fingerprint(
-            dle_mod._CATEGORY,
-            dle_mod._FINDING_CATEGORY,
-            affected_ids=[
-                f'project:{_PROJECT}', 'operation:add_episode', 'error:NodeNotFoundError',
-            ],
-        )
         assert filed['summary'].endswith('— NodeNotFoundError'), filed['summary']
         assert "error='SomethingElse: text'" in filed['detail'], filed['detail']
+
+        same_text = _emit(tmp_path, error='SomethingElse: text', error_class='TimeoutError')
+
+        assert same_text is not None
+        assert same_text != first
+        assert len(_filed(tmp_path)) == 2
 
     def test_a_different_operation_mints_a_new_escalation(self, tmp_path):
         """add_memory's Graphiti leg dying is not the same news as add_episode
