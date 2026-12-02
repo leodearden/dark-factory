@@ -102,7 +102,7 @@ class TestFanoutStreakIsolationAcrossProjectRoots:
     async def test_fetch_statuses_broken_root_warns_once_across_poll_cycles(
         self, dummy_client, dummy_config, tmp_path, caplog
     ):
-        """Same contract for the burndown collector's fetch_statuses path."""
+        """Same contract for fetch_statuses' fan-out, the snapshot unit's referenced read."""
         from dashboard.data.tasks import fetch_statuses
 
         root_a = str(tmp_path / 'proj-a')
@@ -119,8 +119,8 @@ class TestFanoutStreakIsolationAcrossProjectRoots:
         with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'), \
                 patch('dashboard.data.tasks.mcp_tool_call', new=mock_mcp):
             for _ in range(3):
-                a_result = await fetch_statuses(dummy_client, dummy_config, root_a)
-                b_result = await fetch_statuses(dummy_client, dummy_config, root_b)
+                a_result = await fetch_statuses(dummy_client, dummy_config, root_a, ids=(1, 2))
+                b_result = await fetch_statuses(dummy_client, dummy_config, root_b, ids=(1, 2))
 
         assert a_result.get('offline') is True, 'root A must be failing'
         assert b_result == {1: 'done', 2: 'pending'}, 'root B must be healthy'
