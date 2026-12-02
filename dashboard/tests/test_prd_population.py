@@ -151,6 +151,38 @@ class TestAcquirePopulation:
         assert call['args']['project_root'] == ROOT
         assert canned.calls == [call]
 
+    async def test_requests_over_the_same_unit_and_lineage_share_one_confirmation(
+        self, dummy_client, dummy_config,
+    ):
+        canned = _substrate()
+        lineage, snapshot = _lineage(), _snapshot()
+        first = await _acquire(canned, dummy_client, dummy_config, lineage=lineage, snapshot=snapshot)
+        second = await _acquire(canned, dummy_client, dummy_config, lineage=lineage, snapshot=snapshot)
+
+        assert len(canned.calls_to('get_statuses')) == 1
+        assert second.value is first.value
+
+    async def test_a_replaced_unit_is_confirmed_again(self, dummy_client, dummy_config):
+        canned = _substrate()
+        lineage = _lineage()
+        await _acquire(canned, dummy_client, dummy_config, lineage=lineage, snapshot=_snapshot())
+        await _acquire(canned, dummy_client, dummy_config, lineage=lineage, snapshot=_snapshot())
+
+        assert len(canned.calls_to('get_statuses')) == 2
+
+    async def test_a_failed_confirmation_is_not_retried_until_an_input_is_replaced(
+        self, dummy_client, dummy_config,
+    ):
+        canned = _substrate()
+        canned.fail_when = lambda call: call['tool'] == 'get_statuses'
+        lineage, snapshot = _lineage(), _snapshot()
+        await _acquire(canned, dummy_client, dummy_config, lineage=lineage, snapshot=snapshot)
+        canned.fail_when = lambda call: False
+        datum = await _acquire(canned, dummy_client, dummy_config, lineage=lineage, snapshot=snapshot)
+
+        assert datum.state is DatumState.STALE
+        assert len(canned.calls_to('get_statuses')) == 1
+
     async def test_nothing_to_confirm_issues_no_read(self, dummy_client, dummy_config):
         canned = _substrate()
         await _acquire(

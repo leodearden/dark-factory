@@ -15,6 +15,9 @@ freshest:
 
 ``prd_view`` and ``prd_contention`` receive the resulting ``Datum``; neither
 imports this module. No clock read: *now* is the caller's.
+
+One confirmation read per pair of inputs, not per request: see
+:func:`_composed_for`.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
 
@@ -105,27 +109,72 @@ async def acquire_population(
     """
     lineage = aged_at(lineage, now)
     rows = aged_at(snapshot.rows, now)
-    known = known_statuses(snapshot)
-    if lineage.value is None or known is None or lineage.as_of is None or rows.as_of is None:
+    if lineage.value is None or rows.value is None or lineage.as_of is None or rows.as_of is None:
         return unknown_datum(
             '; '.join(_named_reasons(lineage, rows)),
             max(lineage.freshness_bound_seconds, rows.freshness_bound_seconds),
         )
 
-    asked = ids_to_confirm(lineage.value.statuses, known)
-    confirmed, failure = await _confirm(client, config, project_root, asked)
-    population = compose_population(
-        lineage.value.statuses, known, asked=asked, confirmed=confirmed,
-    )
-    reasons = [*_named_reasons(lineage, rows), *([failure] if failure else [])]
+    composed = await _composed_for(client, config, project_root, snapshot, lineage.value)
+    reasons = [*_named_reasons(lineage, rows), *([composed.failure] if composed.failure else [])]
     older = lineage if lineage.as_of <= rows.as_of else rows
     return Datum(
-        value=population,
+        value=composed.population,
         as_of=older.as_of,
         state=DatumState.STALE if reasons else DatumState.FRESH,
         reason='; '.join(reasons) if reasons else None,
         freshness_bound_seconds=older.freshness_bound_seconds,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _Composed:
+    """One root's population, the inputs it was composed from, and why it went unconfirmed."""
+
+    snapshot: TaskSnapshot
+    lineage: TaskLineage
+    population: Mapping[int, str]
+    failure: str | None
+
+
+_composed: dict[str, _Composed] = {}
+"""The last composition per root; ``_composed_for`` owns it."""
+
+
+async def _composed_for(
+    client: httpx.AsyncClient,
+    config: DashboardConfig,
+    project_root: str | os.PathLike[str],
+    snapshot: TaskSnapshot,
+    lineage: TaskLineage,
+) -> _Composed:
+    """*project_root*'s population from *snapshot* and *lineage*, confirmed once per pair.
+
+    Both inputs are replaced, never mutated, when re-read: the unit every
+    ``task_snapshot.SNAPSHOT_TTL_SECONDS``, the lineage value every
+    ``task_lineage.LINEAGE_TTL_SECONDS``. So every request made while both are
+    the very same objects shares one confirmation read, and a browser polling
+    /prds costs one per unit refresh rather than one per poll. A failed
+    confirmation is reused the same way: it is retried when an input is
+    replaced, as the unit's own failed reads are. The memo holds both inputs,
+    so neither identity can be reused by another value while it is held.
+    """
+    root = str(project_root)
+    memo = _composed.get(root)
+    if memo is not None and memo.snapshot is snapshot and memo.lineage is lineage:
+        return memo
+    known = known_statuses(snapshot)
+    if known is None:
+        raise ValueError(f'project {root}: a unit whose rows were never measured has no population')
+    asked = ids_to_confirm(lineage.statuses, known)
+    confirmed, failure = await _confirm(client, config, project_root, asked)
+    memo = _Composed(
+        snapshot, lineage,
+        compose_population(lineage.statuses, known, asked=asked, confirmed=confirmed),
+        failure,
+    )
+    _composed[root] = memo
+    return memo
 
 
 def _named_reasons(lineage: Datum[TaskLineage], rows: Datum[list[dict]]) -> list[str]:
