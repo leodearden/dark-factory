@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from df_pytest_child_env import workspace_child_env
 from shared.config_dir import CONFIG_DIR_PREFIX
 
 # Every test in this module spawns a python child.
@@ -160,11 +161,11 @@ def _exit_after_hup_then_term(
         argv,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env={
+        env=workspace_child_env({
             **os.environ,
             'PATH': str(no_claude_on_path),
             'TMPDIR': str(_child_tempdir(tmp_path)),
-        },
+        }),
         start_new_session=True,
     )
     pgid = proc.pid
@@ -231,6 +232,7 @@ def test_ready_wait_fails_instead_of_blocking(code: str):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        env=workspace_child_env(),
     )
     pgid = proc.pid
     try:

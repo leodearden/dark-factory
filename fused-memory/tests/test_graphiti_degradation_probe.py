@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from fused_memory.reconciliation.graphiti_degradation_probe import (
     GRAPHITI_DEGRADATION_REPRODUCED_STAT_KEY,
@@ -133,7 +134,8 @@ def test_module_is_import_light():
         'assert p.PROBE_LIMIT_LADDER'
     )
     result = subprocess.run(
-        [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, timeout=120, env=workspace_child_env(),
     )
     assert result.returncode == 0, result.stderr
 

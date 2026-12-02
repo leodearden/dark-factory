@@ -36,6 +36,7 @@ from _rebased_landing_git import (
 )
 from _rebased_landing_git import commit as landing_commit
 from _rebased_landing_git import git as landing_git
+from df_pytest_child_env import workspace_child_env
 from shared.merge_state import MergeState
 from shared.task_read import TaskAbsent, TaskFound, TaskReadFailed
 
@@ -1572,7 +1573,7 @@ def test_module_does_not_statically_import_orchestrator() -> None:
     )
     out = subprocess.run(
         [sys.executable, '-c', probe],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, env=workspace_child_env(),
     )
 
     assert out.stdout.strip() == 'False', (

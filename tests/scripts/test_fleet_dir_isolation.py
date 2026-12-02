@@ -64,6 +64,7 @@ from nested_pytest_session import arming_conftest, run_nested_pytest
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 import df_pytest_isolation
+from df_pytest_child_env import workspace_child_env
 from df_pytest_isolation import (
     LIVE_FLEET_DIR,
     SYNTHETIC_UNIT_PREFIX,
@@ -292,6 +293,7 @@ def test_df_pytest_isolation_stays_stdlib_and_pytest_only() -> None:
         capture_output=True,
         text=True,
         timeout=120,
+        env=workspace_child_env(),
     )
     assert result.returncode == 0, (
         f'df_pytest_isolation must import with nothing but the stdlib and '

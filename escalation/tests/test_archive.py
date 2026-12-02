@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 from _scan_race_helpers import concurrently_pruned_rmtree
+from df_pytest_child_env import workspace_child_env
 
 from escalation import archive
 
@@ -209,6 +210,6 @@ class TestArchiveCli:
         """
         proc = subprocess.run(
             [sys.executable, '-m', 'escalation.archive', '--queue-dir', '/no/such/path'],
-            capture_output=True,
+            capture_output=True, text=True, env=workspace_child_env(),
         )
-        assert proc.returncode == 2
+        assert proc.returncode == 2, proc.stderr

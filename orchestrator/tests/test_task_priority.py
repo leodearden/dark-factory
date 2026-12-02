@@ -17,6 +17,7 @@ from typing import Any, Generic, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import SchedulerStateSnapshot
 
@@ -412,7 +413,10 @@ def test_task_priority_imports_nothing_from_the_orchestrator() -> None:
         'print(json.dumps(sorted(m for m in sys.modules if m.startswith("orchestrator."))))'
     )
 
-    ran = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True)
+    ran = subprocess.run(
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, check=True, env=workspace_child_env(),
+    )
 
     assert json.loads(ran.stdout) == ['orchestrator.task_priority']
 

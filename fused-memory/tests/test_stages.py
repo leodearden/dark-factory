@@ -30,6 +30,7 @@ from _fused_memory_tool_surface import (
     registered_fused_memory_tools,
 )
 from _tool_surface_classification import assert_tool_surface_classified
+from df_pytest_child_env import workspace_child_env
 from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
@@ -16314,6 +16315,7 @@ class TestReconPoolMapImportOrder:
             capture_output=True,
             text=True,
             timeout=60,
+            env=workspace_child_env(),
         )
         assert result.returncode == 0, (
             'importing reconciliation.stages.memory_consolidator before '

@@ -24,6 +24,7 @@ import json
 import logging
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.middleware import dead_letter_escalator as dle_mod
@@ -94,6 +95,7 @@ class TestImportsCleanlyOnItsOwn:
             capture_output=True,
             text=True,
             timeout=120,
+            env=workspace_child_env(),
         )
 
     def test_importing_the_escalator_first_does_not_cycle(self):

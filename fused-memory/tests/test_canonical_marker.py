@@ -12,6 +12,7 @@ import sys
 import types
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from fused_memory.canonical_marker import is_canonical
 
@@ -70,6 +71,7 @@ class TestOnePredicateOneObject:
             "assert cm.is_canonical({'canonical': True}) is True"
         )
         result = subprocess.run(
-            [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, timeout=120, env=workspace_child_env(),
         )
         assert result.returncode == 0, result.stderr

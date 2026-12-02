@@ -19,6 +19,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from orchestrator.config import PRIORITY_RANK, OrchestratorConfig
 from orchestrator.lock_table import ModuleLockTable
@@ -1355,7 +1356,10 @@ class TestModuleBoundary:
 
     def test_importing_the_lock_table_loads_no_scheduler(self):
         probe = 'import sys, orchestrator.lock_table; print("orchestrator.scheduler" in sys.modules)'
-        out = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True)
+        out = subprocess.run(
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, check=True, env=workspace_child_env(),
+        )
         assert out.stdout.strip() == 'False'
 
     def test_scheduler_does_not_re_export_the_lock_table(self):

@@ -32,13 +32,13 @@ across many iterations.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from df_pytest_child_env import workspace_child_env
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
@@ -46,23 +46,22 @@ from fused_memory.config.schema import TaskmasterConfig
 _CHILD_SCRIPT = Path(__file__).parent / '_sqlite_chaos_child.py'
 
 
-def _spawn_chaos_child(project_root: Path, n_commits: int, journal: Path) -> int:
+def _spawn_chaos_child(
+    project_root: Path, n_commits: int, journal: Path,
+) -> subprocess.CompletedProcess[str]:
     """Run the chaos child to completion (i.e. self-SIGKILL).
 
-    Returns the child's exit signal so the test can assert it was indeed
-    killed via SIGKILL and not a clean exit (which would hide regressions
-    where the child errors out before committing anything).
+    The test asserts it was killed via SIGKILL (returncode -9), not a clean
+    exit, which would hide regressions where the child errors out before
+    committing anything; its stderr says why when it was not.
     """
-    env = dict(os.environ)
-    # Make sure the child sees the in-tree fused_memory src.
-    proc = subprocess.run(
+    return subprocess.run(
         [sys.executable, str(_CHILD_SCRIPT), str(project_root), str(n_commits), str(journal)],
-        env=env,
+        env=workspace_child_env(),
         capture_output=True,
+        text=True,
         check=False,
     )
-    # The child SIGKILLs itself unconditionally — exitcode should be -9.
-    return proc.returncode
 
 
 @pytest_asyncio.fixture
@@ -91,9 +90,11 @@ async def test_committed_rows_survive_sigkill(
     journaled id survives in the reopened DB."""
     journal_path = tmp_path / 'commit_journal.txt'
 
-    rc = _spawn_chaos_child(tmp_path, n_commits, journal_path)
+    child = _spawn_chaos_child(tmp_path, n_commits, journal_path)
     # SIGKILL → exitcode -9 in subprocess return semantics.
-    assert rc == -9, f'chaos child exited {rc}; expected -9 (SIGKILL)'
+    assert child.returncode == -9, (
+        f'chaos child exited {child.returncode}; expected -9 (SIGKILL)\n{child.stderr}'
+    )
 
     assert journal_path.exists(), 'child journal missing — child died before committing anything'
     committed_ids = [line.strip() for line in journal_path.read_text().splitlines() if line.strip()]
@@ -124,8 +125,10 @@ async def test_repeated_sigkill_cycles_preserve_durability(
     journal_path = tmp_path / 'commit_journal.txt'
 
     for cycle in range(cycles):
-        rc = _spawn_chaos_child(tmp_path, per_cycle, journal_path)
-        assert rc == -9, f'cycle {cycle}: child exited {rc}'
+        child = _spawn_chaos_child(tmp_path, per_cycle, journal_path)
+        assert child.returncode == -9, (
+            f'cycle {cycle}: child exited {child.returncode}\n{child.stderr}'
+        )
 
         # Verify in-process by opening a fresh backend each cycle.
         cfg = TaskmasterConfig(project_root=str(tmp_path))

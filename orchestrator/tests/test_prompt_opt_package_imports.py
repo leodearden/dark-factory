@@ -11,6 +11,8 @@ imported the submodules through sibling test modules, so an in-process
 import subprocess
 import sys
 
+from df_pytest_child_env import workspace_child_env
+
 _CLI_DEFERRED_MODULES = (
     'orchestrator.evals.prompt_opt.smoke',
     'orchestrator.evals.prompt_opt.curator_corpus',
@@ -20,7 +22,8 @@ _CLI_DEFERRED_MODULES = (
 
 def _run_probe(probe: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, timeout=120, env=workspace_child_env(),
     )
 
 

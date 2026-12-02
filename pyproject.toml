@@ -17,7 +17,7 @@ members = [
 ]
 
 [tool.pyright]
-include = ["conftest.py", "df_pytest_isolation.py"]
+include = ["conftest.py", "df_pytest_isolation.py", "df_pytest_child_env.py"]
 extraPaths = [
     # scripts/ is a flat script directory rather than a package src root, so
     # it is listed explicitly. scripts/tests/conftest.py performs the same
