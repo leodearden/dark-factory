@@ -2408,18 +2408,21 @@ class CliRunner(Protocol):
     ) -> SubprocessResult: ...
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class _DispatchedAttempt:
     """What one dispatched attempt's invocations row records about it.
 
     Each dispatched attempt gets one frozen record and exactly one row, and
-    the row describes that attempt alone, so no field can outlive its attempt.
+    the row describes that attempt alone, so no field can outlive its attempt:
+    even the ceilings it is classified against are the ones it ran under.
     """
 
     started_at: str
     completed_at: str
-    account_name: str = ''
-    unattributed_cap: bool = False
+    account_name: str
+    budget_usd: float | None
+    max_turns: int | None
+    account_capped: bool = False
 
 
 async def _save_attempt_row(
@@ -2432,20 +2435,18 @@ async def _save_attempt_row(
     project_id: str,
     model: str,
     role: str,
-    budget_usd: float | None,
-    max_turns: int | None,
     backend: str,
 ) -> None:
     """Write *attempt*'s invocations row; a store failure is logged, never raised."""
-    # 'account' outranks a ceiling reason: an unattributed usage cap ends the
-    # run before any configured ceiling could have been reached.  `model` stays
+    # 'account' outranks a ceiling reason: a usage cap ends the run before any
+    # configured ceiling could have been reached.  `model` stays
     # the caller's lineage alias so existing GROUP BY model consumers
     # (dashboard/src/dashboard/data/model_role.py, orchestrator digest) are
     # unaffected; the exact served version goes in `model_id` beside it.
     ceiling_reason = classify_cap_kill(
-        result, budget_usd=budget_usd, max_turns=max_turns, backend=backend,
+        result, budget_usd=attempt.budget_usd, max_turns=attempt.max_turns, backend=backend,
     )
-    capped_reason = CapReason.ACCOUNT if attempt.unattributed_cap else ceiling_reason
+    capped_reason = CapReason.ACCOUNT if attempt.account_capped else ceiling_reason
     try:
         await cost_store.save_invocation(
             run_id=run_id,
@@ -2774,6 +2775,18 @@ async def invoke_with_cap_retry(
     # or in the `finally` that every exit, raising or not, passes through.
     row_owed = False
 
+    def _record_dispatch(started_at: str) -> _DispatchedAttempt:
+        """The attempt dispatched at *started_at*; its row is owed from now."""
+        nonlocal row_owed
+        row_owed = True
+        return _DispatchedAttempt(
+            started_at=started_at,
+            completed_at=datetime.now(UTC).isoformat(),
+            account_name=account_name,
+            budget_usd=invoke_kwargs.get('max_budget_usd'),
+            max_turns=invoke_kwargs.get('max_turns'),
+        )
+
     async def _write_owed_row() -> None:
         """Write the last dispatched attempt's row, once."""
         nonlocal row_owed
@@ -2790,8 +2803,6 @@ async def invoke_with_cap_retry(
                 project_id=project_id,
                 model=model,
                 role=role,
-                budget_usd=invoke_kwargs.get('max_budget_usd'),
-                max_turns=invoke_kwargs.get('max_turns'),
                 backend=backend,
             )
 
@@ -2849,10 +2860,7 @@ async def invoke_with_cap_retry(
                     config_dir=config_dir.path if config_dir else None,
                 )
                 dispatches += 1
-                attempt = _DispatchedAttempt(
-                    started_at, datetime.now(UTC).isoformat(), account_name=account_name,
-                )
-                row_owed = True
+                attempt = _record_dispatch(started_at)
                 if not _should_retry_cli_input_rejected(result, cli_input_rejected_retries):
                     break
                 cli_input_rejected_retries += 1
@@ -2942,10 +2950,7 @@ async def invoke_with_cap_retry(
                         config_dir=config_dir.path if config_dir else None,
                     )
                     dispatches += 1
-                    attempt = _DispatchedAttempt(
-                        started_at, datetime.now(UTC).isoformat(), account_name=account_name,
-                    )
-                    row_owed = True
+                    attempt = _record_dispatch(started_at)
 
                     # Lazy (function-local) import: invocation_outcome.py imports
                     # shared.cli_invoke at module top (for is_zero_output_timeout),
@@ -3103,6 +3108,7 @@ async def invoke_with_cap_retry(
 
                     if isinstance(outcome, CapHit) and not spends_leased_account:
                         slot.confirm(result.cost_usd)
+                        attempt = replace(attempt, account_capped=True)
                         consecutive_cap_hits += 1
                         wait = _backend_window_wait_secs(
                             outcome.resets_at, consecutive_cap_hits, datetime.now(UTC),
@@ -3123,6 +3129,7 @@ async def invoke_with_cap_retry(
                         and not result.success
                         and slot.detect_cap_hit(result.stderr, result.output, backend=backend)
                     ):
+                        attempt = replace(attempt, account_capped=True)
                         consecutive_cap_hits += 1
                         full_cycles = (consecutive_cap_hits - 1) // num_accounts
                         cooldown = min(
@@ -3409,12 +3416,12 @@ async def invoke_with_cap_retry(
                                 reason=f'Heuristic cap: zero-cost instant exit — {result.output[:120]}',
                             )
                             slot.report(synthetic)
+                            attempt = replace(attempt, account_capped=True)
                             if not attributed:
                                 logger.warning(
                                     f'{label}: heuristic cap suspected but no account could be marked '
                                     f'(token unresolved) — treating as normal failure',
                                 )
-                                attempt = replace(attempt, unattributed_cap=True)
                             else:
                                 consecutive_cap_hits += 1
                                 full_cycles = (consecutive_cap_hits - 1) // num_accounts

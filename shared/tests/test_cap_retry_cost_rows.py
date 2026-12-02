@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _usage_gate_test_helpers import make_mock_cost_store
 
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
+from shared.cost_store import CapReason
 from shared.testing import make_gate_mock
+from shared.usage_gate import PoolFrozen
 
 _SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
 
@@ -28,6 +32,39 @@ def _rows(cost_store: AsyncMock) -> list[dict]:
     return [c.kwargs for c in cost_store.save_invocation.await_args_list]
 
 
+# Each arm ends its first attempt with a usage cap and retries after a
+# cooldown: a pattern-detected cap on the leased account, the zero-cost
+# instant-exit heuristic net, and a cap banner from an explicit endpoint.
+_CAP_ARMS = [
+    pytest.param(([True, False], _capped(0.5), {}), id='leased-account-cap'),
+    pytest.param(
+        (
+            [False, False],
+            AgentResult(success=False, output='?', cost_usd=0.0, turns=0, duration_ms=300),
+            {},
+        ),
+        id='heuristic-net-cap',
+    ),
+    pytest.param(
+        (
+            [False, False],
+            AgentResult(success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.5),
+            {'env_overrides': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8317'}},
+        ),
+        id='endpoint-cap',
+    ),
+]
+
+
+async def _cap_then_success(arm, cost_store: AsyncMock) -> AgentResult:
+    detections, capped, route = arm
+    gate = make_gate_mock(account_count=2, detect_cap_hit=MagicMock(side_effect=detections))
+    return await invoke_with_cap_retry(
+        gate, 'rows[cap-arm]', invoke_fn=AsyncMock(side_effect=[capped, _succeeded(1.25)]),
+        cost_store=cost_store, resume_on_cap_hit=False, prompt='p', **route,
+    )
+
+
 async def test_superseded_cap_hit_and_returned_attempt_each_write_a_row():
     gate = make_gate_mock(account_count=2, detect_cap_hit=MagicMock(side_effect=[True, False]))
     cost_store = make_mock_cost_store()
@@ -42,7 +79,17 @@ async def test_superseded_cap_hit_and_returned_attempt_each_write_a_row():
     first, second = _rows(cost_store)
     assert [first['cost_usd'], second['cost_usd']] == [0.5, 1.25]
     assert second['started_at'] >= first['completed_at']
-    assert first['cost_usd'] + second['cost_usd'] == pytest.approx(1.75)
+
+
+@pytest.mark.parametrize('arm', _CAP_ARMS)
+async def test_superseded_capped_attempt_row_names_the_account_cap(arm):
+    cost_store = make_mock_cost_store()
+    with patch(_SLEEP_PATCH, new_callable=AsyncMock):
+        await _cap_then_success(arm, cost_store)
+
+    capped, returned = _rows(cost_store)
+    assert (capped['capped'], capped['capped_reason']) == (True, CapReason.ACCOUNT)
+    assert (returned['capped'], returned['capped_reason']) == (False, None)
 
 
 async def test_cap_storm_that_raises_still_writes_every_attempt():
@@ -56,9 +103,61 @@ async def test_cap_storm_that_raises_still_writes_every_attempt():
             resume_on_cap_hit=False, max_cap_retries=3, prompt='p',
         )
 
-    rows = _rows(cost_store)
-    assert len(rows) == invoke_fn.await_count
-    assert [r['cost_usd'] for r in rows] == [0.5] * invoke_fn.await_count
+    assert invoke_fn.await_count == 3
+    assert [r['cost_usd'] for r in _rows(cost_store)] == [0.5] * 3
+
+
+async def test_cancel_during_cooldown_still_writes_the_capped_attempt():
+    gate = make_gate_mock(account_count=2, detect_cap_hit=MagicMock(return_value=True))
+    cost_store = make_mock_cost_store()
+
+    with (
+        patch(_SLEEP_PATCH, new_callable=AsyncMock, side_effect=asyncio.CancelledError()),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await invoke_with_cap_retry(
+            gate, 'rows[cancel]', invoke_fn=AsyncMock(return_value=_capped(0.7)),
+            cost_store=cost_store, resume_on_cap_hit=False, prompt='p',
+        )
+
+    assert [r['cost_usd'] for r in _rows(cost_store)] == [0.7]
+
+
+async def test_frozen_pool_after_a_paid_attempt_still_writes_its_row():
+    frozen = PoolFrozen(
+        account_count=2, capped_account_names=('a', 'b'), auth_failed_account_names=(),
+    )
+    gate = make_gate_mock(
+        account_count=2,
+        detect_cap_hit=MagicMock(return_value=True),
+        before_invoke=AsyncMock(side_effect=['tok', frozen]),
+    )
+    cost_store = make_mock_cost_store()
+
+    with patch(_SLEEP_PATCH, new_callable=AsyncMock), pytest.raises(AllAccountsCappedException):
+        await invoke_with_cap_retry(
+            gate, 'rows[frozen]', invoke_fn=AsyncMock(return_value=_capped(0.5)),
+            cost_store=cost_store, resume_on_cap_hit=False, park_on_frozen_pool=True,
+            prompt='p',
+        )
+
+    assert [r['cost_usd'] for r in _rows(cost_store)] == [0.5]
+
+
+async def test_failed_superseded_row_write_does_not_abort_the_retry():
+    gate = make_gate_mock(account_count=2, detect_cap_hit=MagicMock(side_effect=[True, False]))
+    cost_store = make_mock_cost_store()
+    cost_store.save_invocation.side_effect = [RuntimeError('database is locked'), None]
+
+    with patch(_SLEEP_PATCH, new_callable=AsyncMock):
+        result = await invoke_with_cap_retry(
+            gate, 'rows[store-failure]',
+            invoke_fn=AsyncMock(side_effect=[_capped(0.5), _succeeded(1.25)]),
+            cost_store=cost_store, resume_on_cap_hit=False, prompt='p',
+        )
+
+    assert (result.success, result.cost_usd) == (True, 1.25)
+    assert [r['cost_usd'] for r in _rows(cost_store)] == [0.5, 1.25]
 
 
 async def test_declined_retry_writes_the_last_attempt_once():
