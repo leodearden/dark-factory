@@ -253,7 +253,11 @@ from orchestrator.review_suggestions.curator_intake import (
     review_suggestion_parent,
     review_suggestion_submit_arguments,
 )
-from orchestrator.review_suggestions.deferral import DeferredSuggestion
+from orchestrator.review_suggestions.deferral import (
+    DeferredSuggestion,
+    latest_raises,
+    partition_rewritten,
+)
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.review_suggestions.location import location_file
 from orchestrator.review_suggestions.not_filed import (
@@ -19361,6 +19365,91 @@ class TaskWorkflow:
             self.task_id, len(fileable), raised_at or '<unknown HEAD>',
         )
         return SuggestionDisposition.DEFERRED
+
+    async def _route_deferred_review_suggestions(
+        self, reviewed_head: str,
+    ) -> SuggestionDisposition:
+        """File the deferred queue now the branch is final, then clear it (task 8031).
+
+        The queue collapses to each suggestion's latest raise, is held again
+        against the final git state, and drops a ``file:line`` suggestion whose
+        raised-at line the task's later commits rewrote. An exception before
+        the clear leaves the queue on disk.
+        """
+        assert self.artifacts is not None
+        latest = latest_raises(self._read_deferred_queue())
+        if not latest:
+            self.artifacts.clear_deferred_suggestions()
+            return SuggestionDisposition.NONE
+        kept = {
+            id(s) for s in await self._hold_unfileable_suggestions(
+                [e.suggestion for e in latest], branch_tip=reviewed_head,
+            )
+        }
+        kept_entries = [e for e in latest if id(e.suggestion) in kept]
+        fileable, rewritten = partition_rewritten(
+            kept_entries,
+            reviewed_head=reviewed_head,
+            rewritten_lines=await self._lines_rewritten_since_raised(reviewed_head, kept_entries),
+            context_lines=_AMENDMENT_DELTA_CONTEXT_LINES,
+        )
+        if rewritten:
+            await self._note_unfiled_suggestions(rewritten)
+        disposition = SuggestionDisposition.NOT_FILED
+        if fileable:
+            disposition = await self._route_review_suggestions_to_curator(ReviewAggregation(
+                has_blocking_issues=False,
+                blocking_issues=[],
+                suggestions=[e.suggestion for e in fileable],
+                reviews={},
+                reviewer_errors=[],
+            ))
+        self.artifacts.clear_deferred_suggestions()
+        logger.info(
+            'Task %s: flushed %d deferred review suggestion(s) at %s: %d filed, '
+            '%d rewritten since raised (%s)',
+            self.task_id, len(latest), reviewed_head or '<unknown HEAD>',
+            len(fileable), len(rewritten), disposition,
+        )
+        return disposition
+
+    def _read_deferred_queue(self) -> list[DeferredSuggestion]:
+        assert self.artifacts is not None
+        entries: list[DeferredSuggestion] = []
+        for record in self.artifacts.read_deferred_suggestions():
+            entry = DeferredSuggestion.from_record(record)
+            if entry is None:
+                logger.warning(
+                    'Task %s: skipping malformed deferred suggestion record: %r',
+                    self.task_id, record,
+                )
+            else:
+                entries.append(entry)
+        return entries
+
+    async def _lines_rewritten_since_raised(
+        self, reviewed_head: str, entries: Sequence[DeferredSuggestion],
+    ) -> dict[str, dict[str, list[tuple[int, int]]]]:
+        """{raised_at: {file: ranges}} of each raise's lines the later commits rewrote; a raise git cannot diff is left out."""
+        assert self.worktree is not None
+        if not reviewed_head:
+            return {}
+        rewritten: dict[str, dict[str, list[tuple[int, int]]]] = {}
+        for raised_at in dict.fromkeys(e.raised_at for e in entries):
+            if not raised_at or raised_at == reviewed_head:
+                continue
+            try:
+                # The new side of reviewed_head..raised_at is exactly the raised-at
+                # tree's lines the task's later commits changed or removed.
+                rewritten[raised_at] = await self.git_ops.get_new_side_changed_line_ranges(
+                    self.worktree, reviewed_head, raised_at,
+                )
+            except Exception as exc:
+                logger.warning(
+                    'Task %s: could not diff %s..%s for deferred suggestions; filing them: %s',
+                    self.task_id, reviewed_head, raised_at, exc,
+                )
+        return rewritten
 
     async def _route_review_suggestions_to_curator(
         self, reviews: ReviewAggregation,

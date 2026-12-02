@@ -20,7 +20,7 @@ from orchestrator.review_suggestions.not_filed import NotFiledReason, UnfiledSug
 class DeferredSuggestion:
     """A suggestion and the HEAD of the reviewed branch when it was raised."""
 
-    suggestion: Mapping[str, Any]
+    suggestion: dict[str, Any]
     raised_at: str
 
     def to_record(self) -> dict[str, Any]:
@@ -53,9 +53,11 @@ def _rewritten(
     if entry.raised_at == reviewed_head or entry.raised_at not in rewritten_lines:
         return False
     parsed = file_and_line(entry.suggestion.get('location'))
-    if parsed is None or parsed[1] is None:
+    if parsed is None:
         return False
     file_path, line = parsed
+    if line is None:
+        return False
     ranges = list(rewritten_lines[entry.raised_at].get(file_path, []))
     return line_in_ranges(line, ranges, context_lines)
 
