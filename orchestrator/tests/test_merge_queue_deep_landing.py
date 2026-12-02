@@ -133,6 +133,10 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps, _run
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as merge_queue
+from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.landed_outbox import LandedOutbox
+from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
+from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
     MergeResult,
@@ -2176,6 +2180,52 @@ class TestHeadCancelOnAdoption:
         for tid in _DELTA_LINKS:
             assert by_branch[tid]['landed_via_chain'] == 1
             assert _vouching(by_branch[tid]) == tips_vouch
+
+    async def test_a_link_landing_cut_off_by_sigterm_is_finalized_at_the_next_start(
+        self, git_repo: Path, tmp_path: Path, monkeypatch,
+    ) -> None:
+        """Task 7720's SIGTERM acceptance item, carried by task 7810.
+
+        A SIGTERM between a link's advance and its finalize leaves main moved
+        but the link's request unresolved and still journaled.  The next start
+        drops it as already on main; its write-ahead landed row proves it was
+        THIS request that advanced main, so the drop finalizes it 'done' with
+        the chain facts the walk would have stamped.
+        """
+        s = await _head_and_prefix_scene(
+            git_repo, tmp_path, monkeypatch, db_name='delta-link-sigterm.db',
+        )
+        link_tid, link_mc = s['chain'].links[0]
+        journal = tmp_path / 'merge_queue.json'
+        MergeQueueStore(journal).record(s['reqs'][link_tid])
+
+        async def _sigterm_after_the_first_link(ordinal: int, _outcome) -> None:
+            if ordinal == 3:  # the head, the owner, then the first link
+                raise asyncio.CancelledError
+
+        _spy_advance_main(s['git_ops'], monkeypatch, after=_sigterm_after_the_first_link)
+        with pytest.raises(asyncio.CancelledError):
+            await _adopt_and_land(s)
+
+        assert await _rev_parse(s['repo'], 'main') == link_mc
+        assert link_tid not in {r['branch'] for r in _finalized_rows(s['db_path'])}
+
+        outbox = LandedOutbox(s['repo'] / 'data' / 'orchestrator' / 'landed_outbox.json')
+        await recover_pending_merges(
+            MergeQueueStore(journal), asyncio.Queue(), s['git_ops'], s['config'],
+            EventStore(s['db_path'], 'run-after-sigterm'),
+            main_branch='main', branch_prefix='task/',
+            enqueue_merge_request=enqueue_merge_request,
+            select_recovery_winner=select_recovery_winner,
+            landed_lookup=outbox.lookup,
+        )
+
+        link_rows = [r for r in _finalized_rows(s['db_path']) if r['branch'] == link_tid]
+        assert [(r['state'], r['merge_sha'], r['landed_via_chain']) for r in link_rows] == [
+            ('done', link_mc, 1),
+        ]
+        tip = _tips_vouch(s)
+        assert _vouching(link_rows[0]) == (tip.request_id, tip.merge_sha, tip.host)
 
     async def test_a_red_head_verdict_does_not_block_the_prefix(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
