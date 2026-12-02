@@ -24,8 +24,14 @@ from shared.task_statuses import ACTIVE, TaskStatus
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, PackSweepConfig
 from fused_memory.mcp_tools.scheduler_state import effective_lock_depth
-from fused_memory.middleware.curation_deferral import DEDUPE_SKIPPED_KEY
+from fused_memory.middleware.curation_deferral import (
+    DEDUPE_SKIPPED_KEY,
+    POOL_UNAVAILABLE_ERRORS,
+    DeferReason,
+    pool_defer_reason,
+)
 from fused_memory.middleware.curator_types import (
+    CuratorFailureError,
     RewrittenTask,
     declared_scope_of,
     followup_items_of,
@@ -64,6 +70,7 @@ from fused_memory.middleware.pack_ledger import (
     SweepStop,
 )
 from fused_memory.middleware.task_curator import TaskCurator
+from fused_memory.models.scope import is_phantom_project_root
 
 logger = logging.getLogger(__name__)
 
@@ -494,6 +501,11 @@ class PackSweep:
         mode = settings.mode
         if mode == 'off':
             return
+        if await asyncio.to_thread(is_phantom_project_root, root):
+            logger.warning(
+                'pack_sweep: project %s root %s is not a directory; not swept', project_id, root,
+            )
+            return
         run_id = await asyncio.to_thread(
             self._ledger.start_run, project_id, mode, started_at=self._clock(),
         )
@@ -502,6 +514,9 @@ class PackSweep:
         stop: RunStop | None = None
         try:
             stop = await self._observe(run, root, settings, counts)
+        except Exception:
+            logger.exception('pack_sweep: project %s run %d failed a step', project_id, run_id)
+            stop = SweepStop.STEP_FAILED
         finally:
             await asyncio.to_thread(
                 self._ledger.finish_run, run_id, counts.tally(stop, finished_at=self._clock()),
@@ -516,18 +531,54 @@ class PackSweep:
     async def _observe(
         self, run: _Run, root: str, settings: PackSweepConfig, counts: _Counts,
     ) -> RunStop | None:
-        curator = await self._curator()
-        if curator is None:
-            return SweepStop.CURATOR_UNAVAILABLE
+        curator = await self._judging_curator(run.project_id)
+        if isinstance(curator, RunStop):
+            return curator
         plan = await self._plan(root, settings)
         counts.held, counts.candidates = len(plan.held), len(plan.candidates)
         counts.exclusions = plan.exclusions
         counts.reimaged = await self._reimage_stale(run.project_id, plan.held)
         known = await asyncio.to_thread(self._ledger.known_pack_keys, run.project_id)
-        for pack in _unjudged(plan.candidates, known):
-            rendered = [_rendered(plan.held[task_id], self._config.curator) for task_id in pack.members]
-            verdict, call = await judge_pack(curator, pack, rendered, project_id=run.project_id)
-            judged, groups = judgement_rows(pack, verdict, call, plan.held, run)
+        unjudged = _unjudged(plan.candidates, known)
+        cap = settings.max_judge_calls_per_run
+        stop = await self._judge(curator, unjudged[:cap], plan.held, run, counts)
+        if stop is None and len(unjudged) > cap:
+            return SweepStop.JUDGE_CALL_CAP
+        return stop
+
+    async def _judging_curator(self, project_id: str) -> TaskCurator | RunStop:
+        """The curator to judge *project_id*'s packs with, or why the project is skipped this tick."""
+        if project_id in await self._projects_with_pending_tickets():
+            return SweepStop.CURATOR_TICKETS_PENDING
+        curator = await self._curator()
+        if curator is None:
+            return SweepStop.CURATOR_UNAVAILABLE
+        if curator.zero_output_breaker_open():
+            return DeferReason.ZERO_OUTPUT_BREAKER_OPEN
+        return curator
+
+    async def _judge(
+        self,
+        curator: TaskCurator,
+        packs: Sequence[CandidatePack],
+        held: Mapping[int, HeldTask],
+        run: _Run,
+        counts: _Counts,
+    ) -> RunStop | None:
+        """Judge and record *packs* in order; an unavailable pool or a failed call ends the tick.
+
+        Neither records anything for the pack it met: a recorded reject is never judged again.
+        """
+        for pack in packs:
+            rendered = [_rendered(held[task_id], self._config.curator) for task_id in pack.members]
+            try:
+                verdict, call = await judge_pack(curator, pack, rendered, project_id=run.project_id)
+            except POOL_UNAVAILABLE_ERRORS as exc:
+                return pool_defer_reason(exc)
+            except CuratorFailureError as exc:
+                logger.warning('pack_sweep: judging %s failed: %s', list(pack.members), exc)
+                return DeferReason.LLM_FAILED
+            judged, groups = judgement_rows(pack, verdict, call, held, run)
             await asyncio.to_thread(self._ledger.record_judgement, judged, groups, at=self._clock())
             counts.record(judged, groups)
         return None

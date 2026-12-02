@@ -1860,6 +1860,9 @@ class TaskCurator:
         deferred = self._defer_while_breaker_open([bundle], start)
         return deferred[0] if deferred is not None else None
 
+    def zero_output_breaker_open(self) -> bool:
+        return self._zero_output_breaker.is_open(time.monotonic())
+
     def _defer_while_breaker_open(
         self, bundles: Sequence[PreparedCandidate], start: float,
     ) -> list[CuratorDecision] | None:
