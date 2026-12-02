@@ -2615,6 +2615,10 @@ class TaskInterceptor:
 
     # ── Curator helpers ────────────────────────────────────────────────
 
+    async def curator(self) -> TaskCurator | None:
+        """The filing curator, so another judge shares its account pool, cost ledger and breaker."""
+        return await self._get_curator()
+
     async def _get_curator(self) -> TaskCurator | None:
         """Lazily construct the task curator gate.
 

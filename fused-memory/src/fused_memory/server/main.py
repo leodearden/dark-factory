@@ -70,6 +70,8 @@ if TYPE_CHECKING:
     from shared.uuid_prefix_guard import PrefixResolver
 
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
+    from fused_memory.middleware.pack_ledger import PackLedger
+    from fused_memory.middleware.pack_sweep import PackSweep, TaskRows
     from fused_memory.middleware.task_interceptor import TaskInterceptor
     from fused_memory.middleware.ticket_janitor import TicketJanitor
     from fused_memory.middleware.ticket_store import TicketStore
@@ -1102,6 +1104,14 @@ async def run_server():
     else:
         logger.info('  Ticket janitor: disabled')
 
+    pack_sweep_task = await _start_pack_sweep(
+        config,
+        tasks=taskmaster,
+        ticket_store=ticket_store,
+        interceptor=task_interceptor,
+        known_projects=_known_projects_map,
+    )
+
     # Periodic WAL checkpoint loop — runs PRAGMA wal_checkpoint(TRUNCATE) on
     # every live SQLite store every _CHECKPOINT_INTERVAL seconds. Bounds the
     # un-flushed WAL window even if PASSIVE auto-checkpoints stall under
@@ -1329,6 +1339,10 @@ async def run_server():
             janitor_task.cancel()
             with contextlib.suppress(BaseException):
                 await janitor_task
+        if pack_sweep_task is not None:
+            pack_sweep_task.cancel()
+            with contextlib.suppress(BaseException):
+                await pack_sweep_task
         if checkpoint_task is not None:
             checkpoint_task.cancel()
             with contextlib.suppress(BaseException):
@@ -2056,6 +2070,75 @@ def _resolve_curator_cost_store_path(config: FusedMemoryConfig) -> Path:
 def _resolve_curator_escalator_state_path(config: FusedMemoryConfig) -> Path:
     """Return the CuratorEscalator burst-log JSON path, under :func:`resolve_data_dir`, apart from the CostStore file."""
     return resolve_data_dir(config) / 'curator_escalator_state.json'
+
+
+def _build_pack_sweep(
+    config: FusedMemoryConfig,
+    *,
+    tasks: TaskRows,
+    ticket_store: TicketStore,
+    interceptor: TaskInterceptor,
+    known_projects: Mapping[str, str],
+    ledger: PackLedger,
+) -> PackSweep:
+    """The pack sweep, judging through *interceptor*'s filing curator and reading *config* live."""
+    from fused_memory.middleware.pack_sweep import PackSweep
+
+    return PackSweep(
+        config,
+        tasks=tasks,
+        ledger=ledger,
+        curator=interceptor.curator,
+        projects_with_pending_tickets=ticket_store.list_projects_with_pending,
+        known_projects=known_projects,
+        clock=partial(datetime.now, UTC),
+    )
+
+
+def _pack_sweep_start_line(config: FusedMemoryConfig, ledger_path: Path) -> str:
+    settings = config.curator.pack_sweep
+    return (
+        f'Pack sweep: mode={settings.mode} interval={settings.interval_seconds:.0f}s '
+        f'max_judge_calls_per_run={settings.max_judge_calls_per_run} '
+        f'max_packs_per_run={settings.max_packs_per_run} ledger={ledger_path}'
+    )
+
+
+async def _start_pack_sweep(
+    config: FusedMemoryConfig,
+    *,
+    tasks: TaskRows | None,
+    ticket_store: TicketStore | None,
+    interceptor: TaskInterceptor | None,
+    known_projects: Mapping[str, str],
+) -> asyncio.Task[None] | None:
+    """Start the pack sweep's loop in every mode, so ``mode: off`` stays a hot switch both ways."""
+    from fused_memory.middleware.pack_ledger import PackLedger, default_ledger_path
+
+    if tasks is None or ticket_store is None or interceptor is None:
+        absent = [
+            name for name, part in (
+                ('task backend', tasks), ('ticket store', ticket_store), ('task interceptor', interceptor),
+            ) if part is None
+        ]
+        logger.info('  Pack sweep: not started (no %s)', ', '.join(absent))
+        return None
+    ledger_path = default_ledger_path()
+    try:
+        ledger = await asyncio.to_thread(PackLedger, ledger_path)
+    except Exception:
+        logger.exception('  Pack sweep: not started (its ledger at %s did not open)', ledger_path)
+        return None
+    sweep = _build_pack_sweep(
+        config,
+        tasks=tasks,
+        ticket_store=ticket_store,
+        interceptor=interceptor,
+        known_projects=known_projects,
+        ledger=ledger,
+    )
+    logger.info('  %s', _pack_sweep_start_line(config, ledger_path))
+    return asyncio.create_task(sweep.run_loop(), name='pack_sweep')
 
 
 def _build_ticket_janitor(
