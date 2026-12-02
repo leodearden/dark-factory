@@ -77,8 +77,9 @@ Usage
 
 Scheduling
 ----------
-Runs nightly at 01:15 via ``scripts/transcript-retention-sweep.{service,timer}``
-through the wrapper ``scripts/transcript-retention-sweep.sh``. Its JSON report
+Scheduled nightly at 01:15, once its timer is armed, by
+``scripts/transcript-retention-sweep.{service,timer}`` through the wrapper
+``scripts/transcript-retention-sweep.sh``. Its JSON report
 goes to the journal, and ``scripts/gc_agent_transcripts_alarm.py`` files an
 escalate_info off the report's fields (``failed``, ``count_cap``,
 ``derived_bound``), never off the exit status. Runbook: OPERATIONS.md §12

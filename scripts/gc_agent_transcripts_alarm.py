@@ -248,8 +248,8 @@ def unreadable_alarm(error: ReportUnreadable) -> Alarm:
         summary=f'transcript retention sweep left no readable report: {error}',
         detail='\n'.join([
             'scripts/gc_agent_transcripts.py never raises and always prints one JSON report line, so a '
-            'missing or malformed report means it did not run to the end: the interpreter or uv failed '
-            'to start, or the process was killed. Nothing was pruned or measured as far as this alarm knows.',
+            'missing or malformed report means it started but did not run to the end: it failed on '
+            'import, say, or was killed. Nothing was pruned or measured as far as this alarm knows.',
             _READ_THE_RUN,
             f'Re-run it: systemctl --user start {UNIT}',
             _RUNBOOK,

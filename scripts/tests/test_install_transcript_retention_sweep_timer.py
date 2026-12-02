@@ -41,7 +41,7 @@ def _run_script(fake_timer_systemctl, *, env=None, reset_state=True):
     full_env['PATH'] = f'{fake_timer_systemctl.bin_dir}{os.pathsep}{full_env["PATH"]}'
     if env:
         full_env.update(env)
-    return subprocess.run(['bash', str(SCRIPT)], env=full_env, capture_output=True, text=True, timeout=60)
+    return subprocess.run(['bash', str(SCRIPT)], env=full_env, capture_output=True, text=True)
 
 
 def _path_env(unit_values, name) -> list[str]:
@@ -206,7 +206,7 @@ def _run_wrapper(
     full_env = {k: v for k, v in merged.items() if v is not None}
     completed = subprocess.run(
         ['bash', str(WRAPPER), *args],
-        env=full_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+        env=full_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
     )
     invocations = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
     return completed, invocations

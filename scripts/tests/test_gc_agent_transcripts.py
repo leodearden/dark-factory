@@ -1034,7 +1034,7 @@ def test_gc_report_carries_the_derived_bound_block(tmp_path):
 
 def test_cli_reports_a_breached_derived_bound_and_still_exits_zero(tmp_path):
     """The breach is a FORECAST carried in the report: the count cap has not
-    bound yet (22 dirs against a cap of over a thousand), the sweep exits 0,
+    bound yet (14 dirs against a cap of over a thousand), the sweep exits 0,
     and the report is the only place the signal lives."""
     root = tmp_path / "agent-transcripts"
     _archive_with_daily_arrivals(root, _KNOWN_PEAK_ARRIVALS)

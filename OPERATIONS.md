@@ -5459,7 +5459,11 @@ above; this section does not claim the timer is armed.
   one JSON report line; the wrapper journals it and hands the same line to
   `scripts/gc_agent_transcripts_alarm.py` on stdin, then narrates
   `transcript-retention-sweep: done (sweep=<rc> alarm=<rc>)`. The alarm exits
-  2 when an escalation it owed did not land.
+  2 when an escalation it owed did not land. It needs Python to start, though:
+  when the wrapper cannot resolve `uv`, or `uv run` cannot start Python, the
+  alarm fails with the sweep and files nothing. That narrated line, both codes
+  non-zero (`sweep=127 alarm=127` for an unresolvable `uv`), is then the only
+  trace in the journal.
 - **What the alarm files.** One `escalate_info` per reason, under task id and
   agent role `transcript-retention-sweep`, with the kind as its evidence `ref`.
   A condition that still holds files again the next night.

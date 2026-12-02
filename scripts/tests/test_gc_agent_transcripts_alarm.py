@@ -23,11 +23,12 @@ from typing import Any
 
 import gc_agent_transcripts_alarm as alarm
 import pytest
+from escalation.categories import require_registered_category
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
-NOW =datetime.datetime(2026, 12, 2, 1, 16, tzinfo=datetime.UTC)
+NOW = datetime.datetime(2026, 12, 2, 1, 16, tzinfo=datetime.UTC)
 ESCALATION_URL = 'http://x/mcp'
 ROOT = '/srv/dark-factory/data/orchestrator/agent-transcripts'
 JOURNAL_COMMAND = 'journalctl --user -u transcript-retention-sweep.service'
@@ -182,9 +183,9 @@ class TestAlarms:
             key=lambda kind: kind.slug,
         )
 
-    def test_every_kind_owns_a_registered_category(self):
-        assert {kind.category for kind in alarm.AlarmKind} <= {'infra_issue', 'risk_identified'}
-        assert alarm.AlarmKind.REPORT_UNREADABLE.category == 'infra_issue'
+    @pytest.mark.parametrize('kind', list(alarm.AlarmKind), ids=lambda kind: kind.slug)
+    def test_every_kind_files_under_a_category_the_escalation_server_registers(self, kind):
+        require_registered_category(kind.category)
 
 
 def _drop(report: dict, *path: str) -> dict:
@@ -461,7 +462,6 @@ def test_the_alarm_fires_off_the_real_sweeps_report_while_the_sweep_exits_0(tmp_
         [sys.executable, str(SWEEP), '--root', str(root), '--now', str(now), '--max-task-dirs', '2'],
         capture_output=True,
         text=True,
-        timeout=60,
         check=False,
     )
     assert sweep.returncode == 0, sweep.stderr
