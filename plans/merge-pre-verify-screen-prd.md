@@ -153,7 +153,7 @@ No lane, metadata or diff-reachability proxy separates fixing verifies from doom
      The lane screen and the task-role screen both read it.
    - The orchestrator holds only the manifest's path, `merge_screen.manifest`, and the node-id runner (decision 5), so its code stays project-agnostic (heuristic 9, deep module, narrow interface). Reify sets no path, so nothing changes there.
    - The next tier (14–31 s checks) waits for the readout (ζ).
-   - Task 12420 (Leo, 2026-12-02) added the repo-wide guard-family census of tests/scripts and of scripts/tests, and the atomic-write renamer guard, after six merges between 11-27 and 12-01 failed on them; the manifest stays the only list.
+   - Task 12420 (Leo, 2026-12-02) added the repo-wide guard-family census of tests/scripts and of scripts/tests, and the atomic-write renamer guard, after four merges between 11-29 and 12-01 failed on them (7195, 7056, 12088, 7927; 9934 and 6696 failed on the inline-suppression ratchet, already screened); the manifest stays the only list.
 4. **The screen provisions its environment exactly as the verify does: `uv run` in the screened tree.**
    - Nothing is borrowed from the dispatcher (no interpreter, no `PYTHONPATH`), so there is no skew between dispatcher and tree.
    - Measured (L2, L3, L6):

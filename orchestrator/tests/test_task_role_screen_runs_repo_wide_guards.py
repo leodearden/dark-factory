@@ -1,4 +1,4 @@
-"""On the shipped config, every task-role plan runs the repo-wide guards that six merges between 11-27 and 12-01 missed (task 12420).
+"""On the shipped config, every task-role plan runs the repo-wide guards that six merges between 11-29 and 12-01 missed (task 12420).
 
 The scope mechanism is decision 2 of plans/merge-pre-verify-screen-prd.md: each merge screen id joins its module's one pytest slot.
 """
