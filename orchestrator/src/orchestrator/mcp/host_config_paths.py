@@ -1,6 +1,7 @@
 """Finds the host configuration paths a plan's prose names (``~/.config``, in
-any spelling of home, and ``/etc``), so plan-tools can report them to the
-architect at authoring time. No task lane can write those paths.
+any spelling of home or as ``$XDG_CONFIG_HOME``, and ``/etc``), so plan-tools
+can report them to the architect at authoring time. No task lane can write
+those paths.
 
 It flags rather than refuses, because prose cannot tell a read from a write.
 Rationale: ``docs/task-authoring.md`` §5 "Host-state mutation is
@@ -30,19 +31,23 @@ HOST_CONFIG_PATHS_NOTE = (
     'read or as an edit to an in-repo template that is later installed there, '
     'but a step that WRITES one cannot be implemented. Keep the in-repo half '
     '(template edits, tests) in this task and file the host write as a '
-    "task_kind='deterministic' follow-up via submit_task. Do not route the write "
-    'through systemd-run --user: it escapes the sandbox and is not a sanctioned '
-    'route. Only ~/.config and /etc paths are checked. See docs/task-authoring.md '
-    '§5 "Host-state mutation is deterministic work".'
+    'follow-up via submit_task, shaped as docs/task-authoring.md §5 '
+    '"Host-state mutation is deterministic work", "Filing the host half" '
+    'describes. Do not route the write through systemd-run --user: it escapes '
+    'the sandbox and is not a sanctioned route. Only ~/.config and /etc paths '
+    'are checked.'
 )
 
 _DELIMITERS = r'\s`\'"()<>\[\]{},;|*'
 _TRAILING_PUNCTUATION = '.:!?'
 
+_HOME = rf'(?:~|\$HOME|\$\{{HOME\}}|"\$HOME"|"\$\{{HOME\}}"|/home/[^{_DELIMITERS}/]+)'
+_XDG_CONFIG_HOME = r'(?:\$XDG_CONFIG_HOME|\$\{XDG_CONFIG_HOME\}|"\$XDG_CONFIG_HOME"|"\$\{XDG_CONFIG_HOME\}")'
+_REST = rf'/[^{_DELIMITERS}]*'
+
 _HOST_CONFIG_TOKEN = re.compile(
     rf'(?<![\w.~/}}])'
-    rf'(?:(?:~|\$HOME|\$\{{HOME\}}|/home/[^{_DELIMITERS}/]+)/\.config|/etc)'
-    rf'(?:/[^{_DELIMITERS}]*)?'
+    rf'(?:(?:{_HOME}/\.config|/etc)(?:{_REST})?|{_XDG_CONFIG_HOME}{_REST})'
     rf'(?=[{re.escape(_TRAILING_PUNCTUATION)}]*(?:[{_DELIMITERS}]|$))'
 )
 

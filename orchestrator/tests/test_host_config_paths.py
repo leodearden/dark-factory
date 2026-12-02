@@ -5,6 +5,8 @@ plan's prose names, which no task lane can write.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from orchestrator.mcp.host_config_paths import (
@@ -25,9 +27,32 @@ class TestHostConfigPaths:
         '$HOME/.config/systemd/user/x.service',
         '${HOME}/.config/systemd/user/',
         '/home/leo/.config/systemd/user/x.service',
+        '"$HOME"/.config/systemd/user/x.service',
+        '"${HOME}"/.config/systemd/user/',
     ])
     def test_every_spelling_of_home_is_reported_as_written(self, path: str):
         assert host_config_paths(path) == (path,)
+
+    @pytest.mark.parametrize('path', [
+        '$XDG_CONFIG_HOME/systemd/user/x.service',
+        '${XDG_CONFIG_HOME}/systemd/user/',
+        '"$XDG_CONFIG_HOME"/systemd/user/x.service',
+        '"${XDG_CONFIG_HOME}"/systemd/user/x.service',
+    ])
+    def test_every_spelling_of_xdg_config_home_is_reported_as_written(self, path: str):
+        assert host_config_paths(f'cp x {path}') == (path,)
+
+    @pytest.mark.parametrize('text', [
+        'the installer honours $XDG_CONFIG_HOME when it is set',
+        'run it with XDG_CONFIG_HOME pointed at tmp_path',
+        '$XDG_CONFIG_HOMES/x',
+    ])
+    def test_a_config_home_variable_named_without_a_path_is_not_reported(self, text: str):
+        assert host_config_paths(text) == ()
+
+    def test_a_wholly_quoted_path_is_reported_without_its_quotes(self):
+        text = 'cp x "$HOME/.config/systemd/user/x.service"'
+        assert host_config_paths(text) == ('$HOME/.config/systemd/user/x.service',)
 
     def test_the_xdg_default_expansion_reports_its_home_config(self):
         text = '${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user'
@@ -116,3 +141,12 @@ class TestStepFindingsAndAnnotate:
 
     def test_the_wire_key_is_the_name_the_doc_gives(self):
         assert HOST_CONFIG_PATHS_KEY == 'host_config_paths'
+
+    def test_the_doc_subsection_the_note_defers_to_exists(self):
+        """The note leaves the filing rule to the doc, so the headings it
+        cites must still be there."""
+        doc = (Path(__file__).resolve().parents[2] / 'docs' / 'task-authoring.md').read_text()
+        assert '"Host-state mutation is deterministic work"' in HOST_CONFIG_PATHS_NOTE
+        assert '### Host-state mutation is deterministic work\n' in doc
+        assert '"Filing the host half"' in HOST_CONFIG_PATHS_NOTE
+        assert '**Filing the host half.**' in doc
