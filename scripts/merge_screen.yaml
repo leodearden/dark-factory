@@ -31,3 +31,15 @@ checks:
     module: orchestrator
     node_ids:
       - tests/test_config_disjoint_skip_reload.py
+  - id: repo_wide_guard_family_tests_scripts  # task 12420
+    module: tests/scripts
+    node_ids:
+      - tests/scripts/test_repo_wide_guard_family.py::test_every_repo_wide_test_module_is_a_guard_family_member
+  - id: repo_wide_guard_family_scripts  # task 12420
+    module: scripts
+    node_ids:
+      - scripts/tests/test_repo_wide_guard_family.py::test_every_repo_wide_test_module_is_a_guard_family_member
+  - id: atomic_write_renamers  # task 12420
+    module: tests/scripts
+    node_ids:
+      - tests/scripts/test_atomic_write_regrowth.py::TestNoRegrownAtomicWriters::test_no_unapproved_renamers_in_source_trees
