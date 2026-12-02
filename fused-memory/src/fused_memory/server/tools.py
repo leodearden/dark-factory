@@ -3341,6 +3341,9 @@ def create_mcp_server(
         :mod:`fused_memory.services.completion_claim_gate` for why the fail
         direction is inverted there.
 
+        A reply whose content names or declares a task carries ``task_facts``,
+        as add_memory's does; its ``result_ids`` name the ``episode_id``.
+
         Optionally DECLARE what the episode is about with `entities`. A
         declaration outranks the referents scanned out of the content, so it is
         how you correct prose that names a task ambiguously or not at all. A
@@ -3575,6 +3578,20 @@ def create_mcp_server(
             )
             if isinstance(payload, dict):
                 payload[UNVERIFIED_CLAIM_TAG] = unverified_flag
+        if isinstance(payload, dict):
+            episode_id = payload.get('episode_id')
+            task_facts = await written_task_facts(
+                content,
+                written_ids=[episode_id] if isinstance(episode_id, str) else [],
+                store=SourceStore.graphiti,
+                declared=entities,
+                metadata=None,
+                project_id=project_id,
+                reader=_task_facts_reader,
+                known_projects=_kp,
+            )
+            if task_facts is not None:
+                payload['task_facts'] = task_facts
         return payload
 
     @mcp.tool()
