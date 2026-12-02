@@ -35,6 +35,7 @@ from typing import (
 from shared.git_async import run_git
 from shared.safe_io import atomic_write_text
 
+from orchestrator.cold_fallback import reporter_or_log_only
 from orchestrator.config import VerifyTaskHostPolicy
 from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
 from orchestrator.task_verify_spec import (
@@ -537,8 +538,9 @@ class TaskVerifyDispatcher(DispatchRecords):
     Shared by every workflow of one orchestrator, so decisions are keyed by
     ``(task_id, attempt_id)`` and the policy is read on every call and at every
     grant.  Each routed call leaves a dispatch sidecar beside its verify logs,
-    and each remote verdict is reported to *lane_alarm* (an unbound one when
-    none is given, which only counts).
+    and each remote verdict's lane facts go to *lane_alarm*, which reports a
+    lane wanted and not obtained as a cold-build fallback (``cold_fallback.py``).
+    With none given, the alarm's reporter is unbound and only logs.
     """
 
     def __init__(
@@ -558,7 +560,9 @@ class TaskVerifyDispatcher(DispatchRecords):
         self._run_local = run_local
         self._verify_cache = verify_cache
         self._priority_wiring = priority_wiring
-        self._lane_alarm = lane_alarm if lane_alarm is not None else DegradedLaneAlarm()
+        self._lane_alarm = lane_alarm if lane_alarm is not None else DegradedLaneAlarm(
+            reporter_or_log_only(None, project_root=git_ops.project_root),
+        )
         self._decisions: dict[tuple[str, int], DispatchDecision] = {}
         self._warned_overrides: set[CollapsedOverride] = set()
         self._remote_verdicts = 0
@@ -627,7 +631,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         if isinstance(outcome, _RemoteVerdict):
             draft.reason = 'remote'
             draft.remote_wait_secs = race.remote_wait_secs
-            await self._lane_alarm.observe(outcome.host, outcome.result)
+            self._lane_alarm.observe(outcome.host, outcome.result, commit=draft.tip_sha or '')
             return await self._settle_remote(call, outcome.policy, outcome.result, draft)
         draft.reason = outcome
         return await call.run(self._run_local, admission_plan=race.plan)

@@ -1222,6 +1222,16 @@ Add to digest: `PROMOTED (L2 <id>): workflow_exit_contract — <task_id> — <ch
 
 Add to digest: `PROMOTED (L2 <id>): workflow_slot_wedged — <task_id> — <Culprit line>`
 
+#### `cold_build_fallback`
+
+**Class.** `category` is `cold_build_fallback`, `agent_role` is `orchestrator-cold-fallback`, and `task_id` is the sentinel `__cold_build_fallback__<site>__<reason>`. A record missing any of the three did not come from the orchestrator's reporter: promote it and say so in the evidence.
+
+**Producer.** A verify wanted a warm lane, did not get one, and built cold. Leo's ruling (2026-11-23) has every such fallback escalate so its cause is root-caused; the cold build itself already ran. One record per (project, site, reason) stays pending, and each repeat raises its `dedupe_count` and adds an occurrence line.
+
+**Investigate; do not promote on sight.** Unlike [`infra_issue`](#infra_issue), this class is yours to root-cause with the read-only toolset. The procedure and the four terminal dispositions are in [`skills/_shared/cold-build-fallback-investigation.md`](../_shared/cold-build-fallback-investigation.md): link an owning open task, file a fix task through [Convert to tracked work](#convert-to-tracked-work-file-and-resolve), file a design-discussion gate, or promote with `root_cause="cold-build-fallback:<site>:<reason>"`. A recurrence after a close re-files by design; that file says how to handle it.
+
+Add to digest: `COLD-FALLBACK: <site>/<reason> — <linked task N | filed task N | gate task N | PROMOTED (L2 <id>)> — dedupe_count <n>`
+
 #### `infra_issue`
 
 Infrastructure problem. Do NOT attempt automated fixes.

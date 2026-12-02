@@ -28,6 +28,7 @@ class EscalationCategory(StrEnum):
     CANDIDATE_KEY_RESIDUAL_DUPLICATES = 'candidate_key_residual_duplicates'
     CASCADE_STATUS_REJECTION = 'cascade_status_rejection'
     CLEANUP_NEEDED = 'cleanup_needed'
+    COLD_BUILD_FALLBACK = 'cold_build_fallback'
     CROSS_REPO_DELIVERABLE = 'cross_repo_deliverable'
     CURATOR_ADJUDICATION_MISSING = 'curator_adjudication_missing'
     CURATOR_BACKEND_BINARY_UNRESOLVABLE = 'curator_backend_binary_unresolvable'

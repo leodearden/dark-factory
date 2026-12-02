@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _cold_fallback_fixtures import bound_reporter
 from _git_fixtures import RepoSeed, _git, seed_repo
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _screen_fixtures import git_ops as git_ops
@@ -30,6 +31,7 @@ from _screen_fixtures import held_merger_lane as held_merger_lane
 from _verify_artifact_fixtures import registry_config
 from escalation.categories import EscalationCategory
 
+from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
 from orchestrator.config import GitConfig, MergeScreenConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import (
@@ -266,6 +268,7 @@ class _UnenterableTrees:
     """A GitOps stand-in whose lane and fallback both raise on entry, recording each attempt."""
 
     def __init__(self, *, lane_error: BaseException, fallback_error: BaseException) -> None:
+        self.project_root = Path('unenterable')
         self.lane_error = lane_error
         self.fallback_error = fallback_error
         self.entered: list[str] = []
@@ -275,6 +278,22 @@ class _UnenterableTrees:
 
     def ephemeral_worktree(self, kind: WorktreeKind, sha: str, **_: Any) -> _RaisingEntry:
         return _RaisingEntry(self.fallback_error, f'fallback:{sha}', self.entered)
+
+
+class _UnpreparableLane:
+    """Real GitOps trees, except that entering the screen lane raises *lane_error*."""
+
+    def __init__(self, git_ops: GitOps, lane_error: RuntimeError) -> None:
+        self.project_root = git_ops.project_root
+        self._git_ops = git_ops
+        self.lane_error = lane_error
+        self.entered: list[str] = []
+
+    def screen_lane(self, lane: ScreenLane, sha: str, **_: Any) -> _RaisingEntry:
+        return _RaisingEntry(self.lane_error, f'lane:{sha}', self.entered)
+
+    def ephemeral_worktree(self, kind: WorktreeKind, sha: str, **kwargs: Any) -> Any:
+        return self._git_ops.ephemeral_worktree(kind, sha, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +556,65 @@ async def test_a_held_lane_falls_back_to_an_ephemeral_worktree(
     [event] = events.screens()
     assert event['lane'] == 'fallback'
     assert ScreenLane.MERGER.value in event['fallback_reason']
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('held_merger_lane')
+async def test_a_held_lane_reports_one_cold_fallback_per_screen(
+    repo: Path, history: History, git_ops: GitOps, tmp_path: Path,
+) -> None:
+    stores = bound_reporter(tmp_path / 'stores')
+    runner = ScriptedRunner()
+    screen, _ = _screen(
+        git_ops, run_ids=runner, lane_lock_wait_secs=0.0, cold_fallbacks=stores.reporter,
+    )
+
+    await _screen_item(screen, _config(repo), history.item, history.base)
+
+    assert runner.runs_at(history.base), 'the finding must force the base re-run'
+    [record] = stores.all_pending()
+    assert stores.pending(
+        ColdFallbackSite.MERGE_SCREEN_LANE, ShortfallReason.LANE_BUSY,
+    ) == [record]
+    assert history.item in record.detail
+    assert ScreenLane.MERGER.value in record.detail
+    assert record.dedupe_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_lane_git_cannot_prepare_reports_lane_prepare_failed(
+    repo: Path, history: History, git_ops: GitOps, tmp_path: Path,
+) -> None:
+    stores = bound_reporter(tmp_path / 'stores')
+    trees = _UnpreparableLane(git_ops, RuntimeError('git reset --hard failed in _screen-merger'))
+    runner = ScriptedRunner()
+    screen, events = _screen(trees, run_ids=runner, cold_fallbacks=stores.reporter)
+
+    await _screen_item(screen, _config(repo), history.item, history.base)
+
+    assert runner.calls, 'the screen must still run, in the cold fallback tree'
+    [event] = events.screens()
+    assert event['lane'] == 'fallback'
+    [record] = stores.all_pending()
+    assert stores.pending(
+        ColdFallbackSite.MERGE_SCREEN_LANE, ShortfallReason.LANE_PREPARE_FAILED,
+    ) == [record]
+    assert 'git reset --hard failed' in record.detail
+
+
+@pytest.mark.asyncio
+async def test_a_free_lane_reports_nothing(
+    repo: Path, history: History, git_ops: GitOps, tmp_path: Path,
+) -> None:
+    stores = bound_reporter(tmp_path / 'stores')
+    screen, events = _screen(git_ops, run_ids=ScriptedRunner(), cold_fallbacks=stores.reporter)
+
+    await _screen_item(screen, _config(repo), history.item, history.base)
+
+    [event] = events.screens()
+    assert event['lane'] == 'warm'
+    assert stores.all_pending() == []
+    assert stores.events() == []
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,18 @@
+{
+  "task_id": "11488",
+  "reason": "reporting at the cold-fallback arms (Leo ruling 2026-11-23): GitOps.ephemeral_worktree's new guard refusing warm_seed for a kind with no cold-fallback site (+2) and the pool-in-use decision that separates a deliberate cold build from a reported one (+1); net-additive, not a failed refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1571,
+      "current": 1574
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5618,
+      "current": 5621
+    }
+  ]
+}

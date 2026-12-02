@@ -24,12 +24,20 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 
+from orchestrator.cold_fallback import (
+    ColdFallbackReporter,
+    ColdFallbackSite,
+    ShortfallReason,
+    WarmShortfall,
+    reporter_or_log_only,
+)
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import (
     SCREEN_LANE_LOCK_WAIT_SECS,
     EphemeralWorktreeError,
     GitOps,
     ScreenLane,
+    ScreenLaneUnavailable,
     WorktreeKind,
 )
 from orchestrator.merge_lane.outcome_facts import MergeBlockCategory
@@ -271,6 +279,17 @@ class _LaneChoice:
         self.fallback_reason = reason
 
 
+_LANE_SHORTFALL_REASONS: Mapping[type[RuntimeError], ShortfallReason] = {
+    ScreenLaneUnavailable: ShortfallReason.LANE_BUSY,
+}
+
+
+def _lane_shortfall(exc: RuntimeError) -> WarmShortfall:
+    """Why the screen lane was not obtained: busy (its flock held), or a git failure preparing it."""
+    reason = _LANE_SHORTFALL_REASONS.get(type(exc), ShortfallReason.LANE_PREPARE_FAILED)
+    return WarmShortfall(reason, str(exc))
+
+
 class MergeScreen:
     """The production :class:`ScreenPort`.
 
@@ -279,7 +298,9 @@ class MergeScreen:
     ``merge_screen_unavailable`` alarm, and whether the switched-off screen
     has already closed that alarm. The event sink and the alarm queue are
     optional, and a fault in either is logged and swallowed: reporting never
-    costs an item its decision.
+    costs an item its decision. A screen that falls back from its warm lane is
+    reported once, through ``cold_fallbacks`` (``cold_fallback.py``); its base
+    re-run reuses that fallback.
     """
 
     def __init__(
@@ -290,8 +311,10 @@ class MergeScreen:
         *,
         run_ids: NodeIdRunner = run_node_id_results,
         lane_lock_wait_secs: float = SCREEN_LANE_LOCK_WAIT_SECS,
+        cold_fallbacks: ColdFallbackReporter | None = None,
     ) -> None:
         self._git_ops = git_ops
+        self._cold_fallbacks = reporter_or_log_only(cold_fallbacks, project_root=git_ops.project_root)
         self._event_store = event_store
         self._escalation_queue = escalation_queue
         self._run_ids = run_ids
@@ -368,6 +391,10 @@ class MergeScreen:
                 ))
             except RuntimeError as exc:
                 lane.fall_back(str(exc))
+                self._cold_fallbacks.report(
+                    ColdFallbackSite.MERGE_SCREEN_LANE, _lane_shortfall(exc),
+                    commit=sha, wanted_lane=ScreenLane.MERGER.value,
+                )
         return await stack.enter_async_context(
             self._git_ops.ephemeral_worktree(WorktreeKind.MERGE_SCREEN, sha),
         )

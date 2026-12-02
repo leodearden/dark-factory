@@ -2865,6 +2865,39 @@ git:
   `reify-warm-lane-gc.service` at dark-factory's sweep (PRD leaf η) also needs
   `REIFY_WARM_LANE_GC_SEED_SCRIPT` in the unit's environment.
 
+## 5c. Cold-build fallbacks
+
+A verify that wanted a warm lane and did not get one still builds cold, and
+it also escalates (Leo's ruling, 2026-11-23, task 11488). Which cold builds
+count as fallbacks, and which are deliberate, is stated once, in
+`orchestrator/src/orchestrator/cold_fallback.py`'s module docstring.
+
+- **The escalation.** One L1 `cold_build_fallback` per (project, site,
+  reason), under the sentinel `__cold_build_fallback__<site>__<reason>`.
+  Later occurrences raise its `dedupe_count` and add occurrence lines. A
+  `task_verify_lane` occurrence names the remote verify host. The L1
+  watcher investigates it; the procedure is
+  `skills/_shared/cold-build-fallback-investigation.md`. A healthy run never
+  closes it, and a closed one re-files at the next occurrence.
+- **The count.** Every occurrence is one `cold_build_fallback` event in the
+  project's `data/orchestrator/runs.db`. Per site and reason per day:
+
+```bash
+sqlite3 -readonly <project_root>/data/orchestrator/runs.db "
+  SELECT date(timestamp) AS day,
+         json_extract(data, '$.site') AS site,
+         json_extract(data, '$.reason') AS reason,
+         count(*) AS fallbacks
+  FROM events
+  WHERE event_type = 'cold_build_fallback'
+  GROUP BY day, site, reason
+  ORDER BY day DESC, fallbacks DESC;"
+```
+
+  The goal is zero rows. A row naming `spec_lane`/`pool_exhausted` on most
+  days means the spec pool is too small or leaking; the event's
+  `pool_census` field says which.
+
 ---
 
 ## 6. Config reload vs restart

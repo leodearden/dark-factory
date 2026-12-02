@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _cold_fallback_fixtures import ReportedStores, bound_reporter
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import wait_responsive
@@ -41,9 +42,9 @@ from _verify_artifact_fixtures import (
 )
 from _verify_cache_fixtures import TEST_CODE
 from _verify_cache_units import record_entry, unit_key
-from escalation.queue import EscalationQueue
 
 from orchestrator import task_verify_dispatch
+from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
 from orchestrator.config import (
     GitConfig,
     MergeScreenConfig,
@@ -62,7 +63,7 @@ from orchestrator.task_verify_dispatch import (
     TaskVerifyPolicy,
     eligible,
 )
-from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm, degraded_lane_sentinel
+from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
 from orchestrator.task_verify_spec import (
     TaskVerifySpec,
     apply_task_verify_spec,
@@ -1850,23 +1851,21 @@ class TestLaneFactsOnTheRecord:
         _recorded_at(sidecar)
 
 
-def _bound_lane_alarm(tmp_path: Path) -> tuple[DegradedLaneAlarm, EscalationQueue]:
-    queue = EscalationQueue(tmp_path / 'esc')
-    alarm = DegradedLaneAlarm()
-    alarm.bind_queue(queue)
-    return alarm, queue
+def _bound_lane_alarm(tmp_path: Path) -> tuple[DegradedLaneAlarm, ReportedStores]:
+    stores = bound_reporter(tmp_path / 'cold-fallbacks')
+    return DegradedLaneAlarm(stores.reporter), stores
 
 
-def _pending_lane_alarms(queue: EscalationQueue) -> list[Any]:
-    return queue.get_by_task(degraded_lane_sentinel('laptop'), status='pending')
+def _pending_lane_alarms(stores: ReportedStores) -> list[Any]:
+    return stores.pending(ColdFallbackSite.TASK_VERIFY_LANE, ShortfallReason.NO_FREE_LANE)
 
 
 @pytest.mark.asyncio
 class TestDegradedLaneAlarmFromTheDispatcher:
-    async def test_two_degraded_remote_verdicts_file_one_l1_and_a_kept_one_clears_it(
+    async def test_the_first_degraded_remote_verdict_files_one_l1_and_the_next_appends(
         self, tmp_path: Path,
     ) -> None:
-        alarm, queue = _bound_lane_alarm(tmp_path)
+        alarm, stores = _bound_lane_alarm(tmp_path)
         degraded = _with_lane(_result(True), note='no_free_lane')
         h = _harness(
             tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(degraded)),
@@ -1874,21 +1873,38 @@ class TestDegradedLaneAlarmFromTheDispatcher:
         )
 
         first = await h.call(attempt_id=1)
-        second = await h.call(attempt_id=2)
 
-        assert (first.passed, second.passed) == (True, True)
+        assert first.passed is True
         assert h.local.calls == []
         assert h.hooks.unavailable == []
         assert 'laptop' not in h.quarantine
-        [record] = _pending_lane_alarms(queue)
-        assert (record.level, record.category) == (1, 'infra_issue')
+        [record] = _pending_lane_alarms(stores)
+        assert record.level == 1
+        assert 'laptop' in record.detail
+        assert h.tip in record.detail
+
+        await h.call(attempt_id=2)
+
+        [appended] = _pending_lane_alarms(stores)
+        assert (appended.id, appended.dedupe_count) == (record.id, 1)
+
+    async def test_a_kept_verdict_files_nothing_and_resolves_nothing(self, tmp_path: Path) -> None:
+        alarm, stores = _bound_lane_alarm(tmp_path)
+        degraded = _with_lane(_result(True), note='no_free_lane')
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(degraded)),
+            lane_alarm=alarm,
+        )
+        await h.call(attempt_id=1)
+        [record] = _pending_lane_alarms(stores)
 
         h.transport.verify = _answers(
             _with_lane(_result(True), lane='_task-verify-0', kept=True),
         )
-        await h.call(attempt_id=3)
+        await h.call(attempt_id=2)
 
-        assert _pending_lane_alarms(queue) == []
+        assert stores.all_pending() == [record]
+        assert len(stores.events()) == 1
 
     @pytest.mark.parametrize(('knobs', 'remote'), [
         pytest.param({'cross_check_every_n': 1}, _result(True), id='cross_check'),
@@ -1897,10 +1913,10 @@ class TestDegradedLaneAlarmFromTheDispatcher:
             id='red_confirm',
         ),
     ])
-    async def test_a_remote_verdict_rerun_locally_is_still_observed(
+    async def test_a_remote_verdict_rerun_locally_still_files(
         self, tmp_path: Path, knobs: dict[str, Any], remote: VerifyResult,
     ) -> None:
-        alarm, queue = _bound_lane_alarm(tmp_path)
+        alarm, stores = _bound_lane_alarm(tmp_path)
         degraded = _with_lane(remote, note='no_free_lane')
         h = _harness(
             tmp_path, dataclasses.replace(_ORCH_ONLY, **knobs),
@@ -1908,33 +1924,27 @@ class TestDegradedLaneAlarmFromTheDispatcher:
         )
 
         await h.call(attempt_id=1)
-        await h.call(attempt_id=2)
 
-        assert h.only_sidecar(attempt_id=2)['runner'] == 'local'
-        [record] = _pending_lane_alarms(queue)
+        assert h.only_sidecar(attempt_id=1)['runner'] == 'local'
+        [record] = _pending_lane_alarms(stores)
         assert record.level == 1
 
-    async def test_an_unavailable_remote_leg_neither_counts_nor_clears(
-        self, tmp_path: Path,
-    ) -> None:
-        alarm, queue = _bound_lane_alarm(tmp_path)
-        degraded = _answers(_with_lane(_result(True), note='no_free_lane'))
-        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=degraded), lane_alarm=alarm)
+    async def test_an_unavailable_remote_leg_reports_nothing(self, tmp_path: Path) -> None:
+        alarm, stores = _bound_lane_alarm(tmp_path)
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_exits(255)), lane_alarm=alarm)
 
         await h.call(attempt_id=1)
-        assert _pending_lane_alarms(queue) == []
 
-        h.transport.verify = _exits(255)
-        await h.call(attempt_id=2)
-        assert h.only_sidecar(attempt_id=2)['reason'] == 'runner_unavailable'
-        assert _pending_lane_alarms(queue) == []
+        assert h.only_sidecar(attempt_id=1)['reason'] == 'runner_unavailable'
+        assert stores.all_pending() == []
+        assert stores.events() == []
         h.quarantine.discard('laptop')
 
-        h.transport.verify = degraded
-        await h.call(attempt_id=3)
+        h.transport.verify = _answers(_with_lane(_result(True), note='no_free_lane'))
+        await h.call(attempt_id=2)
 
-        assert h.only_sidecar(attempt_id=3)['reason'] == 'remote'
-        [record] = _pending_lane_alarms(queue)
+        assert h.only_sidecar(attempt_id=2)['reason'] == 'remote'
+        [record] = _pending_lane_alarms(stores)
         assert record.level == 1
 
 
