@@ -16,23 +16,35 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from _curator_helpers import prepared, zot_agent_result
+from _curator_helpers import agent_result, prepared, zot_agent_result
 from _pack_sweep_fixtures import (
+    FIVE_PACK_DECLINE,
+    LOCK_DEPTH,
     ObservePool,
     StoreDouble,
     SweepWorld,
     build_curator,
     judge_whole_pack,
+    prompt_members,
+    seed_five_member_pack,
     seed_observe_pool,
     sweep_world,
+    whole_pack_answer,
 )
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.followup_items import FollowupItem, merge_items, task_items
+from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.curation_deferral import DeferReason
 from fused_memory.middleware.curator_types import RewrittenTask
-from fused_memory.middleware.followup_packing import PackExclusion, member_text_fp
+from fused_memory.middleware.followup_packing import (
+    PackExclusion,
+    PackMember,
+    member_text_fp,
+    pack_key,
+    pack_lock_keys,
+)
 from fused_memory.middleware.pack_ledger import (
     LedgeredProposal,
     PackMemberImage,
@@ -83,8 +95,58 @@ def _failing_on_call(call: int, failure: BaseException | AgentResult) -> Callabl
     return answer
 
 
+def _answering(verdict_for: Callable[[list[int]], dict[str, Any]]) -> Callable[..., AgentResult]:
+    """An ``invoke`` answer giving each pack the verdict *verdict_for* states for its members."""
+    def answer(**kwargs: Any) -> AgentResult:
+        return agent_result(verdict_for(prompt_members(kwargs['prompt'])))
+
+    return answer
+
+
+def _group(member_ids: Sequence[int]) -> dict[str, Any]:
+    return {
+        'member_ids': list(member_ids),
+        'title': f'Group of {list(member_ids)}',
+        'description': f'One task for {list(member_ids)}',
+        'details': f'Do {list(member_ids)} together',
+        'justification': 'one concern',
+    }
+
+
+def _keyed(image: PackMemberImage) -> PackMember:
+    """*image*'s task as ``pack_key`` reads a member: its id and text; every other field inert."""
+    return PackMember(
+        task_id=image.task_id, title='', kind='followup', parent=None, lock_keys=(), item_count=1,
+        item_keys=(), band=None, pending_since=None, text_fp=image.text_fp,
+        status=TaskStatus.PENDING, dependencies=frozenset(), held=True, is_holder=False,
+        has_live_dependents=False, claimed=False, has_branch=False, has_plan=False,
+        dedupe_skipped=False, rider_of=None, rider_declines=0, rider_last_decline_reason=None,
+    )
+
+
+def _survivor_first(survivor: int, members: Sequence[int]) -> list[int]:
+    return [survivor, *sorted(task_id for task_id in members if task_id != survivor)]
+
+
+def _member_ids(row: LedgeredProposal) -> tuple[int, ...]:
+    return tuple(image.task_id for image in row.proposal.members)
+
+
 async def _pending_since(world: SweepWorld, task_id: int) -> datetime:
     return datetime.fromisoformat((await world.row(task_id))['metadata']['pending_since'])
+
+
+async def _oldest(world: SweepWorld, members: Sequence[int]) -> int:
+    ages = {task_id: await _pending_since(world, task_id) for task_id in members}
+    return min(members, key=lambda task_id: (ages[task_id], task_id))
+
+
+async def _union_keys(world: SweepWorld, members: Sequence[int]) -> tuple[str, ...]:
+    keys: set[str] = set()
+    for task_id in members:
+        files = (await world.row(task_id))['metadata']['files']
+        keys.update(pack_lock_keys(files, lock_depth=LOCK_DEPTH))
+    return tuple(sorted(keys))
 
 
 async def _items(world: SweepWorld, task_id: int) -> tuple[FollowupItem, ...]:
@@ -130,8 +192,7 @@ class TestObserveTick:
         assert all(row.state is ProposalState.PROPOSED for row in rows.values())
         assert all(row.proposal.mode_at_proposal == 'observe' for row in rows.values())
         for members, row in rows.items():
-            ages = {task_id: await _pending_since(world, task_id) for task_id in members}
-            assert row.proposal.survivor_id == min(members, key=lambda task_id: (ages[task_id], task_id))
+            assert row.proposal.survivor_id == await _oldest(world, members)
 
     @pytest.mark.asyncio
     async def test_a_proposal_carries_the_rewrite_items_and_images_of_its_members(
@@ -429,3 +490,100 @@ class TestSkips:
         [swept] = world.ledger.runs(world.project_id)
         assert _tally(swept).judged == 3
         assert world.invoke.await_count == 3
+
+
+@pytest_asyncio.fixture
+async def five(world: SweepWorld) -> tuple[int, int, int, int, int]:
+    return await seed_five_member_pack(world)
+
+
+class TestVerdictRecording:
+    @pytest.mark.asyncio
+    async def test_a_split_records_its_parent_and_one_proposed_row_per_group(
+        self, world: SweepWorld, five: tuple[int, int, int, int, int],
+    ) -> None:
+        a, b, c, d, e = five
+        world.invoke.side_effect = _answering(lambda _members: {
+            'verdict': 'split', 'groups': [_group((a, b)), _group((c, d))], 'justification': 'two',
+        })
+        sweep = world.build_sweep()
+
+        await sweep.tick()
+
+        parent, *groups = world.ledger.proposals(world.project_id)
+        assert _member_ids(parent) == five
+        assert (parent.state, parent.proposal.rewrite, parent.proposal.items) == (
+            ProposalState.SPLIT, None, (),
+        )
+        assert [_member_ids(row) for row in groups] == [(a, b), (c, d)]
+        assert all(row.split_from == parent.proposal_id for row in groups)
+        assert all(row.state is ProposalState.PROPOSED for row in groups)
+        for row in groups:
+            members = _member_ids(row)
+            survivor = await _oldest(world, members)
+            images = tuple([await _image(world, task_id) for task_id in members])
+            assert row.proposal.survivor_id == survivor
+            assert row.proposal.members == images
+            assert row.proposal.union_keys == await _union_keys(world, members)
+            assert row.proposal.items == merge_items(
+                *[await _items(world, task_id) for task_id in _survivor_first(survivor, members)],
+            )
+            assert row.proposal.pack_key == pack_key([_keyed(image) for image in images])
+        calls = world.invoke.await_count
+
+        await sweep.tick()
+
+        assert world.invoke.await_count == calls
+        assert len(world.ledger.proposals(world.project_id)) == 3
+
+    @pytest.mark.asyncio
+    async def test_a_group_naming_a_non_member_is_recorded_as_a_degraded_reject(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        stray = {'verdict': 'pack', 'groups': [_group((pool.pack_a[0], 9999))], 'justification': 'x'}
+        world.invoke.side_effect = _answering(
+            lambda members: stray if tuple(members) == pool.pack_a else whole_pack_answer(members),
+        )
+        sweep = world.build_sweep()
+
+        await sweep.tick()
+
+        rejected = _by_members(world.ledger.proposals(world.project_id))[pool.pack_a]
+        assert (rejected.state, rejected.proposal.verdict, rejected.proposal.degraded) == (
+            ProposalState.REJECTED, 'reject', 'unknown-member',
+        )
+        assert json.loads(rejected.proposal.raw_output) == stray
+        calls = world.invoke.await_count
+
+        await sweep.tick()
+
+        assert world.invoke.await_count == calls
+
+    @pytest.mark.asyncio
+    async def test_a_plain_reject_records_a_rejected_row_without_a_rewrite(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        world.invoke.side_effect = _answering(
+            lambda members: {'verdict': 'reject', 'groups': [], 'justification': 'unrelated'}
+            if tuple(members) == pool.pack_b else whole_pack_answer(members),
+        )
+
+        await world.build_sweep().tick()
+
+        rows = world.ledger.proposals(world.project_id)
+        rejected = _by_members(rows)[pool.pack_b]
+        assert (rejected.state, rejected.proposal.rewrite, rejected.proposal.degraded) == (
+            ProposalState.REJECTED, None, None,
+        )
+        assert all(row.split_from is None for row in rows)
+        [run] = world.ledger.runs(world.project_id)
+        assert (_tally(run).judged, _tally(run).proposed, _tally(run).rejected) == (3, 2, 1)
+
+    @pytest.mark.asyncio
+    async def test_a_members_last_rider_decline_reason_is_a_hint_on_its_proposal(
+        self, world: SweepWorld, five: tuple[int, int, int, int, int],
+    ) -> None:
+        await world.build_sweep().tick()
+
+        [row] = world.ledger.proposals(world.project_id)
+        assert row.proposal.rider_decline_hints == ((five[0], FIVE_PACK_DECLINE),)

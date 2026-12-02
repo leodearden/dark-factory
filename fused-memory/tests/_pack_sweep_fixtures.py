@@ -315,3 +315,29 @@ async def seed_observe_pool(world: SweepWorld) -> ObservePool:
     )
     held = len(pack_a) + len(pack_b) + len(recipe) + len(excluded) + len(padding)
     return ObservePool(pack_a=pack_a, pack_b=pack_b, recipe=recipe, excluded=excluded, held=held)
+
+
+FIVE_PACK_DECLINE: Final = 'the host was too broad'
+
+
+async def seed_five_member_pack(world: SweepWorld) -> tuple[int, int, int, int, int]:
+    """One a2 pack of five members, each sharing one file with the next; the first was declined.
+
+    Each shared file is declared by two members only, so none is a hub of the padded pool.
+    """
+    chain = ('pe/ab.py', 'pe/bc.py', 'pe/cd.py', 'pe/de.py')
+    seeded = [
+        await world.seed(
+            f'Harden the export step {letter}', parent=701, files=chain[max(0, i - 1):i + 1],
+            metadata={
+                'suggestion_hash': f'export-{letter}',
+                **({'rider_ledger': {'declines': 1, 'last_decline_reason': FIVE_PACK_DECLINE}}
+                   if i == 0 else {}),
+            },
+        )
+        for i, letter in enumerate('abcde')
+    ]
+    await world.seed_padding()
+    await world.hold_all()
+    a, b, c, d, e = seeded
+    return a, b, c, d, e
