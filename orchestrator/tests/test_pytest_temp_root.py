@@ -8,6 +8,7 @@ import itertools
 import logging
 import os
 import secrets
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -527,12 +528,17 @@ async def test_a_host_without_a_legacy_roots_dir_reaps_without_a_warning(
     assert not os.path.lexists(_legacy_roots_dir(temp_dir))
 
 
+@pytest.mark.parametrize(
+    ('arrange', 'is_still_the_same_kind'),
+    [(_symlinked_to_a_dir_elsewhere, stat.S_ISLNK), (_open_to_other_users, stat.S_ISDIR)],
+)
 async def test_a_legacy_roots_dir_another_user_could_control_is_neither_reaped_nor_removed(
     tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+    arrange: Any, is_still_the_same_kind: Any,
 ) -> None:
     legacy = _legacy_roots_dir(temp_dir)
-    elsewhere = _symlinked_to_a_dir_elsewhere(legacy, tmp_path, monkeypatch)
-    aged = elsewhere / 'aged'
+    where_its_roots_are = arrange(legacy, tmp_path, monkeypatch)
+    aged = where_its_roots_are / 'aged'
     aged.mkdir()
     _age(aged, 2 * STALE_ROOT_AGE_SECS)
 
@@ -540,4 +546,4 @@ async def test_a_legacy_roots_dir_another_user_could_control_is_neither_reaped_n
         assert root.path is not None
 
     assert aged.is_dir()
-    assert legacy.is_symlink()
+    assert is_still_the_same_kind(legacy.lstat().st_mode)
