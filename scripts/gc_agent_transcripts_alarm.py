@@ -2,11 +2,12 @@
 """File one escalate_info per alarm reason in the transcript-retention sweep's JSON report, read on stdin.
 
 scripts/gc_agent_transcripts.py always exits 0, so its one-line report is the
-only signal; scripts/transcript-retention-sweep.sh pipes it here. The report is
-this module's whole interface: it never consults an exit status and never
-imports the sweep. Operator view: OPERATIONS.md §"Transcript retention sweep
-(01:15)". Exit 0 when every due escalation landed (or none was due, or the
-report was a --check dry run), 2 when any was not posted.
+only signal; scripts/transcript-retention-sweep.sh feeds it here on stdin. The
+report is this module's whole interface: it never consults an exit status and
+never imports the sweep. Operator view: OPERATIONS.md §"Transcript retention
+sweep (01:15)". A dry run (--check, or a report the sweep printed under
+--check) prints what it would file and posts nothing. Exit 0 when every due
+escalation landed, none was due, or it was a dry run; 2 when any was not posted.
 """
 from __future__ import annotations
 
@@ -378,7 +379,7 @@ def _deliver(target: str, arguments: EscalationArguments, poster: Poster) -> int
 
 
 def _due(text: str) -> tuple[tuple[Alarm, ...], bool]:
-    """The alarms *text* raises, and whether it was a --check dry-run report (which files nothing)."""
+    """The alarms *text* raises, and whether its report says the sweep ran under --check."""
     try:
         report = parse_report(text)
     except ReportUnreadable as exc:
@@ -392,9 +393,20 @@ def _parser() -> argparse.ArgumentParser:
         epilog='Exit codes: 0 every due escalation landed, or none was due; 2 one was not posted.',
     )
     parser.add_argument(
+        '--check',
+        action='store_true',
+        help='A dry run: print what would be filed and post nothing, whatever the report says.',
+    )
+    parser.add_argument(
         '--escalation-url',
         default=None,
-        help="The escalation server's MCP URL (default: the factory checkout's configured server).",
+        help="The escalation server's MCP URL (default: the one --factory-root's orchestrator config names).",
+    )
+    parser.add_argument(
+        '--factory-root',
+        type=Path,
+        default=None,
+        help='The factory checkout whose orchestrator config names the escalation server (default: the main checkout).',
     )
     return parser
 
@@ -407,8 +419,8 @@ def main(
 ) -> int:
     """CLI entry point: journal every alarm's summary first, so it stands even when its post fails, then post each."""
     args = _parser().parse_args(argv)
-    due, dry_run = _due(stdin.read())
-    if dry_run:
+    due, report_is_dry_run = _due(stdin.read())
+    if args.check or report_is_dry_run:
         for alarm in due:
             print(f'{_LOG_PREFIX} would file: {alarm.summary}', file=sys.stderr)
         return EXIT_POSTED
@@ -417,7 +429,7 @@ def main(
     for alarm in due:
         print(f'{_LOG_PREFIX} {alarm.summary}', file=sys.stderr, flush=True)
     try:
-        target = args.escalation_url or default_escalation_url(default_project_root())
+        target = args.escalation_url or default_escalation_url(args.factory_root or default_project_root())
     except Exception as exc:
         return _not_posted('the factory escalation server could not be found', exc)
     now = datetime.datetime.now(datetime.UTC)

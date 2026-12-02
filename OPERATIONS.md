@@ -5477,8 +5477,10 @@ above; this section does not claim the timer is armed.
   re-derive the cap as the alarm's detail says: record the peak in
   `scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY`, and raise every
   site `git grep -n max_task_dirs` finds in one commit (D8).
-- **A dry run files nothing.** A `check: true` report makes the alarm print what
-  it would file, on stderr, and post nothing.
+- **A dry run files nothing.** The wrapper passes `--check` to the alarm as well
+  as to the sweep, so the alarm prints what it would file, on stderr, and posts
+  nothing, even when the sweep died before printing a report. A `check: true`
+  report is a dry run for the alarm too.
 
 To look now, deleting nothing and filing nothing:
 

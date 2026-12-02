@@ -228,12 +228,23 @@ def test_the_wrapper_runs_the_sweep_then_the_alarm_from_its_repo(tmp_path):
 
 
 def test_the_wrapper_forwards_its_arguments_to_the_sweep_only(tmp_path):
-    completed, invocations = _run_wrapper(tmp_path, '--check', '--max-task-dirs', '7')
+    completed, invocations = _run_wrapper(tmp_path, '--max-task-dirs', '7', '--max-age-days', '30')
 
     assert completed.returncode == 0, completed.stderr
     assert [call['argv'] for call in invocations] == [
-        [_sweep(tmp_path), '--check', '--max-task-dirs', '7'],
+        [_sweep(tmp_path), '--max-task-dirs', '7', '--max-age-days', '30'],
         [_alarm(tmp_path)],
+    ], completed.stderr
+
+
+def test_a_dry_run_is_a_dry_run_for_the_alarm_too(tmp_path):
+    """So a hand ``--check`` whose sweep died before printing a report still files nothing."""
+    completed, invocations = _run_wrapper(tmp_path, '--max-task-dirs', '7', '--check', FAKE_SWEEP_STDOUT='')
+
+    assert completed.returncode == 0, completed.stderr
+    assert [call['argv'] for call in invocations] == [
+        [_sweep(tmp_path), '--max-task-dirs', '7', '--check'],
+        [_alarm(tmp_path), '--check'],
     ], completed.stderr
 
 

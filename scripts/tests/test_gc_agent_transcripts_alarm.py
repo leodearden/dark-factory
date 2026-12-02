@@ -352,6 +352,30 @@ class TestMain:
         assert 'would file' in err
 
     @pytest.mark.parametrize(
+        ('text', 'would_file'),
+        [
+            pytest.param('', 'left no readable report', id='no-report'),
+            pytest.param(
+                json.dumps(_with_breach(_clean_report())),
+                'count cap is below its derived bound',
+                id='an-alarming-real-run-report',
+            ),
+        ],
+    )
+    def test_check_prints_what_it_would_file_and_posts_nothing_whatever_the_report_says(
+        self, text, would_file, capsys,
+    ):
+        poster = _Recorder()
+
+        code = alarm.main(['--check', '--escalation-url', ESCALATION_URL], stdin=io.StringIO(text), poster=poster)
+
+        assert code == 0
+        assert poster.calls == []
+        (line,) = capsys.readouterr().err.splitlines()
+        assert line.startswith('gc_agent_transcripts_alarm: would file: ')
+        assert would_file in line
+
+    @pytest.mark.parametrize(
         'poster',
         [
             pytest.param(_Recorder(raises=ConnectionError('refused')), id='raises'),
@@ -376,6 +400,30 @@ class TestMain:
         err = capsys.readouterr().err
         assert '127.0.0.1:1' in err, err
         assert 'Traceback' not in err
+
+    def test_it_posts_to_the_server_the_factory_roots_config_names(self, tmp_path):
+        (tmp_path / 'dark-factory-orchestrator.yaml').write_text('escalation:\n  port: 8102\n')
+        poster = _Recorder()
+
+        code = alarm.main(
+            ['--factory-root', str(tmp_path)], stdin=io.StringIO(json.dumps(_with_breach(_clean_report()))), poster=poster,
+        )
+
+        assert code == 0
+        assert [base for base, _ in poster.calls] == ['http://127.0.0.1:8102']
+
+    def test_a_factory_root_naming_no_escalation_server_exits_2_posting_nothing(self, tmp_path, capsys):
+        poster = _Recorder()
+
+        code = alarm.main(
+            ['--factory-root', str(tmp_path)], stdin=io.StringIO(json.dumps(_with_breach(_clean_report()))), poster=poster,
+        )
+
+        assert code == 2
+        assert poster.calls == []
+        err = capsys.readouterr().err
+        assert 'could not be found' in err
+        assert str(tmp_path) in err
 
 
 class TestDefaultEscalationUrl:

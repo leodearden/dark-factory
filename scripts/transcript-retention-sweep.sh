@@ -11,8 +11,9 @@
 # not any exit code, is the signal: the sweep always exits 0. The report line
 # is also printed here, so the journal holds the full record of every run.
 #
-# Arguments are forwarded to the sweep only: a hand dry run is
-# `transcript-retention-sweep.sh --check`, whose report files nothing.
+# Arguments are forwarded to the sweep, and `--check` among them to the alarm
+# too, so a hand dry run, `transcript-retention-sweep.sh --check`, files
+# nothing even when the sweep dies before printing its report.
 # Nothing here sources .env: neither script needs a secret.
 #
 # ALWAYS EXITS 0. A recurring oneshot that exits non-zero enters systemd
@@ -48,11 +49,18 @@ else
     exit 0
 fi
 
+alarm_args=()
+for arg in "$@"; do
+    if [ "$arg" = --check ]; then
+        alarm_args=(--check)
+    fi
+done
+
 report="$("${CMD[@]}" "$REPO/scripts/gc_agent_transcripts.py" "$@")"
 sweep_rc=$?
 printf '%s\n' "$report"
 
-"${CMD[@]}" "$REPO/scripts/gc_agent_transcripts_alarm.py" <<<"$report"
+"${CMD[@]}" "$REPO/scripts/gc_agent_transcripts_alarm.py" "${alarm_args[@]}" <<<"$report"
 alarm_rc=$?
 
 echo "transcript-retention-sweep: done (sweep=$sweep_rc alarm=$alarm_rc)"
