@@ -254,6 +254,7 @@ from orchestrator.merge_lane.types import (
     VerifyInFlightKind,
     fell_to_main,
     item_merge_wt,
+    landing_typecheck_coverage,
     lease_activity,
     own_verify_passed,
     tip_vouch_of,
@@ -14921,9 +14922,8 @@ class SpeculativeMergeWorker:
                 verified_commit=merge_commit,
                 own_verify_passed=own_verify_passed(vr, chain_adopted=entry.chain_adopted),
                 chain_vouch=tip_vouch_of(vr),
-                typecheck_coverage=(
-                    vr.typecheck_coverage if vr is not None and vr.typecheck_coverage is not None
-                    else entry.tip_typecheck_coverage
+                typecheck_coverage=landing_typecheck_coverage(
+                    vr, tip_coverage=entry.tip_typecheck_coverage,
                 ),
             ))
             return advanced

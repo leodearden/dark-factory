@@ -42,7 +42,12 @@ from enum import StrEnum
 
 
 class PostLandingTypecheck(StrEnum):
-    """What one landing did about the post-landing type-check."""
+    """What one landing did about the post-landing type-check.
+
+    ``ran`` means coverage did not skip the check, not that a type command
+    ran: a landing with no module carrying a ``type_check_command`` records
+    ``ran`` and runs nothing, so a count of real check runs leaves those out.
+    """
 
     ran = 'ran'
     skipped_tree_verified = 'skipped_tree_verified'

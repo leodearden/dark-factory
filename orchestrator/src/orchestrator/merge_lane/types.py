@@ -2704,6 +2704,14 @@ def tip_vouch_of(vr: InflightVerifyResult | None) -> VouchingVerdict | None:
     return vr.tip_vouch if vr is not None else None
 
 
+def landing_typecheck_coverage(
+    vr: InflightVerifyResult | None, *, tip_coverage: TypecheckCoverage | None,
+) -> TypecheckCoverage | None:
+    """The landing's type-gate coverage: its own verify's, else the adopting tip's (task 10998)."""
+    own = vr.typecheck_coverage if vr is not None else None
+    return own if own is not None else tip_coverage
+
+
 @dataclasses.dataclass(frozen=True)
 class DiskGuardOutcome:
     """What the pre-verify disk guard decided.
