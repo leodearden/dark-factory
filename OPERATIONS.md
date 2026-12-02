@@ -2803,7 +2803,9 @@ write it.
 - `review.*` checkpoint knobs
 - `unblock_auto.*`
 - `session_resume.*` (whole submodel, including the `restore_from_archive`
-  rehydration kill switch — see [§14](#14-transcript-preservation--the-archival-guard))
+  rehydration kill switch — see [§14](#14-transcript-preservation--the-archival-guard) —
+  and the `enabled` circuit-breaker that stops resuming entirely — see
+  [Turning session resume off](#turning-session-resume-off-the-session_resumeenabled-circuit-breaker))
 - `scoring.*` (whole submodel: the dispatch-score sub-budgets `cpm_budget`,
   `cpm_d_cap`, `age_budget`, `age_half_secs` and `continuity_credit`, plus
   the anchor-coverage arming threshold `new_scoring_min_anchor_coverage`, and
@@ -7708,8 +7710,9 @@ durable archive`, WARNING `has no transcript under … — dispatching FRESH`.
 **The knob.** `session_resume.restore_from_archive` (default `true`) is the
 reversible kill switch for the rehydration *specifically*. **Green tier** — the
 whole `session_resume` submodel hot-reloads via `reload_config` ([§6](#6-config-reload-vs-restart)).
-Distinct from `session_resume.enabled`, which kills the whole feature at the
-harness guard: turning restoration off alone keeps the veto, its WARNING and
+Distinct from `session_resume.enabled`
+([below](#turning-session-resume-off-the-session_resumeenabled-circuit-breaker)),
+which kills the whole feature at the harness guard: turning restoration off alone keeps the veto, its WARNING and
 the events below, so you do not go blind on the population while you have it
 disabled. Since task 3730 it also withholds the archive from the *eligibility*
 predicate ([below](#reachability-outranks-freshness-and-the-age-bound-that-outranks-reachability)),
@@ -7908,6 +7911,33 @@ it; a `session_resume` that does **not** rise means the archive-mediated path is
 not firing. Check `session_resume.restore_from_archive` first — with it off the
 path is *meant* not to fire — then the query above (with `archive_available`
 true beside a non-`aged_out` reason).
+
+### Turning session resume off: the `session_resume.enabled` circuit-breaker
+
+**The knob.** `session_resume.enabled` (default `true`) is the off switch for
+the whole feature. With `false`, the `_run_slot` guard
+(`orchestrator/src/orchestrator/harness.py::Harness._run_slot`) never injects `--resume`,
+so every recovered session dispatches FRESH. It emits no `session_resume*`
+event, feeds no fallback-storm streak and does no archive lookup. Its single
+definition is the field description in
+`orchestrator/src/orchestrator/config.py::SessionResumeConfig`. **Green tier**: it
+hot-reloads with the rest of the `session_resume` submodel via `reload_config`
+([§6](#6-config-reload-vs-restart)). Confirm with
+`orchestrator describe-config-key session_resume.enabled`.
+
+**When to pull it.** Pull it for a suspected regression in the resume path
+itself, such as resumed sessions misbehaving, or a resume-failure storm you need
+to stop while you investigate. When only rehydration is suspect, prefer the
+narrower `restore_from_archive` ([above](#resuming-from-the-archive-and-measuring-the-resumes-that-are-lost)):
+pulling `enabled` blinds you to the whole population.
+
+**What it is NOT for: a deploy that changes agent prompts.** A resumed session
+receives the CURRENT role prompt, because
+`shared/src/shared/cli_invoke.py::build_claude_argv` re-passes
+`--system-prompt-file` on every resume (task 3983). The old rationale, that a
+resumed session runs under the pre-restart prompt, was false. The fused-memory
+`reconciliation.resume_after_restart` knob this switch was modelled on no longer
+exists: task 5514 deleted it together with recon adopt-and-resume.
 
 ---
 

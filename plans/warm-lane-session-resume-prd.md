@@ -137,11 +137,26 @@ CANCELLED report + preserved sidecar), not a new outcome enum value.
 
 **What resume does NOT restore:** in-flight verify runs always re-run
 (stateless by design); uncommitted WIP handling is unchanged (owned by the
-reuse/reattach routes — `_reuse_warm_lane` commits it); a resumed session
-runs under the pre-restart system prompt by construction (`--resume` skips
-it) — a deploy that changes agent prompts/tooling can set
-`session_resume.enabled=false` for one cycle (the σ2717
-`resume_after_restart` precedent).
+reuse/reattach routes — `_reuse_warm_lane` commits it). The system prompt
+is not on that list because it is not stored with the session at all: it is
+a per-invocation CLI parameter, and
+`shared/src/shared/cli_invoke.py::build_claude_argv` re-passes
+`--system-prompt-file` on every resume, so a resumed session receives the
+CURRENT role prompt (task 3983). A deploy that changes agent prompts
+therefore needs no kill-switch cycle.
+
+> **CORRECTION 2026-12-01 (task 3991): the system-prompt clause was false.**
+> This paragraph originally ended "a resumed session runs under the
+> pre-restart system prompt by construction (`--resume` skips it) — a deploy
+> that changes agent prompts/tooling can set `session_resume.enabled=false`
+> for one cycle (the σ2717 `resume_after_restart` precedent)". (i) Until
+> task 3983 a resume ran with NO role prompt: `--system-prompt-file` was
+> omitted, so the agent ran under the stock Claude Code prompt, not the
+> pre-restart one. (ii) `session_resume.enabled` stays, as a plain
+> circuit-breaker that stops resuming entirely; see OPERATIONS.md §14,
+> [Turning session resume off](../OPERATIONS.md#turning-session-resume-off-the-session_resumeenabled-circuit-breaker).
+> (iii) The `resume_after_restart` precedent no longer exists: task 5514
+> deleted it together with recon adopt-and-resume.
 
 **Lane-collision fallback:** if a *different* task acquired the lane before
 re-dispatch (reseed destroyed the session state), the corroboration check
