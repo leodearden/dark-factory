@@ -33,7 +33,9 @@ from fused_memory.config.schema import (
     ConsolidationAutoConfig,
     EntityMintConfig,
     FusedMemoryConfig,
+    PackSweepConfig,
 )
+from fused_memory.middleware.followup_packing import PACK_MAX_ITEMS
 from fused_memory.server.entity_mint_authz import resolve_entity_mint_authorization
 from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorization
 from fused_memory.server.near_duplicate_guard import (
@@ -307,6 +309,46 @@ class TestApplyReload:
         assert report['error'].startswith('hybrid-invariant')
         # Flagship leaf restored — live untouched after rollback.
         assert live.reconciliation.stale_run_recovery_seconds == old_green
+
+
+class TestNestedAllowlistedSubmodel:
+    """The engine descends into a nested submodel only where the allowlist names a leaf under it."""
+
+    def test_only_the_allowlisted_nested_submodel_yields_per_leaf_paths(self):
+        leaves = {path for path, _ in _iter_leaves(FusedMemoryConfig())}
+
+        assert {path for path in leaves if path.count('.') >= 2} == {
+            f'curator.pack_sweep.{name}' for name in PackSweepConfig.model_fields
+        }
+        assert 'curator.pack_sweep' not in leaves
+        assert {'curator.janitor', 'embedder.providers'} <= leaves
+
+    def test_a_nested_leaf_is_applied_to_the_existing_submodel_in_place(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.curator.pack_sweep, 'max_judge_calls_per_run', 7)
+        held = live.curator.pack_sweep
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is True
+        assert report['applied'] == {
+            'curator.pack_sweep.max_judge_calls_per_run': {'old': 25, 'new': 7},
+        }
+        assert live.curator.pack_sweep is held
+        assert held.max_judge_calls_per_run == 7
+
+    def test_a_nested_leaf_breaking_its_bound_rolls_back(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.curator.pack_sweep, 'max_pack_items', PACK_MAX_ITEMS + 1)
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is False
+        assert report['applied'] == {}
+        assert report['error'].startswith('hybrid-invariant')
+        assert live.curator.pack_sweep.max_pack_items == PACK_MAX_ITEMS
 
 
 class TestBehaviorChangesWithoutRestart:

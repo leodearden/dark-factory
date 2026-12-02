@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from fused_memory.config.reload import RELOADABLE_FIELDS, apply_reload
 from fused_memory.config.schema import FusedMemoryConfig, PackSweepConfig
 from fused_memory.middleware.followup_packing import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
@@ -78,3 +79,24 @@ def test_the_shipped_config_runs_the_sweep_in_observe_at_the_generator_bounds(
 
     assert sweep.mode == 'observe'
     assert (sweep.max_pack_items, sweep.max_union_keys) == (PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS)
+
+
+def test_every_pack_sweep_leaf_is_hot_reloadable() -> None:
+    leaves = {f'curator.pack_sweep.{name}' for name in PackSweepConfig.model_fields}
+
+    assert leaves <= RELOADABLE_FIELDS
+
+
+def test_a_reload_applies_the_mode_and_the_interval_with_no_restart() -> None:
+    live = FusedMemoryConfig()
+    fresh = FusedMemoryConfig()
+    object.__setattr__(fresh.curator.pack_sweep, 'mode', 'observe')
+    object.__setattr__(fresh.curator.pack_sweep, 'interval_seconds', 3600.0)
+
+    report = apply_reload(live, fresh)
+
+    assert report['applied'] == {
+        'curator.pack_sweep.mode': {'old': 'off', 'new': 'observe'},
+        'curator.pack_sweep.interval_seconds': {'old': 86400.0, 'new': 3600.0},
+    }
+    assert report['restart_required'] == {}
