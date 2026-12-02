@@ -10,7 +10,7 @@ do not need to be re-keyed.
 Network errors are caught and surfaced as ``{'offline': True, 'error': ...}``;
 the caller turns that into a per-project skip plus a Tasks-tab banner.
 
-Note: the five failover loops below raise ``ValueError`` from within their
+Note: the six failover loops below raise ``ValueError`` from within their
 ``_call`` closures on a "soft failure" (malformed/errored MCP result), which
 ``mcp_fanout.first_success`` treats the same as a transport error — including
 invalidating that URL's cached session. Previously a soft failure here fell
@@ -19,9 +19,9 @@ through with a bare ``continue`` and no session teardown; see
 ``fetch_task_prose`` RETURNS one structured error instead of raising it: a
 missing task is a definitive answer, not a soft failure.
 
-Four of those five loops (``fetch_tasks``, ``fetch_statuses``,
-``fetch_task_prose``, ``fetch_metadata_projection``) are parameterized by
-``project_root``, so they compose
+Five of those six loops (``fetch_tasks``, ``fetch_statuses``,
+``fetch_status_counts``, ``fetch_task_prose``, ``fetch_metadata_projection``)
+are parameterized by ``project_root``, so they compose
 their ``log_label`` through ``mcp_fanout.fanout_label`` to keep each root's
 failure streak on its own throttle key — one fused-memory URL serves every
 root, so a fixed literal label would let a healthy root's success clear a
@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import functools
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -536,20 +536,85 @@ async def fetch_external_statuses(
     )
 
 
+async def fetch_status_counts(
+    client: httpx.AsyncClient,
+    config: DashboardConfig,
+    project_root: str | os.PathLike[str],
+    *,
+    timeout: float,
+) -> Mapping[str, int] | dict[str, Any]:
+    """Read *project_root*'s ``{status: task count}`` in ONE ``get_status_counts``.
+
+    The census's source: fused-memory answers it from one ``GROUP BY``, so its
+    cost does not grow with the population the way a status walk does. A
+    status nobody is in is absent from the answer.
+
+    The reply's SHAPE is checked here, at the boundary: ``counts`` must map
+    each status string to a non-negative int and ``total`` must equal their
+    sum. A reply that breaks either is a soft failure of that url, so the
+    fan-out tries the next one. Vocabulary is NOT checked here; that belongs
+    to ``census.py::census_from_counts``, which names an off-vocabulary
+    status (fused-memory's ``'unknown'`` for a NULL status included).
+
+    Returns a read-only mapping, so success can never be mistaken for the
+    ``{'offline': True, 'error': ...}`` dict every url failing returns.
+    *timeout* bounds the one HTTP request; the caller bounds the operation.
+    """
+    root = str(project_root)
+
+    async def _call(url: str) -> Mapping[str, int]:
+        result = await mcp_tool_call(
+            client, url, 'get_status_counts', {'project_root': root}, timeout=timeout,
+        )
+        if 'error' in result and 'counts' not in result:
+            raise ValueError(str(result.get('error')))
+        return MappingProxyType(_checked_counts(result))
+
+    return await first_success(
+        config.fused_memory_urls,
+        _call,
+        log_label=fanout_label('fetch_status_counts', root, config.project_labels),
+        offline_result=lambda errs: {'offline': True, 'error': '; '.join(errs)},
+    )
+
+
+def _checked_counts(result: Mapping[str, Any]) -> dict[str, int]:
+    """The ``counts`` of a ``get_status_counts`` reply, or ``ValueError`` naming its fault."""
+    counts = result.get('counts')
+    if not isinstance(counts, Mapping):
+        raise ValueError(f'get_status_counts answered without a counts mapping: {counts!r:.200}')
+    malformed = {
+        status: count for status, count in counts.items()
+        if not isinstance(status, str)
+        or isinstance(count, bool) or not isinstance(count, int) or count < 0
+    }
+    if malformed:
+        raise ValueError(f'get_status_counts answered malformed counts: {malformed!r:.200}')
+    total = result.get('total')
+    if total != sum(counts.values()):
+        raise ValueError(
+            f'get_status_counts total {total!r} disagrees with its counts, '
+            f'which sum to {sum(counts.values())}'
+        )
+    return dict(counts)
+
+
 async def fetch_statuses(
     client: httpx.AsyncClient,
     config: DashboardConfig,
     project_root: str | bytes | os.PathLike[str],
     *,
+    ids: Collection[int] | None = None,
     timeout: float = DEFAULT_PER_CALL_TIMEOUT,
 ) -> Mapping[Any, Any]:
     """Fetch a compact ``{int(id): status}`` map for *project_root* via MCP.
 
-    ~95% smaller than ``fetch_tasks``, so it is the right seam for a
-    status-only caller.  The sole consumer is
-    ``task_snapshot.acquire_snapshot``, which tallies the map into a
-    ``TaskCensus`` and hands ``active_tasks`` the raw map as ``_resolve_deps``'
-    bounded fallback for a dependency outside the fetched rows.
+    With *ids*, only those tasks' statuses are read, filtered server-side; an
+    id the store does not hold is absent from the answer, and an empty
+    collection answers ``{}`` without a call. The read is bounded by its
+    caller's id set: ``task_snapshot``'s referenced read and
+    ``prd_population``'s confirmation read. Without *ids* the whole
+    population is walked; that path goes once no caller uses it.
 
     Returns ``{'offline': True, 'error': str}`` if every server fails, or if
     any page of the walk does — a partial map is never served as a complete
@@ -558,9 +623,10 @@ async def fetch_statuses(
     **Paging.** The map is assembled by walking
     ``shared/src/shared/status_paging.py::STATUSES_SAFE_PAGE_SIZE``-sized
     pages, because an unpaginated read
-    of a large population is rejected wholesale by the MCP transport.  Each
-    page is one HTTP request; the WALK is one operation, and the caller bounds
-    it as one — see ``task_snapshot.PER_PROJECT_MCP_CALLS``.
+    of a large population is rejected wholesale by the MCP transport.  An id
+    set larger than one page is walked the same way, the ids repeated on every
+    page.  Each page is one HTTP request; the WALK is one operation, and the
+    caller bounds it as one — see ``task_snapshot.PER_PROJECT_MCP_CALLS``.
 
     **No cache.** Reads are live.  The consumer above owns a 15 s TTL over the
     whole snapshot unit, and a second TTL under it is the duplicated staleness
@@ -578,7 +644,10 @@ async def fetch_statuses(
     ``asyncio.wait_for`` (``task_snapshot``, design decision 2), and the two
     layers are complementary rather than redundant.
     """
+    if ids is not None and not ids:
+        return {}
     project_root_str = str(project_root)
+    filter_args = {} if ids is None else {'ids': [str(task_id) for task_id in sorted(ids)]}
 
     async def _page(url: str, offset: int) -> StatusPage[int]:
         """Read ONE page from *url*, shaped and with its envelope kept."""
@@ -586,6 +655,7 @@ async def fetch_statuses(
             client, url, 'get_statuses',
             {
                 'project_root': project_root_str,
+                **filter_args,
                 'page_size': STATUSES_SAFE_PAGE_SIZE,
                 'offset': offset,
             },
