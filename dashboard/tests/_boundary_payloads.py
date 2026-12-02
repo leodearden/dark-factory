@@ -257,9 +257,9 @@ def _substrate(counts: Mapping[TaskStatus, int], *, live_at: datetime | None = N
     return _stock(CannedMCP(status_page_size=2000), counts, live_at=live_at)
 
 
-def _fail_status_map(substrate: CannedMCP) -> None:
-    """Every later ``get_statuses`` on *substrate* raises ``httpx.ReadTimeout``."""
-    substrate.fail_when = lambda call: call['tool'] == 'get_statuses'
+def _fail_count_read(substrate: CannedMCP) -> None:
+    """Every later ``get_status_counts`` on *substrate* raises ``httpx.ReadTimeout``."""
+    substrate.fail_when = lambda call: call['tool'] == 'get_status_counts'
 
 
 def _heal(substrate: CannedMCP) -> None:
@@ -350,20 +350,20 @@ def _census_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         bodies['census_nine'] = render(T0)
 
     cold = {'dark-factory': _substrate(DARK_FACTORY_COUNTS), 'reify': _substrate(REIFY_COUNTS)}
-    _fail_status_map(cold['dark-factory'])
+    _fail_count_read(cold['dark-factory'])
     with _canned_roots(client, workdir / 'census_unknown', cold) as render:
         bodies['census_unknown'] = render(T0)
 
     aging = _substrate(DARK_FACTORY_COUNTS)
     with _canned_roots(client, workdir / 'census_stale_3h', {'dark-factory': aging}) as render:
         render(T0)
-        _fail_status_map(aging)
+        _fail_count_read(aging)
         bodies['census_stale_3h'] = render(T0 + timedelta(hours=3))
 
     transient = _substrate(DARK_FACTORY_COUNTS)
     with _canned_roots(client, workdir / 'census_transient', {'dark-factory': transient}) as render:
         bodies['census_transient_before'] = render(T0)
-        _fail_status_map(transient)
+        _fail_count_read(transient)
         bodies['census_transient_during'] = render(T0 + timedelta(seconds=20))
         _heal(transient)
         bodies['census_transient_after'] = render(T0 + timedelta(seconds=40))
@@ -427,7 +427,7 @@ def _burndown_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             at = ragged_day(index)
             _stock(a, ragged_a(index), live_at=at)
             if at == RAGGED_T2:
-                _fail_status_map(b)
+                _fail_count_read(b)
             else:
                 _stock(b, ragged_b(index), live_at=at)
             _sample(client, at)
@@ -733,7 +733,7 @@ def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
 
     ``prd_view_map_failed_tasks`` is the /tasks body served at the same
     instant as ``prd_view_map_failed``, so its census reason is the one the
-    failed map half carried. Every /prds render is settled
+    failed count read carried. Every /prds render is settled
     (:func:`render_prds_settled`): no body is shaped by a read that missed its
     request wait.
     """
@@ -760,7 +760,7 @@ def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         furnish=_quietly(['dark-factory']),
     ) as render_tasks:
         render_prds_settled(client, T0)
-        _fail_status_map(failing)
+        _fail_count_read(failing)
         failed_at = T0 + timedelta(seconds=20)
         bodies['prd_view_map_failed'] = render_prds_settled(client, failed_at)
         bodies['prd_view_map_failed_tasks'] = render_tasks(failed_at)

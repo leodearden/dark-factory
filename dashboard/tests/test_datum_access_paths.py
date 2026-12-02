@@ -2,7 +2,8 @@
 
 ``plans/dashboard-one-datum-one-path-prd.md`` decision 17(b) replaces token
 greps with one executed check: ``fetch_tasks``, ``fetch_task_page``,
-``fetch_statuses``, ``fetch_task`` and ``fetch_metadata_projection`` are used
+``fetch_statuses``, ``fetch_status_counts``, ``fetch_task`` and
+``fetch_metadata_projection`` are used
 only where an :class:`AccessGrant` below says so, and the one named exemption
 is ``app.py::_fanout_probe_completion``. The apparatus — a finder, fixture tests
 of its matcher, then acceptance tests over a scan set that fails loudly — is
@@ -38,8 +39,8 @@ from _jsx_source_helpers import ScriptTagCollector
 # ---------------------------------------------------------------------------
 
 GUARDED = frozenset({
-    'fetch_tasks', 'fetch_task_page', 'fetch_statuses', 'fetch_task',
-    'fetch_metadata_projection',
+    'fetch_tasks', 'fetch_task_page', 'fetch_statuses', 'fetch_status_counts',
+    'fetch_task', 'fetch_metadata_projection',
 })
 
 
@@ -287,7 +288,7 @@ _MIN_SCANNED_MODULES = 40
 _GRANTS: tuple[AccessGrant, ...] = (
     AccessGrant(
         'data/task_snapshot.py', None,
-        frozenset({'fetch_tasks', 'fetch_statuses', 'fetch_task_page'}),
+        frozenset({'fetch_tasks', 'fetch_status_counts', 'fetch_statuses', 'fetch_task_page'}),
         'the snapshot unit and its on-demand terminal window ARE the census '
         'and row access implementation',
     ),

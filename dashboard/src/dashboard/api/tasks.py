@@ -384,10 +384,12 @@ async def api_tasks(
     # made a healthy root read as a contract break: _validated swapped it for
     # an unknown unit and classify listed it in TASKS_OFFLINE_PROJECTS.
     #
-    # The fan-out spends TWO bounded operations per project: one `statuses`-
-    # narrowed active fetch and one compact get_statuses walk, concurrent and
-    # under one TTL. The third slot in task_snapshot.PER_PROJECT_MCP_CALLS is
-    # the terminal window, which only the `?terminal=` request spends.
+    # The fan-out spends the unit's two stages per project
+    # (task_snapshot.UNIT_MCP_STAGES): a `statuses`-narrowed active fetch beside
+    # one get_status_counts, then one ids-filtered get_statuses for the tasks
+    # those rows reference, all under one TTL. The last stage in
+    # task_snapshot.PER_PROJECT_MCP_STAGES is the terminal window, which only
+    # the `?terminal=` request spends.
     render_at = clock()
     snapshots = await _collect_snapshots(
         projection, http_client, config, now=render_at,

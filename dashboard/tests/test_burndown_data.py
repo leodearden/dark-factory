@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import sqlite3
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -67,10 +68,12 @@ class _CannedStore:
     project root so one instance serves a whole collector cycle and the REAL
     ``task_snapshot.acquire_snapshot`` runs above it:
 
-    * ``get_statuses`` answers the root's ``{id: status}`` map — the SAME rows
-      ``get_tasks`` serves, plus any *census_only* extras — with NO
-      ``pagination`` key, the substrate's spelling of COMPLETE.  Census and
-      rows therefore agree by construction unless a test says otherwise.
+    * The root's ``{id: status}`` population is the SAME rows ``get_tasks``
+      serves, plus any *census_only* extras. ``get_status_counts`` tallies it,
+      and ``get_statuses`` answers the ids it names (all of it without ids)
+      with NO ``pagination`` key, the substrate's spelling of COMPLETE.
+      Census and rows therefore agree by construction unless a test says
+      otherwise.
     * ``get_tasks`` applies ``args['statuses']`` as a server-side filter.
     * A root mapped to an exception INSTANCE raises it on every call, and
       every call ``fail_when(root, tool)`` accepts raises ``fail_with``.  Both
@@ -117,9 +120,14 @@ class _CannedStore:
             raise rows
         if self.fail_when(root, tool):
             raise self.fail_with
+        statuses = {str(row['id']): row['status'] for row in rows}
+        statuses.update(self.census_only.get(root, {}))
+        if tool == 'get_status_counts':
+            counts = Counter(statuses.values())
+            return {'counts': dict(counts), 'total': sum(counts.values())}
         if tool == 'get_statuses':
-            statuses = {str(row['id']): row['status'] for row in rows}
-            statuses.update(self.census_only.get(root, {}))
+            if 'ids' in args:
+                statuses = {k: v for k, v in statuses.items() if k in set(args['ids'])}
             return {'statuses': statuses}
         if tool == 'get_tasks':
             wanted = args.get('statuses')
@@ -1731,7 +1739,7 @@ class TestCollectSnapshotWritesTheCensus:
             assert row_reads == [sorted(ACTIVE)], (
                 f'{root}: exactly one status-narrowed row read, got {row_reads}'
             )
-            assert store.calls_to('get_statuses', root), f'{root}: the census was never read'
+            assert store.calls_to('get_status_counts', root), f'{root}: the census was never read'
         assert all('statuses' in call['args'] for call in store.calls_to('get_tasks')), (
             'a get_tasks call without a statuses filter reads the whole tree'
         )
@@ -1813,7 +1821,7 @@ class TestCollectSnapshotWritesGapRows:
         _, config, conn = burndown_env
         store = _CannedStore(
             {config.project_root: [_live_now(id=1)]},
-            fail_when=lambda root, tool: tool == 'get_statuses',
+            fail_when=lambda root, tool: tool == 'get_status_counts',
             fail_with=PermissionError('census denied'),
         )
 

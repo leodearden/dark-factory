@@ -420,7 +420,7 @@ _PRIORITY_CYCLE = ('low', 'low', 'medium', 'high')
 
 _ESCALATION_HOST = 'payload-fleet.invalid'
 _ESCALATION_BASE_PORT = 47000
-_TASK_TOOLS = frozenset({'get_tasks', 'get_statuses', 'get_task'})
+_TASK_TOOLS = frozenset({'get_tasks', 'get_status_counts', 'get_statuses', 'get_task'})
 
 _KNOWN_MCP_IMPORTERS = frozenset({
     'dashboard.data.memory',

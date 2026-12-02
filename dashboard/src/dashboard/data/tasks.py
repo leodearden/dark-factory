@@ -79,7 +79,7 @@ states that a cold session performs these three posts, which is why its
 *timeout* bounds each request and not the operation.
 
 A named tuple rather than a literal ``3``, for the same reason
-``task_snapshot.PER_PROJECT_MCP_CALLS`` is one: if the session handshake ever
+``task_snapshot.PER_PROJECT_MCP_STAGES`` is one: if the session handshake ever
 gains a fourth post, the structural invariant in
 ``tests/test_fetch_tasks_whole_operation_budget.py`` fails a test instead of
 silently overrunning in production.
@@ -539,7 +539,7 @@ async def fetch_external_statuses(
 async def fetch_status_counts(
     client: httpx.AsyncClient,
     config: DashboardConfig,
-    project_root: str | os.PathLike[str],
+    project_root: str | bytes | os.PathLike[str],
     *,
     timeout: float,
 ) -> Mapping[str, int] | dict[str, Any]:
@@ -626,7 +626,7 @@ async def fetch_statuses(
     of a large population is rejected wholesale by the MCP transport.  An id
     set larger than one page is walked the same way, the ids repeated on every
     page.  Each page is one HTTP request; the WALK is one operation, and the
-    caller bounds it as one — see ``task_snapshot.PER_PROJECT_MCP_CALLS``.
+    caller bounds it as one — see ``task_snapshot.UNIT_MCP_STAGES``.
 
     **No cache.** Reads are live.  The consumer above owns a 15 s TTL over the
     whole snapshot unit, and a second TTL under it is the duplicated staleness

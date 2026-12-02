@@ -101,7 +101,7 @@ from dashboard.data.task_snapshot import (
     TaskSnapshot,
     acquire_snapshot,
     clear_snapshot_cache,
-    measured_status_map,
+    measured_statuses,
     unmeasured_snapshot,
     withhold_rows,
 )
@@ -140,15 +140,16 @@ RuntimeStatus = Literal[
 # every time one of them moves.
 #
 # The per-unit half of that pair lives in ``task_snapshot`` now, with the
-# reads it bounds: ``PER_CALL_TIMEOUT`` and the ``PER_PROJECT_MCP_CALLS``
+# reads it bounds: ``PER_CALL_TIMEOUT`` and the ``PER_PROJECT_MCP_STAGES``
 # roster. A per-read budget left behind in a module that no longer issues the
 # read would be a second copy waiting to drift.
 
 # Whole-operation bound for ONE project root, enforced by ``asyncio.wait_for``
 # in ``collect_tasks_with_counts``.
 #
-# ``task_snapshot.PER_CALL_TIMEOUT`` (4.4) * 3 bounded operations = 13.2 <=
-# 14.0, leaving 0.8 s of slack so this deadline is a real backstop for non-MCP
+# ``task_snapshot.PER_CALL_TIMEOUT`` (4.4) * 3 sequential stages
+# (``task_snapshot.PER_PROJECT_MCP_STAGES``: rows with counts, the referenced
+# read, the terminal window) = 13.2 <= 14.0, leaving 0.8 s of slack so this deadline is a real backstop for non-MCP
 # overhead (JSON decode, row shaping, event-loop scheduling) rather than
 # coinciding exactly with the sum of its parts — the same reasoning as
 # healthz's ``_DB_PROBE_TIMEOUT * 3 = 2.7 <= _HEALTHZ_TOTAL_BUDGET = 3.0``.
@@ -582,7 +583,7 @@ def _resolve_deps(
     by_id: dict[int, dict],
     project: str,
     *,
-    status_map: Mapping[int, str] | None = None,
+    statuses: Mapping[int, str] | None = None,
 ) -> list[dict]:
     """Resolve *task*'s ``dependencies`` ids into ``{id, title, done}`` dicts.
 
@@ -594,7 +595,7 @@ def _resolve_deps(
     Resolution order, most to least informative:
 
     1. a full row in *by_id* — real title, real status;
-    2. otherwise, an id present in *status_map* — an honest PARTIAL entry:
+    2. otherwise, an id present in *statuses* — an honest PARTIAL entry:
        the ``done`` flag is authoritative, the title degrades to ``''``.
        BRANCH (2) IS THE COMMON CASE, not a rare fallback: it fires for EVERY
        terminal dependency, since none of them is in the narrowed rows, so
@@ -606,14 +607,18 @@ def _resolve_deps(
     3. otherwise dropped, unchanged.  The id exists nowhere the dashboard can
        see, and fabricating a chip for it would be worse than omitting it.
 
+    *statuses* is the unit's referenced read
+    (``task_snapshot.TaskSnapshot.referenced_statuses``): one ids-filtered
+    ``get_statuses`` naming exactly the dependencies outside the rows, so it
+    is bounded by what the rows reference rather than by the tree.
+
     Why the title degrades rather than being fetched: ``get_tasks`` exposes no
     ``ids`` filter, so resolving one missing title costs an entire extra tree
-    read — precisely the unbounded fetch this design removed.  The compact
-    status map is the only BOUNDED source available, and the ``done`` flag is
-    the load-bearing half of the chip (it drives the strike-through), so a
-    titleless-but-correct chip beats a missing one.  ``''`` is already what
-    this function emits for a row with no title, so no consumer needs a new
-    guard.
+    read — precisely the unbounded fetch this design removed. ``get_statuses``
+    does take ids, and the ``done`` flag is the load-bearing half of the chip
+    (it drives the strike-through), so a titleless-but-correct chip beats a
+    missing one.  ``''`` is already what this function emits for a row with
+    no title, so no consumer needs a new guard.
     """
     deps: list[dict] = []
     for dep_id in task.get('dependencies') or []:
@@ -625,7 +630,7 @@ def _resolve_deps(
                 'done': dep_task.get('status') == 'done',
             })
             continue
-        dep_status = (status_map or {}).get(dep_id)
+        dep_status = (statuses or {}).get(dep_id)
         if dep_status is None:
             continue
         deps.append({
@@ -660,7 +665,7 @@ def _unit_rows(
     # Lookup table for dep title/status resolution within the same project.
     by_id: dict[int, dict] = {t['id']: t for t in tasks if isinstance(t.get('id'), int)}
     hold_reads = HoldReads(
-        carrier_statuses=measured_status_map(snapshot),
+        carrier_statuses=measured_statuses(snapshot),
         holder_liveness=snapshot.holder_liveness,
     )
     unit_rows: list[UnitRow] = []
@@ -673,7 +678,9 @@ def _unit_rows(
             now=judged_at, hold_reads=hold_reads,
         )
         row['started'] = None
-        row['deps'] = _resolve_deps(task, by_id, project, status_map=snapshot.status_map)
+        row['deps'] = _resolve_deps(
+            task, by_id, project, statuses=snapshot.referenced_statuses,
+        )
         unit_rows.append(UnitRow(task_id, row))
     return tuple(unit_rows)
 
@@ -757,13 +764,14 @@ def _shape_one_project(
       that half was never measured. ``None`` yields an EMPTY list, never a
       fabricated row: the unit's own ``Datum`` is what tells the consumer
       whether an empty table means "no active work" or "we could not look".
-    * ``snapshot.status_map`` — the raw ``{id: status}`` map, which is
-      ``_resolve_deps``' only bounded fallback for a dependency outside the
-      fetched rows. The rows are narrowed to ``shared.task_statuses.ACTIVE``
-      server-side, so a DONE dependency is never among them and this fallback
-      is the common case rather than a rare one; skipping it would silently
-      drop dependency chips, the exact regression that fallback was added to
-      prevent.
+    * ``snapshot.referenced_statuses`` — the statuses of the tasks the rows
+      name but do not hold, which is ``_resolve_deps``' only bounded source
+      for a dependency outside the fetched rows and, with the rows' own
+      statuses, the carriers' statuses for deferral verdicts. The rows are
+      narrowed to ``shared.task_statuses.ACTIVE`` server-side, so a DONE
+      dependency is never among them and this source is the common case
+      rather than a rare one; skipping it would silently drop dependency
+      chips.
 
     A STALE rows half is shaped exactly like a fresh one. The rows really were
     measured — just earlier — and the ``Datum`` carrying them says when; the
@@ -1145,9 +1153,10 @@ async def collect_tasks_with_counts(
     ``config.escalation_urls`` — and each project's runtime snapshot is
     threaded into its share, mirroring the single-``now`` threading.
 
-    Per root the DEFAULT render spends two of the three bounded operations in
-    ``task_snapshot.PER_PROJECT_MCP_CALLS``; the third is reserved for the
-    ``?terminal=`` request, which is the only one that asks for terminal rows.
+    Per root the DEFAULT render spends the unit's two stages of
+    ``task_snapshot.PER_PROJECT_MCP_STAGES``; the last stage is reserved for
+    the ``?terminal=`` request, which is the only one that asks for terminal
+    rows.
 
     The count and the rows are two halves of ONE unit read under one TTL and
     stamped with one instant, so the skew between them is measured and

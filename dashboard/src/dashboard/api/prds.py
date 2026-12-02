@@ -91,12 +91,14 @@ T = TypeVar('T')
 PRDS_BUDGET = TasksBudget(per_project=18.0, total=20.0, root_concurrency=4)
 """The three bounds the /prds per-root fan-out runs under, read at each request.
 
-``per_project`` (18.0 s) holds a root's two sequential stages. The first is
-its snapshot unit's roster, ``task_snapshot.PER_CALL_TIMEOUT`` (4.4) x its
-three bounded operations = 13.2 s; the lineage index, scheduler state and
-activity run beside it and wait at most 5.0, 4.0 and 4.0 s. The second is its
-PRD documents, waiting at most ``prd_signal.PRD_DOCUMENTS_REQUEST_WAIT_SECONDS``
-(4.0): 13.2 + 4.0 = 17.2 s. ``total`` (20.0 s) is the request stage's
+``per_project`` (18.0 s) holds a root's three sequential stages. The first is
+its snapshot unit, ``task_snapshot.PER_CALL_TIMEOUT`` (4.4) x
+``len(task_snapshot.UNIT_MCP_STAGES)`` (2) = 8.8 s; the lineage index,
+scheduler state and activity run beside it and wait at most 5.0, 4.0 and
+4.0 s. The second is the population's confirmation read, at most
+``prd_population.CONFIRMATION_READ_TIMEOUT`` (4.4). The third is its PRD
+documents, waiting at most ``prd_signal.PRD_DOCUMENTS_REQUEST_WAIT_SECONDS``
+(4.0): 8.8 + 4.4 + 4.0 = 17.2 s. ``total`` (20.0 s) is the request stage's
 ``REQUEST_READS_WAIT_SECONDS`` (2.0) plus one root's share, and 10 s under
 ``data.js``'s 30 s fetch abort, so a degraded payload still renders.
 ``root_concurrency`` (4) keeps the walk parallel but bounded.

@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import time
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -198,7 +199,7 @@ def _register_runtime(monkeypatch, mapping: dict[str, list[TaskRuntimeEntry]]) -
 
 
 def _register_fetch_tasks(monkeypatch, fetch) -> None:
-    """Register a full-tree *fetch* as the snapshot unit's two reads.
+    """Register a full-tree *fetch* as the snapshot unit's three reads.
 
     ``active_tasks`` issues no read of its own since task 5587: it consumes a
     ``TaskSnapshot``, and the unit that acquires one is what reads.  So the
@@ -206,12 +207,14 @@ def _register_fetch_tasks(monkeypatch, fetch) -> None:
     patched ``active_tasks.fetch_tasks`` would be patching a name that is no
     longer there.
 
-    TWO fakes, because the unit reads through two functions with different
-    answers: ``fetch_tasks`` returns the COMPLETE set matching its ``statuses``
-    filter, ``fetch_statuses`` returns the compact ``{int id: status}`` map
-    over the WHOLE tree.  Each emulates its own substrate contract — the
-    ``statuses`` filter really is applied server-side — because a fake laxer
-    than the real signature is how a call-site regression passes its tests.
+    THREE fakes, because the unit reads through three functions with
+    different answers: ``fetch_tasks`` returns the COMPLETE set matching its
+    ``statuses`` filter, ``fetch_status_counts`` tallies the WHOLE tree by
+    status, and ``fetch_statuses`` answers ``{int id: status}`` for only the
+    ids it is asked about.  Each emulates its own substrate contract — the
+    ``statuses`` and ``ids`` filters really are applied server-side — because
+    a fake laxer than the real signature is how a call-site regression passes
+    its tests.
 
     Tests here are about SHAPING; the wire contract itself is asserted against
     a canned ``mcp_tool_call`` in ``TestShapeOneProjectNarrowing``.
@@ -221,7 +224,7 @@ def _register_fetch_tasks(monkeypatch, fetch) -> None:
     """
 
     # ``timeout`` is accepted-and-ignored: the unit threads
-    # task_snapshot.PER_CALL_TIMEOUT into both reads, so a stub missing the
+    # task_snapshot.PER_CALL_TIMEOUT into every read, so a stub missing the
     # keyword raises TypeError instead of shaping rows. ``fields`` is ignored
     # too: *fetch* answers rows that are already shaped.
     async def _narrowed(
@@ -235,15 +238,23 @@ def _register_fetch_tasks(monkeypatch, fetch) -> None:
             rows = [r for r in rows if r.get('status') in statuses]
         return sorted(rows, key=lambda r: r.get('id') or 0)  # ORDER BY id ASC
 
-    async def _statuses(client, config, project_root, *, timeout=None):
+    async def _counts(client, config, project_root, *, timeout):
+        rows = await fetch(client, config, project_root)
+        if not isinstance(rows, list):
+            return {'offline': True, 'error': 'task fetch offline'}
+        return dict(Counter(r.get('status') for r in rows if isinstance(r.get('id'), int)))
+
+    async def _statuses(client, config, project_root, *, ids, timeout=None):
         rows = await fetch(client, config, project_root)
         if not isinstance(rows, list):
             return {'offline': True, 'error': 'task fetch offline'}
         return {
-            r['id']: r.get('status') for r in rows if isinstance(r.get('id'), int)
+            r['id']: r.get('status') for r in rows
+            if isinstance(r.get('id'), int) and r['id'] in ids
         }
 
     monkeypatch.setattr('dashboard.data.task_snapshot.fetch_tasks', _narrowed)
+    monkeypatch.setattr('dashboard.data.task_snapshot.fetch_status_counts', _counts)
     monkeypatch.setattr('dashboard.data.task_snapshot.fetch_statuses', _statuses)
 
 
@@ -259,8 +270,6 @@ def _stub_snapshot(*, done: int = 0, unreachable: bool = False, rows=()):
     A reachable root's unit is ``_task_units.measured_unit``, whose census
     reports *done* done tasks.
     """
-    from types import MappingProxyType
-
     from dashboard.data.datum import Datum
     from dashboard.data.task_snapshot import (
         FRESHNESS_BOUND_SECONDS,
@@ -276,7 +285,7 @@ def _stub_snapshot(*, done: int = 0, unreachable: bool = False, rows=()):
         return TaskSnapshot(
             census=unknown, rows=unknown,
             in_progress_live=None, in_progress_stranded=None, skew_seconds=None,
-            status_map=MappingProxyType({}), failure=SnapshotFailure.UNREACHABLE,
+            referenced_statuses=None, failure=SnapshotFailure.UNREACHABLE,
         )
 
     return measured_unit(rows, done=done, as_of=_STUB_AS_OF)
@@ -1554,11 +1563,12 @@ def _canned_mcp(rows, status_map):
     * ``get_tasks`` applies ``statuses`` as a row filter (SQL ``status IN``),
       then slices ``page_size``/``offset`` over a list ordered by ASCENDING
       ``id`` — so reaching the high-id end requires a computed offset.
-    * ``get_statuses`` returns the compact ``{id: status}`` map. No
+    * ``get_status_counts`` tallies *status_map* by status.
+    * ``get_statuses`` answers ``{id: status}`` for the ids it names. No
       ``pagination`` envelope: its absence is the substrate's own spelling of
       "this answer is COMPLETE", which is what these small fixtures are.
-      ``test_task_snapshot.py::CannedMCP`` is the paging-aware emulation, and
-      the walk itself is asserted there rather than re-asserted here.
+      ``_canned_mcp.py::CannedMCP`` is the paging-aware emulation, and paging
+      itself is asserted there rather than re-asserted here.
 
     *rows* are raw MCP rows (string ids); *status_map* is ``{int id: status}``.
     """
@@ -1569,8 +1579,14 @@ def _canned_mcp(rows, status_map):
         # which rides as a keyword and never inside ``args``) is assertable at
         # the wire — see test_every_per_project_call_carries_the_per_request_budget.
         calls.append({'tool': tool, 'args': dict(args), 'kwargs': dict(_kw)})
+        if tool == 'get_status_counts':
+            counts = Counter(status_map.values())
+            return {'counts': dict(counts), 'total': sum(counts.values())}
         if tool == 'get_statuses':
-            return {'statuses': {str(k): v for k, v in status_map.items()}}
+            asked = set(args.get('ids') or ())
+            return {'statuses': {
+                str(k): v for k, v in status_map.items() if str(k) in asked
+            }}
         if tool == 'get_tasks':
             statuses = args.get('statuses')
             selected = [
@@ -1646,7 +1662,7 @@ class TestShapeOneProjectNarrowing:
         claim is about the render, and the ``for call in calls`` sweep below
         is exhaustive rather than a sample.
         """
-        from dashboard.data.task_snapshot import PER_PROJECT_MCP_CALLS
+        from dashboard.data.task_snapshot import PER_PROJECT_MCP_STAGES, UNIT_MCP_STAGES
 
         rows = [_raw_row(1, 'in-progress'), _raw_row(2, 'pending')]
         rows += [_raw_row(i, 'done') for i in range(10, 60)]
@@ -1659,14 +1675,15 @@ class TestShapeOneProjectNarrowing:
 
         assert classify(snapshot) is SnapshotHealth.OK
         assert len(calls) == 2, f'expected exactly 2 MCP calls, got {calls}'
-        assert len(calls) < len(PER_PROJECT_MCP_CALLS), (
-            'the default render must spend only two of the three bounded '
-            f'operations in the roster {PER_PROJECT_MCP_CALLS} — the third is '
-            'reserved for the ?terminal= request, which is the only one that '
-            'asks for terminal rows'
+        assert len(UNIT_MCP_STAGES) < len(PER_PROJECT_MCP_STAGES), (
+            'the default render must spend only the unit\'s stages of the roster '
+            f'{PER_PROJECT_MCP_STAGES} — the last is reserved for the ?terminal= '
+            'request, which is the only one that asks for terminal rows'
         )
         tools = sorted(c['tool'] for c in calls)
-        assert tools == ['get_statuses', 'get_tasks']
+        assert tools == ['get_status_counts', 'get_tasks'], (
+            'rows naming no outside task issue no referenced read'
+        )
 
         get_tasks_call = self._get_tasks_calls(calls)[0]
         assert get_tasks_call['args'].get('statuses') == sorted(ACTIVE), (
@@ -1688,20 +1705,21 @@ class TestShapeOneProjectNarrowing:
         """The budget ROSTER must describe the shipped operations, not merely count them.
 
         ``test_tasks_budget.py`` machine-checks
-        ``PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_CALLS) <=
+        ``PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_STAGES) <=
         TASKS_PER_PROJECT_BUDGET``.  That arithmetic is only a true statement
         ABOUT THIS SYSTEM if every enumerated operation actually threads the
-        term.  ``fetch_statuses`` shipped without it, so one of the three ran
+        term.  ``fetch_statuses`` once shipped without it, so one operation ran
         on ``mcp_tool_call``'s 10 s default and could alone overrun the
         per-project budget the roster claims to bound — a constants-only test
         cannot see that, which is why this one asserts at the WIRE.
 
-        The roster enumerates bounded OPERATIONS, not HTTP requests: the
-        status-map walk is ``ceil(N / 2000)`` requests bounded as ONE by the
+        The roster enumerates bounded OPERATIONS, not HTTP requests: an ids
+        read larger than one page is several requests bounded as ONE by the
         ``wait_for`` around it.  So the assertion is that the operations
         OBSERVED are a subset of the roster and each request carries the term
         — never that the request count equals the roster length, which would
-        be false the moment a tree needs a second page.
+        be false the moment an id set needs a second page.  The row names an
+        outside dependency so the referenced read is spent too.
 
         The term is the Tasks-tab-LOCAL ``PER_CALL_TIMEOUT`` (task 4884), NOT
         ``tasks.DEFAULT_PER_CALL_TIMEOUT``.  Asserting the shared default here
@@ -1714,11 +1732,12 @@ class TestShapeOneProjectNarrowing:
         """
         from dashboard.data.task_snapshot import (
             PER_CALL_TIMEOUT,
-            PER_PROJECT_MCP_CALLS,
+            PER_PROJECT_MCP_STAGES,
         )
 
         rows = [_raw_row(1, 'in-progress')]
         rows += [_raw_row(i, 'done') for i in range(10, 20)]
+        rows[0]['dependencies'] = ['10']
         status_map = {int(r['id']): r['status'] for r in rows}
         mcp, calls = _canned_mcp(rows, status_map)
         monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', mcp)
@@ -1728,16 +1747,18 @@ class TestShapeOneProjectNarrowing:
 
         observed = {
             'get_tasks': 'get_tasks[active]',
-            'get_statuses': 'get_statuses[walk]',
+            'get_status_counts': 'get_status_counts',
+            'get_statuses': 'get_statuses[referenced]',
         }
+        roster = {operation for stage in PER_PROJECT_MCP_STAGES for operation in stage}
         spent = {observed[c['tool']] for c in calls}
-        assert spent <= set(PER_PROJECT_MCP_CALLS), (
+        assert spent <= roster, (
             f'the render spent {sorted(spent)}, which the roster '
-            f'{PER_PROJECT_MCP_CALLS} does not enumerate — an operation '
+            f'{PER_PROJECT_MCP_STAGES} does not enumerate — an operation '
             'outside the roster is unbudgeted, and test_tasks_budget.py '
             'cannot see it'
         )
-        assert spent == {'get_tasks[active]', 'get_statuses[walk]'}
+        assert spent == {'get_tasks[active]', 'get_status_counts', 'get_statuses[referenced]'}
         for call in calls:
             assert call['kwargs'].get('timeout') == PER_CALL_TIMEOUT, (
                 f"{call['tool']} was issued with timeout="
@@ -1802,7 +1823,7 @@ class TestShapeOneProjectNarrowing:
     async def test_a_failed_map_leaves_the_census_non_fresh_and_the_rows_fresh(
         self, monkeypatch, tmp_path, dummy_client
     ):
-        """A failed compact-map read must not declare a healthy project offline.
+        """A failed count read must not declare a healthy project offline.
 
         The two halves degrade INDEPENDENTLY: the rows are still good and
         still fresh, and only the census loses its source. That split is what
@@ -1813,8 +1834,8 @@ class TestShapeOneProjectNarrowing:
 
         rows = [_raw_row(1, 'in-progress'), _raw_row(100, 'done')]
 
-        async def _statuses_fail(client, url, tool, args, **_kw):
-            if tool == 'get_statuses':
+        async def _counts_fail(client, url, tool, args, **_kw):
+            if tool == 'get_status_counts':
                 raise httpx.ConnectError('refused')
             statuses = args.get('statuses')
             selected = [
@@ -1823,7 +1844,7 @@ class TestShapeOneProjectNarrowing:
             ]
             return {'tasks': selected}
 
-        monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', _statuses_fail)
+        monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', _counts_fail)
 
         config = self._one_project_config(tmp_path)
         active, snapshot = await self._share(config, dummy_client)
@@ -1859,8 +1880,8 @@ class TestShapeOneProjectNarrowing:
 
         rows = [_raw_row(1, 'in-progress'), _raw_row(100, 'done')]
 
-        async def _statuses_fail(client, url, tool, args, **_kw):
-            if tool == 'get_statuses':
+        async def _counts_fail(client, url, tool, args, **_kw):
+            if tool == 'get_status_counts':
                 raise httpx.ConnectError('refused')
             statuses = args.get('statuses')
             return {'tasks': [
@@ -1868,7 +1889,7 @@ class TestShapeOneProjectNarrowing:
                 if statuses is None or r.get('status') in statuses
             ]}
 
-        monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', _statuses_fail)
+        monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', _counts_fail)
 
         config = self._one_project_config(tmp_path)
         snapshots = await collect_tasks_with_counts(dummy_client, config)
@@ -3416,7 +3437,7 @@ class TestDeferredRowsCarryTheirHold:
         assert CARRIER_DONE not in rows, 'a done carrier is never an ACTIVE row'
         assert rows[CLOSABLE]['deferral']['label'] == (
             f'parked: carried by #{CARRIER_DONE} (closable)'
-        ), 'the carrier status must come from the unit\'s status map'
+        ), 'the carrier status must come from the unit\'s referenced read'
 
     async def test_the_live_holder_reads_live(
         self, monkeypatch, tmp_path, dummy_client, fixture_rows
@@ -3453,7 +3474,8 @@ class TestDeferredRowsCarryTheirHold:
         self, monkeypatch, tmp_path, dummy_client, fixture_rows
     ):
         """The carriers outside the rows are named to the store, and no read walks the rest."""
-        canned = CannedMCP(rows=raw_rows(fixture_rows), status_map=status_map(fixture_rows))
+        served = [*raw_rows(fixture_rows), _raw_row(CARRIER_LIVE, 'pending')]
+        canned = CannedMCP(rows=served, status_map=status_map(fixture_rows))
         monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', canned)
         root = tmp_path / 'dark-factory'
         root.mkdir(parents=True, exist_ok=True)

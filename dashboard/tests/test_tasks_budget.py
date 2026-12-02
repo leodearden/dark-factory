@@ -49,11 +49,13 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
 
     Seven independent arithmetic facts, each of which can regress on its own:
 
-    (a) the per-project MCP calls fit inside the per-project budget — with the
-        call count DERIVED from ``PER_PROJECT_MCP_CALLS``, so adding a fourth
-        bounded operation without raising the budget fails here, and with the
-        per-call term taken from the Tasks-tab-LOCAL
-        ``task_snapshot.PER_CALL_TIMEOUT`` rather than the shared default;
+    (a) the per-project MCP stages fit inside the per-project budget — with
+        the stage count DERIVED from ``PER_PROJECT_MCP_STAGES``, so adding a
+        fourth sequential stage without raising the budget fails here, and
+        with the per-call term taken from the Tasks-tab-LOCAL
+        ``task_snapshot.PER_CALL_TIMEOUT`` rather than the shared default.
+        Operations within one stage run concurrently, each under its own
+        ``wait_for(PER_CALL_TIMEOUT)``, so a stage costs one per-call term;
     (b) one project fits inside the whole-handler budget, so the handler can
         never return an all-degraded payload by arithmetic alone;
     (c) the whole-handler budget fits inside the browser's fetch abort, so the
@@ -80,21 +82,21 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
     """
     per_call = task_snapshot.PER_CALL_TIMEOUT
     shared_per_call = tasks.DEFAULT_PER_CALL_TIMEOUT
-    calls = task_snapshot.PER_PROJECT_MCP_CALLS
+    stages = task_snapshot.PER_PROJECT_MCP_STAGES
     per_project = active_tasks.TASKS_BUDGET.per_project
     total = active_tasks.TASKS_BUDGET.total
     concurrency = active_tasks.TASKS_BUDGET.root_concurrency
 
-    assert len(calls) > 0, (
-        'PER_PROJECT_MCP_CALLS must enumerate the real per-project bounded '
-        'operations '
-        '— an empty roster makes assertion (a) vacuously true'
+    assert len(stages) > 0 and all(stages), (
+        'PER_PROJECT_MCP_STAGES must enumerate the real per-project bounded '
+        'stages, each naming at least one operation '
+        '— an empty roster or stage makes assertion (a) vacuously true'
     )
 
     # (a) the parts fit the whole, per project.
-    assert per_call * len(calls) <= per_project, (
-        f'{per_call}s * {len(calls)} per-project MCP calls '
-        f'({", ".join(calls)}) exceeds the per-project budget of '
+    assert per_call * len(stages) <= per_project, (
+        f'{per_call}s * {len(stages)} sequential per-project MCP stages '
+        f'({stages}) exceeds the per-project budget of '
         f'{per_project}s — a project cannot complete its own calls inside '
         'its own deadline'
     )
