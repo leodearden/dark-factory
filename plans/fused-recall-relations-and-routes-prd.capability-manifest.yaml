@@ -4,7 +4,7 @@ schema_version: 1
 signal_leaves: ["ω", "π"]
 tasks:
   - label: "η"
-    task_id: null
+    task_id: 12460
     title: "Retire the completion-claim check's task part; keep its commit and ticket parts"
     note: "Depends on task 10085 (plan 1's write echo, out of batch, in progress on 2026-12-02). Its reply echo is the replacement this leaf's signal reads."
     capabilities:
@@ -65,7 +65,7 @@ tasks:
           kind: manual
           reason: "Behavioural: a task claim is stored untagged and files nothing while a commit claim in the same sentence is still tagged. The removal greps cannot show the commit arm survived; boundary rows B16 and B17 test it."
   - label: "γ"
-    task_id: null
+    task_id: 12461
     title: "Task reads for briefings: get_task_facts, search_tasks(similar_to=…), a journal row per task search"
     capabilities:
       - name: "task-facts-read"
@@ -144,7 +144,7 @@ tasks:
           kind: manual
           reason: "The summariser's name is the implementer's; boundary row B19 checks one journal row naming the caller."
   - label: "δ"
-    task_id: null
+    task_id: 12462
     title: "The landed-files index: table, writer at the done write, rebuild script, find_tasks_by_landed_files"
     capabilities:
       - name: "schema-ladder"
@@ -213,7 +213,7 @@ tasks:
           kind: manual
           reason: "Behavioural: rows equal the merge's files, the busy-file ranking, null indexed_through, and no rows for a found_on_main close. Boundary rows B20 to B22 test it."
   - label: "ε"
-    task_id: null
+    task_id: 12463
     title: "Briefings print dependencies with status, similar tasks and tasks that changed your files"
     note: "Release precondition, not a capability: R1's briefing re-measurement (PRD Pre-conditions). File ε behind a measurement gate task if the fleet has not restarted onto task 10084's code."
     capabilities:
@@ -279,7 +279,7 @@ tasks:
           kind: manual
           reason: "The could-not-be-read and no-landing-recorded lines are wording the implementer chooses. Boundary rows B22 and B23 test them."
   - label: "α"
-    task_id: null
+    task_id: 12464
     title: "Keep the declared links on every memory (relation word, file entry, notes keys, graph registry)"
     note: "Depends on task 10085 and on δ for file order only (server/tools.py, entities handling). Neither supplies a capability this leaf's check reads."
     capabilities:
@@ -381,7 +381,7 @@ tasks:
           kind: manual
           reason: "A caller-supplied task_links is dropped before the stamp, update_memory neither sets nor removes the link keys, and the consolidation canonical carries the union of links. Rows B5, B14 and B15 test this; no grep can show a value is absent from a stored record."
   - label: "β"
-    task_id: null
+    task_id: 12465
     title: "Recall reads declared links: fourth structural source, per-result links, relation readings"
     capabilities:
       - name: "declared-links-stored"
@@ -468,7 +468,7 @@ tasks:
           kind: manual
           reason: "Behavioural: a reading flips from fix not landed to fix landed when the task is set done, the briefing prints it, and the search journal row counts readings. Rows B9 to B13 test it."
   - label: "ζ"
-    task_id: null
+    task_id: 12466
     title: "The overtaken-claim adjudicator, in shadow (offline timer job, ledger, alarms)"
     note: "The timer wiring main's guards require (wrapper .sh, installer, an EXPECTED_TIMERS entry checked by scripts/tests/test_expected_user_timers.py) is part of this leaf's files."
     capabilities:
@@ -566,7 +566,7 @@ tasks:
           kind: manual
           reason: "Behavioural: one ledger row and no write in shadow; one amendment with writes on and a calibration record; stale_input; the reopen amendment; the file_marker gate; the failure and identity alarms. Rows B24 to B30 test it."
   - label: "ω"
-    task_id: null
+    task_id: 12467
     title: "Integration gate: the boundary test table (B1–B30) on the merged tree"
     capabilities:
       - name: "everything-it-runs"
@@ -579,7 +579,7 @@ tasks:
           kind: manual
           reason: "Test module names are the implementer's; the check is B1 to B30 passing on the merged tree."
   - label: "π"
-    task_id: null
+    task_id: 12468
     title: "Deployment: restart, backfill, timer, live check (operator leaf, execution_class operational)"
     capabilities:
       - name: "merged-code"
@@ -598,7 +598,7 @@ tasks:
           kind: manual
           reason: "Operator acts on live services: restart onto the merged code, run the rebuild once per registered project, install and enable the timer, see a declared reading in a live search and the three blocks in a fresh briefing, see the first shadow report, and report task-search calls per day by caller. Each is recorded on the task."
   - label: "θ"
-    task_id: null
+    task_id: 12469
     title: "Gate: review the shadow verdicts and rule on turning writes on (human decision; opens 30 days after π)"
     capabilities:
       - name: "live-shadow-verdicts"
@@ -620,7 +620,7 @@ tasks:
           kind: manual
           reason: "A human ruling, per kind, recorded in the resolution of the gate's escalation; it has no mechanical twin."
   - label: "λ"
-    task_id: null
+    task_id: 12470
     title: "Apply the ruling: calibration record(s) and overtaken_claims.writes (cancelled if every kind stays off)"
     capabilities:
       - name: "ruling"
