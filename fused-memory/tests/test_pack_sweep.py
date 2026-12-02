@@ -6,11 +6,13 @@ the judge stubbed at the LLM boundary, and reads the outcome back through the pa
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Collection, Sequence
-from datetime import datetime
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -36,6 +38,7 @@ from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.followup_items import FollowupItem, merge_items, task_items
 from shared.task_statuses import TaskStatus
 
+from fused_memory.config.reload import apply_reload
 from fused_memory.middleware.curation_deferral import DeferReason
 from fused_memory.middleware.curator_types import RewrittenTask
 from fused_memory.middleware.followup_packing import (
@@ -587,3 +590,153 @@ class TestVerdictRecording:
 
         [row] = world.ledger.proposals(world.project_id)
         assert row.proposal.rider_decline_hints == ((five[0], FIVE_PACK_DECLINE),)
+
+
+DAY = 86400.0
+
+
+@dataclass
+class LoopTime:
+    """The loop's clock and sleep: each sleep records its delay and advances the clock by it.
+
+    Sleep number ``cancel_after + 1`` raises ``CancelledError`` instead, after recording its delay;
+    ``on_sleep`` runs at every sleep that does not, given the sleep's 1-based number.
+    """
+
+    now: datetime
+    cancel_after: int
+    on_sleep: Callable[[int], None] = lambda _number: None
+    delays: list[float] = field(default_factory=list)
+
+    def clock(self) -> datetime:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        self.delays.append(delay)
+        if len(self.delays) > self.cancel_after:
+            raise asyncio.CancelledError
+        self.on_sleep(len(self.delays))
+        self.now += timedelta(seconds=delay)
+
+
+class _UnreadableOnce(Mapping[str, str]):
+    """A known-project map whose first walk raises, as a registry read that failed once would."""
+
+    def __init__(self, projects: Mapping[str, str]) -> None:
+        self._projects = dict(projects)
+        self._walks = 0
+
+    def __getitem__(self, project_id: str) -> str:
+        return self._projects[project_id]
+
+    def __len__(self) -> int:
+        return len(self._projects)
+
+    def __iter__(self) -> Iterator[str]:
+        self._walks += 1
+        if self._walks == 1:
+            raise RuntimeError('the project registry is unreadable')
+        return iter(self._projects)
+
+
+async def _run_until_cancelled(world: SweepWorld, time: LoopTime, **build: Any) -> None:
+    with pytest.raises(asyncio.CancelledError):
+        await world.build_sweep(clock=time.clock, sleep=time.sleep, **build).run_loop()
+
+
+class TestRunLoop:
+    @pytest.mark.asyncio
+    async def test_the_interval_is_read_before_every_sleep(self, world: SweepWorld) -> None:
+        world.config.curator.pack_sweep.mode = 'off'
+
+        def shorten(number: int) -> None:
+            if number == 2:
+                world.config.curator.pack_sweep.interval_seconds = 3600.0
+
+        time = LoopTime(now=world.sweep_now, cancel_after=2, on_sleep=shorten)
+
+        await _run_until_cancelled(world, time)
+
+        assert time.delays == [0.0, DAY, 3600.0]
+
+    @pytest.mark.asyncio
+    async def test_with_no_run_in_the_ledger_the_first_tick_is_due_now(self, world: SweepWorld) -> None:
+        time = LoopTime(now=world.sweep_now, cancel_after=0)
+
+        await _run_until_cancelled(world, time)
+
+        assert time.delays == [0.0]
+
+    @pytest.mark.asyncio
+    async def test_a_restart_keeps_the_daily_clock_of_the_last_run(self, world: SweepWorld) -> None:
+        world.ledger.start_run(
+            world.project_id, 'observe', started_at=world.sweep_now - timedelta(hours=1),
+        )
+        time = LoopTime(now=world.sweep_now, cancel_after=0)
+
+        await _run_until_cancelled(world, time)
+
+        assert time.delays == [DAY - 3600.0]
+
+    @pytest.mark.asyncio
+    async def test_mode_off_waits_the_interval_between_ticks_though_it_records_no_run(
+        self, world: SweepWorld,
+    ) -> None:
+        world.config.curator.pack_sweep.mode = 'off'
+        time = LoopTime(now=world.sweep_now, cancel_after=3)
+
+        await _run_until_cancelled(world, time)
+
+        assert time.delays == [0.0, DAY, DAY, DAY]
+        assert world.ledger.runs(world.project_id) == []
+
+    @pytest.mark.asyncio
+    async def test_a_tick_that_raises_is_logged_and_the_loop_goes_on(
+        self, world: SweepWorld, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        time = LoopTime(now=world.sweep_now, cancel_after=2)
+
+        with caplog.at_level(logging.ERROR, logger='fused_memory.middleware.pack_sweep'):
+            await _run_until_cancelled(
+                world, time, known_projects=_UnreadableOnce({world.project_id: world.root}),
+            )
+
+        assert any(record.exc_info is not None for record in caplog.records)
+        assert len(time.delays) == 3
+        [run] = world.ledger.runs(world.project_id)
+        assert run.started_at == world.sweep_now + timedelta(seconds=DAY)
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_inside_a_tick_ends_the_loop(self, world: SweepWorld) -> None:
+        async def cancelled() -> Collection[str]:
+            raise asyncio.CancelledError
+
+        time = LoopTime(now=world.sweep_now, cancel_after=5)
+
+        await _run_until_cancelled(world, time, projects_with_pending_tickets=cancelled)
+
+        assert time.delays == [0.0]
+
+    @pytest.mark.asyncio
+    async def test_a_reload_changes_the_next_tick_s_mode_and_the_next_sleep(
+        self, world: SweepWorld,
+    ) -> None:
+        fresh = world.config.model_copy(deep=True)
+        fresh.curator.pack_sweep.mode = 'enforce'
+        fresh.curator.pack_sweep.interval_seconds = 3600.0
+        reports: list[dict[str, Any]] = []
+
+        def reload(number: int) -> None:
+            if number == 2:
+                reports.append(apply_reload(world.config, fresh))
+
+        time = LoopTime(now=world.sweep_now, cancel_after=2, on_sleep=reload)
+
+        await _run_until_cancelled(world, time)
+
+        [report] = reports
+        assert set(report['applied']) == {
+            'curator.pack_sweep.mode', 'curator.pack_sweep.interval_seconds',
+        }
+        assert [run.mode for run in world.ledger.runs(world.project_id)] == ['observe', 'enforce']
+        assert time.delays == [0.0, DAY, 3600.0]
