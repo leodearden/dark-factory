@@ -12,22 +12,36 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from types import MappingProxyType
+from typing import Any, Final, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, NonNegativeInt
+from pydantic import AwareDatetime, BaseModel, ConfigDict, NonNegativeInt, model_validator
+from shared.followup_items import FollowupItem
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
+from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.curation_deferral import DeferReason
-from fused_memory.middleware.followup_packing import PackExclusion
+from fused_memory.middleware.curator_types import RewrittenTask
+from fused_memory.middleware.followup_packing import PackExclusion, PackGenerator
+from fused_memory.middleware.pack_judge import VerdictDegrade, VerdictKind
 from fused_memory.utils.data_dir import dark_factory_data_dir
 
 __all__ = [
     'LEDGER_FILENAME',
+    'NOT_REJUDGED',
+    'LedgeredProposal',
     'PackLedger',
+    'PackMemberImage',
+    'PackOutcome',
+    'PackProposal',
+    'PackRefusal',
+    'PackStep',
+    'PackStepKind',
+    'ProposalState',
     'RunMode',
     'RunRecord',
     'RunStop',
@@ -87,6 +101,164 @@ class RunRecord(BaseModel):
     mode: RunMode
     started_at: AwareDatetime
     tally: RunTally | None
+
+
+class ProposalState(StrEnum):
+    """A proposal's state: the state of its latest outcome row."""
+
+    PROPOSED = 'proposed'
+    REJECTED = 'rejected'
+    SPLIT = 'split'
+    STALE = 'stale'
+    REFUSED = 'refused'
+    APPLIED = 'applied'
+    PARTIAL = 'partial'
+    UNDONE = 'undone'
+
+
+#: A pack_key whose latest state is one of these is never judged again (decision 10). A stale
+#: proposal the sweep cannot re-image, and a refused one, are judged afresh.
+NOT_REJUDGED: Final = frozenset({
+    ProposalState.PROPOSED,
+    ProposalState.REJECTED,
+    ProposalState.SPLIT,
+    ProposalState.APPLIED,
+    ProposalState.PARTIAL,
+    ProposalState.UNDONE,
+})
+_UNDOABLE: Final = frozenset({ProposalState.APPLIED, ProposalState.PARTIAL})
+_INITIAL_STATE: Final[Mapping[VerdictKind, ProposalState]] = MappingProxyType({
+    'pack': ProposalState.PROPOSED,
+    'reject': ProposalState.REJECTED,
+    'split': ProposalState.SPLIT,
+})
+
+
+class PackRefusal(StrEnum):
+    """Why applying a proposal was refused: the apply precondition that failed (P2 raises it)."""
+
+    MEMBER_CHANGED = 'member_changed'
+    MEMBER_NOT_HELD = 'member_not_held'
+    MEMBER_CLAIMED = 'member_claimed'
+    MEMBER_HAS_BRANCH = 'member_has_branch'
+    MEMBER_HAS_PLAN = 'member_has_plan'
+    MEMBER_NOT_PENDING = 'member_not_pending'
+    MEMBER_HAS_LIVE_CHILDREN = 'member_has_live_children'
+    DEPENDENCY_MISMATCH = 'dependency_mismatch'
+    HOLDER = 'holder'
+    DEDUPE_SKIPPED = 'dedupe_skipped'
+    RIDER = 'rider'
+
+
+class PackMemberImage(BaseModel):
+    """A member as the proposal was judged against it: the precondition of applying it."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    task_id: int
+    text_fp: str
+    dependencies: tuple[int, ...]
+    status: TaskStatus
+    claimed: bool
+    held: bool
+    item_keys: tuple[str, ...]
+
+
+PackStepKind = Literal['rewrite', 'cancel', 'promote']
+
+
+class PackStep(BaseModel):
+    """One store write an apply or undo attempted, and whether it took."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    step: PackStepKind
+    task_id: int
+    ok: bool
+    error: str | None = None
+
+
+class PackOutcome(BaseModel):
+    """One append-only state change of a proposal."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    proposal_id: int
+    state: ProposalState
+    refused_reason: PackRefusal | None = None
+    executed: tuple[PackStep, ...] = ()
+    at: AwareDatetime
+
+    @model_validator(mode='after')
+    def _reason_only_when_refused(self) -> Self:
+        if (self.refused_reason is None) == (self.state is ProposalState.REFUSED):
+            raise ValueError(
+                'refused_reason is set exactly when the state is refused; '
+                f'got state {self.state.value!r} with refused_reason {self.refused_reason!r}'
+            )
+        return self
+
+
+class PackProposal(BaseModel):
+    """One judged pack, or one group of a split, as the sweep proposed it.
+
+    ``rewrite`` and ``items`` are empty on a reject and on a split's parent row.
+    ``survivor_preimage`` is written at apply.
+    """
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    run_id: int
+    project_id: str
+    pack_key: str
+    generator: PackGenerator
+    key: str
+    survivor_id: int
+    members: tuple[PackMemberImage, ...]
+    union_keys: tuple[str, ...]
+    rewrite: RewrittenTask | None
+    items: tuple[FollowupItem, ...]
+    rider_decline_hints: tuple[tuple[int, str], ...]
+    verdict: VerdictKind
+    justification: str
+    degraded: VerdictDegrade | None
+    raw_output: str
+    judge_model: str
+    harness_version: str
+    cost_usd: float
+    survivor_preimage: Mapping[str, Any] | None = None
+    mode_at_proposal: RunMode
+
+
+class LedgeredProposal(BaseModel):
+    """A recorded proposal with its id, the split it came from, and its latest state."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    proposal_id: int
+    split_from: int | None
+    state: ProposalState
+    proposal: PackProposal
+
+
+_SCALAR_FIELDS = (
+    'run_id', 'project_id', 'pack_key', 'generator', 'key', 'survivor_id', 'verdict',
+    'justification', 'degraded', 'raw_output', 'judge_model', 'harness_version', 'cost_usd',
+    'mode_at_proposal',
+)
+_JSON_FIELDS = (
+    'members', 'union_keys', 'rewrite', 'items', 'rider_decline_hints', 'survivor_preimage',
+)
+_PROPOSAL_COLUMNS = (*_SCALAR_FIELDS, *(f'{name}_json' for name in _JSON_FIELDS), 'split_from')
+_INSERT_PROPOSAL = (
+    f'INSERT INTO proposals ({", ".join(_PROPOSAL_COLUMNS)}) '
+    f'VALUES ({", ".join("?" for _ in _PROPOSAL_COLUMNS)})'
+)
+# Every proposal joined to its latest outcome; the outcome row always exists (record_judgement).
+_LEDGERED_SELECT = (
+    'SELECT p.*, o.state AS state FROM proposals AS p JOIN outcomes AS o ON o.outcome_id = '
+    '(SELECT MAX(outcome_id) FROM outcomes WHERE proposal_id = p.proposal_id)'
+)
 
 
 _SCHEMA = """
@@ -154,6 +326,110 @@ def _stored_time(moment: datetime) -> str:
 
 def _read_time(text: str) -> datetime:
     return datetime.fromisoformat(text)
+
+
+def _json_or_null(value: object) -> str | None:
+    return None if value is None else json.dumps(value)
+
+
+def _loaded_or_none(text: str | None) -> object:
+    return None if text is None else json.loads(text)
+
+
+def _proposal_values(proposal: PackProposal, *, split_from: int | None) -> tuple[object, ...]:
+    dumped = proposal.model_dump(mode='json')
+    return (
+        *(dumped[name] for name in _SCALAR_FIELDS),
+        *(_json_or_null(dumped[name]) for name in _JSON_FIELDS),
+        split_from,
+    )
+
+
+def _ledgered(row: sqlite3.Row) -> LedgeredProposal:
+    fields = {
+        **{name: row[name] for name in _SCALAR_FIELDS},
+        **{name: _loaded_or_none(row[f'{name}_json']) for name in _JSON_FIELDS},
+    }
+    return LedgeredProposal(
+        proposal_id=row['proposal_id'],
+        split_from=row['split_from'],
+        state=row['state'],
+        proposal=PackProposal.model_validate(fields),
+    )
+
+
+def _member_ids(proposal: PackProposal) -> list[int]:
+    return sorted(image.task_id for image in proposal.members)
+
+
+def _require_judgement_shape(judged: PackProposal, groups: Sequence[PackProposal]) -> None:
+    """A split carries its groups, nothing else does, and each group is a pack of its members."""
+    if judged.verdict == 'split' and not groups:
+        raise ValueError(
+            f'a split carries at least one group; the split of {_member_ids(judged)} has none'
+        )
+    if judged.verdict != 'split' and groups:
+        raise ValueError(
+            f'only a split carries groups; got verdict {judged.verdict!r} with {len(groups)} group(s)'
+        )
+    parent_members = set(_member_ids(judged))
+    for group in groups:
+        if group.verdict != 'pack':
+            raise ValueError(
+                f"a split group's verdict is 'pack'; got {group.verdict!r} for {_member_ids(group)}"
+            )
+        strays = sorted(set(_member_ids(group)) - parent_members)
+        if strays:
+            raise ValueError(
+                f'a split group holds only its parent\'s members; {strays} are not among '
+                f'{sorted(parent_members)}'
+            )
+        if (group.run_id, group.project_id) != (judged.run_id, judged.project_id):
+            raise ValueError(
+                f'a split group belongs to its parent\'s run; got run {group.run_id} of '
+                f'{group.project_id!r} under run {judged.run_id} of {judged.project_id!r}'
+            )
+
+
+def _require_same_pack_key(stored: PackProposal, images: Sequence[PackMemberImage]) -> None:
+    def text_pairs(members: Sequence[PackMemberImage]) -> list[tuple[int, str]]:
+        return sorted((image.task_id, image.text_fp) for image in members)
+
+    if text_pairs(images) != text_pairs(stored.members):
+        raise ValueError(
+            f're-imaging keeps the pack_key {stored.pack_key}: the images must name the same '
+            f'members with the same text; stored {text_pairs(stored.members)}, '
+            f'given {text_pairs(images)}'
+        )
+
+
+def _insert_proposal(
+    conn: sqlite3.Connection, proposal: PackProposal, *, split_from: int | None,
+) -> int:
+    return _inserted_id(conn.execute(
+        _INSERT_PROPOSAL, _proposal_values(proposal, split_from=split_from),
+    ))
+
+
+def _insert_outcome(conn: sqlite3.Connection, outcome: PackOutcome) -> None:
+    conn.execute(
+        'INSERT INTO outcomes (proposal_id, state, refused_reason, executed_json, at) '
+        'VALUES (?, ?, ?, ?, ?)',
+        (
+            outcome.proposal_id,
+            outcome.state.value,
+            None if outcome.refused_reason is None else outcome.refused_reason.value,
+            json.dumps([step.model_dump(mode='json') for step in outcome.executed]),
+            _stored_time(outcome.at),
+        ),
+    )
+
+
+def _ledgered_by_id(conn: sqlite3.Connection, proposal_id: int) -> LedgeredProposal:
+    row = conn.execute(f'{_LEDGERED_SELECT} WHERE p.proposal_id = ?', (proposal_id,)).fetchone()
+    if row is None:
+        raise ValueError(f'no proposal {proposal_id} in the ledger')
+    return _ledgered(row)
 
 
 def _run_record(row: sqlite3.Row) -> RunRecord:
@@ -248,6 +524,91 @@ class PackLedger:
         with self._connection() as conn:
             (latest,) = conn.execute('SELECT MAX(started_at) FROM runs').fetchone()
         return None if latest is None else _read_time(latest)
+
+    def record_judgement(
+        self, judged: PackProposal, groups: Sequence[PackProposal] = (), *, at: datetime,
+    ) -> tuple[int, ...]:
+        """Record one judged pack and, for a split, its groups, each with its initial outcome.
+
+        One transaction: a split's parent never lands without its groups. Returns the judged
+        row's id, then each group's in order.
+        """
+        _require_judgement_shape(judged, groups)
+        with self._connection() as conn:
+            parent_id = _insert_proposal(conn, judged, split_from=None)
+            group_ids = tuple(
+                _insert_proposal(conn, group, split_from=parent_id) for group in groups
+            )
+            for proposal_id, proposal in ((parent_id, judged), *zip(group_ids, groups, strict=True)):
+                _insert_outcome(conn, PackOutcome(
+                    proposal_id=proposal_id, state=_INITIAL_STATE[proposal.verdict], at=at,
+                ))
+        return (parent_id, *group_ids)
+
+    def record_outcome(self, outcome: PackOutcome) -> None:
+        with self._connection() as conn:
+            _ledgered_by_id(conn, outcome.proposal_id)
+            _insert_outcome(conn, outcome)
+
+    def proposals(self, project_id: str) -> list[LedgeredProposal]:
+        """*project_id*'s proposals, oldest first."""
+        return self._ledgered_where('p.project_id = ?', (project_id,))
+
+    def known_pack_keys(self, project_id: str) -> Mapping[str, ProposalState]:
+        """Each pack_key of *project_id* to its latest proposal's state: the no-re-judge rule's input."""
+        return {row.proposal.pack_key: row.state for row in self.proposals(project_id)}
+
+    def stale_proposals(self, project_id: str) -> list[LedgeredProposal]:
+        return self._ledgered_where(
+            'p.project_id = ? AND o.state = ?', (project_id, ProposalState.STALE.value),
+        )
+
+    def reimage(
+        self, proposal_id: int, images: Sequence[PackMemberImage], *, at: datetime,
+    ) -> None:
+        """Re-propose a stale proposal against fresh *images* of the same members, unjudged."""
+        with self._connection() as conn:
+            stored = _ledgered_by_id(conn, proposal_id)
+            if stored.state is not ProposalState.STALE:
+                raise ValueError(
+                    f'proposal {proposal_id} is {stored.state.value}; only a stale proposal is '
+                    're-imaged'
+                )
+            _require_same_pack_key(stored.proposal, images)
+            conn.execute(
+                'UPDATE proposals SET members_json = ? WHERE proposal_id = ?',
+                (json.dumps([image.model_dump(mode='json') for image in images]), proposal_id),
+            )
+            _insert_outcome(conn, PackOutcome(
+                proposal_id=proposal_id, state=ProposalState.PROPOSED, at=at,
+            ))
+
+    def applicable(self, project_id: str, limit: int) -> list[LedgeredProposal]:
+        """Proposed packs, split groups included, oldest first, at most *limit*."""
+        return self._ledgered_where(
+            "p.project_id = ? AND o.state = ? AND p.verdict = 'pack'",
+            (project_id, ProposalState.PROPOSED.value),
+            limit=limit,
+        )
+
+    def undo_target(self, proposal_id: int) -> LedgeredProposal:
+        with self._connection() as conn:
+            target = _ledgered_by_id(conn, proposal_id)
+        if target.state not in _UNDOABLE:
+            raise ValueError(
+                f'proposal {proposal_id} is {target.state.value}; only an applied or partial '
+                'proposal is undone'
+            )
+        return target
+
+    def _ledgered_where(
+        self, condition: str, params: tuple[object, ...], *, limit: int = -1,
+    ) -> list[LedgeredProposal]:
+        """Proposals matching *condition*, oldest first; a negative *limit* is sqlite's no limit."""
+        query = f'{_LEDGERED_SELECT} WHERE {condition} ORDER BY p.proposal_id LIMIT ?'
+        with self._connection() as conn:
+            rows = conn.execute(query, (*params, limit)).fetchall()
+        return [_ledgered(row) for row in rows]
 
     def producer_has_written(self) -> Mapping[str, bool]:
         """Per table, whether any row was ever inserted: ``sqlite_sequence``, never a row count."""

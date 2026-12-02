@@ -17,7 +17,7 @@ from shared.task_statuses import TaskStatus
 from fused_memory.middleware.curation_deferral import DeferReason
 from fused_memory.middleware.curator_types import RewrittenTask
 from fused_memory.middleware.followup_packing import PackExclusion
-from fused_memory.middleware.pack_judge import VerdictDegrade
+from fused_memory.middleware.pack_judge import VerdictDegrade, VerdictKind
 from fused_memory.middleware.pack_ledger import (
     LEDGER_FILENAME,
     NOT_REJUDGED,
@@ -196,7 +196,7 @@ def _proposal(
     run_id: int,
     member_ids: tuple[int, ...],
     *,
-    verdict: str = 'pack',
+    verdict: VerdictKind = 'pack',
     project_id: str = PROJECT,
     pack_key: str | None = None,
     degraded: VerdictDegrade | None = None,
