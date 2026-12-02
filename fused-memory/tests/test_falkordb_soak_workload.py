@@ -196,10 +196,11 @@ class TestEpisodeWriteBatch:
         assert all(tuple(edge.fact_embedding) in sampled_facts for edge in batch.entity_edges)
 
     def test_the_same_round_and_iteration_give_identical_writes(self) -> None:
-        first = _mod.episode_write_batch(_sample(), 3, 4)
-        second = _mod.episode_write_batch(_sample(), 3, 4)
+        def dumped(batch: object) -> list[dict]:
+            return [model.model_dump() for model in (batch.episode, *batch.entities, *batch.entity_edges,
+                                                     *batch.mentions)]
 
-        assert first == second
+        assert dumped(_mod.episode_write_batch(_sample(), 3, 4)) == dumped(_mod.episode_write_batch(_sample(), 3, 4))
 
     def test_ids_are_uuid5_and_differ_across_rounds_and_iterations(self) -> None:
         def ids(batch: object) -> set[str]:
