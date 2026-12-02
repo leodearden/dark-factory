@@ -1,10 +1,10 @@
-"""Tests for location_file — the FILE part of a reviewer issue's ``location``."""
+"""Tests for reading a reviewer issue's ``location``: its file, and its file and line."""
 
 from __future__ import annotations
 
 import pytest
 
-from orchestrator.review_suggestions.location import location_file
+from orchestrator.review_suggestions.location import file_and_line, location_file
 
 
 class TestLocationFile:
@@ -67,3 +67,23 @@ class TestLocationFile:
     def test_a_list_separator_ends_the_file(self, location):
         """(i) a comma- or semicolon-separated list names its FIRST file."""
         assert location_file(location) == 'src/foo.py'
+
+
+class TestFileAndLine:
+    @pytest.mark.parametrize(
+        ('location', 'read'),
+        [
+            ('src/a.py:15', ('src/a.py', 15)),
+            (' src/a.py: 15 ', ('src/a.py', 15)),
+            ('src/a.py', ('src/a.py', None)),
+            ('README.md (setup section)', ('README.md', None)),
+        ],
+    )
+    def test_a_file_with_an_optional_single_line(self, location, read):
+        assert file_and_line(location) == read
+
+    @pytest.mark.parametrize(
+        'unusable', ['src/a.py:x', 'src/a.py:12-20', 'path.py::symbol', ':42', '', None, 42],
+    )
+    def test_a_location_with_no_file_or_no_single_line_after_the_colon_is_none(self, unusable):
+        assert file_and_line(unusable) is None
