@@ -105,8 +105,8 @@ async def written_task_facts(
 ) -> dict[str, Any] | None:
     """``task_facts_field`` over the text a write just stored, or None when it names nothing.
 
-    Declared tasks and a completion record's task bind structural, as a read of
-    the stored record would bind them; never raises.
+    Declared tasks and a completion record's task bind structural, tasks the
+    text names bind mentioned; never raises.
     """
     field = await _contained_field(
         lambda: _written_results(

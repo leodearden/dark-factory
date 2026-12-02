@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _fm_helpers import install_identity_mocks
 
+from fused_memory.middleware.task_facts import NO_TASK_STORE
 from fused_memory.server.tools import create_mcp_server
 
 _PROJECT_ID = 'dark_factory'
@@ -199,7 +200,7 @@ class TestGuardSeamStillAdmitsDissimilarWrites:
         })
 
         assert 'error' not in result
-        assert result == {'memory_ids': ['mem0-new']}
+        assert result == {'memory_ids': ['mem0-new'], 'task_facts': {'unavailable': NO_TASK_STORE}}
         service.add_memory.assert_awaited_once()
 
     @pytest.mark.asyncio

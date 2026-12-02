@@ -226,6 +226,7 @@ from fused_memory.server.task_facts_reply import (
     episode_task_facts,
     node_task_facts,
     task_facts_field,
+    written_task_facts,
 )
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
@@ -3728,6 +3729,14 @@ def create_mcp_server(
         ``unverified_claim`` response key, with ``escalation_id`` when an
         operator escalation was filed.
 
+        A reply whose content names a task, or whose ``entities`` declares one,
+        carries ``task_facts``, the field ``search`` returns: each task's live
+        status, title, unfinished dependencies and how it finished, declared
+        tasks bound ``structural`` and the ones the text names ``mentioned``.
+        It is ``{'unavailable': <reason>}`` when no task store is configured.
+        The write is stored either way. Status words in your text are history;
+        ``task_facts`` is what the task store says now.
+
         Content carrying a raw MCP envelope fragment is REJECTED outright
         (error_type=mcp_markup_detected, or mcp_markup_unrepairable when the
         residue cannot be parsed) — a harness serialization bug has been leaking
@@ -4432,6 +4441,19 @@ def create_mcp_server(
                     # can find the filed record without grepping logs — the
                     # same convention add_episode uses for its own escalation.
                     ack[FAIL_OPEN_ESCALATION_ID_KEY] = esc_id
+        memory_ids = ack.get('memory_ids') or []
+        task_facts = await written_task_facts(
+            content,
+            written_ids=memory_ids,
+            store=SourceStore.mem0 if memory_ids else SourceStore.graphiti,
+            declared=entities,
+            metadata=cleaned_meta,
+            project_id=project_id,
+            reader=_task_facts_reader,
+            known_projects=_kp,
+        )
+        if task_facts is not None:
+            ack['task_facts'] = task_facts
         return ack
 
     @mcp.tool()
