@@ -92,10 +92,9 @@ class DegradedLaneAlarm:
         ended = self._streaks.pop(host, _Streak())
         if ended.count < L1_STREAK and host in self._checked:
             return
+        self._checked.discard(host)
         if await self._run(host, functools.partial(_resolve_pending, host=host)):
             self._checked.add(host)
-        else:
-            self._checked.discard(host)
 
     async def _run(self, host: str, section: _Section) -> bool:
         """Run *section* against the bound queue off the event loop, in arrival order;
@@ -103,16 +102,40 @@ class DegradedLaneAlarm:
         queue = self._queue
         if queue is None:
             return False
+        async with self._lock:
+            return await _finish_in_thread(functools.partial(_completed, section, queue, host))
+
+
+async def _finish_in_thread(work: Callable[[], bool]) -> bool:
+    """Run *work* in a worker thread and wait for it to return, even when cancelled.
+
+    A cancel is re-raised only once the thread is done, so a lock held around
+    this call is never released while the thread still touches the queue.
+    """
+    worker = asyncio.ensure_future(asyncio.to_thread(work))
+    cancelled = False
+    while not worker.done():
         try:
-            async with self._lock:
-                await asyncio.to_thread(section, queue)
-        except Exception:
-            logger.warning(
-                'Degraded-lane alarm for %s (%s) could not reach the escalation queue',
-                host, degraded_lane_sentinel(host), exc_info=True,
-            )
-            return False
-        return True
+            await asyncio.wait({worker})
+        except asyncio.CancelledError:
+            cancelled = True
+    completed = worker.result()
+    if cancelled:
+        raise asyncio.CancelledError
+    return completed
+
+
+def _completed(section: _Section, queue: EscalationQueue, host: str) -> bool:
+    """Run *section*; whether it ran to completion.  A failure is logged, never raised."""
+    try:
+        section(queue)
+    except Exception:
+        logger.warning(
+            'Degraded-lane alarm for %s (%s) could not reach the escalation queue',
+            host, degraded_lane_sentinel(host), exc_info=True,
+        )
+        return False
+    return True
 
 
 def _ensure_filed(queue: EscalationQueue, *, host: str, streak: _Streak) -> None:
@@ -127,13 +150,13 @@ def _ensure_filed(queue: EscalationQueue, *, host: str, streak: _Streak) -> None
 def _ensure_l2(
     queue: EscalationQueue, host: str, streak: _Streak, pending: list[Escalation],
 ) -> None:
-    if any(record.level == 2 for record in pending):
-        return
-    l2 = file_deduped_born_at_l2(
-        queue, _l2_alarm(host),
-        summary=_summary(host, streak), detail=_detail(host, streak),
-        event_store=None, filing_claimant_run_id=None,
-    )
+    l2 = next((record for record in pending if record.level == 2), None)
+    if l2 is None:
+        l2 = file_deduped_born_at_l2(
+            queue, _l2_alarm(host),
+            summary=_summary(host, streak), detail=_detail(host, streak),
+            event_store=None, filing_claimant_run_id=None,
+        )
     if l2 is None:
         return
     for record in pending:

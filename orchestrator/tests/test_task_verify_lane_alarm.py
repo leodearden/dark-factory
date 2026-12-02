@@ -7,6 +7,7 @@ then ``observe(host, result)`` with results carrying the three lane facts.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from pathlib import Path
@@ -47,33 +48,42 @@ def pending(queue: EscalationQueue, host: str) -> list[Escalation]:
 
 
 class _RecordingQueue(EscalationQueue):
-    """A real queue that notes (observation index, thread id) at each read or write."""
+    """A real queue that notes (observation index, thread id) and the operation at each
+    read or write; ``hold_next_read`` parks the next read until that event is set."""
 
     def __init__(self, queue_dir: Path, *, read_fails: Exception | None = None) -> None:
         super().__init__(queue_dir)
         self.observation = 0
         self.touches: list[tuple[int, int]] = []
+        self.ops: list[str] = []
         self.read_fails = read_fails
         self.fail_next_resolve: Exception | None = None
+        self.hold_next_read: threading.Event | None = None
+        self.read_held = threading.Event()
 
-    def note_touch(self) -> None:
+    def note_touch(self, op: str) -> None:
         self.touches.append((self.observation, threading.get_ident()))
+        self.ops.append(op)
 
     def get_by_task(
         self, task_id: str, status: str | None = None, level: int | None = None,
         agent_role: str | None = None,
     ) -> list[Escalation]:
-        self.note_touch()
+        self.note_touch('read')
+        hold, self.hold_next_read = self.hold_next_read, None
+        if hold is not None:
+            self.read_held.set()
+            hold.wait(timeout=10)
         if self.read_fails is not None:
             raise self.read_fails
         return super().get_by_task(task_id, status=status, level=level, agent_role=agent_role)
 
     def submit(self, escalation: Escalation) -> str:
-        self.note_touch()
+        self.note_touch('submit')
         return super().submit(escalation)
 
     def resolve(self, escalation_id: str, resolution: str, dismiss: bool = False, **kwargs: Any) -> Escalation | None:
-        self.note_touch()
+        self.note_touch('resolve')
         failure, self.fail_next_resolve = self.fail_next_resolve, None
         if failure is not None:
             raise failure
@@ -234,6 +244,7 @@ class TestDegradedLaneL1:
             for record in caplog.records
         )
 
+    @pytest.mark.defect('review:10737:07fe3145403a')
     async def test_a_failed_resolve_is_retried_at_the_next_healthy_result(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
@@ -263,6 +274,32 @@ class TestDegradedLaneL1:
         await alarm.observe('laptop', _KEPT)
         assert len(queue.touches) == touches
 
+    async def test_a_cancelled_observe_holds_the_queue_until_its_section_ends(
+        self, tmp_path: Path,
+    ) -> None:
+        queue = _RecordingQueue(tmp_path / 'esc')
+        alarm = DegradedLaneAlarm()
+        alarm.bind_queue(queue)
+        await alarm.observe('laptop', _DEGRADED)
+        release = threading.Event()
+        queue.hold_next_read = release
+        filing = asyncio.create_task(alarm.observe('laptop', _DEGRADED))
+        try:
+            assert await asyncio.to_thread(queue.read_held.wait, 10)
+            filing.cancel()
+            clearing = asyncio.create_task(alarm.observe('laptop', _KEPT))
+            await asyncio.sleep(0.2)
+            assert queue.ops == ['read']
+        finally:
+            release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await filing
+        await clearing
+
+        assert queue.ops == ['read', 'submit', 'read', 'resolve']
+        assert pending(queue, 'laptop') == []
+
 
 async def _degraded_times(alarm: DegradedLaneAlarm, n: int, host: str = 'laptop') -> None:
     for _ in range(n):
@@ -285,6 +322,29 @@ class TestDegradedLaneL2:
         assert l2.severity in BORN_AT_L2_SEVERITIES
         assert l2.agent_role.startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
         assert l2.task_id == degraded_lane_sentinel('laptop')
+        superseded = queue.get(l1.id)
+        assert superseded is not None
+        assert superseded.status == 'resolved'
+        assert superseded.resolution is not None
+        assert l2.id in superseded.resolution
+
+    async def test_an_l1_the_l2_failed_to_supersede_is_superseded_at_the_next_check(
+        self, tmp_path: Path,
+    ) -> None:
+        queue = _RecordingQueue(tmp_path / 'esc')
+        alarm = DegradedLaneAlarm()
+        alarm.bind_queue(queue)
+        await _degraded_times(alarm, 9)
+        [l1] = pending(queue, 'laptop')
+
+        queue.fail_next_resolve = OSError('disk gone')
+        await alarm.observe('laptop', _DEGRADED)
+        assert sorted(record.level for record in pending(queue, 'laptop')) == [1, 2]
+
+        await _degraded_times(alarm, 2)
+
+        [l2] = pending(queue, 'laptop')
+        assert l2.level == 2
         superseded = queue.get(l1.id)
         assert superseded is not None
         assert superseded.status == 'resolved'
