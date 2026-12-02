@@ -36,6 +36,7 @@ from fused_memory.middleware.followup_packing import (
     exclusion,
     hub_keys,
     member_text_fp,
+    pack_key,
     pack_lock_keys,
     rider_reserved,
     survivor_of,
@@ -570,6 +571,28 @@ def test_pack_key_follows_member_text_not_input_order():
     (edited,) = _packs([trio[0], trio[1], dataclasses.replace(trio[2], text_fp=member_text_fp('t', 'd', 'e'))])
     assert shuffled.pack_key == pack.pack_key
     assert edited.pack_key != pack.pack_key
+
+
+def test_pack_key_keys_every_candidate_as_the_generator_does():
+    by_id = {m.task_id: m for m in _ordered_pool()}
+    packs = _packs(_ordered_pool())
+    assert packs
+    assert all(pack_key([by_id[i] for i in p.members]) == p.pack_key for p in packs)
+
+
+def test_pack_key_is_independent_of_member_order():
+    trio = _trio()
+    assert pack_key(trio) == pack_key(list(reversed(trio)))
+
+
+def test_pack_key_follows_text_alone():
+    trio = _trio()
+    edited = dataclasses.replace(trio[2], text_fp=member_text_fp('t', 'd', 'e'))
+    rewired = dataclasses.replace(
+        trio[2], dependencies=frozenset({99}), status=TaskStatus.BLOCKED, held=False,
+    )
+    assert pack_key([*trio[:2], edited]) != pack_key(trio)
+    assert pack_key([*trio[:2], rewired]) == pack_key(trio)
 
 
 def _ordered_pool() -> list[PackMember]:
