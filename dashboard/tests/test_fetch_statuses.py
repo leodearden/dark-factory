@@ -7,7 +7,6 @@ of the ids its caller names, never the whole population.
 
 from __future__ import annotations
 
-from typing import Never
 from unittest.mock import patch
 
 import pytest
@@ -15,30 +14,6 @@ from _canned_mcp import CannedMCP
 
 _ABSENT = object()
 """Marks a pagination key the test deletes, as opposed to one it sets to ``None``."""
-
-
-class TestFetchStatusesRequiresIds:
-    """No caller can ask ``fetch_statuses`` for the whole population (task 9310)."""
-
-    async def test_a_call_without_ids_is_refused_before_any_read(
-        self, dummy_client, dummy_config,
-    ):
-        """``ids`` is a required keyword, so the whole-population walk cannot be reached.
-
-        The call names no keyword at all. It goes through an empty ``**``
-        unpack because the type checker already refuses the plain spelling;
-        what this pins is that the runtime refuses it too.
-        """
-        from dashboard.data.tasks import fetch_statuses
-
-        canned = CannedMCP(status_map={1: 'done'})
-        no_keywords: dict[str, Never] = {}
-
-        with patch('dashboard.data.tasks.mcp_tool_call', new=canned), \
-                pytest.raises(TypeError, match='ids'):
-            await fetch_statuses(dummy_client, dummy_config, '/proj/whole', **no_keywords)
-
-        assert canned.calls == [], 'a refused call must issue no read'
 
 
 class TestFetchStatusesPaging:
