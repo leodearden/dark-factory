@@ -191,4 +191,7 @@ def test_the_shipped_manifest_parses_clean_against_the_shipped_registry(monkeypa
         'uv_run_venv_isolation',
         'recovery_veto_predicate_collapse',
         'disjoint_skip_breadth_yaml',
+        'repo_wide_guard_family_tests_scripts',
+        'repo_wide_guard_family_scripts',
+        'atomic_write_renamers',
     ]
