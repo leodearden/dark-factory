@@ -15,6 +15,7 @@ import contextlib
 import dataclasses
 import importlib
 import logging
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -28,6 +29,7 @@ from _merge_lane_fakes import (
     FakeRemoteRunner,
     FakeVerifier,
     RecordingEscalations,
+    TreeReportingVerifier,
     fails,
     hangs_until,
     passes,
@@ -59,6 +61,7 @@ from orchestrator.merge_lane.inflight_verify import InflightVerifyCall, PlannedC
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
     CapPermit,
@@ -195,8 +198,8 @@ class _Ports:
             ),
             bench_from_verify=lambda slot, exc: self._async_record('bench_from_verify', str(exc)),
             bench_unavailable_runner=lambda name, exc: self.record('bench_unavailable_runner', name),
-            adopt_head_on_tip_authority=lambda item, verdict: self._async_record(
-                'adopt', item.request.task_id, verdict,
+            adopt_head_on_tip_authority=lambda item, verdict, coverage: self._async_record(
+                'adopt', item.request.task_id, verdict, coverage,
             ),
             admission_halted=lambda: self.admission_halted,
             requeue_built_item=lambda item: self.record('requeue_built_item', item.request.task_id),
@@ -1413,9 +1416,31 @@ class TestAPlannedChainBuildsInTheVerifyTask:
             request_id=item.request.request_id, merge_sha=chain.tip, host='local',
         )
         [adopt] = [call for call in scene.ports.calls if call[0] == 'adopt']
-        assert adopt == ('adopt', item.request.task_id, expected)
+        assert adopt == ('adopt', item.request.task_id, expected, None)
         assert entry.verify_task is not None
         assert entry.verify_task.result().tip_vouch is adopt[2]
+
+    async def test_a_green_tip_hands_its_type_gate_coverage_beside_its_verdict(
+        self, scene: _Scene,
+    ) -> None:
+        """Task 10998: a tip whose type gate reported its tree hands that coverage,
+        on the tip commit, to the adoption and returns the same object."""
+        dispatcher = scene.dispatcher(TreeReportingVerifier(passes()))
+        item = await scene.merged_item()
+        _, chain = await _one_link_chain(scene)
+        scene.ports.main = item.base_sha
+        scene.ports.placement = DeepPlacement(plan=_plan_for(item), depth_reason=None)
+
+        entry = await _launched(await dispatcher.dispatch(item))
+
+        tip_tree = subprocess.run(
+            ['git', 'rev-parse', f'{chain.tip}^{{tree}}'], cwd=scene.git_ops.project_root,
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        [adopt] = [call for call in scene.ports.calls if call[0] == 'adopt']
+        assert adopt[3] == TypecheckCoverage(gate_commit=chain.tip, gate_tree=tip_tree)
+        assert entry.verify_task is not None
+        assert entry.verify_task.result().typecheck_coverage is adopt[3]
 
     async def test_a_red_tip_hands_no_verdict(self, scene: _Scene) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(fails(category='test_failure', summary='red tip')))
@@ -1430,6 +1455,7 @@ class TestAPlannedChainBuildsInTheVerifyTask:
         assert entry.verify_task is not None
         assert entry.verify_task.result().status == InflightStatus.REQUEUED
         assert entry.verify_task.result().tip_vouch is None
+        assert entry.verify_task.result().typecheck_coverage is None
 
     async def test_the_chain_is_published_once(self, scene: _Scene) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
