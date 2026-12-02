@@ -105,6 +105,7 @@ from typing import Literal, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config, merge_through_lane
 from _verify_artifact_fixtures import (
     ARTIFACT_MODULES,
@@ -1095,29 +1096,15 @@ class TestRow6InfraTransientConsumesNoAttemptBothConsumers:
 # ---------------------------------------------------------------------------
 
 
-async def _seed_train_workspace_repo(tmp_path: Path) -> Path:
-    """Git-init a fresh repo seeded with a trivial 3-module Python layout
-    (``moda``/``modb``/``modc``, one placeholder source file each) and an
-    initial commit on ``main``.
-
-    Row 7's non-cargo analogue of
-    ``test_train_integration.seed_workspace_repo`` (which copies a REAL
-    cargo fixture) — no cargo and no real pytest: row 7's verify is driven
-    entirely through an instrumented fake ``run_verification``, so the
-    on-disk module contents only need to exist for real ``git diff``/rebase
-    plumbing to have something to operate on.
-    """
-    repo = tmp_path
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    for prefix in ('moda', 'modb', 'modc'):
-        mod_dir = repo / prefix
-        mod_dir.mkdir(parents=True, exist_ok=True)
-        (mod_dir / 'thing.py').write_text(f'{prefix}_value = 0\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'initial workspace'], cwd=repo)
-    return repo
+# Row 7's verify is faked, so these modules only need to exist for real git plumbing.
+_TRAIN_WORKSPACE_SEED = RepoSeed(
+    files=(
+        ('moda/thing.py', 'moda_value = 0\n'),
+        ('modb/thing.py', 'modb_value = 0\n'),
+        ('modc/thing.py', 'modc_value = 0\n'),
+    ),
+    message='initial workspace',
+)
 
 
 def _three_module_train_registry(
@@ -1172,7 +1159,7 @@ class TestRow7TrainAmortizationOneFullBreadthVerify:
     async def test_row7_three_member_train_one_full_breadth_verify(
         self, tmp_path: Path,
     ) -> None:
-        repo = await _seed_train_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _TRAIN_WORKSPACE_SEED)
         mod_a, mod_b, mod_c, config = _three_module_train_registry(repo)
         git_ops = GitOps(config.git, repo)
 
