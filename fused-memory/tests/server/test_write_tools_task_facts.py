@@ -12,6 +12,7 @@ import pytest_asyncio
 from _task_facts_store import TaskFactsStore, open_task_facts_store
 from mcp.server.fastmcp import FastMCP
 
+from fused_memory.models.memory import AddEpisodeResponse, EpisodeStatus
 from fused_memory.server.tools import create_mcp_server
 from server.write_triage_harness import configure_pass_through_add_memory, configure_triage_config
 
@@ -112,4 +113,79 @@ class TestAddMemory:
         assert reply.get('error_type') == 'ValidationError', reply
         assert 'task_facts' not in reply
         service.add_memory.assert_not_awaited()
+        interceptor.get_task_facts.assert_not_awaited()
+
+
+class TestAddEpisode:
+    @staticmethod
+    def _service() -> AsyncMock:
+        service = AsyncMock()
+        service.add_episode = AsyncMock(
+            return_value=AddEpisodeResponse(episode_id='corr_test', status=EpisodeStatus.queued),
+        )
+        return service
+
+    @staticmethod
+    async def _call(server: FastMCP, content: str, **args: Any) -> dict[str, Any]:
+        return await server._tool_manager.call_tool('add_episode', {
+            'content': content, 'project_id': PROJECT, 'agent_id': AGENT, **args,
+        })
+
+    @pytest.mark.asyncio
+    async def test_a_stale_status_word_is_ingested_and_the_reply_carries_the_live_status(
+        self, store: TaskFactsStore,
+    ):
+        task_id = await store.add('Ship the fix')
+        store.merge(task_id, 'abc123def')
+        content = f'Task {task_id} is still pending'
+        service = self._service()
+        server, _ = _served(store, service)
+
+        reply = await self._call(server, content)
+
+        service.add_episode.assert_awaited_once()
+        assert service.add_episode.await_args.kwargs['content'] == content
+        [entry] = reply['task_facts']['tasks']
+        assert {key: entry[key] for key in ('ref', 'binding', 'result_ids', 'status')} == {
+            'ref': f'{PROJECT}:{task_id}', 'binding': 'mentioned', 'result_ids': ['corr_test'], 'status': 'done',
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_declared_task_is_structural(self, store: TaskFactsStore):
+        task_id = await store.add('Wire the reply')
+        server, _ = _served(store, self._service())
+
+        reply = await self._call(
+            server, f'Task {task_id} needs a second reviewer', entities=[{'kind': 'task', 'id': int(task_id)}],
+        )
+
+        [entry] = reply['task_facts']['tasks']
+        assert (entry['ref'], entry['binding']) == (f'{PROJECT}:{task_id}', 'structural')
+
+    @pytest.mark.asyncio
+    async def test_text_naming_no_task_gets_no_field(self, store: TaskFactsStore):
+        server, _ = _served(store, self._service())
+
+        reply = await self._call(server, 'Leo prefers small commits')
+
+        assert 'task_facts' not in reply
+
+    @pytest.mark.asyncio
+    async def test_no_task_store_is_unavailable(self):
+        server = create_mcp_server(self._service())
+
+        reply = await self._call(server, 'Task 12 is still pending')
+
+        assert reply['task_facts'] == NO_STORE
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_episode_gets_no_field_and_reads_no_task(self, store: TaskFactsStore):
+        service = self._service()
+        server, interceptor = _served(store, service)
+
+        reply = await self._call(server, 'Task 12 is still pending', temporal_context='someday')
+
+        assert reply.get('error_type') == 'ValidationError', reply
+        assert 'task_facts' not in reply
+        service.add_episode.assert_not_awaited()
         interceptor.get_task_facts.assert_not_awaited()
