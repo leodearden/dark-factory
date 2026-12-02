@@ -53,9 +53,11 @@ from fused_memory.middleware.pack_judge import (
     render_pack_member,
 )
 from fused_memory.middleware.pack_ledger import (
+    NOT_REJUDGED,
     PackLedger,
     PackMemberImage,
     PackProposal,
+    ProposalState,
     RunMode,
     RunStop,
     RunTally,
@@ -317,6 +319,29 @@ def _image(task: HeldTask) -> PackMemberImage:
     )
 
 
+def _fresh_images(
+    stored: PackProposal, held: Mapping[int, HeldTask],
+) -> tuple[PackMemberImage, ...] | None:
+    """Fresh images of *stored*'s members, or None when one left the pool or its text or deps moved."""
+    fresh: list[PackMemberImage] = []
+    for image in stored.members:
+        task = held.get(image.task_id)
+        if task is None:
+            return None
+        current = _image(task)
+        if (current.text_fp, current.dependencies) != (image.text_fp, image.dependencies):
+            return None
+        fresh.append(current)
+    return tuple(fresh)
+
+
+def _unjudged(
+    candidates: Iterable[CandidatePack], known: Mapping[str, ProposalState],
+) -> list[CandidatePack]:
+    """The candidates whose pack_key the ledger has not already judged (decision 10)."""
+    return [pack for pack in candidates if known.get(pack.pack_key) not in NOT_REJUDGED]
+
+
 def _survivor_first(survivor: int, member_ids: Iterable[int]) -> list[int]:
     return [survivor, *sorted(task_id for task_id in member_ids if task_id != survivor)]
 
@@ -497,13 +522,26 @@ class PackSweep:
         plan = await self._plan(root, settings)
         counts.held, counts.candidates = len(plan.held), len(plan.candidates)
         counts.exclusions = plan.exclusions
-        for pack in plan.candidates:
+        counts.reimaged = await self._reimage_stale(run.project_id, plan.held)
+        known = await asyncio.to_thread(self._ledger.known_pack_keys, run.project_id)
+        for pack in _unjudged(plan.candidates, known):
             rendered = [_rendered(plan.held[task_id], self._config.curator) for task_id in pack.members]
             verdict, call = await judge_pack(curator, pack, rendered, project_id=run.project_id)
             judged, groups = judgement_rows(pack, verdict, call, plan.held, run)
             await asyncio.to_thread(self._ledger.record_judgement, judged, groups, at=self._clock())
             counts.record(judged, groups)
         return None
+
+    async def _reimage_stale(self, project_id: str, held: Mapping[int, HeldTask]) -> int:
+        """Re-propose each stale proposal whose members are all held and unchanged; how many."""
+        stale = await asyncio.to_thread(self._ledger.stale_proposals, project_id)
+        reimaged = 0
+        for row in stale:
+            images = _fresh_images(row.proposal, held)
+            if images is not None:
+                await asyncio.to_thread(self._ledger.reimage, row.proposal_id, images, at=self._clock())
+                reimaged += 1
+        return reimaged
 
     async def _plan(self, root: str, settings: PackSweepConfig) -> PoolPlan:
         pending = await self._tasks.get_tasks(root, statuses=_PENDING_STATUSES, fields=_MEMBER_FIELDS)
