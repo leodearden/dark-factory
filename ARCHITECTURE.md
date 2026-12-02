@@ -768,10 +768,11 @@ and are not restated here.
   any other record to L1 (§6 has the full predicate). A newer live workflow
   on the same task does not keep a prior incarnation's L0 alive. The two are easily conflated — one reaps
   directories, the other reaps queue rows.
-- **Retry caps** bound every retryable failure mode (`requeue_cap=10`,
-  `transient_requeue_cap=10`, `max_consecutive_infra_resumes=3`,
-  `max_consecutive_merge_thrash=2`, `max_failure_signature_repeat=3`) — past
-  the cap, the task escalates instead of looping.
+- **Retry caps** bound every retryable failure mode (`requeue_cap`,
+  `transient_requeue_cap`, `max_consecutive_infra_resumes`,
+  `max_consecutive_merge_thrash`, `max_failure_signature_repeat`; shipped
+  values in `orchestrator/src/orchestrator/defaults.yaml`) — past the cap,
+  the task escalates instead of looping.
 - **Park-and-stop.** If 15 or more distinct tasks land in `blocked` within
   an hour, the scheduler pauses itself entirely (in-flight work and the
   merge queue drain, then dispatch halts) until a human calls
