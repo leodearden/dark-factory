@@ -23,8 +23,11 @@ from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
 from shared.followup_hold_records import FINDING_SET_HOLD_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, item_key
 
+from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.curator_types import render_declared_scope
 from fused_memory.models.reconciliation import EventType
+from fused_memory.models.scope import resolve_project_id
+from fused_memory.server.main import backfill_followup_holds_at_startup
 
 _AREA_FILES = ['src/app/a.py', 'src/app/b.py', 'src/app/c.py']
 _I1 = {'summary': 'The retry loop swallows the timeout', 'files': ['src/app/a.py']}
@@ -48,6 +51,11 @@ _BATCH_ITEMS = {
     'C': {'summary': 'The lock leaks on error', 'files': ['src/app/lock.py']},
 }
 _BATCH_TITLES = {'A': 'Retry loop swallows its timeout', 'B': 'Retry loop never backs off', 'C': 'Lock leaks on error'}
+
+
+_DEPLOY_DAY_STOCK = 1332
+"""The pending low follow-ups df held on deploy day, the population of PRD §2 that rows 14 and 17 name."""
+_PRE_DEPLOY_FOLLOWUP = {'source': 'agent-followup', 'spawn_context': 'agent_followup', 'spawned_from': '101'}
 
 
 class ScenarioOne(NamedTuple):
@@ -690,3 +698,46 @@ async def test_row_15_releasing_the_holder_promotes_its_three_held_tasks_by_huma
     events = await _promoted_events(stack)
     assert sorted(event['task_id'] for event in events) == sorted(held), events
     assert [event['by'] for event in events] == ['human'] * 3, events
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.asyncio
+async def test_rows_17_and_14_the_deploy_day_stock_is_held_once_and_its_holder_refuses_a_bare_cancel(
+    tmp_path: Path,
+) -> None:
+    async with built_stack(tmp_path) as stack:
+        seeded = [
+            await stack.seed(f'Pre-deploy follow-up {n}', dict(_PRE_DEPLOY_FOLLOWUP), priority='low')
+            for n in range(_DEPLOY_DAY_STOCK)
+        ]
+
+        await backfill_followup_holds_at_startup(FusedMemoryConfig(), stack.interceptor, [stack.root])
+
+        [holder] = await stack.holder_ids()
+        held = await stack.held_ids()
+        assert sorted(held) == sorted(seeded)
+        dependencies = {str(task['id']): task.get('dependencies') for task in (await stack.call('get_tasks'))['tasks']}
+        assert {task_id: [str(dep) for dep in dependencies[task_id]] for task_id in held} == {
+            task_id: [holder] for task_id in seeded
+        }
+        assert await stack.events(EventType.followup_hold_backfilled) == [
+            {'project_id': resolve_project_id(stack.root), 'count': _DEPLOY_DAY_STOCK},
+        ]
+        assert await stack.events(EventType.task_modified) == []
+        assert await stack.events(EventType.followup_held) == []
+
+    async with built_stack(tmp_path) as restarted:
+        await backfill_followup_holds_at_startup(FusedMemoryConfig(), restarted.interceptor, [restarted.root])
+
+        assert await restarted.held_ids() == held
+        backfilled = await restarted.events(EventType.followup_hold_backfilled)
+        assert [event['count'] for event in backfilled] == [_DEPLOY_DAY_STOCK, 0]
+
+        refused = await restarted.call('set_task_status', id=holder, status='cancelled')
+
+        assert (refused.get('error_type'), refused.get('held_count')) == (
+            'FollowupHolderProtectedError', _DEPLOY_DAY_STOCK,
+        ), refused
+        assert (await restarted.row(holder))['status'] == 'pending'
+        assert len(await restarted.events(EventType.followup_holder_protected)) == 1
+        assert await restarted.pending_escalations() == []

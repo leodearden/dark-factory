@@ -16,10 +16,15 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from _orch_helpers import HermeticMcpSession
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.followup_hold import FollowupHolders, hold_at_create, promote
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
+from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import EventType
+from fused_memory.models.scope import resolve_project_id
+from fused_memory.reconciliation.event_buffer import EventBuffer
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.scheduler import Scheduler
@@ -118,3 +123,50 @@ async def test_a_promoted_task_is_ready_while_its_holder_is_pending(scheduler: S
 
     assert minted.holder['status'] == 'pending'
     assert _eligible(scheduler, promoted, minted.status_map()) is True
+
+
+async def _store_rows(minted: _Minted) -> list[dict[str, Any]]:
+    return (await minted.backend.get_tasks(minted.root))['tasks']
+
+
+async def _dispatch_candidates(tmp_path: Path, rows: list[dict[str, Any]]) -> list[str]:
+    """Every task id a fresh scheduler over *rows* hands out through acquire_next, until it has none."""
+    scheduler = Scheduler(OrchestratorConfig(project_root=tmp_path), mcp_session=HermeticMcpSession(tasks=rows))
+    scheduler.finish_startup()
+    acquired: list[str] = []
+    while (assignment := await scheduler.acquire_next()) is not None:
+        acquired.append(assignment.task_id)
+        assert len(acquired) <= len(rows), acquired
+    return acquired
+
+
+async def _add_dependency_through_the_interceptor(minted: _Minted, tmp_path: Path, task_id: str, depends_on: str) -> None:
+    event_buffer = EventBuffer(db_path=tmp_path / 'events.db')
+    await event_buffer.initialize()
+    interceptor = TaskInterceptor(
+        minted.backend, None, event_buffer,
+        prefix_registry=ProjectPrefixRegistry(project_to_root={resolve_project_id(minted.root): minted.root}),
+    )
+    try:
+        answer = await interceptor.add_dependency(task_id, depends_on, minted.root)
+    finally:
+        await interceptor.close()
+        await event_buffer.close()
+    assert 'error' not in answer, answer
+
+
+@pytest.mark.asyncio
+async def test_row_18_the_held_task_is_a_candidate_only_once_promoted_and_the_holder_never(
+    tmp_path: Path, minted: _Minted,
+) -> None:
+    created = await minted.backend.add_task(
+        project_root=minted.root, title='Ship the retry budget', description='A pending medium task.',
+        priority='medium', metadata=json.dumps({'files': ['src/app/budget.py']}),
+    )
+    dependent, held = str(created['id']), str(minted.held['id'])
+
+    assert await _dispatch_candidates(tmp_path, await _store_rows(minted)) == [dependent]
+
+    await _add_dependency_through_the_interceptor(minted, tmp_path, dependent, held)
+
+    assert await _dispatch_candidates(tmp_path, await _store_rows(minted)) == [held]
