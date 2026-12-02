@@ -2787,7 +2787,7 @@ async def invoke_with_cap_retry(
         # (decision 7 "claude-backend scope only"): a non-claude backend
         # (codex/gemini) never touches the OAuth account pool's model-scoped
         # caps, satisfying B8 (account-level caps are scoped separately, by
-        # ACCOUNT_POOL_BACKENDS). Lazy import mirrors the invocation_outcome
+        # _spends_leased_account). Lazy import mirrors the invocation_outcome
         # import below to avoid the usage_gate<->cli_invoke cycle.
         # getattr(...,'_config',None) is None for a spec'd MagicMock gate and
         # scope_for(m, <no config>) is None, so every existing mock-based suite
@@ -3015,7 +3015,7 @@ async def invoke_with_cap_retry(
                     _reset_for_fresh_retry(invoke_kwargs, original_prompt)
                     continue  # __aexit__ releases probe slot
 
-                if isinstance(outcome, CapHit) and backend not in ACCOUNT_POOL_BACKENDS:
+                if isinstance(outcome, CapHit) and not spends_leased_account:
                     slot.confirm(result.cost_usd)
                     consecutive_cap_hits += 1
                     wait = _backend_window_wait_secs(
@@ -3024,8 +3024,8 @@ async def invoke_with_cap_retry(
                     _reset_for_fresh_retry(invoke_kwargs, original_prompt)
                     logger.warning(
                         f'{label}: {backend} cap hit ({outcome.reason}; resets_at='
-                        f'{outcome.resets_at}) is not a Claude account cap — sleeping '
-                        f'{wait:.0f}s then retrying fresh on account {account_name}',
+                        f"{outcome.resets_at}) is not the leased Claude account's cap — "
+                        f'sleeping {wait:.0f}s then retrying fresh on account {account_name}',
                     )
                     now = time.monotonic()
                     _check_cap_wait(now, now - retry_start, wait, consecutive_cap_hits)
@@ -3033,7 +3033,7 @@ async def invoke_with_cap_retry(
                     continue
 
                 if (
-                    backend in ACCOUNT_POOL_BACKENDS
+                    spends_leased_account
                     and not result.success
                     and slot.detect_cap_hit(result.stderr, result.output, backend=backend)
                 ):
@@ -3264,7 +3264,7 @@ async def invoke_with_cap_retry(
                 # the retry loop can wait / fail over instead of silently returning a
                 # useless "success" to the caller.
                 if (
-                    backend in ACCOUNT_POOL_BACKENDS
+                    spends_leased_account
                     and not result.success  # is_error=true → success=False after fix 2
                     and result.cost_usd == 0
                     and result.turns <= 1
