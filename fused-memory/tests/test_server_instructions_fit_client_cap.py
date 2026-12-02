@@ -11,26 +11,26 @@ still measured by what it actually sends.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from fastmcp import Client
+from mcp.server.fastmcp import FastMCP
 from shared.mcp_server_instructions import CLIENT_INSTRUCTIONS_CAP
 
 from fused_memory.server.recon_report import ReconReportState, create_recon_report_server
 from fused_memory.server.tools import create_mcp_server
 
 
-def _recon_report_server() -> Any:
+def _recon_report_server() -> FastMCP:
     return create_recon_report_server(ReconReportState(ttl_seconds=300, clock=lambda: 0.0))
 
 
-def _fused_memory_server() -> Any:
+def _fused_memory_server() -> FastMCP:
     return create_mcp_server(AsyncMock())
 
 
-async def served_instructions(build_server: Callable[[], Any]) -> str | None:
+async def served_instructions(build_server: Callable[[], FastMCP]) -> str | None:
     """The instructions a client receives at initialize."""
     async with Client(build_server()) as client:
         assert client.initialize_result is not None, 'the MCP handshake did not complete'
