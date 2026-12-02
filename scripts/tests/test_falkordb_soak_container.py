@@ -12,6 +12,7 @@ in for time.
 
 import dataclasses
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -454,3 +455,166 @@ class TestRemove:
 
         assert rc != 0
         assert docker.commands == []
+
+
+SOURCE = "docker-falkordb-1"
+SOURCE_INFO_DEFAULTS = {
+    "loading": "0",
+    "aof_enabled": "1",
+    "rdb_bgsave_in_progress": "0",
+    "aof_rewrite_in_progress": "0",
+    "aof_rewrite_scheduled": "0",
+    "rdb_saves": "200",
+    "aof_rewrites": "7",
+    "rdb_last_bgsave_status": "ok",
+    "aof_last_bgrewrite_status": "ok",
+    "aof_last_write_status": "ok",
+}
+LIVE_MANIFEST = (
+    "file appendonly.aof.6.base.rdb seq 6 type h\n"
+    "file appendonly.aof.7.base.rdb seq 7 type b\n"
+    "file appendonly.aof.7.incr.aof seq 7 type i startoffset 0\n"
+)
+LIVE_FILES = {
+    "dump.rdb": b"dump-200",
+    "appendonlydir/appendonly.aof.6.base.rdb": b"superseded",
+    "appendonlydir/appendonly.aof.7.base.rdb": b"base-7-bytes",
+    "appendonlydir/appendonly.aof.7.incr.aof": b"incr-7-more-bytes",
+    "appendonlydir/appendonly.aof.manifest": LIVE_MANIFEST.encode(),
+}
+WRITE_COMMANDS = ("BGSAVE", "BGREWRITEAOF", "SAVE", "SET", "FLUSHALL", "SHUTDOWN")
+
+
+class FakeSource:
+    """A running server whose data dir is a host dir; each INFO read answers the next of ``infos``
+    (the last one repeating), each a change over SOURCE_INFO_DEFAULTS."""
+
+    def __init__(self, host_dir: Path, *infos: dict[str, str]) -> None:
+        self.host_dir = host_dir
+        self.infos = list(infos) or [{}]
+        self.commands: list[tuple[str, ...]] = []
+        self._reads = 0
+
+    def __call__(self, argv: Sequence[str]) -> CommandResult:
+        command = tuple(argv)
+        self.commands.append(command)
+        if command == ("docker", "inspect", SOURCE):
+            return CommandResult(0, json.dumps([self._inspect()]), "")
+        if command == ("docker", "exec", SOURCE, "redis-cli", "--json", "CONFIG", "GET",
+                       "appendonly", "dir", "appenddirname", "appendfilename"):
+            config = {"appendonly": "yes", "dir": "/var/lib/falkordb/data",
+                      "appenddirname": "appendonlydir", "appendfilename": "appendonly.aof"}
+            return CommandResult(0, json.dumps(config) + "\n", "")
+        if command == ("docker", "exec", SOURCE, "redis-cli", "INFO", "persistence"):
+            info = {**SOURCE_INFO_DEFAULTS, **self.infos[min(self._reads, len(self.infos) - 1)]}
+            self._reads += 1
+            return CommandResult(0, "# Persistence\r\n" + "".join(f"{k}:{v}\r\n" for k, v in info.items()), "")
+        raise AssertionError(f"unexpected command {command!r}")
+
+    def _inspect(self) -> dict:
+        return {
+            "State": {"Status": "running"},
+            "Mounts": [{"Type": "bind", "Source": str(self.host_dir), "Destination": "/var/lib/falkordb/data"}],
+            "Config": {"Env": ["REDIS_ARGS=--appendonly yes --appendfsync everysec"]},
+        }
+
+
+@pytest.fixture
+def live_dir(tmp_path: Path) -> Path:
+    host_dir = tmp_path / "live"
+    for index, (relative, data) in enumerate(LIVE_FILES.items()):
+        path = host_dir / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        mtime_ns = (1_793_000_000 + index) * 10**9
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+    return host_dir
+
+
+def _copy_out(source: FakeSource, dest: Path, out: Path) -> int:
+    return main(["copy-out", "--source-container", SOURCE, "--dest", str(dest), "--out", str(out)], run=source)
+
+
+class TestCopyOut:
+    def test_copies_dump_manifest_and_exactly_the_loaded_aof_files_keeping_mtimes(
+            self, live_dir: Path, tmp_path: Path) -> None:
+        dest = tmp_path / "copy"
+
+        rc = _copy_out(FakeSource(live_dir), dest, tmp_path / "rec.json")
+
+        assert rc == 0
+        copied = sorted(str(path.relative_to(dest)) for path in dest.rglob("*") if path.is_file())
+        assert copied == [
+            "appendonlydir/appendonly.aof.7.base.rdb",
+            "appendonlydir/appendonly.aof.7.incr.aof",
+            "appendonlydir/appendonly.aof.manifest",
+            "dump.rdb",
+        ]
+        for relative in copied:
+            assert (dest / relative).read_bytes() == (live_dir / relative).read_bytes()
+            assert (dest / relative).stat().st_mtime_ns == (live_dir / relative).stat().st_mtime_ns
+
+    def test_issues_only_reads(self, live_dir: Path, tmp_path: Path) -> None:
+        source = FakeSource(live_dir)
+
+        _copy_out(source, tmp_path / "copy", tmp_path / "rec.json")
+
+        execs = [command[3:] for command in source.commands if command[:2] == ("docker", "exec")]
+        assert set(execs) == {
+            ("redis-cli", "INFO", "persistence"),
+            ("redis-cli", "--json", "CONFIG", "GET", "appendonly", "dir", "appenddirname", "appendfilename"),
+        }
+        for command in source.commands:
+            words = {word.upper() for word in command}
+            assert not words & set(WRITE_COMMANDS), command
+            assert not any(word.upper().startswith("GRAPH.") for word in command), command
+            assert ("CONFIG" not in words) or ("SET" not in words), command
+
+    @pytest.mark.parametrize("infos", [
+        ({}, {"aof_rewrites": "8"}),
+        ({"aof_rewrite_in_progress": "1"}, {}),
+        ({}, {"aof_rewrite_in_progress": "1"}),
+        ({"aof_rewrite_scheduled": "1"}, {}),
+        ({}, {"aof_rewrite_scheduled": "1"}),
+    ])
+    def test_refuses_a_rewrite_around_the_copy_leaving_no_manifest(
+            self, live_dir: Path, tmp_path: Path, infos: tuple[dict[str, str], ...]) -> None:
+        dest = tmp_path / "copy"
+        stale = dest / "appendonlydir" / "appendonly.aof.manifest"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("file appendonly.aof.1.base.rdb seq 1 type b\n")
+
+        rc = _copy_out(FakeSource(live_dir, *infos), dest, tmp_path / "rec.json")
+
+        assert rc != 0
+        assert not stale.exists()
+        assert not (tmp_path / "rec.json").exists()
+
+    def test_accepts_an_rdb_save_landing_during_the_copy_and_records_both_counters(
+            self, live_dir: Path, tmp_path: Path) -> None:
+        out = tmp_path / "rec.json"
+
+        rc = _copy_out(FakeSource(live_dir, {}, {"rdb_saves": "201"}), tmp_path / "copy", out)
+
+        assert rc == 0
+        record = _record(out)
+        assert (record["before"]["rdb_saves"], record["after"]["rdb_saves"]) == (200, 201)
+        assert (record["before"]["aof_rewrites"], record["after"]["aof_rewrites"]) == (7, 7)
+
+    def test_record_names_source_files_and_sizes(self, live_dir: Path, tmp_path: Path) -> None:
+        out = tmp_path / "rec.json"
+        dest = tmp_path / "copy"
+
+        _copy_out(FakeSource(live_dir), dest, out)
+
+        record = _record(out)
+        assert record["source_container"] == SOURCE
+        assert record["host_dir"] == str(live_dir)
+        assert record["dest"] == str(dest)
+        assert record["files"] == {
+            "dump.rdb": len(LIVE_FILES["dump.rdb"]),
+            "appendonlydir/appendonly.aof.7.base.rdb": len(LIVE_FILES["appendonlydir/appendonly.aof.7.base.rdb"]),
+            "appendonlydir/appendonly.aof.7.incr.aof": len(LIVE_FILES["appendonlydir/appendonly.aof.7.incr.aof"]),
+            "appendonlydir/appendonly.aof.manifest": len(LIVE_MANIFEST),
+        }
+        assert record["manifest"] == LIVE_MANIFEST
