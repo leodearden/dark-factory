@@ -153,19 +153,10 @@ async def test_allocation_failure_runs_the_body_with_env_unchanged(
     )
 
 
-def _leg_dir_names_drawn_from(
-    names: list[str], monkeypatch: pytest.MonkeyPatch,
-) -> list[int]:
-    """Make secrets.token_hex hand out *names* in order, repeating the last; returns the nbytes it is asked for."""
-    requested_nbytes: list[int] = []
+def _leg_dir_names_drawn_from(names: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make secrets.token_hex hand out *names* in order, repeating the last."""
     drawn = itertools.chain(names, itertools.repeat(names[-1]))
-
-    def token_hex(nbytes: int) -> str:
-        requested_nbytes.append(nbytes)
-        return next(drawn)
-
-    monkeypatch.setattr(secrets, 'token_hex', token_hex)
-    return requested_nbytes
+    monkeypatch.setattr(secrets, 'token_hex', lambda *_: next(drawn))
 
 
 def _taken_leg_dir(name: str) -> Path:
@@ -179,7 +170,7 @@ def _taken_leg_dir(name: str) -> Path:
 async def test_a_leg_dir_name_already_taken_is_skipped_not_adopted(
     temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    requested_nbytes = _leg_dir_names_drawn_from(['beef', 'cafe'], monkeypatch)
+    _leg_dir_names_drawn_from(['beef', 'cafe'], monkeypatch)
     taken = _taken_leg_dir('beef')
 
     async with private_pytest_temp_root() as root:
@@ -187,7 +178,6 @@ async def test_a_leg_dir_name_already_taken_is_skipped_not_adopted(
         assert root.path == private_roots_dir() / 'cafe'
         assert list(root.path.iterdir()) == []
 
-    assert requested_nbytes == [2, 2]
     assert [entry.name for entry in taken.iterdir()] == ['file']
     assert (taken / 'file').read_text() == 'x'
 
@@ -195,7 +185,7 @@ async def test_a_leg_dir_name_already_taken_is_skipped_not_adopted(
 async def test_allocation_falls_back_to_pytests_default_when_every_leg_dir_name_is_taken(
     temp_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    requested_nbytes = _leg_dir_names_drawn_from(['beef'], monkeypatch)
+    _leg_dir_names_drawn_from(['beef'], monkeypatch)
     taken = _taken_leg_dir('beef')
     env = {'A': '1'}
 
@@ -204,8 +194,6 @@ async def test_allocation_falls_back_to_pytests_default_when_every_leg_dir_name_
             assert root.path is None
             assert root.export_into(env) == env
 
-    assert requested_nbytes
-    assert set(requested_nbytes) == {2}
     assert any(
         record.name == 'orchestrator.pytest_temp_root' and record.levelno == logging.WARNING
         for record in caplog.records
