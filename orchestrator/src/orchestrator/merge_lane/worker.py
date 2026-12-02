@@ -274,7 +274,11 @@ from orchestrator.merge_lane.verify_failure_outcome import (
     DryRunInvestigationHandles,
     transient_infra_reason,
 )
-from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_lane.vouching_verdict import (
+    ORDINARY_LANDING,
+    LandingAttribution,
+    VouchingVerdict,
+)
 from orchestrator.merge_verify_facts import (
     ChainDepthReason,
 )
@@ -2247,18 +2251,17 @@ async def _journal_landed_then_advance(
     advanced_sha: str,
     merge_wt: Path | None,
     request_id: str | None = None,
-    landed_via_chain: int | None = None,
-    vouched_by: VouchingVerdict | None = None,
+    attribution: LandingAttribution = ORDINARY_LANDING,
     **advance_kwargs: Any,
 ) -> AdvanceOutcome:
     """Record a LandedRow, THEN advance main — single-sourced write-ahead
     ordering (PRD WA-1) shared by BOTH CAS advance sites (single-branch
     ``_finalize_inflight`` and train ``_do_train_merge``).
 
-    The row also says which request is landing (*request_id*) and the chain
-    facts its ``merge_finalized`` will carry (*landed_via_chain*,
-    *vouched_by*), so startup recovery can finalize a landing that a SIGTERM
-    cut off between this advance and the request's resolve (task 7810).
+    The row also says which request is landing (*request_id*) and how its
+    landing counts (*attribution*, the value the caller also stamps on its
+    outcome), so startup recovery can finalize a landing that a SIGTERM cut
+    off between this advance and the request's resolve (task 7810).
 
     *advanced_sha* is the pre-advance SHA about to become main — the value
     knowable write-ahead, not ``advance_main``'s return value — and doubles
@@ -2297,8 +2300,7 @@ async def _journal_landed_then_advance(
             advanced_sha=advanced_sha,
             landed_at=time.time(),
             request_id=request_id,
-            landed_via_chain=landed_via_chain,
-            vouched_by=vouched_by,
+            attribution=attribution,
         ))
     return await git_ops.advance_main(advanced_sha, merge_wt, **advance_kwargs)
 
@@ -13931,6 +13933,7 @@ class SpeculativeMergeWorker:
 
         expected_main = head_sha
         landed = 0
+        attribution = LandingAttribution(landed_via_chain=1, vouched_by=verdict)
         for task_id, merge_commit in chain.links:
             taken = self._intake.take_buffered(task_id)
             if taken is None:
@@ -13965,8 +13968,7 @@ class SpeculativeMergeWorker:
                     branch_tip_sha=branch_tip,
                     advanced_sha=merge_commit,
                     request_id=link_req.request_id,
-                    landed_via_chain=1,
-                    vouched_by=verdict,
+                    attribution=attribution,
                     # None, deliberately: see _journal_landed_then_advance's own
                     # note.  A link's tree is the one the tip verdict covered, so
                     # opting out of advance_main's rebase-retry is the point — a
@@ -14031,7 +14033,7 @@ class SpeculativeMergeWorker:
                 # Same ONE-per-landed-item unit as the head's stamp, and the same
                 # placement rule: before the resolve, because the resolve is what
                 # freezes the `merge_finalized` payload.
-                outcome = dataclasses.replace(outcome, landed_via_chain=1).landed_on(verdict)
+                outcome = outcome.attributed(attribution)
                 # ── CONSERVATION: a chain consumes NO per-item permits ──────
                 # This is the link's WHOLE retirement, and the absence below is
                 # deliberate: `_resolve_or_drop_abandoned` resolves the future
@@ -14959,6 +14961,7 @@ class SpeculativeMergeWorker:
         merge_wt = candidate.merge_wt
         merge_commit = candidate.verified_commit
         _vr_spec_warm = candidate.spec_warm
+        attribution = entry.landing_attribution
         while True:
             # Write-ahead (PRD WA-1): record a LandedRow into the durable
             # outbox BEFORE advancing main — single-sourced via the shared
@@ -14972,8 +14975,7 @@ class SpeculativeMergeWorker:
                 advanced_sha=candidate.sha,
                 merge_wt=merge_wt,
                 request_id=req.request_id,
-                landed_via_chain=entry.landed_via_chain_stamp,
-                vouched_by=entry.vouched_by,
+                attribution=attribution,
                 branch=req.branch.full_name,
                 max_attempts=req.config.max_advance_attempts,
                 expected_main=item.base_sha,
@@ -14983,7 +14985,7 @@ class SpeculativeMergeWorker:
 
             if result == 'advanced':
                 await self._land_advanced_candidate(
-                    entry, candidate, adv_outcome.advanced_sha,
+                    entry, candidate, adv_outcome.advanced_sha, attribution,
                 )
                 return True
 
@@ -15062,11 +15064,16 @@ class SpeculativeMergeWorker:
             _emit_merge_attempt(self._event_store, req.task_id, OutcomeKind.cas_retry, attempt=total, duration_ms=_elapsed_ms(item.started_monotonic))
 
     async def _land_advanced_candidate(
-        self, entry: InflightEntry, candidate: LandingCandidate, advanced_sha: str | None,
+        self,
+        entry: InflightEntry,
+        candidate: LandingCandidate,
+        advanced_sha: str | None,
+        attribution: LandingAttribution,
     ) -> None:
         """Finish a *candidate* the CAS has just put on main: release the commits it
-        superseded through docs-class gates, resolve its request, run the
-        post-landing hooks, then land the rest of its chain in order."""
+        superseded through docs-class gates, resolve its request carrying the
+        *attribution* its write-ahead row journaled, run the post-landing hooks,
+        then land the rest of its chain in order."""
         self._dead_base_commits.release_landed_modulo_docs(*candidate.docs_superseded)
         item = candidate.item
         req = item.request
@@ -15106,9 +15113,7 @@ class SpeculativeMergeWorker:
         # is the only verify it landed on.  An ordinary sequential
         # landing keeps the field absent and falls out of the
         # canary's filter.
-        outcome = dataclasses.replace(
-            outcome, landed_via_chain=entry.landed_via_chain_stamp,
-        ).landed_on(entry.vouched_by)
+        outcome = outcome.attributed(attribution)
         self._resolve_or_drop_abandoned(req, outcome)
         if outcome.status == 'done':
             # ι=1894: record clean landing, pop drift base for this req

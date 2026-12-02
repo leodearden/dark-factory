@@ -43,7 +43,11 @@ from typing import Any
 from shared import safe_io
 from shared.safe_io import load_json_or_warn
 
-from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_lane.vouching_verdict import (
+    ORDINARY_LANDING,
+    LandingAttribution,
+    VouchingVerdict,
+)
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -56,10 +60,10 @@ class LandedRow:
     same ``task_id`` replaces the LandedOutbox entry wholesale (WA-2) rather
     than mutating a field in place.
 
-    ``request_id``, ``landed_via_chain`` and ``vouched_by`` say which request
-    landed and on whose verdict, so startup recovery can finalize a landing
-    cut off before its request resolved (task 7810). A row journaled before
-    they existed loads with all three ``None``.
+    ``request_id`` and ``attribution`` say which request landed and how its
+    landing counts, so startup recovery can finalize a landing cut off before
+    its request resolved (task 7810). A row journaled before they existed
+    loads with no ``request_id`` and as an ordinary landing.
     """
 
     task_id: str
@@ -67,19 +71,19 @@ class LandedRow:
     advanced_sha: str
     landed_at: float
     request_id: str | None = None
-    landed_via_chain: int | None = None
-    vouched_by: VouchingVerdict | None = None
+    attribution: LandingAttribution = ORDINARY_LANDING
 
 
 def _encode_row(row: LandedRow) -> dict[str, Any]:
     """The journal form of *row*, keyed under its ``task_id`` by the outbox."""
+    vouch = row.attribution.vouched_by
     return {
         'branch_tip_sha': row.branch_tip_sha,
         'advanced_sha': row.advanced_sha,
         'landed_at': row.landed_at,
         'request_id': row.request_id,
-        'landed_via_chain': row.landed_via_chain,
-        'vouched_by': row.vouched_by.to_wire() if row.vouched_by else None,
+        'landed_via_chain': row.attribution.landed_via_chain,
+        'vouched_by': vouch.to_wire() if vouch else None,
     }
 
 
@@ -87,11 +91,11 @@ def _decode_row(task_id: str, raw: dict[str, Any]) -> LandedRow:
     """Rebuild the row :func:`_encode_row` wrote; ``TypeError``/``ValueError`` on drift."""
     fields = dict(raw)
     vouch = fields.pop('vouched_by', None)
-    return LandedRow(
-        task_id=task_id,
+    attribution = LandingAttribution(
+        landed_via_chain=fields.pop('landed_via_chain', None),
         vouched_by=None if vouch is None else VouchingVerdict.from_wire(vouch),
-        **fields,
     )
+    return LandedRow(task_id=task_id, attribution=attribution, **fields)
 
 
 class LandedOutbox:

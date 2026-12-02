@@ -1,4 +1,5 @@
-"""The identity of the verify a request landed on when it was not its own (task 7810)."""
+"""Whose verify a landing rested on, and whether it counts toward a deep verify's
+yield (task 7810)."""
 
 from __future__ import annotations
 
@@ -36,6 +37,26 @@ class VouchingVerdict:
             merge_sha=_non_empty_str(raw, 'merge_sha'),
             host=host,
         )
+
+
+@dataclass(frozen=True)
+class LandingAttribution:
+    """How one landing counts, decided once and written into both of its records.
+
+    ``landed_via_chain`` is ``1`` when the landing is part of a deep verify's
+    yield, else ``None``.  ``vouched_by`` names the verify it landed on when
+    that was not its own.  The two are independent: a chain's owner counts
+    toward the yield on its own verdict.  The write-ahead landed row journals
+    this value and the request's outcome carries it, so a landing finalized
+    live and one finalized at the next start agree.
+    """
+
+    landed_via_chain: int | None = None
+    vouched_by: VouchingVerdict | None = None
+
+
+ORDINARY_LANDING = LandingAttribution()
+"""A sequential landing on its own verify: no chain yield, no vouch."""
 
 
 def finalized_fields(verdict: VouchingVerdict | None) -> dict[str, str | None]:

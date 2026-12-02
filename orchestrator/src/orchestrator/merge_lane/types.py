@@ -32,7 +32,11 @@ from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvi
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
-from orchestrator.merge_lane.vouching_verdict import VouchingVerdict, finalized_fields
+from orchestrator.merge_lane.vouching_verdict import (
+    LandingAttribution,
+    VouchingVerdict,
+    finalized_fields,
+)
 from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
@@ -1301,12 +1305,19 @@ class MergeOutcome:
         """This outcome, landed on *verdict*'s green rather than its own verify.
 
         The ONE write site of :attr:`vouched_by`: every path that lands a
-        request on another verify's green calls it (the adopted head, the
-        chain link, the startup recovery, and any later adoption path).
+        request on another verify's green reaches it through
+        :meth:`attributed` (the adopted head, the chain link, the startup
+        recovery, and any later adoption path).
         """
         if verdict is None:
             return self
         return dataclasses.replace(self, vouched_by=verdict)
+
+    def attributed(self, attribution: LandingAttribution) -> MergeOutcome:
+        """This outcome carrying *attribution*, the value its landing journaled."""
+        return dataclasses.replace(
+            self, landed_via_chain=attribution.landed_via_chain,
+        ).landed_on(attribution.vouched_by)
 
 
 @dataclass
@@ -2269,16 +2280,14 @@ class InflightEntry:
         return self.vouched_by is not None
 
     @property
-    def lands_via_chain(self) -> bool:
-        """Whether this entry's landing counts toward a deep verify's yield:
-        it dispatched a non-empty chain, or was adopted on a green tip (task 7810)."""
-        return self.chain_adopted or (self.chain is not None and bool(self.chain.links))
-
-    @property
-    def landed_via_chain_stamp(self) -> int | None:
-        """The ``landed_via_chain`` this entry's landing carries: 1 when
-        :attr:`lands_via_chain`, else absent."""
-        return 1 if self.lands_via_chain else None
+    def landing_attribution(self) -> LandingAttribution:
+        """How this entry's landing counts (task 7810): toward a deep verify's
+        yield when it dispatched a non-empty chain or was adopted on a green
+        tip, and on that tip's verdict when adopted."""
+        via_chain = self.chain_adopted or (self.chain is not None and bool(self.chain.links))
+        return LandingAttribution(
+            landed_via_chain=1 if via_chain else None, vouched_by=self.vouched_by,
+        )
 
     @property
     def pending_task(self) -> asyncio.Task[object] | None:

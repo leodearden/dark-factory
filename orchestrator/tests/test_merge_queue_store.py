@@ -49,7 +49,7 @@ from orchestrator.merge_lane.types import (
     QueuedBranch,
     TerminalOutcomeRecord,
 )
-from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_lane.vouching_verdict import LandingAttribution, VouchingVerdict
 from orchestrator.merge_lane.worker import GroupMergeRequest, MergeRequest, patch_content_contained
 
 # ---------------------------------------------------------------------------
@@ -523,7 +523,8 @@ def _journaled_on_main(tmp_path: Path) -> tuple[OrchestratorConfig, MergeQueueSt
 def _landed_row(task_id: str, request_id: str) -> LandedRow:
     return LandedRow(
         task_id=task_id, branch_tip_sha='sha-branch-tip', advanced_sha=_LANDED_SHA,
-        landed_at=0.0, request_id=request_id, landed_via_chain=1, vouched_by=_TIPS_VOUCH,
+        landed_at=0.0, request_id=request_id,
+        attribution=LandingAttribution(landed_via_chain=1, vouched_by=_TIPS_VOUCH),
     )
 
 

@@ -617,9 +617,7 @@ async def _finalize_dropped_landing(
             return False
         if _finalized_done(event_store, record.request_id):
             return False
-        outcome = MergeOutcome(
-            'done', merge_sha=row.advanced_sha, landed_via_chain=row.landed_via_chain,
-        ).landed_on(row.vouched_by)
+        outcome = MergeOutcome('done', merge_sha=row.advanced_sha).attributed(row.attribution)
         finalized = TerminalOutcomeRecord.of_outcome(
             request_id=record.request_id,
             task_id=record.task_id,

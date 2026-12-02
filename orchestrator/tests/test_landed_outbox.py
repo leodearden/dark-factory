@@ -38,7 +38,11 @@ import pytest
 
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow
-from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_lane.vouching_verdict import (
+    ORDINARY_LANDING,
+    LandingAttribution,
+    VouchingVerdict,
+)
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
 # ---------------------------------------------------------------------------
@@ -424,8 +428,10 @@ class TestLandedRowChainFacts:
             advanced_sha='bbb',
             landed_at=123.0,
             request_id='mr-link',
-            landed_via_chain=1,
-            vouched_by=VouchingVerdict(request_id='mr-tip', merge_sha='tipsha', host='laptop'),
+            attribution=LandingAttribution(
+                landed_via_chain=1,
+                vouched_by=VouchingVerdict(request_id='mr-tip', merge_sha='tipsha', host='laptop'),
+            ),
         )
 
         LandedOutbox(path).record(row)
@@ -445,7 +451,7 @@ class TestLandedRowChainFacts:
 
         assert row == LandedRow(
             task_id='7', branch_tip_sha='a', advanced_sha='b', landed_at=1.0,
-            request_id=None, landed_via_chain=None, vouched_by=None,
+            request_id=None, attribution=ORDINARY_LANDING,
         )
 
     @pytest.mark.parametrize(
