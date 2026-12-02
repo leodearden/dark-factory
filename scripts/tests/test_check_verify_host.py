@@ -19,7 +19,7 @@ DEPLOY = Path(__file__).resolve().parents[1] / 'deploy'
 CHECKER = DEPLOY / 'check_verify_host.py'
 CONTRACT = DEPLOY / 'verify_host_contract.py'
 CLI_TIMEOUT = cli_timeout_from_env('CHECK_VERIFY_HOST_TEST_TIMEOUT')
-VERDICTS = {'ok', 'fail', 'warn'}
+VERDICTS = {'ok', 'fail', 'warn', 'waived'}
 
 
 class Host:
@@ -80,6 +80,14 @@ hosts:
         shutil.copyfile(rendered / 'wrapper.sh', self.wrapper)
         self.wrapper.chmod(0o755)
 
+    def waive(self, reasons: dict[str, str]) -> None:
+        head, tail = self.roster.read_text().split('  box:\n', 1)
+        self.roster.write_text(f'{head}  box:\n    waived: {json.dumps(reasons)}\n{tail}')
+
+    def hold_an_agent_credential(self) -> None:
+        (self.tmp / '.claude').mkdir()
+        (self.tmp / '.claude' / '.credentials.json').write_text('{}')
+
     def check(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(CHECKER), *args], env={**self.env, **env},
@@ -112,7 +120,7 @@ def test_the_checkers_rows_are_the_contract_table(host: Host) -> None:
     rows = json.loads(proc.stdout)['rows']
     assert [row['requirement'] for row in rows] == _table_ids()
     for row in rows:
-        assert set(row) == {'requirement', 'verdict', 'observed', 'needed'}
+        assert set(row) == {'requirement', 'verdict', 'observed', 'needed', 'waiver_reason'}
         assert row['verdict'] in VERDICTS
 
 
@@ -131,11 +139,49 @@ def test_a_per_host_yaml_equal_to_the_render_is_ok_and_one_edited_byte_fails(hos
 
 
 def test_an_agent_credential_file_fails_the_check(host: Host) -> None:
-    (host.tmp / '.claude').mkdir()
-    (host.tmp / '.claude' / '.credentials.json').write_text('{}')
+    host.hold_an_agent_credential()
     returncode, rows = host.rows()
     assert rows['no_credentials']['verdict'] == 'fail'
     assert returncode == 1
+
+
+def test_waiving_every_failing_row_exits_0_and_reports_each_as_waived(host: Host) -> None:
+    host.hold_an_agent_credential()
+    returncode, before = host.rows()
+    failing = {row_id for row_id, row in before.items() if row['verdict'] == 'fail'}
+    assert 'no_credentials' in failing
+    assert returncode == 1
+    reasons = {row_id: f'ruled exception for {row_id}' for row_id in failing}
+    host.waive(reasons)
+    returncode, after = host.rows()
+    assert returncode == 0
+    for row_id, row in after.items():
+        if row_id in failing:
+            assert (row['verdict'], row['waiver_reason']) == ('waived', reasons[row_id]), row_id
+            assert row['observed'] == before[row_id]['observed'], row_id
+        else:
+            assert row['waiver_reason'] is None, row_id
+    assert '.credentials.json' in after['no_credentials']['observed']
+
+
+def test_a_waiver_does_not_hide_an_unwaived_fail(host: Host) -> None:
+    host.hold_an_agent_credential()
+    host.waive({'per_host_yaml': 'waived while it passes'})
+    returncode, rows = host.rows()
+    assert returncode == 1
+    assert rows['no_credentials']['verdict'] == 'fail'
+    assert (rows['per_host_yaml']['verdict'], rows['per_host_yaml']['waiver_reason']) == ('ok', None)
+
+
+def test_the_text_table_shows_a_waived_rows_verdict_and_reason(host: Host) -> None:
+    host.hold_an_agent_credential()
+    reason = 'operator laptop, ruled 2026-11-28'
+    host.waive({'no_credentials': reason})
+    lines = host.check('box', '--roster', str(host.roster)).stdout.splitlines()
+    assert len(lines) == 1 + len(_table_ids())
+    (line,) = (line for line in lines[1:] if line.split()[0] == 'no_credentials')
+    assert line.split()[1] == 'waived'
+    assert reason in line
 
 
 def test_a_checkout_refusing_pushes_to_its_branch_fails(host: Host) -> None:
@@ -189,6 +235,15 @@ def test_no_way_to_locate_the_roster_exits_2_naming_the_variables(host: Host) ->
     assert proc.returncode == 2
     assert 'Traceback' not in proc.stderr
     assert 'ORCH_VERIFY_HOSTS_FILE' in proc.stderr
+
+
+def test_a_waiver_naming_no_requirement_exits_2(host: Host) -> None:
+    host.waive({'memry': 'typo'})
+    proc = host.check('box', '--roster', str(host.roster))
+    assert proc.returncode == 2
+    assert 'memry' in proc.stderr
+    assert 'Traceback' not in proc.stderr
+    assert proc.stdout == ''
 
 
 def test_a_malformed_roster_exits_2_rather_than_reporting_no_hosts(host: Host) -> None:
