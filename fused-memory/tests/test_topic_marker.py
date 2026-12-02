@@ -7,16 +7,18 @@ stays import-light enough for the stdlib-only
 ``reconciliation/consolidation_auto.py`` to call it.
 """
 
-import subprocess
 import sys
 import types
 
 import pytest
 from df_pytest_child_env import workspace_child_env
+from shared.testing_own_time import run_on_own_time
 
 from fused_memory.topic_marker import is_stamped_with_other_topic
 
 TOPIC = 'topic-a'
+
+_IMPORT_PROBE_BUDGET_S = 120.0
 
 _TOPIC_CASES: list[tuple[object, bool, str]] = [
     ({'topic': 'topic-b'}, True, 'stamped with another topic'),
@@ -54,8 +56,8 @@ class TestImportLight:
             'assert not loaded, loaded; '
             "assert tm.is_stamped_with_other_topic({'topic': 'b'}, 'a') is True"
         )
-        result = subprocess.run(
+        result = run_on_own_time(
             [sys.executable, '-c', probe],
-            capture_output=True, text=True, timeout=120, env=workspace_child_env(),
+            budget=_IMPORT_PROBE_BUDGET_S, env=workspace_child_env(),
         )
         assert result.returncode == 0, result.stderr
