@@ -15345,7 +15345,14 @@ class TaskWorkflow:
         # timeout_val/backend_val are resolver-external (route resolution
         # owns model/effort/budget_usd/max_turns only — see this task's plan
         # design_decisions).
-        timeout_val = getattr(timeouts_cfg, role_key, self.config.invocation_timeout)
+        timeout_val = getattr(timeouts_cfg, role_key, None)
+        if timeout_val is None:
+            timeout_val = self.config.invocation_timeout
+            logger.warning(
+                'Task %s: role %s has no timeouts.%s field; its per-role '
+                'ceiling falls back to invocation_timeout=%ss',
+                self.task_id, role.name, role_key, timeout_val,
+            )
         backend_val = self._backend_for(role)
 
         scope = invocation_scope(self.config, role)
