@@ -1,0 +1,37 @@
+{
+  "recorded_at": "2026-12-02T13:59:29+00:00",
+  "docker-falkordb-1": {
+    "StartedAt": "2026-11-23T09:14:31.351685059Z",
+    "Image": "sha256:80c87fd15ca54e1ec532f96ffe36285efa477f4154ff3ae3793898e6a419561c",
+    "run_id": "f845e3daa2ad01ad7c48460603d5ab7e7bb8b258",
+    "uptime_in_seconds": "794699",
+    "redis_version": "8.6.2",
+    "MODULE_LIST": [
+      "name",
+      "vectorset",
+      "ver",
+      "1",
+      "path",
+      "",
+      "args",
+      "",
+      "name",
+      "graph",
+      "ver",
+      "41800",
+      "path",
+      "/var/lib/falkordb/bin/falkordb.so",
+      "args",
+      "MAX_QUEUED_QUERIES",
+      "25",
+      "TIMEOUT",
+      "30000",
+      "RESULTSET_SIZE",
+      "10000"
+    ]
+  },
+  "docker-falkordb-scratch-1": {
+    "StartedAt": "2026-11-23T09:14:31.35415879Z",
+    "Image": "sha256:80c87fd15ca54e1ec532f96ffe36285efa477f4154ff3ae3793898e6a419561c"
+  }
+}
