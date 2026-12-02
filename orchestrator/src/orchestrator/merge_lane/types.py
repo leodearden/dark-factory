@@ -32,6 +32,11 @@ from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvi
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
+from orchestrator.merge_lane.vouching_verdict import (
+    LandingAttribution,
+    VouchingVerdict,
+    finalized_fields,
+)
 from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
@@ -225,12 +230,60 @@ class TerminalOutcomeRecord:
     """MergeOutcome.reason for failure outcomes (empty string normalized to None)."""
     landed_via_chain: int | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.landed_via_chain` (task 3186 δ) — ``1`` when
-    a deep merge-ahead chain walk landed this item, else None.
+    a deep merge-ahead chain walk landed this item, or it was a head adopted on
+    a green chain tip (task 7810), else None.
 
     Carried here because this ring and the ``merge_finalized`` row are two
     tiers of ONE record: the ring is documented as lossless on eviction
     precisely because an evicted id falls through to the durable row, so a
     field on one tier and not the other would break that equivalence."""
+    vouched_by: VouchingVerdict | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.vouched_by`, for the same two-tier reason."""
+
+    @classmethod
+    def of_outcome(
+        cls,
+        *,
+        request_id: str,
+        task_id: str,
+        branch: str,
+        snapshot_tip: str | None,
+        generation: int,
+        outcome: MergeOutcome,
+    ) -> TerminalOutcomeRecord:
+        """The record of a request that resolved with *outcome*."""
+        return cls(
+            request_id=request_id,
+            task_id=task_id,
+            branch=branch,
+            state=outcome.status,
+            snapshot_tip=snapshot_tip,
+            merge_sha=outcome.merge_sha,
+            superseded_by=outcome.superseded_by,
+            generation=generation,
+            reason=outcome.reason or None,
+            landed_via_chain=outcome.landed_via_chain,
+            vouched_by=outcome.vouched_by,
+        )
+
+    def merge_finalized_data(
+        self, *, absorbed_request_ids: list[str], queue_to_land_secs: float | None,
+    ) -> dict[str, Any]:
+        """The ``merge_finalized`` payload: the one serializer of this record."""
+        return {
+            'request_id': self.request_id,
+            'branch': self.branch,
+            'state': self.state,
+            'snapshot_tip': self.snapshot_tip,
+            'merge_sha': self.merge_sha,
+            'superseded_by': self.superseded_by,
+            'generation': self.generation,
+            'reason': self.reason,
+            'landed_via_chain': self.landed_via_chain,
+            'absorbed_request_ids': absorbed_request_ids,
+            'queue_to_land_secs': queue_to_land_secs,
+            **finalized_fields(self.vouched_by),
+        }
 
 
 class TerminalOutcomeRetention:
@@ -1217,10 +1270,12 @@ class MergeOutcome:
     (nothing gathered) emits none. ``None`` for callers that do not populate
     it."""
     landed_via_chain: int | None = None
-    """``1`` on an item landed by a deep merge-ahead chain walk (task 3186 δ);
-    ``None`` for every ordinary sequential landing — the "iff landed by a chain
-    walk" half of the PRD contract.  Each of the k items a walk lands carries
-    its own ``1``, so a walk contributes exactly k.
+    """``1`` on an item landed by a deep merge-ahead chain walk (task 3186 δ),
+    and on a head adopted on a green chain tip, which landed on that tip's
+    verdict and so is part of its yield (task 7810); ``None`` for every
+    ordinary sequential landing — the "iff landed by a chain walk" half of the
+    PRD contract.  Each of the k items a walk lands carries its own ``1``, so
+    a walk contributes exactly k.
 
     THE UNIT IS PINNED BY A COMMITTED CONSUMER, not by prose.
     ``scripts/merge-deep-canary-predicate.sh:89-91`` already computes
@@ -1242,6 +1297,27 @@ class MergeOutcome:
     a needs-rebase bounce conflicted on, recorded into runs.db; ``None`` when
     no conflict was probed, the probe failed open, or git could not name the
     paths (task 7302)."""
+    vouched_by: VouchingVerdict | None = None
+    """The verify this request landed on when it was not its own, else
+    ``None`` (task 7810). Set only through :meth:`landed_on`."""
+
+    def landed_on(self, verdict: VouchingVerdict | None) -> MergeOutcome:
+        """This outcome, landed on *verdict*'s green rather than its own verify.
+
+        The ONE write site of :attr:`vouched_by`: every path that lands a
+        request on another verify's green reaches it through
+        :meth:`attributed` (the adopted head, the chain link, the startup
+        recovery, and any later adoption path).
+        """
+        if verdict is None:
+            return self
+        return dataclasses.replace(self, vouched_by=verdict)
+
+    def attributed(self, attribution: LandingAttribution) -> MergeOutcome:
+        """This outcome carrying *attribution*, the value its landing journaled."""
+        return dataclasses.replace(
+            self, landed_via_chain=attribution.landed_via_chain,
+        ).landed_on(attribution.vouched_by)
 
 
 @dataclass
@@ -1928,6 +2004,8 @@ class LandingCandidate:
     ``own_verify_passed`` says ``merge_wt`` holds a finished build of
     ``verified_commit`` (see :func:`own_verify_passed`); only then is there a
     ``built_commit`` to offer the warm base (task 6696).
+    ``chain_vouch`` is the green chain tip's verdict the chain links land on,
+    or ``None`` when the verify chained nothing (task 7810).
     """
 
     item: RealMergeItem
@@ -1938,6 +2016,7 @@ class LandingCandidate:
     verified_commit: str
     docs_superseded: tuple[str, ...] = ()
     own_verify_passed: bool = False
+    chain_vouch: VouchingVerdict | None = None
 
     @property
     def built_commit(self) -> str | None:
@@ -2131,8 +2210,11 @@ class InflightEntry:
                      _finalize_inflight sees this entry: VerifyDispatcher.run_inflight_verify
                      returns it to the pool in its own ``finally``, so this
                      field is never a release handle.
-    chain_adopted  : ``True`` when δ (task 3186) claimed THIS entry for a
-                     green chain tip.  Set only on the HEAD I0 — the
+    vouched_by     : the green chain tip's verdict when δ (task 3186) claimed
+                     THIS entry for that tip, else ``None``; it lands on that
+                     verdict (task 7810).  :attr:`chain_adopted` is derived
+                     from it, so adoption and whose verdict can never
+                     disagree.  Set only on the HEAD I0 — the
                      non-speculative trust anchor whose merge commit the
                      speculative slot-2 item was stacked on, so the tip's
                      cumulative tree strictly CONTAINS the head's.  PRD
@@ -2140,11 +2222,12 @@ class InflightEntry:
                      prefix, which is why the adopting exit cancels the head's
                      own in-flight verify rather than waiting for a verdict
                      about a subset it already has better evidence for.
-                     ``_finalize_inflight`` reads it for exactly two things:
-                     to tolerate the ``CancelledError`` that teardown produces
+                     ``_finalize_inflight`` reads :attr:`chain_adopted` to
+                     tolerate the ``CancelledError`` that teardown produces
                      at its ``await entry.verify_task``, and to decline a
                      verdict that already came back RED (the PRD's
-                     "Head-fail + tip-pass" boundary row).  Never set on a
+                     "Head-fail + tip-pass" boundary row); the landing
+                     names the verdict on the head's outcome.  Never set on a
                      chain LINK — links are landed by the walk and never had
                      an ``InflightEntry`` at all.
     verify_base    : the :class:`VerifyBaseFacts` this entry's verify forwarded
@@ -2181,7 +2264,7 @@ class InflightEntry:
     started_at: float | None = None         # time.time() at dispatch construction (≈ verify start)
     permit: SpecPermit | None = None        # ζ: speculation-slot token owned by PermitLedger; threaded/released by η
     chain: ChainResult | None = None        # γ (task 3185): the deep chain this verify was redirected onto
-    chain_adopted: bool = False             # δ (task 3186): this HEAD lands on a green tip's authority
+    vouched_by: VouchingVerdict | None = None  # δ (task 3186): the green tip's verdict this HEAD lands on
     verify_wt: VerifyWorktreeHandle | None = None  # the worktree the verify holds until taken (3186, 11485)
     spec_warm: bool = False                 # δ (task 3186): warmth of an ADOPTED head's published merge_wt
     verify_base: VerifyBaseFacts | None = None
@@ -2190,6 +2273,21 @@ class InflightEntry:
     verdict_host: str | None = None
     tree: TestedTree | None = None
     chain_plan: ChainPlan | None = None
+
+    @property
+    def chain_adopted(self) -> bool:
+        """True when δ claimed this HEAD for a green chain tip (task 3186)."""
+        return self.vouched_by is not None
+
+    @property
+    def landing_attribution(self) -> LandingAttribution:
+        """How this entry's landing counts (task 7810): toward a deep verify's
+        yield when it dispatched a non-empty chain or was adopted on a green
+        tip, and on that tip's verdict when adopted."""
+        via_chain = self.chain_adopted or (self.chain is not None and bool(self.chain.links))
+        return LandingAttribution(
+            landed_via_chain=1 if via_chain else None, vouched_by=self.vouched_by,
+        )
 
     @property
     def pending_task(self) -> asyncio.Task[object] | None:
@@ -2540,6 +2638,8 @@ class InflightVerifyResult:
                   in escalation summaries.
     kind, identity: the RunnerUnavailable's ``kind`` and ``identity`` when status
                   is InflightStatus.RUNNER_UNAVAILABLE; the defaults elsewhere.
+    tip_vouch   : the verdict a green chain tip renders for the requests it
+                  adopts (task 7810); ``None`` on every other exit.
     """
 
     outcome: MergeOutcome | None
@@ -2550,6 +2650,7 @@ class InflightVerifyResult:
     spec_warm: bool = False   # True when merge_wt is a warm _spec- lane (not an ephemeral wt)
     kind: RunnerUnavailableKind = 'transport'
     identity: GateIdentityPair | None = None
+    tip_vouch: VouchingVerdict | None = None
 
     def __post_init__(self) -> None:
         """Enforce status is restricted to the 3 verify-result sentinels (task
@@ -2582,6 +2683,11 @@ def own_verify_passed(vr: InflightVerifyResult | None, *, chain_adopted: bool) -
     (task 6696 ruling 1 condition (1)).
     """
     return vr is not None and vr.outcome is None and not chain_adopted
+
+
+def tip_vouch_of(vr: InflightVerifyResult | None) -> VouchingVerdict | None:
+    """The green chain tip's verdict *vr* carries, if any (task 7810)."""
+    return vr.tip_vouch if vr is not None else None
 
 
 @dataclasses.dataclass(frozen=True)

@@ -412,6 +412,32 @@ class TestItemsPerPassedDeepRound:
         assert population(result.stdout, 'passed_deep_rounds') == 2
         assert store_population(result.stdout, str(store), 'passed_deep_rounds') == 2
 
+    def test_an_adopted_heads_landing_counts_toward_its_tips_yield(self, make_runs_db):
+        """Task 7810: a passing deep tip lands the adopted head, its owner and a link."""
+        at = _AS_OF - timedelta(days=2)
+        tips_vouch = {
+            'vouching_request_id': 'mr-owner', 'vouching_merge_sha': 'tip-a', 'vouching_host': 'local',
+        }
+        own_verify = dict.fromkeys(tips_vouch)
+        landed = [
+            {'state': 'done', 'landed_via_chain': 1, **tips_vouch},
+            {'state': 'done', 'landed_via_chain': 1, **own_verify},
+            {'state': 'done', 'landed_via_chain': 1, **tips_vouch},
+        ]
+        events = [
+            _verify_event(at, passed=True, merge_sha='tip-a', chain_items=2),
+            _verify_event(at - timedelta(minutes=1), passed=True, chain_items=1),
+            *(_event(at + timedelta(minutes=k + 1), 'merge_finalized', row) for k, row in enumerate(landed)),
+        ]
+        store = make_runs_db(events, name='reify.db')
+
+        result = _run(store, *_NOW_ARGS, '--min-deep-verifies', '1')
+
+        assert result.returncode == 0, f'{result.stdout=} {result.stderr=}'
+        assert population(result.stdout, 'landed_via_chain') == 3
+        assert population(result.stdout, 'passed_deep_rounds') == 1
+        assert metric(result.stdout, 'items_per_verify') == 3.0
+
     def test_a_window_with_no_passed_deep_round_has_no_items_signal(self, make_runs_db):
         first = _AS_OF - timedelta(days=2)
         events = [

@@ -1,0 +1,12 @@
+{
+  "task_id": "7810",
+  "reason": "Net-additive: MergeOutcome.landed_on is the one write site of the vouching verdict (task 7810); its None guard is the only new branch in types.py. TerminalOutcomeRecord gains of_outcome and merge_finalized_data, the single merge_finalized serializer, which lowers intake._on_finalized's cognitive.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 106,
+      "current": 107
+    }
+  ]
+}

@@ -163,24 +163,8 @@ async def enqueue_merge_request(
     queued_at = time.monotonic()
 
     def _on_finalized(fut: asyncio.Future) -> None:
-        # --- derive terminal state -------------------------------------------
-        superseded_by: str | None = None
-        reason: str | None = None
-        landed_via_chain: int | None = None
         try:
-            if fut.cancelled():
-                state: str = 'abandoned'
-                merge_sha: str | None = None
-            elif fut.exception() is not None:
-                state = 'error'
-                merge_sha = None
-            else:
-                outcome: MergeOutcome = fut.result()
-                state = outcome.status
-                merge_sha = outcome.merge_sha
-                superseded_by = outcome.superseded_by
-                reason = outcome.reason or None
-                landed_via_chain = outcome.landed_via_chain
+            record = _terminal_record(req, fut)
         except Exception:
             logger.warning(
                 'enqueue_merge_request: _on_finalized could not derive terminal '
@@ -192,18 +176,7 @@ async def enqueue_merge_request(
         #     does not also degrade the O(1) lookup ring) --------------------
         if retention is not None:
             try:
-                retention.record(TerminalOutcomeRecord(
-                    request_id=req.request_id,
-                    task_id=req.task_id,
-                    branch=req.branch.bare_id,
-                    state=state,
-                    snapshot_tip=req.snapshot_tip,
-                    merge_sha=merge_sha,
-                    superseded_by=superseded_by,
-                    generation=req.generation,
-                    reason=reason,
-                    landed_via_chain=landed_via_chain,
-                ))
+                retention.record(record)
             except Exception:
                 logger.warning(
                     'enqueue_merge_request: _on_finalized retention.record failed '
@@ -217,23 +190,14 @@ async def enqueue_merge_request(
                     EventType.merge_finalized,
                     task_id=req.task_id,
                     phase='merge',
-                    data={
-                        'request_id': req.request_id,
-                        'branch': req.branch.bare_id,
-                        'state': state,
-                        'snapshot_tip': req.snapshot_tip,
-                        'merge_sha': merge_sha,
-                        'superseded_by': superseded_by,
-                        'generation': req.generation,
-                        'reason': reason,
-                        'landed_via_chain': landed_via_chain,
-                        'absorbed_request_ids': (
+                    data=record.merge_finalized_data(
+                        absorbed_request_ids=(
                             list(absorbing.absorbed_request_ids())
                             if absorbing is not None
                             else []
                         ),
-                        'queue_to_land_secs': round(time.monotonic() - queued_at, 3),
-                    },
+                        queue_to_land_secs=round(time.monotonic() - queued_at, 3),
+                    ),
                 )
             except Exception:
                 logger.warning(
@@ -248,6 +212,23 @@ async def enqueue_merge_request(
         event_store, req, queue_depth=queue.qsize(), source=source,
         priority=read_task_priority(task_priority, req.task_id),
     )
+
+
+def _terminal_record(req: MergeRequest, fut: asyncio.Future) -> TerminalOutcomeRecord:
+    """The terminal record of *req*'s settled future: resolved, cancelled or raised."""
+    identity = {
+        'request_id': req.request_id,
+        'task_id': req.task_id,
+        'branch': req.branch.bare_id,
+        'snapshot_tip': req.snapshot_tip,
+        'generation': req.generation,
+    }
+    if fut.cancelled():
+        return TerminalOutcomeRecord(state='abandoned', **identity)
+    if fut.exception() is not None:
+        return TerminalOutcomeRecord(state='error', **identity)
+    outcome: MergeOutcome = fut.result()
+    return TerminalOutcomeRecord.of_outcome(outcome=outcome, **identity)
 
 
 async def _enqueue_holding_slot(

@@ -255,6 +255,7 @@ from orchestrator.merge_lane.types import (
     item_merge_wt,
     lease_activity,
     own_verify_passed,
+    tip_vouch_of,
 )
 from orchestrator.merge_lane.verify_base_detector import (
     alarm_verify_base_divergence,
@@ -272,6 +273,11 @@ from orchestrator.merge_lane.verify_failure_outcome import (
     DISK_PRESSURE_CAUSE,
     DryRunInvestigationHandles,
     transient_infra_reason,
+)
+from orchestrator.merge_lane.vouching_verdict import (
+    ORDINARY_LANDING,
+    LandingAttribution,
+    VouchingVerdict,
 )
 from orchestrator.merge_verify_facts import (
     ChainDepthReason,
@@ -2244,11 +2250,18 @@ async def _journal_landed_then_advance(
     branch_tip_sha: str | None,
     advanced_sha: str,
     merge_wt: Path | None,
+    request_id: str | None = None,
+    attribution: LandingAttribution = ORDINARY_LANDING,
     **advance_kwargs: Any,
 ) -> AdvanceOutcome:
     """Record a LandedRow, THEN advance main — single-sourced write-ahead
     ordering (PRD WA-1) shared by BOTH CAS advance sites (single-branch
     ``_finalize_inflight`` and train ``_do_train_merge``).
+
+    The row also says which request is landing (*request_id*) and how its
+    landing counts (*attribution*, the value the caller also stamps on its
+    outcome), so startup recovery can finalize a landing that a SIGTERM cut
+    off between this advance and the request's resolve (task 7810).
 
     *advanced_sha* is the pre-advance SHA about to become main — the value
     knowable write-ahead, not ``advance_main``'s return value — and doubles
@@ -2286,6 +2299,8 @@ async def _journal_landed_then_advance(
             branch_tip_sha=branch_tip_sha or '',
             advanced_sha=advanced_sha,
             landed_at=time.time(),
+            request_id=request_id,
+            attribution=attribution,
         ))
     return await git_ops.advance_main(advanced_sha, merge_wt, **advance_kwargs)
 
@@ -2860,6 +2875,7 @@ async def _advance_train(
             branch_tip_sha=branch_tip_sha,
             advanced_sha=candidate,
             merge_wt=merge_wt,
+            request_id=req.request_id,
             branch=req.branch.full_name,
             max_attempts=req.config.max_advance_attempts,
             expected_main=expected_main,
@@ -6223,7 +6239,9 @@ class SpeculativeMergeWorker:
                 requeue_from_verify=lambda item, slot: self._requeue_from_verify(item, slot),
                 bench_from_verify=lambda slot, exc: self._bench_from_verify(slot, exc),
                 bench_unavailable_runner=lambda name, exc: self.bench_unavailable_runner(name, exc),
-                adopt_head_on_tip_authority=lambda item: self._adopt_head_on_tip_authority(item),
+                adopt_head_on_tip_authority=lambda item, verdict: self._adopt_head_on_tip_authority(
+                    item, verdict,
+                ),
                 admission_halted=lambda: self.is_admission_halted,
                 requeue_built_item=lambda item: self._requeue_built_item(item),
                 retire_item=lambda rid: self._retire_item(rid),
@@ -13660,9 +13678,12 @@ class SpeculativeMergeWorker:
             return None
         return head
 
-    async def _adopt_head_on_tip_authority(self, tip: RealMergeItem) -> InflightEntry | None:
+    async def _adopt_head_on_tip_authority(
+        self, tip: RealMergeItem, verdict: VouchingVerdict,
+    ) -> InflightEntry | None:
         """Claim the HEAD I0 for a green chain tip and tear its verify down
-        (task 3186, PRD δ; decision #3).
+        (task 3186, PRD δ; decision #3).  The head then lands on the tip's
+        *verdict*, which its landing names (task 7810).
 
         WHY THE HEAD IS DELTA'S BUSINESS AT ALL.  A speculative tip was merged
         onto the head's merge commit (the frozen-prefix tip), and its links
@@ -13793,7 +13814,7 @@ class SpeculativeMergeWorker:
         # that tells it the CancelledError it receives is δ's doing rather
         # than a shutdown.  No await intervenes, so the window is not
         # observable.
-        head.chain_adopted = True
+        head.vouched_by = verdict
 
         if not head.verify_task.done():
             # ── tasks 3186 (PRD δ) and 11485: TAKE THE LIVE WORKTREE ──
@@ -13803,7 +13824,7 @@ class SpeculativeMergeWorker:
             # warmth (VerifyWorktreeHandle).  The take is the hand-off that
             # stops the cancelled head's verify from releasing the lane it
             # lands from.  Taken BEFORE the teardown, with no await between,
-            # for the same reason `chain_adopted` is set first.
+            # for the same reason `vouched_by` is set first.
             held = head.verify_wt.take() if head.verify_wt is not None else None
             if held is not None:
                 head.merge_wt = held.merge_wt
@@ -13838,8 +13859,11 @@ class SpeculativeMergeWorker:
             )
         return head
 
-    async def _land_chain_prefix(self, entry: InflightEntry, head_sha: str) -> None:
+    async def _land_chain_prefix(
+        self, entry: InflightEntry, head_sha: str, verdict: VouchingVerdict | None,
+    ) -> None:
         """Land ``entry.chain.links`` on main, in order, by CAS (task 3186, PRD δ).
+        Each link lands on the green tip's *verdict* and names it (task 7810).
 
         THE adoption site.  γ (task 3185) built the chain, verified its TIP and
         recorded the verdict, but landed nothing; this is the walk that adopts a
@@ -13909,6 +13933,7 @@ class SpeculativeMergeWorker:
 
         expected_main = head_sha
         landed = 0
+        attribution = LandingAttribution(landed_via_chain=1, vouched_by=verdict)
         for task_id, merge_commit in chain.links:
             taken = self._intake.take_buffered(task_id)
             if taken is None:
@@ -13942,6 +13967,8 @@ class SpeculativeMergeWorker:
                     task_id=link_req.task_id,
                     branch_tip_sha=branch_tip,
                     advanced_sha=merge_commit,
+                    request_id=link_req.request_id,
+                    attribution=attribution,
                     # None, deliberately: see _journal_landed_then_advance's own
                     # note.  A link's tree is the one the tip verdict covered, so
                     # opting out of advance_main's rebase-retry is the point — a
@@ -14006,7 +14033,7 @@ class SpeculativeMergeWorker:
                 # Same ONE-per-landed-item unit as the head's stamp, and the same
                 # placement rule: before the resolve, because the resolve is what
                 # freezes the `merge_finalized` payload.
-                outcome = dataclasses.replace(outcome, landed_via_chain=1)
+                outcome = outcome.attributed(attribution)
                 # ── CONSERVATION: a chain consumes NO per-item permits ──────
                 # This is the link's WHOLE retirement, and the absence below is
                 # deliberate: `_resolve_or_drop_abandoned` resolves the future
@@ -14880,6 +14907,7 @@ class SpeculativeMergeWorker:
                 spec_warm=_vr_spec_warm, warm_results=_warm_results,
                 verified_commit=merge_commit,
                 own_verify_passed=own_verify_passed(vr, chain_adopted=entry.chain_adopted),
+                chain_vouch=tip_vouch_of(vr),
             ))
             return advanced
 
@@ -14933,6 +14961,7 @@ class SpeculativeMergeWorker:
         merge_wt = candidate.merge_wt
         merge_commit = candidate.verified_commit
         _vr_spec_warm = candidate.spec_warm
+        attribution = entry.landing_attribution
         while True:
             # Write-ahead (PRD WA-1): record a LandedRow into the durable
             # outbox BEFORE advancing main — single-sourced via the shared
@@ -14945,6 +14974,8 @@ class SpeculativeMergeWorker:
                 branch_tip_sha=item.merged_branch_tip,
                 advanced_sha=candidate.sha,
                 merge_wt=merge_wt,
+                request_id=req.request_id,
+                attribution=attribution,
                 branch=req.branch.full_name,
                 max_attempts=req.config.max_advance_attempts,
                 expected_main=item.base_sha,
@@ -14954,7 +14985,7 @@ class SpeculativeMergeWorker:
 
             if result == 'advanced':
                 await self._land_advanced_candidate(
-                    entry, candidate, adv_outcome.advanced_sha,
+                    entry, candidate, adv_outcome.advanced_sha, attribution,
                 )
                 return True
 
@@ -15033,11 +15064,16 @@ class SpeculativeMergeWorker:
             _emit_merge_attempt(self._event_store, req.task_id, OutcomeKind.cas_retry, attempt=total, duration_ms=_elapsed_ms(item.started_monotonic))
 
     async def _land_advanced_candidate(
-        self, entry: InflightEntry, candidate: LandingCandidate, advanced_sha: str | None,
+        self,
+        entry: InflightEntry,
+        candidate: LandingCandidate,
+        advanced_sha: str | None,
+        attribution: LandingAttribution,
     ) -> None:
         """Finish a *candidate* the CAS has just put on main: release the commits it
-        superseded through docs-class gates, resolve its request, run the
-        post-landing hooks, then land the rest of its chain in order."""
+        superseded through docs-class gates, resolve its request carrying the
+        *attribution* its write-ahead row journaled, run the post-landing hooks,
+        then land the rest of its chain in order."""
         self._dead_base_commits.release_landed_modulo_docs(*candidate.docs_superseded)
         item = candidate.item
         req = item.request
@@ -15065,17 +15101,19 @@ class SpeculativeMergeWorker:
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=advanced_sha,
         )
-        # ── task 3186 (PRD δ): the head IS chain item #1 ────────
+        # ── task 3186 (PRD δ), task 7810: the deep verify's yield ──
         # Stamped BEFORE the resolve, because the resolve is what
         # fires `_on_finalized` and therefore what freezes the
         # `merge_finalized` payload η1 reads.  ONE per landed item
         # (never the chain size k, never a position) — the unit is
         # pinned by the committed consumer, see
-        # MergeOutcome.landed_via_chain's docstring.  Gated on a
-        # NON-EMPTY chain so an ordinary sequential landing keeps
-        # the field absent and falls out of the canary's filter.
-        if entry.chain is not None and entry.chain.links:
-            outcome = dataclasses.replace(outcome, landed_via_chain=1)
+        # MergeOutcome.landed_via_chain's docstring.  Chain item #1
+        # and a head adopted on a green tip both count: the adopted
+        # head's own verify was torn down or declined, so the tip's
+        # is the only verify it landed on.  An ordinary sequential
+        # landing keeps the field absent and falls out of the
+        # canary's filter.
+        outcome = outcome.attributed(attribution)
         self._resolve_or_drop_abandoned(req, outcome)
         if outcome.status == 'done':
             # ι=1894: record clean landing, pop drift base for this req
@@ -15134,7 +15172,7 @@ class SpeculativeMergeWorker:
         # the field (in `VerifyDispatcher.dispatch`) and left it write-only
         # precisely for this consumer (`types.py::InflightEntry`).
         await self._land_chain_prefix(
-            entry, advanced_sha or merge_commit,
+            entry, advanced_sha or merge_commit, candidate.chain_vouch,
         )
 
     async def _land_rebased_or_park_gate(

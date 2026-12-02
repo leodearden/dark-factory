@@ -77,7 +77,7 @@ async def test_clean_merge_resume_reaches_the_queue_without_a_scope_escalation(
         requests.append(req)
         req.result.set_result(SimpleNamespace(
             status='done', merge_sha=MERGE_SHA,
-            superseded_by=None, reason='', landed_via_chain=None,
+            superseded_by=None, reason='', landed_via_chain=None, vouched_by=None,
         ))
 
     worker = asyncio.create_task(_merge_worker())

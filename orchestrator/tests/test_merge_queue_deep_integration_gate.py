@@ -4129,9 +4129,10 @@ class TestBoundaryRowsComposed:
         Composed rather than cloned: this runs the head through a REAL
         ``_finalize_inflight`` inside a scene that also has a queue, a permit
         census and a lane pool — the upstream owner stops at
-        ``_run_inflight_verify`` — and it pins the head's landing as an
-        ORDINARY advance (``landed_via_chain`` absent), which is what keeps the
-        canary's ratio honest.
+        ``_run_inflight_verify`` — and it pins the head's landing as part of
+        the tip verify's yield: stamped ``landed_via_chain`` and naming the
+        tip's verdict, because the tip's verify is the only one it landed on
+        (task 7810).
         """
         from orchestrator.merge_lane.types import InflightVerifyResult, MergeOutcome
 
@@ -4188,13 +4189,19 @@ class TestBoundaryRowsComposed:
             f'{len(scene.posted)}'
         )
 
-        # ── the head landed by the ORDINARY advance, not by the walk ────────
+        # ── the head landed on the tip's verdict, so it is the tip's yield ──
         by_branch = {row['branch']: row for row in _finalized_rows(scene.db_path)}
-        assert by_branch['100']['landed_via_chain'] is None, (
-            f'the head carries no chain of its own — stamping it would inflate '
-            f"the canary's ratio by one every deep round; got "
-            f'{by_branch["100"]["landed_via_chain"]!r}'
+        tips_vouch = (scene.reqs['101'].request_id, chain.tip, rec['lease_name'])
+        head_row = by_branch['100']
+        assert head_row['landed_via_chain'] == 1, (
+            f'the adopted head landed on the tip\'s deep verify, its own verdict '
+            f'declined, so it counts toward that verify\'s yield; got '
+            f'{head_row["landed_via_chain"]!r}'
         )
+        assert (
+            head_row['vouching_request_id'], head_row['vouching_merge_sha'],
+            head_row['vouching_host'],
+        ) == tips_vouch, f'the head must name the tip\'s verdict; got {head_row!r}'
         for tid in ('101', *[t for t, _mc in chain.links]):
             assert by_branch[tid]['landed_via_chain'] == 1
 

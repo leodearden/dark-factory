@@ -449,7 +449,7 @@ def _record_inflight_verifies(
     worker: SpeculativeMergeWorker, monkeypatch: pytest.MonkeyPatch, calls: list[dict],
 ) -> None:
     """Record each ``run_inflight_verify`` call into *calls*: its keywords, its
-    lease's locality, its result and the chain it verified.
+    lease's locality and name, its result and the chain it verified.
 
     Install it ONCE per worker: re-wrapping it per round would capture the
     previous round's recorder as ``real_verify`` and nest one wrapper deeper
@@ -460,6 +460,7 @@ def _record_inflight_verifies(
     async def _recording(item: RealMergeItem, lease: Any, **kwargs: Any) -> Any:
         rec = dict(kwargs)
         rec['lease_is_local'] = lease.is_local
+        rec['lease_name'] = lease.name
         rec['chain'] = kwargs.get('chain')
         calls.append(rec)
         try:
@@ -657,7 +658,9 @@ def _spy_chain_lane_release(monkeypatch) -> list[tuple]:
     return calls
 
 
-def _spy_advance_main(git_ops: GitOps, monkeypatch, *, hook=None) -> list[tuple]:
+def _spy_advance_main(
+    git_ops: GitOps, monkeypatch, *, hook=None, after=None,
+) -> list[tuple]:
     """Record every ``advance_main`` call as ``(merge_sha, expected_main, wt)``.
 
     Spied on the GitOps INSTANCE (not a merge_queue module reach-back, which
@@ -670,6 +673,11 @@ def _spy_advance_main(git_ops: GitOps, monkeypatch, *, hook=None) -> list[tuple]
     returning an :class:`~orchestrator.git_ops.AdvanceOutcome` (or raising)
     SHORT-CIRCUITS that one call, which is how a scenario injects the mid-walk
     failure it is about.
+
+    *after*, when given, is awaited with the ordinal and the real
+    :class:`~orchestrator.git_ops.AdvanceOutcome` AFTER the passthrough, so main
+    has already moved.  A raise propagates to the caller, which is how a
+    scenario lands a SIGTERM between the advance and the finalize.
     """
     calls: list[tuple] = []
     real = git_ops.advance_main
@@ -680,7 +688,10 @@ def _spy_advance_main(git_ops: GitOps, monkeypatch, *, hook=None) -> list[tuple]
             injected = await hook(len(calls))
             if injected is not None:
                 return injected
-        return await real(merge_sha, merge_worktree, **kwargs)
+        outcome = await real(merge_sha, merge_worktree, **kwargs)
+        if after is not None:
+            await after(len(calls), outcome)
+        return outcome
 
     monkeypatch.setattr(git_ops, 'advance_main', _recording)
     return calls
