@@ -215,6 +215,13 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def reporter_or_log_only(
+    reporter: ColdFallbackReporter | None, *, project_id: str,
+) -> ColdFallbackReporter:
+    """*reporter*, else one that is never bound and so only logs: the default where no harness builds the site."""
+    return reporter if reporter is not None else ColdFallbackReporter(project_id=project_id)
+
+
 class ColdFallbackReporter:
     """Logs, emits and escalates each cold-build fallback.
 

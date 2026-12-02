@@ -29,6 +29,7 @@ from orchestrator.cold_fallback import (
     ColdFallbackSite,
     ShortfallReason,
     WarmShortfall,
+    reporter_or_log_only,
 )
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import (
@@ -278,12 +279,15 @@ class _LaneChoice:
         self.fallback_reason = reason
 
 
+_LANE_SHORTFALL_REASONS: Mapping[type[RuntimeError], ShortfallReason] = {
+    ScreenLaneUnavailable: ShortfallReason.LANE_BUSY,
+}
+
+
 def _lane_shortfall(exc: RuntimeError) -> WarmShortfall:
     """Why the screen lane was not obtained: busy (its flock held), or a git failure preparing it."""
-    busy = isinstance(exc, ScreenLaneUnavailable)
-    return WarmShortfall(
-        ShortfallReason.LANE_BUSY if busy else ShortfallReason.LANE_PREPARE_FAILED, str(exc),
-    )
+    reason = _LANE_SHORTFALL_REASONS.get(type(exc), ShortfallReason.LANE_PREPARE_FAILED)
+    return WarmShortfall(reason, str(exc))
 
 
 class MergeScreen:
@@ -310,9 +314,8 @@ class MergeScreen:
         cold_fallbacks: ColdFallbackReporter | None = None,
     ) -> None:
         self._git_ops = git_ops
-        self._cold_fallbacks = (
-            cold_fallbacks if cold_fallbacks is not None
-            else ColdFallbackReporter(project_id=git_ops.project_root.name)
+        self._cold_fallbacks = reporter_or_log_only(
+            cold_fallbacks, project_id=git_ops.project_root.name,
         )
         self._event_store = event_store
         self._escalation_queue = escalation_queue

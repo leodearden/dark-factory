@@ -108,6 +108,7 @@ from orchestrator.cold_fallback import (
     ColdFallbackSite,
     ShortfallReason,
     WarmShortfall,
+    reporter_or_log_only,
 )
 from orchestrator.config import (
     TASK_META_DIRNAME,
@@ -3215,11 +3216,8 @@ class GitOps:
         self.config = config
         self.project_root = project_root
         # Reports a warm lane wanted and not obtained (cold_fallback.py).  The
-        # default is never bound, so it only logs: the cli/recover/evals sites.
-        self._cold_fallbacks = (
-            cold_fallbacks if cold_fallbacks is not None
-            else ColdFallbackReporter(project_id=project_root.name)
-        )
+        # cli/recover/evals sites pass none and get a log-only reporter.
+        self._cold_fallbacks = reporter_or_log_only(cold_fallbacks, project_id=project_root.name)
         self.proc_root = proc_root
         self.holder_scanner = holder_scanner
         # Teardown-archival backstop config (task 2786,
@@ -3754,13 +3752,18 @@ class GitOps:
         the fallback is also reported; with no pool in use it is deliberate.
         """
         shortfall = await self._attempt_warm_seed(path)
-        if shortfall is None:
-            return
-        logger.log(
-            {WorktreeKind.MAIN_SWEEP: logging.INFO}.get(kind, logging.DEBUG),
-            'ephemeral_worktree(%s): %s for %s — proceeding COLD (fail-soft)',
-            kind.name, shortfall.detail, path,
-        )
+        if shortfall is not None:
+            logger.log(
+                {WorktreeKind.MAIN_SWEEP: logging.INFO}.get(kind, logging.DEBUG),
+                'ephemeral_worktree(%s): %s for %s — proceeding COLD (fail-soft)',
+                kind.name, shortfall.detail, path,
+            )
+            self._report_warm_seed_fallback(kind, shortfall, sha)
+
+    def _report_warm_seed_fallback(
+        self, kind: WorktreeKind, shortfall: WarmShortfall, sha: str,
+    ) -> None:
+        """Report an unseeded warm-seed tree, unless no pool is in use, which makes it deliberate."""
         if self.pool_in_use():
             self._cold_fallbacks.report(
                 _WARM_SEED_SITES[kind], shortfall,
