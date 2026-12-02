@@ -154,6 +154,13 @@ net-negative if it shifts cost into debugger/steward cycles downstream.
 | `mean_review_cycles` | mean `review_cycles` | `outcome=='done'` rows only |
 | `mean_verify_attempts` | mean `verify_attempts` | `outcome=='done'` rows only |
 
+**`review_cycles` changed meaning on 2026-12-02** (task 8560): from replans
+completed in the row's own dispatch to task-lifetime blocking review rounds,
+so `mean_review_cycles` shifts upward at the cutover. A canary whose baseline
+window ends before the cutover and whose post window starts after it reads a
+spurious rise: keep both windows on one side of the cutover, or discount that
+metric for such a comparison.
+
 **`requeue_rate` is a lower bound, not an absolute count** — `save_task_result`
 does `INSERT OR REPLACE` keyed on `(run_id, task_id)`, so a task that requeues
 and later completes ends up recorded as `'done'`; only the *latest-recorded*
