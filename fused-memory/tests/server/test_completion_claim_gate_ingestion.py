@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
-from unittest.mock import DEFAULT, AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -42,6 +42,7 @@ from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor, TicketStoreNotConfiguredError
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
+from server.pre_write_reads import reads_before
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
@@ -82,19 +83,6 @@ def _server(
         task_interceptor=task_interceptor,
         known_projects=_KNOWN_PROJECTS if known_projects is None else known_projects,
     )
-
-
-def _reads_before_the_write(mock_service, task_interceptor) -> list[dict]:
-    """The get_task_facts reads made before the service write: the completion-claim
-    gate's, not the reply's ``task_facts`` echo, which reads after it."""
-    reads: list[dict] = []
-
-    def snapshot(*_args, **_kwargs):
-        reads.extend(dict(call.kwargs) for call in task_interceptor.get_task_facts.await_args_list)
-        return DEFAULT
-
-    mock_service.add_episode.side_effect = snapshot
-    return reads
 
 
 def _service_kwargs(mock_service) -> dict:
@@ -233,7 +221,7 @@ class TestAddEpisodeUnverifiedClaimTagging:
             task_interceptor=task_interceptor,
             known_projects=_KNOWN_PROJECTS,
         )
-        gate_reads = _reads_before_the_write(mock_service, task_interceptor)
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         await server._tool_manager.call_tool(
             'add_episode',
@@ -521,7 +509,7 @@ class TestNoClaimPathIsUntouched:
             task_interceptor=task_interceptor,
             known_projects=_KNOWN_PROJECTS,
         )
-        gate_reads = _reads_before_the_write(mock_service, task_interceptor)
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         with caplog.at_level(logging.DEBUG):
             result = await server._tool_manager.call_tool(
@@ -890,7 +878,7 @@ class TestCrossProjectClaims:
         server, task_interceptor = _cross_project_server(
             mock_service, statuses={'3142': 'in-progress'},
         )
-        gate_reads = _reads_before_the_write(mock_service, task_interceptor)
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         result = await server._tool_manager.call_tool(
             'add_episode',
@@ -920,7 +908,7 @@ class TestCrossProjectClaims:
         server, task_interceptor = _cross_project_server(
             mock_service, statuses={'3142': 'in-progress', '5638': 'in-progress'},
         )
-        gate_reads = _reads_before_the_write(mock_service, task_interceptor)
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         await server._tool_manager.call_tool(
             'add_episode',
@@ -950,7 +938,7 @@ class TestCrossProjectClaims:
         server, task_interceptor = _cross_project_server(
             mock_service, statuses={'3142': 'done'},
         )
-        gate_reads = _reads_before_the_write(mock_service, task_interceptor)
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         result = await server._tool_manager.call_tool(
             'add_episode',

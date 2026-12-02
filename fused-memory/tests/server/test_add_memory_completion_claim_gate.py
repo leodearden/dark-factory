@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from unittest.mock import DEFAULT, AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _task_facts_rows import task_facts_rows
@@ -29,6 +29,7 @@ from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
 
 from fused_memory.memory_metadata import MemoryMetadataValidationError, MetadataViolation
 from fused_memory.server.tools import create_mcp_server
+from server.pre_write_reads import reads_before
 
 # The shared write-triage harness (tests/server/write_triage_harness.py),
 # imported rather than re-derived: reaching add_memory's C1 fallback call site
@@ -86,19 +87,6 @@ async def _call(server, **overrides) -> dict:
     }
     args.update(overrides)
     return await server._tool_manager.call_tool('add_memory', args)
-
-
-def _reads_before_the_write(mock_service: AsyncMock, get_task_facts: AsyncMock) -> list[dict]:
-    """The task-store reads made before the service write: the completion-claim
-    gate's, not the reply's ``task_facts`` echo, which reads after it."""
-    reads: list[dict] = []
-
-    def snapshot(*_args, **_kwargs):
-        reads.extend(dict(call.kwargs) for call in get_task_facts.await_args_list)
-        return DEFAULT
-
-    mock_service.add_memory.side_effect = snapshot
-    return reads
 
 
 def _pending_escalations(root: Path) -> list:
@@ -418,7 +406,7 @@ class TestForeignQualifiedRefIsAdjudicatedInItsOwnProject:
             get_task_facts=get_task_facts,
         )
 
-        consulted = _reads_before_the_write(mock_service, get_task_facts)
+        consulted = reads_before(mock_service.add_memory, get_task_facts)
 
         result = await _call(server, content=content, project_id='solar_challenge')
 
