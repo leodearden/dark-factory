@@ -139,6 +139,7 @@ from orchestrator.merge_lane.types import (
     RealMergeItem,
     VerifyWorktreeHandle,
 )
+from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 
 # ── spawn budget (task 5582) ─────────────────────────────────────────────────
@@ -505,6 +506,7 @@ class TestLandedViaChainCarrier:
             'request_id', 'branch', 'state', 'snapshot_tip', 'merge_sha',
             'superseded_by', 'generation', 'reason', 'landed_via_chain',
             'absorbed_request_ids', 'queue_to_land_secs',
+            'vouching_request_id', 'vouching_merge_sha', 'vouching_host',
         }
         assert rows[0]['absorbed_request_ids'] == []
         assert rows[0]['request_id'] == req.request_id
@@ -550,6 +552,70 @@ class TestLandedViaChainCarrier:
         record = retention.get(req.request_id)
         assert record is not None
         assert record.landed_via_chain == 1
+
+    async def test_a_landing_on_another_verdict_names_it_in_both_tiers(
+        self, tmp_path: Path,
+    ) -> None:
+        """Task 7810: whose verify a request landed on reaches the durable row
+        and the retention ring alike."""
+        from orchestrator.merge_lane.intake import enqueue_merge_request
+        from orchestrator.merge_lane.types import MergeOutcome, TerminalOutcomeRetention
+
+        config = self._config(tmp_path)
+        db_path = tmp_path / 'runs.db'
+        event_store = EventStore(db_path, 'run-7810-vouched')
+        retention = TerminalOutcomeRetention()
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        req = _make_req('105', '105', config, tmp_path)
+        verdict = VouchingVerdict(request_id='mr-tip', merge_sha='tipsha', host='laptop')
+
+        await enqueue_merge_request(queue, req, event_store, retention=retention)
+        req.result.set_result(
+            MergeOutcome(status='done', merge_sha='abc123', landed_via_chain=1).landed_on(verdict),
+        )
+        await asyncio.sleep(0)
+
+        rows = _finalized_rows(db_path)
+        assert len(rows) == 1
+        assert (
+            rows[0]['vouching_request_id'],
+            rows[0]['vouching_merge_sha'],
+            rows[0]['vouching_host'],
+        ) == ('mr-tip', 'tipsha', 'laptop')
+        record = retention.get(req.request_id)
+        assert record is not None
+        assert record.vouched_by == verdict
+
+    async def test_a_landing_on_its_own_verify_carries_null_vouching_keys(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator.merge_lane.intake import enqueue_merge_request
+        from orchestrator.merge_lane.types import MergeOutcome
+
+        config = self._config(tmp_path)
+        db_path = tmp_path / 'runs.db'
+        event_store = EventStore(db_path, 'run-7810-own')
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        req = _make_req('106', '106', config, tmp_path)
+
+        await enqueue_merge_request(queue, req, event_store)
+        req.result.set_result(MergeOutcome(status='done', merge_sha='def456'))
+        await asyncio.sleep(0)
+
+        rows = _finalized_rows(db_path)
+        assert len(rows) == 1
+        vouching = {k: v for k, v in rows[0].items() if k.startswith('vouching_')}
+        assert vouching == {
+            'vouching_request_id': None, 'vouching_merge_sha': None, 'vouching_host': None,
+        }
+
+    async def test_landing_on_no_verdict_leaves_the_outcome_unchanged(self) -> None:
+        from orchestrator.merge_lane.types import MergeOutcome
+
+        outcome = MergeOutcome(status='done', merge_sha='abc123', landed_via_chain=1)
+
+        assert outcome.landed_on(None) == outcome
+        assert outcome.landed_on(None).vouched_by is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
