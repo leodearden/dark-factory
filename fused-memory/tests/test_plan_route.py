@@ -603,9 +603,9 @@ class TestADetachedListener:
         detached = DetachedPlanCapListener(inner)
 
         report = asyncio.ensure_future(detached.on_capped(_CAPPED))
-        await poll_until(report.done, message='the report waited on the blocked hook')
+        await poll_until(lambda: inner.started == ['capped'], message='the hook never started')
 
-        assert not gate.is_set()
+        assert report.done(), 'the report waited on the blocked hook'
         assert inner.calls == []
 
         gate.set()

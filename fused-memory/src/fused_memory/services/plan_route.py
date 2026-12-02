@@ -132,7 +132,9 @@ class DetachedPlanCapListener:
     def _hand_off(self, hook: _Hook, snapshot: PlanRouteSnapshot) -> None:
         self._backlog.append((hook, snapshot))
         if self._courier is None or self._courier.done():
-            self._courier = asyncio.create_task(self._deliver_backlog())
+            self._courier = asyncio.create_task(
+                self._deliver_backlog(), name='plan-cap-listener-courier',
+            )
 
     async def _deliver_backlog(self) -> None:
         while self._backlog:
