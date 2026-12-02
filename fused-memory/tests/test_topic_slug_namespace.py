@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from fused_memory.config.schema import _default_topic_guard_clusters
 from fused_memory.topic_slug import (
@@ -136,7 +137,8 @@ class TestTopicSlugLeafModule:
             "assert t.derive_topic_slug('mem0_tombstone_coverage') == 'mem0-tombstone-coverage'"
         )
         result = subprocess.run(
-            [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, timeout=120, env=workspace_child_env(),
         )
         assert result.returncode == 0, result.stderr
 
@@ -346,6 +348,7 @@ class TestConfigSchemaImportStaysMem0Free:
             "C(topic_id='a-good-slug', phrases=['a', 'b'])"
         )
         result = subprocess.run(
-            [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, timeout=120, env=workspace_child_env(),
         )
         assert result.returncode == 0, result.stderr

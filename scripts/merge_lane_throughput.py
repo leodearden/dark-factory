@@ -1283,6 +1283,102 @@ def _queue_to_land(finalized_events: Sequence[dict[str, Any]]) -> dict[str, Any]
     return {**_series(secs), 'n_missing': len(done) - len(secs)}
 
 
+@dataclass(frozen=True)
+class _VerifySpan:
+    """One verify's wall-clock span on one host, and the base it recorded."""
+
+    start: datetime
+    end: datetime
+    host: str
+    base_relation: str | None
+    anchor_reason: str | None
+
+
+_UNSTACKED_RELATIONS = frozenset({'main', 'stale'})
+
+
+def _verify_span(event: dict[str, Any], host_key: str, elapsed_key: str) -> _VerifySpan | None:
+    """*event*'s span, *elapsed_key* milliseconds back from its timestamp, or
+    None when the row lacks a usable timestamp, duration or host."""
+    data = event.get('data', {})
+    end = _parse_ts(event.get('timestamp'))
+    elapsed_ms = _usable_number(data.get(elapsed_key))
+    host = data.get(host_key)
+    if end is None or elapsed_ms is None or not host:
+        return None
+    return _VerifySpan(
+        start=end - timedelta(milliseconds=elapsed_ms), end=end, host=str(host),
+        base_relation=data.get('base_relation'), anchor_reason=data.get('anchor_reason'),
+    )
+
+
+def _overlapping_pairs(spans: Iterable[_VerifySpan]) -> Iterable[tuple[_VerifySpan, _VerifySpan]]:
+    """Every pair of *spans* on different hosts that overlap, earlier-started first."""
+    ordered = sorted(spans, key=lambda span: span.start)
+    for i, earlier in enumerate(ordered):
+        for later in ordered[i + 1:]:
+            if later.start >= earlier.end:
+                break
+            if later.host != earlier.host:
+                yield earlier, later
+
+
+def compute_unstacked_overlap(
+    verify_events: Sequence[dict[str, Any]],
+    cancelled_events: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Of the time two verifies ran at once on different hosts, how much the
+    later-started one spent built on main or a stale base (task 11002).
+
+    A ``merge_verify`` row spans ``duration_ms`` back from its timestamp and
+    a ``merge_verify_cancelled`` row ``elapsed_ms`` back from its own. For
+    each overlapping pair the LATER-started verify is unstacked when its
+    recorded ``base_relation`` is main or stale, and unknown when it has
+    none, as a cancelled row never does.  Two verifies are related by that
+    recorded base_relation, the dispatcher's own reading of the verified base
+    against main and the in-flight frontier, not by git ancestry, so the
+    instrument runs without git.
+
+    ``unstacked_share`` is a share of the CLASSIFIED overlap only, the
+    overlap less its unknown hours. An unknown hour is neither stacked nor
+    unstacked, and a cascade cancels the later, downstream verifies, so
+    counting unknown hours would bias the share low. ``unknown_share`` says
+    how much of the overlap that leaves out.
+
+    Returns ``{'overlap_hours', 'classified_hours', 'unstacked_hours',
+    'unknown_hours', 'unknown_share', 'unstacked_share',
+    'unstacked_hours_by_anchor_reason'}``; a share is None when its
+    denominator is zero.
+    """
+    spans = [
+        span for span in (
+            *(_verify_span(e, 'runner', 'duration_ms') for e in verify_events),
+            *(_verify_span(e, 'host', 'elapsed_ms') for e in cancelled_events),
+        )
+        if span is not None
+    ]
+    overlap = unstacked = unknown = 0.0
+    by_reason: defaultdict[str, float] = defaultdict(float)
+    for earlier, later in _overlapping_pairs(spans):
+        hours = (min(earlier.end, later.end) - later.start).total_seconds() / 3600.0
+        overlap += hours
+        if later.base_relation is None:
+            unknown += hours
+        elif later.base_relation in _UNSTACKED_RELATIONS:
+            unstacked += hours
+            by_reason[str(later.anchor_reason or UNKNOWN)] += hours
+    classified = overlap - unknown
+    return {
+        'overlap_hours': overlap,
+        'classified_hours': classified,
+        'unstacked_hours': unstacked,
+        'unknown_hours': unknown,
+        'unknown_share': unknown / overlap if overlap else None,
+        'unstacked_share': unstacked / classified if classified else None,
+        'unstacked_hours_by_anchor_reason': dict(by_reason),
+    }
+
+
 def compute_policy_signals(
     verify_events: Sequence[dict[str, Any]],
     cancelled_events: Sequence[dict[str, Any]],
@@ -1300,15 +1396,20 @@ def compute_policy_signals(
     ``queue_to_land`` covers ``state == 'done'`` rows only, with
     ``n_missing`` counting landings that predate the key.
 
-    Returns ``{'runner_reason', 'base_relation', 'cancelled', 'voided',
-    'queue_to_land'}``.
+    ``unstacked_overlap`` is :func:`compute_unstacked_overlap` over the
+    verify and cancelled rows.
+
+    Returns ``{'runner_reason', 'base_relation', 'anchor_reason', 'cancelled',
+    'voided', 'queue_to_land', 'unstacked_overlap'}``.
     """
     return {
         'runner_reason': _observed(verify_events, 'runner_reason'),
         'base_relation': _observed(verify_events, 'base_relation'),
+        'anchor_reason': _observed(verify_events, 'anchor_reason'),
         'cancelled': _cancelled_verifies(cancelled_events),
         'voided': _void_provenance(voided_events),
         'queue_to_land': _queue_to_land(finalized_events),
+        'unstacked_overlap': compute_unstacked_overlap(verify_events, cancelled_events),
     }
 
 
@@ -1868,9 +1969,10 @@ def _format_policy_signals(
     voided = section['voided']
     queue_to_land = section['queue_to_land']
     lines = [_section(SECTION_TITLES['policy_signals'], window)]
-    for key in ('runner_reason', 'base_relation'):
+    for key in ('runner_reason', 'base_relation', 'anchor_reason'):
         lines.append(f"    merge_verify {key} (n={section[key]['total']}):")
         lines += _format_tally(section[key])
+    lines += _format_unstacked_overlap(section['unstacked_overlap'])
     lines.append(
         f"    merge_verify_cancelled {cancelled['n']}: "
         f"{_num(cancelled['elapsed_hours'], 2)} verify-hour(s) thrown away, "
@@ -1887,6 +1989,22 @@ def _format_policy_signals(
         f"  p90 {_num(queue_to_land['p90'])}s over {queue_to_land['n']} "
         f"landing(s), {queue_to_land['n_missing']} without the key"
     )
+    return lines
+
+
+def _format_unstacked_overlap(overlap: dict[str, Any]) -> list[str]:
+    lines = [
+        f"    verifies at once on different hosts: {_num(overlap['overlap_hours'], 2)} "
+        f"overlap-hour(s), {_num(overlap['unknown_hours'], 2)} unknown "
+        f"({_pct(overlap['unknown_share'])} of overlap), "
+        f"{_num(overlap['unstacked_hours'], 2)} unstacked of "
+        f"{_num(overlap['classified_hours'], 2)} classified",
+        f"    unstacked share of classified overlap: {_pct(overlap['unstacked_share'])}"
+        " (the share task 11002's signal reads); unstacked by anchor_reason:",
+    ]
+    by_reason = overlap['unstacked_hours_by_anchor_reason']
+    for reason, hours in sorted(by_reason.items(), key=lambda kv: (-kv[1], kv[0])):
+        lines.append(f"      {reason} {_num(hours, 2)} h")
     return lines
 
 

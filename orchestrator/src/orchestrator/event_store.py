@@ -223,18 +223,16 @@ class EventType(StrEnum):
     #                genuine "absent" state here and 0 would be a lie rather
     #                than an absence (whereas every verify exercises at least
     #                one item, so chain_items has no absent state at all).
-    #                WHY IT EXISTS: the chain build is awaited INLINE on the
-    #                merge worker's dispatch path, so for its whole duration
-    #                _verifier_loop cannot run FINALIZE-HEAD -- an
-    #                already-green head verify can neither finalize nor land,
-    #                and nothing else can dispatch.  That is a per-round
-    #                DISPATCH STALL, not verify time, and the PRD's whole
-    #                justification for deep merge-ahead is throughput, so the
-    #                cost must be measurable before ζ raises the cap.  η1 reads
-    #                it alongside drain-time for exactly that attribution.
-    #                Measured by _deep_chain_placement, not by build_chain, so
-    #                it covers the FULL stall: lane acquisition, the sequential
-    #                merges, and the asyncio.timeout wrapper's overhead.
+    #                WHY IT EXISTS: the chain is built inside the dispatched
+    #                item's verify task (task 7824), on that verify's host
+    #                lease, before its tip verify starts.  That is BUILD time,
+    #                not verify time, and the PRD's whole justification for
+    #                deep merge-ahead is throughput, so the cost must be
+    #                measurable on its own; η1 reads it alongside drain-time
+    #                for exactly that attribution.  Measured by
+    #                _build_deep_chain, not by build_chain, so it covers the
+    #                whole build: lane acquisition, the sequential merges, and
+    #                the asyncio.timeout wrapper's overhead.
     # PLUS three always-present, nullable keys (task 5651): plan_hash,
     # cache_mode and units, defined by
     # orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields.
@@ -388,7 +386,8 @@ class EventType(StrEnum):
     # MergeRequest future reaches its final state (resolved, cancelled, or
     # exception).  Payload shape: {request_id, branch, state, snapshot_tip,
     # merge_sha, superseded_by, generation, reason, landed_via_chain,
-    # absorbed_request_ids, queue_to_land_secs}.  state
+    # absorbed_request_ids, queue_to_land_secs, vouching_request_id,
+    # vouching_merge_sha, vouching_host}.  state
     # is one of MergeOutcome.status values, 'abandoned' (cancelled future), or
     # 'error' (unexpected exception).  landed_via_chain is 1 on an item landed
     # by a deep merge-ahead chain walk and None otherwise (task 3186 δ); it is
@@ -397,7 +396,10 @@ class EventType(StrEnum):
     # emitted but undocumented here; listed now rather than left stale.)
     # queue_to_land_secs (task 8523) is seconds on the monotonic clock from
     # this request's own enqueue to its finalize, present on every state;
-    # readers filter state='done'.
+    # readers filter state='done'.  The three vouching_* keys (task 7810) name
+    # the verify a request landed on -- its request, verified commit and host
+    # -- and are null unless that verify was another request's, not its own.
+    # The serializer is merge_lane/types.py::TerminalOutcomeRecord.merge_finalized_data.
     merge_finalized = 'merge_finalized'
     # Unconditional observability of the generic merge-blocked fall-through in
     # TaskWorkflow._submit_to_merge_queue.  Emitted BEFORE _mark_blocked and
@@ -1215,6 +1217,8 @@ class EventType(StrEnum):
     #    outcome,           # 'returned' | 'raised'; a raised plan's legs never came back: []
     #    order,             # the legs' common order; null if a reload changed it mid-plan, or no legs
     #    plan_arrival_at, completed_at,
+    #    priority_at_arrival,  # {tier, base_tier, pinned, age_secs, age_from} read when the plan
+    #                          # began; null for a plan with no priority lookup or no task (task 8261)
     #    legs: [verify_admission_record.py::AdmissionLeg.to_dict()]}
     verify_admission_plan = 'verify_admission_plan'
     # verify_admission_heartbeat — from the harness watch

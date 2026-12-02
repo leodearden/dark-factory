@@ -461,8 +461,9 @@ def test_shipped_default_is_reachable_by_a_plausible_fleet():
 
 # ---------------------------------------------------------------------------
 # step-7 (task 3730): the bound re-derived against the LIVE runs.db,
-# mirroring test_gc_agent_transcripts.py's
-# test_max_task_dirs_is_derived_from_live_archive_rate.
+# mirroring the live derived-bound guard task 3621 added for the transcript
+# count cap, which task 5278 moved onto the nightly sweep —
+# plans/transcript-preservation-seam-prd.md D11.
 #
 # Meaningful on a live host, inert in a fresh checkout: with no runs.db (or too
 # sparse a one) it SKIPS rather than passing, so silence stays legible in the

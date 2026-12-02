@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.deployed_sha import (
@@ -143,7 +144,10 @@ def test_importing_the_harness_loads_every_wire_module():
         'orchestrator.verify_spec_shared',
     ]
     probe = f'import sys, orchestrator.harness; print([m for m in {wire!r} if m not in sys.modules])'
-    out = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True)
+    out = subprocess.run(
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, check=True, env=workspace_child_env(),
+    )
     assert out.stdout.strip() == '[]'
 
 

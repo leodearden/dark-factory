@@ -1002,7 +1002,7 @@ class TestTopicAnchoredRecallReloadTier:
         assert resolve_topic_anchor_enabled(memory_service) is False
 
     @pytest.mark.asyncio
-    async def test_flip_changes_the_next_searchs_behaviour(self, mock_config):
+    async def test_flip_changes_the_next_searchs_behaviour(self, mock_config, build_memory_service):
         """End of the chain: the in-place flip changes real search behaviour.
 
         Asserts on the observable consequence — whether the metadata lookup is
@@ -1013,14 +1013,10 @@ class TestTopicAnchoredRecallReloadTier:
 
         from _fm_helpers import install_identity_mocks
 
-        from fused_memory.services.memory_service import MemoryService
-
-        service = MemoryService(mock_config)
-        service.graphiti = MagicMock()
+        service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         service.graphiti.search = AsyncMock(return_value=[])
         service.graphiti.search_nodes = AsyncMock(return_value=[])
         install_identity_mocks(service.graphiti)
-        service.mem0 = MagicMock()
         service.mem0.search = AsyncMock(return_value={'results': [{
             'id': 'sibling-1',
             'memory': 'a narrow sibling',

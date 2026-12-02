@@ -17,8 +17,8 @@
    - Why: the gates read these with `scripts/check_write_triage_readiness_gate.py --require`, which fails closed on a missing key or a non-number.
    - δ carries a seam test that runs Γ_A's six requires over a `--arms fake` report.
 2. **Summary key contract (ε → θ).**
-   - `fused-memory/data/memory-evals/link-heal/summary.json` carries top-level numbers `runs_7d`, `writing_runs_7d`, `would_escape_7d`, `adjudication_failure_rate_7d`, `actions_planned_7d` and `skipped_cap_7d`.
-   - θ requires the first, third and fourth.
+   - `fused-memory/data/memory-evals/link-heal/summary.json` carries top-level numbers `runs_7d`, `run_days_7d`, `writing_runs_7d`, `would_escape_7d`, `would_escape_non_backlog_7d`, `adjudication_failure_rate_7d`, `actions_planned_7d` and `skipped_cap_7d`.
+   - θ requires `run_days_7d`, `would_escape_non_backlog_7d` and `adjudication_failure_rate_7d`, since the 2026-11-22 re-base (PRD §9 "Threshold home and re-bases").
 3. **λ text keys (6151 → δ → ζ).**
    - Task 6151 (π) does not pin the two text field names in `write_triage_pairs_to_rate.jsonl`, and this batch may not edit it.
    - δ reads the names from 6151's committed file or script if either has landed, and records its assumption in the report's provenance.
@@ -123,7 +123,7 @@
 | capability | binding | verdict | delivered_check |
 |---|---|---|---|
 | `sweep-and-installer` | capability→producer (upstream) — ε | PASS | — |
-| `timer-installed-and-ran` | built by this leaf — a non-writing adjudicator run from the timer with adjudicated > 0 | PASS | manual — live systemd + ledger state; θ's runs_7d >= 6 re-checks it a week later |
+| `timer-installed-and-ran` | built by this leaf — a non-writing adjudicator run from the timer with adjudicated > 0 | PASS | manual — live systemd + ledger state; θ's run_days_7d >= 6 re-checks it a week later |
 
 ## ζ — task 6190: Measure the adjudicator on λ's triage pairs
 
@@ -138,7 +138,7 @@
 | capability | binding | verdict | delivered_check |
 |---|---|---|---|
 | `triage-report` | capability→producer (upstream) — ζ | PASS | — |
-| `sweep-summary` | capability→producer (upstream) — ε writes fused-memory/data/memory-evals/link-heal/summary.json (gitignored, main checkout) with runs_7d, would_escape_7d, adjudication_failure_rate_7d; η installs it | PASS | — |
+| `sweep-summary` | capability→producer (upstream) — ε writes fused-memory/data/memory-evals/link-heal/summary.json (gitignored, main checkout) with run_days_7d, would_escape_non_backlog_7d, adjudication_failure_rate_7d; η installs it | PASS | — |
 | `theta-sweep-may-write` | built by this leaf — the gate's own predicate, re-run so a cancelled θ cannot release ξ (D9) | PASS | script `scripts/check_write_triage_readiness_gate.py` (the gate's own before_done args, timeout 60 s) |
 
 ## ξ — task 6192: Let the sweep write

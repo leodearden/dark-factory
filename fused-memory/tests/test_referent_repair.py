@@ -47,7 +47,6 @@ from fused_memory.backends.graphiti_client import (
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.services.memory_service import (
     REFERENT_REPAIR_OUTCOMES,
-    MemoryService,
     ReconcileStats,
     ReferentRepair,
     ReferentRepairStats,
@@ -276,7 +275,7 @@ class TestReconcileStatsCarriesTheRepairRecord:
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """MemoryService with fully-mocked backends.
 
     `install_identity_mocks` is REQUIRED, not decorative: the end-to-end wiring
@@ -285,8 +284,19 @@ def service(mock_config):
     cannot satisfy — and alpha's `ensure_entity_node` LOCK CONTRACT is the
     thing that section exists to honour.
     """
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    return _lean_service(mock_config, build_memory_service)
+
+
+@pytest.fixture
+def make_service(mock_config, build_memory_service):
+    """Factory: the ``service`` fixture's service, built with *collaborators*."""
+    def _build(**collaborators):
+        return _lean_service(mock_config, build_memory_service, **collaborators)
+    return _build
+
+
+def _lean_service(config, build_memory_service, **collaborators):
+    svc = build_memory_service(config, graphiti=MagicMock(), **collaborators)
     svc.graphiti.add_episode = AsyncMock(return_value=None)
     svc.graphiti._require_client = MagicMock()
     svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
@@ -1875,12 +1885,12 @@ class TestADegradedTargetLookupDefersTheRepair:
 
     @pytest.mark.asyncio
     async def test_a_degraded_fallback_target_is_deferred_not_refused_as_implausible(
-        self, service,
+        self, make_service,
     ):
         """The plausibility guard reads target existence off the same lookup.
         Reading a degraded answer as "absent" would refuse with a reason saying
         no node of that name exists, a claim that lookup never checked."""
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         stats = await service._repair_episode_referents(
             _stats(_junk_fallback_finding(uuid_lookup_degraded=True)),
@@ -2494,12 +2504,12 @@ class TestTheStormGate:
         assert ms_mod._REFERENT_REPAIR_STREAK_THRESHOLD == 10
 
     async def test_below_the_threshold_nothing_is_escalated(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         for _ in range(2):
             await service._repair_episode_referents(
@@ -2509,7 +2519,7 @@ class TestTheStormGate:
         assert _escalations(to_thread_spy) == []
 
     async def test_the_predicate_is_ge_not_eq_so_every_breach_fires(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         """Single-firing is the ESCALATOR's dedupe-fold job, not the counter's
         — the merge_liveness division of labour. A counter that fired only on
@@ -2518,7 +2528,7 @@ class TestTheStormGate:
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         for _ in range(5):
             await service._repair_episode_referents(
@@ -2529,7 +2539,7 @@ class TestTheStormGate:
         assert [kwargs['streak'] for _, kwargs in fired] == [3, 4, 5]
 
     async def test_the_escalator_is_dispatched_off_the_event_loop_and_awaited(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         """`EscalationQueue` construction, a directory scan and an fsync'd
         write would otherwise block the loop — inside the per-group identity
@@ -2538,7 +2548,7 @@ class TestTheStormGate:
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         await service._repair_episode_referents(
             _stats(_finding()), group_id='dark_factory',
@@ -2550,12 +2560,12 @@ class TestTheStormGate:
         )
 
     async def test_the_dispatch_carries_the_root_positionally_and_the_payload(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         repair_stats = await service._repair_episode_referents(
             _stats(_finding()), group_id='dark_factory',
@@ -2572,13 +2582,13 @@ class TestTheStormGate:
         )
 
     async def test_repairs_continue_while_the_alarm_fires(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         """The escalation is the ALARM, NOT A HALT."""
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         repair_stats = await service._repair_episode_referents(
             _stats(_finding()), group_id='dark_factory',
@@ -2589,7 +2599,7 @@ class TestTheStormGate:
         assert [r.outcome for r in repair_stats.repairs] == ['repaired']
 
     async def test_an_escalator_failure_is_caught_logged_and_never_propagates(
-        self, service, monkeypatch, caplog,
+        self, make_service, monkeypatch, caplog,
     ):
         """Belt to the escalator's own never-raise braces: a raise here would
         fail an already-committed episode's reconcile chain because the
@@ -2597,7 +2607,7 @@ class TestTheStormGate:
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         async def _boom(*_a, **_kw):
             raise OSError('queue exploded')
@@ -2617,12 +2627,12 @@ class TestTheStormGate:
         'exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit],
     )
     async def test_the_gate_guard_never_swallows_cancellation(
-        self, service, monkeypatch, exc_type,
+        self, make_service, monkeypatch, exc_type,
     ):
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         async def _interrupted(*_a, **_kw):
             raise exc_type('interrupted')
@@ -2635,12 +2645,12 @@ class TestTheStormGate:
             )
 
     async def test_a_reset_restarts_the_streak_so_the_next_alarm_needs_a_fresh_one(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         for _ in range(3):
             await service._repair_episode_referents(
@@ -2665,12 +2675,12 @@ class TestTheStormGate:
         )
 
     async def test_a_backend_blip_mid_storm_neither_pages_nor_disarms_the_alarm(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         await _run_repairing_passes(service, 2)
         assert _streaks(service)['dark_factory'] == 2
@@ -2690,7 +2700,7 @@ class TestTheStormGate:
         assert fired[0][1]['streak'] == 3
 
     async def test_a_checked_nothing_pass_never_re_pages_an_already_breached_streak(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         """THE UNCHANGED ARM, which is not the reset arm.
 
@@ -2706,13 +2716,13 @@ class TestTheStormGate:
         suite: the reset arm above exercises `endpoints_checked > 0`, which
         zeroes the streak and therefore cannot distinguish them.
         """
+        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
         # Driven past the lowered threshold before it is lowered, so the run
         # itself files nothing.
         await _run_repairing_passes(service, 5)
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
         )
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
 
         # Looked at nothing: no referents declared, no edges, no findings.
         await service._repair_episode_referents(
@@ -2731,14 +2741,14 @@ class TestTheStormGateProjectRoot:
     """Where the alarm is FILED, and the fallback that must not exist."""
 
     async def test_the_root_is_resolved_from_known_projects(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         """graphiti `group_id == project_id` (models/scope.py), so the map
-        injected by `set_known_projects` is the correct resolution."""
+        the service is constructed with is the correct resolution."""
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
         )
-        service.set_known_projects({
+        service = make_service(known_projects={
             'dark_factory': '/tmp/df-root', 'reify': '/tmp/reify-root',
         })
 
@@ -2750,12 +2760,12 @@ class TestTheStormGateProjectRoot:
         assert args == ('/tmp/reify-root',)
 
     async def test_an_unknown_group_escalates_nothing_and_warns_structurally(
-        self, service, to_thread_spy, monkeypatch, caplog,
+        self, make_service, to_thread_spy, monkeypatch, caplog,
     ):
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
         )
-        service.set_known_projects({'reify': '/tmp/reify-root'})
+        service = make_service(known_projects={'reify': '/tmp/reify-root'})
 
         with caplog.at_level(logging.WARNING):
             repair_stats = await service._repair_episode_referents(
@@ -2771,7 +2781,7 @@ class TestTheStormGateProjectRoot:
         assert repair_stats.repaired == 1
 
     async def test_the_taskmaster_project_root_is_never_used_as_a_fallback(
-        self, service, to_thread_spy, monkeypatch,
+        self, make_service, to_thread_spy, monkeypatch,
     ):
         """`config.taskmaster.project_root` defaults to '.', so a fallback
         would file into the SERVER CWD — where no operator is watching — and
@@ -2780,7 +2790,7 @@ class TestTheStormGateProjectRoot:
         monkeypatch.setattr(
             'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
         )
-        service.set_known_projects({})
+        service = make_service(known_projects={})
         # Plant the whole section so the trap doesn't depend on whatever
         # `taskmaster` section the test config happens to carry.
         service.config.taskmaster = TaskmasterConfig(project_root='/tmp/server-cwd-trap')
@@ -3159,11 +3169,10 @@ class TestTheTargetPlausibilityGuard:
     """
 
     @pytest.fixture
-    def service(self, service):
-        service.set_known_projects(
-            {'dark_factory': '/tmp/df-root', 'reify': '/tmp/reify-root'},
+    def service(self, make_service):
+        return make_service(
+            known_projects={'dark_factory': '/tmp/df-root', 'reify': '/tmp/reify-root'},
         )
-        return service
 
     @pytest.mark.asyncio
     async def test_route_1_a_junk_fallback_target_mints_nothing(self, service):
@@ -3298,9 +3307,8 @@ class TestTheUserObservableSignalEndToEnd:
     """
 
     @pytest.fixture
-    def service(self, service):
-        service.set_known_projects({'dark_factory': '/tmp/df-root'})
-        return service
+    def service(self, make_service):
+        return make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
     @staticmethod
     def _paraphrased(endpoint_name='Task 1251', endpoint_uuid='n-1251'):

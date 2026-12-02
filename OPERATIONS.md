@@ -293,6 +293,12 @@ a broken or absent ledger to go fix, not a clean bill of health. A
 more occurrences than one read returns, so the counters cover a partial
 window.
 
+### The PTODO liveness sweep (reify)
+
+A project that ships `crates/reify-audit` (reify) turns on the `ptodo-liveness-sweep` background service with `ptodo_liveness_sweep_enabled: true` in its own `dark-factory-orchestrator.yaml`. It is off by default and restart-only: a hot reload neither starts nor stops it. Every `ptodo_liveness_sweep_interval_secs` (default 21600, 6 h; the first pass runs one interval after start) it runs `nice -n 5 target/release/reify-audit --project-root <project_root> --pattern PTODO --require-tasks-db` in the project's main checkout, bounded at 30 minutes. An existing binary is used as it is, never rebuilt; an absent one is first built with `nice -n 5 cargo build --release -p reify-audit`, bounded at 45 minutes. Each pass logs one INFO line to grep for: `ptodo-liveness-sweep: reify-audit exit=… outcome=… findings=… db_dependent=… new=… -> …`. A vacuous pass logs `findings=unknown db_dependent=unknown new=unknown -> vacuous (<reason>), nothing filed`, and `-> nothing new` appears only on a pass whose reify-audit run completed. The sweep keeps the task-DB-dependent PTodo findings, which is every kind except the ratchet's structural `untracked`, `malformed-cite`, `phantom-tracking` and `bare-ignore`. For those no open task already carries, it files at most one healing task per pass, grouped by file with a fix rubric. Each healing task records its findings' fingerprints in `metadata.ptodo_fingerprints`, and the dedupe compares only against open carriers, so closing a healing task forgets its fingerprints and a finding that is still live is filed again on the next pass. One healing task carries at most about 32 KB of fingerprints, so `find_tasks_by_metadata` never elides its set; a larger batch is filed across consecutive passes. A pass that cannot read every open carrier's set (a failed lookup, or an elided or malformed set) files nothing. The sweep never edits the tree, and never cancels, blocks or halts anything.
+
+**The sweep's escalation.** A run that proves nothing files no task. It opens one level-1 `infra_issue` escalation instead (task id `__ptodo_liveness_sweep__`, role `orchestrator-ptodo-liveness-sweep`), quoting reify-audit's first stderr line and its stderr tail. That covers exit 255 (`--require-tasks-db` could not use the task DB at the path the quoted line names), exit 125 or any other exit with no findings array, a findings array with an entry that is not reify's `Finding` shape, a timeout, a failed or overrun build, and a missing binary with no crate to build it from. The record is amended while the failure persists and resolved by the next completed run. The current known cause of exit 125 is reify task 10211: fused-memory rejects reify-audit's `get_tasks(with_subtasks=true)`, so until it lands every run is vacuous and this record stays open. A completed run whose new findings were not filed, because the open carriers could not be read or `submit_task` did not yield a new task, holds a second record open on the same task id with role `orchestrator-ptodo-liveness-sweep-filing`, naming the read error or the refusal. It is amended while that persists and resolved by the next completed run that files what is new or finds nothing new. Both records restate a persisting failure with `RepeatScope.ROLE_LATEST`, so an unchanged restatement adds no amendment even after a steward amends. With no escalation queue wired, either failure is a WARNING in the orchestrator log.
+
 ### The offline lane's red path
 
 What the offline lane does with a red test, from the pass that sees it to
@@ -419,6 +425,45 @@ Retention is one policy for the whole tree: `.log`, `.json` and `.gz` are
 deleted past 30 days, then oldest-first until the tree is under 500MB
 (`verify.py::_prune_archive`). `flaky-ledger.jsonl` sits one level up, in
 `data/verify-logs/` itself, and is deliberately outside that sweep.
+
+### Per-leg pytest temp roots (task 10939)
+
+- **Where they live.** Every verify leg and every offline-lane sub-run runs
+  pytest with `PYTEST_DEBUG_TEMPROOT` set to its own directory under
+  `<tmp>/df-pytest-temproots-<uid>/`, one per running leg, created at leg
+  start. `<tmp>` is Python's `tempfile.gettempdir()`, normally `/tmp`. The
+  code is `orchestrator/src/orchestrator/pytest_temp_root.py::private_pytest_temp_root`.
+- **When they go.** A leg's directory is removed when the leg ends, so verify
+  legs and lane sub-runs no longer write to or clean `/tmp/pytest-of-<user>`.
+  Only pytest runs outside verify still use that root: agent shells and
+  interactive sessions.
+- **Inside one leg, sessions still share.** Every pytest session in a leg
+  uses the leg's one directory. A later session's exit can still delete an
+  earlier session's finished tree, most often on the unsegmented merge chain,
+  and that delete counts toward the later session's duration. The strict xfail
+  `orchestrator/tests/test_verify_pytest_temp_root.py::test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends`
+  pins this and names its follow-up.
+- **Leaks.** A cancelled leg does not leak: it ends only once its directory
+  is gone. A directory leaks only when its process dies without unwinding: a
+  SIGKILL from cancel-verify's tree kill, the stdin watchdog's `os._exit`, or
+  a host crash. The next leg to end normally on that host removes it once its
+  mtime is older than
+  `orchestrator/src/orchestrator/pytest_temp_root.py::STALE_ROOT_AGE_SECS`;
+  on a host where no leg ends, the systemd-tmpfiles rule for `/tmp`
+  (`D /tmp 1777 root root 30d`) still ages it out. Measure them with
+  `du -sh /tmp/df-pytest-temproots-$(id -u)`.
+- **Reaping.** Legs reap stale roots on exit (task 12088); there is no
+  periodic reaper. A leg first renames each stale root to `.reaping-<hex>`,
+  so exactly one leg removes it. A leftover `.reaping-*` entry is a reap
+  whose process died; it is reaped a day later like any other root. A
+  cancelled leg, or one that leaves by an exception, skips the reap, and a
+  cancel during the reap ends the leg without stopping the removal.
+- **Suspend caveat.** Age is wall-clock mtime age. A leg still running
+  across a host suspend longer than `STALE_ROOT_AGE_SECS` looks stale on
+  resume, because leg timeouts run on monotonic time, which stops during
+  suspend. The next leg to end then removes the live leg's root, and that
+  leg's pytest session loses its `tmp_path` dirs. Only hosts that suspend,
+  such as laptops, are exposed.
 
 ### Reading a task-verify admission wait
 
@@ -1385,6 +1430,7 @@ session:
 | `mcp__escalation__get_task_runtime_state` | Live per-task phase/loop/attempt projection (what a task is doing *right now*) |
 | `mcp__fused-memory__get_tasks` / `get_task` | Full task tree, or one task's full record |
 | `mcp__fused-memory__get_statuses` | Compact `{id: status}` map — cheap when you only need status, not full records |
+| `mcp__fused-memory__get_status_counts` | Per-status task counts plus total in one request — use for a census instead of paging get_statuses |
 | `mcp__fused-memory__find_tasks_by_metadata` | Which tasks carry metadata key K (with value V), every status incl. deferred/cancelled — paged |
 | `mcp__fused-memory__get_status` | Backend health, plus `reconciliation_halt` — whether reconciliation is halted, why, since when, and whether the cooldown has expired. Pass no `project_id` for the fleet-wide `halted_projects` list |
 | `mcp__fused-memory__get_queue_stats` | Durable-write-queue counts, plus (per-project) `reconciliation_backlog` **and** `reconciliation_halt` — read both together, see below |
@@ -2743,10 +2789,24 @@ write it.
   `steward_session_mode`: `fresh_per_l0` | `resume`, applies from the next L0
   a steward handles)
 - Scheduler and watcher tuning knobs
+- `digest_enabled`, `digest_every_n_escalations`, `digest_dir`,
+  `digest_ewa_alpha` and `digest_ewa_threshold` (task 4559): the
+  per-N-escalation digest, and the EWA breaker that pauses the scheduler
+  (reason `ewa_trip_<value>`) when the EWA of escalation submissions per
+  done task exceeds `digest_ewa_threshold`. Read fresh at each digest check.
+  Green-tier on purpose: a breaker that halts fleet-wide dispatch must be
+  retunable without a fleet restart, the argument
+  `orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS` records for
+  `zero_progress_requeue` and `recovery_emission`. This is a tier statement,
+  not an invitation to retune: the threshold's default stays 24.6, which the
+  field's own comment in that file calls a held constant, not an empirical
+  number (task 4559 deliberately declined a retune).
 - `review.*` checkpoint knobs
 - `unblock_auto.*`
 - `session_resume.*` (whole submodel, including the `restore_from_archive`
-  rehydration kill switch — see [§14](#14-transcript-preservation--the-archival-guard))
+  rehydration kill switch — see [§14](#14-transcript-preservation--the-archival-guard) —
+  and the `enabled` circuit-breaker that stops resuming entirely — see
+  [Turning session resume off](#turning-session-resume-off-the-session_resumeenabled-circuit-breaker))
 - `scoring.*` (whole submodel: the dispatch-score sub-budgets `cpm_budget`,
   `cpm_d_cap`, `age_budget`, `age_half_secs` and `continuity_credit`, plus
   the anchor-coverage arming threshold `new_scoring_min_anchor_coverage`, and
@@ -2906,7 +2966,8 @@ allowlist over `fused-memory/config/config.yaml`, applied by
 process, different file. Do not look for one config's leaves in the
 other's list. Its green tier currently covers several `reconciliation.*`
 leaves (the near-dup/topic-guard knobs and `stale_run_recovery_seconds`),
-`write_triage.*`, and the in-place-update leaves below — read
+`write_triage.*`, and the in-place-update (`mem0_update.*`) and entity-mint
+(`entity_mint.*`) leaves below — read
 `RELOADABLE_FIELDS` in `fused-memory/src/fused_memory/config/reload.py` as
 the authoritative list rather than treating this enumeration as exhaustive.
 `server.*` (the bind host, the port and `recon_report_port`) is not in it, so
@@ -2965,6 +3026,64 @@ a bind change is restart-only in both processes (the orchestrator's
   calls do not count toward it). Genuinely reload-safe because the shared
   `StormCounter` takes both values per `record()` call rather than
   capturing them at construction.
+- `entity_mint.enabled` — **the kill switch for `ensure_entity_node`**, the
+  MCP tool that mints a Graphiti Entity node (task 4932). Green-tier for the
+  reason the `mem0_update.enabled` bullet above gives. Flipping it to
+  `false` denies EVERY caller on the very next call, allowlisted prefix or
+  not, with no restart: this is the knob for a runaway-mint incident.
+  Shipped default `true`.
+- `entity_mint.allowed_agent_prefixes` — the `agent_id`-prefix allowlist
+  for minting, shipped as `['recon-stage-', 'curator-']`. Widening it on a
+  running server is the supported way to admit a new repair flow.
+  (`agent_id` is self-reported, so this is a misuse deterrent for
+  cooperating callers, not a security boundary.)
+- `entity_mint.storm_threshold` and `entity_mint.storm_window_seconds` —
+  the mint burst alarm (defaults: 10 mints by one `agent_id` in one project
+  within 3600 s). It escalates and never blocks: crossing it files an
+  `entity_mint_storm` escalation, and minting is not halted while that
+  escalation is open. Resolves and refusals do not count toward it.
+  Reload-safe for the same per-`record()` reason as the `mem0_update` storm
+  leaves above.
+- `entity_mint.lock_timeout_seconds` — the bound (default 5.0 s) on the
+  wait for the per-`group_id` write-identity lock. On expiry the tool
+  returns an `EntityMintLockBusy` refusal and mints nothing. Read per call,
+  so a reload applies from the next mint.
+- `consolidation_auto.*` — the adjudicated auto-consolidation executor
+  (`plans/consolidation-adjudicator-prd.md`). `enabled` is **the kill
+  switch**: `false` stops its writes within one cycle. Removing a project
+  from `enabled_projects` also stops its adjudicator calls. Both are green
+  tier through `mcp__fused-memory__reload_config`; read `applied`.
+  - The newest Stage 1 cycle summary reports the project's mode as
+    `auto_consolidation_mode`: `unstaged`, `uncalibrated`, `dry_run` or
+    `live`. The switches are
+    `fused-memory/src/fused_memory/reconciliation/consolidation_auto_switches.py::resolve_switches`
+    and the PRD's K4 table; read them there.
+  - To read what it did or refused:
+    `python scripts/report_auto_consolidations.py [--run-id R | --since T] [--json]`.
+    It runs read-only from any worktree. Exit 0 means rows were listed, 2
+    none, 3 an unreadable ledger. "no producer has written here" means the
+    executor or calibration has never written for that project. `--json`
+    adds what the adjudicator was shown.
+  - `--revert <ledger_key>` undoes one execution, with the key copied from
+    the watcher record's detail. It works while `enabled` is false.
+  - `adjudicator_calibration_failed`: the executor is off for every project
+    until the adjudicator identity changes. Someone with model access revises
+    the prompt on the dev split and ships a new identity, which calibrates
+    afresh (PRD K5).
+  - `adjudicator_calibration_stalled`: three runs in a row ended inconclusive
+    or crashed, so calibration backs off for 24 h. Check provider
+    reachability; it retries by itself.
+  - The other blocking findings the recon watcher hands you.
+    `adjudicator_unreachable`: three Stage 1 cycles tried the adjudicator
+    and got no verdict, so check provider reachability.
+    `adjudicator_eval_set_invalid`: the packaged eval set differs from its
+    pinned sha, and the executor is skipped until it matches.
+    `store_inconsistent`: the store, not the proposal, is wrong about the
+    topic's canonicals; repair them in a `/curate-fused-memories` sitting.
+    `refusal_streak`: one topic was refused `refusal_streak_threshold` times
+    in a row; read its rows to judge whether the cluster or Stage 1's
+    re-proposal is wrong. `closure_failed_revert_failed`: run `--revert`
+    on the record's `ledger_key`.
 
 A full restart is expensive by comparison: a graceful stop (SIGTERM, up to
 90s before SIGKILL) cancels in-flight agent tasks and verify suites, then
@@ -3967,6 +4086,20 @@ when `TIMEOUT` is below `graphiti.falkordb.expected_graph_timeout_ms` or
 `appendonly` is not `yes`. `get_status` reports the live values on every call
 under `graphiti.server_settings` (`ok`, `shortfalls`, `read_errors`). It never
 sets them.
+
+While running, fused-memory re-reads both settings and `INFO server` every
+`graphiti.falkordb.server_alarm.check_interval_seconds` (60 s) and files ONE
+escalation, never one per project, into the primary project's queue (L1,
+`risk_identified`, `blocking`) in three cases (task 7797). First, FalkorDB's
+uptime is shorter than fused-memory's: anchor `falkordb-restart`, one record
+per restart, keyed on `run_id`. The gate's recreate runs in `ExecStartPre`,
+before fused-memory starts, so a firing is a crash or a manual restart; the
+next step is `docker logs docker-falkordb-1 | grep -a 'crashed by signal'`.
+Second, a settings shortfall: anchor `falkordb-settings-shortfall`, once per
+distinct shortfall text. Third, reads failing for longer than
+`unreadable_alarm_after_seconds` (600 s; a restart's LOADING window answered
+errors for 165 s on 2026-10-30): anchor `falkordb-unreadable`. A transient
+failure or a LOADING window only logs a WARNING. It never sets anything.
 
 The unit's `ExecStartPre` (and `scripts/setup-host.sh`) runs
 `scripts/falkordb_aof_gate.py` instead of a bare compose-up, and the
@@ -5236,6 +5369,7 @@ declared registry and its `LoadState`-aware detector).
 
 | Slot | Job | Units |
 |---|---|---|
+| 01:15 | Transcript archive retention sweep (age/count prune; escalates off its JSON report) | `transcript-retention-sweep.timer` |
 | 01:30 | Timeout-headroom self-check (per-test ceiling anchors and family leg budgets against the verify archive; files `escalate_info`) | `timeout-headroom-selfcheck.timer` |
 | 01:45 | Cross-repo lock-charter drift check (reify vs dark-factory allowlists; files one heal task / escalate_info) | `lock-charter-drift-check.timer` |
 | 02:00 | Shared-repo incremental repack + commit-graph (every orchestrator root, one at a time) | `shared-repo-git-maintenance.timer` |
@@ -5257,7 +5391,8 @@ All timers carry `Persistent=true` (a night missed to a sleeping laptop is
 caught up on next boot/login rather than silently skipped) and
 `RandomizedDelaySec=300`.
 
-Per-job docs: [Timeout headroom self-check (01:30)](#timeout-headroom-self-check-0130)
+Per-job docs: [Transcript retention sweep (01:15)](#transcript-retention-sweep-0115)
+for the 01:15 job; [Timeout headroom self-check (01:30)](#timeout-headroom-self-check-0130)
 for the 01:30 job; [§9a Cross-repo lock-charter reconciliation](#9a-cross-repo-lock-charter-reconciliation)
 for the 01:45 job; [docs/shared-repo-git-maintenance.md](docs/shared-repo-git-maintenance.md)
 for the 02:00 job; [docs/flag-marker-sweep-recurring.md](docs/flag-marker-sweep-recurring.md)
@@ -5305,6 +5440,82 @@ harness deterministic-recon sweep, and fused-memory's Stage 2 task-knowledge
 reconciliation. Those residual units do **not** collide with the new 04:30 job:
 they carry a different unit name, and a re-armed sweep would merely fail
 `203/EXEC` alongside it rather than contend for anything.
+
+### Transcript retention sweep (01:15)
+
+Each night this job prunes the agent-transcript archive,
+`data/orchestrator/agent-transcripts/` in the main checkout (task 5278). The
+script is `scripts/gc_agent_transcripts.py`. Its four files are
+`scripts/transcript-retention-sweep.{sh,service,timer}` and
+`scripts/install-transcript-retention-sweep-timer.sh`, which kicks no immediate
+run. It runs ahead of the 02:30 secret sweep, so that sweep never redacts files
+this one is about to delete. Arming it is a separate deploy step, as described
+above; this section does not claim the timer is armed.
+
+- **What it prunes.** Each `<task_id>` dir is aged by its newest transcript's
+  mtime. A dir is pruned when it is older than 90 days (`max_age_days`) or
+  falls outside the newest 100,000 dirs (`max_task_dirs`): the union of the
+  two, oldest first. The caps are `RetentionConfig`'s defaults, mirrored in the
+  script.
+- **The report is the signal.** The sweep never raises and always exits 0, and
+  so does the wrapper, for the reason every §12 job shares. The sweep prints
+  one JSON report line; the wrapper journals it and hands the same line to
+  `scripts/gc_agent_transcripts_alarm.py` on stdin, then narrates
+  `transcript-retention-sweep: done (sweep=<rc> alarm=<rc>)`. The alarm exits
+  2 when an escalation it owed did not land, and 3 when a dry run would have
+  filed one. It needs Python to start, though:
+  when the wrapper cannot resolve `uv`, or `uv run` cannot start Python, the
+  alarm fails with the sweep and files nothing. That narrated line, both codes
+  non-zero (`sweep=127 alarm=127` for an unresolvable `uv`), is then the only
+  trace in the journal.
+- **What the alarm files.** One `escalate_info` per reason, under task id and
+  agent role `transcript-retention-sweep`, with the kind as its evidence `ref`.
+  A condition that still holds files again the next night.
+
+  | Kind (`ref`) | Category | Keyed on |
+  |---|---|---|
+  | `report-unreadable` | `infra_issue` | No report line, or one missing a field the alarm reads: the sweep did not run to its end. |
+  | `prune-failures` | `infra_issue` | `failed > 0`; the detail quotes the first 20 of `failed_paths`. |
+  | `window-truncated` | `risk_identified` | `count_cap.bound` and not `count_cap.age_axis_disabled`: the count cap dropped dirs the age policy keeps. |
+  | `derived-bound-breached` | `risk_identified` | `derived_bound.breached`: the cap is below `required_max_task_dirs` at the raw-max daily peak x 3, a warning before it binds. |
+
+  `derived_bound` breaches above 100,000 / (90 x 3) = 370.4 dirs/day. It is the
+  nightly form of the live guard that used to run in every merge verify
+  (`plans/transcript-preservation-seam-prd.md` D11). To act on either risk,
+  re-derive the cap as the alarm's detail says: record the peak in
+  `scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY`, and raise every
+  site `git grep -n max_task_dirs` finds in one commit (D8).
+- **A dry run files nothing.** The wrapper passes `--check` to the alarm as well
+  as to the sweep, so the alarm prints what it would file, on stderr, and posts
+  nothing, even when the sweep died before printing a report. A `check: true`
+  report is a dry run for the alarm too.
+
+To look now, deleting nothing and filing nothing:
+
+```bash
+/home/leo/src/dark-factory/scripts/transcript-retention-sweep.sh --check
+```
+
+**First enablement.** The archive has never been pruned, so the first real run
+deletes the whole >90-day backlog at once. The reading taken 2026-12-02 00:36Z
+from task 5278's branch (base main `b41d0999c5`): 7,321 task dirs scanned,
+1,121 would be pruned, all by age (`reason_counts` `{"age": 1121}`),
+`count_cap.bound` false, `failed` 0. `derived_bound` measured a raw-max peak of
+170/day over 136 complete days, requiring 45,900 against the 100,000 cap, so
+not breached. That reading is days old by the time anyone arms the timer, so
+the installer takes its own. It dry-runs the sweep and refuses to arm, exiting
+non-zero with `transcript-retention-sweep.timer NOT armed`, while the dry run's
+alarm would file anything: no readable report, `window-truncated` or
+`derived-bound-breached`. What it would file is printed above that line. A
+`window-truncated` refusal means the first run would delete history the age
+policy keeps: re-derive the cap first.
+
+**Installing** is a post-merge operational deploy:
+`scripts/install-transcript-retention-sweep-timer.sh`, or
+`scripts/user_timers.py arm`, which runs that installer and so the same gate.
+Neither kicks a run; for one now,
+`systemctl --user start transcript-retention-sweep.service`, and read it with
+`journalctl --user -u transcript-retention-sweep.service`.
 
 ### Timeout headroom self-check (01:30)
 
@@ -5502,12 +5713,17 @@ check.
     `summary.json` beside it. Every metric is a reported scalar, so the limits
     artifact never alarms; it is there because the dashboard reads a
     memory-eval directory with runs and no limits as a failed evaluator. The
-    summary holds six top-level numbers over the runs stamped in the last 7
-    days: `runs_7d`, `writing_runs_7d`, `would_escape_7d`,
-    `adjudication_failure_rate_7d`, `actions_planned_7d` and `skipped_cap_7d`,
-    plus `run_days_7d`, `adjudications_asked_7d`, `adjudication_failed_7d` and
-    `adjudication_capped_7d`. Gate θ (task 6191) reads `runs_7d`,
-    `would_escape_7d` and `adjudication_failure_rate_7d`. Every sweep run counts,
+    summary holds eight contract numbers over the runs stamped in the last 7
+    days: `runs_7d`, `run_days_7d`, `writing_runs_7d`, `would_escape_7d`,
+    `would_escape_non_backlog_7d`, `adjudication_failure_rate_7d`,
+    `actions_planned_7d` and `skipped_cap_7d`, plus `would_escape_backlog_7d`,
+    `adjudications_asked_7d`, `adjudication_failed_7d` and
+    `adjudication_capped_7d`. Gate θ (task 6191) reads `run_days_7d`,
+    `would_escape_non_backlog_7d` and `adjudication_failure_rate_7d`.
+    `would_escape_non_backlog_7d` is `would_escape_7d` less the count of the
+    backlog anchor (`link-heal-backlog`), so a series written before task 10218
+    counts all its would-escapes as non-backlog until it leaves the 7-day
+    window. Every sweep run counts,
     `--dry-run` and `--since` runs included, so a burst of hand runs raises
     `runs_7d`; `run_days_7d`, the distinct UTC days with a run, does not.
     `skipped_cap_7d` stays 0 while writes are off. The rate is 0.0 when nothing
@@ -6830,8 +7046,9 @@ supersedes `data/afk-digest.md`, which was last written 2026-08-19.
    rejected (401/403), hands the run to the next seat, and a capped session
    that had made progress resumes there. It never parks: after one pass
    over the pool it gives up. Its `CLAUDE_CONFIG_DIR` is a per-run directory
-   under `data/sitting/config/` holding the current seat's token, which is
-   removed on every exit short of a SIGKILL. With no pool account resolved
+   under `data/sitting/config/` holding the session transcript; the current
+   seat's token reaches the CLI only as `CLAUDE_CODE_OAUTH_TOKEN` and is never
+   written to disk. With no pool account resolved
    the night is skipped (`prepare=1`, `no pool account resolved; skipping`):
    the run never uses the host's own login. It stops itself after 2700s,
    failovers and the cooldowns between them included.
@@ -7572,8 +7789,9 @@ durable archive`, WARNING `has no transcript under … — dispatching FRESH`.
 **The knob.** `session_resume.restore_from_archive` (default `true`) is the
 reversible kill switch for the rehydration *specifically*. **Green tier** — the
 whole `session_resume` submodel hot-reloads via `reload_config` ([§6](#6-config-reload-vs-restart)).
-Distinct from `session_resume.enabled`, which kills the whole feature at the
-harness guard: turning restoration off alone keeps the veto, its WARNING and
+Distinct from `session_resume.enabled`
+([below](#turning-session-resume-off-the-session_resumeenabled-circuit-breaker)),
+which kills the whole feature at the harness guard: turning restoration off alone keeps the veto, its WARNING and
 the events below, so you do not go blind on the population while you have it
 disabled. Since task 3730 it also withholds the archive from the *eligibility*
 predicate ([below](#reachability-outranks-freshness-and-the-age-bound-that-outranks-reachability)),
@@ -7772,6 +7990,33 @@ it; a `session_resume` that does **not** rise means the archive-mediated path is
 not firing. Check `session_resume.restore_from_archive` first — with it off the
 path is *meant* not to fire — then the query above (with `archive_available`
 true beside a non-`aged_out` reason).
+
+### Turning session resume off: the `session_resume.enabled` circuit-breaker
+
+**The knob.** `session_resume.enabled` (default `true`) is the off switch for
+the whole feature. With `false`, the `_run_slot` guard
+(`orchestrator/src/orchestrator/harness.py::Harness._run_slot`) never injects `--resume`,
+so every recovered session dispatches FRESH. It emits no `session_resume*`
+event, feeds no fallback-storm streak and does no archive lookup. Its single
+definition is the field description in
+`orchestrator/src/orchestrator/config.py::SessionResumeConfig`. **Green tier**: it
+hot-reloads with the rest of the `session_resume` submodel via `reload_config`
+([§6](#6-config-reload-vs-restart)). Confirm with
+`orchestrator describe-config-key session_resume.enabled`.
+
+**When to pull it.** Pull it for a suspected regression in the resume path
+itself, such as resumed sessions misbehaving, or a resume-failure storm you need
+to stop while you investigate. When only rehydration is suspect, prefer the
+narrower `restore_from_archive` ([above](#resuming-from-the-archive-and-measuring-the-resumes-that-are-lost)):
+pulling `enabled` blinds you to the whole population.
+
+**What it is NOT for: a deploy that changes agent prompts.** A resumed session
+receives the CURRENT role prompt, because
+`shared/src/shared/cli_invoke.py::build_claude_argv` re-passes
+`--system-prompt-file` on every resume (task 3983). The old rationale, that a
+resumed session runs under the pre-restart prompt, was false. The fused-memory
+`reconciliation.resume_after_restart` knob this switch was modelled on no longer
+exists: task 5514 deleted it together with recon adopt-and-resume.
 
 ---
 

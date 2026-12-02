@@ -420,7 +420,9 @@ class TestAddMemoryNearDuplicateGate:
         assert kwargs.get('limit') == 5
 
     @pytest.mark.asyncio
-    async def test_blocks_on_results_built_by_the_real_search_path(self):
+    async def test_blocks_on_results_built_by_the_real_search_path(
+        self, mock_config, build_memory_service
+    ):
         """End-to-end seam regression for esc-3658-1.
 
         Every other test here hand-builds the result shape, so all of them
@@ -429,11 +431,8 @@ class TestAddMemoryNearDuplicateGate:
         ``MemoryService._search_mem0`` — the actual RRF stamping, not a fixture
         approximating it — and asserts the write is still soft-blocked.
         """
-        from fused_memory.services.memory_service import MemoryService
-
         # Real _search_mem0, real stamping, stubbed only at the backend seam.
-        svc = MemoryService.__new__(MemoryService)
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(mock_config, mem0=MagicMock())
         svc.mem0.search = AsyncMock(return_value={
             'results': [
                 {

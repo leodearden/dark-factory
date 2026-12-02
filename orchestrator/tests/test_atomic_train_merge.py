@@ -18,6 +18,7 @@ Scaffolding stubs defined here are completed in step-2.
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import shutil
 import subprocess
@@ -27,6 +28,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import make_lane, merge_through_lane, running_lane, times_out
 from _orch_helpers import wire_scheduler_liveness_mock
 
@@ -93,30 +95,14 @@ def shared_cargo_target(tmp_path_factory):
 
 
 # ---------------------------------------------------------------------------
-# Helper: git-init a workspace repo seeded with the cargo fixture
+# Helper: the cargo fixture tree seeded as a RepoSeed
 # ---------------------------------------------------------------------------
 
 
-async def seed_workspace_repo(tmp_path: Path) -> Path:
-    """Git-init a fresh repo, copy atomic_train fixture in, make initial commit.
-
-    Returns the repo Path (same as *tmp_path*).
-
-    Steps:
-      1. git init -b main
-      2. git config user.email/name
-      3. shutil.copytree(_FIXTURE_ROOT → tmp_path, dirs_exist_ok=True)
-      4. git add -A && git commit -m "initial workspace"
-    """
-    repo = tmp_path
-    await _run(["git", "init", "-b", "main"], cwd=repo)
-    await _run(["git", "config", "user.email", "test@test.com"], cwd=repo)
-    await _run(["git", "config", "user.name", "Test"], cwd=repo)
-    # Copy the cargo workspace fixture tree into the repo root.
-    shutil.copytree(str(_FIXTURE_ROOT), str(repo), dirs_exist_ok=True)
-    await _run(["git", "add", "-A"], cwd=repo)
-    await _run(["git", "commit", "-m", "initial workspace"], cwd=repo)
-    return repo
+@functools.cache
+def _workspace_seed() -> RepoSeed:
+    """The atomic_train fixture tree as one initial commit, read on first use, not at import."""
+    return RepoSeed.from_tree(_FIXTURE_ROOT, "initial workspace")
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +264,7 @@ class TestScenario1HappyPath:
                 tip AND at each member tip now reachable from main.
         """
         # --- seed repo ---------------------------------------------------------
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -652,7 +638,7 @@ class TestScenario5GroupMergeVerify:
         tmp_path: Path,
     ) -> None:
         """GREEN: post-merge verify runs once with is_merge_verify=True/role='merge'."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -736,7 +722,7 @@ class TestScenario5GroupMergeVerify:
         tmp_path: Path,
     ) -> None:
         """RED: γ edit has broken code; post-merge cargo fails; main unmoved, no flips."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -1313,7 +1299,7 @@ class TestScenario8MainAdvances:
         tmp_path: Path,
     ) -> None:
         """CLEAN: unrelated main commit rebased over, merge lands single clean commit."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -1730,7 +1716,7 @@ class TestScenario11NonTrainRegression:
         tmp_path: Path,
     ) -> None:
         """Baseline non-train task merges cleanly via the single-task path."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config11 = make_train_config(repo, shared_cargo_target)
         git_ops11 = GitOps(config11.git, repo)
 
@@ -1830,7 +1816,7 @@ class TestScenario12DegenerateTrainOfOne:
         tmp_path: Path,
     ) -> None:
         """Single-member order=0 train: base==main, single merge commit, member done."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config12 = make_train_config(repo, shared_cargo_target)
         git_ops12 = GitOps(config12.git, repo)
 
@@ -1954,6 +1940,9 @@ def _make_passing_verify_result() -> VerifyResult:
     )
 
 
+_GATE_REPO_SEED = RepoSeed(files=(("README.md", "# gate test repo\n"),), message="initial")
+
+
 async def _setup_gate_train(
     tmp_path: Path,
     *,
@@ -1965,14 +1954,7 @@ async def _setup_gate_train(
     Returns (git_ops, config, req) ready to submit to a lane.
     Each member adds one unique .txt file so diffs are always non-empty.
     """
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    await _run(["git", "init", "-b", "main"], cwd=repo)
-    await _run(["git", "config", "user.email", "test@test.com"], cwd=repo)
-    await _run(["git", "config", "user.name", "Test"], cwd=repo)
-    (repo / "README.md").write_text("# gate test repo\n")
-    await _run(["git", "add", "-A"], cwd=repo)
-    await _run(["git", "commit", "-m", "initial"], cwd=repo)
+    repo = seed_repo(tmp_path / "repo", _GATE_REPO_SEED)
 
     config = _probe_on_scene_config(repo)
     git_ops = GitOps(config.git, repo)

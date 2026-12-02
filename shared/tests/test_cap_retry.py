@@ -370,25 +370,29 @@ class TestCapRetryFailover:
         assert mock_inv.await_count == 2
         assert got.success is True
 
-    async def test_token_written_to_config_dir_on_each_retry(self):
-        """config_dir.write_credentials called with each token on retry."""
+    async def test_each_retry_dispatches_its_token_with_the_same_config_dir(self):
+        """Each retry hands invoke its own account token and the same config dir."""
         gate = _mock_gate(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
             detect_cap_hit=MagicMock(side_effect=[True, False]),
             active_account_name='acct-b',
         )
-        config_dir = MagicMock()
+        config_dir = MagicMock(spec=TaskConfigDir)
         config_dir.path = '/tmp/test-config'
         result = make_result()
         with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[make_cap_result(), result]),
+            patch(
+                _INVOKE_PATCH, new_callable=AsyncMock, side_effect=[make_cap_result(), result],
+            ) as mock_inv,
             patch(_SLEEP_PATCH, new_callable=AsyncMock),
         ):
             await invoke_with_cap_retry(gate, 'lbl', config_dir=config_dir, prompt='hi')
-        assert config_dir.write_credentials.call_count == 2
-        config_dir.write_credentials.assert_any_call('tok-a')
-        config_dir.write_credentials.assert_any_call('tok-b')
+        dispatched = [
+            (call.kwargs['oauth_token'], call.kwargs['config_dir'])
+            for call in mock_inv.await_args_list
+        ]
+        assert dispatched == [('tok-a', '/tmp/test-config'), ('tok-b', '/tmp/test-config')]
 
     async def test_account_name_changes_between_retries(self):
         """After failover, account_name reflects the new account."""
@@ -1663,24 +1667,27 @@ class TestCapRetryEdgeCases:
         # detect_cap_hit called exactly twice (once per loop iteration)
         assert gate.detect_cap_hit.call_count == 2
 
-    async def test_config_dir_none_no_write_credentials(self):
-        """config_dir=None -> write_credentials never called."""
+    async def test_config_dir_none_dispatches_with_config_dir_none(self):
+        """config_dir=None -> the gated dispatch carries config_dir=None."""
         gate = _mock_gate(before_invoke=AsyncMock(return_value='tok'))
         result = make_result()
-        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result):
+        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result) as mock_inv:
             await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
-        # No config_dir => no crash, no write_credentials call
+        [dispatch] = mock_inv.await_args_list
+        assert dispatch.kwargs['config_dir'] is None
 
-    async def test_no_gate_no_config_dir_write(self):
-        """oauth_token is None (no gate) -> config_dir.write_credentials not called."""
-        config_dir = MagicMock()
+    async def test_no_gate_dispatches_config_dir_without_a_token(self):
+        """No gate -> the dispatch carries the config dir path and no token."""
+        config_dir = MagicMock(spec=TaskConfigDir)
         config_dir.path = '/tmp/test'
         result = make_result()
-        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result):
+        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result) as mock_inv:
             await invoke_with_cap_retry(
                 None, 'lbl', config_dir=config_dir, prompt='hi',
             )
-        config_dir.write_credentials.assert_not_called()
+        [dispatch] = mock_inv.await_args_list
+        assert dispatch.kwargs['config_dir'] == '/tmp/test'
+        assert not dispatch.kwargs.get('oauth_token')
 
     async def test_invoke_kwargs_mutated_correctly(self):
         """invoke_kwargs: resume_session_id added/removed, prompt swapped."""
@@ -3174,6 +3181,53 @@ class TestNonPoolBackendFailureSkipsHeuristicNet:
         assert got.success is True
         assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
         assert gate.active_account_name == 'b'
+
+
+@pytest.mark.asyncio
+class TestNonPoolBackendAuthRejectionIsTerminal:
+    """A 401/403 from a backend that does not spend the leased Claude token
+    rejects that backend's own credential, so it is returned terminally and the
+    pool is untouched. pi spends the token, so its rejection still marks the
+    account and fails over."""
+
+    @staticmethod
+    def _provider_rejected(status: int) -> AgentResult:
+        return make_result(
+            success=False, output='Error: Turn execution failed',
+            api_error_status=status, cost_usd=0.0, turns=0, duration_ms=3000,
+        )
+
+    @pytest.mark.parametrize('status', [401, 403])
+    @pytest.mark.parametrize('backend', ['zcode', 'mimo', 'codex', 'gemini'])
+    async def test_rejection_is_returned_without_touching_the_pool(self, backend, status):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(self._provider_rejected(status), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend=backend,
+                park_on_frozen_pool=False, prompt='hi',
+            )
+
+        assert len(cli.calls) == 1
+        assert got.success is False
+        assert got.api_error_status == status
+        assert gate.auth_failed_account_names == ()
+        assert gate.active_account_name == 'a'
+        assert gate.is_paused is False
+        mock_sleep.assert_not_awaited()
+
+    async def test_pi_rejection_still_marks_the_leased_account_and_fails_over(self):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(self._provider_rejected(401), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='pi',
+                park_on_frozen_pool=False, prompt='hi',
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
+        assert gate.auth_failed_account_names == ('a',)
 
 
 # ===================================================================

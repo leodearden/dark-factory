@@ -47,6 +47,7 @@ from orchestrator.merge_lane.shadow import (
     build_warm_shadow_results,
 )
 from orchestrator.merge_lane.types import (
+    ChainPlan,
     ChainResult,
     InflightEntrySlot,
     InflightStatus,
@@ -58,8 +59,10 @@ from orchestrator.merge_lane.types import (
     remote_dispatch_live,
 )
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
+from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_pool_facts import with_chain_members
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
+from orchestrator.teardown import complete_despite_cancellation
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import elide_middle
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
@@ -185,6 +188,18 @@ class InflightVerifyLane:
 
 
 @dataclass(frozen=True)
+class PlannedChainBuild:
+    """A chain the dispatch planned, for the verify task to build (task 7824).
+
+    *publish* is the dispatcher's never-raising hook, called once with the
+    build's result (None when it degraded) before the verify starts.
+    """
+
+    plan: ChainPlan
+    publish: Callable[[ChainResult | None], None]
+
+
+@dataclass(frozen=True)
 class InflightVerifyCall:
     """One dispatch's verify arguments.
 
@@ -195,9 +210,12 @@ class InflightVerifyCall:
     dispatching item is #1); ``chain_items >= 2`` is the deep-verify
     discriminator scripts/merge-deep-canary-predicate.sh keys on. *chain*
     (task 3185) REDIRECTS the verify onto its cumulative tip, inside its lane,
-    whose release is this verify's obligation. *verify_wt* receives the
-    post-swap worktree; *entry_slot* is the entry every requeue or drop exit
-    vacates and the RunnerUnavailable exit benches.
+    whose release is this verify's obligation. *planned_build* (task 7824) is
+    a chain still to build, which the verify builds first and then verifies
+    as it would *chain*; a call takes one or the other. *verify_wt* is the
+    entry's record of the worktree this verify holds (see
+    VerifyWorktreeHandle); *entry_slot* is the entry every requeue or drop
+    exit vacates and the RunnerUnavailable exit benches.
     """
 
     item: RealMergeItem
@@ -209,6 +227,14 @@ class InflightVerifyCall:
     verify_wt: VerifyWorktreeHandle | None = None
     entry_slot: InflightEntrySlot | None = None
     dispatch_facts: MergeVerifyDispatchFacts | None = None
+    planned_build: PlannedChainBuild | None = None
+
+    def __post_init__(self) -> None:
+        if self.chain is not None and self.planned_build is not None:
+            raise ValueError(
+                f'task {self.item.request.task_id}: a verify takes a built chain or '
+                f'a planned_build, not both (chain tip={self.chain.tip!r})',
+            )
 
 
 @dataclass(frozen=True)
@@ -243,31 +269,39 @@ class InflightVerifyRun:
         self._chain = call.chain
         self._slot = call.entry_slot
         self._dispatch_facts = with_chain_members(call.dispatch_facts, self._req, call.chain)
-        target = self._resolve_target()
-        self._merge_wt: Path = target.merge_wt
-        self._merge_commit: str = target.merge_commit
-        self._chain_items = target.chain_items
-        self._chain_build_ms: int | None = target.chain_build_ms
-        self._is_warm_path = target.is_warm_path
+        self._apply_target(self._resolve_target())
         self._warm_capture: list[VerifyResult] = []
         self._attempt0_shadow: dict[str, str] = {}
         self._spec_warm = False
+        self._verify_wt = (
+            call.verify_wt if call.verify_wt is not None
+            else VerifyWorktreeHandle(merge_wt=call.item.merge_wt)
+        )
+        self._verify_wt_handed_on = False
         self._verify_task: asyncio.Task[MergeOutcome | None] | None = None
         self._ru_owned_by_handler = False
         self._chain_lane_released = False
         self._chain_item_wt_dropped = False
         self._chain_adopting = False
 
+    def _apply_target(self, target: _VerifyTarget) -> None:
+        self._merge_wt: Path = target.merge_wt
+        self._merge_commit: str = target.merge_commit
+        self._chain_items = target.chain_items
+        self._chain_build_ms: int | None = target.chain_build_ms
+        self._is_warm_path = target.is_warm_path
+
     def _resolve_target(self) -> _VerifyTarget:
-        """Choose WHAT is verified and WHERE, once, so no later phase consults
-        ``chain`` again. On the chain arm both, and the item count and build
+        """Choose WHAT is verified and WHERE once the chain is known (at
+        construction, or when a planned build returns), so no later phase
+        consults ``chain`` again. On the chain arm both, and the item count and build
         cost, are read off the ChainResult that actually ran: computed, never
         accumulated onto the caller's count."""
         chain = self._chain
         if chain is not None:
             assert chain.lane is not None, (
                 'a non-empty ChainResult always HOLDS a lane (merge_types.py, '
-                '"Lane ownership") — a None lane here means _deep_chain_placement '
+                '"Lane ownership") — a None lane here means _build_planned_chain '
                 'returned an empty result it should have declined'
             )
             return _VerifyTarget(
@@ -300,8 +334,7 @@ class InflightVerifyRun:
         except Exception as exc:
             return await self._on_verify_error(exc)
         finally:
-            await self._reap_orphaned_verify()
-            await self._release_chain_resources()
+            await complete_despite_cancellation(self._release_on_exit())
         self._close_per_task_streaks()
         if self._chain is not None:
             return await self._settle_chain(verdict.out)
@@ -310,6 +343,7 @@ class InflightVerifyRun:
     # ── the verify ──────────────────────────────────────────────────────
 
     async def _verify(self) -> _Verdict | InflightVerifyResult:
+        await self._build_planned_chain()
         if self._lease.is_local and self._chain is None:
             await self._swap_to_warm_lane()
         logger.info(
@@ -320,33 +354,51 @@ class InflightVerifyRun:
         self._verify_task = asyncio.ensure_future(self._launch(verify_base))
         return await self._await_verdict(self._verify_task)
 
+    async def _build_planned_chain(self) -> None:
+        """Build the chain the dispatch planned, publish it, and retarget onto its tip.
+
+        The chain is stored before the publish hook runs, so the ``finally``
+        owns its lane whatever follows. A None result is the adjacent verify
+        on the item's own merge commit, exactly as an unplanned dispatch.
+        """
+        planned = self._call.planned_build
+        if planned is None:
+            return
+        with self._verify_wt.acquiring_window():
+            self._chain = await self._lane.chain_planning.build_planned_chain(
+                self._item, planned.plan,
+            )
+            planned.publish(self._chain)
+        self._dispatch_facts = with_chain_members(self._call.dispatch_facts, self._req, self._chain)
+        self._apply_target(self._resolve_target())
+
     async def _swap_to_warm_lane(self) -> None:
         """Swap a local verify onto the persistent warm merge-verify lane.
 
         The attempt is counted only once the acquire has succeeded, and the
         safety valve still receives the 1-based count it documents. The swap
-        is published on *verify_wt*, the one place the verify's worktree
-        changes, so an adopted head lands from the live lane (task 3186).
+        is published on the handle, the one place the verify's worktree
+        changes, so an adopted head lands from the live lane (task 3186) and
+        every releaser gives back the lane actually held (task 11485).
         """
         lane, req, item = self._lane, self._req, self._item
         attempt = lane.counters.verify_attempts + 1
         due = _safety_valve_due(
             attempt, req.config.git.persistent_merge_worktree_safety_valve_every_n,
         )
-        merge_wt, self._spec_warm = await _acquire_warm_verify_worktree(
-            lane.git_ops(), req, self._merge_wt, self._merge_commit,
-            safety_valve_due=due,
-            speculative=item.speculative,
-        )
+        with self._verify_wt.acquiring_window():
+            merge_wt, self._spec_warm = await _acquire_warm_verify_worktree(
+                lane.git_ops(), req, self._merge_wt, self._merge_commit,
+                safety_valve_due=due,
+                speculative=item.speculative,
+            )
+            assert merge_wt is not None
+            self._verify_wt.merge_wt = merge_wt
+            self._verify_wt.spec_warm = self._spec_warm
         lane.counters.note_verify_attempt(attempt)
-        assert merge_wt is not None
         self._merge_wt = merge_wt
         if merge_wt is not item.merge_wt:
             lane.worktrees.deregister_owned(item.merge_wt)
-        verify_wt = self._call.verify_wt
-        if verify_wt is not None:
-            verify_wt.merge_wt = merge_wt
-            verify_wt.spec_warm = self._spec_warm
         self._is_warm_path = (
             (req.config.git.persistent_merge_worktree and not due)
             or (req.config.git.merge_spec_warm_lane_pool and self._spec_warm)
@@ -462,6 +514,7 @@ class InflightVerifyRun:
         out = verify_task.result()
         self._lane.custody.note_verify_completed(out, self._slot, self._lease)
         self._chain_adopting = self._chain is not None and out is None
+        self._verify_wt_handed_on = True
         return _Verdict(out)
 
     # ── the three abort triggers ────────────────────────────────────────
@@ -557,6 +610,7 @@ class InflightVerifyRun:
             req.task_id, self._merge_commit[:8], self._lease.name, elide_middle(str(exc)))
         self._lane.contention.clear_streak(req.task_id)
         self._ru_owned_by_handler = True
+        self._verify_wt_handed_on = True
         await self._lane.custody.bench_from_verify(self._slot, exc)
         chained = self._chain is not None
         return InflightVerifyResult(
@@ -787,14 +841,28 @@ class InflightVerifyRun:
         self._chain_item_wt_dropped = True
         await self._lane.worktrees.cleanup_owned(self._item.merge_wt)
 
+    async def _release_on_exit(self) -> None:
+        """Every exit's clean-up, run as one unit so a second cancel landing
+        anywhere in it is deferred rather than skipping the rest (task 11485):
+        reap the inner verify, return the chain's resources, then give back
+        the worktree this run still holds unless the exit handed it on. The
+        release follows the reap, so the inner verify is no longer using it."""
+        await self._reap_orphaned_verify()
+        await self._release_chain_resources()
+        if not self._verify_wt_handed_on:
+            await self._dispose_verify_worktree()
+
     async def _dispose_verify_worktree(self) -> None:
         """Give back the worktree this verify ran in: a chain's pooled lane goes
         back to the pool, never through ``release_or_cleanup``, which would
-        ``git worktree remove`` it and lose the slot."""
+        ``git worktree remove`` it and lose the slot. The unchained worktree is
+        taken off the handle, so it is released at most once."""
         if self._chain is not None:
             await self._release_chain_lane()
             return
-        await self._lane.worktrees.release_or_cleanup(self._merge_wt, self._spec_warm)
+        held = self._verify_wt.take()
+        if held is not None:
+            await self._lane.worktrees.release_or_cleanup(held.merge_wt, held.spec_warm)
 
     def _close_per_task_streaks(self) -> None:
         """A verify that returned at all proves it was not hung, and that the
@@ -827,8 +895,13 @@ class InflightVerifyRun:
                 '_finalize_inflight',
                 req.task_id, self._merge_commit[:8], chain_depth,
             )
-            await lane.custody.adopt_head_on_tip_authority(self._item)
-            return InflightVerifyResult(outcome=None, merge_wt=self._item.merge_wt, spec_warm=False)
+            verdict = VouchingVerdict(
+                request_id=req.request_id, merge_sha=self._merge_commit, host=self._lease.name,
+            )
+            await lane.custody.adopt_head_on_tip_authority(self._item, verdict)
+            return InflightVerifyResult(
+                outcome=None, merge_wt=self._item.merge_wt, spec_warm=False, tip_vouch=verdict,
+            )
         logger.info(
             'Task %s: deep tip verify end (tip=%s, items=%d, passed=False) '
             '— re-queuing; a red tip names no culprit, so every chained '

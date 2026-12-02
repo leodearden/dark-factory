@@ -1,0 +1,24 @@
+{
+  "task_id": "11002",
+  "reason": "cascade followers parked for re-anchor: _park_for_reanchor reads the registry state dynamically (VERIFYING or GATE_REVERIFY) behind a guard for an unregistered request, as _remerge_torn_down_entry does, so the cascade and the gate share one park helper",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1471,
+      "current": 1472
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_park_for_reanchor",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5308,
+      "current": 5309
+    }
+  ]
+}

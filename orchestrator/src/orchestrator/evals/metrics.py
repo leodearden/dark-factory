@@ -9,15 +9,18 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from shared.vllm_bridge_route import BridgeSettings
+
 # The per-token cost formula and its primitives have a SINGLE home in
 # agents.token_pricing, a leaf module that invoke._estimate_cost prices through
 # too, so runtime and eval figures cannot drift apart.
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
 from orchestrator.routing import configured_model
 from orchestrator.shadow_types import ReferenceKind
+from orchestrator.workflow_types import WorkflowOutcome
 
 from .cell_sandbox import CellSandbox
-from .measurement import UnmeasuredRecord
+from .measurement import UnmeasuredRecord, workflow_invocation_errors
 from .plan_predicates import is_scorable_plan
 
 if TYPE_CHECKING:
@@ -30,6 +33,7 @@ if TYPE_CHECKING:
     from orchestrator.artifacts import TaskArtifacts
     from orchestrator.config import ModelsConfig
     from orchestrator.routing import DispatchedRoute
+    from orchestrator.workflow import FailedInvocation
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +152,11 @@ class EvalMetrics:
     # architect config on an architect cell. None for a cell recorded before
     # task 9970.
     endpoint_kind: EndpointKind | None = None
+    # What shared.vllm_bridge did to this cell's claude calls (task 9969; bridge_stamps). None:
+    # not recorded (a cell from before these fields, the architect path, or an unreadable record).
+    bridged: bool | None = None
+    stream_forced_off: bool | None = None
+    output_cap: int | None = None
     workflow_duration_ms: int = 0
     turns_used: int = 0
     iterations: int = 0          # implementer re-invocations
@@ -429,6 +438,46 @@ def off_pin_roles(dispatched: Mapping[str, list[DispatchRecord]] | None) -> list
     )
 
 
+class BridgeStamps(TypedDict):
+    """The :class:`EvalMetrics` fields that record what shared.vllm_bridge did to a cell."""
+
+    bridged: bool
+    stream_forced_off: bool
+    output_cap: int | None
+
+
+def bridge_stamps(settings: BridgeSettings | None) -> BridgeStamps:
+    """The bridge fields of a cell whose workflow's combined bridge settings are *settings*.
+
+    Raises TypeError for anything that is neither a BridgeSettings nor None.
+    """
+    if settings is None:
+        return BridgeStamps(bridged=False, stream_forced_off=False, output_cap=None)
+    if not isinstance(settings, BridgeSettings):
+        raise TypeError(f'not a BridgeSettings: {settings!r}')
+    return BridgeStamps(
+        bridged=True, stream_forced_off=settings.stream_forced_off, output_cap=settings.output_cap,
+    )
+
+
+class TaintStamps(TypedDict):
+    """The :class:`EvalMetrics` fields that record which of a cell's invocations were refused."""
+
+    invocation_errors: list[UnmeasuredRecord] | None
+    cap_tainted: bool
+
+
+def workflow_taint_stamps(failures: tuple[FailedInvocation, ...]) -> TaintStamps:
+    """The taint fields of a workflow cell whose failed invocations are *failures*.
+
+    Raises TypeError for anything that is not a tuple.
+    """
+    if not isinstance(failures, tuple):
+        raise TypeError(f'not a tuple of failed invocations: {failures!r}')
+    records = workflow_invocation_errors(failures)
+    return TaintStamps(invocation_errors=records or None, cap_tainted=bool(records))
+
+
 def _parse_terminal_stamp(value: object) -> datetime | None:
     """Parse one ISO-8601 terminal-call stamp, or ``None`` if it cannot order.
 
@@ -623,6 +672,12 @@ def is_null_work(m: EvalMetrics) -> bool:
     )
 
 
+def reached_done(outcome: str) -> bool:
+    """Did the cell's workflow reach DONE? The one predicate the persisted composite
+    and the report's hard gate both read."""
+    return outcome == WorkflowOutcome.DONE.value
+
+
 def compute_composite(m: EvalMetrics) -> float:
     """Pure quality score bounded to 0..1.
 
@@ -636,6 +691,9 @@ def compute_composite(m: EvalMetrics) -> float:
     in result JSON) but no longer gates the composite. It was previously a
     multiplier, but local models that write correct code without updating
     plan.json status fields would get score 0 despite T/T/T gates.
+
+    The cell's outcome is not an input: its persisting caller applies
+    :func:`reached_done` as the outcome gate.
     """
     if not m.tests_pass:
         return 0.0
@@ -666,6 +724,7 @@ def blend_composite(
     tests_pass: bool | None,
     plan_only: bool = False,
     no_plan: bool = False,
+    unfinished: bool = False,
     weights: dict[str, float] = DEFAULT_COMPOSITE_WEIGHTS,
 ) -> float:
     """The C4 efficiency-adjusted ``composite``: *quality* blended with
@@ -702,6 +761,12 @@ def blend_composite(
     it as ``plan_only and not produced_a_plan(m)``, so it is never ``True`` on
     the workflow path — where the plan-production question does not exist.
 
+    **unfinished** (task 9919) gates beside *no_plan*: a workflow cell whose run
+    did not reach DONE (blocked, cancelled, timeout) produced no finished answer,
+    so it gates like a failing trial. Ungated, its tree's passing verify plus up
+    to 0.4 of efficiency credit let it outrank a done cell. The caller computes
+    it, as it does *no_plan*.
+
     *quality* is the pure :func:`compute_composite` score; *cost_score* and
     *latency_score* are per-fixture NORMALIZED efficiency scores in ``[0, 1]``
     (``1.0`` == the cheapest / fastest run of the fixture — see
@@ -725,11 +790,11 @@ def blend_composite(
     this function stays PURE over floats + bools and never sees a metrics dict.
     """
     # The two hard gates, as one parallel pair — not one gate plus a special
-    # case. Left: the workflow path's answer was wrong. Right: the plan-only
-    # path's answer was nothing.
+    # case. Left: the workflow path's answer was wrong. Right: there was no
+    # answer (no plan, or a workflow that never reached DONE).
     if not plan_only and not tests_pass:
         return 0.0
-    if no_plan:
+    if no_plan or unfinished:
         return 0.0
     blended = (
         weights['quality'] * quality

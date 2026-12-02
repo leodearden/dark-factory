@@ -1,0 +1,24 @@
+{
+  "task_id": "11485",
+  "reason": "The spec-lane audit's mid-acquire excuse is narrowed to verifies that have not yet published their worktree (a speculative swap not yet done, or a planned chain not yet built), so a cold, serial or safety-valve verify no longer hides a leaked _spec- lane; the added predicate arms are the guard.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/spec_lane_audit.py",
+      "baseline": 16,
+      "current": 20
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/spec_lane_audit.py::_may_be_acquiring",
+      "baseline": 1,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5503,
+      "current": 5507
+    }
+  ]
+}

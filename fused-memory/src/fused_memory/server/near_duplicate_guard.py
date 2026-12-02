@@ -44,8 +44,8 @@ _DEFAULT_NEAR_DUP_GUARD_ENABLED = True
 # absent/partial/non-bool; mirrors the schema default.
 _DEFAULT_TOPIC_CLUSTER_AUTOSEED_ENABLED = True
 
-# Surfaced in the soft-block dict, the add_memory tool docstring, and
-# FUSED_MEMORY_INSTRUCTIONS so the override is discoverable at the point of
+# Surfaced in the soft-block dict and the add_memory tool docstring (and named
+# in FUSED_MEMORY_INSTRUCTIONS) so the override is discoverable at the point of
 # rejection, not just in documentation the agent may not have read.
 #
 # "Update" names a real tool as of task 3088: update_memory amends a Mem0
@@ -65,8 +65,7 @@ _NEAR_DUPLICATE_HINT = (
 
 # Fallback hint for a topic-cluster soft-block when the matched cluster carries
 # no per-cluster ``hint``. Surfaced in the soft-block dict (and the add_memory
-# docstring / FUSED_MEMORY_INSTRUCTIONS) so the remediation is discoverable at
-# the point of rejection.
+# docstring) so the remediation is discoverable at the point of rejection.
 _TOPIC_CLUSTER_DEFAULT_HINT = (
     'This procedural_knowledge content matches a KNOWN-contradictory topic '
     'cluster (see topic_id/matched_phrases) that is gated to a human review '

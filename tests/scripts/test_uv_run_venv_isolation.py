@@ -98,6 +98,7 @@ _EXPECTED_UV_RUN_UNITS = frozenset(
         "scripts/orchestrator-stream-touch.service",
         "scripts/return-brief.service",
         "scripts/timeout-headroom-selfcheck.service",
+        "scripts/transcript-retention-sweep.service",
         "scripts/transcript-secret-sweep.laptop.conf",
         "scripts/transcript-secret-sweep.service",
     }
@@ -122,6 +123,7 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/install-exception-owner-sweep-timer.sh",
         "scripts/install-lock-charter-drift-check-timer.sh",
         "scripts/install-timeout-headroom-selfcheck-timer.sh",
+        "scripts/install-transcript-retention-sweep-timer.sh",
         "scripts/legibility/install-transcript-check-timer.sh",
         "scripts/legibility/install-trickle-health-timer.sh",
         "scripts/legibility/install-trickle-timer.sh",
@@ -131,6 +133,7 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/rerun_cap_tainted.sh",
         "scripts/return-brief.sh",
         "scripts/timeout-headroom-selfcheck.sh",
+        "scripts/transcript-retention-sweep.sh",
         "scripts/transcript-secret-sweep.sh",
     }
 )

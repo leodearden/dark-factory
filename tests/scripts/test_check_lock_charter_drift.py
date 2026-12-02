@@ -55,6 +55,8 @@ import shared.reify_checkout as reify_checkout
 from shared.locking import EXTENSIONLESS_FILENAMES, FILE_EXTENSIONS, is_file_path
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from df_pytest_child_env import workspace_child_env
+
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 # The two vectors dark-factory declares, in the exact form the guard script
@@ -373,6 +375,7 @@ class TestImportIsHermetic:
             text=True,
             cwd=str(Path(drift.__file__).parent),
             timeout=60,
+            env=workspace_child_env(),
         )
         assert proc.returncode == 0, proc.stderr
 

@@ -24,6 +24,7 @@ from df_pytest_isolation import (
     reject_unsafe_basetemp,
 )
 from shared.pytest_fake_clock import fake_clock as fake_clock
+from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 
 
 def pytest_configure(config):

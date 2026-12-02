@@ -36,6 +36,7 @@ from shared.secret_env import (
     is_secret_env_name,
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
+from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
 
 # VllmBridge depends on aiohttp, which is not installed in every consumer
 # environment (e.g. dashboard's venv).  Tolerate ImportError so that callers
@@ -61,11 +62,14 @@ logger = logging.getLogger(__name__)
 
 _CAP_HIT_COOLDOWN_SECS = 5.0
 _MAX_CAP_COOLDOWN_SECS = 300.0
-# The backends that spend the leased Claude OAuth token, so only their caps are
-# a Claude account's caps: claude via CLAUDE_CODE_OAUTH_TOKEN, pi via
-# ANTHROPIC_OAUTH_TOKEN (orchestrator/src/orchestrator/agents/invoke.py::_invoke_pi).
-# codex bills the ChatGPT login and gemini a Google account; a cap there is the
-# backend's own window, waited out without touching the account pool.
+# The backends that spend the leased Claude OAuth token, so only their caps and
+# their auth rejections (401/403) are a Claude account's: claude via
+# CLAUDE_CODE_OAUTH_TOKEN, pi via ANTHROPIC_OAUTH_TOKEN
+# (orchestrator/src/orchestrator/agents/invoke.py::_invoke_pi). codex, gemini,
+# zcode and mimo bill their own credentials (the ChatGPT login, a Google
+# account, a Z.ai key, a MiMo key); a cap there is the backend's own window,
+# waited out without touching the account pool, and a 401/403 there is
+# returned terminally.
 ACCOUNT_POOL_BACKENDS = frozenset({'claude', 'pi'})
 # Bounded retry budget for a pre-turn CLI rejection (task 3143 / esc-3118-1):
 # the CLI exited on argument validation before contacting the API, so nothing
@@ -446,6 +450,9 @@ class AgentResult:
       ``invoke_with_cap_retry`` was about to make, so this is the last
       attempt's result returned unretried.  Never a success: every attempt
       that triggers a retry was already judged unusable.
+    - ``bridge_settings``: the vLLM bridge's settings when this invocation went through
+      it (stamped by ``_invoke_claude``); None when the CLI reached its
+      endpoint directly.
     """
 
     success: bool
@@ -497,6 +504,7 @@ class AgentResult:
     cost_delta_clamped: bool = False
     """True when a prior total was supplied for this resume and the delta over
     it was rejected as implausible, so ``cost_usd`` fell back."""
+    bridge_settings: BridgeSettings | None = None
 
 
 # The ``AgentResult.subtype`` the Claude CLI stamps when its own
@@ -1955,8 +1963,9 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        the retry loop already gave up on — and the deferral matches
        ``classify_invocation``'s ModelNotFound > ServerError ranking, INV-5).
     7. ``result.api_error_status`` set, OR the outcome is ``AuthFailed`` →
-       ``API_ERROR`` (status code in the summary; 401/403 are failed over by
-       ``invoke_with_cap_retry``'s ``AuthFailed`` branch, other 4xx/429 are
+       ``API_ERROR`` (status code in the summary; a pool backend's 401/403
+       are failed over by ``invoke_with_cap_retry``'s ``AuthFailed`` branch;
+       any other backend's is returned terminally; other 4xx/429 are
        not transient — see ``scheduler.py::is_transient_api_requeue``).
        ``AuthFailed`` ({401, 403}) is a
        strict subset of "api_error_status is not None", so the ``OR`` never
@@ -2737,6 +2746,8 @@ async def invoke_with_cap_retry(
             ):
                 retry_aborted = True
                 break
+            if config_dir:
+                config_dir.recreate_if_missing()
             started_at = datetime.now(UTC).isoformat()
             result = await invoke(
                 **invoke_kwargs,
@@ -2803,9 +2814,9 @@ async def invoke_with_cap_retry(
                         why, consecutive_cap_hits, elapsed, pool_frozen=frozen,
                     ) from frozen
                 # Consulted inside the acquired slot, after any cooldown or
-                # park, and before attribution and credentials: a declined
-                # retry keeps the last attempt's account, writes nothing, and
-                # leaves the unsettled slot for __aexit__ to release.
+                # park, and before attribution: a declined retry keeps the
+                # last attempt's account and leaves the unsettled slot for
+                # __aexit__ to release.
                 if (
                     dispatches
                     and rebuild_prompt is not None
@@ -2821,8 +2832,8 @@ async def invoke_with_cap_retry(
                 # boundary test B5).
                 account_name = slot.account_name
 
-                if config_dir and slot.token:
-                    config_dir.write_credentials(slot.token)
+                if config_dir:
+                    config_dir.recreate_if_missing()
 
                 started_at = datetime.now(UTC).isoformat()
                 logger.info(f'{label}: dispatching on account {account_name!r}')
@@ -2868,7 +2879,19 @@ async def invoke_with_cap_retry(
                 # unconditionally; an unresolvable token means the account
                 # vanished/refreshed, so failing over is safe and
                 # self-terminating (no separate unattributed fall-through).
+                # Only a pool backend's 401/403 is the account's (see
+                # ACCOUNT_POOL_BACKENDS); any other backend's rejects its own
+                # provider credential and is returned terminally, like
+                # ModelNotFound.
                 if isinstance(outcome, AuthFailed):
+                    if backend not in ACCOUNT_POOL_BACKENDS:
+                        logger.warning(
+                            f'{label}: {backend} rejected its own provider credential '
+                            f'(HTTP {result.api_error_status}) — not a Claude account '
+                            f'auth failure; terminal, account {account_name} left in service',
+                        )
+                        slot.confirm(result.cost_usd)
+                        break
                     slot.report(outcome)
                     _reset_for_fresh_retry(invoke_kwargs, original_prompt)
                     logger.warning(
@@ -3029,11 +3052,10 @@ async def invoke_with_cap_retry(
                     # the account switch.
                     #
                     # The retry loop below keeps that reachable on purpose: it
-                    # reuses ONE TaskConfigDir across rotations and rewrites
-                    # .credentials.json in place (see the write_credentials call
-                    # further down), passing the same config_dir.path every
-                    # attempt.  The guard below ENFORCES that invariant instead of
-                    # assuming it.
+                    # reuses ONE TaskConfigDir across rotations, passing the same
+                    # config_dir.path every attempt, and only the per-call
+                    # CLAUDE_CODE_OAUTH_TOKEN changes.  The guard below ENFORCES
+                    # that invariant instead of assuming it.
                     #
                     # VERDICT (2026-08-05, task 3484): a cross-account resume
                     # DOES PRESERVE conversation context.  Measured
@@ -3827,13 +3849,14 @@ async def _invoke_claude(
     if endpoint is not None:
         env.pop(AGENT_CREDENTIAL_VAR, None)
         env.update(endpoint.env())
-    # Per-task config dir: credential file + session isolation
+    # Per-task config dir: session and transcript isolation
     if config_dir:
         env['CLAUDE_CONFIG_DIR'] = str(config_dir)
 
-    # Start a per-invocation vLLM bridge when ANTHROPIC_BASE_URL is set so that
-    # Claude CLI talks to the local bridge (which translates vLLM tool_use format)
-    # rather than the upstream endpoint directly.
+    # Start a per-invocation vLLM bridge for an ANTHROPIC_BASE_URL in
+    # env_overrides, unless the overrides turn it off, so that Claude CLI talks
+    # to the local bridge (which translates vLLM tool_use format) rather than
+    # the upstream endpoint directly: shared/src/shared/vllm_bridge_route.py::bridge_upstream.
     # NOTE: sentinel must be declared BEFORE the try block so the finally clause
     # has the variable in scope.  Instantiation and start() happen INSIDE the try
     # so that if start() raises mid-init (e.g. AppRunner setup succeeds but
@@ -3841,14 +3864,15 @@ async def _invoke_claude(
     # any partially-initialised AppRunner resources.
     bridge: VllmBridge | None = None
     try:
-        if env_overrides and env_overrides.get(ENDPOINT_BASE_URL_VAR):
+        upstream = bridge_upstream(env_overrides)
+        if upstream is not None:
             BridgeCls = VllmBridge
             if BridgeCls is None:
                 raise RuntimeError(
                     'ANTHROPIC_BASE_URL is set but aiohttp is not installed; '
                     'install dark-factory-shared with the vllm extras to use VllmBridge.'
                 )
-            bridge = BridgeCls(upstream_url=env_overrides[ENDPOINT_BASE_URL_VAR])
+            bridge = BridgeCls(upstream_url=upstream)
             await bridge.start()
             env[ENDPOINT_BASE_URL_VAR] = bridge.url
 
@@ -3872,11 +3896,14 @@ async def _invoke_claude(
                 absolute_cap_secs=absolute_cap_secs,
             ),
         )
-        return parse_claude_output(
+        agent_result = parse_claude_output(
             result,
             resumed=bool(resume_session_id),
             prior_total_cost_usd=resume_prior_total_cost_usd,
         )
+        if bridge is not None:
+            return replace(agent_result, bridge_settings=bridge.settings)
+        return agent_result
     finally:
         for path in temp_files:
             Path(path).unlink(missing_ok=True)
@@ -4956,8 +4983,9 @@ async def invoke_claude_agent(
     with *resume_session_id* — when both are set, *resume_session_id* wins.
 
     *env_overrides*, when set, are merged into the subprocess environment.
-    Used to point Claude Code at a vLLM endpoint via ``ANTHROPIC_BASE_URL``,
-    which routes the child through a ``VllmBridge``.
+    Used to point Claude Code at an endpoint via ``ANTHROPIC_BASE_URL``, which
+    routes the child through a ``VllmBridge`` unless the overrides turn it off
+    (``shared/src/shared/vllm_bridge_route.py::bridge_upstream``).
 
     *endpoint*, when set, sends the child straight to that Anthropic-protocol
     endpoint (e.g. ``shared.cli_proxy.proxy_endpoint``), with no bridge and

@@ -678,7 +678,7 @@ def recon_config_base_dir(data_dir: Path) -> Path:
     ``data_dir`` is used AS GIVEN rather than re-wrapped in ``Path(...)``, which
     honours the annotation instead of widening it to "anything os.PathLike".
     Both production construction sites already pass a real ``Path``
-    (``fused-memory/src/fused_memory/server/main.py::resolve_data_dir`` returns
+    (``fused-memory/src/fused_memory/config/checkout_anchor.py::resolve_data_dir`` returns
     one, and ``fused-memory/scripts/repair_recon_citation.py`` builds
     ``Path(config.reconciliation.data_dir)`` before handing it to
     ``ReconciliationJournal``), so the wrap would buy nothing there — while

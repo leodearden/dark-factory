@@ -409,6 +409,14 @@ Notes for decompose:
 ## 10. Open questions (tactical)
 
 1. **Whether the seed prefers `lock_acquired` or `task_started`.** Suggested: the earlier of the two. Decide in α2.
+   *Resolved in α2 (task 9934, 2026-11-23):* the earlier of the two, across runs
+   (`orchestrator/src/orchestrator/first_eligible_seed.py::first_dispatches`). The dispatched rule covers
+   in-progress, review, merge-deferred and blocked tasks; a blocked task takes no `updatedAt` fallback, since a
+   dependent of a cancelled parent is blocked undispatched. Deferred tasks are not seeded and age from their enqueue.
+   A pending task with dispatch history takes the earlier of its anchor and its first dispatch, and a stamp observed
+   before the seed is moved only earlier (`orchestrator/src/orchestrator/eligibility_clock.py::EligibilityClock.seed`).
+   A task that went done or cancelled and came back before the seed takes its first dispatch from that earlier life:
+   §6.2's accepted over-age.
 2. **How `pool_order()` learns task 8528's suspect list.** Its planned form is an ordered list of task ids; γ maps
    each to its first buffered request, as `take_buffered` does. If 8528 lands a set, γ orders its members by buffer
    position, which is where 8528 put them. Decide in γ.

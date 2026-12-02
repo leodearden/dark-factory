@@ -122,11 +122,13 @@ BLESSED_TASK_METADATA_KEYS = governed_exceptions(
     default_covers=56,
     dispositions={
         'cancel_dispositions': Policy('inv12-task-metadata-blessed-keys'),
+        'filed_from_project': Policy('inv12-task-metadata-blessed-keys'),
         'gate_escalated_preconditions': Policy('inv12-task-metadata-blessed-keys'),
         'merge_first_enqueued_at': Policy('inv12-task-metadata-blessed-keys'),
         'merge_phase_liveness': Policy('inv12-task-metadata-blessed-keys'),
         'predicate_recheck': Policy('inv12-task-metadata-blessed-keys'),
         'predicate_verdict': Policy('inv12-task-metadata-blessed-keys'),
+        'ptodo_fingerprints': Policy('inv12-task-metadata-blessed-keys'),
         'pure_gate_from': Policy('inv12-task-metadata-blessed-keys'),
         'superseded_by': Policy('inv12-task-metadata-blessed-keys'),
         'trigger_chain': Policy('inv12-task-metadata-blessed-keys'),

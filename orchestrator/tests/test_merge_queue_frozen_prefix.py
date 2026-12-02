@@ -61,6 +61,7 @@ from _merge_lane_fakes import (
     RecordingEscalations,
     lane_scene_config,
     make_lane,
+    pending_verify_task,
 )
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -85,15 +86,6 @@ from orchestrator.merge_lane.worker import (
     SpeculativeItem,
     SpeculativeMergeWorker,
 )
-
-# ── Module-level sentinel for verify_task in pure unit tests ─────────────────
-#
-# _frozen_inflight_entries() only checks `e.verify_task is not None`, so any
-# non-None object doubles as a verifying-entry sentinel in tests that do not
-# need a real asyncio.Task (no event-loop required for the accessor methods
-# themselves).  The type annotation is unenforced at runtime.
-_SENTINEL_VERIFY_TASK = object()  # (not a dataframe)
-
 
 # ── Fixtures (mirrored from test_merge_queue_conflict_graph.py) ───────────────
 
@@ -162,6 +154,19 @@ def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
     return make_lane(git_ops, verifier=FakeVerifier(), clock=FakeClock())
 
 
+def _no_permit_lane(git_ops: GitOps, escalation_queue: Any = None) -> SpeculativeMergeWorker:
+    """:func:`_make_worker` with no speculation slot.
+
+    A divergent item dispatched beside an in-flight verify then launches as
+    built, which is where the detector still sees it: with a free slot, task
+    11002's dispatch rule first restacks it onto the live tip.
+    """
+    return make_lane(
+        git_ops, verifier=FakeVerifier(), clock=FakeClock(),
+        escalation_queue=escalation_queue, speculation_depth=0,
+    )
+
+
 def _make_fake_item(
     task_id: str,
     *,
@@ -204,15 +209,15 @@ def _make_inflight_entry(
 ) -> InflightEntry:
     """Build an InflightEntry for unit tests.
 
-    verifying=True  → verify_task set to _SENTINEL_VERIFY_TASK (any non-None
-                       object; frozen_prefix() only checks `is not None`).
+    verifying=True  → a verify that never completes, so the entry is frozen
+                       and its verify is alive.
     verifying=False → verify_task=None (passthrough entry; excluded from the
                        frozen prefix by §5.3 definition).
     """
     return InflightEntry(
         item=item,
         lease=None,
-        verify_task=_SENTINEL_VERIFY_TASK if verifying else None,  # type: ignore[arg-type]
+        verify_task=pending_verify_task() if verifying else None,
         merge_wt=None,
         was_speculative=False,
     )
@@ -1434,11 +1439,12 @@ class TestDispatchItemGuardWiring:
         Proves the guard is wired into VerifyDispatcher.dispatch, not just directly callable.
         Setup: frozen predecessor with merge_commit='sha-Dc'; dispatch item
         with base_sha='wrong-base' → the wired guard must log a WARNING naming
-        the rid, confirming the integration seam is active.
+        the rid, confirming the integration seam is active.  The lane has no
+        speculation slot, so the item is not restacked first.
         """
         import logging
 
-        worker = _make_worker(git_ops)
+        worker = _no_permit_lane(git_ops)
 
         # Frozen predecessor in _inflight: its merge_commit becomes the frozen tip.
         _, item_d = _make_fake_item(
@@ -1543,7 +1549,8 @@ class TestVerifyBaseDetectorKey:
     The record computed at dispatch is the one ``snapshot()`` reports under
     ``verify_base_divergences``, and its first hit files one L1.  Items are
     speculative, as in :class:`TestDispatchItemGuardWiring`, so Mechanism 2
-    reads no main of its own.
+    reads no main of its own.  The lane has no speculation slot, so a
+    divergent item is not restacked before the detector sees it.
     """
 
     def _lane(
@@ -1552,9 +1559,7 @@ class TestVerifyBaseDetectorKey:
     ) -> tuple[SpeculativeMergeWorker, RecordingEscalations]:
         """A lane whose frozen prefix is one verifying head with merge commit 'sha-Dc'."""
         escalations = RecordingEscalations() if escalations is None else escalations
-        worker = make_lane(
-            git_ops, verifier=FakeVerifier(), clock=FakeClock(), escalation_queue=escalations,
-        )
+        worker = _no_permit_lane(git_ops, escalations)
         _, item_d = _make_fake_item('t-d-frozen', base_sha='fake-main', merge_commit='sha-Dc',
                                     config=config, git_repo=git_repo)
         _seed_frozen(worker, _make_inflight_entry(item_d))

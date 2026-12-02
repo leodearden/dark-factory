@@ -46,6 +46,7 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
     classify_exit,
 )
+from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.verify import (
     _extract_failing_test_ids_from_junit,
     extract_test_outcomes_from_junit,
@@ -324,6 +325,8 @@ async def launch(
 ) -> Launched:
     """Run *argv* with its output streamed to *lane_pass*'s *phase* log, then record it.
 
+    The child runs under a private pytest temp root that is removed when it exits;
+    cancelled, its whole process group is killed before the root goes.
     Nothing of the output is held in memory while the child runs; the read,
     the parse, the junit read and the record write happen in one hop off the event loop.
     The whole output comes back as ``text``; ``tail`` is its last ``_TAIL_CHARS`` characters.
@@ -332,13 +335,14 @@ async def launch(
     """
     output_path = lane_pass.output_path(phase)
     started_at = store.now()
-    with output_path.open('wb') as output:
-        proc = await spawn_group_leader(
-            *argv, kill_group=_terminate_group, cwd=str(cwd), env=env,
-            stdout=output.fileno(), stderr=asyncio.subprocess.STDOUT,
-        )
-        ended = await _within_bound(proc, proc.wait(), timeout_secs, cwd)
-    ended_at = store.now()
+    async with private_pytest_temp_root() as temp_root:
+        with output_path.open('wb') as output:
+            proc = await spawn_group_leader(
+                *argv, kill_group=_terminate_group, cwd=str(cwd), env=temp_root.export_into(env),
+                stdout=output.fileno(), stderr=asyncio.subprocess.STDOUT,
+            )
+            ended = await _within_bound(proc, proc.wait(), timeout_secs, cwd)
+        ended_at = store.now()
     returncode = proc.returncode or 0
     ended_by = EndedBy.TIMEOUT if isinstance(ended, _Overran) else classify_exit(returncode)
     if isinstance(ended, _Overran):

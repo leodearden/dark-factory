@@ -51,11 +51,14 @@ from typing import TYPE_CHECKING, Any
 from shared import safe_io
 from shared.safe_io import load_json_or_warn
 
+from orchestrator.event_store import EventType
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     InFlightMergeRegistry,
+    MergeOutcome,
     MergeRequest,
     QueuedBranch,
+    TerminalOutcomeRecord,
     WaiterRecord,
 )
 from orchestrator.module_charter import derive_modules
@@ -64,6 +67,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.merge_lane.landed_outbox import LandedRow
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -568,6 +572,78 @@ def reconstruct_merge_request(
 # ---------------------------------------------------------------------------
 
 
+def _finalized_done(event_store: Any, request_id: str) -> bool:
+    """Whether any run already wrote a 'done' ``merge_finalized`` for *request_id*.
+
+    A failed read raises rather than reading as a miss, so the caller declines.
+    """
+    latest = event_store.latest_merge_finalized(
+        request_id=request_id, cross_run=True, fire_safe=False,
+    )
+    return latest is not None and latest['state'] == 'done'
+
+
+async def _finalize_dropped_landing(
+    record: PersistedMergeRequest,
+    branch: QueuedBranch,
+    git_ops: Any,
+    event_store: Any,
+    landed_lookup: Callable[[str], LandedRow | None] | None,
+    main_branch: str,
+) -> bool:
+    """Emit ``merge_finalized`` 'done' for a dropped request whose landing is proven.
+
+    A SIGTERM between a landing's advance and its resolve leaves the request
+    journaled and never finalized (task 7810).  Its write-ahead
+    :class:`~orchestrator.merge_lane.landed_outbox.LandedRow` proves that this
+    request's own merge commit reached main only when the row names the same
+    ``request_id`` and its ``advanced_sha`` is on *main_branch*; a successor
+    stacked on that commit may have carried it there, which is still the
+    'done' the live path would have resolved.  Any other already-on-main drop
+    (a train, a coalesced landing, a manual merge, a stale row of an earlier
+    request of the task) emits nothing, and so does a request some run already
+    finalized 'done' (its live resolve wrote the row but the journal removal
+    failed), which would otherwise count one landing twice.  Fail-open: an
+    error, a failed read of the earlier rows included, is logged and reads as
+    not emitted.  Returns whether the row was emitted.
+    """
+    if event_store is None or landed_lookup is None:
+        return False
+    try:
+        row = landed_lookup(record.task_id)
+        if row is None or row.request_id != record.request_id:
+            return False
+        if not await git_ops.is_ancestor(row.advanced_sha, main_branch):
+            return False
+        if _finalized_done(event_store, record.request_id):
+            return False
+        outcome = MergeOutcome('done', merge_sha=row.advanced_sha).attributed(row.attribution)
+        finalized = TerminalOutcomeRecord.of_outcome(
+            request_id=record.request_id,
+            task_id=record.task_id,
+            branch=branch.bare_id,
+            snapshot_tip=record.snapshot_tip,
+            generation=record.generation,
+            outcome=outcome,
+        )
+        event_store.emit(
+            EventType.merge_finalized,
+            task_id=record.task_id,
+            phase='merge',
+            data=finalized.merge_finalized_data(
+                absorbed_request_ids=[], queue_to_land_secs=None,
+            ),
+        )
+    except Exception:
+        logger.warning(
+            'merge_queue_store: could not finalize the landing of dropped %s',
+            record.request_id,
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 async def recover_pending_merges(
     store: MergeQueueStore,
     queue: asyncio.Queue,  # type: ignore[type-arg]
@@ -581,6 +657,7 @@ async def recover_pending_merges(
     registry: InFlightMergeRegistry | None = None,
     enqueue_merge_request: Callable[..., Awaitable[None]],
     select_recovery_winner: Callable[..., Awaitable[tuple[int, bool]]],
+    landed_lookup: Callable[[str], LandedRow | None] | None = None,
 ) -> dict[str, Any]:
     """Re-enqueue surviving merge requests from the durable journal.
 
@@ -594,7 +671,10 @@ async def recover_pending_merges(
         - ``git_ops.resolve_branch_sha(full_branch)`` is ``None``
           (branch was deleted after the crash), OR
         - ``git_ops.is_ancestor(full_branch, main_branch)`` is ``True``
-          (branch already landed on main — idempotency guard), OR
+          (branch already landed on main — idempotency guard; when the
+          request's landed-outbox row read through *landed_lookup* proves
+          this request's own merge commit reached main, the drop also emits
+          its ``merge_finalized`` 'done', see :func:`_finalize_dropped_landing`), OR
         - The persisted worktree path no longer exists on disk
           (pruned by crash cleanup / redeploy — drop so the scheduler can
           rediscover and re-dispatch through normal channels).
@@ -683,11 +763,16 @@ async def recover_pending_merges(
             if already_merged:
                 store.remove(record.request_id)
                 dropped += 1
+                finalized = await _finalize_dropped_landing(
+                    record, qb, git_ops, event_store, landed_lookup, main_branch,
+                )
                 logger.info(
-                    'merge_queue_store: dropping %s (branch %s already on %s)',
+                    'merge_queue_store: dropping %s (branch %s already on %s;'
+                    ' merge_finalized emitted: %s)',
                     record.request_id,
                     full_branch,
                     main_branch,
+                    finalized,
                 )
                 continue
 

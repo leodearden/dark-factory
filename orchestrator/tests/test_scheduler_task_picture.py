@@ -200,5 +200,24 @@ class TestPriorityOf:
         picture = _bare_picture(overrides={'T': watchdog_row}, effective_priorities={'T': 'low'})
 
         assert picture.priority_of('T') == TaskPriority(
-            tier=PINNED_TIER, pinned=True, base_tier='low', pin_order=4,
+            tier=PINNED_TIER, pinned=True, base_tier='low', pin_order=4, automatic_pin=True,
+        )
+
+    async def test_only_an_operator_pin_is_not_automatic(self):
+        def pinned_by(source: OverrideSource, order: int) -> OverrideRow:
+            return OverrideRow(
+                boost_tier=None, pinned=True, pin_order=order, reserve_now=False,
+                ttl_until=None, source=source,
+            )
+
+        picture = _bare_picture(
+            overrides={
+                'M': pinned_by(OverrideSource.MAIN_HEALTH_FIX, 0),
+                'O': pinned_by(OverrideSource.OPERATOR, 1),
+            },
+            effective_priorities={'M': 'high', 'O': 'low'},
+        )
+
+        assert (picture.priority_of('M').automatic_pin, picture.priority_of('O').automatic_pin) == (
+            True, False,
         )

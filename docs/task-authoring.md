@@ -213,13 +213,6 @@ The residual — a deliberate spoof — is made *visible* rather than
 prevented: every `done` write, accepted or refused, leaves a write-journal
 row carrying the resolved caller and the provenance kind.
 
-The one other historical producer,
-`fused-memory/scripts/cgl_eta_finalize_gate.py::_gate_done_provenance`,
-which sends no `agent_id`, is deliberately **not** allowlisted. It is a
-finished one-shot for the already-`done` task 2273; a re-run being refused
-is the correct outcome for a retired caller, and shipping one in an
-allowlist is how an allowlist stops meaning anything.
-
 #### `stamped_at` (server-written, `found_on_main` only)
 
 `found_on_main` stamps additionally carry `stamped_at`: an ISO-8601 UTC
@@ -896,7 +889,8 @@ the task after a promotion as history. Every promotion trigger finds a held
 task through that record, so only `followup_hold.py` writes it: an
 `update_task` that would drop or rewrite it, a `replace` included, writes
 the stored record back unchanged (`followup_hold.py::carry_hold_record`). A
-held task can also carry other dependencies; the edges compose by AND.
+held task can also carry other dependencies, such as the edge on its
+unfinished parent (§3.5); the edges compose by AND.
 
 **Hold at filing.** A ticket-path `submit_task` that the rule matches is
 created already held. The holder id is appended to its `dependencies`, and
@@ -978,7 +972,9 @@ the stamp follows as a second write under the same lock, only once that
 write has landed (`followup_hold.py::promote_after_update`). It never writes
 `metadata.pending_since`, so a promoted task keeps its wait age. The
 contract is `plans/follow-up-filing-shape-prd.md` §3 decision 14 and §4.3.
-Every trigger runs under the project's write lock:
+Every promotion runs under the write lock of the held task's project. For a
+trigger in the same project that is the trigger's own lock; an external
+citation (below) takes it after the trigger's lock is released:
 
 - **An edge from a waiting, unheld task** (waiting: any active status but
   `deferred`, the set the startup backfill uses,
@@ -993,6 +989,17 @@ Every trigger runs under the project's write lock:
   reopen, or a `deferred → blocked` landing), or the deferral-expiry sweep,
   which flips through the same chokepoint. A held task landing back on
   `pending` stays held.
+- **An external citation from a waiting, unheld task in any known project**
+  (`by: dependent`, `ref`: the dependent's qualified `project:id`), naming
+  the held task in its `metadata.external_deps`: a qualified
+  `add_dependency`, an `update_task` that writes `metadata.external_deps`, a
+  ticket-path filing that is not held, or a landing that starts the citing
+  task waiting (`followup_hold.py::starts_waiting`). Each held task it names
+  is promoted under its own project's write lock, after the trigger's write
+  lock is released, so no write holds two locks
+  (`task_interceptor.py::TaskInterceptor._promote_external_dependencies_of`).
+  A project the server does not know promotes nothing and logs a WARNING;
+  the scheduler already escalates an external dependency it cannot resolve.
 - **A citation** (`by: citation`, `ref`: the first finding key, else the PRD
   path): an `update_task` on a held task whose metadata payload carries
   `x_finding_key` or `prd_path`, the keys that keep a filing out of the hold.
@@ -1030,10 +1037,48 @@ Every trigger runs under the project's write lock:
 **When a promotion fails.** A promotion that another write set off runs
 after that write has landed, and its failure never fails the write: the
 error appears in the result's `post_write_warnings` (`post_create_warnings`
-on a filing), and the write's event and reconciliation still run. Every
-trigger is safe to repeat, because a promoted task is skipped. A
+on a filing), and the write's event and reconciliation still run. The
+failure also files one folded `followup_promotion_failed` escalation,
+anchored on `followup-promotion-failure`, in the trigger's project queue; a
+later failure folds into it while it is pending
+(`fused-memory/src/fused_memory/middleware/followup_promotion_escalation.py`).
+Every trigger is safe to repeat, because a promoted task is skipped. A
 `remove_dependency` of the holder edge is different: the promotion is that
 call's own write, so its failure is the call's failure.
+
+**The repromote sweep** re-drives, from the store, every promotion whose
+trigger's write landed without it, whether the promotion failed or the
+server stopped in between (`followup_hold.py::repromote`). It runs at
+startup and then every `followup_hold.repromote_interval_seconds` (default
+900) over every known project
+(`fused-memory/src/fused_memory/server/main.py::start_followup_repromote_sweep`).
+In a project with held tasks it promotes three kinds, each under that
+project's write lock and re-checked there:
+
+- a held task that a waiting, unheld task in the same project depends on;
+- a held task that a waiting, unheld task in any known project names in
+  `metadata.external_deps`;
+- a held task carrying a citation, unless it carries `finding_set_hold`,
+  whose citation stays deferred.
+
+A task a promotion guard defers stays held, and the sweep does not journal
+the deferral again on each pass.
+
+The closure does not cross projects, so the sweep is also how the external
+dependencies of a task promoted by citation, combine or release get
+promoted. A combine or a release leaves nothing in the store to re-derive,
+so its escalation is its recovery. A project with no held task reads no
+other project's store. Each failure files the escalation above and names
+what failed:
+
+- if the project's own store cannot be read, its pass promotes nothing;
+- if another known project's store cannot be read, only the promotions its
+  tasks would drive are skipped, and the escalation names that root;
+- if one promotion fails, the escalation names its task (the waiting local
+  dependent, or the held task), and the pass goes on.
+
+Both keys are restart-only; `followup_hold.repromote_enabled` (default
+`true`) is the kill switch.
 
 **The closure.** Promoting a task also promotes every held task it depends
 on, transitively and each task once, with `by: dependent` and `ref` the id
@@ -1055,6 +1100,59 @@ interceptor's own.
 `by` is one of `dependent`, `citation`, `combine`, `pack`, `rider` or
 `human`; the packer and riders call `followup_hold.py::promote` themselves.
 Held does not expire: there is no age-out (decision 15).
+
+### 3.5 A follow-up's parent edge
+
+**Scope.** A `submit_task` on either creation path, ticket or
+`planning_mode`, that is filed as a follow-up. That is the hold rule's own
+predicate, `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_followup`:
+`metadata.source == 'agent-followup'` or
+`metadata.spawn_context == 'review_suggestions'`.
+
+**The rule.** An architect or implementer follow-up filer stamps
+`metadata.filed_from_project` with its own project id
+(`shared/src/shared/filing_origin.py::filed_from_project` reads it). The
+review-suggestion router files unstamped, always into its own project. When
+`metadata.spawned_from` names a task of the project the filing goes into that
+is not `done` or `cancelled`, the follow-up is born with a plain local
+dependency on that parent
+(`fused-memory/src/fused_memory/middleware/followup_parent.py::with_unfinished_parent_edge`),
+so it cannot dispatch before the parent lands. The filer sends no
+`dependencies` for it; an edge the filer does send is kept. An unstamped
+filing, or one whose stamp names no project, is read as filed from the
+project it goes into: the stamp can only remove an edge, never add one.
+
+The project a filing goes into is the basename id of its `project_root`
+(`fused-memory/src/fused_memory/models/scope.py::resolve_project_id`), while
+the stamp is the briefing's `fused_memory.project_id`. A project whose
+declared id differs from its basename id therefore reads every stamped
+follow-up as filed from elsewhere, and gets no parent edges. Each such skip
+is logged at INFO, naming the stamp, the basename id and the root.
+
+**No edge** is added when the parent is `done` or `cancelled`, when
+`spawned_from` names no task in the project, or when the filing is not a
+follow-up. A `spawned_from` alone does not make a filing a follow-up: a redo
+task carries one too. Nor is one added when `filed_from_project` names
+another project: the bare `spawned_from` id is that project's task, so it is
+not read in the project the filing goes into. Nor when `spawned_from` names
+the project's follow-up holder (§3.4): the holder never dispatches, and a
+child waiting on it with no hold record would never be freed. Such a filing
+stays exactly as eligible as it was filed.
+
+A parent cancelled after the follow-up was filed still satisfies the edge
+(§3.1), subject to the parent's `delivered_checks` (§3.3). The
+cancelled-parent sweep handles the follow-up either way, since it already
+treats a `spawned_from` child and a dependent alike.
+
+The edge composes with the holder edge by AND (§3.4): a low follow-up of an
+unfinished parent is born held and waiting on its parent. The parent edge
+never promotes a held child. An unheld child's edge onto a held parent
+promotes that parent with `by: dependent`, as any such edge does.
+
+It is a plain dependency row, so the riders verb recognises a rider's parent
+edge as its host edge (`plans/followup-riders-prd.md` decision 5). It is
+written only at creation: a candidate the curator combines into an existing
+task adds no edge to that task.
 
 ---
 
@@ -1844,8 +1942,9 @@ human_curator_adjudicated_at, last_blocked_at, merge_first_enqueued_at,
 merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, pending_since,
 pending_since_backfilled, claimant_exception, audit_trail_rotation,
 plan_text_fp, plan_authored_at,
-main_health_signature, superseded_by, cancel_dispositions, trigger_chain,
-predicate_recheck, predicate_verdict
+main_health_signature, ptodo_fingerprints, superseded_by,
+cancel_dispositions, trigger_chain, predicate_recheck, predicate_verdict,
+filed_from_project
 ```
 <!-- tier-a-blessed-keys-mirror:end -->
 
@@ -2138,8 +2237,9 @@ apart: `curator_action` / `curator_justification` / `combined_at` are
 written by the **automated task curator**'s combine flow (fused-memory
 `task_interceptor`), while the `human_curator_*` keys below belong to a
 **human content curator** adjudicating a deterministic gate.
-`dedupe_skipped` `{reason, at}` marks a create no curator verdict judged; it is
-the re-dedupe sweep key.
+`dedupe_skipped` `{reason, at}` marks a create no curator verdict judged, and
+also a create judged over a pool that every corpus stream refused to read
+(`corpus-refused: <streams>`); it is the re-dedupe sweep key.
 
 #### The human-curator-gate contract
 
@@ -2582,10 +2682,10 @@ touches the key is still refused.
 Both are registered submodels with list cardinality. Their record shapes,
 enums, ref grammar and transition table live in one place,
 `shared/src/shared/defects.py`. This subsection names who writes each key
-and deliberately restates none of that. The registration validates each
-entry alone, so it passes a list that names one ref twice; every writer of
-either key must also pass the whole list through
-`shared/src/shared/defects.py::require_unique_refs`.
+and deliberately restates none of that beyond the one creation call below.
+The registration validates each entry alone, so it passes a list that names
+one ref twice; every writer of either key must also pass the whole list
+through `shared/src/shared/defects.py::require_unique_refs`.
 
 - **`defects`**: a list of `DefectDeclaration` records, one per declared
   defect, each keyed by its ref.
@@ -2638,6 +2738,45 @@ verbatim, the same rule as `done_provenance` above.
 **Census corollary:** like `delivered_checks` above, both registrations are
 an import side effect of `shared.defects`, so a census script must import
 that module first or it will count both keys as `unknown_key`.
+
+**Filing a defect at creation.** The filer, whether a person or an
+instrument, writes one `open` entry into `metadata.defects` of the
+`submit_task` call. Every recipe below fills the same record, differing only
+in `origin` and `ref`:
+
+```python
+submit_task(project_root=project_root, title=..., description=..., details=...,
+            metadata={"defects": [{
+                "ref": "<per origin, below>",
+                "origin": "<per origin, below>",
+                "summary": "<one line: what is wrong>",
+                "declared_at": "2026-11-29T12:00:00Z",   # timezone-aware
+                "declared_by": "<who filed it>",
+                "status": "open",                        # the only value creation accepts
+            }]})
+```
+
+Mint the `ref` with the origin's function in `shared/src/shared/defects.py`
+rather than composing the string; `parse_ref` there is the grammar.
+
+- **`human`** (`origin = "human"`): `ref = mint_human_ref(filed_at, summary)`,
+  passing the same `summary` the entry carries. It names no task id, so it
+  can be minted before the task exists.
+- **`red_main`** (`origin = "red_main"`): `ref = mint_redmain_ref(signature)`,
+  where `signature` is the fix-main task's `metadata.main_health_signature`,
+  which the merge lane stamps
+  (`orchestrator/src/orchestrator/main_health_fix_owner.py`). Read it with
+  `get_task` from the task that owns the break; never recompute it.
+- **`client`** (`origin = "client"`), interim until the client-feed revision
+  lands (`plans/defect-tests-prd.md`): `ref = mint_portal_ref(project, block, n)`.
+- **`review_instrument`**: filed by `/review`, `/hotspot-survey` and
+  `/review-all` for correctness findings, `ref = mint_finding_ref(key)` for
+  the finding's `fk-…` key
+  (`docs/quality-findings-contract.md` §8).
+
+After creation a declared defect changes only through `declare_defect` and
+`record_defect_outcome`. `lookup_defect_ref` says whether a ref is already
+declared on some task.
 
 ---
 

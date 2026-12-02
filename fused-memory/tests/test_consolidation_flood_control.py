@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from fused_memory.config.schema import ConsolidationAutoConfig
 from fused_memory.reconciliation.consolidation_flood_control import (
@@ -201,5 +202,6 @@ class TestImportLeaf:
             capture_output=True,
             text=True,
             timeout=300,
+            env=workspace_child_env(),
         )
         assert result.returncode == 0, result.stderr

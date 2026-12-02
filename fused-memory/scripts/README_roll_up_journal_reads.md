@@ -222,8 +222,10 @@ systemctl --user enable --now fused-memory.service
   socket's file descriptor.
 - `reclaim` itself refuses while `systemctl --user is-active` reports either
   unit active, or when their state cannot be confirmed.
-- **Downtime:** the VACUUM measured 103 s on a scratch of the post-migration
-  keep-set (2.33 GB), so budget ~2-5 min with the stop/start around it.
+- **Downtime:** on 2026-11-19 (task 7026, esc-7026-2), `reclaim --apply` on
+  the live 20.0 GB journal (2.65 GB live, 17.4 GB freelist) ran 1036 s, and
+  fused-memory was down ~20 min (13:46-14:05Z). That is ~10x the 103 s scratch
+  VACUUM under Measured, so budget from the live figure: ~20-30 min.
   fused-memory is down for the whole window.
 - **Disk:** VACUUM writes a temporary copy, about the post-reclaim size, into
   `--temp-dir`. Without `--temp-dir` it uses SQLite's own default:
@@ -239,7 +241,10 @@ systemctl --user enable --now fused-memory.service
 ## Expected task-3311 growth-alarm behaviour
 
 The `write_journal_growth_alarm` ceilings in `fused-memory/config/config.yaml`
-were re-anchored on the post-5405 volume:
+were re-anchored on the post-5405 volume. The two bullets below record the
+one-time 5405 deploy, from fused-memory's first run of the 5405 build
+(2026-10-19) to the reclaim (2026-11-19). Both transients are over: a crossing
+now is real.
 
 - **Insert rate** (`max_rows_inserted_per_day`): clears by itself once
   fused-memory runs the 5405 build, because counted reads insert no
@@ -257,9 +262,12 @@ were re-anchored on the post-5405 volume:
   reclaim above runs, because the file only shrinks under VACUUM. That one
   folded escalation is expected; this reclaim clears it.
 
-One week after the reclaim, a follow-up task re-measures bytes/day and
-inserts/day and re-anchors both ceilings if the regime differs from the
-projection below.
+Task 7027 re-measured on 2026-12-01, 12 days after the reclaim. Bytes/day
+(~22 MB) and inserts/day (trailing-7d mean 6,392) were both below the
+projection under Measured, and neither ceiling moved. The current measured
+basis, including why a normal-growth size crossing calls for a re-measure
+rather than this reclaim, lives in the `write_journal_growth_alarm` block of
+`fused-memory/config/config.yaml`.
 
 ---
 
@@ -286,9 +294,8 @@ freelist 0, `auto_vacuum` NONE), MAX(rowid) 60,127,078.
 Copying it took 376 s for `write_ops` alone; the scan over the live table
 dominates that time. The VACUUM itself:
 
-- `VACUUM` on that 3,415,425,512 B scratch took **103.3 s**. This is the
-  expected fused-memory downtime for `reclaim --apply`; budget ~2-5 min with
-  the stop/start around it.
+- `VACUUM` on that 3,415,425,512 B scratch took **103.3 s**. The live
+  `reclaim --apply` on 2026-11-19 took 1036 s; see Reclaim → **Downtime**.
 - Post-reclaim on-disk size: **2,325,856,256 B** (2.17 GiB; 566,724 pages,
   freelist 0).
 - The WAL peaked at 2,334,898,792 B during the VACUUM, about the post-reclaim

@@ -1964,6 +1964,7 @@ class TaskCurator:
             embedder = await self._get_embedder()
             text = embedding_text(
                 candidate.title, candidate.description, candidate.files_to_modify,
+                subject=task_id,
             )
             embedding = await embedder.create(text)
             point = self._corpus_point(
@@ -2287,7 +2288,9 @@ class TaskCurator:
         files = _task_files(task)
         try:
             async with embed_slots:
-                embedding = await embedder.create(embedding_text(title, description, files))
+                embedding = await embedder.create(
+                    embedding_text(title, description, files, subject=task_id),
+                )
         except Exception:
             logger.warning(
                 'task_curator: backfill embed failed for task %s', task_id, exc_info=True,
@@ -2457,7 +2460,8 @@ class TaskCurator:
         every stream it attempted failed and some failure was not a refusal of
         this candidate's input, it raises ``_CorpusUnavailableError`` instead,
         since an empty pool would then only look like no overlap, and a retry
-        could change it.
+        could change it. When every failure was such a refusal, it returns the
+        empty pool with ``withheld.every_stream_refused`` set.
         """
         # Resolve lock_depth PER PROJECT, not from a single global scalar:
         # fused-memory serves many projects and each orchestrator resolves its
@@ -2592,6 +2596,7 @@ class TaskCurator:
             },
             lower_bounds=('embedding',) if embedding_window_full else (),
             unavailable_streams=tuple(reads.unavailable),
+            every_stream_refused=reads.every_stream_refused(),
         )
         return pool, pool_sizes, withheld
 
@@ -2663,7 +2668,10 @@ class TaskCurator:
         """
         collection = await self._ensure_collection(project_id)
         embedder = await self._get_embedder()
-        text = embedding_text(candidate.title, candidate.description, candidate.files_to_modify)
+        text = embedding_text(
+            candidate.title, candidate.description, candidate.files_to_modify,
+            subject=_cut_subject(candidate),
+        )
         embedding = await embedder.create(text)
         client = await self._get_qdrant()
         cap = self._config.curator.pool_embedding_cap
@@ -2902,8 +2910,7 @@ class TaskCurator:
         Gate-less, no per-call OAuth token is passed, so the CLI needs the login
         in its default config dir, which an isolated one would hide. Concurrent
         gated calls share this dir safely: each authenticates from its own
-        ``CLAUDE_CODE_OAUTH_TOKEN``, never from the ``.credentials.json`` they
-        all rewrite (``shared/tests/test_config_dir_credentials_live.py``).
+        ``CLAUDE_CODE_OAUTH_TOKEN``, and the dir holds no credential.
 
         The dead-PID sweep runs on a worker thread and is not awaited: it
         reclaims other processes' leftovers, so no call depends on it, and a
@@ -3434,16 +3441,20 @@ class _StreamReads:
         self.unavailable.append(stream)
         self.errors[stream] = exception_summary(exc)
 
+    def none_answered(self) -> bool:
+        """Whether some stream was attempted and every attempted stream failed."""
+        return bool(self.attempted) and len(self.unavailable) == len(self.attempted)
+
     def is_outage(self) -> bool:
-        """Whether some stream was attempted, every attempted stream failed, and a retry could change that.
+        """Whether no stream answered and a retry could change that.
 
         A retry could change it when at least one failure was not a refusal.
         """
-        return (
-            bool(self.attempted)
-            and len(self.unavailable) == len(self.attempted)
-            and len(self.refused) < len(self.unavailable)
-        )
+        return self.none_answered() and len(self.refused) < len(self.unavailable)
+
+    def every_stream_refused(self) -> bool:
+        """Whether no stream answered because every attempted stream refused this candidate's input."""
+        return self.none_answered() and len(self.refused) == len(self.unavailable)
 
 
 class _CorpusUnavailableError(RuntimeError):
@@ -3456,10 +3467,27 @@ class _CorpusUnavailableError(RuntimeError):
 
 
 def _with_stream_census(decision: CuratorDecision, bundle: PreparedCandidate) -> CuratorDecision:
-    """*decision*, naming the corpus streams that failed for its *bundle*."""
+    """*decision*, naming the corpus streams that failed for its *bundle* and whether all of them refused."""
     if bundle.withheld is None or not bundle.withheld.unavailable_streams:
         return decision
-    return replace(decision, unavailable_streams=bundle.withheld.unavailable_streams)
+    return replace(
+        decision,
+        unavailable_streams=bundle.withheld.unavailable_streams,
+        every_stream_refused=bundle.withheld.every_stream_refused,
+    )
+
+
+def _cut_subject(candidate: CandidateTask) -> str | None:
+    """*candidate*'s decision-cache key, naming it in an embedding cut fact, or None when it has none.
+
+    A lone surrogate leaves the candidate without a key, since ``payload_hash``
+    cannot encode it, while its embedding input drops it and still reads: the
+    label must not fail the read it labels.
+    """
+    try:
+        return candidate.payload_hash()
+    except UnicodeEncodeError:
+        return None
 
 
 def _count_absent(task_ids: Iterable[str], admitted: set[str]) -> int:

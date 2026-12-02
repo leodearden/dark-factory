@@ -29,6 +29,11 @@ Pause-detector trip facts (default None; task 4686):
               EwaRateTripFacts / ParkStopTripFacts carried by the escalation
               a non-halting pause detector files instead of halting
 
+Retry-cap trip facts (default None; task 6771):
+  retry_cap_trip:
+              RetryCapTripFacts of a `retry_cap_exhausted` record: the
+              structured cause of the requeue that tripped the cap
+
 Task-meta GC failure facts (default None; task 3159):
   task_meta_gc_failure:
               TaskMetaGcFailureFacts carried by the task-meta GC sweep's
@@ -276,6 +281,21 @@ class ParkStopTripFacts(TypedDict):
     blocked_in_window: int     # tasks that transitioned to blocked in the window
     window_secs: float         # the sliding window those transitions were counted in
     threshold: int             # the configured trip threshold
+
+
+class RetryCapTripFacts(TypedDict):
+    """The retry cap's facts at the moment a task exhausted it.
+
+    Carried as FIRST-CLASS FIELDS so no consumer scrapes the summary prose for
+    the requeue cause the scheduler already had in a variable (INV-2).
+
+    TypedDict at runtime is a plain dict; existing from_dict / to_dict /
+    asdict() paths are unaffected — round-trip fidelity is unchanged.
+    """
+
+    requeue_cause: str         # orchestrator RequeueCause value of the requeue that tripped the cap
+    cap: int                   # the ceiling that fired
+    requeue_count: int         # requeue history length at the trip
 
 
 TaskMetaGcFailureKind = Literal['list', 'status_read', 'remove']
@@ -903,6 +923,9 @@ class Escalation:
     # __dataclass_fields__ filter.
     ewa_rate_trip: EwaRateTripFacts | None = None
     park_stop_trip: ParkStopTripFacts | None = None
+    # Sole writer: orchestrator/src/orchestrator/scheduler.py::Scheduler.trigger_retry_cap_exhausted.
+    # None for every other escalation; zero migration via the from_dict filter.
+    retry_cap_trip: RetryCapTripFacts | None = None
     # Task-meta GC failure facts (task 3159). None for every other escalation;
     # zero migration via the from_dict filter.
     task_meta_gc_failure: TaskMetaGcFailureFacts | None = None

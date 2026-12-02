@@ -97,6 +97,15 @@ def test_unknown_nested_key_under_git(tmp_path):
     assert hint is None
 
 
+def test_inert_timeouts_deep_reviewer_is_reported_unknown(tmp_path):
+    """timeouts.deep_reviewer was a knob no dispatch site read (task 7382);
+    retired, a yaml still setting it is reported rather than silently inert."""
+    p = _write_yaml(tmp_path, {'timeouts': {'deep_reviewer': 2400, 'steward': 1800}})
+    paths = {uk.path for uk in census_unknown_config_keys(p)}
+    assert 'timeouts.deep_reviewer' in paths
+    assert 'timeouts.steward' not in paths
+
+
 # --- (e) dict-data fields carry arbitrary keys → never flagged ----------------
 
 

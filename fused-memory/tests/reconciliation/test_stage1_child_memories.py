@@ -91,6 +91,7 @@ async def _render_backlog_payload(memories: list[dict] | None = None) -> str:
         taskmaster=None,
         config=ReconciliationConfig(),
         project_root='/tmp/test',
+        known_projects={'test_project': '/tmp/test'},
     )
     event = ReconciliationEvent(
         id='backlog-event',

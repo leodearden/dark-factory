@@ -124,19 +124,18 @@ def plan_quality_score(
 def is_unmeasurable(metrics: dict[str, Any]) -> bool:
     """Did this trial measure NOTHING — so it must leave EVERY pool?
 
-    True only for a PLAN-ONLY cell with no admissible θ score
-    (:func:`has_plan_quality_score`): the architect was refused, so the cell has
-    no quality, and its recorded ``cost_usd`` / ``workflow_duration_ms`` are the
-    $0.00 / 0 ms of a run that never happened rather than a measurement.
-
-    Averaging those zeros into the row's cost/latency means was the MIRROR IMAGE
-    of the defect task 3118 removed from ``mean_plan_quality``: it handed a
-    schedule-attributable "2x cheaper, 2x faster" bonus to whichever candidate
-    happened to be scheduled inside a cap window — on the very table task 3099
-    makes the operator's ranking surface. A WORKFLOW trial is never unmeasurable
-    here: a failing run really did burn its cost and latency.
+    A PLAN-ONLY cell with no admissible θ score (:func:`has_plan_quality_score`),
+    or a ``cap_tainted`` cell of any other role. A refused cell's quality, cost
+    and latency measure the provider's quota window, not the candidate: counting
+    them hands a schedule-attributable bonus or penalty to whichever candidate
+    ran inside a cap window (task 3118). A workflow cell that failed on content
+    stays: it really did burn its cost and latency. See
+    docs/plan-scoring-and-judge.md, "Workflow cells: refusals and the outcome
+    gate (task 9919)".
     """
-    return is_plan_only(metrics) and not has_plan_quality_score(metrics)
+    if is_plan_only(metrics):
+        return not has_plan_quality_score(metrics)
+    return bool(metrics.get('cap_tainted'))
 
 
 def candidate_cost_usd(metrics: dict[str, Any], *, where: str = '?') -> float:

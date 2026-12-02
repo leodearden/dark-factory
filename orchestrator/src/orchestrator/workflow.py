@@ -72,6 +72,7 @@ from shared.transcript_archive import (
     restore_archived_transcript,
 )
 from shared.usage_gate import SessionBudgetExhausted as _SessionBudgetExhausted
+from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 
 from orchestrator import chronic_flake
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
@@ -183,12 +184,17 @@ from orchestrator.merge_halt_escalation import (
     build_merge_halt_escalation_text,
     submit_halt_owning_escalation,
 )
-from orchestrator.merge_lane.gates import PlanFilesTouchedResult, declaration_coverage
+from orchestrator.merge_lane.gates import (
+    PlanFilesTouchedResult,
+    check_descope_dispositions,
+    declaration_coverage,
+)
 from orchestrator.merge_lane.landed_outbox import LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     LandingReason,
     LandingVerdict,
     file_unattributed_landing_escalation,
+    found_on_main_note,
     is_valid_sha_40,
     validate_landing_evidence,
     validate_reported_landing,
@@ -211,11 +217,18 @@ from orchestrator.plan_descope import (
 )
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import recut_supersession, ruling_to_enforce
+from orchestrator.requeue_cause import RequeueCause
+from orchestrator.reserve_work_class import task_work_class
 from orchestrator.resume_resolution import (
     CarriedResolution,
     render_carried_resolutions,
     render_issue_context,
     select_carried_resolutions,
+)
+from orchestrator.review_attribution import (
+    changed_files_from_diff,
+    check_review_attribution,
+    misattributed_review,
 )
 from orchestrator.review_defects import (
     declared_refs,
@@ -232,10 +245,16 @@ from orchestrator.review_lineage import (
     retired_reviews_since,
 )
 from orchestrator.review_outcome import review_completed_payload
+from orchestrator.review_payload import ReviewPayloadError, normalize_review
+from orchestrator.review_suggestions.amendment_scope import (
+    partition_suggestions_by_delta,
+)
 from orchestrator.review_suggestions.curator_intake import (
+    review_suggestion_parent,
     review_suggestion_submit_arguments,
 )
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
+from orchestrator.review_suggestions.location import location_file
 from orchestrator.reviewer_failure import (
     ReviewerFailure,
     classify_reviewer_exception,
@@ -268,6 +287,7 @@ from orchestrator.scope_drift import (
     build_scope_drift_report,
     pending_scope_paths,
 )
+from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.session_records import build_session_slug
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
@@ -529,9 +549,32 @@ def _is_transient_architect_glitch(result: AgentResult, *, plan_on_disk: bool) -
     transcript-authoritative zero-turn clause is the only signal there that
     distinguishes "nothing ran" from "a productive run was killed from
     outside".  That predicate is kept out of this one precisely because its
-    zero-turn clause is NOT a no-op on the success path.
+    zero-turn clause is NOT a no-op on the success path.  For a timeout whose
+    transcript went unread (:func:`_architect_retry_shape`) only the
+    *plan_on_disk* clause testifies.
     """
     return result.turns <= 2 and result.cost_usd < 0.20 and not plan_on_disk
+
+
+def _architect_retry_shape(result: AgentResult, *, plan_on_disk: bool) -> str | None:
+    """Name the failure shape that buys a FAILED architect run its one retry, else None.
+
+    A zero-turn timeout with a read transcript ignores *plan_on_disk*:
+    ``transcript_turns == 0`` proves this run wrote nothing, so any plan on
+    disk is an earlier session's. With the transcript unread,
+    ``is_zero_output_timeout`` falls back to JSON counters a timed-out run
+    never fills, so nothing proves that and the glitch gate keeps its veto.
+    """
+    if is_zero_output_timeout(result) and (
+        result.transcript_turns == 0
+        or _is_transient_architect_glitch(result, plan_on_disk=plan_on_disk)
+    ):
+        return 'zero-turn timeout'
+    if is_zero_work_failure(result) and _is_transient_architect_glitch(
+        result, plan_on_disk=plan_on_disk
+    ):
+        return 'zero-work transient glitch'
+    return None
 
 
 def _is_server_error_zero_output(result: AgentResult) -> bool:
@@ -1030,7 +1073,8 @@ def _session_took_turn(result: AgentResult) -> bool:
 # `--allowed-tools` as None and the synthetic `StructuredOutput` schema tool is
 # not gated out), driven by a system prompt that asks ONLY for the decisions
 # schema.  It borrows REVIEWER_COMPREHENSIVE's model/budget/max-turns so the
-# routing cost profile is unchanged.  Defined here rather than in
+# routing cost profile is unchanged; its timeout is NOT borrowed but is its own
+# `timeouts.resettled_adjudicator`.  Defined here rather than in
 # agents/roles.py because this amendment is scoped to workflow.py; it is a
 # local role object, never registered in the ROLES registry (an unknown role
 # name resolves safely to its `role_default` layer in routing.resolve_route).
@@ -1234,6 +1278,16 @@ def evaluate_merge_thrash(
     return LedgerVerdict(ledger=new_ledger, escalate=escalate, trigger=trigger)
 
 
+@dataclass(frozen=True)
+class FailedInvocation:
+    """An agent invocation that returned without success: the role, the backend it
+    ran on, and what it returned."""
+
+    role: str
+    backend: str
+    result: AgentResult
+
+
 @dataclass
 class WorkflowMetrics:
     total_cost_usd: float = 0.0
@@ -1268,6 +1322,25 @@ class WorkflowMetrics:
     judge_early_exits: int = 0
     # One entry per returned invocation; read by evals/runner.py::collect_metrics.
     dispatched_routes: list[DispatchedRoute] = field(default_factory=list)
+    bridge_settings: BridgeSettings | None = None
+    failed_invocations: tuple[FailedInvocation, ...] = ()
+
+    def record_invocation(
+        self, result: AgentResult, route: DispatchedRoute, *, backend: str,
+    ) -> None:
+        """Fold one returned invocation into the totals, and keep each unsuccessful one."""
+        self.total_cost_usd += result.cost_usd
+        self.total_duration_ms += result.duration_ms
+        self.agent_invocations += 1
+        self.dispatched_routes.append(route)
+        self.total_turns += result.turns
+        self.total_input_tokens += result.input_tokens or 0
+        self.total_output_tokens += result.output_tokens or 0
+        self.total_cache_read_tokens += result.cache_read_tokens or 0
+        self.total_cache_create_tokens += result.cache_create_tokens or 0
+        self.bridge_settings = combine_bridge_settings(self.bridge_settings, result.bridge_settings)
+        if not result.success:
+            self.failed_invocations += (FailedInvocation(route.role_name, backend, result),)
 
 
 class _PriorImplStatus(NamedTuple):
@@ -3343,8 +3416,10 @@ class TaskWorkflow:
             # high-priority or span several files as long as the change is
             # mechanically simple.  Falls through to the architect path when
             # SIMPLE_TASK gives up (no plan written, no steps marked done,
-            # agent failure).  metadata.force_full_path is the hard escape
-            # that always forces the full path.
+            # agent failure), except that a provider 5xx requeues instead of
+            # running the architect into the same outage (PRD decision 9).
+            # metadata.force_full_path is the hard escape that always forces
+            # the full path.
             if self._should_run_simple_task():
                 self._enter_phase(WorkflowState.PLAN)
                 simple_outcome = await self._run_simple_task()
@@ -3719,6 +3794,7 @@ class TaskWorkflow:
                 phase=self.machine.state, detail=str(e), category=None,
                 blocked_from_phase=self.machine.state,
                 counts_against_requeue_cap=disp.counts_against_requeue_cap,
+                requeue_cause=disp.requeue_cause or RequeueCause.UNCLASSIFIED,
             )
             return WorkflowOutcome.REQUEUED
 
@@ -5497,24 +5573,31 @@ class TaskWorkflow:
             # mirrors the current (working) phase, preserving the
             # harness's retry-cap block_phase semantics.
             blocked_from_phase=self.machine.state,
+            requeue_cause=RequeueCause.MODULE_LOCK_CONFLICT,
         )
         return WorkflowOutcome.REQUEUED
 
     async def _requeue_on_server_error(
         self, result: AgentResult, *, activity: str, iteration: int,
     ) -> WorkflowOutcome | None:
-        """Requeue a zero-output agent session attributed to a provider 5xx
-        (PRD `plans/server-side-api-error-handling-prd.md` tasks γ and ι,
+        """Requeue an agent run a provider 5xx ended onto the transient lane
+        (PRD `plans/server-side-api-error-handling-prd.md` tasks γ, ι and θ,
         contract C2 requeue-not-block invariant). *activity* names the work
         that failed in the reason (``f'{activity} failed: ...'``) and
         *iteration* is that loop's own counter.
 
-        Both callers gate on :func:`_is_server_error_zero_output`: the execute
-        loop (``_execute_iterations``, ahead of its zero-output breaker, so
-        this class of result never touches ``consecutive_zero_output``) and
-        the debugfix loop (``_verify_debugfix_loop``, after the debugger, so
-        a debugger outage never spends the verify budget). A watchdog SIGTERM
-        kill flushes the CLI's result JSON with ``api_error_status`` set, and
+        Four callers, on two gates. The execute loop (``_execute_iterations``,
+        ahead of its zero-output breaker, so this class of result never
+        touches ``consecutive_zero_output``) and the debugfix loop
+        (``_verify_debugfix_loop``, after the debugger, so a debugger outage
+        never spends the verify budget) gate on
+        :func:`_is_server_error_zero_output`. Planning
+        (``_run_architect_for_plan``, after salvage) and ``_run_simple_task``
+        gate on ``orchestrator/server_error_failure.py::is_server_error_failure``,
+        the wider shape: those paths used to block, or fall through to the
+        architect, on ANY 5xx-attributed failure, not only the zero-output
+        kill (PRD task θ, decision 9). A watchdog SIGTERM kill flushes the
+        CLI's result JSON with ``api_error_status`` set, and
         ``is_zero_output_timeout`` is shape-only (PRD decision 2:
         ``timed_out`` + ``transcript_turns==0``, consulting neither status nor
         subtype) — so without this guard a provider outage is
@@ -5544,7 +5627,7 @@ class TaskWorkflow:
         # would describe this requeue as a "wedge" while this guard classified
         # it as a provider outage. Compose unconditionally so the reason never
         # describes a provider outage as a wedge: the marker is what the
-        # legacy fallback in scheduler.is_transient_api_requeue, and every
+        # legacy fallback in scheduler.transient_api_error_status, and every
         # operator-facing block-reason reader, keys on. Which rules of that
         # ladder defer, and why, is deliberately NOT restated here — the
         # ladder is owned and enumerated by its own docstring, and a copy on
@@ -5570,13 +5653,16 @@ class TaskWorkflow:
         )
         outcome = await self._exit_requeued(
             reason, detail=detail, api_error_status=result.api_error_status,
+            requeue_cause=RequeueCause.PROVIDER_SERVER_ERROR,
         )
         return None if outcome is WorkflowOutcome.DONE else outcome
 
     async def _exit_requeued(
         self, reason: str, *, detail: str, api_error_status: int | None,
+        requeue_cause: RequeueCause,
     ) -> WorkflowOutcome:
-        """Exit the slot REQUEUED with *api_error_status* on the TerminalReport.
+        """Exit the slot REQUEUED with *api_error_status* and *requeue_cause*
+        on the TerminalReport.
 
         Writes ``pending`` first via :meth:`_repend_for_requeue` and returns its
         terminal override verbatim when the row turned out to be terminal. A
@@ -5597,6 +5683,7 @@ class TaskWorkflow:
             # the current (working) phase, same as _requeue_on_lock_conflict.
             blocked_from_phase=self.machine.state,
             api_error_status=api_error_status,
+            requeue_cause=requeue_cause,
         )
         return WorkflowOutcome.REQUEUED
 
@@ -5643,11 +5730,12 @@ class TaskWorkflow:
           ``BlastRadiusResult.repend_error``, which
           ``_requeue_on_lock_conflict`` hands to the exit-write ledger.
           Routing it through here would be a duplicate write.
-        * ``_run_simple_task`` — it no longer uses REQUEUED as a
-          fall-through (its give-up sentinel is ``None``). Any REQUEUED it
-          returns is either ``_requeue_on_lock_conflict``'s (the bullet
-          above) or an exit handler's verdict, whose status write that
-          handler made.
+        * ``_run_simple_task`` — its provider-5xx exit IS a member, through
+          :meth:`_exit_requeued`. Its other REQUEUED returns are not: it no
+          longer uses REQUEUED as a fall-through (its give-up sentinel is
+          ``None``), so any other REQUEUED it returns is either
+          ``_requeue_on_lock_conflict``'s (the bullet above) or an exit
+          handler's verdict, whose status write that handler made.
 
         So the strand class this helper closes IS closed for the exits that
         can produce it.  A future REQUEUED return that EXITS the slot is a new
@@ -6107,34 +6195,40 @@ class TaskWorkflow:
                         self.plan = salvaged
                         break  # fall through to validation / provenance / lock
 
-                    # Transient-glitch retry on the FAILURE path (task 3143).
-                    # The same anomalous-premature-exit signature the success
-                    # path below has always retried — few turns, negligible
-                    # cost, nothing on disk — but reached via success=False.
-                    # Ranked BELOW salvage (a finalized plan always wins) and
-                    # ABOVE the terminal _mark_blocked, which stays the
-                    # fall-through for the second occurrence and for every
-                    # non-transient kind: this strictly ADDS one retry and
-                    # removes no terminal path.
+                    if is_server_error_failure(result):
+                        outcome = await self._requeue_on_server_error(
+                            result, activity='Planning', iteration=attempt + 1,
+                        )
+                        return WorkflowOutcome.DONE if outcome is None else outcome
+
+                    # One in-dispatch retry on the FAILURE path, for two
+                    # shapes that did no work and billed nothing:
                     #
-                    # Zero-work shape and its transcript-authoritative clause:
-                    # orchestrator/zero_work_failure.py.
+                    # - the zero-work transient glitch (task 3143): the same
+                    #   anomalous-premature-exit signature the success path
+                    #   below has always retried, reached via success=False;
+                    # - the zero-turn timeout: the pre-turn-1 startup-grace
+                    #   kill of a first API call that never returned (reify
+                    #   6644 / esc-6644-3). It gets the same one retry the
+                    #   execute loop's zero-output breaker gives that shape.
+                    #
+                    # Ranked BELOW salvage (a finalized plan always wins) and
+                    # the 5xx requeue, and ABOVE the terminal _mark_blocked,
+                    # which stays the fall-through for the second occurrence
+                    # and for every other kind.
                     #
                     # bool(salvaged) is the honest analogue of the success
                     # path's `not self.plan`: `salvaged` is already
                     # self.artifacts.read_plan(), which returns {} (never None)
                     # when plan.json is absent, so re-reading here would only
                     # risk the two branches disagreeing.
-                    if (
-                        attempt == 0
-                        and is_zero_work_failure(result)
-                        and _is_transient_architect_glitch(
-                            result, plan_on_disk=bool(salvaged)
-                        )
-                    ):
+                    retry_shape = _architect_retry_shape(
+                        result, plan_on_disk=bool(salvaged),
+                    )
+                    if attempt == 0 and retry_shape is not None:
                         logger.warning(
                             f'Task {self.task_id}: architect failed with a '
-                            f'zero-work transient glitch ({cls.kind.value}: '
+                            f'{retry_shape} ({cls.kind.value}: '
                             f'{cls.summary}) — turns={result.turns}, '
                             f'cost=${result.cost_usd:.2f}, '
                             f'duration={result.duration_ms}ms, '
@@ -6662,6 +6756,10 @@ class TaskWorkflow:
                 invoking the implementer.
             ``DONE`` — SIMPLE_TASK reported the work is already on main.
             ``BLOCKED`` — SIMPLE_TASK reported the task is unactionable.
+            ``REQUEUED`` — a provider 5xx ended the run; the row is re-pended
+                onto the scheduler's transient lane rather than handed to the
+                architect, which would dispatch straight back into the outage
+                (PRD decision 9). ``DONE`` if a done row dropped that requeue.
             An exit handler may also return ``REQUEUED`` or another verdict.
             ``None`` — SIMPLE_TASK gave up partway; the caller drops the plan
                 and falls through to the architect path.
@@ -6685,6 +6783,11 @@ class TaskWorkflow:
             return None
 
         if not result.success:
+            if is_server_error_failure(result):
+                outcome = await self._requeue_on_server_error(
+                    result, activity='SIMPLE_TASK', iteration=1,
+                )
+                return WorkflowOutcome.DONE if outcome is None else outcome
             cls = classify_agent_failure(result)
             if cls.kind == AgentFailureKind.MAX_TURNS:
                 # Task ν: the SIMPLE_TASK agent exhausted its turn cap without
@@ -8137,7 +8240,9 @@ class TaskWorkflow:
         corroborated against the task's own declared ``metadata.files`` /
         ``delivered_checks`` and the commit's effect must survive at main
         (``validate_reported_landing``); the report's prose is never
-        attribution. **Capability** (task 3057, seam 5 of eleven): when the
+        attribution. A review-suggestion follow-up may also be attributed a
+        commit its spawning task's landing merge brought into main.
+        **Capability** (task 3057, seam 5 of eleven): when the
         task declares ``metadata.delivered_checks`` those are re-checked
         against the SAME main SHA the reachability test used (forwarded as
         ``main_sha=``, so no second ``get_main_sha`` call and no risk of
@@ -8214,12 +8319,16 @@ class TaskWorkflow:
 
         metadata = self.task.get('metadata') or {}
         branch = f'{self.config.git.branch_prefix}{self.task_id}'
+        parent = review_suggestion_parent(metadata)
         verdict = await validate_reported_landing(
             self.git_ops, self.task_id, branch,
             reported_sha=commit,
             declared_files=_declared_files(metadata),
             delivered_checks=list(declared_checks(metadata).checks),
             delivered_checks_enabled=self.config.delivered_checks.enabled,
+            review_parent_branch=(
+                None if parent is None else f'{self.config.git.branch_prefix}{parent}'
+            ),
         )
         if not verdict.accepted or verdict.evidence_sha is None:
             return await self._hold_unattributed_already_done(
@@ -8254,9 +8363,10 @@ class TaskWorkflow:
                 self.task_id,
                 kind='found_on_main',
                 sha=verdict.evidence_sha,
-                note=(
+                note=found_on_main_note(
                     f'architect-reported task already on main; '
-                    f'evidence: {evidence[:400]}'
+                    f'evidence: {evidence[:400]}',
+                    verdict,
                 ),
             )
         except SetTaskStatusRejected as exc:
@@ -9391,6 +9501,7 @@ class TaskWorkflow:
                     return await self._exit_requeued(
                         triage.reason, detail=triage.detail,
                         api_error_status=triage.api_error_status,
+                        requeue_cause=RequeueCause.REVIEWER_TRANSIENT,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
             await self._apply_review_defect_rulings(reviews, verdict_cycle=review_cycle + 1)
@@ -11561,7 +11672,7 @@ class TaskWorkflow:
                 # main SHA — avoids the TOCTOU window of a second get_main_sha() call.
                 _is_inherited, _probe_sha = await verify_failure_is_preexisting_on_main(
                     self.worktree, self.config, self._module_configs,
-                    self._task_files, result, self.git_ops,
+                    self._task_files, result, self.git_ops, role='task',
                 )
             else:
                 _is_inherited, _probe_sha = False, ''
@@ -11755,10 +11866,6 @@ class TaskWorkflow:
         real reviewer findings (loud-over-silent).
         """
         assert self.worktree is not None
-        from orchestrator.review_suggestions.amendment_scope import (
-            partition_suggestions_by_delta,
-        )
-
         delta_ranges = await self.git_ops.get_new_side_changed_line_ranges(
             self.worktree, ctx.pre_amendment_head,
         )
@@ -12047,6 +12154,7 @@ class TaskWorkflow:
                 f'{", ".join(not_retried)}'
             )
 
+        changed = changed_files_from_diff(diff)
         for role, result in zip(roster, results, strict=True):
             # BaseException, not Exception: gather returns a child's own
             # CancelledError as a result, and a reviewer with no review would
@@ -12061,9 +12169,44 @@ class TaskWorkflow:
                     classify_reviewer_exception(result),
                     summary=f'Reviewer exception: {result}',
                 )
+            result = self._attributed_review(role, result, changed)
             self.artifacts.write_review(role.name, result)
 
         return self.artifacts.aggregate_reviews()
+
+    def _attributed_review(
+        self, role: AgentRole, review: dict, changed_files: frozenset[str],
+    ) -> dict:
+        """*review*, or a typed ``misattributed`` ERROR if it cites no file of this change.
+
+        Task 4980: a verdict produced for another task's change names the right
+        reviewer, so no name check can see it; the predicate in
+        ``orchestrator/review_attribution.py::check_review_attribution``
+        compares its cited files with *changed_files* instead.  Those are read
+        from the diff the reviewers were shown, so a reviewer is held only to
+        the change it was given.  A review that does not parse is returned
+        unchanged, keeping ``aggregate_reviews``'s own failure surface.
+        """
+        try:
+            payload = normalize_review(review)
+        except ReviewPayloadError:
+            return review
+        check = check_review_attribution(payload, changed_files)
+        if not check.suspect:
+            return review
+        logger.warning(
+            'Task %s: %s verdict cites no file this change touches — discarding '
+            'as suspected cross-task misattribution: %s',
+            self.task_id, role.name, check.reason,
+            extra={
+                'event': 'reviewer_verdict_misattribution_suspected',
+                'task_id': str(self.task_id),
+                'role': role.name,
+                'cited_files': sorted(check.cited_files)[:10],
+                'changed_file_count': len(check.changed_files),
+            },
+        )
+        return misattributed_review(role.name, payload, check)
 
     async def _own_work_base(self) -> str:
         """The base whose ``...HEAD`` range in the worktree is this task's own work.
@@ -12425,11 +12568,7 @@ class TaskWorkflow:
         depth = self.config.lock_depth
         in_scope: list[_SuggestionT] = []
         for s in suggestions:
-            location = (s.get('location') or '').strip()
-            if not location:
-                continue
-            # Location format is 'src/foo.py:42' — strip the line number
-            file_path = location.split(':', 1)[0].strip()
+            file_path = location_file(s.get('location'))
             if not file_path:
                 continue
             module_key = normalize_lock(file_path, depth)
@@ -12578,6 +12717,28 @@ class TaskWorkflow:
             return False
 
         return True
+
+    async def _refuse_unhonoured_descope(self, *, merge_phase: bool) -> WorkflowOutcome | None:
+        """γ: block a submission whose orphan/revert descope records the branch contradicts (PRD C6/D13)."""
+        assert self.worktree is not None
+        verdict = await check_descope_dispositions(
+            self.plan or {}, self.worktree, self.config.git.main_branch,
+            escalation_queue=self.escalation_queue, task_id=self.task_id,
+        )
+        if verdict.passed:
+            return None
+        reason = verdict.reason()
+        self._last_merge_block_reason = reason
+        self._last_merge_failure_category = EscalationCategory.DESCOPE_DISPOSITION_NOT_HONOURED.value
+        self._last_merge_failure_cause_hint = reason
+        return await self._mark_blocked(
+            reason,
+            detail=verdict.detail(),
+            merge_phase=merge_phase,
+            category=EscalationCategory.DESCOPE_DISPOSITION_NOT_HONOURED,
+            suggested_action='honour_descope_disposition_on_branch',
+            evidence=verdict.evidence(),
+        )
 
     async def _try_narrow_plan(self, not_touched: list[str]) -> bool:
         """Give the architect ONE chance to narrow the plan after the
@@ -13075,6 +13236,10 @@ class TaskWorkflow:
                         self.event_store, self.task_id,
                         OutcomeKind.plan_files_narrowed,
                     )
+
+        refused = await self._refuse_unhonoured_descope(merge_phase=merge_phase)
+        if refused is not None:
+            return refused
 
         # Belt-and-braces rebind (task-1923): re-assert refs/heads/task/<id>
         # == self.worktree HEAD immediately before every enqueue so the named
@@ -15180,7 +15345,14 @@ class TaskWorkflow:
         # timeout_val/backend_val are resolver-external (route resolution
         # owns model/effort/budget_usd/max_turns only — see this task's plan
         # design_decisions).
-        timeout_val = getattr(timeouts_cfg, role_key, self.config.invocation_timeout)
+        timeout_val = getattr(timeouts_cfg, role_key, None)
+        if timeout_val is None:
+            timeout_val = self.config.invocation_timeout
+            logger.warning(
+                'Task %s: role %s has no timeouts.%s field; its per-role '
+                'ceiling falls back to invocation_timeout=%ss',
+                self.task_id, role.name, role_key, timeout_val,
+            )
         backend_val = self._backend_for(role)
 
         scope = invocation_scope(self.config, role)
@@ -15579,6 +15751,13 @@ class TaskWorkflow:
                     # independent of env_overrides (None by default for
                     # merger/judge/reviewer); spawn_env is built for every role.
                     spawn_env=self._build_spawn_env(role),
+                    work_class=task_work_class(
+                        project_id=self.config.fused_memory.project_id,
+                        task_id=str(self.task_id),
+                        role=role.name,
+                        lookup=self._task_priority,
+                        own_priority=self.assignment.task.get('priority'),
+                    ),
                 )
         except asyncio.CancelledError:
             # Cooperative cancellation of the agent invocation itself (a clean
@@ -15751,18 +15930,9 @@ class TaskWorkflow:
         # do not advance either field).
         self._last_completed_role = role.name
 
-        # Track metrics
-        self.metrics.total_cost_usd += result.cost_usd
-        self.metrics.total_duration_ms += result.duration_ms
-        self.metrics.agent_invocations += 1
-        self.metrics.dispatched_routes.append(
-            DispatchedRoute(role.name, decision, result.model_id),
+        self.metrics.record_invocation(
+            result, DispatchedRoute(role.name, decision, result.model_id), backend=backend_val,
         )
-        self.metrics.total_turns += result.turns
-        self.metrics.total_input_tokens += result.input_tokens or 0
-        self.metrics.total_output_tokens += result.output_tokens or 0
-        self.metrics.total_cache_read_tokens += result.cache_read_tokens or 0
-        self.metrics.total_cache_create_tokens += result.cache_create_tokens or 0
 
         logger.info(
             'Task %s [%s]: success=%s cost=$%.2f turns=%d timeout=%.0fs',
@@ -18901,6 +19071,7 @@ class TaskWorkflow:
                 event_store=getattr(self, 'event_store', None),
                 usage_gate=self.usage_gate,
                 cost_store=self.cost_store,
+                task_priority=self._task_priority,
                 block_class=block_class,
                 reviews_dir=(
                     self.artifacts.artifact_path('reviews') if self.artifacts is not None else None

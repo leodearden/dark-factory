@@ -3,7 +3,8 @@
 The query TIMEOUT and AOF persistence are durable only in
 fused-memory/docker/docker-compose.yml. A container restart that loses them is
 otherwise noticed only through "Query timed out" dead letters, so fused-memory
-reads both, warns at startup, and reports them in get_status.
+reads both, warns at startup, reports them in get_status, and
+services/falkor_server_alarm.py re-reads them periodically and alarms.
 """
 
 import logging

@@ -28,6 +28,12 @@ from _mock_openai_server import (
     mock_openai_server,
     responses_body,
 )
+from _recording_llm_client import (
+    LUNA_PROMPTS,
+    call_as_graphiti_does,
+    decisions_routed_to,
+    luna_routed_to,
+)
 from graphiti_core.llm_client.errors import RateLimitError as GraphitiRateLimitError
 from graphiti_core.prompts.models import Message
 from pydantic import BaseModel
@@ -176,32 +182,34 @@ class TestGraphitisLLMRidesThePlanRoute:
         assert endpoints.api_llm_requests() == []
 
 
+def _with_routes(endpoints: _Endpoints, routes: dict[str, ExtractionRouteConfig]) -> FusedMemoryConfig:
+    """*endpoints*' config with its default arm on the API server and *routes* on the proxy."""
+    cfg = endpoints.config()
+    cfg.llm.providers.openai = OpenAIProviderConfig(api_key='api-key', api_url=endpoints.api.base_url)
+    cfg.llm.extraction_routes = routes
+    return cfg
+
+
+def _build_on_the_plan_route(endpoints: _Endpoints, cfg: FusedMemoryConfig) -> CategoryRoutedLLMClient:
+    route = endpoints.route()
+    client = build_llm_client(
+        cfg, gated_http_client_for=lambda url: route.http_client_for(url, site=PlanRouteSite.GRAPHITI),
+    )
+    assert isinstance(client, CategoryRoutedLLMClient)
+    return client
+
+
 class TestTheDecisionsRouteRidesThePlanRoute:
     """The decisions extraction route (task 9943): a capped plan parks, never reaching the API key."""
-
-    @staticmethod
-    def _routed_config(endpoints: _Endpoints) -> FusedMemoryConfig:
-        cfg = endpoints.config()
-        cfg.llm.providers.openai = OpenAIProviderConfig(api_key='api-key', api_url=endpoints.api.base_url)
-        cfg.llm.extraction_routes = {
-            'decisions_and_rationale': ExtractionRouteConfig(
-                model='gpt-6.1-sol', reasoning_effort='low',
-                api_url=endpoints.proxy.base_url, api_key='plan-key',
-            ),
-        }
-        return cfg
 
     @pytest.mark.asyncio
     async def test_a_capped_plan_raises_once_and_never_falls_back(
         self, endpoints: _Endpoints,
     ) -> None:
         endpoints.proxy.set_response_sequence('/responses', [(429, _USAGE_LIMIT)])
-        route = endpoints.route()
-        client = build_llm_client(
-            self._routed_config(endpoints),
-            gated_http_client_for=lambda url: route.http_client_for(url, site=PlanRouteSite.GRAPHITI),
+        client = _build_on_the_plan_route(
+            endpoints, _with_routes(endpoints, decisions_routed_to(endpoints.proxy.base_url)),
         )
-        assert isinstance(client, CategoryRoutedLLMClient)
         try:
             with extraction_category_scope(MemoryCategory.decisions_and_rationale):
                 with pytest.raises(GraphitiRateLimitError) as first:
@@ -224,6 +232,35 @@ class TestTheDecisionsRouteRidesThePlanRoute:
             [Message(role='user', content='Alice knows Bob.')], response_model=_Extraction,
             prompt_name='extract_edges.edge',
         )
+
+
+class TestTheLunaRouteRidesThePlanRoute:
+    """A non-decision category's luna route (task 11369): a capped plan parks, never reaching the API key."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('prompt_name', sorted(LUNA_PROMPTS))
+    async def test_a_capped_plan_raises_once_and_never_falls_back(
+        self, endpoints: _Endpoints, prompt_name: str,
+    ) -> None:
+        endpoints.proxy.set_response_sequence('/responses', [(429, _USAGE_LIMIT)])
+        client = _build_on_the_plan_route(
+            endpoints, _with_routes(endpoints, luna_routed_to(endpoints.proxy.base_url)),
+        )
+        try:
+            with extraction_category_scope(MemoryCategory.entities_and_relations):
+                with pytest.raises(GraphitiRateLimitError) as first:
+                    await call_as_graphiti_does(client, prompt_name, _Extraction)
+                assert len(endpoints.proxy.requests_to('/responses')) == 1
+                with pytest.raises(GraphitiRateLimitError):
+                    await call_as_graphiti_does(client, prompt_name, _Extraction)
+        finally:
+            await close_wrapped_sdk_clients(wrapped_llm_clients(client))
+
+        exhaustion = classify_billing_exhaustion(first.value)
+        assert exhaustion is not None
+        assert exhaustion.source is BillingSource.PLAN_CAP
+        assert len(endpoints.proxy.requests_to('/responses')) == 1
+        assert endpoints.api_llm_requests() == []
 
 
 _CLOCK_START = datetime(2026, 11, 24, 12, 0, tzinfo=UTC).timestamp()
@@ -259,7 +296,7 @@ async def _extract_off_the_plan_route(svc: MemoryService) -> None:
 @asynccontextmanager
 async def _routed_service(
     config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints, *,
-    clock: FakeClock, graphiti_stand_in: _GraphitiStandIn,
+    clock: FakeClock, graphiti_stand_in: _GraphitiStandIn, build_memory_service: Any,
 ) -> AsyncIterator[MemoryService]:
     """A MemoryService over a real queue and journal on *clock*, whose graphiti
     calls the plan proxy through *graphiti_stand_in*."""
@@ -269,7 +306,14 @@ async def _routed_service(
     config.llm = routed.llm
     config.embedder = routed.embedder
     config.plan_route = PlanRouteConfig(proxy_url=endpoints.proxy.base_url)
-    svc = mock_memory_backends(MemoryService(config, queue_clock=clock))
+    journal = WriteJournal(tmp_path / 'wj_plan_route')
+    await journal.initialize()
+    svc = mock_memory_backends(build_memory_service(
+        config,
+        write_journal=journal,
+        known_projects={'main': str(tmp_path)},
+        queue_clock=clock,
+    ))
     graphiti_initialize = AsyncMock()
     svc.graphiti.initialize = graphiti_initialize
     svc.graphiti.list_graphs = AsyncMock(return_value=[])
@@ -282,15 +326,11 @@ async def _routed_service(
 
     svc.graphiti.add_episode = add_episode
     await svc.initialize()
-    journal = WriteJournal(tmp_path / 'wj_plan_route')
-    await journal.initialize()
-    svc.set_write_journal(journal)
-    svc.set_known_projects({'main': str(tmp_path)})
+    await svc.start()
     try:
         yield svc
     finally:
         await svc.close()
-        await journal.close()
         injected = graphiti_initialize.await_args
         await close_wrapped_sdk_clients([injected.kwargs.get('llm_client') if injected else None])
 
@@ -330,7 +370,6 @@ def _proxy_chats(endpoints: _Endpoints) -> int:
 
 
 async def _counts(svc: MemoryService) -> dict:
-    assert svc.durable_queue is not None
     return (await svc.durable_queue.get_stats())['counts']
 
 
@@ -342,6 +381,10 @@ async def _parked(svc: MemoryService) -> dict | None:
 async def _drained(svc: MemoryService) -> dict | None:
     counts = await _counts(svc)
     return counts if counts.get('completed', 0) >= 1 and not counts.get('parked') else None
+
+
+async def _escalation_id(svc: MemoryService) -> str | None:
+    return (await svc.get_status())['plan_route']['escalation_id']
 
 
 async def _recovered_and_drained(svc: MemoryService) -> bool:
@@ -361,8 +404,8 @@ def _epoch(iso: str) -> float:
     return datetime.fromisoformat(iso).timestamp()
 
 
-#: The page's count of the one write: in flight while a gated call trips the
-#: cap, parked by the time an ungated cap reaches the park policy.
+#: The page's count of the one write: counted as in flight or as parked,
+#: whichever it is when its page is written.
 _ONE_WRITE_WAITING = 'parked_or_in_flight_writes=1'
 
 
@@ -373,12 +416,14 @@ class TestACappedPlanThroughMemoryService:
     @pytest.mark.asyncio
     async def test_a_capped_write_parks_behind_one_l2_and_drains_when_the_plan_returns(
         self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
+        build_memory_service: Any,
     ) -> None:
         endpoints.cap()
         clock = FakeClock(start=_CLOCK_START)
         async with _routed_service(
             mock_config, tmp_path, endpoints,
             clock=clock, graphiti_stand_in=_extract_on_the_plan_route,
+            build_memory_service=build_memory_service,
         ) as svc:
             await _add_a_graphiti_write(svc)
 
@@ -392,7 +437,6 @@ class TestACappedPlanThroughMemoryService:
             assert parked['next_retry_at'] == _epoch(capped['capped_since']) + _interval(svc)
             assert parked['attempts'] == 0
             assert (await _counts(svc)).get('dead', 0) == 0
-            assert svc.durable_queue is not None
             assert await svc.durable_queue.get_dead_items() == []
             assert _proxy_chats(endpoints) == 1
 
@@ -402,7 +446,10 @@ class TestACappedPlanThroughMemoryService:
             )
             assert page['level'] == 2
             assert page['severity'] == 'blocking'
-            assert capped['escalation_id'] == page['id']
+            escalation_id = await poll_until(
+                lambda: _escalation_id(svc), message='the status never named the page',
+            )
+            assert escalation_id == page['id']
             assert _ONE_WRITE_WAITING in page['detail'].splitlines()
 
             clock.advance(_interval(svc))
@@ -426,14 +473,60 @@ class TestACappedPlanThroughMemoryService:
             assert endpoints.api_llm_requests() == []
 
     @pytest.mark.asyncio
+    async def test_a_reprobe_reparks_while_its_page_is_still_being_written(
+        self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
+        build_memory_service: Any,
+    ) -> None:
+        from escalation.queue import escalation_id_lock
+
+        endpoints.cap()
+        clock = FakeClock(start=_CLOCK_START)
+        async with _routed_service(
+            mock_config, tmp_path, endpoints,
+            clock=clock, graphiti_stand_in=_extract_on_the_plan_route,
+            build_memory_service=build_memory_service,
+        ) as svc:
+            await _add_a_graphiti_write(svc)
+            await poll_until(lambda: _parked(svc), message='nothing parked')
+            root = _primary_root(svc)
+            [page] = await poll_until(
+                lambda: _capped_records(root) or None, message='no plan_route_capped page was filed',
+            )
+            escalation_id = await poll_until(
+                lambda: _escalation_id(svc), message='the status never named the page',
+            )
+            assert escalation_id == page['id']
+
+            with escalation_id_lock(escalation_queue_dir(root), page['id']):
+                clock.advance(_interval(svc))
+                await poll_until(
+                    lambda: _proxy_chats(endpoints) == 2, message='the re-probe never reached the proxy',
+                )
+                await poll_until(
+                    lambda: _parked(svc), message='the re-probe did not re-park while its page was held',
+                )
+                reparked = _parked_row(tmp_path)
+                assert reparked['attempts'] == 0
+                assert reparked['next_retry_at'] == clock() + _interval(svc)
+                assert _refreshed(root, page) is None
+
+            [confirmed] = await poll_until(
+                lambda: _refreshed(root, page), message='the released page was never refreshed',
+            )
+            assert confirmed['id'] == page['id']
+            assert _ONE_WRITE_WAITING in confirmed['detail'].splitlines()
+
+    @pytest.mark.asyncio
     async def test_an_ungated_cap_reprobes_once_per_period_and_clears_when_its_write_lands(
         self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
+        build_memory_service: Any,
     ) -> None:
         endpoints.cap()
         clock = FakeClock(start=_CLOCK_START)
         async with _routed_service(
             mock_config, tmp_path, endpoints,
             clock=clock, graphiti_stand_in=_extract_off_the_plan_route,
+            build_memory_service=build_memory_service,
         ) as svc:
             await _add_a_graphiti_write(svc)
 

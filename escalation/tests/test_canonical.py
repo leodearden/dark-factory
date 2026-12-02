@@ -25,9 +25,9 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 # Real keys drawn from the live queue (data/escalations, root + archive), kept
 # verbatim so the idempotence table exercises the shapes that actually occur:
@@ -206,10 +206,8 @@ class TestCanonicalModuleIsALeaf:
         ``fused_memory/reconciliation/recon_pool_map.py``, which exists to break
         an analogous cycle.
         """
-        src_dir = Path(__file__).resolve().parent.parent / 'src'
         probe = (
             'import sys\n'
-            f'sys.path.insert(0, {str(src_dir)!r})\n'
             'import escalation\n'
             "before = {m for m in sys.modules if m.startswith('escalation')}\n"
             'import escalation.canonical\n'
@@ -221,6 +219,7 @@ class TestCanonicalModuleIsALeaf:
             capture_output=True,
             text=True,
             timeout=60,
+            env=workspace_child_env(),
         )
         # Assert the probe SURVIVED first: a probe that dies during import
         # reports an empty delta and would otherwise pass vacuously.

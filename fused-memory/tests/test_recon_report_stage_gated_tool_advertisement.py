@@ -13,13 +13,12 @@ contract equally invisible failures, and this module asserts BOTH:
   test_recon_amend_tool_advertisement.py exists to catch, one namespace over).
 
 The stage-agnostic server-level listing (`RECON_REPORT_INSTRUCTIONS`) is NOT a
-substitute channel for the HOLDS arm. The claude CLI truncates FastMCP server
-`instructions` at 2048 characters; `RECON_REPORT_INSTRUCTIONS` is ~7560, so both
-stage-gated tool NAMES survive (they sit in the `Tools:` roster near the top)
-while every numbered entry carrying their call shape, gating and error codes
-falls past the cut and reaches no agent. The stage prompts are passed as the
-system prompt and are subject to no such cap, so they are the only channel that
-can carry the contract.
+substitute channel for the HOLDS arm. It is held under the CLI's
+server-instructions cap and so, by design, carries each tool's name, the stage
+gating and a few one-line facts, never a call shape. The stage prompts carry the
+contract. Its stage gating is rendered from
+`STAGE_GATED_REPORT_TOOL_HOLDERS`, which this module checks against the same
+derived matrix.
 
 There is deliberately NO hand-maintained tool list here, and no hand-maintained
 parameter list either. The (tool, stage) matrix is DERIVED from
@@ -63,11 +62,13 @@ from fused_memory.reconciliation.recon_self_model import (
     render_investigation_outcome_section,
 )
 from fused_memory.server.recon_report import (
+    STAGE_GATED_REPORT_TOOL_HOLDERS,
     STAGE_GATED_REPORT_TOOLS,
     get_recon_report_tool_signatures,
 )
 
-# (prompt label, assembled prompt, the cli_stage_runner attribute that gates it).
+# (prompt label, assembled prompt, the cli_stage_runner attribute that gates it),
+# in stage order: Stage 1 first.
 # The disallow-list ATTRIBUTE NAME travels with each case rather than a
 # pre-computed denied set, so a failure message can name the list a reader has
 # to open to act on it.
@@ -190,8 +191,8 @@ class TestStageGatedToolAdvertisementMatchesTheDisallowLists:
             'can call it. `--disallowed-tools` OMITS denied tools rather than rejecting '
             'calls, so an unadvertised held tool is indistinguishable from one the stage '
             'does not have: the agent never learns it exists. Advertise it in the stage '
-            'prompt — the server-level RECON_REPORT_INSTRUCTIONS listing is truncated by '
-            'the CLI at 2048 chars and does not reach the agent with the call shape.'
+            'prompt — the server-level RECON_REPORT_INSTRUCTIONS listing carries no call '
+            'shapes by design, so the stage prompt must.'
         )
 
     @pytest.mark.parametrize(
@@ -236,6 +237,27 @@ class TestStageGatedToolAdvertisementMatchesTheDisallowLists:
             'it: the naming arm can never exercise it, and it is not "held by some '
             'stages but denied in others". Un-deny it in the stage meant to hold it, or '
             'stop registering it.'
+        )
+
+    @pytest.mark.parametrize('tool_name', sorted(STAGE_GATED_REPORT_TOOLS))
+    def test_server_listing_gating_matches_the_disallow_lists(self, tool_name):
+        """The stage gating RECON_REPORT_INSTRUCTIONS tells every agent is the enforced one.
+
+        The listing renders its gating lines from STAGE_GATED_REPORT_TOOL_HOLDERS,
+        and that text reaches every connecting agent whole, so a holding set that
+        drifts from the live disallow lists misinforms every stage at once.
+        """
+        holding = tuple(
+            stage
+            for stage, (_label, _text, attr) in enumerate(_STAGE_CASES, start=1)
+            if not _stage_denies(tool_name, attr)
+        )
+        assert STAGE_GATED_REPORT_TOOL_HOLDERS[tool_name] == holding, (
+            f'STAGE_GATED_REPORT_TOOL_HOLDERS (server/recon_report.py) says `{tool_name}` '
+            f'is held by stages {STAGE_GATED_REPORT_TOOL_HOLDERS[tool_name]}, but the live '
+            f'STAGE{{1,2,3}}_DISALLOWED lists (cli_stage_runner.py) let stages {holding} '
+            'call it. RECON_REPORT_INSTRUCTIONS renders its gating lines from that map, so '
+            'every agent is being told the wrong gating. Make the map match the lists.'
         )
 
     @pytest.mark.parametrize('project_id', _STAGE2_PROJECT_IDS)

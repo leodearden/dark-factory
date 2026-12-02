@@ -8,6 +8,7 @@ import textwrap
 from datetime import UTC, datetime
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 
 from shared.strand_conversion import StrandConverted
@@ -88,7 +89,8 @@ def test_registration_holds_in_a_process_that_imports_only_task_metadata() -> No
     )
 
     result = subprocess.run(
-        [sys.executable, '-c', script], capture_output=True, text=True, timeout=60,
+        [sys.executable, '-c', script],
+        capture_output=True, text=True, timeout=60, env=workspace_child_env(),
     )
 
     assert result.returncode == 0, result.stderr

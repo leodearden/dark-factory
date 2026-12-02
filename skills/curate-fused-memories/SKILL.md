@@ -1,28 +1,30 @@
 ---
 name: curate-fused-memories
-description: "Run the memory-consolidation curation sitting: batch-rule the backlog of 'Human gate: consolidate duplicate cluster' tasks and execute the resulting consolidations against the fused-memory Mem0 corpus under the gate-3200 retain-and-tag shape. Use when the user says 'run the curation sitting', 'consolidate duplicate memories', 'batch-rule the consolidation gates', 'clean up the Mem0 corpus', 'curate memories', 'adjudicate the duplicate-cluster gates', or wants the memory-consolidation backlog (task 3524 / esc-3524-1) worked. This is NOT for: ordinary memory writes (use /memory), the reconciliation escalation queues (recon-escalation-watcher), unblocking stuck tasks (/unblock), or a single ad-hoc near-exact dedup that recon Stage 1/2 can absorb inline — per the 2026-08-02 policy, new clusters route through inline Stage 1/2 consolidation, not new gate tasks."
+description: "Run the memory-consolidation curation sitting: batch-rule the open consolidation gates ('Consolidation gate: topic …', the older 'Human gate: consolidate …') and any curator-gated memory task, and execute them against the fused-memory Mem0 corpus in the ratified retain-and-tag shape as a curator- writer. Use when the user says 'run the curation sitting', 'consolidate duplicate memories', 'batch-rule the consolidation gates', 'clean up the Mem0 corpus', 'curate memories', 'adjudicate the duplicate-cluster gates', or wants the memory-consolidation backlog worked. This is NOT for: ordinary memory writes (use /memory), the reconciliation escalation queues (recon-escalation-watcher), unblocking stuck tasks (/unblock), or a new duplicate cluster — new clusters go through recon Stage 1's propose_consolidation and the adjudicated auto-consolidation executor, which files no curator gate (plans/consolidation-adjudicator-prd.md E3); the gates this sitting still sees are human-owned or legacy ones."
 ---
 
 # Memory-Consolidation Curation Sitting
 
-You are running the **batch curation sitting**: adjudicating the backlog of
-"Human gate: consolidate duplicate cluster" tasks in one pass and executing the
-resulting consolidations against the fused-memory Mem0 corpus. This is the
+You are running the **batch curation sitting**: adjudicating the open
+consolidation gates — titled "Consolidation gate: topic …", or on older gates
+"Human gate: consolidate …" — in one pass and executing the resulting
+consolidations against the fused-memory Mem0 corpus. This is the
 sitting the 2026-08-02 policy decision called for (batch-ruling, explicitly
 rejecting one-gate-at-a-time adjudication).
 
 The moving parts, and where the truth lives:
 
-- **Tracking vehicle**: task **3524** and its escalation **esc-3524-1** (born-at-L2,
-  `milestone_gate`, **pending BY DESIGN** — it holds 3524 at `blocked` and closes
-  only when the sitting is actually done).
-- **Readiness gate**: task **3625** — a pure human gate whose dispatch means every
-  precondition has landed. Its description is the authoritative statement of the
-  sequencing trap and the citation-exposure measurement; read it in full.
+- **Scope**: the open consolidation gates — every task carrying the metadata key
+  `x_recon_consolidation_gate`
+  (`fused-memory/src/fused_memory/reconciliation/consolidation_gate.py::GATE_METADATA_KEY`;
+  the auto-refusal kind also carries `human_curator_gate`,
+  `shared/src/shared/task_metadata.py::HUMAN_CURATOR_GATE_KEY`) — plus any
+  curator-gated task the user names for this sitting. Phase 0a enumerates them.
+- **Readiness gate**: task **3625's description** is the authoritative statement
+  of the sequencing trap and the citation-exposure measurement; read it in full.
 - **The primitive**: task **3133** — the transactional `consolidate_memories` MCP op
   (validate → write short canonical → retain/delete → re-query closure → return
-  survivors). As of 2026-08-11 it had **not yet landed** (3133 and 3523 still
-  pending, so 3625 had not fired) — Phase 0 re-checks this; do not assume either way.
+  survivors).
 - **The ratified shape**: gate **3200** (resolved 2026-08-11) — see "The ratified
   corpus shape" below.
 
@@ -38,9 +40,14 @@ stamped with a date, re-derive it from the named source before acting on it.
   (port 8103), a different consumer with different semantics.
 - **Unblocking tasks** — `/unblock`. The gate tasks this sitting closes are not
   "stuck"; they are deliberate recorded debt.
-- **A single ad-hoc dedup** — a genuinely safe near-exact duplicate found in
-  passing goes through inline Stage 1/2 consolidation, not this skill and not a
-  new gate task. The 2026-08-02 policy stopped filing new consolidation gates.
+- **A new duplicate cluster** — Stage 1 proposes it through
+  `propose_consolidation` and the adjudicated auto-consolidation executor
+  rules on it; Stage 1/2 no longer call `consolidate_memories` inline
+  (`plans/memory-auto-consolidation-prd.md` D12). The automatic path files no
+  curator gate (`plans/consolidation-adjudicator-prd.md` E3), so every gate this
+  sitting still sees is human-owned or legacy;
+  `scripts/migrate_open_consolidation_gates.py` reads the builder's
+  auto-refusal arm for the legacy ones.
 - **Anything that merely wants `update_memory` authority** — see the next section.
   This skill is not a key you borrow.
 
@@ -65,7 +72,7 @@ they are short and they are the law:
   6181 and 6431). `config.yaml`'s `mem0_update:` block is fully commented
   out, so both lists are the schema default (an active override of the
   content-amend list trips a deliberate tripwire test).
-  The field descriptions record Leo's ruling (b) on esc-3524-1 and why **both**
+  The field descriptions record Leo's 2026-08-11 ruling (b) and its escalation, and why **both**
   arms must carry `curator-`: retain-and-tag needs the preserving half, not
   just the destructive half.
 - `fused-memory/src/fused_memory/server/mem0_update_authz.py` — the resolver.
@@ -84,13 +91,13 @@ role**, not a password. That cuts both ways, and both directions are binding:
 
 - **It is legitimate** to adopt `curator-` while actually executing this skill
   as a sanctioned sitting — that is precisely what the prefix was minted for
-  (esc-3524-1 triage addendum, 2026-08-11).
+  (the 2026-08-11 ruling the field descriptions cite).
 - **It is NOT legitimate** to adopt it because you hit `Mem0UpdateNotAuthorized`
   in the middle of unrelated work and want past it. Renaming yourself to clear
   the gate is self-authorization for a silent-rewrite primitive. Stop, leave the
   record alone, and escalate to an operator. (The precedent to imitate: the
   2026-08-03 session that was refused as `claude-interactive` and correctly fell
-  back rather than spoofing a prefix — recorded in esc-3524-1's triage note.)
+  back rather than spoofing a prefix — recorded in that ruling's triage note.)
 
 Also for orientation: `recon-stage-` holds the same grant by a completely
 different route (reconciliation Stage 1/2 runs automatically under it). It has
@@ -107,9 +114,12 @@ ruling was a **split ratification**:
 - **RATIFIED — Option C's WRITE shape**: short retained single-claim peers
   sharing `metadata.topic`, **exactly one `canonical: true` per (project, topic)**,
   **RETAIN-not-delete**.
-- **NOT RATIFIED — any read transform.** Deliberately. The read-side choice was
-  delegated to task 4004; nothing in this sitting should assume a grouped or
-  anchored read exists.
+- **NOT RATIFIED — any read transform** at gate 3200. The read side has since
+  landed one (task 3111): whenever any member of a topic lands in a `search`
+  result window, the topic's canonical is pinned first and flagged
+  `topic_anchored` (`fused-memory/src/fused_memory/services/topic_anchor.py::select_canonical_payload`).
+  So a canonical's body is paid on every such query, a further reason to keep
+  it short.
 
 What "consolidate" therefore means in this sitting:
 
@@ -117,7 +127,9 @@ What "consolidate" therefore means in this sitting:
    Long concatenated canonicals are the founding pathology: task 3133's
    `x_deferred_reason` records a ~9k-char canonical (`bbc063a7`) absent from a
    limit-10 same-topic search while ten short siblings ranked 0.66–0.76 (the
-   measurement is task 3111's).
+   measurement is task 3111's). Converge on the automatic path's shape, a claim
+   line then an index line:
+   `fused-memory/src/fused_memory/reconciliation/consolidation_auto.py::build_auto_canonical`.
 2. **RETAIN the folded entries** as topic-tagged peers via a **metadata-only
    patch** (`update_memory` `metadata_patch`), preserving their Qdrant point ids —
    this is what keeps every live task citation valid.
@@ -224,37 +236,42 @@ Practical consequences for the sitting:
 
 ## The procedure
 
-### Phase 0 — Pre-flight: readiness, then authority
+### Phase 0 — Pre-flight: scope, then authority
 
 Run all of this BEFORE forming any per-gate plan. Discovering a missing grant
 mid-sitting, after gates have been closed, is the failure mode this phase exists
 to prevent.
 
-**0a. Readiness.** The sitting is premature until the readiness gate has fired:
+**0a. Scope.** Enumerate the open gates in every project the sitting covers —
+dark-factory at `/home/leo/src/dark-factory`, and each other project against its
+own `project_root` (reify's, for one):
 
 ```
-get_statuses(project_root="/home/leo/src/dark-factory",
-             ids=["3133", "3523", "3623", "3624", "3625", "3524"])
-get_escalation(escalation_id="esc-3524-1")     # expect: still pending
+find_tasks_by_metadata(project_root="<root>", key="x_recon_consolidation_gate")
 ```
 
-- 3133, 3523, 3623, 3624 all `done` (equivalently: 3625 dispatched and its
-  born-at-L2 escalation exists) → proceed. Otherwise **stop**: 3625 exists
-  precisely to convert "wait for the right moment" into an edge that fires once;
-  do not hand-run the sitting ahead of it. (As of 2026-08-11: 3623/3624 done,
-  3133/3523 pending — re-check, don't assume.)
-- esc-3524-1 must still be `pending`. If someone resolved it without a sitting,
-  investigate before proceeding — its pendency is what holds 3524 `blocked`.
+- Page on `has_more`, with `offset += returned`, and keep the non-terminal rows
+  (any `status` other than `done` or `cancelled`). An `error` payload is a
+  failed lookup, never an empty scope.
+- Legacy "Human gate: consolidate …" gates filed before the key existed do not
+  carry it, so this lookup does not find them. On 2026-12-01 every one of them
+  was terminal; a reopened one is in scope only when the user names it. Never
+  widen the lookup to a title match: an ordinary task can carry a gate-like
+  title.
+- Add any curator-gated task the user names for this sitting.
+- If nothing is open, **stop** and say so; do not invent work.
 
-**0b. Confirm the primitive.** Check whether `consolidate_memories` is present
-in this session's fused-memory MCP tool list and read its landed signature
-(3133's suggested shape: `consolidate_memories(canonical_content, supersedes=[UUIDs
-to delete], retain=[UUIDs to topic-tag], topic, project_id, ...)` — verify
-against the real tool, not this note). If 3133 landed, prefer it: it does the
+**0b. Confirm the primitive.** `consolidate_memories` is the preferred
+primitive. Confirm it is in this session's fused-memory MCP tool list and read
+its landed signature — verify against the real tool, not this note. If it is
+missing from the tool list, **stop and ask**: it has landed, so its absence
+means the MCP connection is wrong, not that the sitting should hand-sequence
+everything. It does the
 validate → write → retain-tag → delete → **re-query closure** sequence
-transactionally and returns `survivors` so you never claim an unverified
-closure. Without it, you are hand-sequencing `add_memory` + `update_memory` +
-`delete_memory` and must run the closure re-query yourself (Phase 4).
+transactionally and returns `survivors`, so you never claim an unverified
+closure. For the shape it cannot execute (Phase 3 step 1), you hand-sequence
+`add_memory` + `update_memory` + `delete_memory` and must run the closure
+re-query yourself (Phase 4).
 
 **0c. Read the live authority config.**
 
@@ -264,11 +281,11 @@ grep -n "allowed_agent_prefixes" \
 grep -n "^mem0_update:" fused-memory/config/config.yaml || echo "no override"
 ```
 
-Expect `curator-` in BOTH arms' `default_factory` lists and NO active
-`mem0_update:` override in config.yaml (snapshot 2026-08-12 — the grant is the
-schema default; an uncommented YAML block means an operator has overridden it,
-and what the running server holds is whatever config it booted/reloaded with,
-which is exactly why the probe in 0d, not this read, is the ground truth).
+Expect what the Authority section above states, and the second grep to print
+"no override". An uncommented block means an operator has
+overridden the defaults. What the running server holds is whatever config it
+booted or reloaded with, which is exactly why the probe in 0d, not this read,
+is the ground truth.
 
 **0d. The cheap authority probe.** Authorization is checked **before** any
 record lookup or mutation (`server/tools.py` `update_memory` step (2), ~:4287 —
@@ -299,23 +316,12 @@ Read the result by `error_type`:
 - Any other error (a not-found on the nonexistent id) → **both arms held**,
   nothing mutated. Proceed.
 
-### Phase 1 — Derive the scope (read the field, never a number in prose)
+### Phase 1 — Confirm the scope
 
-- **DF scope count**: task **3524's `metadata.gate_task_count`** is the SINGLE
-  SOURCE OF TRUTH (30 as of 2026-08-10 — snapshot). Task 3625's description
-  carries a long history of superseded counts (14, 18, 22, 23, 25, 29, 30) and
-  its own final addendum says they are historical snapshots that must NOT be
-  treated as current. Never copy a count out of prose — including this skill's.
-- **DF membership**: the gate tasks are wired `depends_on=3524`. Enumerate them
-  by reading the dependency graph (e.g. `get_tasks` and filter for tasks whose
-  `dependencies` include 3524), and cross-check the member count against
-  `gate_task_count`. A mismatch means the scope drifted — reconcile (re-read
-  3524/3625's latest addenda) before ruling on anything.
-- **Reify side**: ~7 curator gates (5773, 5821, 5824, 5901, 5914, 5943, 5965 —
-  2026-08-05 snapshot, explicitly pending re-verification). Re-enumerate against
-  the reify checkout's own `project_root`. Note 3625's warning: these are mostly
-  **stale-claim corrections, not dedups** — 5773's own text is itself stale (it
-  predates the `update_memory` tool). Re-read each before ruling.
+The scope is exactly the set Phase 0a found, plus user-named curator-gated
+tasks — never a count copied out of prose, this skill's included. Re-read each
+gate before ruling: clusters drift, and many reify gates are **stale-claim
+corrections, not dedups** — a gate's own text can itself be stale.
 
 ### Phase 2 — Adjudicate each gate
 
@@ -326,7 +332,12 @@ For each gate task, in whatever order you like (adjudication is read-only):
 2. Fetch the members (`get_memory_by_id`) and read them. Do not rule on the
    gate's summary alone: clusters drift, members get tombstoned, claims go
    stale in both directions.
-3. Classify into a disposition:
+3. Read what the automatic path did to the topic before ruling on it:
+   `python scripts/report_auto_consolidations.py --run-id <run>` (or
+   `--since <time>`), with `--json` for the text the adjudicator was shown. To
+   undo an automatic execution, run `--revert <ledger_key>`, which acts as
+   `curator-auto-consolidation-revert`; never hand-delete its canonical.
+4. Classify into a disposition:
    - **CONSOLIDATE** (retain-and-tag): the C shape — short canonical, stamp the
      retained peers with `metadata.topic`, `supersedes` only what is genuinely
      absorbed.
@@ -337,7 +348,7 @@ For each gate task, in whatever order you like (adjudication is read-only):
      permitting.
    - **NO-OP / OVERTAKEN**: already consolidated, members gone, or the ruling on
      3200's third decision makes the gate's premise moot. Record why.
-4. Draft the disposition text now, per gate — Phase 3 writes it.
+5. Draft the disposition text now, per gate — Phase 3 writes it.
 
 ### Phase 3 — Execute, per gate, in the INVERTED order
 
@@ -345,7 +356,7 @@ For each gate with real work, in this order:
 
 1. **Run the cluster's writes FIRST** — this used to be step 3; see the ordering
    correction in the sequencing-trap section for why it moved.
-   `consolidate_memories` if landed (preferred), else hand-sequence —
+   `consolidate_memories` (preferred); hand-sequence only where it does not fit —
    `add_memory` for the short canonical (stamped `topic` + `canonical: true`),
    `update_memory` `metadata_patch` stamps for each retained peer,
    `delete_memory` for each genuinely absorbed entry. All writes carry
@@ -367,7 +378,18 @@ For each gate with real work, in this order:
    `update_task`'s append semantics resend the whole field, and a transcription
    slip silently loses text.
 3. **Close the gate by RESOLVING ITS ESCALATION — never by `set_task_status`**:
-   first stamp the content-adjudication proof,
+   for a task carrying `x_recon_consolidation_gate`, first confirm the cluster
+   is closed:
+   `python scripts/check_consolidation_closure.py --task-id <gate> --project-root <root>`
+   must exit 0. It is the check the gate's closure paragraph names, and the one
+   its `done` transition re-runs; exit 1 names the ids still malformed, exit 2
+   means it could not check, and neither lets the gate close.
+   A task with no gate block (a curator-gated task the user named, or a legacy
+   'Human gate: consolidate …' gate) makes the script exit 2 by design, with
+   "not a consolidation gate"; skip the check for such a task, because its
+   `done` seam does not run the check either, and verify its cluster through
+   Phase 4's closure re-query instead. Then stamp the
+   content-adjudication proof,
    `update_task(id=<gate>, project_root=<absolute project root>, metadata={'human_curator_adjudicated_at': '<ISO-8601 now>'}, metadata_mode='merge')`;
    without it the runner re-blocks the gate with `curator_adjudication_missing`
    on resume (task 3341). Then
@@ -437,20 +459,21 @@ For each gate with real work, in this order:
 
 - **Per-gate ledger**: gate id → disposition, canonical id, retained-peer count,
   deleted count, any `CitationRepointRequired` hits and how each was repointed.
-  This ledger lives durably in the gate tasks (Phase 3 step 2) and in task
-  3524's details — the escalation records below summarize it, they are not its
-  only home.
-- **Resolve 3625's born-at-L2 escalation** recording the per-gate dispositions
-  (its RESOLUTION clause asks for exactly this; `action='resume'` flips the
-  deterministic gate).
-- **Resolve esc-3524-1 LAST, and only if the sitting is genuinely done.** It is
-  pending BY DESIGN and holds 3524 at `blocked`; a partial sitting leaves it
+  This ledger lives durably in the gate tasks (Phase 3 step 2), and in the
+  sitting's tracking task if it has one — an escalation record summarizes it,
+  it is not its only home.
+- **Each gate closes through its own born-at-L2 escalation**, resolved as
+  Phase 3 step 3 describes, its closure check included.
+- **A task whose `set_task_status(done)` refuses with
+  `done_provenance_required`** is closed by resolving its escalation and letting
+  DeterministicRunner stamp the provenance. Never invent a provenance kind.
+- **A tracking task or escalation, if the sitting has one, is resolved LAST**,
+  and only when the sitting is genuinely done; a partial sitting leaves it
   pending with a triage-note addendum instead. When you do close it: draft the
   resolution prose first, then resolve in the very next call — the post-`done`
   revalidation sweep can overwrite a slowly-written resolution (~1 minute race).
-- Flip **3524** to `done`. Same correction as the gates: if `set_task_status`
-  refuses with `done_provenance_required`, do NOT invent a provenance kind —
-  resolve its escalation and let DeterministicRunner stamp it. Then `/reflect`.
+
+Then `/reflect`.
 
 ---
 
@@ -465,6 +488,19 @@ For each gate with real work, in this order:
   Override either with `allow_near_duplicate: True` for genuinely distinct
   content — see CLAUDE.md's Memory Usage section. A curation sitting that
   itself plants a near-duplicate is the ouroboros.
+- **Cleaning a leaked tool-call fragment out of a record: describe it, never
+  quote it.** The MCP boundary markup guard scans EVERY string argument,
+  `reason` included, so a literal closing tag or parameter opener refuses the
+  whole `update_memory` call, writes nothing and files a residue L2. Word the
+  `reason` structurally (e.g. "removed a leaked serialized tool-call fragment
+  (closing content tag + category parameter)"), as the recon stages' shared
+  norm teaches, and do not set `allow_mcp_markup`: that override is for
+  deliberate quoting, not cleanup. That norm's one home is
+  `fused-memory/src/fused_memory/reconciliation/prompts/__init__.py::STALE_KNOWLEDGE_ANNOTATION_NORM`
+  (case (e) and the describe-never-quote rule); the shape-neutral house
+  `reason`, safe to copy verbatim for any leaked fragment, is
+  `fused-memory/src/fused_memory/reconciliation/prompts/__init__.py::LEAKED_FRAGMENT_CLEANUP_REASON`.
+  Where this bullet and that norm disagree, the norm wins.
 - **Never run `git stash`** in any dark-factory checkout — `refs/stash` is
   shared across worktrees and the merge worker consumes it (incident
   `13674d3c68`). This sitting should not need git at all; if it somehow does,

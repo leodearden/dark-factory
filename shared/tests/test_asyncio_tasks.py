@@ -16,6 +16,7 @@ import pytest
 
 from shared.asyncio_tasks import (
     abandon_task,
+    await_all_through_cancels,
     cancel_all_within,
     cancel_bounded,
     gather_unwound,
@@ -697,3 +698,40 @@ class TestGatherUnwound:
                 await gather_unwound(never_resolved, _raises_boom_after_siblings_start(asyncio.Event()))
 
         assert never_resolved.cancelled()
+
+
+async def _yield_to_the_loop(times: int) -> None:
+    for _ in range(times):
+        await asyncio.sleep(0)
+
+
+class TestAwaitAllThroughCancels:
+    async def test_returns_once_every_future_is_done(self):
+        loop = asyncio.get_running_loop()
+        first: asyncio.Future[int] = loop.create_future()
+        second: asyncio.Future[int] = loop.create_future()
+        waiter = asyncio.create_task(await_all_through_cancels([first, second]))
+        await asyncio.sleep(0)
+
+        first.set_result(1)
+        await _yield_to_the_loop(3)
+        assert not waiter.done()
+        second.set_result(2)
+
+        assert await waiter is None
+
+    async def test_a_caller_cancelled_repeatedly_ends_only_once_every_future_is_done_then_raises_the_cancel(self):
+        future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        waiter = asyncio.create_task(await_all_through_cancels([future]))
+        await asyncio.sleep(0)
+
+        waiter.cancel()
+        await _yield_to_the_loop(3)
+        waiter.cancel()
+        await _yield_to_the_loop(3)
+
+        assert not waiter.done()
+        assert not future.cancelled()
+        future.set_result(1)
+        with pytest.raises(asyncio.CancelledError):
+            await waiter

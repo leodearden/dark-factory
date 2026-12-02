@@ -340,6 +340,7 @@ _ARMS: tuple[_Arm, ...] = (
     _Arm('runqueue_ratio', lambda s: s.runqueue_ratio, lambda s: s.runqueue_read_ok),
     _Arm('own_cpu_some_avg10', lambda s: s.own_cpu_some10, lambda s: s.own_read_ok),
     _Arm('mem_some_avg10', lambda s: s.mem_some10, lambda s: s.read_ok),
+    _Arm('io_full_avg10', lambda s: s.io_full10, lambda s: s.read_ok),
     _Arm('io_some_avg10', lambda s: s.io_some10, lambda s: s.read_ok),
     _Arm('cpu_some_avg10', lambda s: s.cpu_some10, lambda s: s.read_ok),
 )
@@ -386,6 +387,10 @@ class PsiSample:
     silently change ``saturated()`` / ``tripping_metric()``, whose D10 rank is
     owned by PRD ``plans/load-throttle-harmonisation-prd.md`` and tasks
     3590/3592.
+
+    ``io_full10`` (task 11899) appends by the same defaulted rule: the host io
+    ``full avg10``, governed by the HOST ``read_ok``. Unlike ``cpu_some60`` it
+    IS a gate arm, ``io_full_avg10``.
     """
 
     cpu_some10: float
@@ -399,6 +404,7 @@ class PsiSample:
     own_cgroup: str = ''
     own_read_ok: bool = False
     cpu_some60: float = 0.0
+    io_full10: float = 0.0
 
     def _tripping_arms(self, cfg) -> Iterator[_Arm]:
         """Yield the arms of ``_ARMS`` this sample trips, in D10 rank order."""
@@ -457,7 +463,7 @@ class PsiSample:
 
 
 class _HostReading(NamedTuple):
-    """The host-PSI component: the five /proc/pressure/* fields plus its flag.
+    """The host-PSI component: the six /proc/pressure/* fields plus its flag.
 
     No field is defaulted, on purpose: both construction sites are in this
     module, so a default would buy nothing but a silent 0.0 — which reads as a
@@ -469,6 +475,7 @@ class _HostReading(NamedTuple):
     mem_some10: float
     mem_full10: float
     io_some10: float
+    io_full10: float
     read_ok: bool
 
 
@@ -478,6 +485,7 @@ _HOST_FAIL_OPEN = _HostReading(
     mem_some10=0.0,
     mem_full10=0.0,
     io_some10=0.0,
+    io_full10=0.0,
     read_ok=False,
 )
 
@@ -515,6 +523,7 @@ def _read_host_pressure(read: Callable[[str], str]) -> _HostReading:
         mem_some10=mem['some_avg10'],
         mem_full10=mem['full_avg10'],
         io_some10=io['some_avg10'],
+        io_full10=io['full_avg10'],
         read_ok=True,
     )
 
@@ -530,8 +539,8 @@ def read_psi_sample(
     """Read the three PSI components into one PsiSample.
 
     Maps cpu.some -> cpu_some10 (and its 60 s window -> cpu_some60), mem.some
-    -> mem_some10, mem.full -> mem_full10, io.some -> io_some10, and adds the
-    runqueue and own-cgroup components (PRD
+    -> mem_some10, mem.full -> mem_full10, io.some -> io_some10, io.full ->
+    io_full10, and adds the runqueue and own-cgroup components (PRD
     ``plans/load-throttle-harmonisation-prd.md`` §6.1/§6.3).
     ``project_id`` selects the slice name the own-cgroup resolver looks for.
 
@@ -563,6 +572,7 @@ def read_psi_sample(
         own_cgroup=own.cgroup,
         own_read_ok=own.read_ok,
         cpu_some60=host.cpu_some60,
+        io_full10=host.io_full10,
     )
 
 

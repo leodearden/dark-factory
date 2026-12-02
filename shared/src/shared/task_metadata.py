@@ -37,6 +37,7 @@ from pydantic_core import PydanticCustomError
 from shared.cancel_dispositions import CancelDispositionEntry
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
 from shared.early_start_mark import EARLY_START_METADATA_KEY, EarlyStartMark
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.followup_hold_records import (
     FINDING_SET_HOLD_METADATA_KEY,
     FOLLOWUP_HOLD_METADATA_KEY,
@@ -1757,6 +1758,10 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # written by orchestrator/src/orchestrator/main_health_fix_owner.py, which
         # also reads it back through find_tasks_by_metadata as its dedupe key.
         'main_health_signature',
+        # The PTODO findings a healing task carries (task 5796): written by
+        # orchestrator/src/orchestrator/ptodo_liveness_sweep.py, which also reads it
+        # back through find_tasks_by_metadata as its dedupe key.
+        'ptodo_fingerprints',
         # The cancelled parent's superseders (plans/cancel-with-children-prd.md
         # §4.8). Writer: the cancel gate, task β; validated there by
         # shared/src/shared/cancel_dispositions.py::parse_superseded_by. Readers:
@@ -1767,6 +1772,8 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # the cancel gate, task β. Readers: the residue backstop,
         # get_cancel_children (existing_disposition) and /review phase 3.
         'cancel_dispositions',
+        # shared/src/shared/filing_origin.py: the follow-up parent edge reads it.
+        FILED_FROM_PROJECT_KEY,
     }
 )
 

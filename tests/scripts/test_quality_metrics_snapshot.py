@@ -48,6 +48,8 @@ from quality_snapshot_fixtures import (
 from quality_snapshot_identity import below_run_id_and_cost
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from df_pytest_child_env import workspace_child_env
+
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -1467,6 +1469,7 @@ def test_importing_the_snapshot_never_loads_the_ratchet() -> None:
         capture_output=True,
         text=True,
         check=False,
+        env=workspace_child_env(),
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == '[]', proc.stdout

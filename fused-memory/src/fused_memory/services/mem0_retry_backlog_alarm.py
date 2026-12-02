@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
 from fused_memory.services.billing_exhaustion_alarm import BillingAlarmState
 from fused_memory.services.write_journal import Mem0RetryBacklog, WriteJournal
 
@@ -194,11 +195,9 @@ async def _escalate(
     if not project_root:
         logger.warning(
             '%s: cannot resolve project_root for project_id=%r; NOT escalating %d '
-            'Mem0 write(s) retrying since %s. Wire '
-            'MemoryService.set_known_projects(build_known_projects_map(...)) at '
-            'server startup to restore this alarm.',
+            'Mem0 write(s) retrying since %s. %s to restore this alarm.',
             LOG_EVENT, backlog.project_id, backlog.count,
-            backlog.oldest_created_at.isoformat(),
+            backlog.oldest_created_at.isoformat(), KNOWN_PROJECTS_REMEDY,
         )
         return None
     try:

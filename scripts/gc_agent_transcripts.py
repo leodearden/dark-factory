@@ -44,7 +44,10 @@ so the count cap cost no history. Under count-only retention
 report carries ``count_cap.age_axis_disabled`` and the WARNING switches to a
 variant that states what the cap costs without the window claim. ``max_task_dirs`` is sized as a DERIVED
 bound precisely so this alarm stays quiet in normal operation; see
-:func:`required_max_task_dirs`.
+:func:`required_max_task_dirs`. Every sweep re-measures that derivation
+against the archive it just scanned and reports it as a ``derived_bound``
+block (see :func:`summarize_derived_bound`), whose ``breached`` warns before
+the cap ever binds.
 
 Posture: best-effort, LOUD, never-raise (mirrors α's archival posture and
 docs/legibility/design-invariants.md INV-4 loud-over-silent). Every dropped
@@ -74,15 +77,13 @@ Usage
 
 Scheduling
 ----------
-Resolves PRD open-question 3 as "default standalone script + a documented
-cron/watchdog hook"; the exact cadence and an actual systemd timer are
-deferred/out-of-scope for this task. Run it standalone as above, or wire the
-documented hook: invoke ``scripts/gc_agent_transcripts.py`` on a low cadence
-(e.g. a daily user cron entry, or a periodic call from the orchestrator
-watchdog alongside the other disk-hygiene sweeps). Because the sweep is
-best-effort and always exits 0, a cron/watchdog wrapper will not alarm on
-routine per-dir hiccups — the machine-readable failure list in the JSON report
-carries that signal instead.
+Scheduled nightly at 01:15, once its timer is armed, by
+``scripts/transcript-retention-sweep.{service,timer}`` through the wrapper
+``scripts/transcript-retention-sweep.sh``. Its JSON report
+goes to the journal, and ``scripts/gc_agent_transcripts_alarm.py`` files an
+escalate_info off the report's fields (``failed``, ``count_cap``,
+``derived_bound``), never off the exit status. Runbook: OPERATIONS.md §12
+"Transcript retention sweep (01:15)".
 
 This module imports only the stdlib and shared's stdlib-only layout leaf, by
 design: it does NOT import/load ``OrchestratorConfig`` (``load_config`` is
@@ -124,8 +125,8 @@ DEFAULT_MAX_AGE_DAYS = 90
 DEFAULT_MAX_TASK_DIRS = 100000
 
 # The live archive's peak daily rate that DEFAULT_MAX_TASK_DIRS was derived
-# from: the raw-max statistic of observed_daily_rate, the same clock the live
-# guard reads. Measured 2026-11-25 by offline-lane pass 20261125T230534-1e3e47:
+# from: the raw-max statistic of observed_daily_rate, the same clock the
+# report's derived_bound block reads. Measured 2026-11-25 by offline-lane pass 20261125T230534-1e3e47:
 # 6,632 task dirs over 132 days (130 complete), mean 50.8/day. Upward-only:
 # day buckets shrink as dirs migrate to their newest-session day, so never
 # lower this to follow a smaller re-measurement. The tests derive their
@@ -142,12 +143,16 @@ MEASURED_PEAK_PER_DAY = 187
 # With required(peak) = ceil(DEFAULT_MAX_AGE_DAYS x peak x this factor)
 # (:func:`required_max_task_dirs`), DEFAULT_MAX_TASK_DIRS is chosen inside
 # [required(MEASURED_PEAK_PER_DAY), required(2 x MEASURED_PEAK_PER_DAY)): it
-# holds a full age window at the recorded peak, and a doubling of throughput
-# trips the live guard, so the cap re-derives rather than sits still. The
-# factor is low enough that ordinary burstiness cannot flap the guard, high
-# enough that it is a live tripwire rather than a formality. Must be >= 1:
-# below 1 the cap would be sized UNDER the plain max_age_days projection and
-# quietly re-admit the truncation.
+# holds a full age window at the recorded peak (187/day -> 50,490, a 1.98x
+# margin under 100,000), and a doubling of throughput breaches the nightly
+# report's derived_bound, so the cap re-derives rather than sits still. That
+# block breaches above 100,000 / (90 x 3) = 370.4 dirs/day; the 2026-12-02
+# re-measurement read a raw max of 170/day over 136 complete days, requiring
+# 45,900 (a 2.18x margin). The factor is low enough that ordinary burstiness
+# cannot flap the alarm, high enough that it is a live tripwire rather than a
+# formality. Must be >= 1: below 1 the cap would be sized UNDER the plain
+# max_age_days projection and quietly re-admit the truncation. Ruling:
+# plans/transcript-preservation-seam-prd.md D11.
 RETENTION_SAFETY_FACTOR = 3
 
 # Smallest number of COMPLETE interior day buckets :func:`observed_daily_rate`
@@ -554,6 +559,48 @@ def required_max_task_dirs(
     return math.ceil(peak_per_day * max_age_days * safety_factor)
 
 
+def summarize_derived_bound(
+    task_dirs: list[tuple[Path, float]],
+    max_age_days: int,
+    max_task_dirs: int,
+) -> dict:
+    """Re-measure the count cap's derived bound against this sweep's scan (pure).
+
+    This is the nightly re-measurement that replaced the verify-time live guard
+    (plans/transcript-preservation-seam-prd.md D11). ``breached`` means the
+    applied ``max_task_dirs`` could no longer hold a full ``max_age_days``
+    window at the observed raw-max daily peak x :data:`RETENTION_SAFETY_FACTOR`:
+    the count cap has not necessarily bound yet, but it is now sized below its
+    own derivation and will truncate the window if the peak is sustained.
+
+    The rate is :func:`observed_daily_rate` and the requirement is
+    :func:`required_max_task_dirs`, so the formula lives in one place. A
+    requirement exists only when the rate is measurable and both caps are
+    positive: a disabled count axis prunes nothing, and a disabled age axis
+    has no window to hold.
+
+    Returns a STABLE eight-key block under the same contract as
+    :func:`summarize_count_cap`: measurements that do not exist are ``None``,
+    never ``0``, and readers branch on values, never on key presence.
+    """
+    rate = observed_daily_rate(task_dirs)
+    required = None
+    if rate is not None and max_age_days > 0 and max_task_dirs > 0:
+        required = required_max_task_dirs(
+            rate.peak_per_day, max_age_days, RETENTION_SAFETY_FACTOR
+        )
+    return {
+        'measured': rate is not None,
+        'peak_per_day': rate.peak_per_day if rate is not None else None,
+        'mean_per_day': rate.mean_per_day if rate is not None else None,
+        'complete_days': rate.complete_days if rate is not None else None,
+        'safety_factor': RETENTION_SAFETY_FACTOR,
+        'required_max_task_dirs': required,
+        'max_task_dirs': max_task_dirs,
+        'breached': required is not None and required > max_task_dirs,
+    }
+
+
 @dataclass
 class PruneOutcome:
     """Result of a :func:`prune_task_dirs` sweep.
@@ -689,6 +736,10 @@ def build_gc_report(
     the count axis TRUNCATED the advertised retention window. The block is
     always present under a stable schema, so a reader keys on
     ``count_cap['bound']`` rather than on key presence.
+
+    ``derived_bound`` (see :func:`summarize_derived_bound`) is the third: it
+    re-measures the cap's derivation from this same scan and says, in
+    ``breached``, whether the cap has fallen below it before it ever binds.
     """
     max_age_days, max_task_dirs = caps
     reason_counts: dict[str, int] = {}
@@ -705,6 +756,9 @@ def build_gc_report(
         'reason_counts': reason_counts,
         'count_cap': summarize_count_cap(
             scanned, decision, now, max_task_dirs, max_age_days
+        ),
+        'derived_bound': summarize_derived_bound(
+            scanned, max_age_days, max_task_dirs
         ),
         'removed': len(outcome.removed),
         'removed_paths': [str(p) for p in outcome.removed],

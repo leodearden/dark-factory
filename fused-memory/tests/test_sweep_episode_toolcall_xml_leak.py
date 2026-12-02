@@ -176,7 +176,7 @@ def _install_service(
     """Replace the class at the seam ``maintenance_service`` looks it up on; return what it builds."""
     built: list[OpenedStubService] = []
 
-    def _construct(_config: Any) -> OpenedStubService:
+    def _construct(_config: Any, **_collaborators: Any) -> OpenedStubService:
         service = OpenedStubService(scan, redact=redact)
         built.append(service)
         return service

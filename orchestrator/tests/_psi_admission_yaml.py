@@ -44,6 +44,7 @@ def nondefault_psi_admission_yaml(monkeypatch, tmp_path) -> Path:
         'cpu_some_avg10': 70.0,
         'mem_some_avg10': 1.0,
         'mem_full_avg10': 0.5,
+        'io_full_avg10': 2.0,
         'io_some_avg10': 2.0,
         'runqueue_ratio': 0.5,
         'own_cpu_some_avg10': 1.0,

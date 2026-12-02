@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock
@@ -30,9 +31,10 @@ from _orch_helpers import make_placeholder_future
 from test_verify_merge_flake_suppression import _module_config
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane import MergeOutcome
 from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.landed_outbox import LandedRow
 
 # Import the module under test — will fail (ImportError) until step-2 creates it.
 from orchestrator.merge_lane.queue_store import (
@@ -42,7 +44,12 @@ from orchestrator.merge_lane.queue_store import (
     recover_pending_merges,
 )
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
-from orchestrator.merge_lane.types import InFlightMergeRegistry, QueuedBranch
+from orchestrator.merge_lane.types import (
+    InFlightMergeRegistry,
+    QueuedBranch,
+    TerminalOutcomeRecord,
+)
+from orchestrator.merge_lane.vouching_verdict import LandingAttribution, VouchingVerdict
 from orchestrator.merge_lane.worker import GroupMergeRequest, MergeRequest, patch_content_contained
 
 # ---------------------------------------------------------------------------
@@ -492,6 +499,215 @@ class TestRecoverPendingMerges:
         assert report['dropped'] == 2
         assert len(report['requests']) == 1
         assert report['requests'][0].request_id == req_a.request_id
+
+
+# ---------------------------------------------------------------------------
+# task 7810 — a landing cut off between advance and finalize
+# ---------------------------------------------------------------------------
+
+_LANDED_SHA = 'sha-the-landing-advanced-main-to'
+_TIPS_VOUCH = VouchingVerdict(request_id='mr-tip', merge_sha='sha-tip', host='laptop')
+
+
+def _journaled_on_main(tmp_path: Path) -> tuple[OrchestratorConfig, MergeQueueStore, MergeRequest]:
+    """One journaled request whose branch is already on main."""
+    config = _real_config(tmp_path)
+    wt = tmp_path / 'wt'
+    wt.mkdir()
+    store = MergeQueueStore(tmp_path / 'merge_queue.json')
+    req = _make_req('7810', '7810', wt, config, snapshot_tip='sha-snap')
+    store.record(req)
+    return config, store, req
+
+
+def _landed_row(task_id: str, request_id: str) -> LandedRow:
+    return LandedRow(
+        task_id=task_id, branch_tip_sha='sha-branch-tip', advanced_sha=_LANDED_SHA,
+        landed_at=0.0, request_id=request_id,
+        attribution=LandingAttribution(landed_via_chain=1, vouched_by=_TIPS_VOUCH),
+    )
+
+
+def _git_ops_with_on_main(*on_main: str) -> MagicMock:
+    """Every branch resolves; exactly the refs in *on_main* are ancestors of main."""
+    async def fake_resolve(branch: str) -> str:
+        return f'sha-of-{branch}'
+
+    async def fake_is_ancestor(ancestor: str, descendant: str) -> bool:
+        return descendant == 'main' and ancestor in on_main
+
+    git_ops = MagicMock()
+    git_ops.resolve_branch_sha = fake_resolve
+    git_ops.is_ancestor = fake_is_ancestor
+    return git_ops
+
+
+def _finalized_in_the_run_before(db_path: Path, req: MergeRequest, state: str) -> None:
+    """The ``merge_finalized`` row *req*'s live resolve wrote before the restart."""
+    record = TerminalOutcomeRecord(
+        request_id=req.request_id, task_id=req.task_id, branch=req.branch.bare_id,
+        state=state, snapshot_tip=req.snapshot_tip, generation=req.generation,
+        merge_sha=_LANDED_SHA if state == 'done' else None,
+    )
+    EventStore(db_path, 'run-before-restart').emit(
+        EventType.merge_finalized, task_id=req.task_id, phase='merge',
+        data=record.merge_finalized_data(absorbed_request_ids=[], queue_to_land_secs=1.0),
+    )
+
+
+def _drop_log_verdicts(caplog: pytest.LogCaptureFixture) -> list[bool]:
+    """Whether each already-on-main drop logged that it emitted a ``merge_finalized`` row."""
+    lines = [r.getMessage() for r in caplog.records if 'merge_finalized emitted:' in r.getMessage()]
+    return ['merge_finalized emitted: True' in line for line in lines]
+
+
+async def _recover_journal(
+    store: MergeQueueStore,
+    config: OrchestratorConfig,
+    git_ops: MagicMock,
+    event_store: EventStore | None,
+    landed_lookup: Callable[[str], LandedRow | None] | None,
+) -> dict:
+    return await recover_pending_merges(
+        store, asyncio.Queue(), git_ops, config, event_store=event_store,
+        main_branch='main', branch_prefix='task/',
+        enqueue_merge_request=enqueue_merge_request,
+        select_recovery_winner=select_recovery_winner,
+        landed_lookup=landed_lookup,
+    )
+
+
+@pytest.mark.asyncio
+class TestRecoveryFinalizesAProvenLanding:
+    """A journaled request already on main gets its ``merge_finalized`` 'done' at
+    startup only when its landed-outbox row proves this request's own merge
+    commit reached main, and no earlier run already finalized it 'done'."""
+
+    async def test_a_proven_landing_is_finalized_with_its_chain_facts(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config, store, req = _journaled_on_main(tmp_path)
+        rows_by_task = {req.task_id: _landed_row(req.task_id, req.request_id)}
+        event_store = EventStore(tmp_path / 'runs.db', 'run-restart')
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            report = await _recover_journal(
+                store, config, _git_ops_with_on_main('task/7810', _LANDED_SHA),
+                event_store, rows_by_task.get,
+            )
+
+        rows = event_store.fetch_events_by_type(EventType.merge_finalized)
+        assert [(r['task_id'], r['phase']) for r in rows] == [(req.task_id, 'merge')]
+        data = rows[0]['data']
+        assert (data['request_id'], data['state'], data['merge_sha']) == (
+            req.request_id, 'done', _LANDED_SHA,
+        )
+        assert data['landed_via_chain'] == 1
+        assert (
+            data['vouching_request_id'], data['vouching_merge_sha'], data['vouching_host'],
+        ) == ('mr-tip', 'sha-tip', 'laptop')
+        assert (data['absorbed_request_ids'], data['queue_to_land_secs']) == ([], None)
+        assert report['dropped'] == 1
+        assert store.load() == []
+        assert _drop_log_verdicts(caplog) == [True]
+
+    @pytest.mark.parametrize(
+        ('row_is_this_requests', 'advanced_on_main', 'with_lookup', 'with_event_store'),
+        [
+            pytest.param(False, True, True, True, id='row-of-another-request-of-the-task'),
+            pytest.param(True, False, True, True, id='advanced-sha-not-on-main'),
+            pytest.param(True, True, False, True, id='no-landed-lookup'),
+            pytest.param(True, True, True, False, id='no-event-store'),
+        ],
+    )
+    async def test_an_unproven_drop_stays_silent(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        row_is_this_requests: bool,
+        advanced_on_main: bool,
+        with_lookup: bool,
+        with_event_store: bool,
+    ) -> None:
+        config, store, req = _journaled_on_main(tmp_path)
+        row = _landed_row(
+            req.task_id, req.request_id if row_is_this_requests else 'mr-earlier',
+        )
+        on_main = ('task/7810', _LANDED_SHA) if advanced_on_main else ('task/7810',)
+        event_store = EventStore(tmp_path / 'runs.db', 'run-restart')
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            report = await _recover_journal(
+                store, config, _git_ops_with_on_main(*on_main),
+                event_store if with_event_store else None,
+                {req.task_id: row}.get if with_lookup else None,
+            )
+
+        assert _drop_log_verdicts(caplog) == [False]
+        assert event_store.fetch_events_by_type(EventType.merge_finalized) == []
+        assert report['dropped'] == 1
+        assert store.load() == []
+
+    @pytest.mark.parametrize(
+        ('state_before', 'finalized_again'),
+        [
+            pytest.param('done', False, id='done-is-not-counted-twice'),
+            pytest.param('abandoned', True, id='abandoned-is-corrected-to-done'),
+        ],
+    )
+    async def test_a_request_finalized_before_the_restart(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        state_before: str,
+        finalized_again: bool,
+    ) -> None:
+        """Its live resolve already wrote a row, but the journal entry survived
+        (a failed removal, or a cancelled future's 'abandoned').  A second
+        'done' for a landing already finalized 'done' would count it twice."""
+        config, store, req = _journaled_on_main(tmp_path)
+        db_path = tmp_path / 'runs.db'
+        _finalized_in_the_run_before(db_path, req, state_before)
+        event_store = EventStore(db_path, 'run-restart')
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            report = await _recover_journal(
+                store, config, _git_ops_with_on_main('task/7810', _LANDED_SHA),
+                event_store, {req.task_id: _landed_row(req.task_id, req.request_id)}.get,
+            )
+
+        rows = event_store.fetch_events_by_type_all_runs(EventType.merge_finalized)
+        expected = [state_before, 'done'] if finalized_again else [state_before]
+        assert [(r['data']['request_id'], r['data']['state']) for r in rows] == [
+            (req.request_id, state) for state in expected
+        ]
+        assert _drop_log_verdicts(caplog) == [finalized_again]
+        assert report['dropped'] == 1
+        assert store.load() == []
+
+    async def test_a_lookup_that_raises_still_drops_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config, store, req = _journaled_on_main(tmp_path)
+        event_store = EventStore(tmp_path / 'runs.db', 'run-restart')
+
+        def _unreadable_outbox(_task_id: str) -> LandedRow | None:
+            raise OSError('landed outbox unreadable')
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            report = await _recover_journal(
+                store, config, _git_ops_with_on_main('task/7810', _LANDED_SHA),
+                event_store, _unreadable_outbox,
+            )
+
+        assert report['dropped'] == 1
+        assert store.load() == []
+        assert event_store.fetch_events_by_type(EventType.merge_finalized) == []
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(
+            'could not finalize the landing' in m and req.request_id in m for m in warnings
+        ), warnings
+        assert _drop_log_verdicts(caplog) == [False]
 
 
 # ---------------------------------------------------------------------------

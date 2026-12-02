@@ -13,19 +13,18 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from orchestrator.file_mutex import FileMutexTimeout, exclusive, held
 
-_SRC = Path(__file__).resolve().parents[1] / 'src'
 _BOUND_SECS = 10.0
 _SHORT_SECS = 0.05
 
 _CHILD_ATTEMPT = (
     'import sys\n'
-    'sys.path.insert(0, sys.argv[1])\n'
     'from pathlib import Path\n'
     'from orchestrator.file_mutex import exclusive\n'
-    'with exclusive(Path(sys.argv[2]), timeout=0.1):\n'
+    'with exclusive(Path(sys.argv[1]), timeout=0.1):\n'
     '    pass\n'
 )
 
@@ -91,8 +90,8 @@ def _held_on_a_fresh_thread(lock_path: Path) -> bool:
 
 def _child_attempt(lock_path: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, '-c', _CHILD_ATTEMPT, str(_SRC), str(lock_path)],
-        capture_output=True, text=True, timeout=30,
+        [sys.executable, '-c', _CHILD_ATTEMPT, str(lock_path)],
+        capture_output=True, text=True, timeout=30, env=workspace_child_env(),
     )
 
 

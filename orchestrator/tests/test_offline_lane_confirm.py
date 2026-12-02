@@ -6,9 +6,13 @@ scenarios follow in this file under ``TestRealPytest…`` classes.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import shlex
+import signal
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -29,7 +33,9 @@ from _lane_confirm_project import (
     write_script,
 )
 from _orch_helpers import env_resolving_running_interpreter
+from _poll_responsive import poll_responsive
 from _serial_recovery_helpers import effective_worker_count
+from shared.proc_group import pid_running
 
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_confirm import (
@@ -75,9 +81,11 @@ from orchestrator.offline_lane_runs import (
     infra_runner,
     junit_failing_node_ids,
     junit_node_outcomes,
+    launch,
     require_current_pass,
     suite_runner,
 )
+from orchestrator.pytest_temp_root import private_roots_dir
 from orchestrator.verify import parse_pytest_failures
 from orchestrator.verify_cmd import ToolKind, parse_config_command
 
@@ -851,6 +859,14 @@ def _clock_every(step: timedelta) -> Callable[[], datetime]:
     return lambda: T0 + step * next(ticks)
 
 
+@pytest.fixture(autouse=True)
+def private_temp_roots_under_tmp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every lane sub-run here takes its private pytest temp root under tmp_path, not the host's real roots dir."""
+    temp_dir = tmp_path / 'tmp'
+    temp_dir.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(temp_dir))
+
+
 @pytest.fixture
 def store(tmp_path: Path) -> RunRecordStore:
     return RunRecordStore(tmp_path / 'records', clock=_clock_every(SPACING))
@@ -946,10 +962,16 @@ class TestRealPytestGenericLeg:
         detect = await _detect(store, LANE, project)
 
         assert [f.node for f in detect.failures] == [node_id('test_grouped_flaky')]
-        assert inherited_temp_root(project) == str(host), (
-            'the pooled session never inherited PYTEST_DEBUG_TEMPROOT, so it would '
-            'use the real host temp root and leave the stand-in untouched with or '
-            'without --basetemp: the assertion below would pass vacuously'
+        inherited = inherited_temp_root(project)
+        assert inherited and inherited != str(host), (
+            'the pooled session never got a private temp root from the lane launcher: '
+            f'it inherited {inherited!r}'
+        )
+        assert Path(inherited).parent == private_roots_dir(), (
+            f'the pooled session inherited {inherited!r}, not a root under {private_roots_dir()}'
+        )
+        assert not Path(inherited).exists(), (
+            f'the sub-run ended but its private temp root {inherited} remains'
         )
         after = listing(host)
         assert after == before, (
@@ -1072,6 +1094,49 @@ class TestRealPytestSignalEnded:
         killed = _confirm_record(store, LANE.name)
         assert killed.ended_by == EndedBy.SIGNAL
         assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_SIGNAL_ENDED, str(killed.returncode))
+
+
+async def _wait_for_file(path: Path) -> str:
+    await poll_responsive(
+        lambda: path.is_file() and path.read_text().endswith('\n'),
+        label=f'{path} to be written', interval=0.05,
+    )
+    return path.read_text().strip()
+
+
+class TestCancelledLaunch:
+    @pytest.mark.asyncio
+    async def test_a_cancelled_sub_run_is_killed_while_its_private_temp_root_still_exists(
+        self, tmp_path: Path, store: RunRecordStore,
+    ) -> None:
+        started, seen, grandchild = tmp_path / 'started', tmp_path / 'seen', tmp_path / 'grandchild.pid'
+        script = (
+            f'trap \'if test -d "$PYTEST_DEBUG_TEMPROOT"; then echo present; else echo absent; fi'
+            f' > {shlex.quote(str(seen))}; exit 143\' TERM; '
+            f'sleep 300 & echo $! > {shlex.quote(str(grandchild))}; '
+            f'echo "$PYTEST_DEBUG_TEMPROOT" > {shlex.quote(str(started))}; wait'
+        )
+        lane_pass = store.allocate_pass('hang', Leg.GENERIC, HEAD)
+        sub_run = asyncio.create_task(launch(
+            ['sh', '-c', script], cwd=tmp_path, env=dict(os.environ), store=store,
+            lane_pass=lane_pass, phase=Phase.DETECT, output_format=OutputFormat.PYTEST,
+            timeout_secs=_unreached_bound(),
+        ))
+        root = Path(await _wait_for_file(started))
+        sleeper = int(await _wait_for_file(grandchild))
+        try:
+            sub_run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sub_run
+            assert not pid_running(sleeper), 'the cancelled sub-run left its process group running'
+            assert seen.is_file(), 'the cancelled sub-run was never signalled'
+            assert seen.read_text().strip() == 'present', (
+                'the sub-run was signalled only after its private temp root was removed'
+            )
+            assert not root.exists()
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(sleeper, signal.SIGKILL)
 
 
 def _numeric_stub(worktree: Path, *, confirm_exit: int, printed: str) -> None:

@@ -389,14 +389,13 @@ class TimeoutsConfig(BaseModel):
     steward: float = Field(default=1800.0)
     triage: float = Field(default=300.0)
     module_tagger: float = Field(default=300.0)
-    deep_reviewer: float = Field(default=2400.0)
     judge: float = Field(default=300.0, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
-    # Dedicated per-role knob (deliberately decoupled from
-    # OrchestratorConfig.invocation_timeout — see that field's docstring):
-    # today simple_task's timeout comes from the getattr(timeouts_cfg,
-    # role_key, self.config.invocation_timeout) fallback, so at stock config
-    # (invocation_timeout=7200.0) this literal is byte-equivalent.
+    # Dedicated per-role knob, deliberately decoupled from
+    # OrchestratorConfig.invocation_timeout.
     simple_task: float = Field(default=7200.0)
+    # Per-invocation ceiling of the classification-only adjudicator
+    # dispatched through workflow.py::TaskWorkflow._invoke.
+    resettled_adjudicator: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
         description=(
@@ -845,7 +844,9 @@ class StarvationWatchdogConfig(BaseModel):
     overrides row auto-pins it (``source='starvation_watchdog'``, TTL
     ``auto_pin_ttl_secs``), at most ``auto_pin_max_concurrent`` at a time, with
     an INFO trail; firings beyond the cap file no per-task escalation, only one
-    shared level-1 escalation naming the capped cohort.  A ``park_blocked``
+    shared level-1 escalation naming the capped cohort.  A task still pending
+    when its pin lapses may be pinned again, behind every waiting task not
+    pinned since it became ready.  A ``park_blocked``
     firing files a level-1 INFO escalation naming the blocking holder.  Every
     firing emits a ``starvation_detected`` event.  Escalations auto-resolve
     when the task dispatches.
@@ -929,6 +930,8 @@ class StarvationWatchdogConfig(BaseModel):
         description=(
             'Lifetime, in seconds, of a watchdog-owned pin; the overrides TTL '
             'sweep removes it after that even if the task never dispatches.  '
+            'A task still pending when its pin lapses may be pinned again, '
+            'behind every waiting task not pinned since it became ready.  '
             'Must be > 0.  Default 86400s (24h).'
         ),
     )
@@ -1034,8 +1037,8 @@ class PsiAdmissionConfig(BaseModel):
         ge=0,
         le=100,
         description=(
-            'PSI memory "some" avg10 (%) threshold. Deliberately tighter than '
-            'io_some_avg10 — memory ranks above io per DA-D1. None = arm off.'
+            'PSI memory "some" avg10 (%) threshold — memory ranks above io per '
+            'DA-D1. None = arm off.'
         ),
     )
     mem_full_avg10: float | None = Field(
@@ -1044,13 +1047,25 @@ class PsiAdmissionConfig(BaseModel):
         le=100,
         description='PSI memory "full" avg10 (%) threshold — memory hard-trip. None = arm off.',
     )
-    io_some_avg10: float | None = Field(
-        default=40.0,
+    io_full_avg10: float | None = Field(
+        default=8.0,
         ge=0,
         le=100,
         description=(
-            'PSI io "some" avg10 (%) threshold — looser than mem_some_avg10. '
-            'None = arm off.'
+            'PSI io "full" avg10 (%) threshold — the I/O arm: every runnable '
+            'task stalled on I/O at once, which is lost throughput (Leo\'s '
+            'ruling 2026-11-26, PRD load-throttle-harmonisation §6.2 '
+            'amendment). None = arm off.'
+        ),
+    )
+    io_some_avg10: float | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description=(
+            'PSI io "some" avg10 (%) threshold — off by default in favour of '
+            'io_full_avg10, because on a busy host "some" measures occupancy, '
+            'not lost throughput. None = arm off.'
         ),
     )
     runqueue_ratio: float | None = Field(
@@ -1624,7 +1639,8 @@ class MergeDeepConfig(BaseModel):
     narrative for both, deliberately not restated here.
 
     ``chain_build_timeout_secs`` bounds one chain build (lane acquisition plus
-    the merges) inside ``SpeculativeMergeWorker._deep_chain_placement``.
+    the merges) in the dispatched item's verify task
+    (``SpeculativeMergeWorker._build_planned_chain``).
 
     Plain BaseModel (no ``frozen``, no ``validate_assignment``) so ``_set_leaf``
     can mutate it in place on hot-reload and held references observe the update
@@ -1670,8 +1686,8 @@ class MergeDeepConfig(BaseModel):
             'Deadline in seconds for one deep-chain build: lane acquisition '
             '(git reset/clean, the CoW re-seed of target/) plus the sequential '
             'merges. On overrun the dispatch degrades to the adjacent verify. '
-            'The build blocks the verifier loop, so this is also the worst-case '
-            'stall on finalising a green head. Read live per dispatch; must be > 0.'
+            'The build runs inside the verify task, holding its host lease; '
+            'the verifier loop stays live. Read live per dispatch; must be > 0.'
         ),
     )
     chain_reservation_timeout_secs: float = Field(
@@ -1803,9 +1819,11 @@ class RetentionConfig(BaseModel):
             'Soft cap on the number of per-task archive dirs kept; the GC '
             'sweep (δ/task 2731) prunes oldest-first beyond this. A DERIVED '
             'bound, not a chosen number: max_age_days x the archive\'s '
-            'observed peak daily arrival rate x a safety factor, re-derived '
-            'against the live archive every run by '
-            'scripts/tests/test_gc_agent_transcripts.py (see '
+            'observed peak daily arrival rate x a safety factor, re-measured '
+            'against the live archive by the nightly transcript-retention '
+            'sweep (the derived_bound block of '
+            'scripts/gc_agent_transcripts.py\'s report, escalated by '
+            'scripts/gc_agent_transcripts_alarm.py; see '
             'gc_agent_transcripts.required_max_task_dirs). Sized so the AGE '
             'cap is the only policy that binds in normal operation, because '
             'this axis prunes OLDEST-FIRST — when it binds it truncates the '
@@ -2706,6 +2724,34 @@ class GitConfig(BaseModel):
             'set False; default True keeps reify byte-identical.'
         ),
     )
+    task_verify_lanes: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'Number of persistent task-verify lanes `orchestrator verify-task` '
+            'may run in on this host; 0 = off (a throwaway _merge- worktree, as '
+            'before).  plans/task-verify-lanes-prd.md §5 C1.'
+        ),
+    )
+    task_verify_lane_root: str = Field(
+        default='',
+        description=(
+            'Absolute directory holding the task-verify lanes, outside the '
+            'worktree base.  Checked at use, not at load: with lanes on, an '
+            'empty, relative or in-worktree-base value makes verify-task fall '
+            'back with note lane_root_unavailable.  '
+            'plans/task-verify-lanes-prd.md §5 C1.'
+        ),
+    )
+    task_verify_lane_min_free_gib: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'GiB of free space required on the lane root\'s filesystem before a '
+            'lane keeps its build directories; below it they are dropped before '
+            'the build.  0 = no check.  plans/task-verify-lanes-prd.md §5 C1.'
+        ),
+    )
     persistent_merge_worktree_safety_valve_every_n: int = Field(
         default=0,
         ge=0,
@@ -2896,6 +2942,29 @@ class GitConfig(BaseModel):
             'calling reload_config reverts it. See '
             'git_ops.py::GitOps._warm_lane_script_candidates and '
             'plans/warm-lane-infra-repatriation-prd.md D3.'
+        ),
+    )
+    warm_base_promote_max_landings_behind: int = Field(
+        default=50,
+        ge=0,
+        description=(
+            "Promote the persistent merge-verify lane's build into the warm base "
+            'only when the base is more than this many first-parent commits '
+            'behind main, or at once when a warm_base_promote_on_change_paths '
+            'pathspec differs between the base stamp and the offered build. 0 '
+            'promotes after every eligible landing. Read per landing (task 6696 '
+            'ruling 2); see orchestrator/src/orchestrator/warm_base_promote.py.'
+        ),
+    )
+    warm_base_promote_on_change_paths: list[str] = Field(
+        default_factory=lambda: [
+            'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', '.cargo/config.toml', '.cargo/config',
+        ],
+        description=(
+            'Build-input pathspecs that promote the warm base at once, whatever '
+            'its lag, when they differ between the base stamp and the offered '
+            'build. [] disables the at-once arm. Read per landing (task 6696 '
+            'ruling 2).'
         ),
     )
     warm_lane_min_free_gib: int = Field(
@@ -4801,6 +4870,10 @@ class OrchestratorConfig(BaseSettings):
     # post-upgrade — it does not inherit the old tuned value — and must retune
     # this knob explicitly.
     merge_verify_max_concurrent_modules: int = Field(default=4, ge=1)
+    # How many DETACHED merge-lane main-health probes run at once; the
+    # synchronous probe and the merge verify itself are never counted.
+    # Design: plans/verify-oversubscription-control-prd.md §10.
+    deferred_main_probe_max_concurrent: int = Field(default=1, ge=1)
     # When True, each verify command is spawned inside a transient systemd
     # ``--scope`` (its own cgroup) so a timeout/cancel can kill the ENTIRE
     # subtree by cgroup, regardless of process-group escapes (e.g. an inner GNU
@@ -4870,13 +4943,17 @@ class OrchestratorConfig(BaseSettings):
     verify_admission_pytest_n: str = Field(default='auto')
     # The in-process admission gate in front of that flock slot (task 5628;
     # plans/verify-admission-fifo-prd.md). The code default 'unordered' keeps
-    # today's random winner; a project flips to 'arrival' in its yaml. Promote
-    # is the gate age at which a background waiter ranks with task verifies,
-    # keeping its own arrival stamp. The alarm age sits above today's p90 wait
-    # (about 11h), so it is not a standing alarm.
+    # today's random winner; a project flips to 'arrival' or 'priority' in its
+    # yaml. Promote is the gate age at which a background waiter ranks with task
+    # verifies, keeping its own arrival stamp. The alarm age sits above today's
+    # p90 wait (about 11h), so it is not a standing alarm. Under 'priority'
+    # (task 8261) a task leg below 'high' rises one tier per priority age; the
+    # default's derivation is plans/priority-at-later-gates-prd.md D9, measured
+    # by scripts/verify_admission_promotion_period.py.
     verify_admission_order: AdmissionOrder = Field(default='unordered')
     verify_admission_background_promote_secs: float = Field(default=7200.0, gt=0)
     verify_admission_wait_alarm_secs: float = Field(default=43200.0, gt=0)
+    verify_admission_priority_age_secs: float = Field(default=14400.0, gt=0)
 
     # Steward lifecycle
     steward_lifetime_budget: float = Field(default=12.0)
@@ -5402,6 +5479,21 @@ class OrchestratorConfig(BaseSettings):
             'reactive admit-time disk-pressure gate (warm_lane_disk_guard).'
         ),
     )
+    # The PTODO liveness sweep (task 5796): orchestrator/src/orchestrator/ptodo_liveness_sweep.py.
+    # Restart-only, like the main_tip_sweep_* family: absent from RELOADABLE_FIELDS.
+    ptodo_liveness_sweep_enabled: bool = Field(
+        default=False,
+        description=(
+            "Run reify-audit's PTODO task-DB lanes against project_root every "
+            'ptodo_liveness_sweep_interval_secs and file deduplicated healing tasks.  Enable it only in a '
+            'project that ships crates/reify-audit.  Restart-only.'
+        ),
+    )
+    ptodo_liveness_sweep_interval_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description='Seconds between PTODO liveness sweep passes (21600 s = 6 h).  Restart-only.',
+    )
     lane_stale_report_days: float = Field(
         default=7.0,
         description=(
@@ -5899,22 +5991,22 @@ class OrchestratorConfig(BaseSettings):
     )
 
     # Two LIVE uses: (1) per-role timeout FALLBACK — workflow._invoke reads
-    # `getattr(timeouts_cfg, role_key, self.config.invocation_timeout)` keyed
-    # on the role's FULL name (role_key = role.name; routing alpha, task
-    # 2531 retired the old split('_')[0] derivation), so this only engages
-    # for a role whose full name has no matching TimeoutsConfig field —
-    # every role _invoke currently routes (architect/implementer/debugger/
-    # judge/merger/reviewer_*/simple_task) has one, so today this is a
-    # defensive catch-all for a future role added without a submodel field,
-    # not a live fallback. module_tagger and deep_reviewer never reach this
-    # path at all — both are dispatched out-of-band (harness.py /
-    # review_checkpoint.py) via their own full-name config lookups, not
-    # through _invoke; (2) the working-regime ABSOLUTE CAP — the outer
-    # bound on the post-turn-1 progress extension (see
-    # TimeoutsConfig.working_idle_secs), regardless of how much the
-    # transcript keeps advancing. Default 7200.0 matches defaults.yaml,
-    # which has shipped this value since before this scalar was repurposed
-    # as the absolute cap.
+    # `timeouts.<role_key>` keyed on the role's FULL name (role_key =
+    # role.name; routing alpha, task 2531 retired the old split('_')[0]
+    # derivation), so this only engages for a role whose full name has no
+    # matching TimeoutsConfig field — every role _invoke currently routes
+    # (architect/implementer/debugger/judge/merger/reviewer_*/simple_task/
+    # resettled_adjudicator) has one, so today this is a defensive
+    # catch-all for a future role added without a submodel field, not a
+    # live fallback, and _invoke logs a WARNING whenever it engages.
+    # module_tagger and deep_reviewer never reach this path at all — both
+    # are dispatched out-of-band (harness.py / review_checkpoint.py) via
+    # their own full-name config lookups, not through _invoke; (2) the
+    # working-regime ABSOLUTE CAP — the outer bound on the post-turn-1
+    # progress extension (see TimeoutsConfig.working_idle_secs), regardless
+    # of how much the transcript keeps advancing. Default 7200.0 matches
+    # defaults.yaml, which has shipped this value since before this scalar
+    # was repurposed as the absolute cap.
     invocation_timeout: float = Field(default=7200.0)
 
     # Models, budgets, turns, timeouts per role
@@ -7407,11 +7499,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # orchestrator.  This changes the reload TIER only:
         # digest_ewa_threshold's VALUE stays at its default (a retune was
         # deliberately declined — see the field's own docstring).
-        # OPERATIONS.md §"Config reload vs restart" (the operator-facing tier
-        # authority) and plans/config-hot-reload-prd.md do NOT yet enumerate
-        # these five; both files are outside task 4559's assigned scope, so
-        # that bullet is owned by task 4632.  Until it lands, this list is the
-        # only place an operator can learn the breaker is live-retunable.
+        # Operator-facing: OPERATIONS.md §"Config reload vs restart" names these five.
         'digest_enabled',
         'digest_every_n_escalations',
         'digest_dir',
@@ -7521,6 +7609,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # GitOps reads it per resolution off this same GitConfig object (I3): a reload applies
         # from the next wrapper invocation, never to a run already spawned. List leaf, compared by equality.
         'git.warm_lane_df_preferred_scripts',
+        # GitOps reads both per landing off this same GitConfig object (task 6696).
+        'git.warm_base_promote_max_landings_behind',
+        'git.warm_base_promote_on_change_paths',
         # Generic per-project offline-lane commands + legacy-numeric gate (task
         # 2789, D6 green-tier): the worker re-reads config.git each _run_once,
         # so the command list, per-command priorities, and the legacy-numeric
@@ -7533,7 +7624,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # seventh, `_pytest_n`) — all seven knobs are green-tier: an operator
         # can retune slot counts / nice tiers / the -n cap / toggle the gate
         # without a process restart. The admission gate's knobs (task 5628)
-        # are read at each grant (slots/order/promote) or each watch tick
+        # are read at each grant (slots/order/promote/priority age) or each watch tick
         # (alarm), so a reload applies to the next grant or tick.
         'verify_admission_enabled',
         'verify_admission_task_slots',
@@ -7545,6 +7636,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'verify_admission_order',
         'verify_admission_background_promote_secs',
         'verify_admission_wait_alarm_secs',
+        'verify_admission_priority_age_secs',
         # Per-role verify scope CPUWeight (task 5205): read at each verify scope
         # spawn (verify.py::_resolve_scope_cpu_weight), so a reload applies from
         # the next spawn; a scope already running keeps the weight it started with.
@@ -7555,6 +7647,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # read fresh per run_scoped_verification call, so a live reload
         # lowers the merge fan-out without a restart.
         'merge_verify_max_concurrent_modules',
+        # Read at each detached main-health probe's arrival and departure.
+        'deferred_main_probe_max_concurrent',
         # Delivered-check dep-gate sweep budget (task 2580, capability-
         # delivered-checks PRD delta) and the terminal-dep record-fetch budget
         # (task 9029, S16 D13) — scheduler tuning, same tier as

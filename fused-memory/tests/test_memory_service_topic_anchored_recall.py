@@ -26,7 +26,6 @@ import pytest
 from _fm_helpers import install_identity_mocks
 
 from fused_memory.models.enums import SourceStore
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 _TOPIC = 'harness-layout-gate-decision-rule'
@@ -39,7 +38,7 @@ _QUERY = 'which harness layout does the gate decision rule accept'
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """MemoryService with both backends mocked — no real DB needed.
 
     Mirrors tests/test_memory_service.py's ``service`` fixture, trimmed to the
@@ -47,14 +46,11 @@ def service(mock_config):
     production ``search`` tail (sort -> category filter -> anchor -> truncate),
     not a re-implementation of it.
     """
-    svc = MemoryService(mock_config)
-
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
     svc.graphiti.search = AsyncMock(return_value=[])
     svc.graphiti.search_nodes = AsyncMock(return_value=[])
     install_identity_mocks(svc.graphiti)
 
-    svc.mem0 = MagicMock()
     svc.mem0.search = AsyncMock(return_value={'results': []})
     svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
     return svc

@@ -73,6 +73,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'fused-memory/tests/test_live_workflow_detector.py': (
         'run_git is patched; each git argv is a mocked CompletedProcess or side-effect input'
     ),
+    'orchestrator/tests/_amendment_delivery_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/_dispatch_base_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/_landing_git_scenarios.py': 'LandingRepo wraps the tmp_path git_repo fixture',
     'orchestrator/tests/test_atomic_train_merge.py': _SEEDS_ITS_OWN_REPO,
@@ -96,6 +97,9 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_landlock.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_chain_unstack.py': 'GitOps over a tmp_path repo',
     'orchestrator/tests/test_merge_gate_already_on_main.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_merge_gates_descope_dispositions.py': (
+        'the flagged tuples are expected argv in GitReadFailed assertions; every git run is in a tmp_path repo'
+    ),
     'orchestrator/tests/test_merge_gates_equivalence_rename.py': 'GitOps over a tmp_path repo',
     'orchestrator/tests/test_merge_gates_plan_files_rename.py': (
         'a predicate over recorded argv; the probe it intercepts runs in the tmp git_repo fixture'

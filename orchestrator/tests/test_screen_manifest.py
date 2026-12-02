@@ -10,6 +10,7 @@ import dataclasses
 from pathlib import Path
 
 import pytest
+import yaml
 
 from orchestrator.config import load_config
 from orchestrator.screen_manifest import (
@@ -20,6 +21,7 @@ from orchestrator.screen_manifest import (
     ScreenManifest,
     load_screen_manifest,
     parse_screen_manifest,
+    parse_screen_manifest_text,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -133,6 +135,34 @@ def test_undecodable_bytes_are_one_sentinel_error_naming_the_path(tmp_path):
 def test_a_missing_file_is_one_sentinel_error_naming_the_path(tmp_path):
     path = tmp_path / 'absent.yaml'
     _assert_whole_document_fault(load_screen_manifest(path, REGISTERED), str(path), 'unreadable')
+
+
+SHIPPED_SHAPE_TEXT = """\
+checks:
+  - id: alpha
+    module: orchestrator
+    node_ids:
+      - tests/test_a.py::test_one
+  - id: beta
+    module: scripts
+    node_ids:
+      - scripts/tests/test_b.py
+"""
+
+
+def test_text_parses_to_the_same_manifest_as_its_loaded_document():
+    manifest = parse_screen_manifest_text(SHIPPED_SHAPE_TEXT, REGISTERED, source=SOURCE)
+    assert manifest == parse_screen_manifest(yaml.safe_load(SHIPPED_SHAPE_TEXT), REGISTERED, source=SOURCE)
+    assert [check.id for check in manifest.checks] == ['alpha', 'beta']
+
+
+def test_absent_text_is_one_sentinel_error_naming_the_source():
+    _assert_whole_document_fault(parse_screen_manifest_text(None, REGISTERED, source=SOURCE), SOURCE, 'unreadable')
+
+
+def test_malformed_yaml_text_is_one_sentinel_error_naming_the_source():
+    manifest = parse_screen_manifest_text('checks: [', REGISTERED, source=SOURCE)
+    _assert_whole_document_fault(manifest, SOURCE, 'unreadable')
 
 
 def test_load_parses_a_readable_file(tmp_path):

@@ -504,7 +504,6 @@ class TestConfigDirCredentials:
         _name, token = _ACCOUNT_A
         config_dir = TaskConfigDir('test-config-dir-both')
         try:
-            config_dir.write_credentials(token)
             result = await invoke_claude_agent(
                 prompt='Say exactly: PONG',
                 oauth_token=token,

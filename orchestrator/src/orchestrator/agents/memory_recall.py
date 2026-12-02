@@ -1,4 +1,4 @@
-"""Recall memory for one dispatch and render it as the prompt's ``# Context`` block.
+"""Recall memory for one dispatch and render it, with the live status of the tasks it names, as the prompt's ``# Context`` block.
 
 :class:`MemoryRecall` is the one entry point. Each fused-memory reply is
 parsed once into a typed result, facts tagged to another project are dropped,
@@ -20,6 +20,14 @@ from shared.mcp_session import is_timeout_failure
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
 from shared.project_id import normalize_project_id
 
+from orchestrator.agents.live_task_status import (
+    TASK_FACTS_KEY,
+    FactsUnavailable,
+    LiveTaskFacts,
+    combine_task_facts,
+    parse_task_facts,
+    render_live_task_status,
+)
 from orchestrator.mcp_lifecycle import (
     mcp_call,
     tool_error_text,
@@ -511,6 +519,7 @@ class SearchReply:
 
     results: tuple[Any, ...]
     failed_stores: tuple[str, ...] = ()
+    task_facts: LiveTaskFacts | FactsUnavailable | None = None
 
 
 @dataclass(frozen=True)
@@ -539,6 +548,13 @@ def reported_failed_stores(payload: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(store for store in stores if isinstance(store, str) and store)
 
 
+def reported_task_facts(payload: Mapping[str, Any]) -> LiveTaskFacts | FactsUnavailable | None:
+    """The reply's live task facts; None from a server that predates the field, which is additive."""
+    if TASK_FACTS_KEY not in payload:
+        return None
+    return parse_task_facts(payload[TASK_FACTS_KEY])
+
+
 def parse_search_reply(text: str) -> SearchReply | UnparsedReply | MemoryFailure:
     """Parse a ``search`` reply once.
 
@@ -551,7 +567,9 @@ def parse_search_reply(text: str) -> SearchReply | UnparsedReply | MemoryFailure
         return UnparsedReply(text)
     if not isinstance(payload, dict) or not isinstance(payload.get('results'), list):
         return MemoryFailure.MALFORMED
-    return SearchReply(tuple(payload['results']), reported_failed_stores(payload))
+    return SearchReply(
+        tuple(payload['results']), reported_failed_stores(payload), reported_task_facts(payload),
+    )
 
 
 MEMORY_EMPTY_NOTICE = '_No memory context available._'
@@ -590,6 +608,7 @@ class MemoryQueryOutcome:
     dropped: int = 0
     nested_dropped: int = 0
     failed_stores: tuple[str, ...] = ()
+    task_facts: LiveTaskFacts | FactsUnavailable | None = None
 
 
 def _section_notices(section: str, outcome: MemoryQueryOutcome) -> list[str]:
@@ -644,13 +663,16 @@ class RecallTally:
     ``searches`` holds the search channel's outcomes only. The graph channel
     reports through ``notices`` but is not counted, because the outage
     verdict and the drop note's query count are about the search table.
-    ``loop_failure`` is set when the recall loop itself broke.
+    ``loop_failure`` is set when the recall loop itself broke. ``task_facts``
+    holds the live task facts every reply of both channels carried, in call
+    order.
     """
 
     sections: tuple[str, ...] = ()
     notices: tuple[str, ...] = ()
     searches: tuple[MemoryQueryOutcome, ...] = ()
     loop_failure: MemoryFailure | None = None
+    task_facts: tuple[LiveTaskFacts | FactsUnavailable, ...] = ()
 
     @property
     def reasons(self) -> tuple[MemoryFailure, ...]:
@@ -699,13 +721,15 @@ class RecallTally:
         )
 
 
-def render_context_block(tally: RecallTally, project_id: str) -> str:
+def render_context_block(tally: RecallTally, project_id: str, own_task_id: str | None = None) -> str:
     """Compose the ``# Context`` block from one dispatch's tally.
 
     With nothing recalled, the outage or empty notice leads (the legibility
     digest recognises the block by that leading line), followed by every
     section notice and the drop note. With something recalled, the
-    provenance caveat leads, and no later failure may suppress it.
+    provenance caveat leads, and no later failure may suppress it; the live
+    status of the tasks the replies named follows it, without the dispatched
+    task *own_task_id*, ahead of the sections it annotates.
     """
     drop_note = tally.drop_note
     if not tally.sections:
@@ -718,16 +742,34 @@ def render_context_block(tally: RecallTally, project_id: str) -> str:
             body += f'\n\n_Note: {drop_note}._'
         return f'# Context\n\n{body}'
 
-    caveat = MEMORY_CONTEXT_CAVEAT.format(project_id=project_id)
+    lead = [MEMORY_CONTEXT_CAVEAT.format(project_id=project_id)]
     if drop_note:
-        caveat += f'\n\n_In total, {drop_note}._'
+        lead.append(f'_In total, {drop_note}._')
+    live = _live_task_status(tally.task_facts, project_id, own_task_id)
+    if live:
+        lead.append(live)
     notices = list(tally.notices)
     if tally.loop_failure is not None:
         notices.append(_LOOP_FAILURE_NOTICE)
     parts = list(tally.sections)
     if notices:
         parts.append('\n'.join(notices))
-    return '# Context\n\n' + caveat + '\n\n' + '\n\n---\n\n'.join(parts)
+    return '# Context\n\n' + '\n\n'.join(lead) + '\n\n' + '\n\n---\n\n'.join(parts)
+
+
+def _live_task_status(
+    fields: Sequence[LiveTaskFacts | FactsUnavailable], project_id: str, own_task_id: str | None,
+) -> str:
+    """One dispatch's task facts fields as one live block; '' when no reply carried any."""
+    combined = combine_task_facts(fields)
+    if combined is None:
+        return ''
+    return render_live_task_status(combined, project_id=project_id, own_task_id=own_task_id)
+
+
+def _warn_if_malformed(facts: LiveTaskFacts | FactsUnavailable | None, subject: str) -> None:
+    if isinstance(facts, FactsUnavailable) and facts.malformed:
+        logger.warning(f'{subject} answered with a malformed {TASK_FACTS_KEY} field: {facts.reason}')
 
 
 def _search_outcome(text: str, subject: str, project_id: str) -> MemoryQueryOutcome:
@@ -745,11 +787,13 @@ def _search_outcome(text: str, subject: str, project_id: str) -> MemoryQueryOutc
         logger.warning(f'{subject} answered with text that is not JSON; rendering it unfiltered')
         return MemoryQueryOutcome(rendered=reply.text)
     filtered = filter_foreign_project_results(reply.results, project_id)
+    _warn_if_malformed(reply.task_facts, subject)
     return MemoryQueryOutcome(
         rendered=render_memory_results(filtered.kept),
         dropped=filtered.dropped,
         nested_dropped=filtered.nested_dropped,
         failed_stores=reply.failed_stores,
+        task_facts=reply.task_facts,
     )
 
 
@@ -771,10 +815,19 @@ def _entity_outcome(text: str, expected_name: str) -> MemoryQueryOutcome:
     if not isinstance(payload, dict):
         logger.warning(f'MCP get_entity reply for {expected_name!r} is not a JSON object: {text!r}')
         return MemoryQueryOutcome(failure=MemoryFailure.MALFORMED)
+    task_facts = reported_task_facts(payload)
+    _warn_if_malformed(task_facts, f'MCP get_entity for {expected_name!r}')
     return MemoryQueryOutcome(
         rendered=render_entity_block(payload, expected_name),
         failed_stores=reported_failed_stores(payload),
+        task_facts=task_facts,
     )
+
+
+def _carried_task_facts(
+    replies: Sequence[MemoryQueryOutcome],
+) -> tuple[LiveTaskFacts | FactsUnavailable, ...]:
+    return tuple(reply.task_facts for reply in replies if reply.task_facts is not None)
 
 
 class MemoryRecall:
@@ -800,21 +853,24 @@ class MemoryRecall:
                 f'MemoryRecall.context_block: {tally.drop_note} of the context assembled '
                 f'for {self._project_id!r}'
             )
-        return render_context_block(tally, self._project_id)
+        return render_context_block(tally, self._project_id, scope.task_id)
 
     async def _recall(self, scope: BriefingScope, caller_agent_id: str) -> RecallTally:
         """Fire the query table for *scope* and tally what each query produced."""
         sections: list[str] = []
         notices: list[str] = []
         searches: list[MemoryQueryOutcome] = []
+        replies: list[MemoryQueryOutcome] = []
         try:
             for spec, query in queries_for(scope):
                 outcome = await self._search(spec, query, caller_agent_id, scope.task_id)
                 searches.append(outcome)
+                replies.append(outcome)
                 notices.extend(_section_notices(spec.section_title, outcome))
                 blocks = [outcome.rendered]
                 if spec.wants_entity_block and scope.task_id:
                     entity = await self._task_entity(scope.task_id)
+                    replies.append(entity)
                     notices.extend(_section_notices(
                         spec.section_title + ENTITY_CHANNEL_SUFFIX, entity,
                     ))
@@ -828,8 +884,11 @@ class MemoryRecall:
             logger.warning(f'Failed to fetch memory context: {e}')
             return RecallTally(
                 tuple(sections), tuple(notices), tuple(searches), MemoryFailure.TRANSPORT,
+                task_facts=_carried_task_facts(replies),
             )
-        return RecallTally(tuple(sections), tuple(notices), tuple(searches))
+        return RecallTally(
+            tuple(sections), tuple(notices), tuple(searches), task_facts=_carried_task_facts(replies),
+        )
 
     async def _search(
         self,

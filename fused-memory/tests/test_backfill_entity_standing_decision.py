@@ -21,6 +21,7 @@ they are what makes the kind half of the selection predicate load-bearing.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from dataclasses import FrozenInstanceError
@@ -563,14 +564,14 @@ class TestRunBackfillDryRun:
     @pytest.mark.asyncio
     async def test_writes_no_ledger_row_and_stamps_nothing(self, ledger) -> None:
         service = _memory_service(ledger)
-        await _mod.run_backfill(service, apply=False)
+        await _mod.run_backfill(service, ledger=ledger, apply=False)
         assert await _rows(ledger) == []
         service.update_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_the_report_still_names_the_work_it_would_do(self, ledger) -> None:
         service = _memory_service(ledger)
-        report = _mod.run_backfill(service, apply=False)
+        report = _mod.run_backfill(service, ledger=ledger, apply=False)
         report = await report
         assert report['apply'] is False
         assert report['entity_uuid'] == ENTITY_UUID
@@ -580,8 +581,20 @@ class TestRunBackfillDryRun:
 
     @pytest.mark.asyncio
     async def test_the_report_is_json_serializable(self, ledger) -> None:
-        report = await _mod.run_backfill(_memory_service(ledger), apply=False)
+        report = await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=False)
         assert json.loads(json.dumps(report)) == report
+
+    @pytest.mark.asyncio
+    async def test_the_idempotence_check_reads_the_handed_ledger_not_the_service(
+        self, ledger
+    ) -> None:
+        await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=True)
+
+        service = _memory_service(None, scroll=_scroll_with(*EXPECTED_STAMP_TARGETS))
+        report = await _mod.run_backfill(service, ledger=ledger, apply=False)
+
+        assert report['ledger'] == 'already_migrated'
+        service.update_memory.assert_not_awaited()
 
 
 class TestRunBackfillApply:
@@ -589,7 +602,7 @@ class TestRunBackfillApply:
 
     @pytest.mark.asyncio
     async def test_writes_one_active_row_for_the_decided_entity(self, ledger) -> None:
-        await _mod.run_backfill(_memory_service(ledger), apply=True)
+        await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=True)
         rows = await _rows(ledger)
         assert len(rows) == 1
         assert rows[0].state == STATE_ACTIVE
@@ -598,13 +611,13 @@ class TestRunBackfillApply:
 
     @pytest.mark.asyncio
     async def test_the_row_carries_the_freshly_sampled_edge_count(self, ledger) -> None:
-        await _mod.run_backfill(_memory_service(ledger), apply=True)
+        await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=True)
         payload = json.loads((await _rows(ledger))[0].payload_json)
         assert payload['edge_count_at_decision'] == FAKE_EDGE_COUNT
 
     @pytest.mark.asyncio
     async def test_the_row_expires_after_the_shared_ttl(self, ledger) -> None:
-        await _mod.run_backfill(_memory_service(ledger), apply=True)
+        await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=True)
         row = (await _rows(ledger))[0]
         span = datetime.fromisoformat(row.expires_at) - datetime.fromisoformat(
             row.created_at
@@ -615,7 +628,7 @@ class TestRunBackfillApply:
     async def test_the_row_cites_every_evidence_ref_plus_the_operator_bypass(
         self, ledger
     ) -> None:
-        await _mod.run_backfill(_memory_service(ledger), apply=True)
+        await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=True)
         evidence = json.loads((await _rows(ledger))[0].payload_json)['evidence']
         mem0_ids = {
             ref['id'] for ref in evidence if ref['type'] == _mod.EVIDENCE_TYPE_MEM0
@@ -635,7 +648,7 @@ class TestRunBackfillApply:
     ) -> None:
         """β marks a non-mem0 ref unresolved WITHOUT a lookup — the escalation
         queue is not this project's mem0 corpus."""
-        await _mod.run_backfill(_memory_service(ledger), apply=True)
+        await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=True)
         evidence = json.loads((await _rows(ledger))[0].payload_json)['evidence']
         escalation = [
             ref for ref in evidence if ref['type'] == _mod.EVIDENCE_TYPE_ESCALATION
@@ -651,7 +664,7 @@ class TestRunBackfillApply:
     @pytest.mark.asyncio
     async def test_stamps_exactly_the_two_demoted_originals(self, ledger) -> None:
         service = _memory_service(ledger)
-        await _mod.run_backfill(service, apply=True)
+        await _mod.run_backfill(service, ledger=ledger, apply=True)
         stamped = [
             call.kwargs['memory_id'] for call in service.update_memory.await_args_list
         ]
@@ -662,7 +675,7 @@ class TestRunBackfillApply:
         self, ledger
     ) -> None:
         service = _memory_service(ledger)
-        await _mod.run_backfill(service, apply=True)
+        await _mod.run_backfill(service, ledger=ledger, apply=True)
         stamped = {
             call.kwargs['memory_id'] for call in service.update_memory.await_args_list
         }
@@ -677,7 +690,7 @@ class TestRunBackfillApply:
         self, ledger
     ) -> None:
         service = _memory_service(ledger)
-        await _mod.run_backfill(service, apply=True)
+        await _mod.run_backfill(service, ledger=ledger, apply=True)
         for call in service.update_memory.await_args_list:
             assert call.kwargs['metadata_mode'] == 'merge'
             assert call.kwargs['project_id'] == _mod.PROJECT_ID
@@ -694,11 +707,11 @@ class TestRunBackfillApply:
         """Idempotence end-to-end: the second run sees its own row and its own
         stamps, and does nothing."""
         first = _memory_service(ledger)
-        await _mod.run_backfill(first, apply=True)
+        await _mod.run_backfill(first, ledger=ledger, apply=True)
 
         already_stamped = _scroll_with(*EXPECTED_STAMP_TARGETS)
         second = _memory_service(ledger, scroll=already_stamped)
-        report = await _mod.run_backfill(second, apply=True)
+        report = await _mod.run_backfill(second, ledger=ledger, apply=True)
 
         assert len(await _rows(ledger)) == 1
         second.update_memory.assert_not_awaited()
@@ -716,10 +729,37 @@ class TestLedgerWriteFailsBeforeAnyStamp:
     the stamp loop begins."""
 
     @pytest.mark.asyncio
-    async def test_an_unwired_ledger_aborts_with_no_stamp(self) -> None:
+    @pytest.mark.parametrize('apply', [True, False])
+    async def test_no_handed_ledger_refuses_to_guess(self, apply) -> None:
         service = _memory_service(None)
         with pytest.raises(LedgerUnavailable):
-            await _mod.run_backfill(service, apply=True)
+            await _mod.run_backfill(service, ledger=None, apply=apply)
+        service.update_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_apply_whose_service_has_no_ledger_aborts_with_no_stamp(
+        self, ledger
+    ) -> None:
+        """The idempotence read and β's write reach the ledger by two routes;
+        an --apply whose service carries no ledger aborts before any write."""
+        service = _memory_service(None)
+        with pytest.raises(LedgerUnavailable):
+            await _mod.run_backfill(service, ledger=ledger, apply=True)
+        assert await _rows(ledger) == []
+        service.update_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_apply_whose_reader_already_holds_the_row_still_needs_the_service_ledger(
+        self, ledger
+    ) -> None:
+        """A reader holding an ACTIVE row skips β, so β's own guard never fires;
+        without a reader/service identity check the originals would be stamped
+        as superseded by a row the service's ledger does not hold."""
+        await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=True)
+
+        service = _memory_service(None)
+        with pytest.raises(LedgerUnavailable):
+            await _mod.run_backfill(service, ledger=ledger, apply=True)
         service.update_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -731,7 +771,7 @@ class TestLedgerWriteFailsBeforeAnyStamp:
             side_effect=RuntimeError('graphiti unreachable')
         )
         with pytest.raises(RuntimeError, match='graphiti unreachable'):
-            await _mod.run_backfill(service, apply=True)
+            await _mod.run_backfill(service, ledger=ledger, apply=True)
         assert await _rows(ledger) == []
         service.update_memory.assert_not_awaited()
 
@@ -760,14 +800,14 @@ class TestStampFailureNeverRollsBackTheRow:
     @pytest.mark.asyncio
     async def test_the_row_survives_a_refused_stamp(self, ledger) -> None:
         service = self._refusing_service(ledger, CORRECTION_ID)
-        report = await _mod.run_backfill(service, apply=True)
+        report = await _mod.run_backfill(service, ledger=ledger, apply=True)
         assert report['ledger'] == 'written'
         assert len(await _rows(ledger)) == 1
 
     @pytest.mark.asyncio
     async def test_the_refusal_is_reported_with_its_error_type(self, ledger) -> None:
         report = await _mod.run_backfill(
-            self._refusing_service(ledger, CORRECTION_ID), apply=True
+            self._refusing_service(ledger, CORRECTION_ID), ledger=ledger, apply=True
         )
         outcomes = {row['memory_id']: row for row in report['records']}
         assert outcomes[CORRECTION_ID]['outcome'] == 'stamp_error'
@@ -777,7 +817,7 @@ class TestStampFailureNeverRollsBackTheRow:
     async def test_the_other_stamp_still_lands(self, ledger) -> None:
         """Per-record isolation: one refusal must not abandon the rest."""
         report = await _mod.run_backfill(
-            self._refusing_service(ledger, CORRECTION_ID), apply=True
+            self._refusing_service(ledger, CORRECTION_ID), ledger=ledger, apply=True
         )
         outcomes = {row['memory_id']: row['outcome'] for row in report['records']}
         assert outcomes[SOURCE_ID] == 'stamped'
@@ -788,7 +828,7 @@ class TestStampFailureNeverRollsBackTheRow:
         RAISES where a not-found returns an envelope."""
         service = _memory_service(ledger)
         service.update_memory = AsyncMock(side_effect=ValueError('nope'))
-        report = await _mod.run_backfill(service, apply=True)
+        report = await _mod.run_backfill(service, ledger=ledger, apply=True)
         assert len(await _rows(ledger)) == 1
         assert {row['outcome'] for row in report['records']} == {'stamp_error'}
         assert {row['error_type'] for row in report['records']} == {'ValueError'}
@@ -797,13 +837,13 @@ class TestStampFailureNeverRollsBackTheRow:
     async def test_a_partial_outcome_exits_non_zero(self, ledger) -> None:
         """An operator must not read a half-stamped corpus as a clean run."""
         report = await _mod.run_backfill(
-            self._refusing_service(ledger, CORRECTION_ID), apply=True
+            self._refusing_service(ledger, CORRECTION_ID), ledger=ledger, apply=True
         )
         assert _mod.resolve_exit_code(report) != 0
 
     @pytest.mark.asyncio
     async def test_a_clean_run_exits_zero(self, ledger) -> None:
-        report = await _mod.run_backfill(_memory_service(ledger), apply=True)
+        report = await _mod.run_backfill(_memory_service(ledger), ledger=ledger, apply=True)
         assert _mod.resolve_exit_code(report) == 0
 
     @pytest.mark.asyncio
@@ -811,10 +851,10 @@ class TestStampFailureNeverRollsBackTheRow:
         """Both legs are independently idempotent, so the repair is a re-run —
         which is the whole reason the row is not rolled back."""
         await _mod.run_backfill(
-            self._refusing_service(ledger, CORRECTION_ID), apply=True
+            self._refusing_service(ledger, CORRECTION_ID), ledger=ledger, apply=True
         )
         retry = _memory_service(ledger, scroll=_scroll_with(SOURCE_ID))
-        report = await _mod.run_backfill(retry, apply=True)
+        report = await _mod.run_backfill(retry, ledger=ledger, apply=True)
         assert report['ledger'] == 'already_migrated'
         assert report['records'] == [{'memory_id': CORRECTION_ID, 'outcome': 'stamped'}]
         assert len(await _rows(ledger)) == 1
@@ -1097,6 +1137,7 @@ class _LiveHarness:
         self.trace: list[str] = []
         self.operations: list[str] = []
         self.services: list[AsyncMock] = []
+        self.ledgers: list[object] = []
         self.stamps: list[dict] = []
         self.ledger_enabled = ledger_enabled
         self.target = target
@@ -1129,12 +1170,9 @@ class _LiveHarness:
         self.stamps.append(kwargs)
         return dict(self.update_response)
 
-    def _make_service(self, _config_obj) -> AsyncMock:
+    def _make_service(self, recon_ledger) -> AsyncMock:
         self.trace.append('service_constructed')
-        service = _memory_service(None)
-        service.set_recon_ledger = lambda ledger: setattr(
-            service, 'recon_ledger', ledger
-        )
+        service = _memory_service(recon_ledger)
         service.get_memory_by_id = AsyncMock(
             side_effect=self._reader(SOURCE_RECORD, 'source_fetch')
         )
@@ -1144,6 +1182,19 @@ class _LiveHarness:
         service.update_memory = AsyncMock(side_effect=self._stamp)
         self.services.append(service)
         return service
+
+    @contextlib.asynccontextmanager
+    async def _maintenance_service(
+        self, config_path=None, *, config=None, open_as=None, recon_ledger=None,
+    ):
+        """The service factory, recording the ledger the live leg hands it.
+
+        Faked at the factory rather than the class: the real factory also opens
+        the write journal under the configured ``data_dir``, which is a store
+        this suite does not own.
+        """
+        self.ledgers.append(recon_ledger)
+        yield config, self._make_service(recon_ledger)
 
     def run(self, monkeypatch, argv: list[str], *, denied: bool = False) -> int:
         """Install the fakes and drive the real ``main(argv)``.
@@ -1164,8 +1215,8 @@ class _LiveHarness:
                 'fused_memory.config.schema.FusedMemoryConfig', self._make_config
             )
             patch.setattr(
-                'fused_memory.services.memory_service.MemoryService',
-                self._make_service,
+                'fused_memory.maintenance._utils.maintenance_service',
+                self._maintenance_service,
             )
             return _mod.main(argv)
 
@@ -1196,6 +1247,41 @@ class _LiveHarness:
             finally:
                 await store.close()
         return asyncio.run(_read())
+
+
+class TestMainHandsItsLedgerToTheServiceFactory:
+    """The live leg hands the opened store to ``maintenance_service(recon_ledger=...)``,
+    or ``None`` when there is nothing readable at the target.
+
+    ``run_backfill`` is handed its idempotence reader explicitly, so an
+    unreadable rehearsal still gets an answer without the service carrying a
+    ledger it does not have.
+    """
+
+    def test_a_live_target_hands_over_the_opened_store(
+        self, tmp_path, monkeypatch, capsys
+    ) -> None:
+        harness = _LiveHarness(tmp_path)
+        assert harness.run(monkeypatch, ['--apply']) == 0
+        capsys.readouterr()
+        (ledger,) = harness.ledgers
+        assert isinstance(ledger, ReconLedgerStore)
+        (service,) = harness.services
+        assert service.recon_ledger is ledger
+        assert harness.rows(), 'run_backfill stamped nothing through the handed ledger'
+
+    @pytest.mark.parametrize(
+        'shape', [_mod.LedgerTargetState.MISSING, _mod.LedgerTargetState.NO_SCHEMA]
+    )
+    def test_an_unreadable_target_wires_no_ledger_on_the_service(
+        self, shape, tmp_path, monkeypatch, capsys
+    ) -> None:
+        harness = _LiveHarness(tmp_path, target=shape)
+        assert harness.run(monkeypatch, []) == 0
+        assert harness.ledgers == [None]
+        (service,) = harness.services
+        assert service.recon_ledger is None
+        assert harness.report(capsys)['ledger'] == 'would_write'
 
 
 class TestMainStoreMutationPreflight:

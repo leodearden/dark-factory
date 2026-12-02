@@ -83,9 +83,9 @@ on 6.  So this transform fires for almost no search on the live corpus as it
 stands, and no user-observable live-corpus recall improvement is claimed here.
 Task 3659 (briefing assembler) is a FUTURE consumer, explicitly not a live one.
 
-The same caveat is carried in the ``search`` MCP tool docstring and in
-``FUSED_MEMORY_INSTRUCTIONS``, so an agent reading either learns both that the
-pin exists and that it is currently inert on most queries.
+The same caveat is carried in the ``search`` MCP tool docstring only, so an
+agent reading it learns both that the pin exists and that it is currently inert
+on most queries.
 """
 
 from __future__ import annotations

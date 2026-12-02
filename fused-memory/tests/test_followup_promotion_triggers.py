@@ -8,16 +8,19 @@ files through ``submit_task`` / ``resolve_ticket`` on the real submit stack and 
 
 from __future__ import annotations
 
+import json
+import logging
 import uuid
 from collections.abc import Iterator, Mapping
 from typing import Any
 
 import pytest
-from _submit_stack import CuratorScript, Stack
+from _submit_stack import CuratorScript, Stack, TwoProjects, pending_promotion_escalations
 from _submit_stack import curator_creates as curator_creates
 from _submit_stack import curator_script as curator_script
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
+from _submit_stack import two_projects as two_projects
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 
 from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate, RewrittenTask
@@ -584,6 +587,9 @@ async def test_a_release_that_fails_after_the_status_write_warns_and_can_be_fini
 
     _ok(answer)
     assert answer['post_write_warnings'] == [{'stage': 'promote_on_transition', 'error': 'dependency table locked'}]
+    [escalation] = pending_promotion_escalations(stack.root)
+    assert 'stage=promote_on_transition' in escalation.detail
+    assert f'task_id={holder}' in escalation.detail
     assert (await stack.row(holder))['status'] == 'cancelled'
     assert [event['task_id'] for event in await stack.events(EventType.task_status_changed)][-1] == holder
     await _assert_held(stack, held)
@@ -591,3 +597,143 @@ async def test_a_release_that_fails_after_the_status_write_warns_and_can_be_fini
     _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
 
     await _assert_promoted(stack, held, by='human', ref='release_holder')
+
+
+@pytest.mark.asyncio
+async def test_an_edge_whose_promotion_fails_escalates_and_a_later_trigger_finishes_it(
+    stack: Stack, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held = await _file_held(stack, 'The retry loop swallows the timeout')
+    dependent = await _file_followup(stack, 'Ship the retry budget', priority='medium')
+
+    async def refused(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError('task table locked')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.backend, 'update_task', refused)
+        answer = await stack.call('add_dependency', id=dependent, depends_on=held)
+
+    _ok(answer)
+    assert answer['post_write_warnings'] == [{'stage': 'promote_dependencies', 'error': 'task table locked'}]
+    [escalation] = pending_promotion_escalations(stack.root)
+    assert 'stage=promote_dependencies' in escalation.detail
+    assert f'task_id={dependent}' in escalation.detail
+    await _assert_held(stack, held)
+
+    _ok(await stack.call('add_dependency', id=dependent, depends_on=held))
+
+    await _assert_promoted(stack, held, by='dependent', ref=dependent)
+
+
+# -- a citation from another project (decision 14 across projects, task 11541) ----------------------
+
+
+async def _assert_promoted_from(two_projects: TwoProjects, held: str, dependent: str) -> None:
+    ref = f'other:{dependent}'
+    await _assert_promoted(two_projects.home, held, by='dependent', ref=ref)
+    assert await _promoted_events(two_projects.home) == [{'task_id': held, 'by': 'dependent', 'ref': ref}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['pending', 'in-progress'])
+async def test_a_qualified_edge_from_a_waiting_task_in_another_project_promotes_the_held_task(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate], status: str,
+) -> None:
+    held = await _file_held(two_projects.home, 'The retry loop swallows the timeout')
+    dependent = await two_projects.other.seed('Ship the retry budget', {'files': [_FILE]}, status=status)
+
+    _ok(await two_projects.other.call('add_dependency', id=dependent, depends_on=f'proj:{held}'))
+
+    await _assert_promoted_from(two_projects, held, dependent)
+
+
+@pytest.mark.asyncio
+async def test_an_update_writing_external_deps_promotes_the_held_task(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate],
+) -> None:
+    held = await _file_held(two_projects.home, 'The retry loop swallows the timeout')
+    dependent = await two_projects.other.seed('Ship the retry budget', {'files': [_FILE]}, status='pending')
+
+    _ok(await two_projects.other.call(
+        'update_task', id=dependent, metadata=json.dumps({'external_deps': [f'proj:{held}']}),
+    ))
+
+    await _assert_promoted_from(two_projects, held, dependent)
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_citing_task_landing_on_pending_promotes_the_held_task(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate],
+) -> None:
+    held = await _file_held(two_projects.home, 'The retry loop swallows the timeout')
+    dependent = await two_projects.other.seed(
+        'Ship the retry budget', {'files': [_FILE], 'external_deps': [f'proj:{held}']}, status='deferred',
+    )
+    await _assert_held(two_projects.home, held)
+
+    _ok(await two_projects.other.call('set_task_status', id=dependent, status='pending'))
+
+    await _assert_promoted_from(two_projects, held, dependent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('citing', ['held', 'deferred'])
+async def test_a_citation_from_a_task_that_does_not_wait_promotes_nothing(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate], citing: str,
+) -> None:
+    held = await _file_held(two_projects.home, 'The retry loop swallows the timeout')
+    if citing == 'held':
+        dependent = await _file_held(two_projects.other, 'The tenant leaks into the log')
+    else:
+        dependent = await two_projects.other.seed('Ship the retry budget', {'files': [_FILE]}, status='deferred')
+
+    _ok(await two_projects.other.call('add_dependency', id=dependent, depends_on=f'proj:{held}'))
+
+    await _assert_held(two_projects.home, held)
+    assert await _promoted_events(two_projects.home) == []
+
+
+@pytest.mark.asyncio
+async def test_a_qualified_edge_within_the_same_project_promotes_without_deadlock(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate],
+) -> None:
+    home = two_projects.home
+    held = await _file_held(home, 'The retry loop swallows the timeout')
+    dependent = await home.seed('Ship the retry budget', {'files': [_FILE]}, status='pending')
+
+    _ok(await home.call('add_dependency', id=dependent, depends_on=f'proj:{held}'))
+
+    await _assert_promoted(home, held, by='dependent', ref=f'proj:{dependent}')
+
+
+@pytest.mark.asyncio
+async def test_a_citation_of_an_unknown_project_promotes_nothing_and_logs_a_warning_naming_it(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate], caplog: pytest.LogCaptureFixture,
+) -> None:
+    held = await _file_held(two_projects.home, 'The retry loop swallows the timeout')
+    dependent = await two_projects.other.seed('Ship the retry budget', {'files': [_FILE]}, status='pending')
+
+    caplog.set_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor')
+    answer = await two_projects.other.call('add_dependency', id=dependent, depends_on=f'nowhere:{held}')
+
+    _ok(answer)
+    assert 'post_write_warnings' not in answer
+    await _assert_held(two_projects.home, held)
+    assert any(
+        f'other:{dependent}' in record.getMessage() and 'nowhere' in record.getMessage()
+        for record in caplog.records if record.levelno == logging.WARNING
+    ), caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_filing_in_another_project_citing_a_held_task_promotes_it(
+    two_projects: TwoProjects, curator_creates: list[PreparedCandidate],
+) -> None:
+    held = await _file_held(two_projects.home, 'The retry loop swallows the timeout')
+
+    dependent = await two_projects.other.file_normal(
+        title='Ship the retry budget', description='Ship the retry budget: one observation.',
+        priority='medium', metadata=_followup(external_deps=[f'proj:{held}']),
+    )
+
+    await _assert_promoted_from(two_projects, held, dependent)

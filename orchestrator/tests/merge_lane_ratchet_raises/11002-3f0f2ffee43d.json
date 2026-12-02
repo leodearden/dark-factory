@@ -1,0 +1,30 @@
+{
+  "task_id": "11002",
+  "reason": "walk-back, containment and dispatch-anchor policy in remerge_base.py; the verify-base detector accepts the policy live tip beside the frozen-prefix tip",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/remerge_base.py",
+      "baseline": 40,
+      "current": 57
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_base_detector.py",
+      "baseline": 8,
+      "current": 10
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_base_detector.py::detect_verify_base_divergence",
+      "baseline": 3,
+      "current": 5
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5287,
+      "current": 5306
+    }
+  ]
+}

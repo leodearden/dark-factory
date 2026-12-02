@@ -518,6 +518,7 @@ async def _fake_create_wt(*_a, **_k):
 
 async def _fake_collect(
     _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend=None, endpoint_kind=None,
+    outcome,
 ):
     return EvalMetrics(
         composite_score=0.9, tests_pass=True, role_under_test=role, replay_frame=replay_frame,

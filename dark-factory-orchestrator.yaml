@@ -407,7 +407,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # The doc mirrors the ruff leg ONLY, never the check_bare_magicmock_config.py
 # tail: disjoint target list, and gate-internal rather than something a
 # contributor runs.
-lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
+lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
 #
 # DECIDED — skills/orchestrator.yaml (task 3554, deciding what task 3485
 # deferred). Supersedes 3485's "WHY NOT" block, which stood here as a
@@ -973,15 +973,17 @@ verify_admission_pytest_n: "8"
 # the in-flight work this knob protects.
 verify_admission_task_slots: 3
 
-# TASK-VERIFY ADMISSION ORDER (arrival; 2026-10-16, task 5629, PRD task beta of
-# plans/verify-admission-fifo-prd.md). Grant waiters in arrival order within a
-# role class instead of the unordered poll. This is a TAIL fix only, not a
-# mean-duration or throughput change. Prediction to check against the recorded
-# verify_admission_plan events (rows with order='arrival'): mean plan completion
-# unchanged, median about +35% (the expected cost, not a regression), p90 about
-# -30%, maximum wait about 34h -> 12h. Revert by setting 'unordered' (green
-# tier: applies at the next reload_config or restart).
-verify_admission_order: arrival
+# TASK-VERIFY ADMISSION ORDER (priority; 2026-12-01, task 8261,
+# plans/priority-at-later-gates-prd.md 6.3). Within a role class, waiters go by
+# task_priority.order_key: tier, pin order, then age. Until the scheduler's lookup
+# supplies age_anchor (that PRD's α2), age runs from the plan's arrival, so a task
+# back for another verify re-enters its tier at the back. A leg below 'high' rises
+# one tier per verify_admission_priority_age_secs waited since its plan arrived. That
+# period is what scripts/verify_admission_promotion_period.py printed for
+# 2026-11-17..2026-12-01: n=784 task-role legs, p95 2404 s, rounded up to the hour.
+# Roll back by setting 'arrival' (green tier: applies at the next reload_config).
+verify_admission_order: priority
+verify_admission_priority_age_secs: 3600
 
 # Run each verify leg in its own weighted cgroup scope, a sibling of this unit
 # under app.slice, so agents stop losing thread-for-thread to verify xdist
@@ -1430,6 +1432,17 @@ usage_cap:
   # id added here stays in the general scope until the next restart.
   scoped_cap_models: [claude-fable-5, claude-fable-5-1, claude-fable-5-2]
 
+# One-week trial (task 10452, caching-gap study 2026-11-16 lever 3, approved by
+# Leo): reviewer sessions write message content to the prompt cache at the
+# five-minute rate instead of the one-hour rate. Tools and the system prompt
+# stay at one hour, so the role prefix other sessions read is unaffected.
+# Do not add `judge` (see the judge comment in
+# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke) and do not
+# set CLAUDE_CODE_PROMPT_CACHE_TTL, which would shorten the role prefix too.
+role_env_overrides:
+  reviewer_comprehensive:
+    CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
+
 # Project root (absolute path)
 project_root: "${PROJECT_ROOT:/home/leo/src/dark-factory}"
 
@@ -1601,6 +1614,14 @@ merge_train_max_members: 3
 # Trade-off: a merge's full-breadth verify is slower wall-clock (modules
 # serialized), accepted against the oversubscription-flake churn it removes.
 merge_verify_max_concurrent_modules: 1
+
+# Detached merge-lane main-health probes run one at a time
+# (orchestrator/src/orchestrator/main_probe_turns.py::MainProbeTurns). The
+# merge verify and the synchronous probe are not counted, and the probes run at
+# role merge, so they never wait on task admission. Green tier: live-tunable
+# via mcp__escalation__reload_config. Design:
+# plans/verify-oversubscription-control-prd.md §10.
+deferred_main_probe_max_concurrent: 1
 
 # Verify-result cache in log mode for both roles: plans/verify-result-cache-prd.md § Modes and rollout, A3.
 # The code default stays off; merge 'on' waits for epsilon (task 5655).
@@ -1826,22 +1847,14 @@ convert_to_blocked_enforce: true
 # window. Restart-only, so it goes live at the next fleet restart.
 workflow_exit_contract_enforce: true
 
-# INTERIM (Leo 2026-11-13): raise the starvation watchdog's lock_refused/dual
-# threshold from the default 50 so a task must be refused in more scans before
-# it is announced. That cuts the post-restart bursts of the auto-pin cap L1
-# (plans/starvation-cap-study-2026-11-12.md). The cap itself stays 3. Task 9636
-# makes that L1 change-driven and restart-safe, and DELETES this block when it
-# lands. Green tier: applied with reload_config.
-starvation_watchdog:
-  skip_threshold: 150
-
 psi_admission:           # PRD plans/load-throttle-harmonisation-prd.md §6.2 (2026-09-08)
   mem_some_avg10: 15.0
   mem_full_avg10: 3.0
-  io_some_avg10: 40.0
+  io_full_avg10: 8.0      # PRD §6.2 amendment of 2026-11-26 (Leo's ruling, task 11899)
   runqueue_ratio: 6.0     # calibrated: plans/load-threshold-calibration-2026-11-03.md (esc-5219-1)
   min_inflight_floor: 3
   # cpu_some_avg10 and own_cpu_some_avg10 deliberately absent: off (D1, D2)
+  # io_some_avg10 absent: off by code default since the 2026-11-26 amendment (io_full replaces it)
 
 # Task 5057 (deep-chain canary; plans/deep-merge-ahead-prd.md), Leo's ruling B of
 # 2026-10-20: carry the flip (carrier 7619) one week after reify's canary 3189.

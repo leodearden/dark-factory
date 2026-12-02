@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import subprocess
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -150,6 +151,7 @@ def _laptop_decision() -> DispatchDecision:
         runner='laptop', reason='remote', tip_sha=_TIP, base_sha=_BASE,
         remote_wall_secs=1.0, lease_held_secs=1.5, cross_check=None,
         red_confirmed_locally=None, remote_wait_secs=0.5,
+        recorded_at=datetime(2026, 12, 1, 9, 30, tzinfo=UTC),
     )
 
 

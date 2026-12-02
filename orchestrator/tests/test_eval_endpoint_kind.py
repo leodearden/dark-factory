@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 from _campaign_gate_helpers import eval_base_config
 from _eval_workflow_cell import executor_task, stub_workflow_cell
+from shared.vllm_bridge_route import bridge_upstream
 
 from orchestrator.evals import configs, runner
 from orchestrator.evals.configs import (
@@ -117,6 +118,19 @@ def test_every_harness_other_than_claude_and_pi_runs_against_a_vendor_cloud():
 
 def test_a_bare_config_defaults_to_native_anthropic():
     assert EvalConfig('x', 'claude', 'opus', 'high').endpoint_kind is EndpointKind.NATIVE_ANTHROPIC
+
+
+def test_a_claude_config_bypasses_the_vllm_bridge_exactly_when_a_vendor_serves_it():
+    claude_configs = [
+        c for c in [*_every_registered_config(), *VLLM_EVAL_CONFIGS] if c.backend == 'claude'
+    ]
+    for cfg in claude_configs:
+        # vLLM configs gain their URL only at run time (`orchestrator eval --vllm-url`).
+        env = {**cfg.env_overrides, 'ANTHROPIC_BASE_URL': 'http://vllm:8000'}
+        bypasses = bridge_upstream(env) is None
+        assert bypasses == (cfg.endpoint_kind is EndpointKind.VENDOR_CLOUD), cfg.name
+    kinds = {c.endpoint_kind for c in claude_configs}
+    assert {EndpointKind.VENDOR_CLOUD, EndpointKind.SELF_HOSTED_VLLM} <= kinds
 
 
 _TASK_PATH = Path('/fake/task.json')

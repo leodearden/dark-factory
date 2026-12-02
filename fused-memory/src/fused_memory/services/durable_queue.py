@@ -52,6 +52,9 @@ logger = logging.getLogger(__name__)
 # placeholder and ensures correctness across all SQLite versions.
 _DELETE_DEAD_BATCH_SIZE = 500
 
+#: Every worker task's asyncio name starts with this, then its group id.
+WORKER_TASK_NAME_PREFIX = 'dq-worker-'
+
 # Exception class names (matched by walking type(exc).__mro__, so subclasses
 # match too) treated as transient and granted the extended
 # transient_max_attempts retry budget instead of the plain max_attempts.
@@ -372,6 +375,8 @@ class DurableWriteQueue:
         self._worker_tasks: dict[str, list[asyncio.Task]] = {}
         # item id -> (group_id, instant the item was handed to execute_write)
         self._executing_started_at: dict[int, tuple[str, datetime]] = {}
+        self._started = False
+        self._start_lock = asyncio.Lock()
         self._closed = False
 
     # -- lifecycle ------------------------------------------------------------
@@ -391,11 +396,33 @@ class DurableWriteQueue:
         await self._migrate()
         async with self._access.write() as db:
             await db.execute(_CREATE_INDEX)
-        # Recover any items left in_flight from a previous crash
-        await self._recover_in_flight()
-        # Spin up workers for groups that have pending work
-        await self._start_workers_for_pending_groups()
         logger.info('DurableWriteQueue initialized at %s', db_path)
+
+    async def start(self) -> None:
+        """Recover in_flight rows to pending and start workers; idempotent.
+
+        The one call that flips in_flight rows to pending (INV-6: a row's status
+        matches its liveness, so it is reset only under the process that will
+        run it) and starts workers.  Before it, enqueue, enqueue_batch and
+        replay_dead only persist and return ids.  Concurrent calls serialize,
+        so recovery never runs after a worker has claimed a row.
+        """
+        async with self._start_lock:
+            if self._closed:
+                raise RuntimeError('DurableWriteQueue.start() after close()')
+            if self._access is None:
+                raise RuntimeError(
+                    'DurableWriteQueue.start() requires initialize(): the queue store is not open'
+                )
+            if self._started:
+                return
+            await self._recover_in_flight()
+            self._started = True
+            await self._start_workers_for_pending_groups()
+
+    @property
+    def started(self) -> bool:
+        return self._started
 
     async def _migrate(self) -> None:
         """Add columns that post-date a DB's creation.
@@ -421,7 +448,7 @@ class DurableWriteQueue:
         self._worker_tasks.clear()
         # Workers first: one cancelled inside a write unit rolls that unit
         # back, so a half-claimed item stays pending, and one cancelled
-        # mid-execute leaves its item in_flight for _recover_in_flight.
+        # mid-execute leaves its item in_flight for the next start().
         if self._access is not None:
             await self._access.close()
             self._access = None
@@ -504,7 +531,7 @@ class DurableWriteQueue:
 
     def _ensure_workers(self, group_id: str) -> None:
         """Spawn workers for group_id if not already running."""
-        if self._closed:
+        if self._closed or not self._started:
             return
         if group_id not in self._group_events:
             self._group_events[group_id] = asyncio.Event()
@@ -516,7 +543,7 @@ class DurableWriteQueue:
         needed = self._workers_per_group - len(alive)
         for _ in range(needed):
             task = asyncio.create_task(
-                self._worker_loop(group_id), name=f'dq-worker-{group_id}'
+                self._worker_loop(group_id), name=f'{WORKER_TASK_NAME_PREFIX}{group_id}'
             )
             alive.append(task)
         self._worker_tasks[group_id] = alive
@@ -689,9 +716,10 @@ class DurableWriteQueue:
         in a pool shared across every group.
 
         A raising hook is logged and swallowed. A value with no
-        ``write_op_id`` (``replay_from_store``, ``mem0_classify_and_add``) or a
-        row that could not be decoded is skipped silently: there is nothing to
-        join back to.
+        ``write_op_id`` (``replay_from_store``, or a ``mem0_classify_and_add``
+        row enqueued before each extracted fact carried its own id) or a row
+        that could not be decoded is skipped silently: there is nothing to join
+        back to.
         """
         if self._on_terminal is None or not write_op_id:
             return
@@ -750,9 +778,10 @@ class DurableWriteQueue:
         That guard is right for the journal write-back, which has nothing to
         join an outcome back to without a key. It is wrong for an alarm, which
         needs no join key at all — and inheriting it would silently exempt
-        every ``mem0_classify_and_add`` (one per extracted fact per episode)
-        and every ``replay_from_store`` from the only push signal they have.
-        Those deaths currently reach nothing but a WARNING log.
+        every ``replay_from_store`` and every legacy ``mem0_classify_and_add``
+        row (one enqueued before each extracted fact carried its own
+        ``_write_op_id``) from the only push signal they have, leaving their
+        deaths to a WARNING log.
 
         A raising hook is logged and swallowed. Unlike the journal write-back,
         a raise here would not merely lose one record: it escapes

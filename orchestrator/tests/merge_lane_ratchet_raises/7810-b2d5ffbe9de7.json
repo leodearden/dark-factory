@@ -1,0 +1,24 @@
+{
+  "task_id": "7810",
+  "reason": "Task 7810 review amendment (suggestion 2): startup recovery must not finalize 'done' a second time a request whose live resolve already wrote its 'done' merge_finalized row but whose journal removal failed, which would double-count the landing in every throughput reader. queue_store.py gains the guard: one new if in _finalize_dropped_landing (+1) and the new helper _finalized_done (+1), a cross-run request-keyed read of the latest merge_finalized row.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/queue_store.py",
+      "baseline": 83,
+      "current": 85
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/queue_store.py::_finalize_dropped_landing",
+      "baseline": 6,
+      "current": 7
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5611,
+      "current": 5613
+    }
+  ]
+}

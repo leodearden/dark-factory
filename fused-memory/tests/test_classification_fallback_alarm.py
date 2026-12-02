@@ -11,6 +11,7 @@ import pytest
 
 from fused_memory.middleware import _folded_escalation
 from fused_memory.models.enums import ClassificationFallback
+from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
 from fused_memory.services import classification_fallback_alarm
 from fused_memory.services.classification_fallback_alarm import (
     ANCHOR_TASK_ID,
@@ -193,7 +194,7 @@ class TestFailSoft:
         message = warning.getMessage()
         assert 'p1' in message
         assert str(DEFAULT_THRESHOLD) in message
-        assert 'MemoryService.set_known_projects' in message
+        assert KNOWN_PROJECTS_REMEDY in message
 
     @pytest.mark.asyncio
     async def test_a_burst_logs_exactly_one_error_line(self, alarm, caplog):

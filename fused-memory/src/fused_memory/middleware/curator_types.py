@@ -284,6 +284,8 @@ class CuratorDecision:
     # The corpus streams whose read failed for this candidate: see
     # PoolWithheld.unavailable_streams.
     unavailable_streams: tuple[str, ...] = ()
+    # See PoolWithheld.every_stream_refused.
+    every_stream_refused: bool = False
     # The curator's fast-path hint for a create (judging the candidate) or a
     # combine (judging the rewrite). Applied to a created task's metadata by
     # fused_memory/middleware/curator_complexity_hint.py.
@@ -306,6 +308,9 @@ class CuratorDecision:
                 f'action={self.action!r} defer_error={self.defer_error!r}'
             )
         _require_pool_streams(self.unavailable_streams, 'CuratorDecision')
+        _require_refusal_census(
+            self.every_stream_refused, self.unavailable_streams, 'CuratorDecision',
+        )
         if self.complexity_hint not in (None, SIMPLE_COMPLEXITY):
             raise ValueError(
                 f'CuratorDecision.complexity_hint must be None or {SIMPLE_COMPLEXITY!r}, '
@@ -371,6 +376,7 @@ class CuratorDecision:
             'cost_usd': self.cost_usd,
             'defer_reason': self.defer_reason,
             'unavailable_streams': list(self.unavailable_streams),
+            'every_stream_refused': self.every_stream_refused,
             'complexity_hint': self.complexity_hint,
             'vetoed_action': self.vetoed_action,
             'defer_error': self.defer_error,
@@ -473,6 +479,11 @@ class PoolWithheld:
     anything: an outage is a fact about the pool whether or not it was also
     truncated.
 
+    ``every_stream_refused`` is True when every stream the assembly attempted
+    refused this candidate's input (``task_curator.py::EmbedderRefusal``), so
+    no stream read the corpus and ``unavailable_streams`` lists exactly the
+    refused streams.
+
     An empty census renders nothing: a pool that fit says nothing about
     fitting, exactly as a complete result surface carries no delta.
     """
@@ -482,8 +493,11 @@ class PoolWithheld:
     lower_bounds: tuple[str, ...] = ()
     unavailable_streams: tuple[str, ...] = ()
 
+    every_stream_refused: bool = False
+
     def __post_init__(self) -> None:
         _require_pool_streams(self.unavailable_streams, 'PoolWithheld')
+        _require_refusal_census(self.every_stream_refused, self.unavailable_streams, 'PoolWithheld')
 
     @property
     def total(self) -> int:
@@ -543,6 +557,17 @@ def _require_pool_streams(names: tuple[str, ...], owner: str) -> None:
         raise ValueError(
             f'{owner}.unavailable_streams names unknown streams {unknown!r}; '
             f'valid streams are {list(POOL_SOURCES)!r}'
+        )
+
+
+def _require_refusal_census(
+    every_stream_refused: bool, unavailable_streams: tuple[str, ...], owner: str,
+) -> None:
+    """Refuse an ``every_stream_refused`` census that names no refused stream."""
+    if every_stream_refused and not unavailable_streams:
+        raise ValueError(
+            f'{owner}.every_stream_refused requires the refused streams in unavailable_streams, '
+            f'got unavailable_streams={unavailable_streams!r}'
         )
 
 
@@ -677,31 +702,55 @@ def item_count_of(metadata: Mapping[str, Any]) -> int:
 # tokens whatever it contains.
 EMBEDDING_INPUT_MAX_BYTES: Final = 8_000
 
+# The event a cut embedding input logs: see clip_for_embedding.
+EMBEDDING_INPUT_CLIPPED_EVENT: Final = 'curator_types.embedding_input_clipped'
 
-def clip_for_embedding(text: str) -> str:
+
+def clip_for_embedding(text: str, *, subject: str | None = None) -> str:
     """Cut *text* to at most ``EMBEDDING_INPUT_MAX_BYTES`` UTF-8 bytes, never splitting a character.
 
     The one bound every curator embedding input goes through: stored and query
     vectors are comparable only if both sides are cut alike. Never raises, and
     always drops a lone surrogate, which UTF-8 cannot encode and the OpenAI
     client refuses before sending, however short the text.
+
+    A cut emits one ``EMBEDDING_INPUT_CLIPPED_EVENT`` census fact naming
+    *subject*, so the cut population is measurable. It counts bytes, never
+    characters: ``utils/clip_disclosure.py::clip_text`` cuts characters and
+    would lose the guarantee that the bytes bound the tokens.
     """
     encoded = text.encode('utf-8', 'ignore')
-    return encoded[:EMBEDDING_INPUT_MAX_BYTES].decode('utf-8', 'ignore')
+    if len(encoded) <= EMBEDDING_INPUT_MAX_BYTES:
+        return encoded.decode('utf-8')
+    clipped = encoded[:EMBEDDING_INPUT_MAX_BYTES].decode('utf-8', 'ignore')
+    before = len(encoded)
+    kept = len(clipped.encode('utf-8'))
+    logger.info(
+        '%s subject=%s bytes_before=%d bytes_kept=%d',
+        EMBEDDING_INPUT_CLIPPED_EVENT,
+        subject,
+        before,
+        kept,
+        extra={'subject': subject, 'bytes_before': before, 'bytes_kept': kept},
+    )
+    return clipped
 
 
-def embedding_text(title: str, description: str, files_to_modify: list[str]) -> str:
+def embedding_text(
+    title: str, description: str, files_to_modify: list[str], *, subject: str | None = None,
+) -> str:
     """Compose the text every curator corpus embedding is computed over, bounded by :func:`clip_for_embedding`.
 
     Single owner: a caller comparing cosine scores against stored tasks must
-    compose its query with this, or the scores are not comparable.
+    compose its query with this, or the scores are not comparable. *subject*
+    names the input in the cut census fact.
     """
     parts = [title]
     if description:
         parts.append(description)
     if files_to_modify:
         parts.append('\n'.join(files_to_modify))
-    return clip_for_embedding('\n\n'.join(parts))
+    return clip_for_embedding('\n\n'.join(parts), subject=subject)
 
 
 def clip_for_prompt(text: str, cap: int) -> str:

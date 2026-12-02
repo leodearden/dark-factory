@@ -9,6 +9,8 @@ from _review_fixtures import review_issue
 
 from orchestrator.agents.triage import suggestion_hash
 from orchestrator.review_suggestions.curator_intake import (
+    REVIEW_SUGGESTIONS_SPAWN_CONTEXT,
+    review_suggestion_parent,
     review_suggestion_submit_arguments,
 )
 
@@ -72,3 +74,28 @@ def test_suggestion_missing_optional_keys_still_yields_arguments() -> None:
     assert arguments['description'] == 'only a description'
     with pytest.raises(ValueError):
         json.loads(arguments['details'])
+
+
+def test_the_parent_reader_parses_what_the_writer_wrote() -> None:
+    metadata = _arguments(review_issue('alpha'))['metadata']
+
+    assert metadata['spawn_context'] == REVIEW_SUGGESTIONS_SPAWN_CONTEXT
+    assert review_suggestion_parent(metadata) == TASK_ID
+
+
+@pytest.mark.parametrize('spawned_from', [5494, ' 5494 '])
+def test_the_parent_is_normalised_to_a_bare_task_id(spawned_from: object) -> None:
+    metadata = {'spawn_context': 'review_suggestions', 'spawned_from': spawned_from}
+
+    assert review_suggestion_parent(metadata) == '5494'
+
+
+@pytest.mark.parametrize('metadata', [
+    {'spawn_context': 'agent_followup', 'spawned_from': '5494'},
+    {'spawned_from': '5494'},
+    {'spawn_context': 'review_suggestions'},
+    {'spawn_context': 'review_suggestions', 'spawned_from': None},
+    {'spawn_context': 'review_suggestions', 'spawned_from': ''},
+])
+def test_a_task_no_review_spawned_has_no_parent(metadata: dict) -> None:
+    assert review_suggestion_parent(metadata) is None

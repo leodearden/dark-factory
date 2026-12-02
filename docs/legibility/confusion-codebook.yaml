@@ -3268,6 +3268,13 @@ entries:
     origin_phase: ops
     manifested_phase: ops
     note: watcher-rearm.sh was launched with --timeout 3600 and exited 137 (killed by the harness) during the blocking L1 wait, consistent with the entry's documented Bash-kill-of-long-wait mismatch. Digest is thin (n_user_turns 0, guard trips with empty detail), so this is a partial match.
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 8f93b2c4-05db-487d-9148-d3f5fa9fede6/subagents/agent-a4738256f684ab174
+    origin_phase: ops
+    manifested_phase: ops
+    note: 'The watcher''s wait loop runs into the harness''s Bash time limits: a chained `sleep 240` is blocked, and the agent then improvises liveness checks (`pgrep`, `tail --pid`) inside 119s timeouts. This matches the entry''s 2-min Bash kill and improvised liveness-check mechanisms, though the digest concerns a merge-test sweep watcher rather than the escalation watcher.'
+    evidence_quote: 'Blocked: sleep 240 followed by: cd /home/leo/src/dark-factory/data/rotating-merge-test-schedule-2026-12-01/U1b ls -la sweep_j* tail -1 sweep_journal.txt cut -c1-60. To wait for a condition, use Monitor with an until-loop'
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261031
@@ -3866,6 +3873,13 @@ entries:
     origin_phase: unknown
     manifested_phase: review
     note: StructuredOutput call at turn 24 was rejected with 'must be integer' for /matches/1/reviewer_issue_index. This is the one-shot sub-agent output-protocol shape trap described by this entry.
+  - date: '2026-11-29'
+    project: dark_factory
+    session: 95b1e3a9-8a34-4094-8cd7-d6892be6e697
+    origin_phase: recon
+    manifested_phase: recon
+    note: 'Two StructuredOutput calls failed in a recon sub-agent: one was unparseable JSON (2730 bytes, apparently truncated or malformed), and one failed schema validation because a matches entry lacked required fields. This is a StructuredOutput shape failure. It does not show the double-wrap root cause the entry describes.'
+    evidence_quote: 'Output does not match required schema: /matches/3: must have required property ''confidence'', /matches/3: must have required property ''reasoning'''
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -14388,6 +14402,99 @@ entries:
     manifested_phase: unknown
     note: The df_guard signal fired once, but the Guard Trips section renders only a bare 'blocked:' template. The matched or blocked text is dropped, so the guard cannot be identified from the digest.
     evidence_quote: '- (record 4) blocked:'
+  - date: '2026-11-29'
+    project: dark_factory
+    session: e3d2e24c-fdf9-4ac5-b483-68ead012a434/subagents/agent-abe1111a7317b90bf
+    origin_phase: ops
+    manifested_phase: ops
+    invariant_violated: structured-facts-at-failure
+    note: The digest renders guard trips and not-found signals as bare templates. The guard lines end at 'blocked:' with no matched substring, and the not-found lines are bare error-class strings with no context.
+    evidence_quote: '- (record 291) blocked:'
+  - date: '2026-11-29'
+    project: dark_factory
+    session: faae62ef-4536-46b8-90fb-1cbb5ce8ade9
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Every Guard Trips line renders as a bare 'blocked:' template with no matched substring after the colon, so the digest drops the evidence that would show what was blocked.
+    evidence_quote: '- (record 55) blocked:'
+  - date: '2026-11-29'
+    project: dark_factory
+    session: a7b72ac6-8f2e-4ae6-a207-81d3816d0e89
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Guard trips render as 'blocked:' with the matched text missing, so the digest drops the substring that identified the signal. The not_found lines are similarly reduced to bare 'does not exist' fragments.
+    evidence_quote: '- (record 151) blocked:'
+  - date: '2026-11-29'
+    project: dark_factory
+    session: f7cb0d09-b6df-4ee6-bdd2-1b05ef09a746
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Three df_guard trips are rendered as bare 'blocked:' lines with no matched text, so the digest drops the substring that triggered each guard.
+    evidence_quote: '- (record 50) blocked:'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 2af21431-fb7e-45f3-8ee0-5230f9fefe58
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: structured-facts-at-failure
+    note: 'Guard trips and not-found signals render as bare templates: ''blocked:'' has no matched substring, and ''does not exist'' appears without the path or token that matched.'
+    evidence_quote: '- (record 59) blocked:'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: fc2212a6-daf3-4f50-8137-d0b8f70a44a2/subagents/agent-a90ad29fde585afec
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The Guard Trips section renders record 70 as a bare template with the matched substring and block reason missing, even though the Error Neighborhoods section for the same record shows the full blocked-sleep message. This is the bare-template rendering defect the entry names.
+    evidence_quote: '- (record 70) blocked:'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 923cb642-d610-4df8-8325-722df5169603/subagents/agent-ac3c02d5cd39168e0
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: no-silent-fail-soft
+    note: The digest renders the guard trips as empty 'blocked:' lines and the not-found signals as the bare template 'no such file or directory', with no matched substring or path. This is the bare-template rendering the entry describes.
+    evidence_quote: '- (record 17) blocked:
+
+      - (record 31) blocked:
+
+
+      ## Error Neighborhoods
+
+      - (record 45) mcp__jazz_crowd__TaskStop({}) -> <tool_use_error>Error: No such tool available: mcp__jazz_crowd__TaskStop</tool_use_error>
+
+
+      ## Not Found
+
+      - (record 114) no such file or directory
+
+      - (record 127) no such file or directory'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 923cb642-d610-4df8-8325-722df5169603
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Guard trip rows render as bare 'blocked:' with the matched substring missing, matching the title's mechanism of guard signals rendered as bare templates.
+    evidence_quote: '- (record 47) blocked:'
+  - date: '2026-12-01'
+    project: dark_factory
+    session: dcdd4229-e91c-4a49-abe1-1fe557b5f8a7
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: structured-facts-at-failure
+    note: The digest renders the guard trip and the not-found signals as bare templates with the matched substring missing. The guard line ends at 'blocked:' with no reason, and the not-found lines carry only the generic phrase.
+    evidence_quote: '- (record 722) blocked:
+
+
+      ## Not Found
+
+      - (record 60) no such file or directory'
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 9ab84843-33c1-42dc-ad44-78f0a62db6e5
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The guard trip renders as a bare 'blocked:' template with no matched detail after the colon, which is the bare-template pattern this entry names. The digest is a single line, so this rests on one observation.
+    evidence_quote: '- (record 69) blocked:'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -25161,6 +25268,63 @@ entries:
     manifested_phase: unknown
     note: 'An orchestrated worktree task shows a ''no such file or directory'' not_found with no other diagnostic signal: tool_error, self_correct and df_guard are all 0.'
     evidence_quote: (record 686) no such file or directory
+  - date: '2026-11-29'
+    project: dark_factory
+    session: 25f6e61a-b36f-4993-8f27-b17772e06cf9
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated task running in a .worktrees/ cwd records repeated 'no such file or directory' not_found signals (records 61, 427, 596) with tool_error at 0 and no other diagnostic signal. The digest does not name the phase.
+    evidence_quote: '- (record 61) no such file or directory'
+  - date: '2026-11-29'
+    project: dark_factory
+    session: a7b72ac6-8f2e-4ae6-a207-81d3816d0e89
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree session (agent_class orchestrated-task, cwd .worktrees/6614) shows three not_found signals, and the only diagnostic text is a bare 'no such file or directory' with no path or command context. Phase cannot be determined from the digest.
+    evidence_quote: '- (record 236) no such file or directory'
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 2af21431-fb7e-45f3-8ee0-5230f9fefe58
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: structured-facts-at-failure
+    note: Orchestrated-task session with repeated 'no such file or directory' failures and no other diagnostic signal (tool_error 0, interrupt 0, designed_outcome 0).
+    evidence_quote: (record 33) no such file or directory
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 1c8f93b7-d774-4e6d-bb34-1dc62b872e5e
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session running in a .worktrees/ cwd logs six 'no such file or directory' not_found records, and the digest shows no other diagnostic signal beyond one tool_error. The digest does not show which phase the task was in, so both phase fields are unknown.
+    evidence_quote: (record 31) no such file or directory
+  - date: '2026-11-30'
+    project: dark_factory
+    session: da82d602-2712-462c-be02-6420063502a2
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task worktree session (cwd .worktrees/8075) whose only fired signals are not_found (4); tool_error, self_correct, df_guard, interrupt and designed_outcome all read 0. The digest contains no other diagnostic. The exact 'no such file or directory' string appears once, so 'repeated' is only partly shown; the other not-found lines are 'does not exist' and 'modulenotfounderror'. Phase is unsupported by the digest.
+    evidence_quote: (record 59) no such file or directory
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 68a21e24-932e-4c40-86bb-b7d3f9dac01d/subagents/agent-aa9a01821fc72e9e3
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Digest shows an orchestrated-task sub-agent (0 user turns) logging repeated not-found errors with no other diagnostic signal, which is the symptom this entry names. The digest does not show the underlying cause, so phases are unknown.
+    evidence_quote: (record 189) no such file or directory
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 36aff8ef-11d9-4354-90ac-4a0ae652c1d5
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree task with six not_found signals, all 'does not exist' or 'no such file or directory', and no other diagnostic signal. The agent probed .task/iterations.jsonl in a worktree where it is absent.
+    evidence_quote: 'wc: .task/iterations.jsonl: No such file or directory'
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 9480549d-f050-48ce-acd5-dabe0e4052a9
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session in a task worktree (cwd .worktrees/4037) records repeated 'no such file or directory' not-found signals, while tool_error, self_correct, and interrupt are all zero. The digest gives no phase evidence, so both phases are unknown.
+    evidence_quote: '- (record 33) no such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -26097,6 +26261,17 @@ entries:
     evidence_quote: '## Retry Loops
 
       - Bash x3: {"command": "cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 1 --timeout 3600", "description": "Wait for next L1 escalation", "timeout": 3660000}'
+  - date: '2026-11-29'
+    project: dark_factory
+    session: edb02a7c-5e8f-4da7-9b73-b73c98906c78
+    origin_phase: ops
+    manifested_phase: ops
+    note: The digest's Retry Loops bucket lists the watcher's designed watcher-rearm.sh re-arm calls, which return the declared CEILING exit 124 and are tagged designed-outcome, as retry loops.
+    evidence_quote: '## Retry Loops
+
+      - mcp__escalation__get_pending_escalations x3: {"compact": true, "level": 2}
+
+      - Bash x5 (3 designed-outcome results: [exit 124] [watcher-rearm-declared]): {"command": "cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 1 --timeout 3600", "timeout": 3660000}'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -26520,6 +26695,13 @@ entries:
     manifested_phase: unknown
     note: Agent repeatedly polls background test runs (step-2 and step-4 logs) with foreground Bash tail calls instead of a blocking wait primitive. The digest names the polling pattern but not the phase, so phases are unknown.
     evidence_quote: 'Bash x4: {"command": "tail -c 300 /tmp/6748-step2.log", "description": "Check step-2 test progress"}'
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 8f93b2c4-05db-487d-9148-d3f5fa9fede6/subagents/agent-a4738256f684ab174
+    origin_phase: ops
+    manifested_phase: ops
+    note: The watcher busy-polls a long-running background process (pid 3190349) through repeated foreground Bash calls wrapping `timeout ... tail --pid`, rather than using a blocking wait primitive. The harness itself directs the agent to Monitor or run_in_background.
+    evidence_quote: 'Bash x4: {"command": "timeout 118 tail --pid=3190349 -f /dev/null; date -u +%T; tail -1 /home/leo/src/dark-factory/data/rotating-merge-test-schedule-2026-12-01/U1b/sweep_journal.txt | cut -c1-25", "timeout": 120000}'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -29746,6 +29928,34 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: A read-only git inspection (merge-base --is-ancestor, status) was denied by don't-ask mode. The digest does not show the verify-failure diagnosis or the blind-guess follow-on that the entry title also names, so this is a partial match on the denial mechanism only.
+    evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
+  - date: '2026-11-29'
+    project: dark_factory
+    session: 2b149f46-b064-4af4-a6d0-02d2fc54aece
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session (agent_class orchestrated-task, n_user_turns 0) is denied read-only git inspection (git ls-tree on main) under don't-ask mode, then keeps probing for the test file with Grep, Glob, and git show, which all return not-found or timeouts. The digest does not establish the phase, so both phases are unknown.
+    evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 9989cf81-18b1-4a66-a798-2a8330f9b984
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Digest shows an orchestrated-task sub-agent's read-only git log Bash call denied under don't-ask mode, the mechanism this entry names. The digest does not show the verify-failure diagnosis or blind guessing from the title, and it gives no phase evidence.
+    evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
+  - date: '2026-12-01'
+    project: dark_factory
+    session: de3230a6-6a38-4b97-a32c-e90c87e08f9a
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: An orchestrated-task session's read-only `git ls-tree` Bash call was denied by don't-ask permission mode, and the agent then fell back to guessing paths and globbing, which is the mechanism this entry names.
+    evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
+  - date: '2026-12-01'
+    project: dark_factory
+    session: c2b6bb9b-1dea-4fe0-8c61-2e62475e62b4
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session has its read-only git inspection Bash calls denied in don't-ask mode (records 43 and 70), matching the entry's named mechanism. The digest does not show a verify failure or the phase, so both phases are unknown.
     evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
   filed_tickets:
   - ticket: null
@@ -48368,6 +48578,90 @@ candidates:
   finding_tags:
   - h10
   - kind:confusion
+- id: cand-20261129-1
+  title: Ruff isort autofix misgroups an import of a not-yet-existing first-party module as third-party
+  cause: The test imports fused_memory.server.delete_tombstone, which does not exist on disk, so ruff cannot resolve it as first-party. Its proposed --fix moves that import into the third-party block next to pytest, which is wrong. An agent that applies the autofix bakes a misleading grouping into the file and may treat the lint error as the defect when the real gap is the missing module.
+  area: lint/test-harness import classification
+  first_seen: '2026-11-29'
+  disposition: pending
+  sightings:
+  - date: '2026-11-29'
+    project: dark_factory
+    session: 1ac5e1e4-8d28-49bc-a335-c57685eb7848
+    origin_phase: implement
+    manifested_phase: verify
+    evidence_quote: 'E   ModuleNotFoundError: No module named ''fused_memory.server.delete_tombstone''
+
+      I001 [*] Import block is un-sorted or un-formatted
+
+      ...
+
+      +from fused_memory.server.delete_tombstone import MCP_DELETE_MEMORY_DELETER'
+- id: cand-20261129-2
+  title: Guard trips in watcher session carry no block reason, leaving the agent unable to tell why a call was refused
+  cause: The df_guard blocked more than once (seven trips) with an empty reason field, so the watcher sees a refusal with no stated cause and must retry or route around it blindly. Whether the reason is missing from the guard's output or dropped by the digest is not visible from this digest alone.
+  area: guards
+  first_seen: '2026-11-29'
+  disposition: pending
+  sightings:
+  - date: '2026-11-29'
+    project: dark_factory
+    session: 2ff2ffd1-6ca2-47e5-80fe-ccb6bbedea88/subagents/agent-ac4354cab2aab30ca
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: '- (record 28) blocked:'
+- id: cand-20261129-3
+  title: Background-wait tool rejects a task ID the agent holds, and the agent then parses the raw task output file as JSON
+  cause: The agent calls mcp__t3-code__t3_background_wait with a task ID it believes is running. The tool rejects it because no running background work matches, and its error says the ID belongs to another kind of run. The agent then reads the task's raw .output file and assumes JSON, which fails to parse. The agent has no reliable map of which IDs belong to which background-work type, so each wrong guess costs a turn and pushes it toward ad-hoc file parsing.
+  area: orchestrator MCP background-task wait / background task output handling
+  first_seen: '2026-11-29'
+  disposition: pending
+  sightings:
+  - date: '2026-11-29'
+    project: dark_factory
+    session: e3d2e24c-fdf9-4ac5-b483-68ead012a434
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: '{"_tag":"OrchestratorMcpFailure","code":"invalid_request","message":"None of these IDs is running background work on this thread, so this request registers no wait for them. If the task already finished, read its output now. Otherwise pass the task ID of a background command or Monitor you started.'
+- id: cand-20261130-1
+  title: Unbounded background-output wait loop in Bash is killed with exit 137 and gives no deadline or partial-output signal
+  cause: The agent waited on a backgrounded task's output file with an open-ended `until [ -s file ]; do sleep 5; done` loop and no timeout. The Bash call was then killed (exit 137), so the agent could not tell whether the task hung, finished, or was reaped.
+  area: agent-harness
+  first_seen: '2026-11-30'
+  disposition: pending
+  sightings:
+  - date: '2026-11-30'
+    project: dark_factory
+    session: cee8ffc9-b9ba-4935-a354-039927648dcf
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'Bash({"command": "f=/tmp/claude-1000/-home-leo-src-dark-factory--worktrees-3322/cee8ffc9-b9ba-4935-a354-039927648dcf/tasks/bsuloqtuh.output; until [ -s \"$f\" ]; do sleep 5; done; tail -30 \"$f\"", "descri...) -> [exit 137] Exit code 137'
+- id: cand-20261130-2
+  title: Digest 'User Turns' section ingests assistant-authored citation quotes as user turns
+  cause: The digest pipeline reads an <assistant_citations> block (quoted assistant speech plus a pasted terminal transcript) inside a user record and renders it under User Turns with no speaker distinction, so assistant text and tool output appear as user input.
+  area: digest-extraction
+  first_seen: '2026-11-30'
+  disposition: pending
+  sightings:
+  - date: '2026-11-30'
+    project: dark_factory
+    session: 923cb642-d610-4df8-8325-722df5169603
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: '- (record 550) [assistant-quote-1] '
+- id: cand-20261130-3
+  title: Test helper docstring asserts a routing rule the upstream library does not follow, and the helper accepts any prompt name without validation
+  cause: The helper call_as_graphiti_does documents that graphiti routes every non-summary prompt to the medium model, but graphiti sends dedupe_edges.resolve_edge and both extract_attributes prompts at small. The helper's prompt_name parameter is untyped to the routed-prompt set, so the wrong docstring is never tested and an incorrect claim persists for the next reader.
+  area: test helpers / docstring contracts
+  first_seen: '2026-11-30'
+  disposition: pending
+  sightings:
+  - date: '2026-11-30'
+    project: dark_factory
+    session: f41f6be1-e9ca-4a5b-ab39-cf7781d9b6be
+    origin_phase: unknown
+    manifested_phase: review
+    evidence_quote: 'the helper `call_as_graphiti_does` accepts any prompt name. Its docstring says graphiti sends every prompt other than summaries at `medium`. That''s wrong for three prompts the same tests use: graphiti sends `dedupe_edges.resolve_edge` and both `extract_attributes` prompts at `small`.'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:

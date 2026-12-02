@@ -462,11 +462,11 @@ class TestSnapshotSampler:
 class TestCorpusSecretHygiene:
     """The committed artifacts must not carry credential material.
 
-    Load-bearing, not theatre: the healthy observation is captured from a real
-    ``CLAUDE_CONFIG_DIR`` whose ``.credentials.json`` holds a live OAuth access
-    token (``TaskConfigDir.write_credentials``).  The probe redacts at capture
-    time; this asserts over what is actually committed, so a later hand-edit
-    cannot reintroduce a token.
+    Load-bearing, not theatre: the committed healthy observations were captured
+    from a real ``CLAUDE_CONFIG_DIR`` while ``TaskConfigDir`` still wrote a live
+    OAuth access token to its ``.credentials.json``.  The probe redacts at
+    capture time; this asserts over what is actually committed, so a later
+    hand-edit cannot reintroduce a token.
     """
 
     # Synthetic, obviously-fake stand-ins for each real credential shape.

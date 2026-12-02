@@ -22,10 +22,12 @@ from typing import Any, Protocol
 from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
-from orchestrator.merge_lane.remerge_base import RemergeClaim
+from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import (
     CapPermit,
+    ChainPlan,
+    ChainResult,
     DeepPlacement,
     InflightEntrySlot,
     InflightVerifyResult,
@@ -39,6 +41,7 @@ from orchestrator.merge_lane.types import (
     VerifyBaseDivergence,
 )
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
+from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_verify_facts import ChainDepthReason
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
@@ -57,7 +60,9 @@ class DispatchCustody:
     requeue_from_verify: Callable[[RealMergeItem, InflightEntrySlot | None], Awaitable[None]]
     bench_from_verify: Callable[[InflightEntrySlot | None, RunnerUnavailable], Awaitable[None]]
     bench_unavailable_runner: Callable[[str, RunnerUnavailable], None]
-    adopt_head_on_tip_authority: Callable[[RealMergeItem], Awaitable[object]]
+    adopt_head_on_tip_authority: Callable[[RealMergeItem, VouchingVerdict], Awaitable[object]]
+    """``(tip, verdict)``: claim the head inside the green chain *tip*, which
+    then lands on *verdict* (tasks 3186, 7810)."""
     admission_halted: Callable[[], bool]
     requeue_built_item: Callable[[SpeculativeItem], None]
     retire_item: Callable[[str], None]
@@ -95,8 +100,15 @@ class ChainPlanning:
     feeds (λ, ``ChainPlanner``)."""
 
     probe_placement: Callable[[RealMergeItem], ProbeAttribution | None]
-    deep_chain_placement: Callable[[RealMergeItem, int, bool], Awaitable[DeepPlacement]]
-    """``(item, frontier_depth, verify_is_local)``; an external cancel propagates."""
+    deep_chain_placement: Callable[[RealMergeItem, int, bool], DeepPlacement]
+    """``(item, frontier_depth, verify_is_local)``: decide the chain and
+    reserve its links; never awaits."""
+    build_planned_chain: Callable[[RealMergeItem, ChainPlan], Awaitable[ChainResult | None]]
+    """Build a planned chain, bounded by ``chain_build_timeout_secs``; None
+    is the adjacent verify. The reservation is confirmed or released before
+    it returns, and an external cancel propagates after releasing it."""
+    decide_successor_base: Callable[[InflightEntrySlot], None]
+    """Decide what the merger held on the slot's entry stacks on."""
     note_tip_result: Callable[[ChainDepthReason | None, int, MergeOutcome | None], None]
     mark_next_dispatch_unchained: Callable[[Iterable[str]], None]
     end_chain_reservation: Callable[[str], None]
@@ -134,6 +146,8 @@ class DispatchRemerge:
     """``(task_id, reason, anchor)``: the ``speculative_discard`` row of a stale merge."""
     remerge: Callable[[MergeRequest, float | None, RemergeClaim], Awaitable[SpeculativeItem]]
     """``(req, started_monotonic, claim)``: re-merge *req* onto the claim's anchor."""
+    dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
+    """(item, main_sha): the base policy for *item* and whether its tree lacks the live tip (merge_lane/remerge_base.py::dispatch_anchor)"""
 
 
 @dataclass(frozen=True)

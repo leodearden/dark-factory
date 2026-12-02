@@ -8,7 +8,7 @@ BEFORE the mem0 await, and every crash-mid-write outcome resolves to a
 visible terminal row.
 
 Cloned from test_e2e_durable_queue.integrated_service, additionally wiring a
-real WriteJournal via set_write_journal.
+real WriteJournal at construction.
 """
 
 from __future__ import annotations
@@ -56,10 +56,8 @@ async def recovery_journal(tmp_path):
     yield journal
 
 
-async def _service_with_mocked_backends(mock_config) -> MemoryService:
-    """MemoryService with a real DurableWriteQueue and mocked backends, no journal wired."""
-    svc = MemoryService(mock_config)
-
+async def _start_with_mocked_backends(svc: MemoryService) -> MemoryService:
+    """Give *svc* mocked backends and a real DurableWriteQueue; its journal is whatever it was built with."""
     # Mock backends so we never hit real FalkorDB/Qdrant
     svc.graphiti = MagicMock()
     svc.graphiti.initialize = AsyncMock()
@@ -75,22 +73,38 @@ async def _service_with_mocked_backends(mock_config) -> MemoryService:
     svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
     svc.mem0.close = AsyncMock()
 
-    # Real initialize — creates DurableWriteQueue with real SQLite
+    # Real initialize — opens the DurableWriteQueue's real SQLite store
     await svc.initialize()
     return svc
 
 
 @pytest_asyncio.fixture
-async def recovery_service(mock_config, recovery_journal):
+async def recovery_service(mock_config, build_memory_service, recovery_journal):
     """MemoryService with real DurableWriteQueue + real WriteJournal, mocked backends."""
-    svc = await _service_with_mocked_backends(mock_config)
-
     # Real WriteJournal so intent bracketing + recovery hit real SQLite
-    svc.set_write_journal(recovery_journal)
+    svc = await _start_with_mocked_backends(
+        build_memory_service(mock_config, write_journal=recovery_journal)
+    )
 
     yield svc
 
     # svc.close() closes the wired write_journal too (see MemoryService.close)
+    await svc.close()
+
+
+@pytest_asyncio.fixture
+async def registered_recovery_service(
+    mock_config, build_memory_service, recovery_journal, tmp_path,
+):
+    """recovery_service with project 'dark_factory' registered at *tmp_path*, where its alarms file."""
+    svc = await _start_with_mocked_backends(build_memory_service(
+        mock_config,
+        write_journal=recovery_journal,
+        known_projects={'dark_factory': str(tmp_path)},
+    ))
+
+    yield svc
+
     await svc.close()
 
 
@@ -342,16 +356,14 @@ class TestAddMemoryTransientDeferral:
         assert intent['status'] == 'failed'
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('journal_kind', ['intent-dropping', 'none'])
     async def test_no_durable_intent_means_no_pending_claim(
-        self, mock_config, tmp_path, journal_kind
+        self, mock_config, build_memory_service, tmp_path
     ):
-        svc = await _service_with_mocked_backends(mock_config)
-        journal: WriteJournal | None = None
-        if journal_kind == 'intent-dropping':
-            journal = _IntentDroppingJournal(tmp_path / 'dropping-wj')
-            await journal.initialize()
-            svc.set_write_journal(journal)
+        journal = _IntentDroppingJournal(tmp_path / 'dropping-wj')
+        await journal.initialize()
+        svc = await _start_with_mocked_backends(
+            build_memory_service(mock_config, write_journal=journal)
+        )
         svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
         try:
             result = await svc.add_memory(
@@ -361,8 +373,7 @@ class TestAddMemoryTransientDeferral:
             )
             assert 'mem0_error' in result.message
             assert result.stores_pending_retry == []
-            if journal is not None:
-                assert await journal.get_mem0_intents(status='retrying') == []
+            assert await journal.get_mem0_intents(status='retrying') == []
         finally:
             await svc.close()
 
@@ -492,7 +503,7 @@ class TestAddMemoryTransientDeferral:
 
 
 class TestTheServiceOwnsItsRetryPolicy:
-    def test_the_injected_policy_is_the_one_it_reports(self, mock_config):
+    def test_the_injected_policy_is_the_one_it_reports(self, mock_config, build_memory_service):
         custom = Mem0RetryPolicy(
             initial_delay_seconds=5,
             max_delay_seconds=60,
@@ -501,17 +512,22 @@ class TestTheServiceOwnsItsRetryPolicy:
             backlog_alarm_age_seconds=120,
         )
 
-        assert MemoryService(mock_config, mem0_retry_policy=custom).mem0_retry_policy is custom
+        svc = build_memory_service(mock_config, mem0_retry_policy=custom)
 
-    def test_the_default_policy_is_reported_when_none_is_injected(self, mock_config):
-        assert MemoryService(mock_config).mem0_retry_policy is DEFAULT_MEM0_RETRY_POLICY
+        assert svc.mem0_retry_policy is custom
+
+    def test_the_default_policy_is_reported_when_none_is_injected(
+        self, mock_config, build_memory_service,
+    ):
+        svc = build_memory_service(mock_config)
+
+        assert svc.mem0_retry_policy is DEFAULT_MEM0_RETRY_POLICY
 
     @pytest.mark.asyncio
     async def test_the_backlog_check_escalates_a_backlog_older_than_the_policy_allows(
-        self, recovery_service, recovery_journal, tmp_path
+        self, registered_recovery_service, recovery_journal, tmp_path
     ):
-        svc = recovery_service
-        svc.set_known_projects({'dark_factory': str(tmp_path)})
+        svc = registered_recovery_service
         now = await _seed_a_stale_retrying_intent(svc, recovery_journal)
 
         filed = await svc.check_mem0_retry_backlog(now=now)
@@ -523,19 +539,14 @@ class TestTheServiceOwnsItsRetryPolicy:
 
     @pytest.mark.asyncio
     async def test_a_retry_pass_files_no_backlog_escalation(
-        self, recovery_service, recovery_journal, tmp_path
+        self, registered_recovery_service, recovery_journal, tmp_path
     ):
-        svc = recovery_service
-        svc.set_known_projects({'dark_factory': str(tmp_path)})
+        svc = registered_recovery_service
         now = await _seed_a_stale_retrying_intent(svc, recovery_journal)
 
         await svc.retry_due_mem0_intents(now=now)
 
         assert _escalation_records(tmp_path) == []
-
-    @pytest.mark.asyncio
-    async def test_the_backlog_check_without_a_journal_files_nothing(self, mock_config):
-        assert await MemoryService(mock_config).check_mem0_retry_backlog() == []
 
 
 async def _seed_a_stale_retrying_intent(svc, journal) -> datetime.datetime:
@@ -957,26 +968,6 @@ class TestRecoverMem0Intents:
         second = await svc.recover_mem0_intents()
 
         assert second == {
-            'scanned': 0,
-            'reconciled': 0,
-            'reissued': 0,
-            'deferred': 0,
-            'dead_lettered': 0,
-        }
-        svc.mem0.add.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_journal_unset_returns_zeroed_summary(self, mock_config):
-        """A MemoryService without a wired journal returns a zeroed summary, no error."""
-        svc = MemoryService(mock_config)
-        svc.mem0 = MagicMock()
-        svc.mem0.add = AsyncMock()
-        # No set_write_journal call → self._write_journal is None.
-        assert svc._write_journal is None
-
-        summary = await svc.recover_mem0_intents()
-
-        assert summary == {
             'scanned': 0,
             'reconciled': 0,
             'reissued': 0,

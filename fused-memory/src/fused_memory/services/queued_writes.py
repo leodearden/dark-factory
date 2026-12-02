@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
@@ -399,6 +400,23 @@ class QueuedMem0Fact:
     fact_text: str
     temporal_context: str | None = None
     unverified_claim: bool = False
+
+    @classmethod
+    def extracted(
+        cls,
+        envelope: WriteEnvelope,
+        *,
+        fact_text: str,
+        temporal_context: str | None,
+        unverified_claim: bool,
+    ) -> Self:
+        """A freshly extracted fact under its own write_op_id, so its retries upsert one write_ops row."""
+        return cls(
+            envelope=replace(envelope, write_op_id=str(uuid.uuid4())),
+            fact_text=fact_text,
+            temporal_context=temporal_context,
+            unverified_claim=unverified_claim,
+        )
 
     @property
     def written_text(self) -> str:

@@ -6272,6 +6272,7 @@ class BacklogIterator:
             taskmaster=self.harness.taskmaster,
             config=self.config,
             project_root=scope.project_root,
+            known_projects=self.harness.known_projects,
         )
 
         async with self._iteration_deadline(self.config.cycle_timeout_seconds):

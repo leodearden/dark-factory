@@ -122,6 +122,9 @@ survives any revert/reland of 3983.
   templated) are documented in 3983. Consequence: both kill-switches
   (`session_resume.enabled`, `resume_after_restart`) lose their stated
   purpose — their fate is decided in 3991.
+  Outcome (task 3991): `resume_after_restart` was deleted by task 5514;
+  `session_resume.enabled` is kept as a plain circuit-breaker, documented
+  in OPERATIONS.md §14 "Turning session resume off".
 - **D4 [LEO APPROVED]** — R3 is **not** retired. Order: Fix A (done) →
   verify 3727 actually deployed and writing archives (θ) → 3578 →
   reassess 3730/3733 (ι). Task 3989 (the decide-task) was cancelled
@@ -234,7 +237,7 @@ All satisfied at authoring time:
 |---|---|---|---|---|
 | `plans/session-resume-eligibility-seam-prd.md` (3727 done; 3728/3729/3730/3731/3733 pending) | this PRD gates | ordering: eligibility tuning must not outrun a working substrate | eligibility PRD owns its leaves; **this PRD owns the gates** (θ before 3578; ι reassesses 3730/3733 after) | θ, ι queued |
 | `plans/transcript-preservation-seam-prd.md` (3578, 3618, 3619) | this PRD gates | R3 revival = charter-stripping switch-on hazard (D1) | that PRD owns the restore; this PRD owns the Fix-A gate (wired: 3578 `depends_on` 3983) + the θ deployment gate (wired: 3578 `depends_on` θ) | wired |
-| `plans/warm-lane-session-resume-prd.md` | consumes correction | false-belief §9 site 3 ("resumed session runs under the pre-restart system prompt by construction") | 3991 (this programme) | queued |
+| `plans/warm-lane-session-resume-prd.md` | consumes correction | false-belief §9 site 3 ("resumed session runs under the pre-restart system prompt by construction") | 3991 (this programme) | done (task 3991) |
 | `plans/agent-liveness-telemetry-resume-prd.md` | adjacent | `invocations` schema additions (`resumed`, `session_id`, `sysprompt_sha`) | 3986 (this programme) produces; liveness PRD consumes | noted in 3986 |
 | escalation-l2-tiering machinery (tasks 1499/1504, landed) | this PRD amends | compact projection fields; `add_members_to_l2` write path; `find_pending_l2_by_root_cause` matching | α, β (this PRD) | queued |
 | task 3089 (pending, `/tmp` hygiene) | referenced | orphaned `/tmp/sysprompt_*.txt` producer-side fix (step-0 leftover) | 3089 | already filed — not duplicated here |

@@ -34,7 +34,12 @@ from fused_memory.reconciliation.prompts import (
     render_escalation_boundary_note,
     render_finding_provenance_section,
 )
+from fused_memory.reconciliation.recon_pool_map import (
+    CYCLE_SUMMARY_KIND,
+    CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
+)
 from fused_memory.reconciliation.recon_self_model import (
+    MCP_DELETE_MEMORY_DELETER,
     format_mem0_tombstone_deleters,
     render_entity_standing_decision_schema_section,
     render_marker_lifecycle_section,
@@ -1035,8 +1040,11 @@ metadata records every cited memory id, and keeps it whenever the lookup is inco
 The buffered-event deletion log shows THAT a Mem0 record was deleted, never WHY. Before \
 counting a swept id as a `mem0_evidentiary_anchor_deletion_pattern` occurrence, call \
 `get_memory_by_id` on it. A miss carrying a `tombstone` whose `deleter` is one of \
-{format_mem0_tombstone_deleters()} is a designed recon sweep — expected, not an anomaly — and \
-must not be flagged. Only an id with no tombstone, or with an undocumented deleter, \
+{format_mem0_tombstone_deleters()} is a deliberate, attributed deletion — expected, not an \
+anomaly — and must not be flagged. The exception is an `{MCP_DELETE_MEMORY_DELETER}` tombstone \
+whose `kind` is `{CYCLE_SUMMARY_KIND}` or whose `record_type` is \
+`{CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP}`: an agent deleted a cycle_summary mirror only Python \
+may delete. Only an id with no tombstone, with an undocumented deleter, or with that exception \
 supports the flag. Name every swept id's full UUID in the description, and do not bundle \
 unrelated deletions into this flag type. The code gate \
 `sweep_deletion_guard.filter_benign_sweep_deletion_flags` drops a flag when every swept id \

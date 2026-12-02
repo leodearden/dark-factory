@@ -23,9 +23,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _mock_openai_server import MockOpenAIServer, mock_openai_server, responses_body
 from _recording_llm_client import (
+    DECISIONS_PROMPTS,
+    LUNA_MODEL,
+    LUNA_PROMPTS,
     PLAN_KEY,
     ROUTE_MODEL,
+    SUMMARIES_PROMPT,
+    call_as_graphiti_does,
     decisions_routed_to,
+    luna_routed_to,
     scrub_ambient_openai_base_url,
 )
 from graphiti_core.llm_client import OpenAIClient
@@ -894,7 +900,8 @@ class TestAnExtractionRouteIsBuiltOnTheGatedPlanProxy:
     async def test_the_router_holds_an_effort_client_for_the_category(self, rig: _RouteRig) -> None:
         async with _built(rig.cfg, gated_http_client_for=rig.gate()) as client:
             assert isinstance(client, CategoryRoutedLLMClient)
-            route = client.routes[_DECISIONS]
+            assert client.routes[_DECISIONS].prompt_names == DECISIONS_PROMPTS
+            route = client.routes[_DECISIONS].client
             assert isinstance(route, ExplicitEffortOpenAIClient)
             assert (route.reasoning_effort, route.model, route.max_tokens) == (
                 'low', ROUTE_MODEL, rig.cfg.llm.max_tokens,
@@ -966,6 +973,89 @@ class TestAnExtractionRouteIsBuiltOnTheGatedPlanProxy:
         }
 
 
+_ENTITIES = MemoryCategory.entities_and_relations
+
+
+@pytest.fixture
+def luna_rig(rig: _RouteRig) -> _RouteRig:
+    rig.cfg.llm.extraction_routes.update(luna_routed_to(rig.proxy.base_url))
+    return rig
+
+
+class TestALunaRouteCarriesExactlyItsPrompts:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('prompt_name', sorted(LUNA_PROMPTS))
+    async def test_each_named_prompt_lands_on_the_proxy_as_luna(
+        self, luna_rig: _RouteRig, prompt_name: str,
+    ) -> None:
+        async with _built(luna_rig.cfg, gated_http_client_for=luna_rig.gate()) as client:
+            with extraction_category_scope(_ENTITIES):
+                assert await call_as_graphiti_does(client, prompt_name, _Item) == {'name': 'Alice'}
+
+        [sent] = luna_rig.proxy.requests_to('/responses')
+        body = sent['json_body']
+        assert body['model'] == LUNA_MODEL
+        assert body['reasoning'] == {'effort': 'low'}
+        assert 'temperature' not in body
+        assert 'verbosity' not in body.get('text', {})
+        assert body['max_output_tokens'] == luna_rig.cfg.llm.max_tokens
+        assert _authorization(sent) == f'Bearer {PLAN_KEY}'
+        assert luna_rig.api.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('prompt_name', [
+        'dedupe_edges.resolve_edge',
+        'dedupe_nodes.nodes',
+        'extract_nodes.extract_attributes',
+        'extract_edges.extract_attributes',
+    ])
+    async def test_every_other_prompt_stays_on_the_api_key(
+        self, luna_rig: _RouteRig, prompt_name: str,
+    ) -> None:
+        async with _built(luna_rig.cfg, gated_http_client_for=luna_rig.gate()) as client:
+            with extraction_category_scope(_ENTITIES):
+                await _call(client, prompt_name)
+
+        [sent] = luna_rig.api.requests_to('/responses')
+        assert sent['json_body']['model'] == 'gpt-4o-mini'
+        assert _authorization(sent) == 'Bearer test-key'
+        assert luna_rig.proxy_saw_nothing()
+
+    @pytest.mark.asyncio
+    async def test_each_clients_tokens_are_credited_to_its_model(self, luna_rig: _RouteRig) -> None:
+        async with (
+            _built(luna_rig.cfg, gated_http_client_for=luna_rig.gate()) as client,
+            measure_llm_tokens(client) as m,
+        ):
+            with extraction_category_scope(_ENTITIES):
+                await call_as_graphiti_does(client, SUMMARIES_PROMPT, _Item)
+                await _call(client, 'dedupe_edges.resolve_edge')
+
+        assert m.by_model == {
+            'gpt-4o-mini': LlmTokenUsage(5, 1, 1),
+            LUNA_MODEL: LlmTokenUsage(30, 10, 1),
+        }
+
+    @pytest.mark.asyncio
+    async def test_the_route_is_logged_naming_its_prompts_without_its_key(
+        self, luna_rig: _RouteRig, caplog,
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger=graphiti_client_module.logger.name):
+            async with _built(luna_rig.cfg, gated_http_client_for=luna_rig.gate()):
+                pass
+
+        [line] = [
+            r.getMessage() for r in caplog.records
+            if r.getMessage().startswith('Graphiti LLM:') and _ENTITIES.value in r.getMessage()
+        ]
+        assert LUNA_MODEL in line
+        assert 'effort low' in line
+        assert luna_rig.proxy.base_url in line
+        for prompt_name in LUNA_PROMPTS:
+            assert prompt_name in line
+        assert PLAN_KEY not in line
+
+
 def _route_warnings(caplog) -> list[str]:
     return [
         r.getMessage() for r in caplog.records
@@ -1029,9 +1119,9 @@ class TestACallerWithoutAGateBuildsNoRoute:
         assert [r.getMessage() for r in caplog.records if 'is OFF' in r.getMessage()] == []
 
 
-class TestARouteKeyMustBeAGraphitiCategory:
+class TestARouteKeyMustBeAMemoryCategory:
     @pytest.mark.parametrize('gated', [True, False])
-    @pytest.mark.parametrize('key', ['not_a_category', 'procedural_knowledge'])
+    @pytest.mark.parametrize('key', ['not_a_category'])
     def test_any_other_key_is_refused_by_name(self, rig: _RouteRig, key: str, gated: bool) -> None:
         route = rig.cfg.llm.extraction_routes.pop('decisions_and_rationale')
         rig.cfg.llm.extraction_routes[key] = route
@@ -1039,3 +1129,18 @@ class TestARouteKeyMustBeAGraphitiCategory:
 
         with pytest.raises(ValueError, match=key):
             build_llm_client(rig.cfg, **gate)
+
+    @pytest.mark.asyncio
+    async def test_a_mem0_primary_category_builds_a_route(self, rig: _RouteRig) -> None:
+        procedural = MemoryCategory.procedural_knowledge
+        rig.cfg.llm.extraction_routes.update(luna_routed_to(rig.proxy.base_url, procedural.value))
+
+        async with _built(rig.cfg, gated_http_client_for=rig.gate()) as client:
+            assert isinstance(client, CategoryRoutedLLMClient)
+            assert procedural in client.routes
+            with extraction_category_scope(procedural):
+                await _call(client, 'extract_edges.edge')
+
+        [sent] = rig.proxy.requests_to('/responses')
+        assert sent['json_body']['model'] == LUNA_MODEL
+        assert rig.api.requests == []

@@ -1725,7 +1725,7 @@ class TestRunNightlyRunsOnThePooledSessionRunner:
         assert not config_dir.is_relative_to(home), (
             f'the digest ran under {config_dir}, inside the operator login at {home}'
         )
-        assert call['credentials'] == {'claudeAiOauth': {'accessToken': roster.token(_P)}}
+        assert call['credentials'] is None
         assert call['env']['CLAUDE_CODE_OAUTH_TOKEN'] == roster.token(_P), (
             'the roster is walked first-available, like the orchestrator; the '
             'trickle no longer drains it from the end'

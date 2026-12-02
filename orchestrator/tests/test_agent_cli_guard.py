@@ -23,6 +23,7 @@ from _agent_cli_guard import (
 )
 from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
+from df_pytest_child_env import workspace_child_env
 from shared.backends import AGENT_CLI_BACKENDS
 from shared.cli_invoke import build_claude_argv
 
@@ -349,6 +350,7 @@ def test_importing_the_guard_loads_no_workspace_package() -> None:
         capture_output=True,
         text=True,
         timeout=60,
+        env=workspace_child_env(),
     )
     assert child.returncode == 0, child.stderr
 

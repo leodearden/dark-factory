@@ -10482,7 +10482,7 @@ async def test_backlog_iterator_run_hard_binds_via_known_projects(
 
     captured: dict = {}
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10512,6 +10512,35 @@ async def test_backlog_iterator_run_hard_binds_via_known_projects(
     )
 
 
+@pytest.mark.asyncio
+async def test_backlog_iterator_hands_the_harness_registry_to_the_assembler(
+    journal, event_buffer, mock_memory_service
+):
+    """The assembler reads live task facts against the harness's project registry."""
+    registry = {
+        'autopilot_video': '/home/leo/src/autopilot-video',
+        'dark_factory': '/home/leo/src/dark-factory',
+    }
+    harness = _make_harness_with_known_projects(journal, event_buffer, mock_memory_service, registry)
+    await event_buffer.push(_make_event('dark_factory'))
+    captured: dict = {}
+
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
+        captured['known_projects'] = known_projects
+        inst = MagicMock()
+        inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
+        return inst
+
+    with patch(
+        'fused_memory.reconciliation.context_assembler.ContextAssembler',
+        side_effect=fake_assembler_factory,
+    ):
+        iterator = BacklogIterator(harness.config, harness.journal, harness.buffer, harness)
+        await iterator.run('dark_factory')
+
+    assert dict(captured['known_projects']) == dict(harness.known_projects) == registry
+
+
 # ── Tests for Task 927: BacklogIterator project_root fallback ─────────
 
 
@@ -10539,7 +10568,7 @@ async def test_backlog_iterator_uses_harness_project_root_when_events_lack_overr
     captured: dict = {}
 
     # Stub ContextAssembler: records project_root kwarg; assemble returns events=[] to exit loop
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10598,7 +10627,7 @@ async def test_backlog_iterator_registry_wins_regardless_of_mixed_event_payloads
 
     captured: dict = {}
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10646,7 +10675,7 @@ async def test_known_project_roots_wins_over_event_payload_in_backlog_iterator(
 
     captured: dict = {}
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10674,7 +10703,7 @@ async def test_known_project_roots_wins_over_event_payload_in_backlog_iterator(
     )
 
 
-def _one_event_per_chunk_assembler(memory_service, taskmaster, config, project_root=''):
+def _one_event_per_chunk_assembler(memory_service, taskmaster, config, project_root='', *, known_projects):
     """A ContextAssembler stand-in whose every chunk is the oldest peeked event."""
     inst = MagicMock()
 
@@ -17611,12 +17640,12 @@ class TestHarnessCheckGraphitiQueueHealth:
         )
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_durable_queue_is_none(
+    async def test_returns_none_when_memory_has_no_durable_queue(
         self, journal, event_buffer, mock_memory_service
     ):
-        """_check_graphiti_queue_health returns None when durable_queue is None — no exception."""
+        """_check_graphiti_queue_health returns None for a memory without a durable_queue — no exception."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.durable_queue = None
+        del harness.memory.durable_queue
 
         result = await harness._check_graphiti_queue_health(ProjectId('test_project'))
 
@@ -18367,13 +18396,13 @@ class TestHarnessIndexHealthStartupSweep:
 
 
 @contextlib.contextmanager
-def _real_metadata_read_raising(harness, config, scroll_failure: BaseException):
+def _real_metadata_read_raising(
+    harness, config, build_memory_service, scroll_failure: BaseException,
+):
     """Route ``harness.memory.get_memories_by_metadata`` through a REAL
     MemoryService and Mem0Backend whose Qdrant scroll raises *scroll_failure*.
     """
-    from fused_memory.services.memory_service import MemoryService
-
-    real_svc = MemoryService(config)
+    real_svc = build_memory_service(config)
     client = AsyncMock()
     client.scroll = AsyncMock(side_effect=scroll_failure)
     with patch.object(real_svc.mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
@@ -18733,7 +18762,8 @@ class TestHarnessReconcileStatusCorrection:
 
     @pytest.mark.asyncio
     async def test_missing_collection_reads_as_no_prior_corrections_via_the_primitive(
-        self, journal, event_buffer, mock_memory_service, mock_config, caplog
+        self, journal, event_buffer, mock_memory_service, mock_config, caplog,
+        build_memory_service,
     ):
         """A project whose Qdrant collection was never provisioned holds no
         prior corrections: the plain found=False record, with no write and no
@@ -18750,7 +18780,7 @@ class TestHarnessReconcileStatusCorrection:
         missing = missing_collection_404(collection)
 
         with (
-            _real_metadata_read_raising(harness, mock_config, missing),
+            _real_metadata_read_raising(harness, mock_config, build_memory_service, missing),
             caplog.at_level(logging.INFO),
         ):
             result = await harness._reconcile_status_correction(
@@ -18773,7 +18803,8 @@ class TestHarnessReconcileStatusCorrection:
 
     @pytest.mark.asyncio
     async def test_non_missing_collection_failure_still_errors_via_the_primitive(
-        self, journal, event_buffer, mock_memory_service, mock_config, caplog
+        self, journal, event_buffer, mock_memory_service, mock_config, caplog,
+        build_memory_service,
     ):
         """Boundary: ONLY the missing-collection 404 degrades.  A 500 from the
         same client is a real backend failure and must keep surfacing as an
@@ -18783,7 +18814,7 @@ class TestHarnessReconcileStatusCorrection:
         failure = UnexpectedResponse(500, 'Internal Server Error', b'boom', httpx.Headers())
 
         with (
-            _real_metadata_read_raising(harness, mock_config, failure),
+            _real_metadata_read_raising(harness, mock_config, build_memory_service, failure),
             caplog.at_level(logging.INFO),
         ):
             result = await harness._reconcile_status_correction(

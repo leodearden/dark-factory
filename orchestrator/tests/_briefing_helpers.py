@@ -59,21 +59,22 @@ def _result(
     }
 
 
-def _mcp_search_envelope(results: list[dict]) -> dict:
+def _mcp_search_envelope(results: list[dict], task_facts: dict | None = None) -> dict:
     """Build the real ``tools/call`` response envelope memory recall reads.
 
     FastMCP returns ``{'result': {'content': [{'type': 'text', 'text': ...}]}}``
     where ``text`` is the JSON-serialised ``search`` tool payload. Handed to
     :func:`memory_transport` so the real ``orchestrator.agents.memory_recall``
-    pipeline runs end to end.
+    pipeline runs end to end. The payload carries a ``task_facts`` field only
+    when one is given, as a server predating that field sends none.
     """
-    return {
-        'result': {
-            'content': [
-                {'type': 'text', 'text': json.dumps({'results': results})},
-            ],
-        },
-    }
+    return _tool_text_envelope({'results': results}, task_facts)
+
+
+def _tool_text_envelope(payload: dict, task_facts: dict | None) -> dict:
+    if task_facts is not None:
+        payload = {**payload, 'task_facts': task_facts}
+    return {'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
 
 
 CONTESTING_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_contesting_child'
@@ -162,22 +163,17 @@ def _grouped_block() -> dict:
     }
 
 
-def _entity_envelope(nodes: list[dict], edges: list[dict]) -> dict:
+def _entity_envelope(nodes: list[dict], edges: list[dict], task_facts: dict | None = None) -> dict:
     """The ``get_entity`` reply envelope, in the shape the server sends it.
 
     Mirrors ``fused_memory.services.memory_service``'s ``_node_to_dict`` /
     ``_edge_to_dict``: nodes carry ``{uuid, name, summary, labels}`` and edges
-    ``{uuid, fact, temporal}``, where ``temporal`` is ``None`` on the
-    exact-match path (EdgeDict has no valid_at) and a
-    ``{valid_at, invalid_at}`` dict on the fuzzy path.
+    ``{uuid, fact, temporal}``, where ``temporal`` is a
+    ``{valid_at, invalid_at}`` dict on the exact-match and the fuzzy path
+    alike, and ``None`` only for an edge with neither date. A ``task_facts``
+    field is carried only when one is given.
     """
-    return {
-        'result': {
-            'content': [
-                {'type': 'text', 'text': json.dumps({'nodes': nodes, 'edges': edges})},
-            ],
-        },
-    }
+    return _tool_text_envelope({'nodes': nodes, 'edges': edges}, task_facts)
 
 
 def _node(name: str, summary: str = 'A task node.') -> dict:

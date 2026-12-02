@@ -20,6 +20,7 @@ import sys
 
 import pytest
 from _census_helpers import census_lines
+from df_pytest_child_env import workspace_child_env
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 
 
@@ -445,6 +446,7 @@ def test_coercion_runs_without_loading_the_interceptor():
         "assert 'fused_memory.middleware.task_interceptor' not in sys.modules"
     )
     result = subprocess.run(
-        [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, timeout=120, env=workspace_child_env(),
     )
     assert result.returncode == 0, result.stderr

@@ -61,7 +61,7 @@ def _mk_result(
     return EvalResult(
         task_id=task_id,
         config_name=config_name,
-        outcome='success',
+        outcome='done',
         metrics={
             'composite_score': composite,
             'cost_usd': cost,

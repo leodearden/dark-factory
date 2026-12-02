@@ -32,6 +32,8 @@ import os
 import shlex
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -70,7 +72,7 @@ def _make_worktree(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _make_config(worktree: Path) -> OrchestratorConfig:
+def _make_config(worktree: Path, *, test_command: str | None = None) -> OrchestratorConfig:
     """A real OrchestratorConfig calibrated to the MERGE gate's own path.
 
     ``merge_verify_breadth='full'`` is load-bearing: it is the condition under
@@ -84,8 +86,11 @@ def _make_config(worktree: Path) -> OrchestratorConfig:
     the venv's bin off PATH so a target resolves its OWN environment, then
     overlays ``verify_env`` LAST — so putting this interpreter's bin back is
     the supported way to make the rendered bare ``pytest`` resolve.
+
+    *test_command*, where given, is the root test_command and outranks the
+    operational yaml's.
     """
-    return OrchestratorConfig(
+    config = OrchestratorConfig(
         project_root=worktree,
         max_concurrent_tasks=1,
         git=GitConfig(
@@ -101,6 +106,7 @@ def _make_config(worktree: Path) -> OrchestratorConfig:
             'PATH': f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}',
         },
     )
+    return config if test_command is None else config.model_copy(update={'test_command': test_command})
 
 
 def _module_config() -> ModuleConfig:
@@ -134,6 +140,20 @@ def _failing_result(*, node_id: str = PROBE_NODE_ID, kind: str = 'FAILED') -> Ve
     )
 
 
+@contextmanager
+def _seen_commands() -> Iterator[list[str]]:
+    """Every command verify runs inside the block, in order; each still runs for real."""
+    real_run_cmd = verify_module._run_cmd
+    seen: list[str] = []
+
+    async def spy(cmd, *args, **kwargs):
+        seen.append(cmd)
+        return await real_run_cmd(cmd, *args, **kwargs)
+
+    with patch.object(verify_module, '_run_cmd', spy):
+        yield seen
+
+
 def _write_worker_id_probe(worktree: Path) -> None:
     probe = worktree / WORKER_ID_PROBE_REL
     probe.parent.mkdir(parents=True, exist_ok=True)
@@ -163,17 +183,10 @@ def test_merge_gate_isolated_rerun_actually_runs_the_test(tmp_path):
     """
     worktree = _make_worktree(tmp_path)
     config = _make_config(worktree)
-    real_run_cmd = verify_module._run_cmd
-    seen: list[str] = []
-
-    async def spy(cmd, *args, **kwargs):
-        seen.append(cmd)
-        return await real_run_cmd(cmd, *args, **kwargs)
-
-    with patch.object(verify_module, '_run_cmd', spy):
+    with _seen_commands() as seen:
         suppression = asyncio.run(confirm_isolated_rerun_verdict(
             worktree, config, [_module_config()], _failing_result(),
-            call_site='merge_gate',
+            call_site='merge_gate', role='merge',
         ))
 
     pytest_argvs = [c for c in seen if 'pytest' in c]
@@ -204,7 +217,7 @@ def test_merge_gate_rerun_that_only_errors_at_setup_is_unconfirmable(tmp_path):
     suppression = asyncio.run(confirm_isolated_rerun_verdict(
         tmp_path, _make_config(tmp_path), [_module_config()],
         _failing_result(node_id=WORKER_ID_PROBE_NODE_ID),
-        call_site='merge_gate',
+        call_site='merge_gate', role='merge',
     ))
 
     rendered = f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
@@ -225,18 +238,11 @@ def test_merge_gate_confirms_a_worker_id_test_where_the_config_runs_xdist(tmp_pa
     (tmp_path / 'pyproject.toml').write_text(
         '[tool.pytest.ini_options]\naddopts = "-n auto --dist loadgroup"\n', encoding='utf-8',
     )
-    real_run_cmd = verify_module._run_cmd
-    seen: list[str] = []
-
-    async def spy(cmd, *args, **kwargs):
-        seen.append(cmd)
-        return await real_run_cmd(cmd, *args, **kwargs)
-
-    with patch.object(verify_module, '_run_cmd', spy):
+    with _seen_commands() as seen:
         suppression = asyncio.run(confirm_isolated_rerun_verdict(
             tmp_path, _make_config(tmp_path), [_module_config()],
             _failing_result(node_id=WORKER_ID_PROBE_NODE_ID),
-            call_site='merge_gate',
+            call_site='merge_gate', role='merge',
         ))
 
     pytest_argvs = [c for c in seen if 'pytest' in c]
@@ -265,7 +271,7 @@ def test_merge_gate_rerun_setup_error_reproduces_an_original_error(tmp_path, cap
         suppression = asyncio.run(confirm_isolated_rerun_verdict(
             tmp_path, _make_config(tmp_path), [_module_config()],
             _failing_result(node_id=module_relative_id, kind='ERROR'),
-            call_site='merge_gate',
+            call_site='merge_gate', role='merge',
         ))
 
     rendered = f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
@@ -325,7 +331,8 @@ def test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids(tmp_
     failing = replace(_failing_result(), test_output=detect_output)
 
     suppression = asyncio.run(confirm_isolated_rerun_verdict(
-        worktree, _make_config(worktree), [_module_config()], failing, call_site='merge_gate',
+        worktree, _make_config(worktree), [_module_config()], failing,
+        call_site='merge_gate', role='merge',
     ))
 
     assert suppression.verdict is FlakeVerdict.passes_in_isolation, (
@@ -334,3 +341,69 @@ def test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids(tmp_
     assert suppression.test_ids == (
         f'{GROUPED_PROBE_REL}::test_ok[1]', f'{GROUPED_PROBE_REL}::test_ok[a@b]',
     ), suppression.test_ids
+
+
+ROOT_PROBE_REL = 'tests/test_root_probe.py'
+ROOT_PROBE_NODE_ID = f'{ROOT_PROBE_REL}::test_ok'
+
+
+def _confirm_module_less_root_probe(tmp_path: Path) -> tuple[list[str], str]:
+    """Re-run a passing root probe for a project with no module configs; return its tokens and argv.
+
+    The project's root test_command is a bare ``pytest``. The verdict must be
+    ``passes_in_isolation``; its failure message names the commands seen.
+    """
+    probe = tmp_path / ROOT_PROBE_REL
+    probe.parent.mkdir(parents=True, exist_ok=True)
+    probe.write_text('def test_ok():\n    assert True\n', encoding='utf-8')
+    config = _make_config(tmp_path, test_command='pytest')
+    with _seen_commands() as seen:
+        suppression = asyncio.run(confirm_isolated_rerun_verdict(
+            tmp_path, config, [], _failing_result(node_id=ROOT_PROBE_NODE_ID),
+            call_site='merge_gate', role='merge',
+        ))
+
+    pytest_argvs = [c for c in seen if 'pytest' in c]
+    rendered = pytest_argvs[-1] if pytest_argvs else ''
+    assert suppression.verdict is FlakeVerdict.passes_in_isolation, (
+        f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}\n'
+        f'commands seen: {seen}'
+    )
+    tokens = shlex.split(rendered)
+    assert ROOT_PROBE_NODE_ID in tokens, rendered
+    return tokens, rendered
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_merge_gate_reruns_a_module_less_projects_failure_from_the_worktree_root(tmp_path):
+    """A project with no module configs re-runs its root ``pytest``, scoped to the failure.
+
+    MEASURED RED before task 8410: ``unconfirmable``, reason
+    ``node_ids_unmapped_to_subproject``, with no re-run.
+    """
+    tokens, rendered = _confirm_module_less_root_probe(tmp_path)
+
+    assert tokens[tokens.index('--timeout') + 1].isdigit(), rendered
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_merge_gate_reruns_a_failure_where_pytest_timeout_is_not_loaded(tmp_path):
+    """A re-run where pytest-timeout is blocked carries no ``--timeout``.
+
+    The root addopts ``-p no:timeout`` stand in for scp's, sc's and si's
+    plugin-less venvs inside dark-factory's own: the serial form re-supplies
+    them, so the plugin really is unloaded. MEASURED RED before task 8410's
+    review fix: ``unconfirmable``, reason
+    ``rerun_command_rejected:pytest_usage_error``, from the argv
+    ``pytest -p no:xdist -o 'addopts=-p no:timeout' --timeout 300 --junitxml
+    <path> tests/test_root_probe.py::test_ok``.
+    """
+    (tmp_path / 'pyproject.toml').write_text(
+        '[tool.pytest.ini_options]\naddopts = "-p no:timeout"\n', encoding='utf-8',
+    )
+
+    tokens, rendered = _confirm_module_less_root_probe(tmp_path)
+
+    assert '--timeout' not in tokens, rendered

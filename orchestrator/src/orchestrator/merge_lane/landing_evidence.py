@@ -222,7 +222,8 @@ from escalation.models import Escalation
 from shared.storm_counter import StormCounter
 
 from orchestrator.config import RecoveryEmissionConfig
-from orchestrator.git_ops import CitationPatternInvalid, _run, task_citation_pattern
+from orchestrator.git_ops import CitationPatternInvalid, GitQueryFailed, _run, task_citation_pattern
+from orchestrator.merge_lane.branch_landing import branch_landing_membership
 from orchestrator.merge_lane.git_read import git_read
 
 if TYPE_CHECKING:
@@ -395,6 +396,7 @@ __all__ = [
     'Containment',
     'DifferentialBaseline',
     'DifferentialOutcome',
+    'EvidenceSource',
     'LandingEvidenceVerdict',
     'LandingMethod',
     'LandingReason',
@@ -552,6 +554,19 @@ class DifferentialBaseline(enum.StrEnum):
     #: main with no trusted record.  Its ``^1`` predates only one side of the
     #: merge, so the differential runs no check and reports no signal.
     unavailable = 'unavailable'
+
+
+class EvidenceSource(enum.StrEnum):
+    """``probe['evidence_source']``: which attribution tier answered, or why none could search."""
+
+    #: A commit on main cites the task.
+    citation = 'citation'
+    #: The tip has no merge base with main, so the patch-id tier had no range to search.
+    merge_base_unresolved = 'merge_base_unresolved'
+    #: A commit on main is the tip's patch-id twin.
+    patch_id_equivalent = 'patch_id_equivalent'
+    #: The patch-id tier searched from the fork point and found no twin.
+    no_equivalent_on_main = 'no_equivalent_on_main'
 
 
 @dataclass(frozen=True)
@@ -945,6 +960,14 @@ class LandingVerdict:
             self.accepted
             and self.probe.get('delivered_checks_outcome') == DifferentialOutcome.confirmed
         )
+
+    @property
+    def fork_point_unresolved(self) -> bool:
+        """The patch-id tier had no fork point to search from.
+
+        A reject carrying it describes the detector, not the task.
+        """
+        return self.probe.get('evidence_source') == EvidenceSource.merge_base_unresolved
 
 
 #: Backward-compatible alias for the pre-rename spelling.  ``harness.py`` and
@@ -1384,7 +1407,7 @@ async def _resolve_main_reachable_evidence(
     )
     if citation:
         probe['citation'] = citation
-        probe['evidence_source'] = 'citation'
+        probe['evidence_source'] = EvidenceSource.citation
         return citation
     return await _patch_id_equivalent_on_main(git_ops, head, probe)
 
@@ -1407,17 +1430,15 @@ async def _patch_id_equivalent_on_main(
     base = await git_ops.merge_base_with_main(head)
     probe['merge_base'] = base
     if base is None:
-        # No fork point means no range to search for a replayed twin. Not an
-        # answer about the task — recorded as its own source so it is not read
-        # as "searched and found nothing".
-        probe['evidence_source'] = 'merge_base_unresolved'
+        probe['evidence_source'] = EvidenceSource.merge_base_unresolved
         return None
 
     equivalent = await git_ops.find_equivalent_commit(
         git_ops.project_root, base, head, patch_id_only=True,
     )
     probe['evidence_source'] = (
-        'patch_id_equivalent' if equivalent else 'no_equivalent_on_main'
+        EvidenceSource.patch_id_equivalent if equivalent
+        else EvidenceSource.no_equivalent_on_main
     )
     return equivalent
 
@@ -1555,7 +1576,8 @@ def _new_probe(
     *extra* carries each producer's own seeds — ``upstream_ref`` for
     :func:`branch_work_landed`, ``effect_check_sha`` and
     ``delivered_checks_state`` for :func:`validate_landing_evidence` (plus
-    ``declared_files`` for :func:`validate_reported_landing`).  They
+    ``declared_files`` and ``review_parent_branch`` for
+    :func:`validate_reported_landing`).  They
     stay per-producer rather than being unioned here: a key seeded for a
     producer that never writes it would read as "measured, and absent" when
     the truth is "never asked".
@@ -1854,8 +1876,8 @@ async def branch_work_landed(
     failure there reads as "not degenerate" and the later arms decide), and
     the evidence-resolution tiers degrade to ``no_attribution`` rather than
     ``git_error`` — a refusal that escalates for a human rather than one that
-    re-dispatches, with ``probe['evidence_source']`` naming which tier
-    declined.
+    re-dispatches, with ``probe['evidence_source']`` (an :class:`EvidenceSource`)
+    naming which tier declined.
 
     It NEVER RAISES.  Whatever happens, a verdict comes back — it never
     accepts on doubt and never propagates.
@@ -2358,6 +2380,10 @@ async def validate_landing_evidence(
     return _accept(citation)
 
 
+#: ``probe['attribution_basis']`` of a reported commit its review parent's landing merge brought into main.
+_REVIEW_PARENT_BASIS = 'review_parent_landing'
+
+
 async def _attribute_reported_commit(
     git_ops: GitOps,
     reported_sha: str,
@@ -2366,6 +2392,7 @@ async def _attribute_reported_commit(
     probe: dict[str, Any],
     *,
     checks_enabled: bool,
+    review_parent_branch: str | None,
 ) -> LandingReason | None:
     """Corroborate *reported_sha* against the task's OWN declarations.
 
@@ -2384,34 +2411,72 @@ async def _attribute_reported_commit(
       Unconfirmed covers both no signal and a disarmed ``checks_enabled``;
       ``probe['delivered_checks_outcome']`` says which.
     - ``nothing_declared`` — nothing to verify the claim against.
-    - ``undetermined`` — git could not produce the diff (``git_error``,
-      never a negative).
+    - ``review_parent_landing`` — a review-suggestion follow-up whose
+      declarations attribute nothing WITHOUT counter-evidence, and whose
+      parent's landing merge brought the commit into main
+      (:func:`_attribute_to_review_parent`).
+    - ``undetermined`` — git could not answer (``git_error``, never a
+      negative).
     """
     if declared_files:
-        commit_files, err = await git_ops.get_merge_commit_diff_files(reported_sha)
-        if err is not None:
-            probe['attribution_basis'] = 'undetermined'
-            probe['git_error_stage'] = 'reported_commit_diff'
-            probe['exception'] = repr(err)
-            return LandingReason.git_error
-        touched = sorted(set(declared_files) & set(commit_files))
-        probe['reported_commit_files'] = list(commit_files)
-        probe['declared_files_touched'] = touched
-        if not touched:
-            probe['attribution_basis'] = 'declared_files_untouched'
-            return LandingReason.no_attribution
-        probe['attribution_basis'] = 'declared_files'
+        return await _attribute_by_declared_files(git_ops, reported_sha, declared_files, probe)
+    if delivered_checks and await _delivered_checks_differential(
+        git_ops, reported_sha, delivered_checks, probe, enabled=checks_enabled,
+    ):
+        probe['attribution_basis'] = 'delivered_checks'
         return None
-    if delivered_checks:
-        if await _delivered_checks_differential(
-            git_ops, reported_sha, delivered_checks, probe, enabled=checks_enabled,
-        ):
-            probe['attribution_basis'] = 'delivered_checks'
-            return None
-        probe['attribution_basis'] = 'delivered_checks_unconfirmed'
+    probe['attribution_basis'] = 'delivered_checks_unconfirmed' if delivered_checks else 'nothing_declared'
+    if review_parent_branch is None:
         return LandingReason.no_attribution
-    probe['attribution_basis'] = 'nothing_declared'
-    return LandingReason.no_attribution
+    return await _attribute_to_review_parent(git_ops, reported_sha, review_parent_branch, probe)
+
+
+async def _attribute_by_declared_files(
+    git_ops: GitOps,
+    reported_sha: str,
+    declared_files: Sequence[str],
+    probe: dict[str, Any],
+) -> LandingReason | None:
+    """The ``declared_files`` rule of :func:`_attribute_reported_commit`."""
+    commit_files, err = await git_ops.get_merge_commit_diff_files(reported_sha)
+    if err is not None:
+        probe['attribution_basis'] = 'undetermined'
+        probe['git_error_stage'] = 'reported_commit_diff'
+        probe['exception'] = repr(err)
+        return LandingReason.git_error
+    touched = sorted(set(declared_files) & set(commit_files))
+    probe['reported_commit_files'] = list(commit_files)
+    probe['declared_files_touched'] = touched
+    if not touched:
+        probe['attribution_basis'] = 'declared_files_untouched'
+        return LandingReason.no_attribution
+    probe['attribution_basis'] = 'declared_files'
+    return None
+
+
+async def _attribute_to_review_parent(
+    git_ops: GitOps,
+    reported_sha: str,
+    review_parent_branch: str,
+    probe: dict[str, Any],
+) -> LandingReason | None:
+    """Attribute *reported_sha* when *review_parent_branch*'s landing merge brought it into main.
+
+    A non-member keeps the declarations' basis and refuses ``no_attribution``
+    exactly as before; only "could not ask" changes it, to ``undetermined``.
+    """
+    try:
+        membership = await branch_landing_membership(git_ops, reported_sha, review_parent_branch)
+    except GitQueryFailed as err:
+        probe['attribution_basis'] = 'undetermined'
+        probe['git_error_stage'] = 'review_parent_landing'
+        probe['exception'] = repr(err)
+        return LandingReason.git_error
+    probe['review_parent_landing_merge'] = membership.landing_merge
+    if not membership.introduced:
+        return LandingReason.no_attribution
+    probe['attribution_basis'] = _REVIEW_PARENT_BASIS
+    return None
 
 
 async def validate_reported_landing(
@@ -2423,6 +2488,7 @@ async def validate_reported_landing(
     declared_files: Sequence[str],
     delivered_checks: list[dict[str, Any]],
     delivered_checks_enabled: bool,
+    review_parent_branch: str | None,
 ) -> LandingVerdict:
     """Validate an agent-REPORTED landing of *task_id* at *reported_sha*.
 
@@ -2443,7 +2509,9 @@ async def validate_reported_landing(
     Both declaration lists are REQUIRED: a caller that silently passed
     nothing would turn every report into a ``nothing_declared`` refusal.  So
     is *delivered_checks_enabled*, the project's ``delivered_checks.enabled``
-    leaf: disarmed, the declared checks neither attribute nor rescue.
+    leaf: disarmed, the declared checks neither attribute nor rescue.  And so
+    is *review_parent_branch*: the branch of the task whose review spawned
+    this one, None for every other task.
     """
     method = LandingMethod.reported_claim
     probe = _new_probe(
@@ -2451,11 +2519,13 @@ async def validate_reported_landing(
         effect_check_sha=None,
         delivered_checks_state=_delivered_checks_state(delivered_checks),
         declared_files=sorted(declared_files),
+        review_parent_branch=review_parent_branch,
     )
     probe['citation'] = reported_sha
     reject_reason = await _attribute_reported_commit(
         git_ops, reported_sha, declared_files, delivered_checks, probe,
         checks_enabled=delivered_checks_enabled,
+        review_parent_branch=review_parent_branch,
     )
     if reject_reason is not None:
         return _reject_verdict(reject_reason, probe=probe, method=method)
@@ -2498,7 +2568,10 @@ _REASON_EXPLANATIONS: dict[str, str] = {
         'declares corroborates the report — it declares neither '
         'metadata.files nor delivered_checks, the commit touches none of its '
         'declared files, or the commit made none of its declared checks '
-        'true; see probe.attribution_basis. Either way there '
+        'true; see probe.attribution_basis. A review-suggestion follow-up '
+        'that declares no files is also attributed a commit its parent '
+        "task's own landing merge brought into main; any other commit, "
+        "including another task's, is still refused. Either way there "
         'is no sha to anchor provenance on, and this module refuses to '
         'guess: anchoring on the branch tip, on main\'s current tip or on an '
         'uncorroborated report would fabricate provenance, which is the '
@@ -2596,7 +2669,9 @@ _METHOD_EXPLANATIONS: dict[str, str] = {
         "report's prose is never attribution: the commit was corroborated "
         "against the task's own declarations (its diff must touch a declared "
         'metadata.files entry; with no files declared, the commit must '
-        'have made a declared delivered_check true), then given the same '
+        'have made a declared delivered_check true; a review-suggestion '
+        'follow-up declaring no files may instead name a commit its parent '
+        "task's own landing merge brought into main), then given the same "
         'effect-present guard as CANDIDATE mode.'
     ),
     'unspecified': (
@@ -2709,12 +2784,14 @@ def format_unattributed_landing_detail(
 
 
 def found_on_main_note(note: str, verdict: LandingVerdict) -> str:
-    """*note* for a ``found_on_main`` provenance stamp, disclosing a rescue.
+    """*note* for a ``found_on_main`` provenance stamp, disclosing a rescue or a review-parent attribution.
 
     Unchanged unless *verdict* was rescued by the delivered-checks
-    differential; a rescued accept must never reach provenance reading as if
-    its effect were verified at main HEAD (advisory esc-4887-6).
+    differential, or attributed to the landing of the task whose review
+    spawned this one.  A rescued accept must never reach provenance reading
+    as if its effect were verified at main HEAD (advisory esc-4887-6).
     """
+    note += _review_parent_disclosure(verdict)
     if not verdict.rescued_by_delivered_checks:
         return note
     confirmed = ', '.join(
@@ -2726,6 +2803,18 @@ def found_on_main_note(note: str, verdict: LandingVerdict) -> str:
         f'{note} [accepted by the delivered-checks differential, not by effect '
         f"survival: the evidence commit's added lines do not survive at main "
         f'HEAD; confirmed check(s): {confirmed}]'
+    )
+
+
+def _review_parent_disclosure(verdict: LandingVerdict) -> str:
+    probe = verdict.probe
+    if not verdict.accepted or probe.get('attribution_basis') != _REVIEW_PARENT_BASIS:
+        return ''
+    return (
+        f' [attributed to the review that spawned this task: '
+        f"{probe['review_parent_branch']}'s landing merge "
+        f"{str(probe['review_parent_landing_merge'])[:12]} brought "
+        f'{str(verdict.evidence_sha)[:12]} into main]'
     )
 
 

@@ -3,20 +3,28 @@
 import asyncio
 import json
 import uuid
+from collections import defaultdict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _fm_helpers import mock_memory_backends
 from _queued_write_fixtures import enqueued, envelope, episode_write, queued
 
 from fused_memory.backends.llm_token_usage import (
     AttributingTokenUsageTracker,
     measure_llm_tokens,
 )
-from fused_memory.services.memory_service import MemoryService
+from fused_memory.middleware import dead_letter_escalator
+from fused_memory.models.enums import MemoryCategory
+from fused_memory.models.memory import ClassificationResult
 from fused_memory.services.queued_writes import QueuedMem0Fact
 from fused_memory.services.write_journal import WriteJournal
+from fused_memory.utils.validation import InputValidationError
 
 
 @pytest_asyncio.fixture
@@ -28,12 +36,13 @@ async def write_journal(tmp_path):
 
 
 @pytest.fixture
-def service(mock_config, write_journal):
+def service(build_memory_service, mock_config, write_journal):
     """MemoryService with mocked backends and real WriteJournal."""
     from _fm_helpers import install_identity_mocks
 
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(
+        mock_config, graphiti=MagicMock(), mem0=MagicMock(), write_journal=write_journal,
+    )
     svc.graphiti.search = AsyncMock(return_value=[])
     svc.graphiti.search_nodes = AsyncMock(return_value=[])
     svc.graphiti.add_episode = AsyncMock(return_value=None)
@@ -42,7 +51,6 @@ def service(mock_config, write_journal):
     svc.graphiti.token_probe = lambda: measure_llm_tokens(None)
     install_identity_mocks(svc.graphiti)
 
-    svc.mem0 = MagicMock()
     svc.mem0.search = AsyncMock(return_value={'results': []})
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
@@ -60,7 +68,6 @@ def service(mock_config, write_journal):
     svc.durable_queue.enqueue_batch = AsyncMock(return_value=[1])
     svc.durable_queue.close = AsyncMock()
 
-    svc.set_write_journal(write_journal)
     return svc
 
 
@@ -149,6 +156,7 @@ async def test_dual_write_callback_enqueues_with_causation(service, write_journa
     cid = str(uuid.uuid4())
     result = MockAddEpisodeResult(entity_edges=[
         MockEdge(fact='Always use type hints in Python'),
+        MockEdge(fact='Prefer immutable data'),
     ])
 
     value = episode_write(
@@ -158,11 +166,15 @@ async def test_dual_write_callback_enqueues_with_causation(service, write_journa
 
     service.durable_queue.enqueue_batch.assert_called_once()
     batch = enqueued(service.durable_queue.enqueue_batch)
-    assert len(batch) == 1
-    fact, _callback = batch[0]
-    assert isinstance(fact, QueuedMem0Fact)
-    assert fact.envelope.causation_id == cid
-    assert fact.fact_text == 'Always use type hints in Python'
+    facts = [fact for fact, _callback in batch if isinstance(fact, QueuedMem0Fact)]
+    assert len(facts) == len(batch) == 2
+    assert all(fact.envelope.causation_id == cid for fact in facts)
+    assert [fact.fact_text for fact in facts] == [
+        'Always use type hints in Python', 'Prefer immutable data',
+    ]
+    write_op_ids = [fact.envelope.write_op_id for fact in facts]
+    assert all(write_op_ids)
+    assert len(set(write_op_ids)) == len(write_op_ids)
 
 
 @pytest.mark.asyncio
@@ -238,20 +250,6 @@ async def test_record_queue_terminal_outcome_stamps_journal(service, write_journ
     assert 'boom' in row['terminal_error']
     # "Enqueue accepted" is still true and still recorded.
     assert row['success'] == 1
-
-
-@pytest.mark.asyncio
-async def test_record_queue_terminal_outcome_without_journal_is_noop(mock_config):
-    """The hook must resolve self._write_journal at CALL time, not capture it.
-
-    server/main.py calls memory_service.initialize() — where the
-    DurableWriteQueue is constructed — BEFORE set_write_journal(), so the
-    journal is None when the queue (and hence the hook) is wired.
-    """
-    svc = MemoryService(mock_config)
-    assert svc._write_journal is None
-    # Must not raise.
-    await svc._record_queue_terminal_outcome('W-none', 'completed', None)
 
 
 @pytest.mark.asyncio
@@ -477,24 +475,16 @@ def _mem0_hit(memory_id: str, memory: str, score: float) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_write_journal_is_a_public_read_only_accessor(mock_config, write_journal):
+async def test_write_journal_is_a_public_read_only_accessor(
+    mock_config, build_memory_service, write_journal,
+):
     """ContextAssembler must reach the journal without touching a private attribute."""
-    from _fm_helpers import install_identity_mocks
+    svc = build_memory_service(mock_config, write_journal=write_journal)
 
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
-    install_identity_mocks(svc.graphiti)
-
-    assert svc.write_journal is None, (
-        'An unwired service must report None so a caller can skip journalling '
-        f'rather than crash, got {svc.write_journal!r}. RED: accessor missing.'
-    )
-
-    svc.set_write_journal(write_journal)
     assert svc.write_journal is write_journal, (
-        'The public accessor must return the journal wired by set_write_journal — '
+        'The public accessor must return the journal the service was built with — '
         'reaching across a package boundary into _write_journal is what this '
-        f'property exists to avoid. got {svc.write_journal!r}. RED: accessor missing.'
+        f'property exists to avoid. got {svc.write_journal!r}.'
     )
 
 
@@ -797,3 +787,567 @@ async def test_a_token_probe_that_cannot_open_is_journaled_as_the_backend_failur
     assert row['error'] == 'RuntimeError: token probe unavailable'
     assert isinstance(row['duration_ms'], float)
     service.graphiti.add_episode.assert_not_awaited()
+
+
+# ── S26 boundary row 8: every Layer-1 op that ran and failed is journaled ──
+#
+# One table row per public mutator whose backend call or enqueue can raise.
+# A raised or cancelled op must leave exactly one write_ops row, success=0,
+# naming the exception's class (INV-11).
+
+
+_MEMORY_ID = '0b0a8f9e-3c51-4f7e-9d1a-6a2b7c4d5e6f'
+
+
+@dataclass(frozen=True)
+class RaisingSite:
+    id: str
+    operation: str
+    target: tuple[str, str]
+    call: Callable[[Any, str], Awaitable[Any]]
+    arm: Callable[[Any], None] | None = None
+
+
+RAISING_SITES = [
+    RaisingSite(
+        id='update_edge',
+        operation='update_edge',
+        target=('graphiti', 'update_edge'),
+        call=lambda svc, cid: svc.update_edge(
+            'edge-1', fact='x', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='delete_episode',
+        operation='delete_episode',
+        target=('graphiti', 'remove_episode'),
+        call=lambda svc, cid: svc.delete_episode(
+            'episode-1', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='redact_episode_content',
+        operation='redact_episode_content',
+        target=('graphiti', 'redact_episode_content'),
+        call=lambda svc, cid: svc.redact_episode_content(
+            'episode-1', new_content='clean text', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='delete_memory-mem0',
+        operation='delete_memory',
+        target=('mem0', 'delete'),
+        call=lambda svc, cid: svc.delete_memory(
+            _MEMORY_ID, store='mem0', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='delete_memory-graphiti',
+        operation='delete_memory',
+        target=('graphiti', 'remove_edge'),
+        call=lambda svc, cid: svc.delete_memory(
+            _MEMORY_ID, store='graphiti', project_id='test', causation_id=cid,
+        ),
+        arm=lambda svc: setattr(
+            svc.graphiti, 'get_edge_text', AsyncMock(return_value=('edge', 'a fact')),
+        ),
+    ),
+    RaisingSite(
+        id='update_memory-content',
+        operation='update_memory',
+        target=('mem0', 'update'),
+        call=lambda svc, cid: svc.update_memory(
+            _MEMORY_ID, project_id='test', content='new text', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='update_memory-metadata',
+        operation='update_memory',
+        target=('mem0', 'set_payload'),
+        call=lambda svc, cid: svc.update_memory(
+            _MEMORY_ID, project_id='test', metadata_patch={'k': 'v'}, causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='reassign_edge',
+        operation='reassign_edge',
+        target=('graphiti', 'reassign_edge'),
+        call=lambda svc, cid: svc.reassign_edge(
+            'edge-1', 'node-2', which_end='target', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='refresh_entity_summary',
+        operation='refresh_entity_summary',
+        target=('graphiti', 'refresh_entity_summary'),
+        call=lambda svc, cid: svc.refresh_entity_summary(
+            entity_uuid='entity-1', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='set_entity_summary',
+        operation='set_entity_summary',
+        target=('graphiti', 'set_entity_summary'),
+        call=lambda svc, cid: svc.set_entity_summary(
+            entity_uuid='entity-1', summary='s', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='rename_entity',
+        operation='rename_entity',
+        target=('graphiti', 'rename_entity_node'),
+        call=lambda svc, cid: svc.rename_entity(
+            new_name='N', entity_uuid='entity-1', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='rebuild_entity_summaries',
+        operation='rebuild_entity_summaries',
+        target=('graphiti', 'detect_stale_with_edges'),
+        call=lambda svc, cid: svc.rebuild_entity_summaries(
+            project_id='test', force=False, dry_run=False, causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='merge_entities',
+        operation='merge_entities',
+        target=('graphiti', 'merge_entities'),
+        call=lambda svc, cid: svc.merge_entities(
+            'entity-deprecated', 'entity-surviving', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='delete_entity',
+        operation='delete_entity',
+        target=('graphiti', 'delete_entity'),
+        call=lambda svc, cid: svc.delete_entity(
+            'entity-1', project_id='test', causation_id=cid,
+        ),
+    ),
+    RaisingSite(
+        id='ensure_entity_node',
+        operation='ensure_entity_node',
+        target=('graphiti', '_mint_entity_node'),
+        call=lambda svc, cid: svc.ensure_entity_node(
+            'Task 1', project_id='test', causation_id=cid,
+        ),
+        arm=lambda svc: setattr(
+            svc.graphiti, 'get_nodes_by_exact_name', AsyncMock(return_value=[]),
+        ),
+    ),
+    RaisingSite(
+        id='add_episode',
+        operation='add_episode',
+        target=('durable_queue', 'enqueue'),
+        call=lambda svc, cid: svc.add_episode(
+            'an episode', project_id='test', causation_id=cid,
+        ),
+    ),
+]
+
+
+def _replace_target(service, site: RaisingSite, fake) -> None:
+    if site.arm is not None:
+        site.arm(service)
+    owner, method = site.target
+    setattr(getattr(service, owner), method, fake)
+
+
+async def _write_op_rows(write_journal, cid: str) -> list[dict]:
+    return [o for o in await write_journal.get_ops_by_causation(cid) if o['layer'] == 'write_op']
+
+
+async def _until_in_flight(task: asyncio.Future, in_flight: asyncio.Event) -> None:
+    """Return once *in_flight* is set; fail if *task* finished without setting it."""
+    reached = asyncio.ensure_future(in_flight.wait())
+    await asyncio.wait({task, reached}, return_when=asyncio.FIRST_COMPLETED)
+    reached.cancel()
+    assert in_flight.is_set(), f'the call finished before reaching its hanging fake: {task!r}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('site', RAISING_SITES, ids=lambda site: site.id)
+async def test_a_failed_op_leaves_exactly_one_failed_row(service, write_journal, site):
+    cid = str(uuid.uuid4())
+    _replace_target(service, site, AsyncMock(side_effect=RuntimeError('boom')))
+
+    with pytest.raises(RuntimeError, match='boom'):
+        await site.call(service, cid)
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == site.operation
+    assert rows[0]['success'] == 0
+    assert (rows[0]['error'] or '').startswith('RuntimeError: ')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('site', RAISING_SITES, ids=lambda site: site.id)
+async def test_a_cancelled_op_leaves_exactly_one_failed_row(service, write_journal, site):
+    cid = str(uuid.uuid4())
+    in_flight = asyncio.Event()
+
+    async def _hang(*_args, **_kwargs):
+        in_flight.set()
+        await asyncio.Event().wait()
+
+    _replace_target(service, site, _hang)
+
+    call = asyncio.create_task(site.call(service, cid))
+    try:
+        await _until_in_flight(call, in_flight)
+    finally:
+        call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == site.operation
+    assert rows[0]['success'] == 0
+    assert 'CancelledError' in (rows[0]['error'] or '')
+
+
+@pytest.mark.asyncio
+async def test_a_failed_graphiti_enqueue_journals_add_memory_as_failed(
+    service, write_journal
+):
+    cid = str(uuid.uuid4())
+    service.durable_queue.enqueue = AsyncMock(side_effect=RuntimeError('boom'))
+
+    await service.add_memory(
+        content='a graph fact',
+        category='entities_and_relations',
+        project_id='test',
+        causation_id=cid,
+    )
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'add_memory'
+    assert rows[0]['success'] == 0
+    assert rows[0]['error'] == 'RuntimeError: boom'
+
+
+_MALFORMED_DECLARATION = [{'kind': 'task', 'id': 2500, 'project_id': 'task'}]
+_WELL_FORMED_DECLARATION = [{'kind': 'task', 'id': 2500}]
+
+REFERENT_PRODUCERS: dict[str, Callable[[Any, str, list[dict]], Awaitable[Any]]] = {
+    'add_memory': lambda svc, cid, declared: svc.add_memory(
+        content='Task 2500 landed',
+        category='entities_and_relations',
+        project_id='test',
+        causation_id=cid,
+        declared_referents=declared,
+    ),
+    'add_episode': lambda svc, cid, declared: svc.add_episode(
+        'Task 2500 landed', project_id='test', causation_id=cid, declared_referents=declared,
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', sorted(REFERENT_PRODUCERS))
+async def test_a_malformed_referent_declaration_is_a_gate_that_leaves_no_row(
+    service, write_journal, operation,
+):
+    produce = REFERENT_PRODUCERS[operation]
+    rejected, accepted = str(uuid.uuid4()), str(uuid.uuid4())
+
+    with pytest.raises(InputValidationError):
+        await produce(service, rejected, _MALFORMED_DECLARATION)
+    await produce(service, accepted, _WELL_FORMED_DECLARATION)
+
+    assert await _write_op_rows(write_journal, rejected) == []
+    rows = await _write_op_rows(write_journal, accepted)
+    assert [(row['operation'], row['success']) for row in rows] == [(operation, 1)]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_system_record_journals_the_legs_error(service, write_journal):
+    cid = str(uuid.uuid4())
+    service.mem0.add_system_record = AsyncMock(side_effect=ValueError('record rejected'))
+
+    await service.add_system_record(
+        'a system record',
+        project_id='test',
+        agent_id='recon',
+        category='observations_and_summaries',
+        causation_id=cid,
+    )
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'add_system_record'
+    assert rows[0]['success'] == 0
+    assert rows[0]['error'] == 'record rejected'
+
+
+async def _cancel_once_in_flight(service, owner: str, method: str, call) -> None:
+    in_flight = asyncio.Event()
+
+    async def _hang(*_args, **_kwargs):
+        in_flight.set()
+        await asyncio.Event().wait()
+
+    setattr(getattr(service, owner), method, _hang)
+    task = asyncio.create_task(call)
+    try:
+        await _until_in_flight(task, in_flight)
+    finally:
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_add_memory_cancelled_in_its_mem0_leg_journals_one_failed_row(
+    service, write_journal
+):
+    cid = str(uuid.uuid4())
+
+    await _cancel_once_in_flight(service, 'mem0', 'add', service.add_memory(
+        content='a fact cancelled mid-flight',
+        category='preferences_and_norms',
+        project_id='test',
+        causation_id=cid,
+    ))
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'add_memory'
+    assert rows[0]['success'] == 0
+    assert 'CancelledError' in (rows[0]['error'] or '')
+
+
+@pytest.mark.asyncio
+async def test_add_system_record_cancelled_in_flight_journals_one_failed_row(
+    service, write_journal
+):
+    cid = str(uuid.uuid4())
+
+    await _cancel_once_in_flight(service, 'mem0', 'add_system_record', service.add_system_record(
+        'a system record cancelled mid-flight',
+        project_id='test',
+        agent_id='recon',
+        category='observations_and_summaries',
+        causation_id=cid,
+    ))
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'add_system_record'
+    assert rows[0]['success'] == 0
+    assert 'CancelledError' in (rows[0]['error'] or '')
+
+
+@pytest.mark.asyncio
+async def test_a_degraded_search_journals_one_failed_read_row(service, write_journal):
+    cid = str(uuid.uuid4())
+    service.graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
+
+    results = await service.search(query='test', project_id='test', causation_id=cid)
+
+    assert results.degraded is True
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row['operation'] == 'search'
+    assert row['kind'] == 'read'
+    assert row['success'] == 0
+    assert 'graphiti' in (row['error'] or '')
+    summary = json.loads(row['result_summary'])
+    assert summary['degraded'] is True
+    assert summary['failed_stores'] == ['graphiti']
+    assert summary['size_unit'] == 'chars'
+    assert 'results' in summary
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_search_journals_one_failed_read_row(service, write_journal):
+    cid = str(uuid.uuid4())
+
+    await _cancel_once_in_flight(service, 'graphiti', 'search', service.search(
+        query='test', project_id='test', causation_id=cid,
+    ))
+
+    rows = await _write_op_rows(write_journal, cid)
+    assert len(rows) == 1
+    assert rows[0]['operation'] == 'search'
+    assert rows[0]['kind'] == 'read'
+    assert rows[0]['success'] == 0
+    assert 'CancelledError' in (rows[0]['error'] or '')
+
+
+@pytest.mark.asyncio
+async def test_a_search_without_causation_journals_nothing(service, write_journal):
+    service.graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
+
+    results = await service.search(query='test', project_id='test')
+
+    assert results.degraded is True
+    assert await write_journal.get_stored_ops_since('2000-01-01T00:00:00') == []
+
+
+# ── row 8: the queue executors over a real DurableWriteQueue ──────────
+
+
+class TerminalSignallingJournal(WriteJournal):
+    """A real WriteJournal that announces each write_op's terminal write-back once it lands."""
+
+    def __init__(self, path) -> None:
+        super().__init__(path)
+        self._terminal: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
+
+    async def record_terminal_outcome(
+        self, *, write_op_id: str, terminal_status: str, terminal_error: str | None = None,
+    ) -> bool:
+        recorded = await super().record_terminal_outcome(
+            write_op_id=write_op_id,
+            terminal_status=terminal_status,
+            terminal_error=terminal_error,
+        )
+        self._terminal[write_op_id].set()
+        return recorded
+
+    async def terminal_row(self, write_op_id: str) -> dict:
+        """The write_op row, once the queue has written its terminal outcome back."""
+        await self._terminal[write_op_id].wait()
+        row = await self.get_write_op(write_op_id)
+        assert row is not None, write_op_id
+        return row
+
+
+class DeadLetterAlarms:
+    """Records each dead-letter alarm; the service emits them from a worker thread."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.raised: list[dict] = []
+        self._loop = loop
+        self._first = asyncio.Event()
+
+    def emit(self, *_args, **kwargs) -> None:
+        self.raised.append(kwargs)
+        self._loop.call_soon_threadsafe(self._first.set)
+
+    async def first(self) -> list[dict]:
+        await self._first.wait()
+        return self.raised
+
+
+@pytest_asyncio.fixture
+async def terminal_journal(tmp_path):
+    journal = TerminalSignallingJournal(tmp_path / 'wj_terminal')
+    await journal.initialize()
+    yield journal
+    await journal.close()
+
+
+@pytest_asyncio.fixture
+async def dead_letter_alarms(monkeypatch) -> DeadLetterAlarms:
+    alarms = DeadLetterAlarms(asyncio.get_running_loop())
+    monkeypatch.setattr(dead_letter_escalator, 'emit_dead_letter_escalation', alarms.emit)
+    return alarms
+
+
+@pytest_asyncio.fixture
+async def started_service(
+    build_memory_service, mock_config, terminal_journal, dead_letter_alarms, tmp_path,
+):
+    """A started MemoryService draining a real DurableWriteQueue into a real WriteJournal.
+
+    Its retries back off by zero seconds, so a retried row is claimable again at once.
+    """
+    config = mock_config.model_copy(update={
+        'queue': mock_config.queue.model_copy(update={'retry_base_seconds': 0.0}),
+    })
+    svc = mock_memory_backends(build_memory_service(
+        config, write_journal=terminal_journal, known_projects={'test': str(tmp_path)},
+    ))
+    svc.classifier.classify = AsyncMock(return_value=ClassificationResult(
+        primary=MemoryCategory.preferences_and_norms, confidence=0.95,
+    ))
+    try:
+        await svc.initialize()
+        await svc.start()
+        yield svc
+    finally:
+        await svc.close()
+
+
+def _extracted_fact(cid: str) -> QueuedMem0Fact:
+    return QueuedMem0Fact.extracted(
+        envelope(group_id='mem0_test', causation_id=cid),
+        fact_text='Always use type hints in Python',
+        temporal_context=None,
+        unverified_claim=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_retried_fact_journals_one_row_under_its_carried_id(
+    started_service, terminal_journal,
+):
+    cid = str(uuid.uuid4())
+    started_service.mem0.add = AsyncMock(side_effect=[
+        RuntimeError('qdrant down'),
+        RuntimeError('qdrant down'),
+        {'results': [{'id': 'm1'}]},
+    ])
+    fact = _extracted_fact(cid)
+    write_op_id = fact.envelope.write_op_id
+    assert write_op_id
+
+    await started_service.durable_queue.enqueue(fact)
+
+    row = await terminal_journal.terminal_row(write_op_id)
+    assert row['terminal_status'] == 'completed'
+    rows = await _write_op_rows(terminal_journal, cid)
+    assert [row['id'] for row in rows] == [write_op_id]
+    assert rows[0]['operation'] == 'add_memory'
+    assert rows[0]['provenance'] == 'derived'
+    assert rows[0]['success'] == 1
+    backend_rows = await terminal_journal.get_backend_ops_for_write_op(write_op_id)
+    assert [row['success'] for row in backend_rows] == [0, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_fact_dead_before_its_executor_logged_leaves_an_operation_null_stub(
+    started_service, terminal_journal, dead_letter_alarms,
+):
+    started_service.classifier.classify = AsyncMock(
+        side_effect=RuntimeError('classifier down'),
+    )
+    fact = _extracted_fact(str(uuid.uuid4()))
+    write_op_id = fact.envelope.write_op_id
+    assert write_op_id
+
+    await started_service.durable_queue.enqueue(fact)
+
+    row = await terminal_journal.terminal_row(write_op_id)
+    assert row['terminal_status'] == 'dead'
+    assert row['operation'] is None
+    assert row['source'] == 'durable_queue'
+    alarms = await dead_letter_alarms.first()
+    assert [alarm['write_op_id'] for alarm in alarms] == [write_op_id]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_mem0_add_row_lives_under_its_carried_id(
+    started_service, terminal_journal,
+):
+    started_service.mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
+
+    await started_service.durable_queue.enqueue(queued('mem0_add', {
+        'content': 'a fact that never lands',
+        'project_id': 'test',
+        '_write_op_id': 'W-mem0',
+        'metadata': {'category': 'preferences_and_norms'},
+    }))
+
+    row = await terminal_journal.terminal_row('W-mem0')
+    assert row['terminal_status'] == 'dead'
+    assert row['operation'] == 'add_memory'
+    assert row['success'] == 0
+    journaled = await terminal_journal.get_stored_ops_since('2000-01-01T00:00:00')
+    assert [op['id'] for op in journaled] == ['W-mem0']

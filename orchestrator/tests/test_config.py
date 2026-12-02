@@ -2942,6 +2942,32 @@ class TestTaskMetaGcConfig:
 
 
 # ---------------------------------------------------------------------------
+# task/5796: the PTODO liveness sweep — opt-in, every six hours
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("code_default_config")
+class TestPtodoLivenessSweepConfig:
+    def test_defaults_to_off_every_six_hours(self, tmp_path: Path):
+        config = OrchestratorConfig(project_root=tmp_path)
+
+        assert config.ptodo_liveness_sweep_enabled is False
+        assert config.ptodo_liveness_sweep_interval_secs == 21600.0
+
+    def test_a_project_yaml_enables_it_and_sets_its_interval(self, tmp_path: Path):
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump({
+            'ptodo_liveness_sweep_enabled': True,
+            'ptodo_liveness_sweep_interval_secs': 3600,
+        }))
+
+        config = load_config(config_path)
+
+        assert config.ptodo_liveness_sweep_enabled is True
+        assert config.ptodo_liveness_sweep_interval_secs == 3600.0
+
+
+# ---------------------------------------------------------------------------
 # task/2005 (config-hot-reload PRD, task alpha): RELOADABLE_FIELDS + diff_config
 # + apply_reload
 # ---------------------------------------------------------------------------
@@ -3753,6 +3779,7 @@ class TestRoleEnvOverridesConfig:
         config = OrchestratorConfig()
         assert config.role_env_overrides == {}
 
+    @pytest.mark.usefixtures("code_default_config")
     def test_nested_per_role_map_round_trips(self):
         role_map = {
             'judge': {
@@ -3763,6 +3790,7 @@ class TestRoleEnvOverridesConfig:
         config = OrchestratorConfig(role_env_overrides=role_map)
         assert config.role_env_overrides == role_map
 
+    @pytest.mark.usefixtures("code_default_config")
     def test_unknown_role_key_warns_but_does_not_raise(
         self, caplog: pytest.LogCaptureFixture,
     ):

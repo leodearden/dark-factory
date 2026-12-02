@@ -1,0 +1,24 @@
+{
+  "task_id": "7810",
+  "reason": "Task 7810 step-8: startup recovery finalizes a chain-link landing cut off by SIGTERM. queue_store.py gains the new _finalize_dropped_landing helper (cognitive 6: the proof that THIS request advanced main, plus its fail-open guard), kept out of recover_pending_merges so that function's cognitive is unchanged. types.py gains InflightEntry.landed_via_chain_stamp (+1), the one home of the 1-or-absent decision, which replaces an if in worker.py::_land_advanced_candidate (-1) and also feeds the write-ahead LandedRow.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/queue_store.py",
+      "baseline": 77,
+      "current": 83
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 110,
+      "current": 111
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5605,
+      "current": 5611
+    }
+  ]
+}

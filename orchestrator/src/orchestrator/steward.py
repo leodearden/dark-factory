@@ -57,6 +57,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from escalation.classify import closed_by_non_sweep_resolver
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import (
     AllAccountsCappedException,
     invoke_with_cap_retry,
@@ -859,7 +860,8 @@ class TaskSteward:
         Bumping at the START of each attempt (before awaiting the subprocess)
         is what makes the signal sound: the longest gap between two ticks is one
         cap cooldown plus one enforced invocation ceiling
-        (``timeouts.steward``), which stays inside the waiter's
+        (``timeouts.steward``, or ``timeouts.triage`` for a pre-triage
+        attempt), which stays inside the waiter's
         ``timeouts.steward + steward_completion_timeout`` window rather than
         exceeding it by an unbounded multiple of the cap-retry count.
 
@@ -1007,6 +1009,10 @@ class TaskSteward:
             task_id=self.task_id,
             project_id=self.config.fused_memory.project_id,
             role='steward',
+            work_class=WorkClass(
+                kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
+                role='steward', task_id=self.task_id,
+            ),
             **kwargs,
         )
 
@@ -1178,6 +1184,7 @@ class TaskSteward:
                 model=decision.model,
                 max_turns=decision.max_turns,
                 max_budget_usd=decision.budget_usd,
+                timeout_seconds=self.config.timeouts.triage,
                 allowed_tools=TRIAGE.allowed_tools,
                 mcp_config=mcp_config,
                 effort=decision.effort,
@@ -1192,6 +1199,10 @@ class TaskSteward:
                 task_id=self.task_id,
                 project_id=self.config.fused_memory.project_id,
                 role='triage',
+                work_class=WorkClass(
+                    kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
+                    role='triage', task_id=self.task_id,
+                ),
             )
         except AllAccountsCappedException as e:
             # BD-1: the reason text is single-sourced from the SAME

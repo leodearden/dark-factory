@@ -306,6 +306,7 @@ from _merge_deep_scene import (
     _merge_commit_onto,
     _permit_census,
     _PermitCensus,
+    _record_inflight_verifies,
     _rev_parse,
     _shared_txt_with,
     _spy_advance_main,
@@ -406,9 +407,10 @@ def _conflicting_branch_content(
 
     *line* defaults to 5 — a line in the middle of the 20-line seed.  git's
     three-line diff context window makes edits near a file boundary conflict
-    with edits nominally several lines away (the gotcha :func:`_setup_repo`
-    documents), so a boundary default would hand callers accidental conflicts
-    between items this helper never named.
+    with edits nominally several lines away (the gotcha
+    ``_merge_deep_scene.py::DEEP_SCENE_SEED`` documents), so a boundary default
+    would hand callers accidental conflicts between items this helper never
+    named.
     """
     return {
         tid: ('shared.txt', _shared_txt_with(line, f'from-{tid}'))
@@ -2111,18 +2113,7 @@ async def _make_gate_scene(
 
     await scene.enqueue((*heads, *followers))
 
-    # The round recorder, installed ONCE — re-wrapping per round would capture
-    # the previous round's recorder as `real` and nest a wrapper deeper each
-    # round.
-    real_verify = worker.verify_dispatch.run_inflight_verify
-
-    async def _recording(_item, _lease, **kwargs):
-        rec = dict(kwargs)
-        scene.calls.append(rec)
-        rec['result'] = await real_verify(_item, _lease, **kwargs)
-        return rec['result']
-
-    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', _recording)
+    _record_inflight_verifies(worker, monkeypatch, scene.calls)
     scene.lane_acquires = _spy_spec_lane_acquire(git_ops, monkeypatch)
     scene.lane_releases = _spy_chain_lane_release(monkeypatch)
     scene.advance_calls = _spy_advance_main(git_ops, monkeypatch, hook=advance_hook)
@@ -2301,7 +2292,7 @@ class TestDeepScaleBuild:
 #       does not silently reprice the verify in either direction.
 #   (b) MARGIN  — the build that produces that tree finishes inside its own
 #       (much smaller) deadline with orders of magnitude to spare, and stamps
-#       what it cost where η1's dispatch-stall reader can find it.
+#       what it cost where η1's build-time reader can find it.
 #   (c) CLEAN TIMEOUT — when a deep tip verify DOES time out, it degrades
 #       through the EXISTING timeout path and no new one: the loop-breaker
 #       counter advances, nothing lands, no blocked outcome is rendered for
@@ -4138,9 +4129,10 @@ class TestBoundaryRowsComposed:
         Composed rather than cloned: this runs the head through a REAL
         ``_finalize_inflight`` inside a scene that also has a queue, a permit
         census and a lane pool — the upstream owner stops at
-        ``_run_inflight_verify`` — and it pins the head's landing as an
-        ORDINARY advance (``landed_via_chain`` absent), which is what keeps the
-        canary's ratio honest.
+        ``_run_inflight_verify`` — and it pins the head's landing as part of
+        the tip verify's yield: stamped ``landed_via_chain`` and naming the
+        tip's verdict, because the tip's verify is the only one it landed on
+        (task 7810).
         """
         from orchestrator.merge_lane.types import InflightVerifyResult, MergeOutcome
 
@@ -4197,13 +4189,19 @@ class TestBoundaryRowsComposed:
             f'{len(scene.posted)}'
         )
 
-        # ── the head landed by the ORDINARY advance, not by the walk ────────
+        # ── the head landed on the tip's verdict, so it is the tip's yield ──
         by_branch = {row['branch']: row for row in _finalized_rows(scene.db_path)}
-        assert by_branch['100']['landed_via_chain'] is None, (
-            f'the head carries no chain of its own — stamping it would inflate '
-            f"the canary's ratio by one every deep round; got "
-            f'{by_branch["100"]["landed_via_chain"]!r}'
+        tips_vouch = (scene.reqs['101'].request_id, chain.tip, rec['lease_name'])
+        head_row = by_branch['100']
+        assert head_row['landed_via_chain'] == 1, (
+            f'the adopted head landed on the tip\'s deep verify, its own verdict '
+            f'declined, so it counts toward that verify\'s yield; got '
+            f'{head_row["landed_via_chain"]!r}'
         )
+        assert (
+            head_row['vouching_request_id'], head_row['vouching_merge_sha'],
+            head_row['vouching_host'],
+        ) == tips_vouch, f'the head must name the tip\'s verdict; got {head_row!r}'
         for tid in ('101', *[t for t, _mc in chain.links]):
             assert by_branch[tid]['landed_via_chain'] == 1
 
@@ -4550,7 +4548,7 @@ Line 5 of 20 rather than line 1 or line 20: git's three-line diff context
 window makes edits near a file boundary conflict with edits that are nominally
 several lines away, and a conflict this file did not intend is exactly what
 would turn a "no skip-ahead" claim into an accident.  (The 20-line seed and the
-reason for it are documented on :func:`_setup_repo`.)
+reason for it are documented on ``_merge_deep_scene.py::DEEP_SCENE_SEED``.)
 """
 
 

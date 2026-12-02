@@ -22,5 +22,17 @@ class TestArmFields:
         assert not readable.saturated(_EveryArmOff())
         assert asked == ARM_FIELDS
 
+    def test_it_names_every_gate_arm(self):
+        every_gate_arm = {
+            'mem_full_avg10',
+            'runqueue_ratio',
+            'own_cpu_some_avg10',
+            'mem_some_avg10',
+            'io_full_avg10',
+            'io_some_avg10',
+            'cpu_some_avg10',
+        }
+        assert every_gate_arm == ARM_FIELDS
+
     def test_it_is_public(self):
         assert 'ARM_FIELDS' in shared.psi.__all__

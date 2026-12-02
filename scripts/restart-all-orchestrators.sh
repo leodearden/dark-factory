@@ -838,7 +838,7 @@ stamp_fleet_deploy_clock() {
     # clock file -- and scripts/_watchdog_state.py::read_clock_epoch fails
     # OPEN on a corrupt body, which would disarm the very min-interval cap
     # this stamp exists to arm. A uuid4().hex passes through untouched.
-    raw_token="${DF_PYTEST_SESSION_TOKEN:-}"
+    raw_token="${DF_PYTEST_SESSION_ID:-}"
     session_token="$(printf '%s' "$raw_token" | tr -cd '[:alnum:]_-')"
     # Sanitising must never MANUFACTURE the empty token. Empty is not a
     # neutral fallback here: it is the one value that forgives a change, so a

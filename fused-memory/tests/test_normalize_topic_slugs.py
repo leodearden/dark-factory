@@ -49,6 +49,7 @@ from _topic_slug_migration_doubles import (
     task_listing,
     write_boundary_service,
 )
+from df_pytest_child_env import workspace_child_env
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.maintenance.topic_slug_gates import GateCensus, pair_gate_blocks
@@ -1787,7 +1788,7 @@ class TestNoLiveCorpusCountIsPinned:
         probe = subprocess.run(
             [sys.executable, '-c', _IMPORT_CLOSURE_PROBE, *sorted(BACKEND_FREE_MODULES)],
             cwd=SCRIPT_PATH.parent.parent, capture_output=True, text=True,
-            check=False, timeout=120,
+            check=False, timeout=120, env=workspace_child_env(),
         )
         assert probe.returncode == 0, probe.stderr
         loaded = set(json.loads(probe.stdout.splitlines()[-1]))

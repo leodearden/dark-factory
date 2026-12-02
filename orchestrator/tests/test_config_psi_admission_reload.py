@@ -28,6 +28,7 @@ _THRESHOLD_FIELDS = (
     'cpu_some_avg10',
     'mem_some_avg10',
     'mem_full_avg10',
+    'io_full_avg10',
     'io_some_avg10',
     'runqueue_ratio',
     'own_cpu_some_avg10',
@@ -36,9 +37,10 @@ _PERCENT_THRESHOLDS = tuple(f for f in _THRESHOLD_FIELDS if f != 'runqueue_ratio
 
 
 class TestPsiAdmissionConfigDefaults:
-    """Defaults: enabled, memory ranked tighter than io (DA-D1), and the
-    legacy CPU arm plus both v2 arms off (PRD load-throttle-harmonisation
-    D1/D2).
+    """Defaults: enabled, memory ranked tighter than io (DA-D1), the legacy
+    CPU arm plus both v2 arms off (PRD load-throttle-harmonisation D1/D2), and
+    io judged by its "full" line with "some" off (ruling 2026-11-26, task
+    11899).
     """
 
     @pytest.mark.usefixtures("code_default_config")
@@ -49,16 +51,20 @@ class TestPsiAdmissionConfigDefaults:
         assert cfg.psi_admission.cpu_some_avg10 is None
         assert cfg.psi_admission.mem_some_avg10 == 15.0
         assert cfg.psi_admission.mem_full_avg10 == 3.0
-        assert cfg.psi_admission.io_some_avg10 == 40.0
+        assert cfg.psi_admission.io_full_avg10 == 8.0
+        assert cfg.psi_admission.io_some_avg10 is None
         assert cfg.psi_admission.runqueue_ratio is None
         assert cfg.psi_admission.own_cpu_some_avg10 is None
         assert cfg.psi_admission.min_inflight_floor == 1
 
-    def test_memory_threshold_ranked_tighter_than_io(self):
-        """DA-D1: memory ranks above io, so its default threshold trips first."""
+    def test_memory_full_threshold_tighter_than_io_full(self):
+        """DA-D1: memory ranks above io, so its default threshold trips first.
+
+        Compared on the default-on "full" pair: io "some" is off by default.
+        """
         cfg = PsiAdmissionConfig()
-        assert cfg.mem_some_avg10 is not None and cfg.io_some_avg10 is not None
-        assert cfg.mem_some_avg10 < cfg.io_some_avg10
+        assert cfg.mem_full_avg10 is not None and cfg.io_full_avg10 is not None
+        assert cfg.mem_full_avg10 < cfg.io_full_avg10
 
 
 class TestPsiAdmissionArmVocabulary:
@@ -109,6 +115,7 @@ class TestPsiAdmissionArmVocabulary:
             own_cpu_some10=50.0,
             own_cgroup='/df.slice/df-x.slice',
             own_read_ok=True,
+            io_full10=50.0,
         )
 
         assert sample.saturated(cfg)
@@ -237,3 +244,13 @@ class TestPsiAdmissionReloadDisposition:
         assert report['reloaded'] is True
         assert report['applied']['psi_admission.runqueue_ratio'] == {'old': 4.0, 'new': None}
         assert live.psi_admission.runqueue_ratio is None
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_apply_reload_retunes_io_full_avg10_in_place(self):
+        live = OrchestratorConfig(psi_admission=PsiAdmissionConfig())
+        fresh = OrchestratorConfig(psi_admission=PsiAdmissionConfig(io_full_avg10=5.0))
+        report = apply_reload(live, fresh)
+        assert report['reloaded'] is True
+        assert report['applied']['psi_admission.io_full_avg10'] == {'old': 8.0, 'new': 5.0}
+        assert 'psi_admission.io_full_avg10' not in report['restart_required']
+        assert live.psi_admission.io_full_avg10 == 5.0

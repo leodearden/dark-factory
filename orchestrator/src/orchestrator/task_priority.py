@@ -30,7 +30,8 @@ class TaskPriority:
     ``tier`` is the effective tier and ``base_tier`` the tier with pins
     ignored; :func:`read_task_priority` answers ``tier`` ``PINNED`` exactly
     when ``pin_order`` is set. ``pinned`` says the task's own override row is
-    pinned; ``age_anchor`` is when the task first became eligible.
+    pinned, and ``automatic_pin`` says that pin was set by an automatic owner,
+    not an operator; ``age_anchor`` is when the task first became eligible.
     """
 
     tier: str | None = None
@@ -38,6 +39,7 @@ class TaskPriority:
     base_tier: str | None = dataclasses.field(default=None, kw_only=True)
     pin_order: int | None = dataclasses.field(default=None, kw_only=True)
     age_anchor: datetime | None = dataclasses.field(default=None, kw_only=True)
+    automatic_pin: bool = dataclasses.field(default=False, kw_only=True)
 
 
 UNKNOWN_PRIORITY = TaskPriority()
@@ -72,6 +74,7 @@ def read_task_priority(lookup: TaskPriorityLookup | None, task_id: object) -> Ta
         base_tier=found.base_tier if isinstance(found.base_tier, str) else None,
         pin_order=_pin_order_of(tier, found.pin_order),
         age_anchor=found.age_anchor if _is_aware_datetime(found.age_anchor) else None,
+        automatic_pin=found.automatic_pin is True,
     )
 
 

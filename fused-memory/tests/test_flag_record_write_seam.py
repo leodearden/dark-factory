@@ -25,7 +25,6 @@ from fused_memory.reconciliation.flag_record_contract import (
     ReconStageFlagRecordWriteRefused,
 )
 from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
-from fused_memory.services.memory_service import MemoryService
 
 MEM0_ONLY_CATEGORY = 'observations_and_summaries'
 SUPPRESSION_METADATA = {
@@ -36,9 +35,8 @@ SUPPRESSION_METADATA = {
 
 
 @pytest.fixture
-def service(mock_config):
-    svc = MemoryService(mock_config)
-    svc.mem0 = MagicMock()
+def service(mock_config, build_memory_service):
+    svc = build_memory_service(mock_config, mem0=MagicMock())
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
     svc.mem0.count_by_metadata = AsyncMock(return_value=0)

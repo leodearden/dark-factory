@@ -32,10 +32,12 @@ import asyncio
 import shlex
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _sibling_leg_fixtures import sibling_without_verdict_session
+from _uv_lock_fixture import minimal_uv_lock
 from _xdist_crash_fixtures import (
     COMPLETE_SESSION_FAILED_NODEID,
     PYTEST_Q_COMPLETE_ONE_FAILED_OUTPUT,
@@ -53,12 +55,13 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 
 
-def _make_config(tmp_path: Path) -> OrchestratorConfig:
+def _make_config(tmp_path: Path, *, test_command: str | None = None) -> OrchestratorConfig:
     """A real minimal OrchestratorConfig (never a bare MagicMock — the
     check_bare_magicmock_config lint gate). run_verification is fully patched
-    in these tests, so only project_root/git are load-bearing.
+    in these tests, so only project_root/git are load-bearing, plus the root
+    *test_command* where given, which outranks the operational yaml's.
     """
-    return OrchestratorConfig(
+    config = OrchestratorConfig(
         project_root=tmp_path,
         max_concurrent_tasks=1,
         git=GitConfig(
@@ -68,6 +71,7 @@ def _make_config(tmp_path: Path) -> OrchestratorConfig:
             worktree_dir='.worktrees',
         ),
     )
+    return config if test_command is None else config.model_copy(update={'test_command': test_command})
 
 
 def _materialize(worktree: Path, *relpaths: str) -> None:
@@ -79,6 +83,11 @@ def _materialize(worktree: Path, *relpaths: str) -> None:
         p = worktree / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text('def test_x():\n    pass\n')
+
+
+def _role_asked_at(call_site: str) -> Literal['merge', 'task']:
+    """The role each gate's wrapper binds: the merge gate asks at merge."""
+    return 'merge' if call_site == 'merge_gate' else 'task'
 
 
 def _module_config(prefix: str) -> ModuleConfig:
@@ -214,7 +223,7 @@ class TestRunIsolatedConfirmGroupOutcome:
     def _run(self, verify_module, config, tmp_path):
         return asyncio.run(
             verify_module._run_isolated_confirm_group_observation(
-                tmp_path, config, _module_config('orchestrator'),
+                tmp_path, config, _module_config('orchestrator'), role='task',
             )
         ).outcome
 
@@ -461,7 +470,7 @@ class TestConfirmIsolatedRerunVerdictMergeGate:
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
                 worktree, config, module_configs, failing,
-                call_site='merge_gate', **kw,
+                call_site='merge_gate', role='merge', **kw,
             )
         )
 
@@ -669,6 +678,30 @@ class TestConfirmIsolatedRerunVerdictMergeGate:
 # ---------------------------------------------------------------------------
 
 
+class TestTheMergeGateReRunsOnlyAtMerge:
+    """The merge gate's policy fixes its re-run role. Asked at another role, the
+    discriminator refuses before it re-runs anything, naming the site and the role."""
+
+    def test_a_merge_gate_asked_at_task_is_refused(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        rerun = AsyncMock(return_value=_result(True))
+
+        with (
+            patch.object(verify_module, 'run_verification', rerun),
+            pytest.raises(ValueError, match=r"call_site=merge_gate .*role='task'"),
+        ):
+            asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
+                    _failing_result(), call_site='merge_gate', role='task',
+                )
+            )
+
+        rerun.assert_not_awaited()
+
+
 class TestConfirmIsolatedRerunVerdictTotality:
     """The whole point of β: the facts both gates drop today as a bare
     `return None` become typed verdicts with named reasons."""
@@ -676,7 +709,8 @@ class TestConfirmIsolatedRerunVerdictTotality:
     def _run(self, verify_module, config, module_configs, failing, worktree):
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
-                worktree, config, module_configs, failing, call_site='merge_gate',
+                worktree, config, module_configs, failing,
+                call_site='merge_gate', role='merge',
             )
         )
 
@@ -908,6 +942,7 @@ class TestConfirmIsolatedRerunVerdictNeverRaises:
 
     def _run(self, verify_module, config, module_configs, failing, worktree, **kw):
         kw.setdefault('call_site', 'merge_gate')
+        kw.setdefault('role', _role_asked_at(kw['call_site']))
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
                 worktree, config, module_configs, failing, **kw,
@@ -1094,7 +1129,7 @@ class TestConfirmIsolatedRerunVerdictMainProbe:
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
                 worktree, config, module_configs, failing,
-                call_site='main_probe', **kw,
+                call_site='main_probe', role='task', **kw,
             )
         )
 
@@ -1170,10 +1205,10 @@ class TestConfirmIsolatedRerunVerdictMainProbe:
     def test_run_verification_called_with_exactly_three_positionals(
         self, tmp_path: Path,
     ) -> None:
-        """No role / is_merge_verify kwargs — the main probe runs at
-        run_verification's own defaults. The sync side_effect would TypeError
-        on a fourth positional; this mirrors the existing suite's fake and is
-        the load-bearing shape pin."""
+        """The caller's role and no is_merge_verify: the main probe re-runs at
+        the role it was asked at. The sync side_effect would TypeError on a
+        fourth positional; this mirrors the existing suite's fake and is the
+        load-bearing shape pin."""
         from orchestrator import verify as verify_module
 
         _materialize(tmp_path, 'orchestrator/tests/test_x.py')
@@ -1193,7 +1228,7 @@ class TestConfirmIsolatedRerunVerdictMainProbe:
 
         assert len(rv.call_args.args) == 3, rv.call_args.args
         assert rv.call_args.args[0] is tmp_path, rv.call_args.args[0]
-        assert seen == [{'max_retries': 0}], seen
+        assert seen == [{'max_retries': 0, 'role': 'task'}], seen
 
     def test_grouping_helper_receives_the_main_probe_log_label(
         self, tmp_path: Path,
@@ -1379,7 +1414,7 @@ class TestRerunCommandRejectedIsUnconfirmable:
         return asyncio.run(
             verify_module.confirm_isolated_rerun_verdict(
                 worktree, config, module_configs, failing,
-                call_site=call_site, **kw,
+                call_site=call_site, role=_role_asked_at(call_site), **kw,
             )
         )
 
@@ -1528,7 +1563,7 @@ class TestRerunSetupErrorsOnlyIsUnconfirmable:
             suppression = asyncio.run(
                 verify_module.confirm_isolated_rerun_verdict(
                     worktree, config, module_configs, failing,
-                    call_site=call_site, **kw,
+                    call_site=call_site, role=_role_asked_at(call_site), **kw,
                 )
             )
         rendered = [_fmt_log(call) for call in warning.call_args_list]
@@ -1770,7 +1805,7 @@ def _confirm_with_passing_rerun(
                 _failing_result(
                     test_output, failing_leg_categories=failing_leg_categories,
                 ),
-                call_site=call_site,
+                call_site=call_site, role=_role_asked_at(call_site),
             )
         )
     return s, rerun
@@ -1872,7 +1907,7 @@ class TestMainProbeStillJudgesCrashCoOccurringFailures:
             downgrade_ids = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
-                    _failing_result(XDIST_Q_TRUNCATED_OUTPUT),
+                    _failing_result(XDIST_Q_TRUNCATED_OUTPUT), role='task',
                 )
             )
 
@@ -2122,7 +2157,7 @@ class TestFailingLintOrTypeLegIsUnconfirmableAtBothGates:
             s = asyncio.run(
                 verify_module.confirm_isolated_rerun_verdict(
                     tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
-                    failing, call_site=call_site,
+                    failing, call_site=call_site, role=_role_asked_at(call_site),
                 )
             )
 
@@ -2154,7 +2189,7 @@ class TestConfirmIsolatedRerunVerdictIsPure:
                 asyncio.run(
                     verify_module.confirm_isolated_rerun_verdict(
                         tmp_path, config, [_module_config('orchestrator')],
-                        _failing_result(), call_site=site,
+                        _failing_result(), call_site=site, role=_role_asked_at(site),
                     )
                 )
             )
@@ -2264,7 +2299,7 @@ class TestConfirmIsolatedRerunVerdictIsPure:
                 asyncio.run(
                     verify_module.confirm_isolated_rerun_verdict(
                         tmp_path, config, [_module_config('orchestrator')],
-                        _failing_result(), call_site='merge_gate', now=fixed,
+                        _failing_result(), call_site='merge_gate', role='merge', now=fixed,
                     )
                 ).observed_at
                 for _ in range(2)
@@ -2290,7 +2325,7 @@ class TestConfirmIsolatedRerunVerdictIsPure:
                 asyncio.run(
                     verify_module.confirm_isolated_rerun_verdict(
                         tmp_path, config, [_module_config('orchestrator')],
-                        _failing_result(), call_site='merge_gate',
+                        _failing_result(), call_site='merge_gate', role='merge',
                     )
                 ).observed_at
                 for _ in range(2)
@@ -2486,6 +2521,7 @@ class TestMainProbeWrapperDelegates:
         return asyncio.run(
             verify_module._main_probe_failure_is_isolated_flake(
                 tmp_path, config, [_module_config('orchestrator')], _failing_result(),
+                role='task',
             )
         )
 
@@ -2507,7 +2543,7 @@ class TestMainProbeWrapperDelegates:
         with patch.object(verify_module, 'confirm_isolated_rerun_verdict', spy):
             asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
-                    tmp_path, config, module_configs, main_result,
+                    tmp_path, config, module_configs, main_result, role='task',
                 )
             )
 
@@ -2627,7 +2663,7 @@ class TestBothGatesShareOneDiscriminator:
             )
             probe_out = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
-                    tmp_path, config, module_configs, _failing_result(),
+                    tmp_path, config, module_configs, _failing_result(), role='task',
                 )
             )
 
@@ -2644,3 +2680,325 @@ class TestBothGatesShareOneDiscriminator:
         assert list(merge_out.test_ids) == probe_out == list(_WRAPPER_TEST_IDS), (
             merge_out, probe_out,
         )
+
+
+class TestRegisteredModuleWithUvSyncFlagsIsRerunScoped:
+    """A registered module whose test command carries uv sync flags.
+
+    ``uv run --extra ...`` parses OPAQUE, so without the sync-flag peel the
+    isolated re-run would run the module's whole xdist suite with no node id
+    and no ``--timeout``, and report a pass of it as ``passes_in_isolation``.
+    """
+
+    _MODULE = ModuleConfig(
+        prefix='pkg',
+        test_command='uv run --extra dev --directory pkg pytest tests/ -n auto',
+        lint_command=None,
+        type_check_command=None,
+    )
+    _FAILED = 'pkg/tests/test_x.py::test_y'
+
+    def _rerun_module(self, tmp_path: Path, call_site: str) -> ModuleConfig:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'pkg/tests/test_x.py')
+        rv = AsyncMock(return_value=_result(True))
+        with patch.object(verify_module, 'run_verification', rv):
+            s = asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path), [self._MODULE],
+                    _failing_result(test_output=f'FAILED {self._FAILED}\n1 failed, 3 passed in 2.00s\n'),
+                    call_site=call_site, role=_role_asked_at(call_site),
+                )
+            )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert rv.await_count == 1, rv.await_args_list
+        rerun = rv.call_args.args[2]
+        assert rerun.prefix == 'pkg', rerun
+        return rerun
+
+    @staticmethod
+    def _assert_scoped_serial_and_bounded(rerun: ModuleConfig, timeout_secs: int, failed: str) -> None:
+        assert rerun.test_command is not None
+        tokens = shlex.split(rerun.test_command)
+        assert tokens[:4] == ['uv', 'run', '--extra', 'dev'], tokens
+        assert 'pytest' in tokens, tokens
+        assert failed in tokens, tokens
+        timeout_at = tokens.index('--timeout')
+        assert tokens[timeout_at + 1] == str(timeout_secs), tokens
+        assert '-p no:xdist' in rerun.test_command, rerun.test_command
+        assert '-n' not in tokens and 'auto' not in tokens, tokens
+        assert rerun.lint_command is None, rerun
+        assert rerun.type_check_command is None, rerun
+
+    def test_merge_gate_rerun_is_scoped_serial_and_bounded(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+
+        rerun = self._rerun_module(tmp_path, 'merge_gate')
+
+        self._assert_scoped_serial_and_bounded(
+            rerun, verify_module._MERGE_FLAKE_CONFIRM_TIMEOUT_SECS, self._FAILED,
+        )
+
+    def test_main_probe_rerun_is_scoped_serial_and_bounded(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+
+        rerun = self._rerun_module(tmp_path, 'main_probe')
+
+        self._assert_scoped_serial_and_bounded(
+            rerun, verify_module._MAIN_PROBE_CONFIRM_TIMEOUT_SECS, self._FAILED,
+        )
+
+
+ROOT_FAILED_IDS = ('tests/test_a.py::test_b', 'tests/test_a.py::test_c')
+ROOT_TEST_OUTPUT = (
+    f'FAILED {ROOT_FAILED_IDS[0]}\n'
+    f'FAILED {ROOT_FAILED_IDS[1]}\n'
+    '2 failed, 40 passed in 12.00s\n'
+)
+SCP_ROOT_TEST_COMMAND = "uv run --extra dev pytest -m 'not slow' -n auto --dist loadgroup"
+SC_ROOT_TEST_COMMAND = "uv run --locked --extra dev --extra web pytest -m 'not slow' --ignore=tests/e2e"
+SI_ROOT_TEST_COMMAND = 'uv run pytest'
+
+
+def _root_rerun_verdict(
+    tmp_path: Path,
+    config: OrchestratorConfig,
+    module_configs: list[ModuleConfig],
+    *,
+    call_site: str = 'merge_gate',
+    rerun_passes: bool = True,
+    test_output: str = ROOT_TEST_OUTPUT,
+):
+    """THE discriminator's verdict with every isolated re-run patched; also returns the re-run mock."""
+    from orchestrator import verify as verify_module
+
+    rv = AsyncMock(return_value=_result(rerun_passes))
+    with patch.object(verify_module, 'run_verification', rv):
+        s = asyncio.run(
+            verify_module.confirm_isolated_rerun_verdict(
+                tmp_path, config, module_configs,
+                _failing_result(test_output=test_output),
+                call_site=call_site, role=_role_asked_at(call_site),
+            )
+        )
+    return s, rv
+
+
+class TestRootFallbackRerunWithoutModuleConfigs:
+    """A project with no registered modules re-runs its root pytest command.
+
+    scp, sc and si register no module configs, so before task 8410 every one of
+    their failures was ``unconfirmable('node_ids_unmapped_to_subproject')``
+    without a re-run. The fallback applies only when the root command is one
+    pytest run from the worktree root and every failing file is there.
+    """
+
+    @staticmethod
+    def _assert_root_rerun(rv: AsyncMock, tmp_path: Path, root_command: str, timeout_secs: int) -> None:
+        assert rv.await_count == 1, rv.await_args_list
+        assert rv.call_args.args[0] == tmp_path, rv.call_args
+        rerun = rv.call_args.args[2]
+        assert rerun.prefix == '__fallback__', rerun
+        assert rerun.test_command is not None
+        tokens = shlex.split(rerun.test_command)
+        root_tokens = shlex.split(root_command)
+        wrapper = root_tokens[: root_tokens.index('pytest') + 1]
+        assert tokens[: len(wrapper)] == wrapper, tokens
+        for node_id in ROOT_FAILED_IDS:
+            assert node_id in tokens, tokens
+        assert tokens[tokens.index('--timeout') + 1] == str(timeout_secs), tokens
+        for dropped in ('-n', 'auto', 'loadgroup', 'not slow', '--ignore=tests/e2e'):
+            assert dropped not in tokens, tokens
+        assert rerun.lint_command is None, rerun
+        assert rerun.type_check_command is None, rerun
+
+    @pytest.mark.parametrize(
+        'root_command',
+        [
+            pytest.param(SCP_ROOT_TEST_COMMAND, id='scp'),
+            pytest.param(SC_ROOT_TEST_COMMAND, id='sc'),
+            pytest.param(SI_ROOT_TEST_COMMAND, id='si'),
+        ],
+    )
+    def test_merge_gate_reruns_the_root_command_scoped_to_the_failures(
+        self, tmp_path: Path, root_command: str,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=root_command), [])
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert s.test_ids == ROOT_FAILED_IDS, s.test_ids
+        assert s.unconfirmable_reason is None, s.unconfirmable_reason
+        self._assert_root_rerun(
+            rv, tmp_path, root_command, verify_module._MERGE_FLAKE_CONFIRM_TIMEOUT_SECS,
+        )
+
+    def test_a_red_root_rerun_fails_in_isolation(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = _root_rerun_verdict(
+            tmp_path, _make_config(tmp_path, test_command=SCP_ROOT_TEST_COMMAND), [], rerun_passes=False,
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s
+        assert s.test_ids == ROOT_FAILED_IDS, s.test_ids
+        assert rv.await_count >= 1, rv.await_args_list
+
+    def test_main_probe_reruns_the_root_command_with_its_own_timeout(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = _root_rerun_verdict(
+            tmp_path, _make_config(tmp_path, test_command=SCP_ROOT_TEST_COMMAND), [], call_site='main_probe',
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        self._assert_root_rerun(
+            rv, tmp_path, SCP_ROOT_TEST_COMMAND, verify_module._MAIN_PROBE_CONFIRM_TIMEOUT_SECS,
+        )
+
+    @staticmethod
+    def _assert_unmapped(s, rv: AsyncMock) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'node_ids_unmapped_to_subproject', s
+        assert s.test_ids == ROOT_FAILED_IDS, s.test_ids
+        assert rv.await_count == 0, rv.await_args_list
+
+    def test_a_failing_file_missing_at_the_root_stays_unmapped(self, tmp_path: Path) -> None:
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=SI_ROOT_TEST_COMMAND), [])
+
+        self._assert_unmapped(s, rv)
+
+    @pytest.mark.parametrize(
+        'make_config',
+        [
+            pytest.param(
+                lambda p: _make_config(
+                    p, test_command='cd shared && uv run pytest tests/ && cd ../orchestrator && uv run pytest tests/',
+                ),
+                id='cd-chain',
+            ),
+            pytest.param(lambda p: _make_config(p, test_command='cd sub && uv run pytest'), id='cd-subdir'),
+            pytest.param(lambda p: _make_config(p, test_command='uv run --directory sub pytest tests/'), id='uv-directory'),
+            pytest.param(lambda p: _make_config(p, test_command='cargo test'), id='not-pytest'),
+            pytest.param(lambda p: _make_config(p, test_command='uv run --extra dev python -m pytest'), id='opaque-pytest'),
+        ],
+    )
+    def test_a_root_command_that_is_not_one_root_pytest_stays_unmapped(
+        self, tmp_path: Path, make_config,
+    ) -> None:
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = _root_rerun_verdict(tmp_path, make_config(tmp_path), [])
+
+        self._assert_unmapped(s, rv)
+
+    def test_registered_modules_never_fall_back_to_the_root_command(self, tmp_path: Path) -> None:
+        _materialize(tmp_path, 'tests/test_a.py')
+
+        s, rv = _root_rerun_verdict(
+            tmp_path, _make_config(tmp_path, test_command=SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
+        )
+
+        self._assert_unmapped(s, rv)
+
+    def test_registered_modules_map_as_before(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+
+        s, rv = _root_rerun_verdict(
+            tmp_path, _make_config(tmp_path, test_command=SI_ROOT_TEST_COMMAND), [_module_config('orchestrator')],
+            test_output=TEST_OUTPUT,
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert rv.await_count == 1, rv.await_args_list
+        rerun = rv.call_args.args[2]
+        assert rerun.prefix == 'orchestrator', rerun
+        assert '--project orchestrator' in (rerun.test_command or ''), rerun.test_command
+
+
+class TestRerunTimeoutFollowsThePytestTimeoutPlugin:
+    """The confirm re-run passes ``--timeout`` only where pytest-timeout can be in play.
+
+    scp, sc and si install no pytest-timeout, so a re-run carrying ``--timeout``
+    exits rc=4 (a usage error) without running a test. The unit tests above
+    patch ``run_verification`` and the end-to-end tests run in dark-factory's
+    venv, which has the plugin, so neither could see that.
+    """
+
+    @staticmethod
+    def _rerun_tokens(rv: AsyncMock) -> list[str]:
+        assert rv.await_count == 1, rv.await_args_list
+        command = rv.call_args.args[2].test_command
+        assert command is not None
+        return shlex.split(command)
+
+    def test_a_lock_without_the_plugin_drops_the_timeout(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+        (tmp_path / 'uv.lock').write_text(minimal_uv_lock('pytest'))
+
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=SCP_ROOT_TEST_COMMAND), [])
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        tokens = self._rerun_tokens(rv)
+        for node_id in ROOT_FAILED_IDS:
+            assert node_id in tokens, tokens
+        assert '--timeout' not in tokens, tokens
+
+    def test_a_lock_listing_the_plugin_keeps_the_timeout(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+        (tmp_path / 'uv.lock').write_text(minimal_uv_lock('pytest', 'pytest-timeout'))
+
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=SCP_ROOT_TEST_COMMAND), [])
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        tokens = self._rerun_tokens(rv)
+        assert tokens[tokens.index('--timeout') + 1] == str(verify_module._MERGE_FLAKE_CONFIRM_TIMEOUT_SECS), tokens
+
+    def test_a_registered_module_without_the_plugin_drops_the_timeout(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        (tmp_path / 'uv.lock').write_text(minimal_uv_lock('pytest'))
+
+        s, rv = _root_rerun_verdict(
+            tmp_path, _make_config(tmp_path), [_module_config('orchestrator')], test_output=TEST_OUTPUT,
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        tokens = self._rerun_tokens(rv)
+        rerun = rv.call_args.args[2]
+        assert rerun.prefix == 'orchestrator', rerun
+        assert '--project orchestrator' in (rerun.test_command or ''), rerun.test_command
+        assert '--timeout' not in tokens, tokens
+
+    def test_addopts_blocking_the_plugin_drop_the_timeout(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'tests/test_a.py')
+        (tmp_path / 'pyproject.toml').write_text('[tool.pytest.ini_options]\naddopts = "-p no:timeout"\n')
+
+        s, rv = _root_rerun_verdict(tmp_path, _make_config(tmp_path, test_command=SI_ROOT_TEST_COMMAND), [])
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert '--timeout' not in self._rerun_tokens(rv)

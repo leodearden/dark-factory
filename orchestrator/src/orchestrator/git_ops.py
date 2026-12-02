@@ -161,6 +161,12 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
 )
 from orchestrator.verify_classify import reports_disk_full
+from orchestrator.warm_base_promote import (
+    PromoteDecision,
+    PromotePolicy,
+    promote_if_due,
+    unpin_built_commit,
+)
 from orchestrator.warm_lane_gc_summary import log_reclaim_outcome
 from orchestrator.warm_lane_pool import WarmLanePool, WarmLanePoolCensus, WarmLanePoolShrink
 from orchestrator.worktree_admin_entries import unlock_dangling_locked_entries
@@ -6080,23 +6086,51 @@ class GitOps:
             )
             return 127  # exception sentinel (non-zero, non-75 → generic fault)
 
+    async def promote_warm_base_if_due(
+        self, lane: Path, built_commit: str | None,
+    ) -> PromoteDecision | None:
+        """Offer *lane*'s own verified build of *built_commit* to the warm base.
+
+        None when there is nothing to offer: no own build, the warm-lane pool
+        off, or *lane* not the persistent merge-verify lane. The pin and the
+        promote-by-need policy are
+        ``orchestrator/src/orchestrator/warm_base_promote.py::promote_if_due``'s.
+        """
+        if built_commit is None or self.warm_lane_pool is None or not self.is_persistent_merge_lane(lane):
+            return None
+        return await promote_if_due(
+            self.project_root,
+            base_target=self.warm_lane_base_target_path,
+            built_commit=built_commit,
+            main_ref=f'refs/heads/{self.config.main_branch}',
+            policy=PromotePolicy(
+                max_landings_behind=self.config.warm_base_promote_max_landings_behind,
+                on_change_paths=tuple(self.config.warm_base_promote_on_change_paths),
+            ),
+            refresh=self.refresh_warm_base,
+        )
+
     async def refresh_warm_base(self, landed_commit: str | None = None) -> bool:
         """Advance the rolling warm base by running the refresh script.
 
         Invokes ``<_merge-verify>/scripts/refresh-warm-base.sh <advancing> <base>
         [--landed-commit <sha>]`` where:
         - *advancing* = ``persistent_merge_worktree_path / reap_build_artifact_dirs[0]``
-          (the _merge-verify lane's target — the warm build of the just-landed commit)
+          (the _merge-verify lane's target)
         - *base* = ``warm_lane_base_target_path`` (the configured rolling base)
         - ``--landed-commit <sha>`` (D10) — appended when *landed_commit* is truthy.
 
         **D10 --landed-commit derivation**: when *landed_commit* is ``None`` (the
         default), it is derived from ``git rev-parse HEAD`` in the _merge-verify
-        worktree (fail-soft: if rev-parse fails the flag is omitted).  The refresh
-        only fires for the _merge-verify lane (merge_queue.py gate), whose HEAD IS
-        the just-landed commit — the derived sha is exactly what reify's inv.9
-        HEAD-match guard expects.  The optional *landed_commit* parameter allows
-        deterministic test injection.
+        worktree (fail-soft: if rev-parse fails the flag is omitted).  That HEAD
+        is the landed commit, which reify's inv.9 HEAD-match guard expects.  The
+        commit the target was BUILT at can differ (a rebased landing moves HEAD
+        without a build); it is the
+        ``orchestrator/src/orchestrator/warm_base_promote.py::MERGE_VERIFY_BUILT_AT_REF``
+        pin, which the project script reads as the base's stamp.  Callers reach
+        this through :meth:`promote_warm_base_if_due`, which writes that pin.
+        The optional *landed_commit* parameter allows deterministic test
+        injection.
 
         **inv.9 promote-provenance** is enforced STRUCTURALLY: the advancing dir
         is hardcoded to the _merge-verify target and no caller-supplied advancing
@@ -9111,6 +9145,12 @@ class GitOps:
             'rebind_branch_to_head: rebound %s to HEAD of %s', full_branch, worktree,
         )
         return True
+
+    async def clean_retaining_build_artifacts(
+        self, worktree: Path, *, caller: str,
+    ) -> tuple[bool, str]:
+        """:meth:`_clean_lane_retaining_artifacts` for task_verify_lane.py's task-verify lanes."""
+        return await self._clean_lane_retaining_artifacts(worktree, caller=caller)
 
     async def _clean_lane_retaining_artifacts(
         self, cwd: Path, *, caller: str = 'git_ops', also_retain: tuple[str, ...] = (),
@@ -14630,6 +14670,11 @@ class GitOps:
                 holder_facts=_lane_lock_holder_facts(lock_path, holder_pids),
             )
         try:
+            if not await unpin_built_commit(self.project_root):
+                logger.warning(
+                    'reset_persistent_merge_worktree: could not delete the built-at pin; '
+                    'resetting %s anyway', warm_path,
+                )
             await self._create_or_reset_persistent_worktree(
                 warm_path, merge_commit,
                 label='persistent merge worktree', caller='reset_persistent_merge_worktree',

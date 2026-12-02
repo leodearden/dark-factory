@@ -9,10 +9,11 @@ import asyncio
 import json
 import logging
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -37,6 +38,7 @@ from fused_memory.backends.task_backend_errors import (
     TaskmasterError,
     TaskNotFoundError,
 )
+from fused_memory.middleware.add_task_dependencies import with_dependency_edge
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
@@ -62,10 +64,17 @@ __all__ = [
     'PromotionDeferral',
     'PromotionDeferredError',
     'PromotionGuard',
+    'PromotionStage',
+    'RepromoteFailure',
+    'Repromoted',
+    'UnreadableRootError',
     'UpdatePromotion',
     'backfill',
     'carry_hold_record',
     'citation_ref',
+    'external_dependencies',
+    'external_dependencies_to_promote',
+    'filed_as_followup',
     'held_by',
     'held_count',
     'hold_at_create',
@@ -84,6 +93,7 @@ __all__ = [
     'release_held',
     'releases_holder',
     'remove_holder_edge',
+    'repromote',
     'starts_waiting',
     'unregister_promotion_guard',
     'waits_on_its_dependencies',
@@ -111,6 +121,15 @@ _BACKFILL_FIELDS: Final = (
     *(f'metadata.{key}' for key in (*_HOLD_SCOPE_KEYS, FOLLOWUP_HOLD_METADATA_KEY)),
 )
 _EXTERNAL_DEPS_FIELDS: Final = ('id', 'metadata.external_deps')
+_REPROMOTE_FIELDS: Final = (
+    'id',
+    'status',
+    'dependencies',
+    *(
+        f'metadata.{key}'
+        for key in (FOLLOWUP_HOLD_METADATA_KEY, 'external_deps', *_CITATION_KEYS, FINDING_SET_HOLD_METADATA_KEY)
+    ),
+)
 _METADATA_SOURCE: Final = 'followup_hold'
 _RELEASE_REF: Final = 'release_holder'
 _REMOVE_REF: Final = 'remove_dependency'
@@ -152,12 +171,16 @@ def _gate_refusal(fields: Mapping[str, object], priority: object) -> str | None:
     return None
 
 
-def _uncited_followup(fields: Mapping[str, object]) -> bool:
-    filed_as_followup = (
+def filed_as_followup(fields: Mapping[str, object]) -> bool:
+    """An agent follow-up or a reviewer suggestion, read from a filing's metadata fields."""
+    return (
         fields.get('source') == _FOLLOWUP_SOURCE
         or fields.get('spawn_context') == _REVIEW_SUGGESTIONS_CONTEXT
     )
-    return filed_as_followup and not any(fields.get(key) for key in _UNCITED_ARM_EXCLUSIONS)
+
+
+def _uncited_followup(fields: Mapping[str, object]) -> bool:
+    return filed_as_followup(fields) and not any(fields.get(key) for key in _UNCITED_ARM_EXCLUSIONS)
 
 
 def _finding_set_member(fields: Mapping[str, object], gate_refusal: str | None, task_id: object) -> bool:
@@ -196,7 +219,7 @@ def hold_at_create(
         **raw_metadata_dict(metadata, source=_METADATA_SOURCE),
         FOLLOWUP_HOLD_METADATA_KEY: record.model_dump(mode='json', exclude_none=True),
     }
-    held_kwargs = {**kwargs, 'dependencies': _with_holder_edge(kwargs.get('dependencies'), holder_id)}
+    held_kwargs = {**kwargs, 'dependencies': with_dependency_edge(kwargs.get('dependencies'), holder_id)}
     return held_kwargs, held_metadata
 
 
@@ -274,17 +297,6 @@ def citation_ref(metadata: object) -> str | None:
     finding_keys = fields.get(_FINDING_KEY)
     candidates = [*(finding_keys if isinstance(finding_keys, list) else [finding_keys]), fields.get(_PRD_PATH_KEY)]
     return next((value for value in candidates if isinstance(value, str) and value), None)
-
-
-def _with_holder_edge(dependencies: object, holder_id: int) -> str:
-    if dependencies is not None and not isinstance(dependencies, str):
-        raise TypeError(
-            f'add_task dependencies must be a comma-separated id string, got {type(dependencies).__name__}'
-        )
-    named = [part.strip() for part in (dependencies or '').split(',') if part.strip()]
-    if str(holder_id) not in named:
-        named.append(str(holder_id))
-    return ','.join(named)
 
 
 _HOLDER_WATCH = (
@@ -608,6 +620,19 @@ HoldEmit = Callable[[EventType, Mapping[str, object]], Awaitable[None]]
 A caller outside the interceptor takes the journaling one from ``TaskInterceptor.hold_emit``.
 """
 
+
+class PromotionStage(StrEnum):
+    """The promotion a failure warning or escalation names: which trigger ran it, or the sweep."""
+
+    ON_TRANSITION = 'promote_on_transition'
+    DEPENDENCIES = 'promote_dependencies'
+    EXTERNAL_DEPENDENCIES = 'promote_external_dependencies'
+    AFTER_UPDATE = 'promote_after_update'
+    COMBINED = 'promote_combined'
+    RELEASE_HOLDER = 'release_holder'
+    REPROMOTE_SWEEP = 'repromote_sweep'
+
+
 _Seed = tuple[int, PromotionCause, str | None]
 
 
@@ -666,6 +691,8 @@ class UpdatePromotion:
     """The hold a human ``dependencies`` replacement ends; the write itself drops the holder edge."""
     citation: str | None = None
     dependencies_written: bool = False
+    external_deps_written: bool = False
+    """The update writes ``metadata.external_deps``, which may cite held tasks in other projects."""
 
 
 async def judge_update(
@@ -698,6 +725,7 @@ async def judge_update(
         human_release=human_release,
         citation=citation_ref(metadata),
         dependencies_written=dependencies is not None,
+        external_deps_written='external_deps' in raw_metadata_dict(metadata, source=_METADATA_SOURCE),
     )
 
 
@@ -765,6 +793,21 @@ async def promote_dependencies_of(
         return ()
     seeds = _dependent_seeds(task_id, _local_dependencies(row))
     return (await _promote_frontier(tm, project_root, seeds, emit)).promoted
+
+
+async def external_dependencies_to_promote(
+    tm: TaskBackendProtocol, project_root: str, task_id: int | str,
+) -> dict[str, frozenset[int]]:
+    """Every task a waiting *task_id* names in ``external_deps``, by project id: decision 14 across projects.
+
+    Empty unless the task exists and :func:`waits_on_its_dependencies`. The ids are not filtered:
+    held or not, and the task's own project when an entry names it. Each is promoted by
+    ``dependent`` under its own project's write lock, where :func:`promote` skips one not held.
+    """
+    row = await _live_row(tm, project_root, task_id)
+    if row is None or not waits_on_its_dependencies(row):
+        return {}
+    return external_dependencies(row)
 
 
 async def release_held(
@@ -1057,9 +1100,150 @@ async def _cited_by_other_projects(
     return frozenset(cited)
 
 
-def _external_citations(task: Mapping[str, object], project_id: str) -> Iterator[int]:
-    """The ids of ``project_id`` tasks that *task* cites; an entry the scheduler cannot resolve cites nothing."""
+class UnreadableRootError(RuntimeError):
+    """A known project's store the repromote sweep could not read; the message names its root."""
+
+    def __init__(self, root: str, error: Exception) -> None:
+        self.root = root
+        super().__init__(f'cannot read {root}: {type(error).__name__}: {error}')
+        self.__cause__ = error
+
+
+@dataclass(frozen=True)
+class RepromoteFailure:
+    """One step of a sweep pass that raised and was skipped, so the pass went on without it."""
+
+    task_id: int | None
+    """The seed whose promotion raised: a waiting local dependent, else the held task; None for a read."""
+    error: Exception
+
+
+@dataclass(frozen=True)
+class Repromoted:
+    """One sweep pass: the ids it promoted, in promotion order, and each step that raised."""
+
+    promoted: tuple[int, ...] = ()
+    failures: tuple[RepromoteFailure, ...] = ()
+
+
+async def repromote(
+    tm: TaskBackendProtocol,
+    project_root: str,
+    *,
+    write_lock: asyncio.Lock,
+    emit: HoldEmit,
+    known_roots: Sequence[str],
+) -> Repromoted:
+    """Re-drive every promotion whose trigger's write landed without it.
+
+    Three kinds are re-derivable from the store: a held task that a waiting local task depends on;
+    one that a waiting task in a known project names in ``external_deps``; and one carrying a
+    citation, unless it carries ``finding_set_hold``, whose citation is deferred. A combine or a
+    release leaves nothing to re-derive, so its escalation is its recovery.
+
+    *project_root* is read first, and a failed read of it propagates. A project with no held task
+    reads nothing else. Every other known root is then read, with no lock, before any write; one
+    that cannot be read is an :class:`UnreadableRootError` failure, and only its external seeds
+    are lost. Each seed then takes *write_lock* on its own and re-checks under it; a seed that
+    raises is a failure naming it, and the pass goes on.
+
+    A deferral the sweep meets is not journaled: the sweep meets a deferred task again every pass,
+    and the trigger that first met it journaled it.
+    """
+    home_rows = await _active_rows(tm, project_root)
+    held_rows = [row for row in home_rows if held_by(row) is not None]
+    held = frozenset(int(row['id']) for row in held_rows)
+    if not held:
+        return Repromoted()
+    project_id = resolve_project_id(project_root)
+    failures: list[RepromoteFailure] = []
+    external = _external_seeds(project_root, home_rows, project_id, held)
+    for root in dict.fromkeys(known_roots):
+        if root == project_root:
+            continue
+        try:
+            external |= _external_seeds(root, await _active_rows(tm, root), project_id, held)
+        except Exception as exc:
+            failures.append(RepromoteFailure(task_id=None, error=UnreadableRootError(root, exc)))
+    sweep_emit = _without_deferrals(emit)
+    seeds: list[tuple[int, Callable[[], Awaitable[tuple[int, ...]]]]] = [
+        *(
+            (dependent, partial(promote_dependencies_of, tm, project_root, dependent, emit=sweep_emit))
+            for dependent in _waiting_local_dependents(home_rows, held)
+        ),
+        *(
+            (held_id, partial(promote, tm, project_root, held_id, by=PromotionCause.DEPENDENT, ref=ref, emit=sweep_emit))
+            for held_id, ref in sorted(external)
+        ),
+        *(
+            (held_id, partial(promote, tm, project_root, held_id, by=PromotionCause.CITATION, ref=ref, emit=sweep_emit))
+            for held_id, ref in _citation_seeds(held_rows)
+        ),
+    ]
+    promoted: list[int] = []
+    for task_id, promotion in seeds:
+        try:
+            async with write_lock:
+                promoted += await promotion()
+        except Exception as exc:
+            failures.append(RepromoteFailure(task_id=task_id, error=exc))
+    return Repromoted(promoted=tuple(promoted), failures=tuple(failures))
+
+
+def _without_deferrals(emit: HoldEmit) -> HoldEmit:
+    async def emit_unless_deferred(event_type: EventType, payload: Mapping[str, object]) -> None:
+        if event_type is not EventType.followup_promotion_deferred:
+            await emit(event_type, payload)
+
+    return emit_unless_deferred
+
+
+async def _active_rows(tm: TaskBackendProtocol, project_root: str) -> list[dict[str, Any]]:
+    return (await tm.get_tasks(project_root, statuses=sorted(ACTIVE), fields=_REPROMOTE_FIELDS))['tasks']
+
+
+def _waiting_local_dependents(rows: Iterable[Mapping[str, object]], held: frozenset[int]) -> list[int]:
+    held_names = {str(task_id) for task_id in held}
+    return sorted(
+        int(str(row['id'])) for row in rows
+        if waits_on_its_dependencies(row) and not held_names.isdisjoint(_local_dependencies(row))
+    )
+
+
+def _external_seeds(
+    root: str, rows: Iterable[Mapping[str, object]], project_id: str, held: frozenset[int],
+) -> set[tuple[int, str]]:
+    """Each held task a waiting row of *root* names in ``external_deps``, with that row's qualified id."""
+    citing_project = resolve_project_id(root)
+    return {
+        (held_id, ExternalDep(project_id=citing_project, task_id=str(row['id'])).render())
+        for row in rows if waits_on_its_dependencies(row)
+        for held_id in external_dependencies(row).get(project_id, frozenset()) & held
+    }
+
+
+def _citation_seeds(held_rows: Iterable[Mapping[str, object]]) -> list[tuple[int, str]]:
+    """Each held row carrying a citation that would promote it: a finding-set member's citation is deferred."""
+    seeds: list[tuple[int, str]] = []
+    for row in held_rows:
+        citation = citation_ref(row.get('metadata'))
+        if citation is not None and _finding_set_deferral(row, PromotionCause.CITATION) is None:
+            seeds.append((int(str(row['id'])), citation))
+    return sorted(seeds)
+
+
+def _external_citations(task: Mapping[str, object], project_id: str) -> frozenset[int]:
+    return external_dependencies(task).get(project_id, frozenset())
+
+
+def external_dependencies(task: Mapping[str, object]) -> dict[str, frozenset[int]]:
+    """The task ids *task* names in ``metadata.external_deps``, by normalised project id.
+
+    An entry the scheduler cannot resolve names nothing: one that is not a string, not exactly
+    ``project:id``, or whose id is not an integer.
+    """
     entries = raw_metadata_dict(task.get('metadata'), source=_METADATA_SOURCE).get('external_deps')
+    cited: dict[str, set[int]] = {}
     for entry in entries if isinstance(entries, list) else ():
         if not isinstance(entry, str):
             continue
@@ -1068,8 +1252,8 @@ def _external_citations(task: Mapping[str, object], project_id: str) -> Iterator
             task_id = int(dependency.task_id)
         except ValueError:
             continue
-        if normalize_project_id(dependency.project_id) == project_id:
-            yield task_id
+        cited.setdefault(normalize_project_id(dependency.project_id), set()).add(task_id)
+    return {project_id: frozenset(task_ids) for project_id, task_ids in cited.items()}
 
 
 def _dependency_closure(

@@ -97,6 +97,9 @@ from shared.config_models import UsageCapConfig  # noqa: E402
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
+from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    scrub_secret_env as scrub_secret_env,
+)
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
@@ -1200,6 +1203,7 @@ def make_steward(tmp_path: Path):
         config.escalation.host = '127.0.0.1'
         config.escalation.port = 8100
         config.timeouts.steward = 1800.0
+        config.timeouts.triage = 300.0
         config.steward_completion_timeout = 300.0
         config.fused_memory.url = 'http://localhost:8002'
         config.fused_memory.project_id = 'dark_factory'
@@ -1362,6 +1366,8 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # asyncio.sleep() argument instead of a MagicMock crash.
     config.warm_lane_gc_enabled = False
     config.warm_lane_gc_interval_secs = 600.0
+    config.ptodo_liveness_sweep_enabled = False
+    config.ptodo_liveness_sweep_interval_secs = 21600.0
     # Disabled like warm-lane-gc; a real model so its interval is a float (task 3159).
     config.task_meta_gc = TaskMetaGcConfig(enabled=False)
     # Gates both the deterministic recon sweep and the scheduled-deploy

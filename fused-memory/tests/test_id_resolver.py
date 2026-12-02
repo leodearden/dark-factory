@@ -16,7 +16,6 @@ from shared.uuid_prefix_guard import Candidate, Resolution, ResolverUnavailable
 from fused_memory.backends.graphiti_client import IncompleteEnumerationError
 from fused_memory.backends.mem0_client import ScrollPageBudgetExhausted
 from fused_memory.services.id_resolver import IdResolver
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT = 'reify'
 _FULL = 'bff81530-70e5-4ab6-939e-507299d1bcd2'
@@ -301,10 +300,10 @@ class TestMissReport:
 class TestForMemoryService:
     @pytest.mark.asyncio
     async def test_wires_the_services_stores_collection_prefix_and_tombstones(
-        self, mock_config, monkeypatch,
+        self, mock_config, monkeypatch, build_memory_service,
     ):
         mem0, graphiti, tombstones = FakeMem0({_FULL: _memory('x')}), FakeGraphiti(), RecordingTombstones()
-        service = MemoryService(mock_config)
+        service = build_memory_service(mock_config)
         monkeypatch.setattr(service, 'mem0', mem0)
         monkeypatch.setattr(service, 'graphiti', graphiti)
         monkeypatch.setattr(service, 'find_mem0_deletion_tombstones', tombstones)

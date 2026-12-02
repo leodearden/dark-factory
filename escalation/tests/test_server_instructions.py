@@ -24,13 +24,10 @@ from pathlib import Path
 
 import pytest
 from fastmcp import Client
+from shared.mcp_server_instructions import CLIENT_INSTRUCTIONS_CAP
 
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
-
-# Claude Code truncates MCP server instructions at 2048 chars (measured, task
-# 4395; FUSED_MEMORY_INSTRUCTIONS arrives cut at exactly char 2048).
-CLIENT_INSTRUCTIONS_CAP = 2048
 
 
 async def handshake(tmp_path: Path) -> tuple[str | None, set[str]]:

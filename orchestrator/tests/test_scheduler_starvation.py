@@ -32,7 +32,7 @@ from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore
 from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
-from orchestrator.starvation_state import StarvationStateStore
+from orchestrator.starvation_state import StarvationStateStore, WatchdogPin, WatchdogState
 from orchestrator.starvation_watchdog import AUTO_PIN_CAP_SENTINEL, STARVATION_WATCHDOG_ROLE
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
@@ -955,6 +955,271 @@ async def test_an_announced_task_is_not_reannounced_after_a_restart(tmp_path: Pa
 
     assert '2' not in second.warned_ids()
     assert len(second.detected('2')) == 1
+
+
+# ---------------------------------------------------------------------------
+# A lapsed watchdog pin can be pinned again (task 12331)
+# ---------------------------------------------------------------------------
+
+
+async def _pinned_then_lapsed(rig: _Rig) -> None:
+    """'2' is pinned by the watchdog, stays pending behind the seed, and its pin's TTL runs out."""
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_pin_that_lapses_unstarted_lets_the_watchdog_pin_the_task_again(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['2']
+    ttl = rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs
+    assert rig.override_rows()['2'].ttl_until == rig.wall[0] + timedelta(seconds=ttl)
+    assert [e['disposition'] for e in rig.detected('2')] == ['auto_pinned', 'auto_pinned']
+
+
+@pytest.mark.asyncio
+async def test_a_repin_files_no_new_per_task_escalation(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['2']
+    assert rig.warned_ids() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_repinned_task_is_not_redelivered_while_its_pin_stands(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+    await rig.tick_with_low_winner()
+    assert len(rig.detected('2')) == 2
+
+    for _ in range(3):
+        rig.advance(60)
+        await rig.tick_with_low_winner()
+
+    assert len(rig.detected('2')) == 2
+    assert rig.watchdog_pins() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_lapse_with_an_operator_row_standing_is_not_repinned(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+    rig.status_faults.append(RuntimeError('fused-memory unreachable'))
+    await rig.tick_with_low_winner()
+    assert '2' not in rig.override_rows()
+    rig.overrides.set_override(rig.root, '2', boost_tier='high')
+    before = rig.override_rows()['2']
+
+    for _ in range(3):
+        await rig.tick_with_low_winner()
+
+    assert len(rig.detected('2')) == 1
+    assert rig.override_rows()['2'] == before
+    assert rig.watchdog_pins() == []
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_started_during_its_pin_is_unaffected(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.scheduler.release('0')
+    assert await rig.tick_id() == '2'
+    assert '2' not in rig.override_rows()
+
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+    await rig.tick()
+
+    assert len(rig.detected('2')) == 1
+    assert rig.warned_ids() == ['2']
+    state = WatchdogState.load_from(tmp_path / 'scheduler_eligibility.db', rig.root)
+    assert state.pin('2') is None
+
+
+@pytest.mark.asyncio
+async def test_an_operator_unpin_of_a_watchdog_pin_is_not_undone_when_its_ttl_passes(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.overrides.clear_override(rig.root, '2', field='pinned')
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == []
+
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+    await rig.tick_with_low_winner()
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == []
+    assert [e['disposition'] for e in rig.detected('2')] == ['auto_pinned']
+    assert rig.warned_ids() == ['2']
+
+
+class _ProcessDied(BaseException):
+    """The process ends here: nothing after the raise runs."""
+
+
+@pytest.mark.asyncio
+async def test_a_lapse_survives_the_process_dying_once_the_ttl_sweep_deleted_its_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+    sweep = rig.overrides.clear_expired
+
+    def sweep_then_die(project_root: str, now: datetime | None = None) -> list[str]:
+        sweep(project_root, now)
+        raise _ProcessDied
+
+    monkeypatch.setattr(rig.overrides, 'clear_expired', sweep_then_die)
+    with pytest.raises(_ProcessDied):
+        await rig.tick()
+    assert '2' not in rig.override_rows()
+
+    second = _restart(rig, tmp_path)
+    assert await second.tick_id() == '0'
+    await second.tick_with_low_winner()
+
+    assert second.watchdog_pins() == ['2']
+
+
+def test_announced_tasks_found_when_pin_history_begins_lapse_on_the_scheduler_wall_clock(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / 'scheduler_eligibility.db'
+    StarvationStateStore(db)
+    conn = sqlite3.connect(str(db))
+    with conn:
+        conn.execute('DROP TABLE watchdog_pins')
+        conn.execute(
+            'INSERT INTO watchdog_announced (project_root, task_id) VALUES (?, ?)',
+            (str(tmp_path), '2'),
+        )
+    conn.close()
+
+    rig = _rig(tmp_path)
+
+    assert WatchdogState.load_from(db, rig.root).pin('2') == WatchdogPin(pinned_at=T0, lapsed=True)
+
+
+CAP_OF_THREE: dict[str, Any] = {'auto_pin_max_concurrent': 3, 'auto_pin_ttl_secs': FLOOR / 4}
+
+
+async def _four_starve_behind_a_cap_of_three(rig: _Rig) -> EscalationQueue:
+    """S1-S3 starve and take all three watchdog pins; the cap turns S4 away into the cohort.
+
+    S2, S3 and S4 depend on the seed until a minute apart, each released in a
+    tick a fresh critical task wins, so none is skipped or refused there and
+    oldest first is S1, S2, S3, S4.  The young high '1' is then the top
+    candidate, so they accrue refusals but no top-skips.
+    """
+    queue = EscalationQueue(rig.scheduler.config.project_root / 'esc')
+    rig.scheduler.escalation_queue = queue
+    seed = _task('0', 'critical', *(f'hot/{m}.py' for m in 'abcdef'))
+    starving = [_task(f'S{n}', 'medium', f'hot/{m}.py') for n, m in enumerate('bcde', start=1)]
+    for task in starving[1:]:
+        task['dependencies'] = ['0']
+    rig.set_tasks([seed, *starving])
+    assert await rig.tick_id() == '0'
+    for n, task in enumerate(starving[1:], start=1):
+        rig.advance(60)
+        task['dependencies'] = []
+        winner = _task(f'C{n}', 'critical', f'free/c{n}.py')
+        rig.tasks.append(winner)
+        assert await rig.tick_id() == winner['id']
+    rig.advance(FLOOR)
+    rig.tasks.append(_task('1', 'high', 'hot/a.py'))
+    for _ in range(_COHORT_SCANS):
+        await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['S1', 'S2', 'S3']
+    [capped] = rig.detected('S4')
+    assert capped['disposition'] == 'cap_reached'
+    return queue
+
+
+def _past_the_pin_ttl(rig: _Rig) -> None:
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_never_pinned_waiter_takes_a_freed_slot_before_any_lapsed_task(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    await _four_starve_behind_a_cap_of_three(rig)
+    first_firing = len(rig.detected())
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S4', 'S1', 'S2']
+    assert [(e['task_id'], e['disposition']) for e in rig.detected()[first_firing:]] == [
+        ('S4', 'auto_pinned'), ('S1', 'auto_pinned'), ('S2', 'auto_pinned'),
+    ]
+    assert [e['disposition'] for e in rig.detected('S3')] == ['auto_pinned']
+
+
+@pytest.mark.asyncio
+async def test_after_the_next_lapse_the_least_recently_pinned_goes_first(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    await _four_starve_behind_a_cap_of_three(rig)
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S3', 'S1', 'S2']
+
+
+@pytest.mark.asyncio
+async def test_a_repin_files_no_escalation_and_never_joins_the_cap_cohort(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    queue = await _four_starve_behind_a_cap_of_three(rig)
+    [cap_l1] = _open_cap_l1s(queue)
+    assert 'task S4' in cap_l1.detail
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert sorted(rig.warned_ids()) == ['S1', 'S2', 'S3', 'S4']
+    assert _open_cap_l1s(queue) == []
+    assert all('task S3' not in e.detail for e in queue.get_by_task(AUTO_PIN_CAP_SENTINEL))
+    state = WatchdogState.load_from(tmp_path / 'scheduler_eligibility.db', rig.root)
+    assert dict(state.waiting()) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('restart', [False, True], ids=['same-process', 'across-restart'])
+async def test_a_lapse_then_a_restart_keeps_the_pin_order(tmp_path: Path, restart: bool) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    queue = await _four_starve_behind_a_cap_of_three(rig)
+    _past_the_pin_ttl(rig)
+    rig.status_faults.append(RuntimeError('fused-memory unreachable'))
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == []
+
+    if restart:
+        rig = _restart(rig, tmp_path, queue, **CAP_OF_THREE)
+        assert await rig.tick_id() == '0'
+    else:
+        await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S4', 'S1', 'S2']
 
 
 # ---------------------------------------------------------------------------

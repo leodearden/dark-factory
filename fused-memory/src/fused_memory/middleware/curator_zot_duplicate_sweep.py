@@ -119,7 +119,7 @@ async def sweep_zot_duplicate(
     and nothing flaggable was found; any read failure propagates.
     """
     hits = await curator.search_corpus(
-        embedding_text(title, description, files_to_modify),
+        embedding_text(title, description, files_to_modify, subject=task_id),
         project_id,
         limit=limit,
         score_threshold=threshold,

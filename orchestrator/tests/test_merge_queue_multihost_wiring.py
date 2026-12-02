@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import FakeClock, FakeVerifier, hangs_until, raises
 from _orch_helpers import wait_responsive
 from _verify_host_drive import (
@@ -304,6 +305,9 @@ class _RecordingEventStore(EventStore):
         return [e['data'][name] for e in self.emitted if name in e['data']]
 
 
+_MERGE_WT_SEED = RepoSeed(files=(('README.md', '# test\n'),), message='initial')
+
+
 async def _init_merge_wt_with_change(merge_wt, filename='src/x.py'):
     """A real checkout whose HEAD is one commit of *filename* ahead of main.
 
@@ -313,13 +317,7 @@ async def _init_merge_wt_with_change(merge_wt, filename='src/x.py'):
     """
     from orchestrator.git_ops import _run
 
-    merge_wt.mkdir(parents=True, exist_ok=True)
-    await _run(['git', 'init', '-b', 'main'], cwd=merge_wt)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=merge_wt)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=merge_wt)
-    (merge_wt / 'README.md').write_text('# test\n')
-    await _run(['git', 'add', '-A'], cwd=merge_wt)
-    await _run(['git', 'commit', '-m', 'initial'], cwd=merge_wt)
+    seed_repo(merge_wt, _MERGE_WT_SEED)
     await _run(['git', 'checkout', '-b', 'task/42'], cwd=merge_wt)
     changed = merge_wt / filename
     changed.parent.mkdir(parents=True, exist_ok=True)

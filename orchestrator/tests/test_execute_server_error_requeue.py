@@ -36,6 +36,7 @@ from shared.cli_invoke import classify_agent_failure
 from test_liveness_boundary_gate import _make_workflow, _stub_iteration_helpers
 
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import TerminalExitRejection, is_transient_api_requeue
 from orchestrator.workflow import ZERO_OUTPUT_HANG_REASON, WorkflowOutcome, WorkflowState
 
@@ -122,6 +123,7 @@ class TestExecuteIterationsRow1Requeue:
         assert report is not None
         assert report.outcome == WorkflowOutcome.REQUEUED
         assert report.api_error_status == 529
+        assert report.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR
         assert 'agent API error: HTTP 529' in report.reason
         assert report.phase == wf.machine.state
         assert report.blocked_from_phase == wf.machine.state

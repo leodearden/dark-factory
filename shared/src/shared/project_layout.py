@@ -25,6 +25,8 @@ __all__ = [
     'offline_lane_dir',
     'orchestrator_data_dir',
     'park_eviction_requests_db',
+    'reconciliation_escalation_queue_dir',
+    'reconciliation_ledger_db',
     'reconciliation_tickets_db',
     'runs_db',
     'scheduler_eligibility_db',
@@ -98,6 +100,16 @@ def tasks_db(root: StrPath) -> Path:
 def reconciliation_tickets_db(root: StrPath) -> Path:
     """fused-memory's tickets.db at its DEFAULT reconciliation.data_dir; a configured data_dir moves it."""
     return Path(root) / 'data' / 'reconciliation' / 'tickets.db'
+
+
+def reconciliation_ledger_db(root: StrPath) -> Path:
+    """fused-memory's recon ledger (reconciliation.db, holding the recon_ledger table) at its DEFAULT reconciliation.data_dir; a configured data_dir moves it."""
+    return Path(root) / 'data' / 'reconciliation' / 'reconciliation.db'
+
+
+def reconciliation_escalation_queue_dir(root: StrPath) -> Path:
+    """fused-memory's recon escalation queue (reconciliation.escalation_queue_dir) at its DEFAULT, beside the recon ledger; a configured queue dir moves it."""
+    return Path(root) / 'data' / 'reconciliation' / 'escalations'
 
 
 def known_project_roots(environ: Mapping[str, str] = os.environ) -> tuple[Path, ...]:

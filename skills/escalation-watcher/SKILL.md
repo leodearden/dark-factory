@@ -2836,12 +2836,38 @@ item, or a `promote_to_l2` call:
 Possible causes: a guard regression, bypassed connection headers, or a stale pre-guard
 orchestrator/server pair that hasn't been restarted onto the fix yet.
 
-**Capped identity leaking into an interactive session:** if this session's own L2
-`resolve_issue`/`park` fails `level_forbidden`, the capped identity
-(`X-Escalation-Identity: orchestrator-escalation-watcher-auto`, `X-Escalation-Levels: 0,1`) has
-reached its connection. The supervised rotation attaches under `--strict-mcp-config`, so suspect a
-hand-injected `--mcp-config` (e.g. a `CLAUDE_SPAWN_CLAUDE_ARGS` passthrough) or a config generator
-writing capped headers into `.mcp.json`.
+**Capped identity leaking into an interactive session — or a rotation that thinks it is one:**
+if this session's own L2 `resolve_issue`/`park` fails `level_forbidden`, the connection carries the
+capped identity (`X-Escalation-Identity: orchestrator-escalation-watcher-auto`,
+`X-Escalation-Levels: 0,1`). That symptom has two causes, and your belief about what this session
+is cannot tell them apart, because in the second cause that belief is the thing that is wrong. Read
+the argv of the CLI that launched your Bash shell instead:
+
+```bash
+ps -o comm= -p "$PPID"; ps -ww -o args= -p "$PPID" | grep -o -E -- '--(print|strict-mcp-config|resume)( |$)'; echo "rc=$?"
+```
+
+The first line names the process the check inspected. After that, `--print` alone decides the
+reading; `--strict-mcp-config` and `--resume` are context.
+
+- **First line is not `claude`: inconclusive.** `$PPID` is not the CLI (a sandbox wrapper, or a
+  launcher that did not exec), so an empty match proves nothing. Walk up with
+  `ps -o ppid=,comm= -p <pid>` to the nearest `claude` ancestor and rerun the match on its pid.
+- **`claude`, no `--print`: interactive (cause 1, a leak).** `--resume` without `--print` is an
+  interactive `claude --resume`, still cause 1. The capped headers reached an interactive
+  connection. The supervised rotation attaches under `--strict-mcp-config`, so suspect a
+  hand-injected `--mcp-config` (e.g. a `CLAUDE_SPAWN_CLAUDE_ARGS` passthrough) or a config generator
+  writing capped headers into `.mcp.json`.
+- **`claude` with `--print`: headless — you are a supervised `escalation-watcher-auto` rotation
+  that lost its charter (cause 2, not a leak).** `level_forbidden` is the server correctly enforcing
+  this rotation's `0,1` ceiling. `--resume` beside it means a resumed rotation. Before task 3983 a cap-retry `--resume` dropped `--system-prompt-file`, so a
+  resumed rotation ran under the stock Claude Code prompt; a 2026-08-08 rotation read this note and
+  certified the wrong diagnosis. Since task 4837 a capped rotation retries fresh
+  (`resume_on_cap_hit=False` in the watcher invoke in `orchestrator/src/orchestrator/harness.py`),
+  so landing here as a rotation means charter delivery has regressed. Stop all L2 actions, act under
+  `skills/escalation-watcher-auto/SKILL.md`, and report the regression through that charter's own
+  routes: the rotation grants no `escalate_*` tool, so file it with
+  `mcp__fused-memory__submit_task` and name it in the rotation digest (§"Digest Format").
 
 **If MCP is unreachable:** ask the human for help. Don't try to resolve escalations by writing directly to the queue files — this bypasses callbacks and can leave the orchestrator in an inconsistent state.
 

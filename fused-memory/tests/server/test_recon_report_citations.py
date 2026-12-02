@@ -3170,7 +3170,7 @@ class TestCiteMemoryOverRealMemoryService:
     }
 
     @classmethod
-    def _real_service(cls, mock_config):
+    def _real_service(cls, mock_config, build_memory_service):
         """A real MemoryService whose mem0 backend hands back a mem0-shaped record.
 
         Only the BACKEND is mocked. ``get_memory`` — the function that held the
@@ -3178,10 +3178,7 @@ class TestCiteMemoryOverRealMemoryService:
         """
         from unittest.mock import AsyncMock, MagicMock
 
-        from fused_memory.services.memory_service import MemoryService
-
-        service = MemoryService(mock_config)
-        service.mem0 = MagicMock()
+        service = build_memory_service(mock_config, mem0=MagicMock())
         service.mem0.get = AsyncMock(
             return_value=mem0_record(cls._PAYLOAD, memory_id=cls._UUID)
         )
@@ -3189,9 +3186,9 @@ class TestCiteMemoryOverRealMemoryService:
 
     @pytest.mark.asyncio
     async def test_persisted_fingerprint_carries_real_category_and_agent_id(
-        self, mock_config
+        self, mock_config, build_memory_service
     ):
-        service = self._real_service(mock_config)
+        service = self._real_service(mock_config, build_memory_service)
         state, run_id, finding_id = _make_state_with_finding(memory_service=service)
 
         await state.cite_memory(run_id, finding_id, self._UUID, 'mem0')

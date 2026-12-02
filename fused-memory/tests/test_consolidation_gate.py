@@ -28,6 +28,7 @@ from _fused_memory_tool_surface import (
     denied_fused_memory_tool_names,
     fused_memory_tool_names_mentioned,
 )
+from df_pytest_child_env import workspace_child_env
 from shared.task_metadata import HUMAN_CURATOR_ADJUDICATED_AT_KEY, HUMAN_CURATOR_GATE_KEY
 
 from fused_memory import memory_metadata
@@ -1561,7 +1562,8 @@ class TestImportLeafAndSingleHomes:
     @staticmethod
     def _probe(body: str):
         return subprocess.run(
-            [sys.executable, '-c', body], capture_output=True, text=True, timeout=300
+            [sys.executable, '-c', body],
+            capture_output=True, text=True, timeout=300, env=workspace_child_env(),
         )
 
     def test_imports_with_the_interceptor_first(self):

@@ -3950,7 +3950,7 @@ class TestRepeatedCategoryDoesNotDoubleIngest:
         assert scan_stats[_PK]['scanned'] == 1, 'the denominator must not double'
 
     async def test_run_dedupes_before_the_scroll(self, monkeypatch, tmp_path):
-        _install_run_doubles(monkeypatch, {_PK: [_raw('m1', _VENV_GOTCHA_A)]})
+        _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', _VENV_GOTCHA_A)]})
         args = _build_parser().parse_args([
             '--project-id', 'p', '--metrics-root', str(tmp_path),
             '--categories', _PK, _PN, _PK,
@@ -3967,7 +3967,7 @@ class TestRepeatedCategoryDoesNotDoubleIngest:
     ):
         """The end-to-end consequence: --apply must not delete the last copy."""
         raw = {_PK: [_raw('m1', _VENV_GOTCHA_A, '2026-01-01T00:00:00+00:00')]}
-        _install_run_doubles(monkeypatch, raw)
+        _install_run_doubles(monkeypatch, tmp_path, raw)
         args = _build_parser().parse_args([
             '--project-id', 'p', '--metrics-root', str(tmp_path), '--apply',
             '--categories', _PK, _PK,
@@ -3983,11 +3983,13 @@ class TestRepeatedCategoryDoesNotDoubleIngest:
 
 # --- _run wiring doubles -----------------------------------------------------
 
-def _fake_config(t_high: float | None = 0.9,
+def _fake_config(recon_dir: Path, t_high: float | None = 0.9,
                  t_high_by_category: dict[str, float] | None = None,
                  project_calibrations: dict[str, dict[str, float]] | None = None):
     """*project_calibrations* maps project -> cutoffs; None omits the section."""
     config = types.SimpleNamespace(
+        reconciliation=types.SimpleNamespace(data_dir=str(recon_dir)),
+        taskmaster=None,
         write_triage=types.SimpleNamespace(
             t_high=t_high, t_high_by_category=t_high_by_category,
         ),
@@ -4039,8 +4041,9 @@ class _FakeMemoryService:
     raw_by_category: dict[str, list[dict]] = {}
     ann_hits: dict[tuple, list[tuple]] = {}
 
-    def __init__(self, config):
+    def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
+        self.write_journal = write_journal
         self.mem0 = _FakeMem0(
             type(self).raw_by_category, _FakeQdrant(type(self).ann_hits),
         )
@@ -4053,12 +4056,13 @@ class _FakeMemoryService:
 
     async def close(self):
         self.closed = True
+        await self.write_journal.close()
 
     async def delete_memory(self, memory_id, store=None, project_id=None):
         self.deleted.append(memory_id)
 
 
-def _install_run_doubles(monkeypatch, raw_by_category, *, t_high: float | None = 0.9,
+def _install_run_doubles(monkeypatch, tmp_path, raw_by_category, *, t_high: float | None = 0.9,
                          t_high_by_category: dict[str, float] | None = None,
                          ann_hits: dict[tuple, list[tuple]] | None = None,
                          project_calibrations: dict[str, dict[str, float]] | None = None):
@@ -4070,7 +4074,7 @@ def _install_run_doubles(monkeypatch, raw_by_category, *, t_high: float | None =
     _FakeMemoryService.ann_hits = ann_hits or {}
     monkeypatch.setattr(
         schema_mod, 'FusedMemoryConfig',
-        lambda: _fake_config(t_high, t_high_by_category, project_calibrations),
+        lambda: _fake_config(tmp_path.with_name(f'{tmp_path.name}-recon'), t_high, t_high_by_category, project_calibrations),
     )
     monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
     return _FakeMemoryService
@@ -4092,7 +4096,7 @@ class TestRunApplyGuards:
     """--apply never fires against a scan that cannot be trusted."""
 
     async def _invoke(self, monkeypatch, raw, argv, tmp_path, ann_hits=None):
-        _install_run_doubles(monkeypatch, raw, ann_hits=ann_hits)
+        _install_run_doubles(monkeypatch, tmp_path, raw, ann_hits=ann_hits)
         args = _build_parser().parse_args(
             [*argv, '--metrics-root', str(tmp_path)],
         )
@@ -4198,7 +4202,7 @@ class TestStdoutAndStoreFailuresStopBeforeAnySideEffect:
     async def test_a_store_that_cannot_be_opened(self, monkeypatch, tmp_path, caplog):
         import fused_memory.services.memory_service as service_mod
 
-        _install_run_doubles(monkeypatch, self._CLUSTER)
+        _install_run_doubles(monkeypatch, tmp_path, self._CLUSTER)
         monkeypatch.setattr(service_mod, 'MemoryService', _UnopenableFakeMemoryService)
 
         with caplog.at_level(logging.ERROR, logger='audit_duplicate_memories'):
@@ -4215,7 +4219,7 @@ class TestStdoutAndStoreFailuresStopBeforeAnySideEffect:
     async def test_an_unwritable_metrics_root_deletes_nothing(
         self, monkeypatch, tmp_path, caplog,
     ):
-        _install_run_doubles(monkeypatch, self._CLUSTER)
+        _install_run_doubles(monkeypatch, tmp_path, self._CLUSTER)
         blocker = tmp_path / 'not-a-dir'
         blocker.write_text('x')
         metrics_root = blocker / 'metrics'
@@ -4236,7 +4240,7 @@ class TestStdoutAndStoreFailuresStopBeforeAnySideEffect:
     async def test_a_deferred_stdout_failure_stops_before_metrics_and_deletes(
         self, monkeypatch, tmp_path, exc,
     ):
-        _install_run_doubles(monkeypatch, self._CLUSTER)
+        _install_run_doubles(monkeypatch, tmp_path, self._CLUSTER)
         metrics_root = tmp_path / 'metrics'
 
         with monkeypatch.context() as scoped, pytest.raises(type(exc)):
@@ -4264,7 +4268,7 @@ class TestRunApplyAnnOnlyClusters:
                       t_high_by_category=None, project_id='p',
                       project_calibrations=None):
         _install_run_doubles(
-            monkeypatch, raw, ann_hits=ann_hits,
+            monkeypatch, tmp_path, raw, ann_hits=ann_hits,
             t_high_by_category=t_high_by_category,
             project_calibrations=project_calibrations,
         )
@@ -4584,7 +4588,7 @@ class TestRunWiring:
     async def test_all_three_categories_are_scrolled_with_vectors(
         self, monkeypatch, tmp_path,
     ):
-        _install_run_doubles(monkeypatch, {_PK: [_raw('m1', 'x')]})
+        _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]})
         await _run(await self._parse(tmp_path))
         calls = _FakeMemoryService.instances[-1].mem0.scroll_calls
 
@@ -4595,7 +4599,7 @@ class TestRunWiring:
 
     async def test_threshold_tunes_the_lexical_path_only(self, monkeypatch, tmp_path):
         """--threshold and the ANN cutoff are separate knobs with separate homes."""
-        _install_run_doubles(monkeypatch, {_PK: [_raw('m1', 'x')]}, t_high=0.9)
+        _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]}, t_high=0.9)
         captured = {}
         real = _mod.build_sweep_plan
 
@@ -4610,7 +4614,7 @@ class TestRunWiring:
         assert captured['ann_threshold'] == 0.9, 'the ANN cutoff came from the calibration'
 
     async def test_ann_threshold_override_reaches_the_query(self, monkeypatch, tmp_path):
-        _install_run_doubles(monkeypatch, {_PK: [_raw('m1', 'x')]}, t_high=0.9)
+        _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]}, t_high=0.9)
         await _run(await self._parse(tmp_path, '--ann-threshold', '0.77'))
         qdrant = _FakeMemoryService.instances[-1].mem0._qdrant
 
@@ -4622,7 +4626,7 @@ class TestRunWiring:
     ):
         """No cutoff: skip the ANN queries, count it, and keep the lexical path."""
         _install_run_doubles(
-            monkeypatch,
+            monkeypatch, tmp_path,
             {_PK: [_raw('m1', _VENV_GOTCHA_A), _raw('m2', _VENV_GOTCHA_B)]},
             t_high=None,
         )
@@ -4654,7 +4658,7 @@ class TestRunWiring:
         happens afterwards in the pure ann_pairs_from_neighbors.
         """
         _install_run_doubles(
-            monkeypatch, {_PK: [_raw('m1', 'x')]},
+            monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]},
             t_high=0.9, t_high_by_category={_PK: 0.95, _OS: 0.8},
         )
         await _run(await self._parse(tmp_path))
@@ -4683,7 +4687,7 @@ class TestRunWiring:
 
         monkeypatch.setattr(_mod, 'ann_pairs_from_neighbors', _spy)
         _install_run_doubles(
-            monkeypatch, {_PK: [_raw('m1', 'x')]},
+            monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]},
             t_high=0.9, t_high_by_category={_PK: 0.95},
         )
         await _run(await self._parse(tmp_path))
@@ -4700,7 +4704,7 @@ class TestRunWiring:
         borrowed number.
         """
         _install_run_doubles(
-            monkeypatch, {_PK: [_raw('m1', 'x')]},
+            monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]},
             t_high=None, t_high_by_category={_PK: 0.9},
         )
         await _run(await self._parse(tmp_path))
@@ -4719,7 +4723,7 @@ class TestRunWiring:
     ):
         """A report reader must see WHICH number gated WHICH category."""
         _install_run_doubles(
-            monkeypatch, {_PK: [_raw('m1', 'x')]},
+            monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]},
             t_high=0.9, t_high_by_category={_PK: 0.95},
         )
         await _run(await self._parse(tmp_path))
@@ -4734,7 +4738,7 @@ class TestRunWiring:
 
     async def test_plan_json_is_printed_to_stdout(self, monkeypatch, tmp_path, capsys):
         """3136 consumes stdout; the report contract is unchanged."""
-        _install_run_doubles(monkeypatch, {_PK: [_raw('m1', 'x')]})
+        _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]})
         await _run(await self._parse(tmp_path))
         plan = json.loads(capsys.readouterr().out)
 
@@ -4749,7 +4753,7 @@ class TestRunWiring:
         )
 
         monkeypatch.setenv(RUN_STAMP_ENV_VAR, _STAMP)
-        _install_run_doubles(monkeypatch, {_PK: [_raw('m1', 'x')]})
+        _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]})
         await _run(await self._parse(tmp_path))
 
         series = load_metric_series(tmp_path / _EVAL_ID / f'metrics-{_STAMP}.json')
@@ -4790,7 +4794,7 @@ class TestRunWiring:
         ]}
         ann_hits = {(1.0, 0.0): [('m2', 0.95)], (0.0, 1.0): [('m1', 0.95)]}
         _install_run_doubles(
-            monkeypatch, raw, ann_hits=ann_hits, t_high_by_category={_PK: 0.9},
+            monkeypatch, tmp_path, raw, ann_hits=ann_hits, t_high_by_category={_PK: 0.9},
         )
 
         rc = await _run(await self._parse(tmp_path, '--threshold', '0.99'))
@@ -4813,12 +4817,12 @@ class TestRunWiring:
         assert metric.direction == 'higher_is_worse'
 
     async def test_no_metrics_writes_nothing(self, monkeypatch, tmp_path):
-        _install_run_doubles(monkeypatch, {_PK: [_raw('m1', 'x')]})
+        _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]})
         await _run(await self._parse(tmp_path, '--no-metrics'))
         assert list(tmp_path.iterdir()) == []
 
     async def test_memory_service_is_always_closed(self, monkeypatch, tmp_path):
-        _install_run_doubles(monkeypatch, {_PK: [_raw('m1', 'x')]})
+        _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]})
         await _run(await self._parse(tmp_path))
         assert _FakeMemoryService.instances[-1].closed is True
 
@@ -4827,7 +4831,7 @@ class TestRunWiring:
     ):
         """Task 3136's report reads coverage off stdout, not off the metrics."""
         _install_run_doubles(
-            monkeypatch, {_PK: [_raw('m1', _VENV_GOTCHA_A), _raw('m2', _DISTRACTOR)]},
+            monkeypatch, tmp_path, {_PK: [_raw('m1', _VENV_GOTCHA_A), _raw('m2', _DISTRACTOR)]},
         )
         await _run(await self._parse(
             tmp_path, '--categories', _PK, '--scan-limit', '2',
@@ -6523,7 +6527,7 @@ class TestRunLivenessRecurrenceWiring:
     async def test_stdout_report_carries_the_recurrences(
         self, monkeypatch, tmp_path, capsys,
     ):
-        _install_run_doubles(monkeypatch, _liveness_raw_corpus())
+        _install_run_doubles(monkeypatch, tmp_path, _liveness_raw_corpus())
 
         rc = await _run(await self._parse(tmp_path))
         plan = json.loads(capsys.readouterr().out)
@@ -6546,7 +6550,7 @@ class TestRunLivenessRecurrenceWiring:
         )
 
         monkeypatch.setenv(RUN_STAMP_ENV_VAR, _STAMP)
-        _install_run_doubles(monkeypatch, _liveness_raw_corpus())
+        _install_run_doubles(monkeypatch, tmp_path, _liveness_raw_corpus())
         await _run(await self._parse(tmp_path))
 
         series = load_metric_series(tmp_path / _EVAL_ID / f'metrics-{_STAMP}.json')
@@ -6562,7 +6566,7 @@ class TestRunLivenessRecurrenceWiring:
             assert f'{key}.{_GLOBAL_SCOPE}' in by_id, 'the ANN disclosures survive'
 
     async def test_no_metrics_still_writes_no_artifact(self, monkeypatch, tmp_path):
-        _install_run_doubles(monkeypatch, _liveness_raw_corpus())
+        _install_run_doubles(monkeypatch, tmp_path, _liveness_raw_corpus())
         await _run(await self._parse(tmp_path, '--no-metrics'))
 
         assert list(tmp_path.iterdir()) == []
@@ -6912,7 +6916,7 @@ class TestApplyStoreMutationPreflight:
         initialized.
         """
         deny(_mod, monkeypatch)
-        _install_run_doubles(monkeypatch, self._raw())
+        _install_run_doubles(monkeypatch, tmp_path, self._raw())
         args = _build_parser().parse_args([
             '--project-id', 'p', '--apply', '--threshold', '0.75',
             '--metrics-root', str(tmp_path),
@@ -6934,7 +6938,7 @@ class TestApplyStoreMutationPreflight:
         per-category scroll (with_vectors=True) nor ``fetch_ann_neighbors``'
         per-record query fan-out is paid for."""
         deny(_mod, monkeypatch)
-        _install_run_doubles(monkeypatch, self._raw())
+        _install_run_doubles(monkeypatch, tmp_path, self._raw())
         called: list[str] = []
         monkeypatch.setattr(
             _mod, 'fetch_memories',
@@ -6960,7 +6964,7 @@ class TestApplyStoreMutationPreflight:
         """A read-only run mutates nothing, so it must not require the ability
         to mutate -- the audit report stays obtainable from anywhere."""
         deny(_mod, monkeypatch)
-        _install_run_doubles(monkeypatch, self._raw())
+        _install_run_doubles(monkeypatch, tmp_path, self._raw())
         args = _build_parser().parse_args([
             '--project-id', 'p', '--threshold', '0.75',
             '--metrics-root', str(tmp_path),
@@ -6975,7 +6979,7 @@ class TestApplyStoreMutationPreflight:
         self, monkeypatch, tmp_path,
     ):
         """Happy path: a writable environment deletes exactly as before."""
-        _install_run_doubles(monkeypatch, self._raw())
+        _install_run_doubles(monkeypatch, tmp_path, self._raw())
         args = _build_parser().parse_args([
             '--project-id', 'p', '--apply', '--threshold', '0.75',
             '--metrics-root', str(tmp_path),
@@ -6995,7 +6999,7 @@ class TestApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        _install_run_doubles(monkeypatch, self._raw())
+        _install_run_doubles(monkeypatch, tmp_path, self._raw())
         args = _build_parser().parse_args([
             '--project-id', 'p', '--apply', '--threshold', '0.75',
             '--metrics-root', str(tmp_path),
@@ -7028,7 +7032,7 @@ class TestApplyStoreMutationPreflight:
         ``TestApplyStoreMutationPreflightThroughMain``.
         """
         deny(_mod, monkeypatch)
-        _install_run_doubles(monkeypatch, {})
+        _install_run_doubles(monkeypatch, tmp_path, {})
         args = _build_parser().parse_args([
             '--project-id', 'p', '--apply',
             '--metrics-root', str(tmp_path),
@@ -7069,7 +7073,7 @@ class TestApplyStoreMutationPreflightThroughMain:
         import sys
 
         deny(_mod, monkeypatch)
-        _install_run_doubles(monkeypatch, {})
+        _install_run_doubles(monkeypatch, tmp_path, {})
         monkeypatch.setattr(sys, 'argv', [
             'audit_duplicate_memories.py', '--project-id', 'p', '--apply',
             '--metrics-root', str(tmp_path),

@@ -2717,6 +2717,7 @@ def _neutralise_prewarm_startup(harness: Harness) -> None:
     harness._run_interactive_worktree_reaper_pass = AsyncMock()
     harness._run_leftover_verify_scope_reaper_pass = AsyncMock()
     harness._tag_task_modules = AsyncMock()
+    harness.scheduler.seed_first_eligible = AsyncMock()
     harness._recover_crashed_tasks = AsyncMock()
     harness._reconcile_lane_checkouts = AsyncMock()
     harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)

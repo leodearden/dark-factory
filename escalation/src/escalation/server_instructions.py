@@ -4,7 +4,8 @@ Every client of ``escalation/src/escalation/server.py::create_server`` receives
 :data:`ESCALATION_SERVER_INSTRUCTIONS` at initialize, and Claude Code shows it
 in the agent's system prompt even when this server's tools are deferred.
 
-Two rules keep it worth sending. It must stay under the 2048-char client cap,
+Two rules keep it worth sending. It must stay under the client cap,
+``shared/src/shared/mcp_server_instructions.py::CLIENT_INSTRUCTIONS_CAP``,
 because text past the cap never reaches the agent. And every tool it names must
 be registered on the server its prefix names. Two test files enforce these:
 ``escalation/tests/test_server_instructions.py`` checks the cap and the

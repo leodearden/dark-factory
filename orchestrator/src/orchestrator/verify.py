@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict, TypeVar, assert_never
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypedDict, TypeVar, assert_never
 
 if TYPE_CHECKING:
     from shared.psi import PsiSample
@@ -78,15 +78,19 @@ from orchestrator.narrow_gate_class import (
     classify_docs_change,
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.pytest_temp_root import private_pytest_temp_root
+from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 from orchestrator.tree_removal import remove_tree
+from orchestrator.uv_run_sync_flags import peel_uv_run_sync_flags
 from orchestrator.verify_admission_gate import (
     AdmissionGrant,
     AdmissionPlan,
     AdmissionPolicy,
     AdmissionRequest,
     gate_for,
+    report_pick,
 )
 from orchestrator.verify_admission_record import (
     AdmissionLeg,
@@ -1975,11 +1979,17 @@ def _render_output_section(
 # bug_history: task 2048, one category change required 4 registry edits + 2
 # inline sets); deriving them from one table eliminates that hazard.
 
-# Process-wide cache for main-probe results: avoids redundant worktree-add +
+# Process-wide caches for main-probe results: avoid redundant worktree-add +
 # full-build/test re-runs when the same task retries (helper returned False, debugger
 # ran, verify failed again) or when sibling tasks probe the same unchanged main.
 # Key: (main_sha, category, normalised_cause_hint); Value: (probe_time, is_preexisting).
+# One signature cache per caller role, because the role sets the probe's breadth:
+# under breadth='full' a merge-role probe runs every registered module and a
+# task-role probe only the task-scoped set, so a verdict answers only its own role
+# (_signature_probe_cache picks the cache; PRD §10). _PROBE_CACHE is the merge
+# role's, and also holds the merge-only mu-fork's confirmed reds.
 _PROBE_CACHE: dict[tuple[str, str, str], tuple[float, bool]] = {}
+_TASK_PROBE_CACHE: dict[tuple[str, str, str], tuple[float, bool]] = {}
 _PROBE_CACHE_TTL: float = 300.0  # 5 minutes; main_sha changes on every hotfix merge
 
 
@@ -2023,9 +2033,9 @@ def is_wholly_preexisting(branch: Iterable[str], baseline: Iterable[str]) -> boo
 # verify-scope-inversion-prd.md, B2). An entry is determined by its SHA (and,
 # per module, by that module's registered command), so it stays valid for as
 # long as that SHA can be main's tip; the cache is bounded by recency of
-# write/use instead of by wall-clock (task 5627). _PROBE_CACHE above is not
-# keyed on everything that shapes its value (the requesting task's files scope
-# its probe), so it keeps its TTL. Neither is immune to flakes: each probe is
+# write/use instead of by wall-clock (task 5627). The signature caches above are
+# not keyed on everything that shapes their value (the requesting task's files
+# scope a task-role probe), so they keep their TTL. Neither is immune to flakes: each probe is
 # one unretried run, so a flaky red here stays known until main moves past the
 # SHA or the entry is evicted; known_failing_ids_on_main states what that costs.
 @dataclass(frozen=True)
@@ -2460,11 +2470,13 @@ def describe_new_failing_ids(new_ids: Iterable[str], main_sha: str) -> str:
 def clear_main_probe_caches() -> None:
     """Forget every process-wide main-probe verdict and per-main-SHA baseline.
 
-    The single reset for :data:`_PROBE_CACHE`, :data:`_BASELINE_FAILING_IDS_CACHE`
-    and :data:`_BASELINE_SKIPPED_IDS_CACHE`; a cache added beside them belongs
-    here too, so every caller that resets one resets all of them.
+    The single reset for :data:`_PROBE_CACHE`, :data:`_TASK_PROBE_CACHE`,
+    :data:`_BASELINE_FAILING_IDS_CACHE` and :data:`_BASELINE_SKIPPED_IDS_CACHE`;
+    a cache added beside them belongs here too, so every caller that resets one
+    resets all of them.
     """
     _PROBE_CACHE.clear()
+    _TASK_PROBE_CACHE.clear()
     _BASELINE_FAILING_IDS_CACHE.clear()
     _BASELINE_SKIPPED_IDS_CACHE.clear()
 
@@ -2605,7 +2617,7 @@ def _warn_serial_flags_unapplied(cmd: str, raw: str, *, flags: str) -> None:
     )
 
 
-def _with_pytest_timeout_str(cmd: str | None, secs: int) -> str | None:
+def _with_pytest_timeout_str(cmd: str | None, secs: int, *, invocation_dir: Path | None) -> str | None:
     """Inject a ``--timeout <secs>`` per-test timeout into every structured
     ``pytest`` invocation in *cmd*, via VerifyCmd.
 
@@ -2621,12 +2633,24 @@ def _with_pytest_timeout_str(cmd: str | None, secs: int) -> str | None:
     ``[tool.pytest.ini_options] timeout`` default is its own ini key, which
     addopts never carries, so neither serial form touches it and it would
     otherwise starve the isolated confirm run into a false non-suppression.
+
+    No ``--timeout`` is added where pytest-timeout is ruled out for *cmd* run
+    from *invocation_dir* (``pytest_timeout_plugin.py::pytest_timeout_ruled_out``);
+    the run is then bounded by the verify command's own wall clock. Every
+    caller must name that directory; ``None`` reads nothing, so nothing is
+    ruled out.
     """
     if cmd is None:
         return None
     parsed = parse_config_command(cmd)
     rewritten = with_pytest_timeout(parsed, secs)
     if rewritten is parsed:
+        return cmd
+    if pytest_timeout_ruled_out(parsed, _worktree_reader(invocation_dir)):
+        logger.info(
+            'Per-test timeout: --timeout omitted from %r because pytest-timeout is not in play there',
+            cmd,
+        )
         return cmd
     return render(rewritten)
 
@@ -5058,7 +5082,7 @@ def _build_fallback_config(
     if config is not None and config.test_command != 'pytest':
         test_cmd: str | None = config.test_command if (collectable_tests or has_conftest or has_test_data) else None
         return ModuleConfig(
-            prefix='__fallback__',
+            prefix=verify_plan.FALLBACK_PREFIX,
             lint_command=lint_cmd,
             type_check_command=type_cmd,
             test_command=test_cmd,
@@ -5113,7 +5137,7 @@ def _build_fallback_config(
             )
 
     return ModuleConfig(
-        prefix='__fallback__',
+        prefix=verify_plan.FALLBACK_PREFIX,
         lint_command=lint_cmd,
         type_check_command=type_cmd,
         test_command=test_cmd,
@@ -5401,7 +5425,7 @@ class VerifyResult:
     contention: dict | None = None
     # Machine-readable record of the VerifyPlan (verify_plan.py, PRD task γ)
     # that drove this verification attempt: VerifyPlan.to_dict() — {'runs':
-    # [...], 'needs_pipeline_guard_check': bool}. Deliberately a plain
+    # [...], 'needs_pipeline_guard_check': bool, 'screen_notes': [...]}. Deliberately a plain
     # JSON-native dict (NOT a nested VerifyPlan dataclass), mirroring
     # `contention` immediately above, so the generic codec
     # (result_to_dict=asdict / result_from_dict=VerifyResult(**d)) round-trips
@@ -5568,6 +5592,11 @@ class VerifyResult:
     cache_report: CacheReport | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None
+    # Task 10736: lane facts of a remote task verify (plans/task-verify-lanes-prd.md
+    # C7); the note vocabulary is orchestrator/src/orchestrator/task_verify_lane.py::LaneNote.
+    host_lane: str = ''
+    host_lane_kept: bool = False
+    host_lane_note: str = ''
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
@@ -7711,6 +7740,7 @@ def admission_policy(config: OrchestratorConfig) -> AdmissionPolicy:
         slots=config.verify_admission_task_slots,
         order=config.verify_admission_order,
         promote_after_secs=config.verify_admission_background_promote_secs,
+        priority_age_secs=config.verify_admission_priority_age_secs,
     )
 
 
@@ -7742,6 +7772,7 @@ async def _admission_slot(
     gate = gate_for(Path(config.verify_admission_slots_dir))
     async with gate.admit(request, lambda: admission_policy(config)) as grant:
         _mark_plan_granted(grant.request)
+        report_pick(grant)
         async with _flock_slot(role, config) as held:
             yield replace(grant, slot_held=held)
 
@@ -8734,17 +8765,19 @@ async def run_verification(
         current_attempt: int,
     ) -> CheckRun:
         """One leg invocation under its own fresh REIFY_VERIFY_EVENT_LOG channel,
-        read back onto ``CheckRun.event_channel``; ``CheckRun.skipped`` when
-        *cmd* is None.
+        read back onto ``CheckRun.event_channel``, and its own private
+        PYTEST_DEBUG_TEMPROOT, removed once the leg has ended; ``CheckRun.skipped``
+        when *cmd* is None.
         """
         if cmd is None:
             return CheckRun.skipped(label)
-        with allocate_verify_event_log(role=role) as event_log:
-            run = await _run_leg_command(
-                cmd, label=label, current_attempt=current_attempt,
-                leg_env=event_log.export_into(verify_env),
-            )
-            channel = event_log.read()
+        async with private_pytest_temp_root() as temp_root:
+            with allocate_verify_event_log(role=role) as event_log:
+                run = await _run_leg_command(
+                    cmd, label=label, current_attempt=current_attempt,
+                    leg_env=temp_root.export_into(event_log.export_into(verify_env)),
+                )
+                channel = event_log.read()
         _log_event_channel(label, channel)
         return replace(run, event_channel=channel)
 
@@ -10091,8 +10124,9 @@ async def run_scoped_verification(
     A gated *role* verifies as ONE admission plan, stamped here so every leg
     and retry keeps the plan's place in the admission gate's order, and
     recorded on *event_store* as a ``verify_admission_plan`` event (task 5628;
-    see :func:`_recorded_admission_plan`). A caller that moves a verify between
-    hosts passes its *admission_plan* so the plan keeps its arrival.
+    see :func:`_recorded_admission_plan`). The task-verify dispatcher passes
+    the *admission_plan* it began, which carries the priority wiring; a verify
+    it moves between hosts keeps that plan's arrival.
 
     Scoping modes (in priority order):
 
@@ -10309,6 +10343,11 @@ async def _run_scoped_verification_body(
         # their work. The artifact widening and both planner sites below read
         # this one on-disk set.
         existing_files = [f for f in task_files or () if (worktree / f).exists()]
+        # Shared structural-content cache (task γ amendment): threaded into
+        # every worktree_reader below, so a touched file or the screen
+        # manifest is read from disk at most once per attempt instead of once
+        # per (module, observability) consumer.
+        _content_cache: dict[str, str | None] = {}
         narrowed = await _run_narrow_gate(
             narrow_gate if role == 'merge' else None,
             list(config.module_configs_or_empty.values()),
@@ -10319,19 +10358,28 @@ async def _run_scoped_verification_body(
         )
         if narrowed is not None:
             return narrowed
+        screen: verify_plan.TaskScreen | None = None
         if task_files:
-            # Task 5296: a touched behavioural artifact (a skills/ script, an
-            # agent-prompt SKILL.md, the root yaml) runs the registered
-            # modules whose tests consume it, even when the task owns none.
-            # Idempotent: the remote task leg already receives the widened
-            # set from task_verify_dispatch.py::TaskVerifyDispatcher._scope_of.
-            widened_modules = verify_plan.with_artifact_consumer_modules(
-                config, module_configs, existing_files, role,
+            # Tasks 5296 and 7920: the task-role module set is widened by the
+            # registered modules the plan demands, the consumers of a touched
+            # behavioural artifact and the modules holding runnable merge
+            # screen ids (verify_plan.py::with_demanded_modules). Idempotent:
+            # the remote task leg already receives the widened set from
+            # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of. The
+            # screen is evaluated once per attempt, on a worker thread, and
+            # shared with derive_verify_plan below (verify_plan.py::task_screen).
+            screen = await asyncio.to_thread(
+                verify_plan.task_screen, config, module_configs, existing_files, role,
+                _worktree_reader(worktree, cache=_content_cache),
+            )
+            widened_modules = verify_plan.with_demanded_modules(
+                config, module_configs, existing_files, role, screen,
             )
             added = [mc.prefix for mc in widened_modules[len(module_configs):]]
             if added:
                 logger.info(
-                    'Verification scope: adding %d behavioural-artifact consumer module(s): %s',
+                    'Verification scope: adding %d module(s) the plan demands '
+                    '(behavioural-artifact consumers, merge screen): %s',
                     len(added), ', '.join(added),
                 )
             module_configs = widened_modules
@@ -10376,11 +10424,6 @@ async def _run_scoped_verification_body(
                 )
             # Apply file-level scoping within each subproject when task_files given
             if task_files:
-                # Shared structural-content cache (task γ amendment): threaded
-                # into derive_verify_plan's worktree_reader below, so a
-                # touched file is read from disk at most once per attempt
-                # instead of once per (module, observability) consumer.
-                _content_cache: dict[str, str | None] = {}
                 # Plan-authoritative execution (task κ,
                 # verify-scope-inversion-prd.md): derive_verify_plan is the
                 # SOLE decision tree for module scope now — classify_file
@@ -10395,6 +10438,7 @@ async def _run_scoped_verification_body(
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_pkg_tests=_worktree_pkg_test_lister(worktree),
+                    screen=screen,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)
                 scoped_prefixes = {mc.prefix for mc in scoped}
@@ -10831,6 +10875,15 @@ async def _run_scoped_verification_body(
 #: the recorder, so the discriminator stays pure.
 FlakeObservationSink = Callable[[FlakeSuppression, str], Awaitable[None]]
 
+#: The verify role of whoever asks for a main-health probe or an isolated
+#: re-run; every verify run on its behalf is admitted under it.
+CallerVerifyRole = Literal['merge', 'task']
+
+
+def _signature_probe_cache(role: CallerVerifyRole) -> dict[tuple[str, str, str], tuple[float, bool]]:
+    """The signature verdicts measured at *role*'s probe breadth."""
+    return _PROBE_CACHE if role == 'merge' else _TASK_PROBE_CACHE
+
 
 def _mu_fork_confirmed_red_key(main_sha: str, branch_ids: frozenset[str]) -> tuple[str, str, str]:
     digest = hashlib.sha1('\n'.join(sorted(branch_ids)).encode()).hexdigest()
@@ -10845,6 +10898,8 @@ async def _wholly_preexisting_after_flake_gate(
     git_ops: object,
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
+    *,
+    role: CallerVerifyRole,
 ) -> tuple[bool, str]:
     """The task-mu fork's verdict once every one of *branch_ids* is red in main's baseline.
 
@@ -10877,13 +10932,13 @@ async def _wholly_preexisting_after_flake_gate(
         return True, main_sha
     # Widened here, not by the caller: at breadth='full' the merge gate ran every
     # registered module, so a red id from a module the task never touched must still
-    # map to its subproject, while the signature probe keeps the task-scoped set.
+    # map to its subproject.
     rerun_modules = verify_plan.effective_merge_module_configs(config, module_configs)
     observation = await _on_main_probe_worktree(
         git_ops, main_sha,
         lambda probe_worktree: confirm_isolated_rerun_verdict(
             probe_worktree, config, rerun_modules, failing_result,
-            call_site=FlakeCallSite.main_probe,
+            call_site=FlakeCallSite.main_probe, role=role,
         ),
         log_label='verify_failure_is_preexisting_on_main mu-fork flake gate',
     )
@@ -10927,9 +10982,14 @@ async def verify_failure_is_preexisting_on_main(
     failing_result: VerifyResult,
     git_ops: object,
     *,
+    role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
 ) -> tuple[bool, str]:
     """Detect whether *failing_result* is inherited from the current main HEAD.
+
+    The caller's *role* admits every verify this probe runs: the signature
+    probe and both isolated confirm re-runs. The junit baseline diff runs only
+    for ``role='merge'``. Design: plans/verify-oversubscription-control-prd.md §10.
 
     LEASE-SAFETY & HOST-AFFINITY (task 2565): this is a leaseless,
     local-only detective classifier.  It NEVER acquires or holds a merge
@@ -11008,6 +11068,8 @@ async def verify_failure_is_preexisting_on_main(
 
     A process-wide TTL cache (keyed by (main_sha, category, normalised cause_hint))
     avoids redundant probes from the same or sibling tasks against an unchanged main.
+    Each *role* has its own (``_signature_probe_cache``): the role sets the
+    probe's breadth, so a verdict measured at one role never answers the other.
 
     The task worktree is NEVER mutated — all git ops target *config.project_root*
     (for worktree-level commands) and the detached probe path (for probe verify).
@@ -11049,15 +11111,15 @@ async def verify_failure_is_preexisting_on_main(
         if not main_sha:
             return False, ''
 
-        # Task μ (verify-scope-inversion-prd.md): when the failing result
-        # carries junit-derived failing_test_ids (merge+full breadth — see
-        # run_verification), decide via a per-main-SHA failing-test-id
-        # baseline diff instead of the (category, cause_hint) signature
-        # comparison below (B1). A baseline of None (B3 degrade — OPAQUE/
-        # non-pytest command, or the baseline probe itself failed) falls
-        # through to the existing signature-comparison path unchanged, and
-        # failing_test_ids=None (today's callers, e.g. task-verify at
-        # workflow.py) always takes that legacy path too.
+        # Task μ (verify-scope-inversion-prd.md): when a merge-role caller's
+        # failing result carries junit-derived failing_test_ids (merge+full
+        # breadth — see run_verification), decide via a per-main-SHA
+        # failing-test-id baseline diff instead of the (category, cause_hint)
+        # signature comparison below (B1). A baseline of None (B3 degrade —
+        # OPAQUE/non-pytest command, or the baseline probe itself failed)
+        # falls through to the existing signature-comparison path unchanged,
+        # and a task-role caller (task-verify at workflow.py) always takes
+        # that legacy path, so it never launches a merge-role baseline probe.
         #
         # Cost (task 5627): DF runs merge_verify_breadth='full', so every red
         # merge gate takes this fork. A cold baseline probes only the modules
@@ -11070,7 +11132,7 @@ async def verify_failure_is_preexisting_on_main(
         # the whole-tree probe. Baselines live for the SHA's lifetime (see
         # _BASELINE_FAILING_IDS_CACHE), so a gate-pass seed or an earlier
         # probe at the same tip answers without probing.
-        if failing_result.failing_test_ids is not None:
+        if role == 'merge' and failing_result.failing_test_ids is not None:
             baseline = await main_baseline_failing_ids(
                 config, module_configs, git_ops, main_sha,
                 red_module_prefixes=red_module_prefixes_of(failing_result),
@@ -11080,7 +11142,7 @@ async def verify_failure_is_preexisting_on_main(
                 if is_wholly_preexisting(branch_ids, baseline):
                     return await _wholly_preexisting_after_flake_gate(
                         failing_result, branch_ids, config, module_configs,
-                        git_ops, main_sha, flake_sink,
+                        git_ops, main_sha, flake_sink, role=role,
                     )
                 # Task 3226: a SKIP is not a PASS.  An attributable id (main
                 # ran it green) blames the branch; a diff made up entirely of
@@ -11102,12 +11164,13 @@ async def verify_failure_is_preexisting_on_main(
             # baseline is None (B3), or every new id was unattributable — fall
             # through to the legacy probe below.
 
-        # Check the process-wide probe cache before paying the worktree-add cost.
+        # Check this role's probe cache before paying the worktree-add cost.
         _norm_hint = _normalize(failing_result.cause_hint)
         _cache_key = (main_sha, failing_result.category or '', _norm_hint)
+        _probe_cache = _signature_probe_cache(role)
         _now = time.monotonic()
-        if _cache_key in _PROBE_CACHE:
-            _cached_at, _cached = _PROBE_CACHE[_cache_key]
+        if _cache_key in _probe_cache:
+            _cached_at, _cached = _probe_cache[_cache_key]
             if _now - _cached_at < _PROBE_CACHE_TTL:
                 logger.debug(
                     'verify_failure_is_preexisting_on_main: cache hit '
@@ -11135,13 +11198,15 @@ async def verify_failure_is_preexisting_on_main(
         async with git_ops.ephemeral_worktree(  # type: ignore[union-attr]
             WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True,
         ) as tmp_path:
-            # Probe main with the same scoped commands, no retries.
+            # Probe main with the same scoped commands, no retries. Under
+            # breadth='full' a merge-role caller's probe runs every registered
+            # module, the merge gate's own breadth.
             try:
                 main_result = await run_scoped_verification(
                     tmp_path, config, module_configs,
                     task_files=task_files,
                     max_retries=0,
-                    role='task',
+                    role=role,
                 )
             except Exception:
                 logger.debug(
@@ -11151,7 +11216,7 @@ async def verify_failure_is_preexisting_on_main(
 
             if main_result.passed:
                 # Main is clean — the break is task-own.
-                _PROBE_CACHE[_cache_key] = (time.monotonic(), False)
+                _probe_cache[_cache_key] = (time.monotonic(), False)
                 return False, ''
 
             # Compare (category, normalised cause_hint).
@@ -11164,7 +11229,7 @@ async def verify_failure_is_preexisting_on_main(
                 # trusted blindly — see _main_probe_failure_is_isolated_flake's
                 # docstring for the full contract.
                 flake_ids = await _main_probe_failure_is_isolated_flake(
-                    tmp_path, config, module_configs, main_result,
+                    tmp_path, config, module_configs, main_result, role=role,
                 )
                 if flake_ids is not None:
                     # Repeat-count observability (reviewer_comprehensive
@@ -11207,7 +11272,7 @@ async def verify_failure_is_preexisting_on_main(
                     # hits this cache key within the TTL.
                     return False, ''
 
-            _PROBE_CACHE[_cache_key] = (time.monotonic(), is_preexisting)
+            _probe_cache[_cache_key] = (time.monotonic(), is_preexisting)
             return is_preexisting, (main_sha if is_preexisting else '')
 
     except EphemeralWorktreeError as e:
@@ -11774,6 +11839,8 @@ async def _run_isolated_confirm_group_observation(
     config: 'OrchestratorConfig',
     module_config: ModuleConfig,
     original: Sequence[PytestFailure] = (),
+    *,
+    role: CallerVerifyRole,
 ) -> _RerunObservation:
     """Run *module_config* (already scoped + forced-serial) up to
     ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` times against *worktree*, preserving WHAT
@@ -11797,7 +11864,9 @@ async def _run_isolated_confirm_group_observation(
     uninformative = _NO_ATTEMPT_OBSERVED
     for attempt in range(_SWEEP_CONFIRM_MAX_ATTEMPTS):
         try:
-            result = await run_verification(worktree, config, module_config, max_retries=0)
+            result = await run_verification(
+                worktree, config, module_config, max_retries=0, role=role,
+            )
         except Exception:
             logger.debug(
                 'confirm_main_tip_failure_is_real: isolated re-run raised '
@@ -11848,7 +11917,7 @@ async def _run_isolated_confirm_group(
     the observation directly and must NOT lose the distinction.)
     """
     return (await _run_isolated_confirm_group_observation(
-        worktree, config, module_config,
+        worktree, config, module_config, role='task',
     )).outcome is _RerunOutcome.passed
 
 
@@ -11952,6 +12021,70 @@ def _group_node_ids_by_subproject(
     return groups
 
 
+def _root_fallback_rerun_module(test_command: str | None) -> ModuleConfig | None:
+    """The root *test_command* as the one rerun module of a project with no module configs.
+
+    Only a command that, its uv sync flags aside, is one structured pytest run
+    from the worktree root qualifies: it prints root-relative node ids, and
+    ``_node_id_test_config`` can scope it, make it serial and bound it.
+    """
+    if not test_command:
+        return None
+    parsed = parse_config_command(peel_uv_run_sync_flags(test_command).core)
+    if parsed.tool is ToolKind.PYTEST and parsed.raw is None and parsed.cwd_rel is None:
+        return ModuleConfig(prefix=verify_plan.FALLBACK_PREFIX, test_command=test_command)
+    logger.info(
+        'isolated rerun: root test_command %r is not one pytest run from the '
+        'worktree root — no root fallback module',
+        test_command,
+    )
+    return None
+
+
+def _group_node_ids_at_root(
+    worktree: Path, prefix: str, node_ids: list[str], *, log_label: str,
+) -> dict[str, list[str]] | None:
+    """*node_ids* verbatim under *prefix* when every one's file is at the *worktree* root.
+
+    Mirrors ``_group_node_ids_by_subproject``'s contract: ``None`` means unmappable.
+    """
+    for node_id in node_ids:
+        if not (worktree / node_id.split('::', 1)[0]).exists():
+            logger.info(
+                '%s: node-id %r is not a file at the root of %s — unconfirmable',
+                log_label, node_id, worktree,
+            )
+            return None
+    return {prefix: list(node_ids)}
+
+
+def _rerun_groups(
+    worktree: Path,
+    config: 'OrchestratorConfig',
+    module_configs: list[ModuleConfig],
+    node_ids: list[str],
+    *,
+    log_label: str,
+) -> tuple[dict[str, ModuleConfig], dict[str, list[str]] | None]:
+    """The rerun modules by prefix, and *node_ids* grouped under those prefixes.
+
+    Registered *module_configs* map through ``_group_node_ids_by_subproject``;
+    with none, the root test command is the one module when
+    ``_root_fallback_rerun_module`` admits it.
+    """
+    if module_configs:
+        mc_by_prefix = {mc.prefix: mc for mc in module_configs}
+        return mc_by_prefix, _group_node_ids_by_subproject(
+            worktree, mc_by_prefix, node_ids, log_label=log_label,
+        )
+    root = _root_fallback_rerun_module(config.test_command)
+    if root is None:
+        return {}, None
+    return {root.prefix: root}, _group_node_ids_at_root(
+        worktree, root.prefix, node_ids, log_label=log_label,
+    )
+
+
 def _node_id_test_config(
     module_config: ModuleConfig,
     node_ids: Sequence[str],
@@ -11960,16 +12093,23 @@ def _node_id_test_config(
     timeout_secs: int,
 ) -> ModuleConfig:
     """The module's test leg alone, scoped to *node_ids*, serial in the confirm form
-    (``verify_cmd.py::serial_confirm_pytest``), with a per-test timeout."""
-    return replace(
-        module_config,
-        test_command=_with_pytest_timeout_str(
+    (``verify_cmd.py::serial_confirm_pytest``), with a per-test timeout; uv sync
+    flags (``uv_run_sync_flags.py``) are set aside around the rewrite and put back."""
+    test_command = module_config.test_command
+    if test_command is not None:
+        peeled = peel_uv_run_sync_flags(test_command)
+        rewritten = _with_pytest_timeout_str(
             _serial_confirm_pytest_str(
-                _scope_to_keyword(module_config.test_command, 'pytest', list(node_ids)),
+                _scope_to_keyword(peeled.core, 'pytest', list(node_ids)),
                 invocation_dir=tree,
             ),
             timeout_secs,
-        ),
+            invocation_dir=tree,
+        )
+        test_command = None if rewritten is None else peeled.restore(rewritten)
+    return replace(
+        module_config,
+        test_command=test_command,
         lint_command=None,
         type_check_command=None,
     )
@@ -12539,9 +12679,12 @@ async def _merge_gate_isolated_rerun(
     config: 'OrchestratorConfig',
     scoped_mc: ModuleConfig,
     original: Sequence[PytestFailure],
+    *,
+    role: CallerVerifyRole,
 ) -> _RerunObservation:
-    """The merge gate's re-run engine: ONE shot, merge-role (PRD §5.1), judged
-    against *original* by ``_classify_rerun_result``.
+    """The merge gate's re-run engine: ONE shot (PRD §5.1), at *role*, which the
+    merge_gate policy fixes at merge, judged against *original* by
+    ``_classify_rerun_result``.
 
     Deliberately does NOT catch: an exception here belongs to
     ``confirm_isolated_rerun_verdict``'s outer fail-CLOSED handler (INV-1), so
@@ -12549,7 +12692,7 @@ async def _merge_gate_isolated_rerun(
     """
     result = await run_verification(
         worktree, config, scoped_mc,
-        max_retries=0, is_merge_verify=True, role='merge',
+        max_retries=0, is_merge_verify=True, role=role,
     )
     return _classify_rerun_result(result, original)
 
@@ -12583,6 +12726,21 @@ def _log_main_probe_success(node_ids: list[str], _worktree: Path) -> None:
         'tests',
         node_ids,
     )
+
+
+class _RerunEngine(Protocol):
+    """How one call site re-runs ONE scoped subproject group, at its caller's role."""
+
+    def __call__(
+        self,
+        worktree: Path,
+        config: 'OrchestratorConfig',
+        scoped_mc: ModuleConfig,
+        original: Sequence[PytestFailure],
+        /,
+        *,
+        role: CallerVerifyRole,
+    ) -> Awaitable[_RerunObservation]: ...
 
 
 @dataclass(frozen=True)
@@ -12627,14 +12785,14 @@ class _RerunPolicy:
     error_log_tail: str
     #: How this site re-runs ONE scoped subproject group, judged against that
     #: group's original failures.
-    engine: Callable[
-        [Path, 'OrchestratorConfig', ModuleConfig, Sequence[PytestFailure]],
-        Awaitable[_RerunObservation],
-    ]
+    engine: _RerunEngine
     #: Emitted once when every group confirmed green.
     log_success: Callable[[list[str], Path], None]
     #: Emitted per non-confirming group, when the site has such a line today.
     log_group_not_confirmed: Callable[[str, _RerunObservation], None] | None = None
+    #: The one role this site may be asked at, or None for a site that re-runs
+    #: at whichever role its caller asks.
+    fixed_role: CallerVerifyRole | None = None
 
 
 def _load_sample(
@@ -12891,6 +13049,7 @@ async def confirm_isolated_rerun_verdict(
     failing_result: VerifyResult,
     *,
     call_site: FlakeCallSite | str,
+    role: CallerVerifyRole,
     runner: str = 'local',
     now: datetime | None = None,
 ) -> FlakeSuppression:
@@ -12913,6 +13072,10 @@ async def confirm_isolated_rerun_verdict(
     default is "merge stays red". That is a different judgement from the
     named-``unconfirmable`` paths, which are cases we UNDERSTAND well enough
     to say we could not tell — an unhandled exception is not.
+
+    The one raise is a caller defect, not an outcome: a site whose policy
+    fixes its role (``fixed_role``; the merge gate re-runs at ``merge``) asked
+    at another *role* raises ``ValueError`` before anything runs.
 
     PURE (INV-5). It OBSERVES; it does not act. Deliberately absent, and
     fenced by ``TestConfirmIsolatedRerunVerdictIsPure``: no event emit, no
@@ -12956,8 +13119,11 @@ async def confirm_isolated_rerun_verdict(
     and the sweep pre-filter use. The list -> dict conversion is
     order-preserving on a prefix-deduped list, so candidate iteration and
     first-wins ambiguity resolution are unchanged. The mapping runs over the
-    GIVEN *module_configs* + *worktree*, never re-discovered: empty
-    *module_configs* or files-not-on-disk naturally map nothing, which is an
+    GIVEN *module_configs* + *worktree*, never re-discovered. With no
+    *module_configs*, the root test_command is the one ``__fallback__``
+    subproject when it is one structured pytest run from the root
+    (``_root_fallback_rerun_module``) and every failing file is at the root.
+    Otherwise nothing maps, and files-not-on-disk map nothing either: an
     honest ``unconfirmable`` rather than a guess.
 
     ``test_ids`` carries the extracted node-ids (xdist group suffix already
@@ -12976,6 +13142,9 @@ async def confirm_isolated_rerun_verdict(
         failing_result: The failing result whose named tests are re-examined.
         call_site: Which gate is asking. Selects the ``_CALL_SITE_POLICY``
             entry; a valid member with no entry answers ``unconfirmable``.
+        role: The verify role every isolated re-run is admitted under: the
+            role of the caller asking. Must be the site's ``fixed_role`` when
+            its policy has one.
         runner: WHERE the re-run ran. ``'local'`` is correct for both of this
             task's in-process call sites; it exists so the dispatcher can
             supply the true origin at the remote boundary (task ε).
@@ -13018,6 +13187,11 @@ async def confirm_isolated_rerun_verdict(
         return _observe(
             FlakeVerdict.fails_in_isolation, (),
             call_site=coerced_site, runner=runner, now=now,
+        )
+    if policy.fixed_role is not None and role != policy.fixed_role:
+        raise ValueError(
+            f'confirm_isolated_rerun_verdict: call_site={coerced_site} re-runs only '
+            f'at role={policy.fixed_role!r}, asked at role={role!r}'
         )
 
     try:
@@ -13088,14 +13262,8 @@ async def confirm_isolated_rerun_verdict(
                 reason='no_recoverable_node_ids', now=now,
             )
 
-        # Map each node-id to its owning subproject over the given
-        # module_configs + the on-disk worktree, via the SHARED helper (see its
-        # docstring for the probe rules and the ambiguity WARNING).
-        # mc_by_prefix is the single source for both the helper argument and
-        # the per-group lookup below.
-        mc_by_prefix: dict[str, ModuleConfig] = {mc.prefix: mc for mc in module_configs}
-        groups = _group_node_ids_by_subproject(
-            worktree, mc_by_prefix, node_ids, log_label=policy.log_label,
+        mc_by_prefix, groups = _rerun_groups(
+            worktree, config, module_configs, node_ids, log_label=policy.log_label,
         )
         # `not groups`, NOT `is None`: BOTH sentinels must fail closed. Falling
         # into the groups.items() loop with an empty dict would exit having run
@@ -13158,6 +13326,7 @@ async def confirm_isolated_rerun_verdict(
             observation = await policy.engine(
                 worktree, config, scoped_mc,
                 _group_originals(original_failures, prefix, group_node_ids),
+                role=role,
             )
             if observation.outcome is _RerunOutcome.passed:
                 continue
@@ -13220,6 +13389,7 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         engine=_merge_gate_isolated_rerun,
         log_success=_log_merge_gate_success,
         log_group_not_confirmed=_log_merge_gate_group_not_confirmed,
+        fixed_role='merge',
     ),
     FlakeCallSite.main_probe: _RerunPolicy(
         log_label='verify_failure_is_preexisting_on_main confirm gate',
@@ -13229,9 +13399,8 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         refuses_partially_measured_sessions=False,
         unmapped_log_tail='keeping the preexisting verdict',
         error_log_tail='keeping the preexisting verdict',
-        # The BOUNDED _SWEEP_CONFIRM_MAX_ATTEMPTS loop, which passes only
-        # max_retries=0 — no role, no is_merge_verify (run_verification's own
-        # defaults apply).
+        # The BOUNDED _SWEEP_CONFIRM_MAX_ATTEMPTS loop, at max_retries=0 and the
+        # probe caller's role; no is_merge_verify.
         engine=_run_isolated_confirm_group_observation,
         log_success=_log_main_probe_success,
         # No per-group line today; the main probe reports only its verdict.
@@ -13262,7 +13431,8 @@ async def confirm_merge_verify_flake_suppressible(
     It survives as a function, rather than being inlined into its one caller,
     because it is the merge gate's NAMED entry point — the exact role
     :func:`_main_probe_failure_is_isolated_flake` plays for the probe — and it
-    is where ``call_site=FlakeCallSite.merge_gate`` is bound, once.
+    is where ``call_site=FlakeCallSite.merge_gate`` and ``role='merge'`` are
+    bound, once.
 
     ``passes_in_isolation`` means every named failing test demonstrably PASSED
     on a scoped + forced-serial + generous-timeout isolated re-run in the GIVEN
@@ -13296,13 +13466,14 @@ async def confirm_merge_verify_flake_suppressible(
     guarantee (an unexpected exception becomes ``fails_in_isolation``, which is
     "merge stays red" rather than "we could not tell").
 
-    Empty *module_configs* / files-not-on-disk (unit-test fakes) naturally map
-    nothing -> ``unconfirmable``, which suppresses nothing and so keeps existing
+    Files-not-on-disk (unit-test fakes), and empty *module_configs* under a root
+    test_command that is not one pytest run from the root, map nothing ->
+    ``unconfirmable``, which suppresses nothing and so keeps existing
     ``LocalRunner.run_merge_verify`` tests byte-identical in outcome.
     """
     return await confirm_isolated_rerun_verdict(
         worktree, config, module_configs, failing_result,
-        call_site=FlakeCallSite.merge_gate,
+        call_site=FlakeCallSite.merge_gate, role='merge',
     )
 
 
@@ -13332,6 +13503,8 @@ async def _main_probe_failure_is_isolated_flake(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     main_result: VerifyResult,
+    *,
+    role: CallerVerifyRole,
 ) -> list[str] | None:
     """THIN WRAPPER (confirm gate): did *main_result*'s named failures pass on
     isolated re-run?
@@ -13374,8 +13547,8 @@ async def _main_probe_failure_is_isolated_flake(
         flavour of ``unconfirmable``: a co-occurring lint/type break on main
         (``other_leg_failed``), no recoverable node-id in
         ``main_result.test_output`` (an opaque/lint/type-only failure), a
-        node-id that maps to no discovered subproject (or *module_configs* is
-        empty), and an infra-sentinel re-run category
+        node-id that maps to no discovered subproject (nor, with *module_configs*
+        empty, to the root fallback), and an infra-sentinel re-run category
         (``INFRA_TRANSIENT_CATEGORIES`` — never trusted as confirmation) after
         ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` attempts. Any unexpected exception
         becomes ``fails_in_isolation`` inside the discriminator (INV-1: it
@@ -13409,7 +13582,7 @@ async def _main_probe_failure_is_isolated_flake(
     """
     suppression = await confirm_isolated_rerun_verdict(
         probe_worktree, config, module_configs, main_result,
-        call_site=FlakeCallSite.main_probe,
+        call_site=FlakeCallSite.main_probe, role=role,
     )
     if suppression.verdict is FlakeVerdict.passes_in_isolation:
         return list(suppression.test_ids)

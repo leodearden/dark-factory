@@ -119,7 +119,7 @@ class _Harness:
     async def classify(self, failing_result: VerifyResult, *, sink=None) -> tuple[bool, str]:
         return await verify_module.verify_failure_is_preexisting_on_main(
             self.task_worktree, self.config, [MODULE], None, failing_result, self.git_ops,
-            flake_sink=self.sink if sink is None else sink,
+            role='merge', flake_sink=self.sink if sink is None else sink,
         )
 
 

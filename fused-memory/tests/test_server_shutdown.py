@@ -958,7 +958,7 @@ class TestShutdownBudgetArithmetic:
             "force-exit-before-SIGKILL invariant stays honest."
         )
 
-    def test_memory_close_step_budget_dominates_bounded_close(self, mock_config):
+    def test_memory_close_step_budget_dominates_bounded_close(self, mock_config, build_memory_service):
         """Task 2701 documented basis: the memory_service.close step budget must
         exceed the flat per-step default AND dominate the worst-case bounded
         close (every sub-close's budget, summed by
@@ -967,7 +967,6 @@ class TestShutdownBudgetArithmetic:
         systemd-template parity test both remain valid.
         """
         import fused_memory.server.main as main_mod
-        from fused_memory.services.memory_service import MemoryService
 
         # Enlarged relative to the flat per-step default.
         assert main_mod._MEMORY_CLOSE_STEP_TIMEOUT > main_mod._CLEANUP_STEP_TIMEOUT
@@ -975,7 +974,7 @@ class TestShutdownBudgetArithmetic:
         # summed by MemoryService.close_budget_secs, runs sequentially inside
         # the one step.
         assert (
-            MemoryService(mock_config).close_budget_secs()
+            build_memory_service(mock_config).close_budget_secs()
             <= main_mod._MEMORY_CLOSE_STEP_TIMEOUT
         )
 

@@ -15,7 +15,6 @@ import pytest
 from _id_resolver_fakes import FakeGraphiti, FakeMem0, make_resolver
 
 from fused_memory.backends.graphiti_client import NodeNotFoundError
-from fused_memory.services.memory_service import MemoryService
 
 
 def _parse_tool_result(result):
@@ -27,10 +26,9 @@ def _parse_tool_result(result):
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """MemoryService with a mocked graphiti backend (no real DB needed)."""
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
+    svc = build_memory_service(mock_config, graphiti=MagicMock())
     svc.graphiti.get_node_text = AsyncMock(return_value=('NodeName', 'a summary'))
     return svc
 
@@ -114,7 +112,10 @@ class TestGetEntityByUuidTool:
             {'entity_uuid': 'node-1', 'project_id': 'dark_factory'},
         )
         parsed = _parse_tool_result(result)
-        assert parsed == {'uuid': 'node-1', 'name': 'Alice', 'summary': 's'}
+        assert parsed == {
+            'uuid': 'node-1', 'name': 'Alice', 'summary': 's',
+            'task_facts': {'unavailable': 'no task store configured'},
+        }
 
     @pytest.mark.asyncio
     async def test_empty_project_id_returns_error(self, mcp_server, mock_service):
@@ -185,7 +186,10 @@ class TestGetEntityByUuidPrefixArm:
 
         result = await self._call(svc, resolver, 'bff81530')
 
-        assert result == {'uuid': _NODE, 'name': 'Resolver', 'summary': 's', 'resolved_from_prefix': 'bff81530'}
+        assert result == {
+            'uuid': _NODE, 'name': 'Resolver', 'summary': 's', 'resolved_from_prefix': 'bff81530',
+            'task_facts': {'unavailable': 'no task store configured'},
+        }
         svc.get_entity_by_uuid.assert_awaited_once_with(entity_uuid=_NODE, project_id='reify')
 
     @pytest.mark.asyncio

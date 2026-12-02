@@ -850,15 +850,12 @@ class TestMemoryServiceRefreshEntitySummary:
     """MemoryService.refresh_entity_summary() delegates to graphiti backend."""
 
     @pytest.fixture
-    def service(self, mock_config):
+    def service(self, build_memory_service, mock_config):
         """MemoryService with mocked backends (no real DB needed)."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
         svc.graphiti.refresh_entity_summary = AsyncMock(
             return_value=make_rebuild_detail('node-1', 'Alice', old_summary='old', new_summary='Alice knows Bob', edge_count=1)
         )
-        svc.mem0 = MagicMock()
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc
@@ -877,9 +874,7 @@ class TestMemoryServiceRefreshEntitySummary:
     @pytest.mark.asyncio
     async def test_logs_via_write_journal_when_present(self, service):
         """Logs write op via write journal when journal is set."""
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.refresh_entity_summary(
             entity_uuid='node-1',
             project_id='dark_factory',
@@ -889,17 +884,6 @@ class TestMemoryServiceRefreshEntitySummary:
         call_kwargs = mock_journal.log_write_op.call_args[1]
         assert call_kwargs.get('operation') == 'refresh_entity_summary'
         assert call_kwargs.get('project_id') == 'dark_factory'
-
-    @pytest.mark.asyncio
-    async def test_works_without_journal(self, service):
-        """Works correctly when no write journal is set (journal=None)."""
-        # Ensure no journal is set
-        service._write_journal = None
-        result = await service.refresh_entity_summary(
-            entity_uuid='node-1',
-            project_id='dark_factory',
-        )
-        assert result['uuid'] == 'node-1'
 
     @pytest.mark.asyncio
     async def test_returns_backend_result(self, service):
@@ -952,9 +936,7 @@ class TestMemoryServiceRefreshEntitySummary:
     async def test_journal_includes_entity_name_when_used(self, service):
         """Journal params include entity_name when resolution path is taken."""
         service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
-        mock_journal = MagicMock()
-        mock_journal.log_write_op = AsyncMock()
-        service.set_write_journal(mock_journal)
+        mock_journal = service.write_journal
         await service.refresh_entity_summary(
             entity_name='Alice',
             project_id='dark_factory',
@@ -1166,29 +1148,11 @@ class TestRefreshEntitySummaryMcpTool:
 
 
 # ---------------------------------------------------------------------------
-# step-7 (task-309): FUSED_MEMORY_INSTRUCTIONS and tool docstring
+# step-7 (task-309): the tool docstring advertises name-based lookup
 # ---------------------------------------------------------------------------
 
-class TestFusedMemoryInstructionsEntityName:
-    """FUSED_MEMORY_INSTRUCTIONS mentions entity name-based lookup for refresh_entity_summary."""
-
-    def test_instructions_mention_entity_name_lookup(self):
-        """FUSED_MEMORY_INSTRUCTIONS describes name-based lookup for refresh_entity_summary."""
-        from fused_memory.server.tools import FUSED_MEMORY_INSTRUCTIONS
-        # The refresh_entity_summary entry specifically should mention UUID or name acceptance
-        assert 'entity_name' in FUSED_MEMORY_INSTRUCTIONS or (
-            'name' in FUSED_MEMORY_INSTRUCTIONS
-            and 'refresh_entity_summary: ' in FUSED_MEMORY_INSTRUCTIONS
-        )
-        # Specifically: the instructions must say the tool accepts a name (not just UUID)
-        refresh_line = next(
-            (line for line in FUSED_MEMORY_INSTRUCTIONS.splitlines()
-             if 'refresh_entity_summary' in line and ('uuid' in line.lower() or 'name' in line.lower())),
-            None,
-        )
-        assert refresh_line is not None, (
-            'refresh_entity_summary line in FUSED_MEMORY_INSTRUCTIONS should mention uuid or name'
-        )
+class TestRefreshEntitySummaryDocstringEntityName:
+    """The refresh_entity_summary tool description advertises entity name-based lookup."""
 
     def test_tool_docstring_mentions_both_uuid_and_name(self):
         """The refresh_entity_summary tool docstring describes both entity_uuid and entity_name."""
@@ -1301,44 +1265,16 @@ class TestMemoryServiceRefreshEntitySummaryJournalFix:
     and backend failure is always journaled."""
 
     @pytest.fixture
-    def service_with_journal(self, mock_config):
+    def service_with_journal(self, build_memory_service, mock_config):
         """MemoryService with mocked backends and a write journal."""
-        from fused_memory.services.memory_service import MemoryService
-        svc = MemoryService(mock_config)
-        svc.graphiti = MagicMock()
-        svc.mem0 = MagicMock()
-        svc.durable_queue = MagicMock()
-        svc.durable_queue.enqueue = AsyncMock(return_value=1)
         mock_journal = MagicMock()
         mock_journal.log_write_op = AsyncMock()
-        svc.set_write_journal(mock_journal)
-        return svc, mock_journal
-
-    @pytest.mark.asyncio
-    async def test_journal_failure_does_not_mask_successful_refresh(
-        self, service_with_journal
-    ):
-        """When graphiti succeeds but journal.log_write_op raises RuntimeError,
-        the result is still returned — journal failure cannot produce a false negative."""
-        svc, mock_journal = service_with_journal
-        # Use the 5-key shape that graphiti.refresh_entity_summary actually returns
-        # (no 'status' — that key is added by the higher-level rebuild_entity_summaries).
-        expected_result = {
-            'uuid': 'node-1',
-            'name': 'Alice',
-            'old_summary': 'old',
-            'new_summary': 'Alice knows Bob',
-            'edge_count': 1,
-        }
-        svc.graphiti.refresh_entity_summary = AsyncMock(return_value=expected_result)
-        mock_journal.log_write_op.side_effect = RuntimeError('journal db is full')
-
-        # Should NOT raise — journal failure must not mask the successful operation
-        result = await svc.refresh_entity_summary(
-            entity_uuid='node-1',
-            project_id='dark_factory',
+        svc = build_memory_service(
+            mock_config, graphiti=MagicMock(), mem0=MagicMock(), write_journal=mock_journal,
         )
-        assert result == expected_result
+        svc.durable_queue = MagicMock()
+        svc.durable_queue.enqueue = AsyncMock(return_value=1)
+        return svc, mock_journal
 
     @pytest.mark.asyncio
     async def test_graphiti_failure_still_logs_journal(self, service_with_journal):

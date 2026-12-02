@@ -313,14 +313,28 @@ class LLMProvidersConfig(BaseModel):
     anthropic: AnthropicProviderConfig | None = None
 
 
+# The graphiti_core 0.28.2 prompts a route may carry (node_operations.py::_call_extraction_llm, edge_operations.py::extract_edges, node_operations.py::_process_summary_flight).
+RoutedPromptName = Literal[
+    'extract_nodes.extract_message',
+    'extract_nodes.extract_text',
+    'extract_nodes.extract_json',
+    'extract_edges.edge',
+    'extract_nodes.extract_summaries_batch',
+]
+
+
 class ExtractionRouteConfig(BaseModel):
-    """One category's graphiti extraction route: the model, effort, endpoint and key it rides."""
+    """One category's graphiti route: the prompts it carries, and the model, effort, endpoint and key they ride."""
 
     model_config = ConfigDict(extra='forbid')
 
-    model: str = Field(description='Model the routed extract_nodes/extract_edges calls are sent to.')
+    model: str = Field(description="Model the route's prompts are sent to.")
     reasoning_effort: Literal['low', 'medium', 'high'] = Field(
         description='reasoning.effort sent on every routed call, with no temperature.',
+    )
+    prompt_names: frozenset[RoutedPromptName] = Field(
+        min_length=1,
+        description='The graphiti prompt_names this route carries; every other prompt stays on llm.model.',
     )
     api_url: str | None = Field(
         default=None,
@@ -372,7 +386,7 @@ class LLMConfig(BaseModel):
     extraction_routes: dict[str, ExtractionRouteConfig] = Field(
         default_factory=dict,
         description=(
-            'Keyed by a graphiti-routed MemoryCategory value, validated where consumed '
+            'Keyed by a MemoryCategory value, validated where consumed '
             '(graphiti_client.py::build_llm_client): schema.py cannot import fused_memory.models '
             'without an import cycle.'
         ),
@@ -466,6 +480,31 @@ class EmbedderConfig(BaseModel):
 
 # --- Graphiti backend ---
 
+class FalkorServerAlarmConfig(BaseModel):
+    """Cadence and patience of ``services/falkor_server_alarm.py``.
+
+    Restart-only: absent from ``config/reload.py::RELOADABLE_FIELDS``, because
+    the alarm captures these at construction.
+    """
+
+    check_interval_seconds: float = Field(
+        default=60.0, gt=0,
+        description='Seconds between two reads of the FalkorDB server identity and settings.',
+    )
+    unreadable_alarm_after_seconds: float = Field(
+        default=600.0, gt=0,
+        description=(
+            'Seconds the reads must keep failing before an unreadable alarm files. '
+            "A restart's LOADING window answers errors for its whole length: 165 s "
+            "measured 2026-10-30 at that day's data size."
+        ),
+    )
+    read_timeout_seconds: float = Field(
+        default=10.0, gt=0,
+        description='Bound on each read; a read that outlasts it counts as a read error.',
+    )
+
+
 class FalkorDBProviderConfig(BaseModel):
     uri: str = 'redis://localhost:6379'
     password: str | None = None
@@ -482,6 +521,7 @@ class FalkorDBProviderConfig(BaseModel):
             'its named budget rather than on a socket error.'
         ),
     )
+    server_alarm: FalkorServerAlarmConfig = Field(default_factory=FalkorServerAlarmConfig)
 
 
 class GraphitiBackendConfig(BaseModel):
@@ -821,6 +861,19 @@ class FollowupHoldConfig(BaseModel):
             'known project, before the server serves (server/main.py::'
             'backfill_followup_holds_at_startup). A second start adds nothing.'
         ),
+    )
+    repromote_enabled: bool = Field(
+        default=True,
+        description=(
+            'RESTART-ONLY: when True, fused-memory re-drives, in every known project, each '
+            'follow-up promotion whose trigger\'s write landed without it, at startup and then '
+            'every repromote_interval_seconds (server/main.py::start_followup_repromote_sweep).'
+        ),
+    )
+    repromote_interval_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        description='RESTART-ONLY: seconds between two passes of the follow-up repromote sweep.',
     )
 
 
@@ -2419,14 +2472,8 @@ class ReconciliationConfig(BaseModel):
             "back to — which is why 'orchestrator' is the "
             'sole default. DENY-ON-MISSING is the consumer contract: a caller '
             'matching no prefix is refused, and an EMPTY list denies every '
-            'caller (the live kill switch for the provenance kind). The '
-            'finished one-shot fused-memory/scripts/cgl_eta_finalize_gate.py '
-            '(which sends no agent_id; its clientInfo is '
-            "'cgl-sched-gate', advertised by "
-            'fused-memory/scripts/cgl_eta_scheduler_gate.py::McpClient) is '
-            'deliberately NOT in the default — it has '
-            'already run, and shipping a retired caller in an allowlist is how '
-            'an allowlist stops meaning anything. NOTE: the identity this bar '
+            'caller (the live kill switch for the provenance kind). '
+            'NOTE: the identity this bar '
             'reads is SELF-REPORTED, so it deters a cooperating caller rather '
             'than enforcing a boundary. Green-tier hot-reloadable via '
             'reload_config.'
@@ -3425,7 +3472,9 @@ class Mem0UpdateConfig(BaseModel):
             'preserving half. link-heal- admits the link-heal executor\'s '
             'metadata-only heals (fused-memory/scripts/link_heal.py, agent_id '
             'link-heal-<run8>; plans/write-triage-link-healing-prd.md H1, task '
-            '6181); task 6431 made it a schema default on this arm only, '
+            '6181) and the window backfill of the triage-contest marker '
+            '(fused-memory/scripts/mark_window_triage_contests.py, task 6840, '
+            'same agent_id shape); task 6431 made it a schema default on this arm only, '
             'mirroring curator-\'s 2026-08-12 ruling, so no config.yaml '
             'override is needed on any deployment. Green-tier hot-reloadable '
             'via reload_config.'
@@ -3446,8 +3495,11 @@ class Mem0UpdateConfig(BaseModel):
             ),
             'link-heal-': (
                 'the link-heal executor (fused-memory/scripts/link_heal.py), which '
-                'writes metadata-only heals as agent_id link-heal-<run>; no '
-                'session adopts it by hand'
+                'writes metadata-only heals as agent_id link-heal-<run>, and the '
+                'window backfill of the triage-contest marker '
+                '(fused-memory/scripts/mark_window_triage_contests.py), which writes '
+                'that marker under the same agent_id shape; no session adopts it '
+                'by hand'
             ),
         },
         description=(

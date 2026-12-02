@@ -223,11 +223,12 @@ class TestMem0TombstoneDeleters:
         )
 
     def test_mem0_tombstone_deleters_match_live_delete_sites(self):
-        """Drift ratchet: MEM0_TOMBSTONE_DELETERS must equal the six live
-        deleter tags used by the three production call sites of
+        """Drift ratchet: MEM0_TOMBSTONE_DELETERS must equal the seven live
+        deleter tags used by the four production call sites of
         mem0_tombstone.record_mem0_deletion_tombstones (summary_pool.
         enforce_summary_pool_cap, task_knowledge_sync._sweep_stale_mem0_pool,
-        server.tools.consolidate_memories).
+        server.tools.consolidate_memories, and the MCP delete_memory tool via
+        server/delete_tombstone.py).
 
         KNOWN LIMIT of this ratchet: it catches a RENAMED or REMOVED deleter
         tag (the live import breaks or the set comparison fails), but a
@@ -244,6 +245,7 @@ class TestMem0TombstoneDeleters:
         """
         from fused_memory.reconciliation.stages import memory_consolidator as mc
         from fused_memory.reconciliation.stages import task_knowledge_sync as tks
+        from fused_memory.server import delete_tombstone
         from fused_memory.server import tools as srv_tools
 
         expected = {
@@ -253,8 +255,11 @@ class TestMem0TombstoneDeleters:
             tks._STAGE2_CYCLE_SUMMARY_TRIM_SOURCE,
             mc._STAGE1_CYCLE_SUMMARY_TRIM_SOURCE,
             srv_tools._CONSOLIDATE_SOURCE,
+            delete_tombstone.MCP_DELETE_MEMORY_DELETER,
         }
         assert set(m.MEM0_TOMBSTONE_DELETERS) == expected
+        assert m.MCP_DELETE_MEMORY_DELETER == delete_tombstone.MCP_DELETE_MEMORY_DELETER
+        assert m.MCP_DELETE_MEMORY_DELETER in m.MEM0_TOMBSTONE_DELETERS
 
 
 class TestFormatMem0TombstoneDeleters:
@@ -292,10 +297,12 @@ def _sole_swept_id_flag() -> dict:
 
 
 class TestSweepDeletionGuardBenignSetIsTheDeleterTuple:
-    """sweep_deletion_guard's benign-deleter set IS MEM0_TOMBSTONE_DELETERS
-    (task 5271): every documented deleter clears a flag, and a deleter outside
-    the tuple does not.  Imports the guard lazily, per this file's import-light
-    idiom."""
+    """sweep_deletion_guard's documented-deleter set IS MEM0_TOMBSTONE_DELETERS
+    (task 5271): every documented deleter clears a flag for an ORDINARY
+    victim, and a deleter outside the tuple does not.  The one exception, an
+    MCP delete of a protected mirror, is pinned in
+    tests/reconciliation/test_sweep_deletion_guard.py.  Imports the guard
+    lazily, per this file's import-light idiom."""
 
     @pytest.mark.parametrize('deleter', m.MEM0_TOMBSTONE_DELETERS)
     @pytest.mark.asyncio

@@ -46,7 +46,6 @@ from fused_memory.server.main import _install_tool_dispatch_guards
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tools import create_mcp_server, per_use_prefix_resolver
 from fused_memory.server.unknown_argument_guard import UnknownArgumentMiddleware
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.validation import validate_full_uuid
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -556,11 +555,11 @@ class TestMainInstallsTheUuidMember:
 
     @pytest.mark.asyncio
     async def test_the_production_resolver_reads_the_services_config_at_each_use(
-        self, mock_config, monkeypatch,
+        self, mock_config, monkeypatch, build_memory_service,
     ):
         """run_server's resolver is built per use, so a hot-reloaded collection prefix applies next call."""
         mem0 = FakeMem0({FULL: {'data': 'the dead repair', 'user_id': 'reify'}})
-        service = MemoryService(mock_config)
+        service = build_memory_service(mock_config)
         monkeypatch.setattr(service, 'mem0', mem0)
         monkeypatch.setattr(service, 'graphiti', FakeGraphiti())
         monkeypatch.setattr(service, 'find_mem0_deletion_tombstones', RecordingTombstones())

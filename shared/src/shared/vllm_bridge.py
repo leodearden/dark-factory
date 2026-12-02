@@ -19,6 +19,8 @@ from collections.abc import Mapping
 from aiohttp import ClientTimeout, web
 from aiohttp.client import ClientSession
 
+from shared.vllm_bridge_route import BridgeSettings
+
 logger = logging.getLogger(__name__)
 
 # ── pure translation helpers ─────────────────────────────────────────────────
@@ -309,18 +311,22 @@ class VllmBridge:
     # on 131k it's ~32k (no clamping needed), on 55k it's ~14k.
     _FALLBACK_OUTPUT_CAP = 8192
 
-    def _clamp_max_tokens(self, body: dict) -> None:
-        """Clamp ``max_tokens`` to avoid context-length overflow.
-
-        Priority: explicit max_output_tokens > 25% of max_model_len > 8192.
-        """
+    def _output_cap(self) -> int:
+        """Priority: explicit max_output_tokens > 25% of max_model_len > 8192."""
         if self._max_output_tokens:
-            cap = self._max_output_tokens
-        elif self._max_model_len:
-            cap = max(self._FALLBACK_OUTPUT_CAP, self._max_model_len // 4)
-        else:
-            cap = self._FALLBACK_OUTPUT_CAP
+            return self._max_output_tokens
+        if self._max_model_len:
+            return max(self._FALLBACK_OUTPUT_CAP, self._max_model_len // 4)
+        return self._FALLBACK_OUTPUT_CAP
 
+    @property
+    def settings(self) -> BridgeSettings:
+        """Meaningful after start(), once discovery has run; stream_forced_off mirrors _handle_messages forcing body['stream'] = False."""
+        return BridgeSettings(stream_forced_off=True, output_cap=self._output_cap())
+
+    def _clamp_max_tokens(self, body: dict) -> None:
+        """Clamp ``max_tokens`` to avoid context-length overflow."""
+        cap = self._output_cap()
         current = body.get('max_tokens')
         if isinstance(current, int) and current > cap:
             logger.info(

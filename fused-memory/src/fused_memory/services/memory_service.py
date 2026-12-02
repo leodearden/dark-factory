@@ -78,6 +78,7 @@ from fused_memory.models.enums import (
     routes_to_graphiti,
     routes_to_mem0,
 )
+from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
 from fused_memory.models.memory import (
     AddEpisodeResponse,
     AddMemoryResponse,
@@ -95,7 +96,6 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.models.scope import (
     Scope,
-    build_known_projects_map,
     configured_primary_root,
 )
 from fused_memory.reconciliation.flag_record_contract import (
@@ -137,6 +137,7 @@ from fused_memory.services.durable_queue import (
     DurableWriteQueue,
     release_attempt_budget,
 )
+from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.services.mem0_add_outcome import (
     RAISED_MEM0_ADD,
     Mem0AddOutcome,
@@ -164,7 +165,13 @@ from fused_memory.services.overreach_shadow import (
     shadow_job_from_write,
 )
 from fused_memory.services.plan_cap_alarm import PlanCapAlarm
-from fused_memory.services.plan_route import PlanRoute, PlanRouteParkGuard, PlanRouteSite
+from fused_memory.services.plan_route import (
+    DetachedPlanCapListener,
+    PlanRoute,
+    PlanRouteParkGuard,
+    PlanRouteSite,
+)
+from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.provider_billing import (
     BillingSource,
     billing_source_of,
@@ -231,7 +238,6 @@ if TYPE_CHECKING:
     from fused_memory.reconciliation.event_buffer import EventBuffer
     from fused_memory.reconciliation.journal import ReconciliationJournal
     from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
-    from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
@@ -1803,6 +1809,28 @@ class SearchResults(list):
         )
 
 
+def _search_result_summary(results: SearchResults, project_id: str) -> dict[str, Any]:
+    """The journaled ``result_summary`` of a causation-tagged ``MemoryService.search``.
+
+    The second producer of the shape whose single home is
+    ``read_telemetry.py::summarize_search_results`` (INV-5). It summarises the
+    RAW results, unlike the MCP tool site's GROUPED payload: grouping is applied
+    only at the MCP boundary, so below it the raw list is what the caller gets.
+    A telemetry fault must never break a search, so a raising summariser falls
+    back to the full envelope marked ``telemetry_error``, never a bare count.
+    """
+    try:
+        return summarize_search_results(results, failed_stores=results.failed_stores)
+    except Exception:
+        logger.warning(
+            'search telemetry FAILED for project=%s; journalling the '
+            'telemetry_error envelope',
+            project_id,
+            exc_info=True,
+        )
+        return fallback_search_summary(len(results), failed_stores=results.failed_stores)
+
+
 @dataclass
 class ReconcileStats:
     """Aggregated counts from one ``_reconcile_episode_identity`` run.
@@ -2166,6 +2194,14 @@ class MemoryService:
         self,
         config: FusedMemoryConfig,
         *,
+        write_journal: WriteJournal,
+        known_projects: Mapping[str, str],
+        graphiti: GraphitiBackend | None = None,
+        mem0: Mem0Backend | None = None,
+        taskmaster: TaskBackendProtocol | None = None,
+        recon_journal: ReconciliationJournal | None = None,
+        recon_ledger: ReconLedgerStore | None = None,
+        planned_registry: PlannedEpisodeRegistry | None = None,
         mem0_retry_policy: Mem0RetryPolicy = DEFAULT_MEM0_RETRY_POLICY,
         queue_clock: Callable[[], float] = time.time,
     ):
@@ -2173,11 +2209,10 @@ class MemoryService:
         self.config = config
         self._mem0_retry_policy = mem0_retry_policy
         self._queue_clock = queue_clock
-        self.graphiti = GraphitiBackend(config)
-        self.mem0 = Mem0Backend(config)
+        self.graphiti = GraphitiBackend(config) if graphiti is None else graphiti
+        self.mem0 = Mem0Backend(config) if mem0 is None else mem0
         self.classifier = WriteClassifier(config)
         self.router = ReadRouter(config)
-        self.durable_queue: DurableWriteQueue | None = None
         self._billing_alarm = BillingExhaustionAlarm(
             resolve_project_root=lambda: configured_primary_root(self.config.taskmaster) or None,
         )
@@ -2190,22 +2225,48 @@ class MemoryService:
             clock=queue_moment,
         )
         self.plan_route = PlanRoute(
-            config.plan_route, listener=self._plan_cap_alarm, clock=queue_moment,
+            config.plan_route, listener=DetachedPlanCapListener(self._plan_cap_alarm),
+            clock=queue_moment,
+        )
+        qcfg = config.queue
+        self.durable_queue = DurableWriteQueue(
+            data_dir=qcfg.data_dir,
+            execute_write=self._execute_durable_write,
+            workers_per_group=qcfg.workers_per_group,
+            semaphore_limit=qcfg.semaphore_limit,
+            max_attempts=qcfg.max_attempts,
+            retry_base_seconds=qcfg.retry_base_seconds,
+            retry_max_delay_seconds=qcfg.retry_max_delay_seconds,
+            write_timeout_seconds=qcfg.write_timeout_seconds,
+            transient_max_attempts=qcfg.transient_max_attempts,
+            transient_error_names=qcfg.transient_error_names,
+            on_terminal=self._record_queue_terminal_outcome,
+            on_dead_letter=self._report_queue_dead_letter,
+            park_policy=BillingParkPolicy({
+                BillingSource.API_KEY_CREDITS: ApiKeyCreditsParkGuard(self._billing_alarm),
+                BillingSource.PLAN_CAP: PlanRouteParkGuard(self.plan_route),
+            }),
+            clock=self._queue_clock,
+        )
+        self.durable_queue.register_callback(
+            QueueCallback.DUAL_WRITE_EPISODE, self._dual_write_callback
+        )
+        self.durable_queue.register_callback(
+            QueueCallback.REFRESH_ENTITY_SUMMARIES, self._refresh_summaries_callback
         )
         self._event_buffer: EventBuffer | None = None
-        self._write_journal: WriteJournal | None = None
-        self.taskmaster: TaskBackendProtocol | None = None
-        self.planned_episode_registry: PlannedEpisodeRegistry | None = None
+        self._write_journal = write_journal
+        self.taskmaster = taskmaster
+        self.planned_episode_registry = planned_registry
         # Public: recon's O4 handoff reads flags through it (task 6137).
         self.overreach_shadow: OverreachShadow | None = None
-        self.recon_ledger: ReconLedgerStore | None = None
-        self.recon_journal: ReconciliationJournal | None = None
-        # {project_id: project_root}, seeded below from DASHBOARD_KNOWN_PROJECT_ROOTS
-        # alone, never config.taskmaster.project_root (see the module docstring of
-        # middleware/mem0_update_storm_escalator.py); startup replaces it. The
-        # seed reaches EVERY `_known_projects` consumer, not only the storm
-        # alarm — see `set_known_projects`.
-        self._known_projects: dict[str, str] = {}
+        self.recon_ledger = recon_ledger
+        # Read-only runs-table source for get_cycle_summary_presence; the
+        # harness owns every journal write.
+        self.recon_journal = recon_journal
+        # {project_id: project_root}, copied so a later mutation of the
+        # caller's map cannot change resolution under an in-flight escalation.
+        self._known_projects = dict(known_projects)
         # INV-4 storm escape for update_memory's silent-rewrite primitive (task
         # 3088). Both are constructed UNCONDITIONALLY — never obtained from
         # ReconciliationHarness (built behind `if config.reconciliation ...
@@ -2214,15 +2275,25 @@ class MemoryService:
         # degraded configuration where an unattended rewrite loop is least
         # likely to be noticed any other way.
         self._mem0_update_storm_counters = AgentProjectStormCounters()
-        self._mem0_update_storm_escalator = Mem0UpdateStormEscalator()
-        self.set_known_projects(build_known_projects_map(primary_root=''))
+        self._mem0_update_storm_escalator = Mem0UpdateStormEscalator(
+            known_projects=self._known_projects,
+        )
+        logger.info(
+            'MemoryService constructed: %s. Remedy if unintended: %s.',
+            {
+                'known_project_count': len(self._known_projects),
+                'referent_narrowing': 'active' if self._known_projects else 'permissive',
+                'task_backend': 'absent' if taskmaster is None else 'wired',
+            },
+            KNOWN_PROJECTS_REMEDY,
+        )
         # INV-4 storm escape for the ensure_entity_node MCP tool (task 4932),
         # keyed per `(agent_id, project_id)` for the same attribution reason as
         # the update_memory registry above: one agent's mints in another
         # project cannot inflate the count filed into this project's queue.
         # No escalator OBJECT beside it: `middleware/entity_mint_storm_escalator`
         # is a module FUNCTION taking project_root explicitly, so there is no
-        # queue cache to own and no set_known_projects lifecycle to keep in sync.
+        # queue cache to own.
         self._entity_mint_storm_counters = AgentProjectStormCounters()
         # Warn-ONCE latch for a corrupt/absent `entity_mint.storm_*` leaf. The
         # corrupt-leaf branch of `_record_entity_mint` is reached on EVERY mint
@@ -2232,6 +2303,10 @@ class MemoryService:
         # leaves read back valid, so a green-tier hot reload that fixes and
         # later re-breaks them earns a second line.
         self._entity_mint_storm_config_warned = False
+        # Log-ONCE latch for the dependency-direction sub-pass running with no
+        # task backend: it is reached on every episode that extracts a
+        # dependency fact, so one line says the check is off (INV-11).
+        self._dependency_direction_skip_logged = False
         # INV-4 storm escape for WriteClassifier LLM fallbacks on the unlabelled
         # write path: services/classification_fallback_alarm.py.
         self._classification_fallback_alarm = ClassificationFallbackAlarm()
@@ -2241,9 +2316,8 @@ class MemoryService:
         # telemetry field would be worse — so that degradation MUST be counted
         # rather than silently fallen through. Constructed UNCONDITIONALLY, for
         # the same reason the two counters above are: an alarm that only exists
-        # when `_write_journal` is configured would vanish in exactly the
-        # degraded configuration where a referent-less write storm is least
-        # likely to be noticed any other way.
+        # in some configurations would vanish in exactly the degraded one where
+        # a referent-less write storm is least likely to be noticed any other way.
         #
         # Bucketed by ALL FOUR sources, not just 'none', because leaf iota needs
         # a DENOMINATOR: "sustained 100% none" is a rate, and an absolute
@@ -2258,7 +2332,7 @@ class MemoryService:
         # INV-4 storm escape for the verification sub-pass (task 3671, PRD leaf
         # zeta), and leaf iota's read side. Copies the shape directly above for
         # the same stated reasons: constructed UNCONDITIONALLY — never obtained
-        # from `_write_journal` or the ReconciliationHarness — so it does not go
+        # from the ReconciliationHarness — so it does not go
         # dark in exactly the degraded configuration where a finding storm is
         # least likely to be noticed any other way; and bounded by a closed
         # vocabulary, so unlike the per-agent storm counters above it needs no
@@ -2279,7 +2353,7 @@ class MemoryService:
         # constructed UNCONDITIONALLY, for the reason the two counters above
         # give and which applies with more force here: this is the escape hatch
         # for a pass that WRITES to the graph, and an alarm sourced from
-        # `_write_journal` or the ReconciliationHarness would go dark in exactly
+        # the ReconciliationHarness would go dark in exactly
         # the degraded configuration where a repair storm is least likely to be
         # noticed any other way.
         #
@@ -2329,16 +2403,14 @@ class MemoryService:
         )
 
     def set_event_buffer(self, buffer: EventBuffer) -> None:
-        """Wire the reconciliation event buffer into the service."""
+        """Wire the reconciliation event buffer: the one setter allowed, and only before start()."""
+        if self.durable_queue.started:
+            raise RuntimeError('event_buffer wired after start()')
         self._event_buffer = buffer
 
-    def set_write_journal(self, journal: WriteJournal) -> None:
-        """Wire the write journal for durable auditing."""
-        self._write_journal = journal
-
     @property
-    def write_journal(self) -> WriteJournal | None:
-        """The wired journal, or None — a supported accessor for out-of-package readers.
+    def write_journal(self) -> WriteJournal:
+        """The service's journal — a supported accessor for out-of-package readers.
 
         ``reconciliation/context_assembler.py`` journals its memory_hints
         executions (task 3212 item 3) and has no journal of its own: it receives
@@ -2346,8 +2418,7 @@ class MemoryService:
         fifth constructor parameter would break six
         ``fake_assembler_factory(...)`` stubs in ``tests/test_harness.py``.
         This read-only property is the smallest honest alternative to reaching
-        across the package boundary into ``_write_journal``.  None means
-        unwired, which callers treat as "skip journalling", never as an error.
+        across the package boundary into ``_write_journal``.
         """
         return self._write_journal
 
@@ -2370,91 +2441,14 @@ class MemoryService:
         """
         return self._entity_mint_storm_counters.tracked_agents
 
-    def set_planned_registry(self, registry: PlannedEpisodeRegistry) -> None:
-        """Wire the planned episode registry into the service."""
-        self.planned_episode_registry = registry
-
-    def set_recon_ledger(self, store: ReconLedgerStore) -> None:
-        """Wire the recon ledger store into the service."""
-        self.recon_ledger = store
-
-    def set_recon_journal(self, journal: ReconciliationJournal) -> None:
-        """Wire the reconciliation journal in as a READ-ONLY runs-table source.
-
-        ``get_cycle_summary_presence`` uses it, and only it, to tell a reaped
-        or never-written ``cycle_summary`` row from a genuinely lost one. The
-        service never calls a journal WRITER — the harness owns every write —
-        and it takes the same already-``initialize()``d instance the harness
-        holds rather than opening a second connection: one process, and
-        aiosqlite serialises its own connection.
-
-        Wired UNCONDITIONALLY at startup, above the ``recon_ledger_enabled``
-        gate that guards ``set_recon_ledger``. That asymmetry is the point:
-        journal availability and ledger availability are independent signals,
-        and the presence payload reports them separately as
-        ``run_lookup_available`` and ``ledger_available``.
-        """
-        self.recon_journal = journal
-
-    def set_known_projects(self, known_projects: Mapping[str, str] | None) -> None:
-        """Wire the ``{project_id: project_root}`` registry snapshot (task 3088).
-
-        The ONE injection point for the registry. ``__init__`` seeds it with
-        the ``DASHBOARD_KNOWN_PROJECT_ROOTS`` roots, and ``server/main.py``
-        replaces that seed with the full startup snapshot it builds with
-        ``build_known_projects_map`` and also hands to ``ReconciliationHarness``
-        and ``TicketJanitor``. Pure data with no lifetime coupling to any
-        conditionally-constructed component — the ``update_memory`` storm alarm
-        must keep working with reconciliation disabled, which is exactly the
-        degraded configuration where an unattended rewrite loop is least likely
-        to be noticed.
-
-        The seed deliberately widens EVERY ``_known_projects`` consumer, not
-        only the ``update_memory`` storm alarm. A never-wired service built with
-        ``DASHBOARD_KNOWN_PROJECT_ROOTS`` set already has active producer
-        referent narrowing, a resolvable dead-letter and entity-mint root and an
-        exact-match ``_project_id_from_queue_group_id`` arm. That holds for an
-        operator script that builds a ``MemoryService`` with no startup wiring
-        too, which therefore also pays the seed's path I/O and logs this
-        method's INFO line (and a WARNING per phantom root) at construction.
-
-        Copied on entry so a later mutation of the caller's map cannot change
-        resolution out from under an in-flight escalation.
-        """
-        self._known_projects = dict(known_projects or {})
-        # Forward to the storm escalator, which is where project_id →
-        # project_root resolution actually happens.
-        self._mem0_update_storm_escalator.set_known_projects(self._known_projects)
-        # The PERMISSIVE arm is logged too, not only the populated one. An
-        # empty registry is a real window rather than a hypothetical: with
-        # DASHBOARD_KNOWN_PROJECT_ROOTS unset, the `__init__` seed is empty until
-        # startup wiring, and while it lasts every producer referent scan stays
-        # permissive — junk qualifiers like 'localhost:6379' keep minting
-        # referents — with nothing else in the log to say so. The remedy is the
-        # same one the three existing `_known_projects`-miss messages already
-        # name, so this reads as one idiom with them.
-        logger.info(
-            'Known-project registry wired: %s. Remedy if unintended: '
-            'MemoryService.set_known_projects(build_known_projects_map(...)) '
-            'at server startup.',
-            {
-                'known_project_count': len(self._known_projects),
-                'referent_narrowing': 'active' if self._known_projects else 'permissive',
-            },
-        )
-
     async def _emit_event(self, event: ReconciliationEvent) -> None:
         if self._event_buffer:
             await self._event_buffer.push(event)
 
     async def _count_parked_writes(self) -> int:
-        if self.durable_queue is None:
-            return 0
         return (await self.durable_queue.get_stats())['counts'].get('parked', 0)
 
     async def _count_parked_or_in_flight_writes(self) -> int:
-        if self.durable_queue is None:
-            return 0
         counts = (await self.durable_queue.get_stats())['counts']
         return counts.get('parked', 0) + counts.get('in_flight', 0)
 
@@ -2482,7 +2476,7 @@ class MemoryService:
         )
 
     async def initialize(self) -> None:
-        """Initialize backends and the durable write queue."""
+        """Open the backends, the planned registry, the overreach shadow, the billing alarm's restored state and the queue store's schema; start nothing."""
         await self.graphiti.initialize(
             llm_client=build_llm_client(
                 self.config,
@@ -2492,14 +2486,11 @@ class MemoryService:
             ),
         )
 
-        qcfg = self.config.queue
-
-        # Initialize planned episode registry (co-located with durable queue data).
-        # If set_planned_registry() was called before initialize(), honour the external
-        # registry instead of creating a new one (preventing the lifecycle conflict).
+        # Co-located with the durable queue's data; an injected registry is kept.
         if self.planned_episode_registry is None:
-            from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
-            self.planned_episode_registry = PlannedEpisodeRegistry(data_dir=qcfg.data_dir)
+            self.planned_episode_registry = PlannedEpisodeRegistry(
+                data_dir=self.config.queue.data_dir,
+            )
             await self.planned_episode_registry.initialize()
 
         try:
@@ -2510,31 +2501,6 @@ class MemoryService:
             logger.warning('overreach shadow failed to open; running without it', exc_info=True)
 
         await self._billing_alarm.restore()
-        self.durable_queue = DurableWriteQueue(
-            data_dir=qcfg.data_dir,
-            execute_write=self._execute_durable_write,
-            workers_per_group=qcfg.workers_per_group,
-            semaphore_limit=qcfg.semaphore_limit,
-            max_attempts=qcfg.max_attempts,
-            retry_base_seconds=qcfg.retry_base_seconds,
-            retry_max_delay_seconds=qcfg.retry_max_delay_seconds,
-            write_timeout_seconds=qcfg.write_timeout_seconds,
-            transient_max_attempts=qcfg.transient_max_attempts,
-            transient_error_names=qcfg.transient_error_names,
-            on_terminal=self._record_queue_terminal_outcome,
-            on_dead_letter=self._report_queue_dead_letter,
-            park_policy=BillingParkPolicy({
-                BillingSource.API_KEY_CREDITS: ApiKeyCreditsParkGuard(self._billing_alarm),
-                BillingSource.PLAN_CAP: PlanRouteParkGuard(self.plan_route),
-            }),
-            clock=self._queue_clock,
-        )
-        self.durable_queue.register_callback(
-            QueueCallback.DUAL_WRITE_EPISODE, self._dual_write_callback
-        )
-        self.durable_queue.register_callback(
-            QueueCallback.REFRESH_ENTITY_SUMMARIES, self._refresh_summaries_callback
-        )
         await self.durable_queue.initialize()
 
         logger.info('MemoryService initialized')
@@ -2554,8 +2520,14 @@ class MemoryService:
 
         logger.info('MemoryService initialized for reads')
 
+    async def start(self) -> None:
+        """Start the durable queue's workers once wiring is done; a second call is a no-op."""
+        if self.durable_queue.started:
+            return
+        await self.durable_queue.start()
+        logger.info('MemoryService started')
+
     async def _open_planned_registry_read_only(self) -> PlannedEpisodeRegistry | None:
-        from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
         data_dir = self.config.queue.data_dir
         try:
             return await PlannedEpisodeRegistry.open_read_only(data_dir)
@@ -2663,6 +2635,15 @@ class MemoryService:
     # Journal helper
     # ------------------------------------------------------------------
 
+    @property
+    def _journaled_op(self):
+        """:func:`journaled_op` on this service's journal.
+
+        Unannotated on purpose: pyright infers the partial's remaining
+        signature, so every call site's keywords stay checked.
+        """
+        return functools.partial(journaled_op, self._write_journal)
+
     async def _journaled_backend_call(
         self,
         write_op_id: str | None,
@@ -2699,36 +2680,34 @@ class MemoryService:
         except (Exception, asyncio.CancelledError) as e:
             if asyncio.iscoroutine(coro):
                 coro.close()
-            if self._write_journal:
-                await self._write_journal.log_backend_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    backend=backend,
-                    operation=operation,
-                    payload=payload,
-                    success=False,
-                    error=f'{type(e).__name__}: {e}',
-                    duration_ms=_elapsed_ms_since(started),
-                    llm_tokens=measurement.usage,
-                    llm_tokens_by_model=measurement.by_model,
-                )
-            raise
-        duration_ms = _elapsed_ms_since(started)
-        if on_landed is not None:
-            on_landed()
-        if self._write_journal:
             await self._write_journal.log_backend_op(
                 write_op_id=write_op_id,
                 causation_id=causation_id,
                 backend=backend,
                 operation=operation,
                 payload=payload,
-                result_summary=str(result)[:500] if result else None,
-                success=True,
-                duration_ms=duration_ms,
+                success=False,
+                error=f'{type(e).__name__}: {e}',
+                duration_ms=_elapsed_ms_since(started),
                 llm_tokens=measurement.usage,
                 llm_tokens_by_model=measurement.by_model,
             )
+            raise
+        duration_ms = _elapsed_ms_since(started)
+        if on_landed is not None:
+            on_landed()
+        await self._write_journal.log_backend_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            backend=backend,
+            operation=operation,
+            payload=payload,
+            result_summary=str(result)[:500] if result else None,
+            success=True,
+            duration_ms=duration_ms,
+            llm_tokens=measurement.usage,
+            llm_tokens_by_model=measurement.by_model,
+        )
         return result
 
     async def _record_queue_terminal_outcome(
@@ -2739,22 +2718,12 @@ class MemoryService:
     ) -> None:
         """Write a durable-queue terminal outcome back onto its write_op row.
 
-        Passed to ``DurableWriteQueue(on_terminal=...)`` in ``initialize()``.
+        Passed to ``DurableWriteQueue(on_terminal=...)`` in ``__init__``.
         Because it lives at the queue seam, every enqueue site inherits the
         write-back: ``add_episode``, ``add_memory``'s Graphiti leg, and the
         retained ``mem0_add`` dispatcher alike.
-
-        This is a BOUND METHOD rather than a captured ``WriteJournal``
-        reference so ``self._write_journal`` is resolved at CALL time — the
-        same lazy-collaborator idiom as ``execute_write=self._execute_durable_write``.
-        It has to be: ``server/main.py`` calls ``memory_service.initialize()``
-        (which constructs the queue) BEFORE ``set_write_journal()``, so the
-        journal is still ``None`` when the hook is wired.
         """
-        journal = self._write_journal
-        if journal is None:
-            return
-        await journal.record_terminal_outcome(
+        await self._write_journal.record_terminal_outcome(
             write_op_id=write_op_id,
             terminal_status=terminal_status,
             terminal_error=error,
@@ -2793,20 +2762,12 @@ class MemoryService:
     async def _report_queue_dead_letter(self, event: DeadLetterEvent) -> None:
         """Escalate a permanently-abandoned durable write to the operator queue.
 
-        Passed to ``DurableWriteQueue(on_dead_letter=...)`` in ``initialize()``.
+        Passed to ``DurableWriteQueue(on_dead_letter=...)`` in ``__init__``.
         Because it lives at the queue seam, every enqueue site inherits the
         alarm — ``add_episode``, ``add_memory``'s Graphiti leg, and each derived
-        ``mem0_classify_and_add`` alike — including the ones carrying no
-        ``_write_op_id``, which the terminal-outcome hook beside this one
-        correctly skips.
-
-        A BOUND METHOD for the same call-time-resolution reason
-        ``_record_queue_terminal_outcome``'s docstring gives: ``server/main.py``
-        calls ``initialize()`` (which constructs the queue) BEFORE
-        ``set_known_projects()``, so when the hook is wired ``_known_projects``
-        holds only the ``__init__`` seed (empty when
-        ``DASHBOARD_KNOWN_PROJECT_ROOTS`` is unset) and must be read at call
-        time to see the startup snapshot.
+        ``mem0_classify_and_add`` alike — including ``replay_from_store`` and
+        legacy rows enqueued without a ``_write_op_id``, which the
+        terminal-outcome hook beside this one correctly skips.
 
         PROJECT ROOT resolution has NO FALLBACK, exactly as in
         ``_record_entity_mint``. Falling back to
@@ -2823,11 +2784,10 @@ class MemoryService:
                 'durable write dead-letter for operation=%r in project_id=%r '
                 '(group_id=%r, queue_item_id=%s, attempts=%s) could NOT be '
                 'escalated: the project is absent from `_known_projects`, so '
-                'no project queue can be resolved. Wire '
-                'MemoryService.set_known_projects(build_known_projects_map(...)) '
-                'at server startup to restore this alarm. error=%r',
+                'no project queue can be resolved. %s to restore this alarm. '
+                'error=%r',
                 event.operation, project_id, event.group_id, event.item_id,
-                event.attempts, event.error,
+                event.attempts, KNOWN_PROJECTS_REMEDY, event.error,
             )
             return
 
@@ -3519,9 +3479,10 @@ class MemoryService:
         - A finding that contradicts ground truth retires its edge with
           ``invalid_at`` only; the fact text is never rewritten. An UNSUPPORTED
           finding is reported and its edge stays valid.
-        - Best-effort: a missing Taskmaster, a failed read or a failed retire
-          never raises. ``CancelledError``, ``KeyboardInterrupt`` and
-          ``SystemExit`` propagate.
+        - Best-effort: a failed read or a failed retire never raises, and a
+          missing Taskmaster is logged once and never raises.
+          ``CancelledError``, ``KeyboardInterrupt`` and ``SystemExit``
+          propagate.
 
         Returns:
             One record (``DependencyDirectionFinding.to_dict()``) per reported
@@ -3536,7 +3497,15 @@ class MemoryService:
             or []
         )
         facts = extract_dependency_facts(edges)
-        if not facts or self.taskmaster is None:
+        if not facts:
+            return []
+        if self.taskmaster is None:
+            if not self._dependency_direction_skip_logged:
+                self._dependency_direction_skip_logged = True
+                logger.info(
+                    'dependency_direction_check_skipped: reason=%s facts=%d',
+                    'no task backend wired (config.taskmaster absent)', len(facts),
+                )
             return []
         project_root = self._known_projects.get(group_id)
         if not project_root:
@@ -3797,7 +3766,7 @@ class MemoryService:
         landed-on number is never named by the fact at all.
 
         This arm carries ONE GUARD of its own: an endpoint whose project
-        qualifier names no project ``set_known_projects`` registered is skipped
+        qualifier names no project the constructor's ``known_projects=`` registered is skipped
         rather than checked, and counted in
         :attr:`ReferentStats.endpoints_unregistered_qualifier` so the skip is
         legible as a skip and never as an agreement. The guard is fail-closed on
@@ -4166,14 +4135,13 @@ class MemoryService:
                         # is prerequisite to that narrowing.
                         #
                         # FAIL-CLOSED ON AN EMPTY REGISTRY, on purpose, matching
-                        # `ReferentFinding.resolvable` defaulting to False: with
-                        # DASHBOARD_KNOWN_PROJECT_ROOTS unset, the `__init__`
-                        # seed is `{}` until startup wiring, so `{}` is a real
-                        # window, and "permissive until populated" would leave
-                        # exactly that window open. Both the seed and the
-                        # startup snapshot arrive via `set_known_projects`,
-                        # which is the injection point to look at if this ever
-                        # skips more than expected.
+                        # `ReferentFinding.resolvable` defaulting to False: a
+                        # service constructed with `known_projects={}` is a real
+                        # configuration, and "permissive until populated" would
+                        # leave it open. The registry arrives through the
+                        # constructor's `known_projects=`, which is the
+                        # injection point to look at if this ever skips more
+                        # than expected.
                         #
                         # CONFINED TO THE MEMBERSHIP ARM. The pairing arm fires
                         # only when the endpoint IS declared, where the write
@@ -4203,7 +4171,7 @@ class MemoryService:
                         # The count carries the one thing a caller cannot
                         # re-derive — whether this guard fired at all, which is
                         # the question whose answer is actionable (an
-                        # under-populated registry; remedy `set_known_projects`).
+                        # under-populated registry; remedy the constructor's `known_projects=`).
                         # The per-endpoint identity rides the INFO line below.
                         # If an operator ever needs to act per ENDPOINT rather
                         # than per registry, widen this stats record; do not
@@ -4345,10 +4313,8 @@ class MemoryService:
             # WARNING below. Widening it is a one-predicate change if phase 5
             # ever wants the operator history.
             #
-            # COLLECTED HERE, COMMITTED ONCE below the loop. The payload is
-            # built only when there is a journal to take it, so the unwired
-            # path allocates nothing.
-            if finding.resolvable and self._write_journal is not None:
+            # COLLECTED HERE, COMMITTED ONCE below the loop.
+            if finding.resolvable:
                 to_journal.append(finding.to_dict())
             # WARNING, not DEBUG — but NOT WARNING for every finding.
             #
@@ -4422,7 +4388,7 @@ class MemoryService:
                     finding.to_dict(),
                 )
 
-        if to_journal and self._write_journal is not None:
+        if to_journal:
             # ONE COMMIT PER EPISODE, not one per finding. Every commit is a
             # `synchronous=FULL` fsync (~1-5 ms, and up to the journal's 5000 ms
             # busy_timeout under contention) taken while the per-group identity
@@ -6161,26 +6127,22 @@ class MemoryService:
         """Execute a queued Mem0 add operation."""
         envelope = value.envelope
         causation_id = envelope.causation_id
-        write_op_id = envelope.write_op_id
         scope = Scope(
             project_id=envelope.project_id,
             agent_id=envelope.agent_id,
             session_id=envelope.session_id,
         )
         metadata = dict(value.metadata)
-        # Resolved once, outside the try, so every attempt journals against a
-        # stable id when the value carries no write_op_id.
-        journal_write_op_id = write_op_id or str(uuid_mod.uuid4())
 
-        result = None
-        error_msg = None
-        # Set only once the backend await returns, never inferred from a None
-        # error_msg: a BaseException the handler below does not name must not
-        # journal as a success either.
-        succeeded = False
-        try:
+        async with self._journaled_op(
+            'add_memory',
+            {'content': value.content[:200], 'category': metadata.get('category', '')},
+            source='durable_queue', project_id=envelope.project_id,
+            agent_id=envelope.agent_id, session_id=envelope.session_id,
+            causation_id=causation_id, write_op_id=envelope.write_op_id,
+        ) as op:
             result = await self._journaled_backend_call(
-                write_op_id=write_op_id,
+                write_op_id=op.write_op_id,
                 causation_id=causation_id,
                 backend='mem0',
                 operation='add',
@@ -6190,36 +6152,8 @@ class MemoryService:
                 ),
                 on_landed=release_attempt_budget,
             )
-            succeeded = True
-            return result
-        except (Exception, asyncio.CancelledError) as e:
-            error_msg = f'{type(e).__name__}: {e}'
-            raise
-        finally:
-            # Log Layer 1 for the queued write on BOTH paths (task 3582). This
-            # used to run only after a successful await, so a mem0_add that
-            # dead-lettered never produced a write_ops row at all — leaving the
-            # queue's terminal write-back nothing well-formed to land on, and
-            # the failure invisible to the journal. The `finally` mirrors
-            # add_episode's, and log_write_op is an upsert, so the retries of a
-            # single item converge on one row whose last attempt wins.
-            if self._write_journal:
-                await self._write_journal.log_write_op(
-                    write_op_id=journal_write_op_id,
-                    causation_id=causation_id,
-                    source='durable_queue',
-                    operation='add_memory',
-                    project_id=envelope.project_id,
-                    agent_id=envelope.agent_id,
-                    session_id=envelope.session_id,
-                    params={
-                        'content': value.content[:200],
-                        'category': metadata.get('category', ''),
-                    },
-                    result_summary=str(result)[:500] if result else None,
-                    success=succeeded,
-                    error=error_msg,
-                )
+            op.result_summary = str(result)[:500] if result else None
+        return result
 
     async def _record_classification_fallback(
         self, fallback: ClassificationFallback | None, project_id: str
@@ -6236,7 +6170,6 @@ class MemoryService:
         causation_id = value.envelope.causation_id
         temporal_context = value.temporal_context
         unverified_claim = value.unverified_claim
-        write_op_id = str(uuid_mod.uuid4())
         scope = Scope(
             project_id=value.envelope.project_id,
             agent_id=value.envelope.agent_id,
@@ -6262,38 +6195,30 @@ class MemoryService:
         if unverified_claim:
             metadata['unverified_claim'] = True
 
-        result = await self._journaled_backend_call(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend='mem0',
-            operation='add',
-            payload={'content': fact_text[:200]},
-            coro=self.mem0.add(content=fact_text, scope=scope, metadata=metadata),
-            on_landed=release_attempt_budget,
-        )
-        # Only once the write has landed: a failed write is retried through this
-        # whole executor, and a retry must not count the same fact again.
-        await self._record_classification_fallback(classification.fallback, scope.project_id)
-
-        # Log Layer 1 for the derived write
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
+        async with self._journaled_op(
+            'add_memory',
+            {
+                'content': fact_text[:200],
+                'category': classification.primary.value,
+                **journal_params(classification.fallback),
+            },
+            source='dual_write', provenance='derived', project_id=scope.project_id,
+            agent_id=scope.agent_id, session_id=scope.session_id,
+            causation_id=causation_id, write_op_id=value.envelope.write_op_id,
+        ) as op:
+            result = await self._journaled_backend_call(
+                write_op_id=op.write_op_id,
                 causation_id=causation_id,
-                source='dual_write',
-                provenance='derived',
-                operation='add_memory',
-                project_id=scope.project_id,
-                agent_id=scope.agent_id,
-                session_id=scope.session_id,
-                params={
-                    'content': fact_text[:200],
-                    'category': classification.primary.value,
-                    **journal_params(classification.fallback),
-                },
-                result_summary=str(result)[:500] if result else None,
-                success=True,
+                backend='mem0',
+                operation='add',
+                payload={'content': fact_text[:200]},
+                coro=self.mem0.add(content=fact_text, scope=scope, metadata=metadata),
+                on_landed=release_attempt_budget,
             )
+            # Only once the write has landed: a failed write is retried through this
+            # whole executor, and a retry must not count the same fact again.
+            await self._record_classification_fallback(classification.fallback, scope.project_id)
+            op.result_summary = str(result)[:500] if result else None
 
         logger.debug(f'Durable dual-wrote fact to Mem0: {fact_text[:80]}')
         return result
@@ -6378,8 +6303,8 @@ class MemoryService:
             # facts ARE the artefacts the incident produced.
             batch = [
                 (
-                    QueuedMem0Fact(
-                        envelope=fact_envelope,
+                    QueuedMem0Fact.extracted(
+                        fact_envelope,
                         fact_text=getattr(edge, 'fact', None) or str(edge),
                         temporal_context=value.temporal_context,
                         unverified_claim=value.unverified_claim,
@@ -6389,7 +6314,6 @@ class MemoryService:
                 for edge in edges
             ]
 
-            assert self.durable_queue is not None
             await self.durable_queue.enqueue_batch(batch)
 
         await self._refresh_entity_summaries_from_result(result, group_id=envelope.group_id)
@@ -6494,7 +6418,6 @@ class MemoryService:
         # is recoverable.
         correlation_uuid = str(uuid_mod.uuid4())
         episode_id = f'corr_{correlation_uuid}'
-        write_op_id = str(uuid_mod.uuid4())
 
         # Parse source type name for storage
         try:
@@ -6502,10 +6425,8 @@ class MemoryService:
         except (KeyError, AttributeError):
             source_name = 'text'
 
-        assert self.durable_queue is not None
-
         # Resolve WHICH referents this episode is about (task 3670, PRD leaf
-        # epsilon) BEFORE the try below, for the same loud-over-silent reason
+        # epsilon) BEFORE the journaled block below, for the same loud-over-silent reason
         # add_memory's call sits outside its own try: gamma raises
         # InputValidationError on a structural wiring bug, and that must not be
         # absorbed by an enqueue-failure handler.
@@ -6533,11 +6454,13 @@ class MemoryService:
             known_project_ids=self._known_projects,
         )
 
-        # Set only once enqueue() commits: `success` on a write_ops row means
-        # "the enqueue was ACCEPTED" (_execute_mem0_write has the same shape).
-        success = False
-        error_msg = None
-        try:
+        # `success` on this write_ops row means "the enqueue was ACCEPTED": a
+        # raised or cancelled enqueue journals as failed.
+        async with self._journaled_op(
+            'add_episode', {'content': content[:200], 'source': source},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             # NO 'uuid' KEY — deliberately (task 3561). graphiti_core
             # (verified against the installed 0.28.2) does, in
             # Graphiti.add_episode:
@@ -6561,7 +6484,7 @@ class MemoryService:
                         agent_id=agent_id,
                         session_id=session_id,
                         causation_id=causation_id,
-                        write_op_id=write_op_id,
+                        write_op_id=op.write_op_id,
                     ),
                     # Off the RAW uuid4, deliberately — NOT off the prefixed
                     # episode_id, so the correlation prefix never leaks into
@@ -6580,25 +6503,7 @@ class MemoryService:
                 ),
                 callback=QueueCallback.DUAL_WRITE_EPISODE,
             )
-            success = True
-        except (Exception, asyncio.CancelledError) as e:
-            error_msg = f'{type(e).__name__}: {e}'
-            raise
-        finally:
-            if self._write_journal:
-                await self._write_journal.log_write_op(
-                    write_op_id=write_op_id,
-                    causation_id=causation_id,
-                    source=_source,
-                    operation='add_episode',
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    params={'content': content[:200], 'source': source},
-                    result_summary={'episode_id': episode_id, 'status': 'queued'} if success else None,
-                    success=success,
-                    error=error_msg,
-                )
+            op.result_summary = {'episode_id': episode_id, 'status': 'queued'}
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -6712,7 +6617,6 @@ class MemoryService:
         ``mem0_write_retry.classify_transient_provider_failure``).
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
-        write_op_id = str(uuid_mod.uuid4())
 
         # Stage-1 flag-record write contract: flag_record_contract.py.
         meta = enforce_flag_record_write_contract(metadata, agent_id=agent_id)
@@ -6778,9 +6682,6 @@ class MemoryService:
             storm_detector=self._metadata_storm_detector,
             taskmaster=self.config.taskmaster,
             reaches_mem0=write_mem0,
-            # Bound methods, not `self`: the module-level helper stays
-            # decoupled from MemoryService and trivially stubbable, matching
-            # how it already takes storm_detector/config as collaborators.
             parent_lookup=self.get_memory_by_id,
             count_canonical=self.count_memories_by_metadata,
             find_canonical=self.get_memories_by_metadata,
@@ -6790,138 +6691,139 @@ class MemoryService:
         # `write_mem0` is computed above, hoisted to feed the validation
         # seam's `reaches_mem0`. See the comment at that call site.
 
+        # Resolve WHICH referents this write is about (task 3670, PRD leaf
+        # epsilon), so leaf zeta can verify the resulting edges against it.
+        #
+        # Placement is load-bearing at every end:
+        #   ONLY for a Graphiti-bound write — a Mem0-only write never reaches
+        #   Graphiti, so it pays for no scan;
+        #   BEFORE the journaled block, like add_episode's: gamma raises
+        #   InputValidationError on structural inputs (a non-str content or
+        #   group_id) precisely so a wiring bug is loud, and a rejected input
+        #   is a pre-write gate that leaves no write_ops row;
+        #   OUTSIDE the enqueue's `try:` below, which degrades to
+        #   `_graphiti_error` and DROPS the Graphiti write, so resolving inside
+        #   it would convert that loud signal into a silently skipped write.
+        #
+        # `meta` is read AFTER _normalize_task_id_metadata has coerced
+        # task_id to a scalar str, which is the contract gamma's metadata
+        # bridge documents itself against.
+        #
+        # The seam leaf delta (task 3669) fills: `declared_referents` is
+        # the `entities` parameter on the add_memory MCP tool, forwarded
+        # verbatim. Its `entities_gate` has already rejected any declaration
+        # the content contradicts and any malformed entry, so neither can
+        # reach here FROM THAT PATH — a direct service caller still gets
+        # gamma's raise, which is the intended loud failure.
+        graphiti_referents = (
+            DecodedReferents.from_resolution(
+                resolve_referents(
+                    declared=declared_referents,
+                    metadata=meta,
+                    content=content,
+                    group_id=scope.graphiti_group_id,
+                    known_project_ids=self._known_projects,
+                )
+            )
+            if write_graphiti
+            else None
+        )
+
         _graphiti_error = None
         _mem0_error = None
         _mem0_pending = None
         _mem0_empty_result: str | None = None
 
-        # Graphiti: enqueue via durable queue (async, but durably persisted)
-        if write_graphiti:
-            # Resolve WHICH referents this write is about (task 3670, PRD leaf
-            # epsilon), so leaf zeta can verify the resulting edges against it.
-            #
-            # Placement is load-bearing at BOTH ends:
-            #   INSIDE `if write_graphiti:` — a Mem0-only write never reaches
-            #   Graphiti, so it pays for no scan;
-            #   OUTSIDE the `try:` below, which degrades to `_graphiti_error`
-            #   and DROPS the Graphiti write. gamma raises InputValidationError
-            #   on structural inputs (a non-str content or group_id) precisely
-            #   so a wiring bug is loud; resolving inside that try would
-            #   convert that loud signal into a silently skipped Graphiti
-            #   write.
-            #
-            # `meta` is read AFTER _normalize_task_id_metadata has coerced
-            # task_id to a scalar str, which is the contract gamma's metadata
-            # bridge documents itself against.
-            #
-            # The seam leaf delta (task 3669) fills: `declared_referents` is
-            # the `entities` parameter on the add_memory MCP tool, forwarded
-            # verbatim. Its `entities_gate` has already rejected any declaration
-            # the content contradicts and any malformed entry, so neither can
-            # reach here FROM THAT PATH — a direct service caller still gets
-            # gamma's raise, which is the intended loud failure.
-            resolution = resolve_referents(
-                declared=declared_referents,
-                metadata=meta,
-                content=content,
-                group_id=scope.graphiti_group_id,
-                known_project_ids=self._known_projects,
-            )
-            try:
-                assert self.durable_queue is not None
-                await self.durable_queue.enqueue(
-                    QueuedGraphitiMemoryWrite(
-                        envelope=WriteEnvelope(
-                            project_id=scope.project_id,
-                            group_id=scope.graphiti_group_id,
-                            agent_id=scope.agent_id,
-                            session_id=scope.session_id,
-                            causation_id=causation_id,
-                            write_op_id=write_op_id,
+        async with self._journaled_op(
+            'add_memory',
+            {
+                'content': content[:200],
+                'category': resolved_category.value,
+                **journal_params(classification_fallback),
+            },
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
+            # Graphiti: enqueue via durable queue (async, but durably persisted)
+            if graphiti_referents is not None:
+                try:
+                    await self.durable_queue.enqueue(
+                        QueuedGraphitiMemoryWrite(
+                            envelope=WriteEnvelope(
+                                project_id=scope.project_id,
+                                group_id=scope.graphiti_group_id,
+                                agent_id=scope.agent_id,
+                                session_id=scope.session_id,
+                                causation_id=causation_id,
+                                write_op_id=op.write_op_id,
+                            ),
+                            name=f'memory_{resolved_category.value}',
+                            content=content,
+                            source='text',
+                            source_description=f'add_memory:{resolved_category.value}',
+                            memory_category=resolved_category.value,
+                            referents=graphiti_referents,
+                            unverified_claim=unverified_claim,
                         ),
-                        name=f'memory_{resolved_category.value}',
-                        content=content,
-                        source='text',
-                        source_description=f'add_memory:{resolved_category.value}',
-                        memory_category=resolved_category.value,
-                        referents=DecodedReferents.from_resolution(resolution),
-                        unverified_claim=unverified_claim,
-                    ),
-                    callback=QueueCallback.REFRESH_ENTITY_SUMMARIES,
-                )
-                stores_queued.append(SourceStore.graphiti)
-            except Exception as e:
-                logger.error(f'Graphiti enqueue failed: {e}')
-                _graphiti_error = f'{type(e).__name__}: {e}'
+                        callback=QueueCallback.REFRESH_ENTITY_SUMMARIES,
+                    )
+                    stores_queued.append(SourceStore.graphiti)
+                except Exception as e:
+                    logger.error(f'Graphiti enqueue failed: {e}')
+                    _graphiti_error = f'{type(e).__name__}: {e}'
 
-        # Mem0: direct synchronous call so memory_ids are returned to the caller.
-        # The durable-queue path cannot return server-assigned IDs because Mem0
-        # assigns IDs server-side and the queue worker has no path back to the caller.
-        # Durability is retained via write_journal (log_backend_op captures every call).
-        # QueueOperation.MEM0_ADD rows still decode and execute for backward
-        # compat — any in-flight queue items from before this fix still drain correctly.
-        if write_mem0:
-            leg = await self._write_mem0_leg(
-                Mem0WriteMethod.ADD,
-                content=content,
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                category=resolved_category.value,
-                metadata=meta,
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                defer_transient=defer_transient_mem0_failure,
-            )
-            memory_ids.extend(leg.outcome.memory_ids)
-            stores_written.extend(leg.outcome.stores_written)
-            _mem0_empty_result = leg.outcome.empty_result_error
-            _mem0_pending = leg.pending_retry_reason
-            if leg.pending_retry:
-                stores_pending_retry.append(SourceStore.mem0)
-            if leg.error is not None:
-                logger.error(f'Mem0 write failed: {leg.error}')
-                _mem0_error = leg.error
-            if _mem0_empty_result:
-                # mem0.add() did not raise but returned no results — a silent
-                # dedup/infer no-op drop (task 1974). Under the pinned
-                # infer=False, a successful write always returns exactly one
-                # result with an id, so this is always anomalous.
-                logger.warning(
-                    'MemoryService.add_memory: mem0 add returned zero memory_ids '
-                    '(silent empty-result drop; possible dedup/infer no-op)',
-                    extra={
-                        'project_id': project_id,
-                        'category': resolved_category.value,
-                        'causation_id': causation_id,
-                        'kind': meta.get('kind'),
-                    },
+            # Mem0: direct synchronous call so memory_ids are returned to the caller.
+            # The durable-queue path cannot return server-assigned IDs because Mem0
+            # assigns IDs server-side and the queue worker has no path back to the caller.
+            # Durability is retained via write_journal (log_backend_op captures every call).
+            # QueueOperation.MEM0_ADD rows still decode and execute for backward
+            # compat — any in-flight queue items from before this fix still drain correctly.
+            if write_mem0:
+                leg = await self._write_mem0_leg(
+                    Mem0WriteMethod.ADD,
+                    content=content,
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    category=resolved_category.value,
+                    metadata=meta,
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    defer_transient=defer_transient_mem0_failure,
                 )
-
-        # Layer 1 journal entry
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='add_memory',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={
-                    'content': content[:200],
-                    'category': resolved_category.value,
-                    **journal_params(classification_fallback),
-                },
-                result_summary={
-                    'memory_ids': memory_ids,
-                    'stores': [s.value for s in stores_written],
-                    'stores_queued': [s.value for s in stores_queued],
-                    'stores_pending': [s.value for s in stores_pending_retry],
-                },
-                success=not (_graphiti_error or _mem0_error or _mem0_empty_result),
-                error=_graphiti_error or _mem0_error or _mem0_empty_result,
-            )
+                memory_ids.extend(leg.outcome.memory_ids)
+                stores_written.extend(leg.outcome.stores_written)
+                _mem0_empty_result = leg.outcome.empty_result_error
+                _mem0_pending = leg.pending_retry_reason
+                if leg.pending_retry:
+                    stores_pending_retry.append(SourceStore.mem0)
+                if leg.error is not None:
+                    logger.error(f'Mem0 write failed: {leg.error}')
+                    _mem0_error = leg.error
+                if _mem0_empty_result:
+                    # mem0.add() did not raise but returned no results — a silent
+                    # dedup/infer no-op drop (task 1974). Under the pinned
+                    # infer=False, a successful write always returns exactly one
+                    # result with an id, so this is always anomalous.
+                    logger.warning(
+                        'MemoryService.add_memory: mem0 add returned zero memory_ids '
+                        '(silent empty-result drop; possible dedup/infer no-op)',
+                        extra={
+                            'project_id': project_id,
+                            'category': resolved_category.value,
+                            'causation_id': causation_id,
+                            'kind': meta.get('kind'),
+                        },
+                    )
+            op.result_summary = {
+                'memory_ids': memory_ids,
+                'stores': [s.value for s in stores_written],
+                'stores_queued': [s.value for s in stores_queued],
+                'stores_pending': [s.value for s in stores_pending_retry],
+            }
+            failure = _graphiti_error or _mem0_error or _mem0_empty_result
+            if failure:
+                op.fail(failure)
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -6978,24 +6880,22 @@ class MemoryService:
         ``write_op_id``. It journals the caller's raw ``project_id``.
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
-        intent_id: str | None = None
-        if self._write_journal:
-            intent_id = str(uuid_mod.uuid4())
-            await self._write_journal.log_mem0_intent(
-                intent_id=intent_id,
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                category=category,
-                content=content,
-                metadata=metadata,
-                payload_digest=self._mem0_payload_digest(
-                    content, project_id, agent_id, session_id, category, metadata
-                ),
-                write_method=write_method,
-            )
+        intent_id = str(uuid_mod.uuid4())
+        await self._write_journal.log_mem0_intent(
+            intent_id=intent_id,
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            category=category,
+            content=content,
+            metadata=metadata,
+            payload_digest=self._mem0_payload_digest(
+                content, project_id, agent_id, session_id, category, metadata
+            ),
+            write_method=write_method,
+        )
         try:
             outcome = await self._call_mem0_write(
                 write_method,
@@ -7018,24 +6918,22 @@ class MemoryService:
             # The add provably raised, so mem0 did NOT persist: the reconciler
             # treats a failed intent with a failed-only backend_op as safe to
             # re-issue.
-            if self._write_journal and intent_id:
-                await self._write_journal.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.FAILED, reason=str(e)
-                )
+            await self._write_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.FAILED, reason=str(e)
+            )
             return Mem0LegResult(RAISED_MEM0_ADD, error=str(e))
-        if self._write_journal and intent_id:
-            if outcome.empty_result_error:
-                await self._write_journal.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.FAILED, reason=outcome.empty_result_error
-                )
-            else:
-                await self._write_journal.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.COMPLETED
-                )
+        if outcome.empty_result_error:
+            await self._write_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.FAILED, reason=outcome.empty_result_error
+            )
+        else:
+            await self._write_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.COMPLETED
+            )
         return Mem0LegResult(outcome)
 
     async def _defer_mem0_write_for_retry(
-        self, error: Exception, *, intent_id: str | None, write_op_id: str
+        self, error: Exception, *, intent_id: str, write_op_id: str
     ) -> str | None:
         """Queue a transiently failed Mem0 leg for server-side retry; return why, or None.
 
@@ -7044,7 +6942,7 @@ class MemoryService:
         reports the leg failed.
         """
         failure = classify_transient_provider_failure(error)
-        if failure is None or self._write_journal is None or intent_id is None:
+        if failure is None:
             return None
         reason = retry_reason(failure, error)
         deferred = await self._write_journal.schedule_mem0_retry(
@@ -7140,8 +7038,6 @@ class MemoryService:
         on_landed: OnMem0Landed | None = None,
     ) -> Mem0RetryPassSummary:
         """Run one server-side retry pass."""
-        if self._write_journal is None:
-            return Mem0RetryPassSummary()
         return await mem0_write_retry.retry_due_mem0_intents(
             self._write_journal,
             self.reissue_mem0_intent,
@@ -7152,8 +7048,6 @@ class MemoryService:
 
     async def check_mem0_retry_backlog(self, *, now: datetime | None = None) -> list[str]:
         """Escalate each project whose Mem0 retry backlog is older than the policy allows; return the escalation ids."""
-        if self._write_journal is None:
-            return []
         return await mem0_retry_backlog_alarm.alarm_on_stale_mem0_retries(
             self._write_journal,
             now=now or datetime.now(UTC),
@@ -7212,9 +7106,6 @@ class MemoryService:
             'deferred': 0,
             'dead_lettered': 0,
         }
-        if self._write_journal is None:
-            return summary
-
         pending = await self._write_journal.get_incomplete_mem0_intents()
         for intent in pending:
             summary['scanned'] += 1
@@ -7337,8 +7228,6 @@ class MemoryService:
         transient provider failure is acked ``stores_pending_retry`` and
         re-issued through the same dedup-exempt method.
         """
-        write_op_id = str(uuid_mod.uuid4())
-
         # Stage-1 flag-record write contract: flag_record_contract.py.
         meta = enforce_flag_record_write_contract(metadata, agent_id=agent_id)
 
@@ -7385,75 +7274,69 @@ class MemoryService:
             storm_detector=self._metadata_storm_detector,
             taskmaster=self.config.taskmaster,
             reaches_mem0=True,
-            # Bound methods, not `self`: the module-level helper stays
-            # decoupled from MemoryService and trivially stubbable, matching
-            # how it already takes storm_detector/config as collaborators.
             parent_lookup=self.get_memory_by_id,
             count_canonical=self.count_memories_by_metadata,
             find_canonical=self.get_memories_by_metadata,
         )
 
-        leg = await self._write_mem0_leg(
-            Mem0WriteMethod.ADD_SYSTEM_RECORD,
-            content=content,
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            category=resolved_category.value,
-            metadata=meta,
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            defer_transient=True,
-        )
-        mem0_outcome = leg.outcome
-        if leg.error is not None:
-            # Without this the raise would leave no audit trail on the
-            # guaranteed-persistence system-write path (task 2222 amendment).
-            logger.error(f'Mem0 system-record write failed: {leg.error}')
-
-        # Mem0Backend.add_system_record pins infer=False LOCALLY and
-        # unconditionally (never inherited from the general add() pin — see
-        # its docstring; MUST NEVER pass infer=True), so a successful write
-        # always returns exactly one result with an id. An empty result is
-        # therefore always a silent-drop anomaly (mirrors the add_memory
-        # empty-result check, task 1974) — and silence is exactly what this
-        # guaranteed-persistence system-write path exists to rule out, so it
-        # must not be journaled as an unconditional success.
-        mem0_ids = list(mem0_outcome.memory_ids)
-        stores_written = mem0_outcome.stores_written
-        stores_pending_retry = [SourceStore.mem0] if leg.pending_retry else []
-        if mem0_outcome.empty_result_error:
-            logger.warning(
-                'MemoryService.add_system_record: mem0 add_system_record '
-                'returned zero memory_ids (silent empty-result drop on the '
-                'dedup-exempt system-write path)',
-                extra={
-                    'project_id': project_id,
-                    'category': resolved_category.value,
-                    'causation_id': causation_id,
-                    'kind': meta.get('kind'),
-                },
-            )
-
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='add_system_record',
+        async with self._journaled_op(
+            'add_system_record', {'content': content[:200], 'category': resolved_category.value},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
+            leg = await self._write_mem0_leg(
+                Mem0WriteMethod.ADD_SYSTEM_RECORD,
+                content=content,
                 project_id=project_id,
                 agent_id=agent_id,
                 session_id=session_id,
-                params={'content': content[:200], 'category': resolved_category.value},
-                result_summary={
-                    'memory_ids': mem0_ids,
-                    'stores': [s.value for s in stores_written],
-                    'stores_pending': [s.value for s in stores_pending_retry],
-                },
-                # A write durably queued for retry was accepted, as on add_memory.
-                success=mem0_outcome.landed or leg.pending_retry,
-                error=leg.error or mem0_outcome.empty_result_error,
+                category=resolved_category.value,
+                metadata=meta,
+                write_op_id=op.write_op_id,
+                causation_id=causation_id,
+                defer_transient=True,
             )
+            mem0_outcome = leg.outcome
+            if leg.error is not None:
+                # Without this the raise would leave no audit trail on the
+                # guaranteed-persistence system-write path (task 2222 amendment).
+                logger.error(f'Mem0 system-record write failed: {leg.error}')
+
+            # Mem0Backend.add_system_record pins infer=False LOCALLY and
+            # unconditionally (never inherited from the general add() pin — see
+            # its docstring; MUST NEVER pass infer=True), so a successful write
+            # always returns exactly one result with an id. An empty result is
+            # therefore always a silent-drop anomaly (mirrors the add_memory
+            # empty-result check, task 1974) — and silence is exactly what this
+            # guaranteed-persistence system-write path exists to rule out, so it
+            # must not be journaled as an unconditional success.
+            mem0_ids = list(mem0_outcome.memory_ids)
+            stores_written = mem0_outcome.stores_written
+            stores_pending_retry = [SourceStore.mem0] if leg.pending_retry else []
+            if mem0_outcome.empty_result_error:
+                logger.warning(
+                    'MemoryService.add_system_record: mem0 add_system_record '
+                    'returned zero memory_ids (silent empty-result drop on the '
+                    'dedup-exempt system-write path)',
+                    extra={
+                        'project_id': project_id,
+                        'category': resolved_category.value,
+                        'causation_id': causation_id,
+                        'kind': meta.get('kind'),
+                    },
+                )
+            op.result_summary = {
+                'memory_ids': mem0_ids,
+                'stores': [s.value for s in stores_written],
+                'stores_pending': [s.value for s in stores_pending_retry],
+            }
+            # A write durably queued for retry was accepted, as on add_memory.
+            if not (mem0_outcome.landed or leg.pending_retry):
+                op.fail(
+                    leg.error
+                    or mem0_outcome.empty_result_error
+                    or 'mem0 add_system_record did not land'
+                )
 
         # A write that did not land is tagged on the event payload itself, not
         # just the Layer-1 journal, so a reconciliation consumer keying off
@@ -7520,7 +7403,6 @@ class MemoryService:
         if not memories:
             return 0
 
-        assert self.durable_queue is not None
         batch: list[tuple[QueuedWrite, QueueCallback | None]] = []
         for mem in memories:
             content = mem.get('memory', '')
@@ -7672,7 +7554,49 @@ class MemoryService:
         searches are anchored too, unlike the SUPPRESSING grouped read, which
         PRD V2 bars from this seam precisely because it would blind these same
         machine consumers with no way to opt out.
+
+        A call carrying ``causation_id`` (the reconciliation paths) journals
+        one ``kind='read'`` row; a degraded, raising or cancelled search
+        journals it as failed.
         """
+        run_search = functools.partial(
+            self._search_unjournaled,
+            query,
+            project_id=project_id,
+            categories=categories,
+            stores=stores,
+            limit=limit,
+            agent_id=agent_id,
+            session_id=session_id,
+            include_planned=include_planned,
+            anchor_topics=anchor_topics,
+        )
+        if not causation_id:
+            return await run_search()
+        async with self._journaled_op(
+            'search', {**summarize_search_query(query), 'limit': limit},
+            kind='read', source='mcp_tool', project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            results = await run_search()
+            op.result_summary = _search_result_summary(results, project_id)
+            if results.degraded:
+                op.fail('degraded: ' + ', '.join(results.failed_stores))
+        return results
+
+    async def _search_unjournaled(
+        self,
+        query: str,
+        *,
+        project_id: str,
+        categories: list[str] | None,
+        stores: list[str] | None,
+        limit: int,
+        agent_id: str | None,
+        session_id: str | None,
+        include_planned: bool,
+        anchor_topics: bool,
+    ) -> SearchResults:
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
 
         # Determine routing
@@ -7995,53 +7919,6 @@ class MemoryService:
 
         degraded = bool(failed_stores)
         final = results[:limit]
-
-        # Log search when causation_id is present (recon paths)
-        if causation_id and self._write_journal:
-            # The SECOND producer of the shape whose single home is
-            # fused_memory/services/read_telemetry.py::summarize_search_results
-            # (INV-5).  This site summarises the RAW `final` list, unlike the MCP
-            # tool site which summarises the GROUPED payload — correct in both
-            # places, because grouping is applied only at the MCP boundary, so
-            # below it the raw list IS what the caller receives.
-            #
-            # failed_stores is handed to the summariser rather than bolted onto
-            # its output: read_telemetry owns degraded/failed_stores so all
-            # three producers stamp it by one rule (it used to be added here
-            # unconditionally, only-when-degraded at the MCP site, and never at
-            # the hint site).
-            degraded_stores = [s.value for s in failed_stores]
-            try:
-                search_summary: dict[str, Any] = summarize_search_results(
-                    final, failed_stores=degraded_stores,
-                )
-            except Exception:
-                # A telemetry fault must never break a search.  The fallback is
-                # the FULL envelope marked telemetry_error, not a bare count, so
-                # a consumer can tell a broken summariser from a search that
-                # showed nothing.
-                logger.warning(
-                    'search telemetry FAILED for project=%s; journalling the '
-                    'telemetry_error envelope',
-                    project_id,
-                    exc_info=True,
-                )
-                search_summary = fallback_search_summary(
-                    len(final), failed_stores=degraded_stores,
-                )
-            await self._write_journal.log_write_op(
-                write_op_id=str(uuid_mod.uuid4()),
-                causation_id=causation_id,
-                source='mcp_tool',
-                operation='search',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                kind='read',
-                params={**summarize_search_query(query), 'limit': limit},
-                result_summary=search_summary,
-                success=not degraded,
-            )
 
         return SearchResults(
             final,
@@ -8513,8 +8390,6 @@ class MemoryService:
         or after this instant may not be readable yet. mem0 queue writes run on
         their own queue group and are never counted.
         """
-        if self.durable_queue is None:
-            return None
         return self.durable_queue.earliest_executing_start(
             Scope(project_id=project_id).graphiti_group_id
         )
@@ -8724,15 +8599,19 @@ class MemoryService:
         project_id: str,
         memory_id: str,
     ) -> dict | None:
-        """Why a recon sweep deleted Mem0 record *memory_id*, or ``None``.
+        """Why a tombstoning delete path deleted Mem0 record *memory_id*, or ``None``.
 
-        Reads the ``mem0_tombstone`` ledger row written by
-        :func:`~fused_memory.reconciliation.mem0_tombstone.record_mem0_deletion_tombstone`
-        after every confirmed recon-initiated Mem0 delete, and returns its
-        decoded payload: which sweep took the record (``deleter``), which run
-        performed the deletion (``deleting_run_id``), when (``deleted_at``),
-        and the victim's identifying metadata (``kind``, ``record_type``,
-        ``source``, ``recon_pool``, ``run_id``, ``created_at``).
+        Reads the ``mem0_tombstone`` ledger row written by the
+        :mod:`~fused_memory.reconciliation.mem0_tombstone` writers after a
+        confirmed delete on a tombstoning path (enumerated in that module's
+        docstring), and returns its decoded payload: which delete path took
+        the record (``deleter``), which run
+        performed the deletion (``deleting_run_id``), which agent issued it
+        (``deleting_agent_id``, ``None`` for a Python sweep), when
+        (``deleted_at``), the surviving canonical that absorbed it
+        (``absorbed_by``, ``None`` when nothing did), and the victim's
+        identifying metadata (``kind``, ``record_type``, ``source``,
+        ``recon_pool``, ``run_id``, ``created_at``).
 
         The row's own timestamps are added as ``tombstone_created_at`` /
         ``tombstone_expires_at`` rather than merged bare, because the payload
@@ -9553,24 +9432,12 @@ class MemoryService:
         if not await self.memory_exists(memory_id, store=source, project_id=project_id):
             return memory_not_found(store, memory_id, project_id, nothing_was='deleted')
 
-        write_op_id = str(uuid_mod.uuid4())
+        # Child gate — BEFORE the backend call, the journal row and the
+        # event, so a refused delete leaves no trace claiming a deletion.
+        # `parent_id` is a Mem0 payload key, which is why only the mem0
+        # store is gated.
         cascaded_child_ids: list[str] = []
-
-        if source == SourceStore.graphiti:
-            await self._journaled_backend_call(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend='graphiti',
-                operation='remove_edge',
-                payload={'memory_id': memory_id},
-                coro=self.graphiti.remove_edge(memory_id, group_id=project_id),
-            )
-            result = {'status': 'deleted', 'store': 'graphiti', 'id': memory_id}
-        else:
-            # Child gate — BEFORE the backend call, the journal row and the
-            # event, so a refused delete leaves no trace claiming a
-            # deletion. `parent_id` is a Mem0 payload key, which is why this
-            # is in the mem0 arm only.
+        if source == SourceStore.mem0:
             if cascade:
                 cascaded_child_ids = await self._cascade_delete_children(
                     memory_id,
@@ -9584,40 +9451,43 @@ class MemoryService:
             else:
                 await self.refuse_if_children(memory_id, project_id=project_id)
 
-            del_result = await self._journaled_backend_call(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend='mem0',
-                operation='delete',
-                payload={'memory_id': memory_id},
-                coro=self.mem0.delete(memory_id, scope),
-            )
-            result = {'status': 'deleted', 'store': 'mem0', 'id': memory_id, **del_result}
-            if cascaded_child_ids:
-                result['cascaded_child_ids'] = cascaded_child_ids
-
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='delete_memory',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={
-                    'memory_id': memory_id,
-                    'store': store,
-                    'cascade': cascade,
-                    # Whose cascade took this record. Without it a cascaded
-                    # delete is indistinguishable from a direct one in the
-                    # journal, and the PRD's "children deleted too,
-                    # journalled" signal is only half legible.
-                    'cascade_parent_id': _cascade_parent,
-                },
-                result_summary=result,
-                success=True,
-            )
+        params = {
+            'memory_id': memory_id,
+            'store': store,
+            'cascade': cascade,
+            # Whose cascade took this record. Without it a cascaded
+            # delete is indistinguishable from a direct one in the
+            # journal, and the PRD's "children deleted too,
+            # journalled" signal is only half legible.
+            'cascade_parent_id': _cascade_parent,
+        }
+        async with self._journaled_op(
+            'delete_memory', params, source=_source, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            if source == SourceStore.graphiti:
+                await self._journaled_backend_call(
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    backend='graphiti',
+                    operation='remove_edge',
+                    payload={'memory_id': memory_id},
+                    coro=self.graphiti.remove_edge(memory_id, group_id=project_id),
+                )
+                result = {'status': 'deleted', 'store': 'graphiti', 'id': memory_id}
+            else:
+                del_result = await self._journaled_backend_call(
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    backend='mem0',
+                    operation='delete',
+                    payload={'memory_id': memory_id},
+                    coro=self.mem0.delete(memory_id, scope),
+                )
+                result = {'status': 'deleted', 'store': 'mem0', 'id': memory_id, **del_result}
+                if cascaded_child_ids:
+                    result['cascaded_child_ids'] = cascaded_child_ids
+            op.result_summary = result
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -9812,8 +9682,6 @@ class MemoryService:
         unexercised knob on the event channel is one more thing to get wrong.
         A content amend always emits, flag or not.
         """
-        write_op_id = str(uuid_mod.uuid4())
-
         # Journal params: truncated copies for the audit row only. The full
         # values go to the backend — same convention as update_edge's fact.
         params: dict[str, Any] = {'memory_id': memory_id, 'metadata_mode': metadata_mode}
@@ -9935,149 +9803,142 @@ class MemoryService:
             # like `content`, same convention update_edge uses for `fact`.
             params['content_before'] = (existing.get('content') or '')[:200]
 
-            # Content-amend arm, folding in any metadata delta rather than
-            # issuing a second write for it — a combined call must never leave
-            # the record carrying new content with stale metadata.
-            #
-            # Forward ONLY the custom subset as metadata=: mem0's
-            # _update_memory starts a FRESH payload from deepcopy(metadata) and
-            # re-attaches just its own nine keys, so anything custom that is not
-            # forwarded here is destroyed. This is the read-modify-forward dance
-            # tag_cgl_eta_rehome_scope.apply_tags already had to solve; the
-            # mem0-owned keys are deliberately NOT forwarded because mem0
-            # restores or recomputes each of them itself.
-            result_data = await self._journaled_backend_call(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend='mem0',
-                operation='update_memory',
-                payload=params,
-                coro=self.mem0.update(
-                    memory_id, content, scope, metadata=new_custom,
-                ),
-            )
-            result: dict[str, Any] = {
-                'status': 'updated',
-                'store': 'mem0',
-                'id': memory_id,
-                'content_amended': True,
-                'metadata_patched': bool(metadata_patch or metadata_delete_keys),
-            }
-            if isinstance(result_data, dict):
-                result.update(result_data)
-                # Re-stamp the envelope keys the backend response must not be
-                # able to overwrite — 'id' above all, since the whole contract
-                # is that the caller can read identity stability off it.
-                result['status'] = 'updated'
-                result['store'] = 'mem0'
-                result['id'] = memory_id
-        else:
-            # Metadata-only arm — §5(b)'s decision table. Deliberately routes
-            # AROUND mem0's Memory.update, which would re-embed the content,
-            # rewrite updated_at and append a history row for what may be a
-            # purely cosmetic tag.
-            #
-            # The three primitives are not interchangeable: set_payload and
-            # delete_payload are native PARTIAL operations, so the new payload
-            # need not be computed from the old one; overwrite_payload replaces
-            # the ENTIRE point payload and therefore requires the mem0-owned
-            # subset re-attached underneath, or the point loses its own
-            # data/hash/created_at and becomes unreadable by mem0's get/search.
-            wants_replace = metadata_mode == 'replace'
-            if (metadata_patch and metadata_delete_keys) or wants_replace:
-                # One read-modify-overwrite_payload write. Chosen over
-                # set_payload-then-delete_payload because two round-trips have
-                # no ordering guarantee, no atomicity and no rollback: a failed
-                # second call leaves the record half-patched while the journal
-                # row claims the whole edit landed.
+        async with self._journaled_op(
+            'update_memory', params, source=_source, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            if content is not None:
+                # Content-amend arm, folding in any metadata delta rather than
+                # issuing a second write for it — a combined call must never leave
+                # the record carrying new content with stale metadata.
                 #
-                # overwrite_payload replaces the ENTIRE point payload, so the
-                # mem0-owned subset rides along underneath — omit it and the
-                # point loses its own data/hash/created_at and stops being
-                # readable by mem0's own get/search.
-                new_payload = {**managed, **new_custom}
-                operation = 'update_memory_overwrite_payload'
-                coro = self.mem0.overwrite_payload(memory_id, new_payload, scope)
-            elif metadata_patch:
-                # Qdrant merges server-side, so unlisted pre-existing keys
-                # survive without this layer reconstructing the whole payload.
-                #
-                # The VALIDATED values for the patch keys, not the raw patch
-                # (task 3523): the vocabulary seam normalizes in place —
-                # `supersedes` scalar→list, PRD D2 — and writing the raw patch
-                # here would persist the legacy scalar on this route while the
-                # overwrite and content arms persisted a list. Restricted to
-                # the patch keys, so the fast path keeps its whole point:
-                # Qdrant still merges server-side and no pre-image key the
-                # caller did not name is rewritten.
-                #
-                # UNFILTERED on purpose, and LOUD if that ever stops holding.
-                # This branch is reached only for `metadata_mode == 'merge'`
-                # with no delete keys, so `_apply_metadata_delta`'s
-                # `new_custom.update(metadata_patch)` puts every patch key in
-                # and the seam only ever ASSIGNS (`meta['supersedes'] =
-                # members`), never pops — so `missing` is unreachable today.
-                # Were a future normalizer to drop a key, an `if k in
-                # new_custom` filter would silently skip it here while
-                # set_payload merged server-side and LEFT THE OLD VALUE in
-                # Qdrant, whereas the overwrite and content arms would drop
-                # it: the three-route split this whole change closed,
-                # reopened silently. Raising costs the write and names the
-                # divergence, which is the house's loud-over-silent norm; it
-                # happens before the coroutine is built, so no journal row
-                # and no un-awaited coroutine are left behind.
-                missing = [k for k in metadata_patch if k not in new_custom]
-                if missing:
-                    raise RuntimeError(
-                        'update_memory: the metadata vocabulary seam removed '
-                        f'patch key(s) {missing!r} from the effective metadata; '
-                        'the set_payload fast path cannot express a key REMOVAL '
-                        '(Qdrant merges server-side), so this write would leave '
-                        'the stale value in place while the overwrite and '
-                        'content arms would drop it. Route key-removing '
-                        'normalization through the overwrite arm instead.'
-                    )
-                operation = 'update_memory_set_payload'
-                coro = self.mem0.set_payload(
-                    memory_id,
-                    {k: new_custom[k] for k in metadata_patch},
-                    scope,
+                # Forward ONLY the custom subset as metadata=: mem0's
+                # _update_memory starts a FRESH payload from deepcopy(metadata) and
+                # re-attaches just its own nine keys, so anything custom that is not
+                # forwarded here is destroyed. This is the read-modify-forward dance
+                # tag_cgl_eta_rehome_scope.apply_tags already had to solve; the
+                # mem0-owned keys are deliberately NOT forwarded because mem0
+                # restores or recomputes each of them itself.
+                result_data = await self._journaled_backend_call(
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    backend='mem0',
+                    operation='update_memory',
+                    payload=params,
+                    coro=self.mem0.update(
+                        memory_id, content, scope, metadata=new_custom,
+                    ),
                 )
+                result: dict[str, Any] = {
+                    'status': 'updated',
+                    'store': 'mem0',
+                    'id': memory_id,
+                    'content_amended': True,
+                    'metadata_patched': bool(metadata_patch or metadata_delete_keys),
+                }
+                if isinstance(result_data, dict):
+                    result.update(result_data)
+                    # Re-stamp the envelope keys the backend response must not be
+                    # able to overwrite — 'id' above all, since the whole contract
+                    # is that the caller can read identity stability off it.
+                    result['status'] = 'updated'
+                    result['store'] = 'mem0'
+                    result['id'] = memory_id
             else:
-                operation = 'update_memory_delete_payload'
-                coro = self.mem0.delete_payload(
-                    memory_id, list(metadata_delete_keys or ()), scope,
+                # Metadata-only arm — §5(b)'s decision table. Deliberately routes
+                # AROUND mem0's Memory.update, which would re-embed the content,
+                # rewrite updated_at and append a history row for what may be a
+                # purely cosmetic tag.
+                #
+                # The three primitives are not interchangeable: set_payload and
+                # delete_payload are native PARTIAL operations, so the new payload
+                # need not be computed from the old one; overwrite_payload replaces
+                # the ENTIRE point payload and therefore requires the mem0-owned
+                # subset re-attached underneath, or the point loses its own
+                # data/hash/created_at and becomes unreadable by mem0's get/search.
+                wants_replace = metadata_mode == 'replace'
+                if (metadata_patch and metadata_delete_keys) or wants_replace:
+                    # One read-modify-overwrite_payload write. Chosen over
+                    # set_payload-then-delete_payload because two round-trips have
+                    # no ordering guarantee, no atomicity and no rollback: a failed
+                    # second call leaves the record half-patched while the journal
+                    # row claims the whole edit landed.
+                    #
+                    # overwrite_payload replaces the ENTIRE point payload, so the
+                    # mem0-owned subset rides along underneath — omit it and the
+                    # point loses its own data/hash/created_at and stops being
+                    # readable by mem0's own get/search.
+                    new_payload = {**managed, **new_custom}
+                    operation = 'update_memory_overwrite_payload'
+                    coro = self.mem0.overwrite_payload(memory_id, new_payload, scope)
+                elif metadata_patch:
+                    # Qdrant merges server-side, so unlisted pre-existing keys
+                    # survive without this layer reconstructing the whole payload.
+                    #
+                    # The VALIDATED values for the patch keys, not the raw patch
+                    # (task 3523): the vocabulary seam normalizes in place —
+                    # `supersedes` scalar→list, PRD D2 — and writing the raw patch
+                    # here would persist the legacy scalar on this route while the
+                    # overwrite and content arms persisted a list. Restricted to
+                    # the patch keys, so the fast path keeps its whole point:
+                    # Qdrant still merges server-side and no pre-image key the
+                    # caller did not name is rewritten.
+                    #
+                    # UNFILTERED on purpose, and LOUD if that ever stops holding.
+                    # This branch is reached only for `metadata_mode == 'merge'`
+                    # with no delete keys, so `_apply_metadata_delta`'s
+                    # `new_custom.update(metadata_patch)` puts every patch key in
+                    # and the seam only ever ASSIGNS (`meta['supersedes'] =
+                    # members`), never pops — so `missing` is unreachable today.
+                    # Were a future normalizer to drop a key, an `if k in
+                    # new_custom` filter would silently skip it here while
+                    # set_payload merged server-side and LEFT THE OLD VALUE in
+                    # Qdrant, whereas the overwrite and content arms would drop
+                    # it: the three-route split this whole change closed,
+                    # reopened silently. Raising costs the write and names the
+                    # divergence, which is the house's loud-over-silent norm; it
+                    # happens before the coroutine is built, so no un-awaited
+                    # coroutine is left behind, and the write_ops row records
+                    # the write as failed (success=0).
+                    missing = [k for k in metadata_patch if k not in new_custom]
+                    if missing:
+                        raise RuntimeError(
+                            'update_memory: the metadata vocabulary seam removed '
+                            f'patch key(s) {missing!r} from the effective metadata; '
+                            'the set_payload fast path cannot express a key REMOVAL '
+                            '(Qdrant merges server-side), so this write would leave '
+                            'the stale value in place while the overwrite and '
+                            'content arms would drop it. Route key-removing '
+                            'normalization through the overwrite arm instead.'
+                        )
+                    operation = 'update_memory_set_payload'
+                    coro = self.mem0.set_payload(
+                        memory_id,
+                        {k: new_custom[k] for k in metadata_patch},
+                        scope,
+                    )
+                else:
+                    operation = 'update_memory_delete_payload'
+                    coro = self.mem0.delete_payload(
+                        memory_id, list(metadata_delete_keys or ()), scope,
+                    )
+
+                await self._journaled_backend_call(
+                    write_op_id=op.write_op_id,
+                    causation_id=causation_id,
+                    backend='mem0',
+                    operation=operation,
+                    payload=params,
+                    coro=coro,
                 )
-
-            await self._journaled_backend_call(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend='mem0',
-                operation=operation,
-                payload=params,
-                coro=coro,
-            )
-            result = {
-                'status': 'updated',
-                'store': 'mem0',
-                'id': memory_id,
-                'content_amended': False,
-                'metadata_patched': True,
-            }
-
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='update_memory',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params=params,
-                result_summary=result,
-                success=True,
-            )
+                result = {
+                    'status': 'updated',
+                    'store': 'mem0',
+                    'id': memory_id,
+                    'content_amended': False,
+                    'metadata_patched': True,
+                }
+            op.result_summary = result
 
         # Event on the content arm always; on a metadata-only route only when a
         # caller explicitly opts in. A metadata patch leaves the record saying
@@ -10147,7 +10008,6 @@ class MemoryService:
         """
         if fact is None and invalid_at is None and not clear_invalid_at:
             raise ValueError('update_edge requires fact, invalid_at, or clear_invalid_at to be set')
-        write_op_id = str(uuid_mod.uuid4())
 
         params: dict[str, Any] = {'edge_uuid': edge_uuid}
         if fact is not None:
@@ -10162,95 +10022,86 @@ class MemoryService:
         if clear_invalid_at:
             params['clear_invalid_at'] = True
 
-        result_data = await self._journaled_backend_call(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend='graphiti',
-            operation='update_edge',
-            payload=params,
-            coro=self.graphiti.update_edge(
-                edge_uuid, fact, group_id=project_id, invalid_at=invalid_at,
-                clear_invalid_at=clear_invalid_at,
-            ),
-        )
-        result = {'status': 'updated', 'store': 'graphiti', **result_data}
+        async with self._journaled_op(
+            'update_edge', params, source=_source, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            result_data = await self._journaled_backend_call(
+                write_op_id=op.write_op_id,
+                causation_id=causation_id,
+                backend='graphiti',
+                operation='update_edge',
+                payload=params,
+                coro=self.graphiti.update_edge(
+                    edge_uuid, fact, group_id=project_id, invalid_at=invalid_at,
+                    clear_invalid_at=clear_invalid_at,
+                ),
+            )
+            result = {'status': 'updated', 'store': 'graphiti', **result_data}
 
-        # Guard 2: post-write persistence verification.
-        # Only when fact text was supplied — invalid_at-only updates have nothing to compare.
-        if fact is not None:
-            try:
-                _name, readback_fact = await self.graphiti.get_edge_text(
-                    edge_uuid, group_id=project_id
-                )
-                result['verified'] = readback_fact == fact
-                if not result['verified']:
-                    result['verification_error'] = (
-                        f'Readback fact mismatch: expected {fact!r}, got {readback_fact!r}'
+            # Guard 2: post-write persistence verification.
+            # Only when fact text was supplied — invalid_at-only updates have nothing to compare.
+            if fact is not None:
+                try:
+                    _name, readback_fact = await self.graphiti.get_edge_text(
+                        edge_uuid, group_id=project_id
                     )
-            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as e:
-                # Log unexpected exceptions (e.g. AttributeError from a future
-                # signature change) so they remain observable in logs even
-                # though we don't re-raise — the save succeeded and must be
-                # reported; only the verification signal is lost.
-                logger.exception(
-                    'update_edge verification readback failed for edge %s',
-                    edge_uuid,
-                    exc_info=e,
-                )
-                result['verified'] = False
-                result['verification_error'] = f'{type(e).__name__}: {e}'
-        else:
-            # No fact supplied — nothing to compare yet. May be revised below
-            # by the clear_invalid_at readback; a pure invalid_at=<timestamp>
-            # supersede (no fact, no clear) stays trivially verified here.
-            result['verified'] = True
+                    result['verified'] = readback_fact == fact
+                    if not result['verified']:
+                        result['verification_error'] = (
+                            f'Readback fact mismatch: expected {fact!r}, got {readback_fact!r}'
+                        )
+                except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception as e:
+                    # Log unexpected exceptions (e.g. AttributeError from a future
+                    # signature change) so they remain observable in logs even
+                    # though we don't re-raise — the save succeeded and must be
+                    # reported; only the verification signal is lost.
+                    logger.exception(
+                        'update_edge verification readback failed for edge %s',
+                        edge_uuid,
+                        exc_info=e,
+                    )
+                    result['verified'] = False
+                    result['verification_error'] = f'{type(e).__name__}: {e}'
+            else:
+                # No fact supplied — nothing to compare yet. May be revised below
+                # by the clear_invalid_at readback; a pure invalid_at=<timestamp>
+                # supersede (no fact, no clear) stays trivially verified here.
+                result['verified'] = True
 
-        # Guard 2b: post-write clear_invalid_at verification, independent of
-        # the fact verdict above. Combines via AND — a fact+clear call is
-        # verified only when both readbacks confirm.
-        if clear_invalid_at:
-            try:
-                readback_invalid_at = await self.graphiti.get_edge_invalid_at(
-                    edge_uuid, group_id=project_id
-                )
-                cleared = readback_invalid_at is None
-                result['verified'] = bool(result.get('verified', True)) and cleared
-                if not cleared:
-                    error_msg = f'invalid_at not cleared: readback={readback_invalid_at!r}'
+            # Guard 2b: post-write clear_invalid_at verification, independent of
+            # the fact verdict above. Combines via AND — a fact+clear call is
+            # verified only when both readbacks confirm.
+            if clear_invalid_at:
+                try:
+                    readback_invalid_at = await self.graphiti.get_edge_invalid_at(
+                        edge_uuid, group_id=project_id
+                    )
+                    cleared = readback_invalid_at is None
+                    result['verified'] = bool(result.get('verified', True)) and cleared
+                    if not cleared:
+                        error_msg = f'invalid_at not cleared: readback={readback_invalid_at!r}'
+                        existing_error = result.get('verification_error')
+                        result['verification_error'] = (
+                            f'{existing_error}; {error_msg}' if existing_error else error_msg
+                        )
+                except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception as e:
+                    logger.exception(
+                        'update_edge clear_invalid_at verification readback failed for edge %s',
+                        edge_uuid,
+                        exc_info=e,
+                    )
+                    result['verified'] = False
+                    error_msg = f'{type(e).__name__}: {e}'
                     existing_error = result.get('verification_error')
                     result['verification_error'] = (
                         f'{existing_error}; {error_msg}' if existing_error else error_msg
                     )
-            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as e:
-                logger.exception(
-                    'update_edge clear_invalid_at verification readback failed for edge %s',
-                    edge_uuid,
-                    exc_info=e,
-                )
-                result['verified'] = False
-                error_msg = f'{type(e).__name__}: {e}'
-                existing_error = result.get('verification_error')
-                result['verification_error'] = (
-                    f'{existing_error}; {error_msg}' if existing_error else error_msg
-                )
-
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=_source,
-                operation='update_edge',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params=params,
-                result_summary=result,
-                success=True,
-            )
+            op.result_summary = result
 
         await self._emit_event(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
@@ -10299,46 +10150,22 @@ class MemoryService:
             audit is the backend's dict (uuid, which_end, old/new/unchanged
             endpoint uuids, moved, refreshed_nodes).
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-        try:
+        async with self._journaled_op(
+            'reassign_edge', {
+                'edge_uuid': edge_uuid,
+                'new_endpoint_uuid': new_endpoint_uuid,
+                'which_end': which_end,
+            },
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.reassign_edge(
                 edge_uuid, new_endpoint_uuid, which_end=which_end, group_id=project_id,
             )
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='reassign_edge',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params={
-                            'edge_uuid': edge_uuid,
-                            'new_endpoint_uuid': new_endpoint_uuid,
-                            'which_end': which_end,
-                        },
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'reassign_edge: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            op.result_summary = result
 
         # Reached only on a SUCCESSFUL reassign (a backend failure re-raises
-        # through the finally above, never landing here). Emit the
+        # out of the journaled block above, never landing here). Emit the
         # memory_updated event ONLY when the edge actually moved: a no-op
         # reassign (moved=False — the new endpoint already equals the current
         # one) changed nothing in the graph, so emitting would trigger spurious
@@ -10420,11 +10247,6 @@ class MemoryService:
             ``{'status': 'refused', 'error': str, 'error_type': str, ...}`` on a
             refusal.
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-
         # Read the timeout LIVE off the shared config object on every call.  A
         # value captured at construction could not observe an in-place
         # reload_config mutation, which would leave entity_mint.lock_timeout_seconds
@@ -10436,86 +10258,77 @@ class MemoryService:
             timeout = _ENTITY_MINT_DEFAULT_LOCK_TIMEOUT_SECONDS
 
         lock = self.graphiti._identity_lock_for(project_id)
-        try:
-            await asyncio.wait_for(lock.acquire(), timeout)
-        except TimeoutError:
-            # A VALUE, not a raise: the caller can retry, and the operator can
-            # see from the journal that the mint was refused rather than lost.
-            result = {
-                'status': 'refused',
-                'error_type': 'EntityMintLockBusy',
-                'error': (
-                    f'Could not acquire the write-time-identity lock for '
-                    f'project {project_id!r} within {timeout}s, so '
-                    f'{name!r} was NOT minted. Another write is holding it '
-                    '(the episode-ingest path holds it across a full LLM '
-                    'extraction). Retry, or raise '
-                    'entity_mint.lock_timeout_seconds.'
-                ),
-                'name': name,
-            }
-            await self._journal_entity_mint(
-                write_op_id=write_op_id, causation_id=causation_id,
-                source=_source, project_id=project_id, agent_id=agent_id,
-                session_id=session_id, name=name, summary=summary,
-                result_summary=result, success=False, error=None,
-            )
-            return result
-
-        try:
-            existing = await self.graphiti.get_nodes_by_exact_name(
-                name, group_id=project_id,
-            )
-            if len(existing) >= 2:
-                uuids = [n.get('uuid') for n in existing]
-                success = False
+        async with self._journaled_op(
+            'ensure_entity_node', {'name': name, 'summary': summary},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout)
+            except TimeoutError:
+                # A VALUE, not a raise: the caller can retry, and the operator can
+                # see from the journal that the mint was refused rather than lost.
                 result = {
                     'status': 'refused',
-                    'error_type': 'EntityMintAmbiguousName',
+                    'error_type': 'EntityMintLockBusy',
                     'error': (
-                        f'{len(existing)} Entity nodes already carry the name '
-                        f'{name!r} in project {project_id!r}, so this tool '
-                        'refuses to act. Collapsing them is irreversible and '
-                        'is deliberately NOT done here — adjudicate the '
-                        f'duplicates by hand. Conflicting uuids: {uuids!r}.'
+                        f'Could not acquire the write-time-identity lock for '
+                        f'project {project_id!r} within {timeout}s, so '
+                        f'{name!r} was NOT minted. Another write is holding it '
+                        '(the episode-ingest path holds it across a full LLM '
+                        'extraction). Retry, or raise '
+                        'entity_mint.lock_timeout_seconds.'
                     ),
                     'name': name,
-                    'uuids': uuids,
                 }
-            elif len(existing) == 1:
-                # A pure resolve: no backend call, no write of any kind.
-                result = {
-                    'status': 'resolved',
-                    'store': 'graphiti',
-                    'uuid': existing[0].get('uuid'),
-                    'minted': False,
-                    'name': name,
-                }
-            else:
-                # 0 matches observed under the lock we hold: the primitive's precondition.
-                uuid = await self.graphiti._mint_entity_node(
-                    name, group_id=project_id, summary=summary,
+                op.result_summary = result
+                op.fail(result['error_type'])
+                return result
+
+            try:
+                existing = await self.graphiti.get_nodes_by_exact_name(
+                    name, group_id=project_id,
                 )
-                result = {
-                    'status': 'minted',
-                    'store': 'graphiti',
-                    'uuid': uuid,
-                    'minted': True,
-                    'name': name,
-                }
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            lock.release()
-            await self._journal_entity_mint(
-                write_op_id=write_op_id, causation_id=causation_id,
-                source=_source, project_id=project_id, agent_id=agent_id,
-                session_id=session_id, name=name, summary=summary,
-                result_summary=result if result else None,
-                success=success, error=error_msg,
-            )
+                if len(existing) >= 2:
+                    uuids = [n.get('uuid') for n in existing]
+                    result = {
+                        'status': 'refused',
+                        'error_type': 'EntityMintAmbiguousName',
+                        'error': (
+                            f'{len(existing)} Entity nodes already carry the name '
+                            f'{name!r} in project {project_id!r}, so this tool '
+                            'refuses to act. Collapsing them is irreversible and '
+                            'is deliberately NOT done here — adjudicate the '
+                            f'duplicates by hand. Conflicting uuids: {uuids!r}.'
+                        ),
+                        'name': name,
+                        'uuids': uuids,
+                    }
+                    op.fail(result['error_type'])
+                elif len(existing) == 1:
+                    # A pure resolve: no backend call, no write of any kind.
+                    result = {
+                        'status': 'resolved',
+                        'store': 'graphiti',
+                        'uuid': existing[0].get('uuid'),
+                        'minted': False,
+                        'name': name,
+                    }
+                else:
+                    # 0 matches observed under the lock we hold: the primitive's precondition.
+                    uuid = await self.graphiti._mint_entity_node(
+                        name, group_id=project_id, summary=summary,
+                    )
+                    result = {
+                        'status': 'minted',
+                        'store': 'graphiti',
+                        'uuid': uuid,
+                        'minted': True,
+                        'name': name,
+                    }
+            finally:
+                lock.release()
+            op.result_summary = result
 
         # GUARD 7, the MINT branch only, and only once the lock is released
         # (the `finally` above ran on every path that reaches here). A resolve
@@ -10616,11 +10429,10 @@ class MemoryService:
                 'entity mint storm from agent_id=%r in project_id=%r '
                 '(count=%s, threshold=%s, window_seconds=%s) could NOT be '
                 'escalated: the project is absent from `_known_projects`, so '
-                'no project queue can be resolved. Wire '
-                'MemoryService.set_known_projects(build_known_projects_map(...)) '
-                'at server startup to restore this alarm. Minting continues.',
+                'no project queue can be resolved. %s to restore this alarm. '
+                'Minting continues.',
                 label, project_id, storm['count'], storm['threshold'],
-                storm['window_seconds'],
+                storm['window_seconds'], KNOWN_PROJECTS_REMEDY,
             )
             return
 
@@ -10647,50 +10459,6 @@ class MemoryService:
                 label, project_id, storm['count'],
             )
 
-    async def _journal_entity_mint(
-        self,
-        *,
-        write_op_id: str,
-        causation_id: str | None,
-        source: str,
-        project_id: str,
-        agent_id: str | None,
-        session_id: str | None,
-        name: str,
-        summary: str,
-        result_summary: dict | None,
-        success: bool,
-        error: str | None,
-    ) -> None:
-        """Best-effort journal write for ``ensure_entity_node``.
-
-        Extracted so the lock-busy early return and the main path share ONE
-        spelling of the journal params. Never raises: the journal is the
-        evidence trail an entity_mint_storm escalation points an operator at,
-        and a journal outage must not turn a landed mint into an error.
-        """
-        if not self._write_journal:
-            return
-        try:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                source=source,
-                operation='ensure_entity_node',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={'name': name, 'summary': summary},
-                result_summary=result_summary,
-                success=success,
-                error=error,
-            )
-        except Exception as journal_exc:
-            logger.warning(
-                'ensure_entity_node: journal log_write_op failed: %s',
-                journal_exc,
-            )
-
     async def delete_episode(
         self,
         episode_id: str,
@@ -10702,30 +10470,20 @@ class MemoryService:
         _source: str = 'mcp_tool',
     ) -> dict:
         """Delete a Graphiti episode."""
-        write_op_id = str(uuid_mod.uuid4())
-
-        await self._journaled_backend_call(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend='graphiti',
-            operation='remove_episode',
-            payload={'episode_id': episode_id},
-            coro=self.graphiti.remove_episode(episode_id, group_id=project_id),
-        )
-
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
+        async with self._journaled_op(
+            'delete_episode', {'episode_id': episode_id, 'cascade': cascade},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
+            await self._journaled_backend_call(
+                write_op_id=op.write_op_id,
                 causation_id=causation_id,
-                source=_source,
-                operation='delete_episode',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                params={'episode_id': episode_id, 'cascade': cascade},
-                result_summary={'status': 'deleted'},
-                success=True,
+                backend='graphiti',
+                operation='remove_episode',
+                payload={'episode_id': episode_id},
+                coro=self.graphiti.remove_episode(episode_id, group_id=project_id),
             )
+            op.result_summary = {'status': 'deleted'}
 
         return {'status': 'deleted', 'episode_id': episode_id, 'cascade': cascade}
 
@@ -10755,37 +10513,24 @@ class MemoryService:
         Returns:
             ``{status, store, uuid, old_content, new_content}``.
         """
-        write_op_id = str(uuid_mod.uuid4())
-
-        result_data = await self._journaled_backend_call(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend='graphiti',
-            operation='redact_episode_content',
-            payload={'episode_uuid': episode_uuid},
-            coro=self.graphiti.redact_episode_content(
-                episode_uuid, group_id=project_id, new_content=new_content,
-            ),
-        )
-
-        if self._write_journal:
-            await self._write_journal.log_write_op(
-                write_op_id=write_op_id,
+        # Truncated copies for the journal only — the full strings are
+        # returned to the caller for audit.
+        params = {'episode_uuid': episode_uuid, 'new_content': new_content[:200]}
+        async with self._journaled_op(
+            'redact_episode_content', params, source=_source, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
+        ) as op:
+            result_data = await self._journaled_backend_call(
+                write_op_id=op.write_op_id,
                 causation_id=causation_id,
-                source=_source,
+                backend='graphiti',
                 operation='redact_episode_content',
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                # Truncated copies for the journal only — the full strings are
-                # returned to the caller for audit.
-                params={
-                    'episode_uuid': episode_uuid,
-                    'new_content': new_content[:200],
-                },
-                result_summary={'status': 'redacted'},
-                success=True,
+                payload={'episode_uuid': episode_uuid},
+                coro=self.graphiti.redact_episode_content(
+                    episode_uuid, group_id=project_id, new_content=new_content,
+                ),
             )
+            op.result_summary = {'status': 'redacted'}
 
         return {
             'status': 'redacted',
@@ -10838,40 +10583,16 @@ class MemoryService:
                 entity_name, group_id=project_id
             )
 
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
         journal_params: dict = {'entity_uuid': entity_uuid}
         if entity_name is not None:
             journal_params['entity_name'] = entity_name
-        try:
+        async with self._journaled_op(
+            'refresh_entity_summary', journal_params,
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.refresh_entity_summary(entity_uuid, group_id=project_id)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='refresh_entity_summary',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params=journal_params,
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'refresh_entity_summary: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            op.result_summary = result
 
         return result
 
@@ -10927,40 +10648,16 @@ class MemoryService:
                 entity_name, group_id=project_id
             )
 
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
         journal_params: dict = {'entity_uuid': entity_uuid}
         if entity_name is not None:
             journal_params['entity_name'] = entity_name
-        try:
+        async with self._journaled_op(
+            'set_entity_summary', journal_params,
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.set_entity_summary(entity_uuid, summary, group_id=project_id)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='set_entity_summary',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params=journal_params,
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'set_entity_summary: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            op.result_summary = result
 
         return result
 
@@ -11017,40 +10714,16 @@ class MemoryService:
                 entity_name, group_id=project_id
             )
 
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
         journal_params: dict = {'entity_uuid': entity_uuid, 'new_name': new_name}
         if entity_name is not None:
             journal_params['entity_name'] = entity_name
-        try:
+        async with self._journaled_op(
+            'rename_entity', journal_params,
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.rename_entity_node(entity_uuid, new_name, group_id=project_id)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='rename_entity',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params=journal_params,
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'rename_entity: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            op.result_summary = result
 
         return result
 
@@ -11103,11 +10776,11 @@ class MemoryService:
             verdict.  Gate on ``is True``.  The raise/warn split is
             fused-memory/src/fused_memory/backends/graphiti_client.py::apply_incompleteness_policy.
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-        try:
+        async with self._journaled_op(
+            'rebuild_entity_summaries', {'force': force, 'dry_run': dry_run, 'entity_uuids': entity_uuids},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             # --- Target selection ---
             targets: list[dict] = []
             all_edges: dict[str, list] = {}
@@ -11270,39 +10943,13 @@ class MemoryService:
                 'details': details,
                 **completeness,
             }
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='rebuild_entity_summaries',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params={'force': force, 'dry_run': dry_run, 'entity_uuids': entity_uuids},
-                        result_summary={
-                            'total_entities': result.get('total_entities', 0),
-                            'stale_entities': result.get('stale_entities', 0),
-                            'rebuilt': result.get('rebuilt', 0),
-                            'skipped': result.get('skipped', 0),
-                            'errors': result.get('errors', 0),
-                            'entities_complete': result.get('entities_complete'),
-                            'edges_complete': result.get('edges_complete'),
-                        } if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'rebuild_entity_summaries: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            op.result_summary = {
+                key: result[key]
+                for key in (
+                    'total_entities', 'stale_entities', 'rebuilt', 'skipped', 'errors',
+                    'entities_complete', 'edges_complete',
+                )
+            }
 
         return result
 
@@ -11339,49 +10986,22 @@ class MemoryService:
             mentions_redirected, residual_relationships_destroyed,
             duplicate_edges_removed, surviving_summary}.
 
-            This dict is exactly what log_write_op persists as `result_summary`
-            below, so the merge's provenance record — including the deprecated
-            node's summary text, which nothing else preserves — is durable in the
-            write journal and not only in the backend's log line.
+            This dict is exactly what the journaled op persists as
+            `result_summary` below, so the merge's provenance record — including
+            the deprecated node's summary text, which nothing else preserves — is
+            durable in the write journal and not only in the backend's log line.
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-        try:
+        async with self._journaled_op(
+            'merge_entities', {'deprecated_uuid': deprecated_uuid, 'surviving_uuid': surviving_uuid},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.merge_entities(deprecated_uuid, surviving_uuid, group_id=project_id)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='merge_entities',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params={
-                            'deprecated_uuid': deprecated_uuid,
-                            'surviving_uuid': surviving_uuid,
-                        },
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'merge_entities: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            op.result_summary = result
 
         # ζ (task 2899) — best-effort standing-decision invalidation. Reached
-        # only on a SUCCESSFUL merge (a backend failure re-raises through the
-        # finally above, never landing here). The post-merge entity is a new
+        # only on a SUCCESSFUL merge (a backend failure re-raises out of the
+        # journaled block above, never landing here). The post-merge entity is a new
         # subject, so any ACTIVE decision on either merged uuid no longer
         # applies and is flipped to expired/merge. merge_entities is the
         # authoritative operation; this secondary consequence must NEVER break
@@ -11498,40 +11118,13 @@ class MemoryService:
             NodeNotFoundError: if the entity does not exist.
             ActiveEdgesError: if the node has valid active edges and force=False.
         """
-        write_op_id = str(uuid_mod.uuid4())
-        success = True
-        error_msg = None
-        result: dict = {}
-        try:
+        async with self._journaled_op(
+            'delete_entity', {'entity_uuid': entity_uuid, 'force': force},
+            source=_source, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id,
+        ) as op:
             result = await self.graphiti.delete_entity(entity_uuid, group_id=project_id, force=force)
-        except Exception as e:
-            success = False
-            error_msg = str(e)
-            raise
-        finally:
-            if self._write_journal:
-                try:
-                    await self._write_journal.log_write_op(
-                        write_op_id=write_op_id,
-                        causation_id=causation_id,
-                        source=_source,
-                        operation='delete_entity',
-                        project_id=project_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                        params={
-                            'entity_uuid': entity_uuid,
-                            'force': force,
-                        },
-                        result_summary=result if success else None,
-                        success=success,
-                        error=error_msg,
-                    )
-                except Exception as journal_exc:
-                    logger.warning(
-                        'delete_entity: journal log_write_op failed: %s',
-                        journal_exc,
-                    )
+            op.result_summary = result
 
         return result
 
@@ -11587,11 +11180,10 @@ class MemoryService:
 
         # Queue stats — scoped to project_id when given so dead-letter counts
         # reflect only this project's rows, not the global write_queue table.
-        if self.durable_queue:
-            try:
-                status['queue'] = await self.durable_queue.get_stats(group_id=project_id)
-            except Exception as e:
-                status['queue'] = {'error': str(e)}
+        try:
+            status['queue'] = await self.durable_queue.get_stats(group_id=project_id)
+        except Exception as e:
+            status['queue'] = {'error': str(e)}
 
         status['plan_route'] = await self._plan_route_status(status.get('queue'), project_id)
 

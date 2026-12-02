@@ -2919,9 +2919,9 @@ class VerifyRunnerPool:
         "absent" state to represent and 0 would be a lie.  It is emitted
         always-present-but-nullable for the same reason ``depth`` is — a
         reader does a plain ``data.get('chain_build_ms')`` with no
-        per-event schema branching.  It exists because the build is awaited
-        INLINE on the merge worker's dispatch path, so it is a per-round
-        DISPATCH STALL (no head can be finalized or landed while it runs) that
+        per-event schema branching.  It exists because the build runs inside
+        the dispatched item's verify task (task 7824), holding that verify's
+        host lease before the tip verify starts, so it is build time that
         must never be mistaken for verify time; η1 reads it alongside
         drain-time.  Non-``None`` implies ``chain_items >= 2``.
 

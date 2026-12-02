@@ -239,9 +239,20 @@ Phase 3 — observability + rollout:
   - **Look-ahead hold**: when cap>0, the merger waits, before its look-ahead
     pop, for the dispatch of the speculative item it just queued
     (`merge_lane/lookahead_hold.py`). The dispatch publishes the successor
-    base above, so the pop cannot take a follower first. With no free host
-    the merger waits and the followers stay buffered. Requests arriving
-    while it waits are buffered too, so the dispatch can chain them.
+    base above; for a dispatch that reserved a chain, the build's end
+    publishes it (task 7824), and a verify task that ends first publishes
+    none. So the pop cannot take a follower first. With no free host the
+    merger waits and the followers stay buffered. Requests arriving while it
+    waits are buffered too, so the dispatch can chain them.
+  - **Build placement (task 7824)**: the chain decision and the provisional
+    reservation are made at dispatch, on the loop, with no await between
+    them and the verify task's creation. The build runs in that verify task,
+    on its host lease, so the verifier loop stays live and a green head can
+    finalize and land meanwhile. A failure, timeout or zero links degrades to
+    the adjacent verify in the same task. When the build returns, the chain
+    and then the tested tree (its base resolved at dispatch,
+    `plans/merge-pool-batches-prd.md` §6.1) are published through the entry
+    slot, before the look-ahead decision and the tip verify.
 - Kill switch: cap=0 ⇒ no chain code executes on any dispatch path
   (byte-identity, asserted by test).
 - Telemetry: `merge_verify.chain_items >= 1` on every merge verify;
