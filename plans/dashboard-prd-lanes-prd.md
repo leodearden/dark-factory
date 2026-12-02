@@ -226,17 +226,24 @@ by G3/G6 or by cost.
     `unknown` before any success, and the refresh carries on for the next poll.
   - The 15 s snapshot unit's budget and `test_tasks_budget.py` do not change. γ1 adds a
     budget test for `/prds` of the same shape.
-- **Population and status.** The view's population is the keys of the snapshot unit's
-  `status_map`, the read the census uses, and every per-PRD count reads status from it.
+- **Population and status.** The view's population is the keys of the composed population
+  (`dashboard/src/dashboard/data/prd_population.py::acquire_population`, ruling esc-9310-2),
+  and every per-PRD count reads status from it. It is lineage's status as of the lineage
+  read, overridden by the snapshot unit's fresh active rows, plus one ids-filtered
+  `get_statuses` for the ids lineage records as open that the rows do not carry. It is not
+  the read the header census uses: that comes from `get_status_counts`.
   - Lineage entries and active rows are used only as attribution facts and as chain hops.
   - At view time the raw active rows (15 s, full metadata) override lineage entries for the
     same ids, so a new task is attributed from its own row at once.
-  - A status-map id in neither the lineage index nor the active rows is `lineage_pending`.
+  - A population id in neither the lineage index nor the active rows is `lineage_pending`.
     It is counted in the dark-matter strip if open, and in `unattributed_done` if done, never
     dropped.
 - **The census identity.** The per-project identity of §5.5 holds by construction against
-  `census.build_census(status_map)` computed over that same map:
-  `Σ PRD totals + closed + unattributed = census total − cancelled`.
+  `census.build_census(population)` computed over that same composed map, never against the
+  header census: `Σ PRD totals + closed + unattributed = census total − cancelled`. A task
+  filed and finished inside one lineage window (`task_lineage.LINEAGE_TTL_SECONDS`) may be
+  missing from the PRD view until the next lineage refresh, so the header census total and
+  the PRD-box sum may differ by exactly those tasks (esc-9310-2, amended acceptance).
 - **The parameter.** fused-memory's `get_tasks` gains `fields` (α). It is the "field
   projection" part of pending task 4390, built here against a named consumer. 4390 keeps its
   other parts (recency `order_by`/`limit`, the `ids` filter) and is re-wired to depend on α
@@ -247,8 +254,9 @@ by G3/G6 or by cost.
 - **Placement.** `dashboard/src/dashboard/data/prd_view.py` is pure: no I/O, no clock reads
   except the `now` it is given. It builds a per-project `PrdView` from six inputs, each a
   `Datum` with one access implementation:
-  1. the snapshot unit (status map and raw active rows). It is **required**: an empty or
-     failed status-map half makes the view `unknown` with that half's own reason;
+  1. the composed population (§4.2, `prd_population.py::acquire_population`) and the snapshot
+     unit's raw active rows. The population is **required**: an empty or `unknown`
+     population makes the view `unknown` with the population's own reason;
   2. the lineage index (§4.2);
   3. the escalation corpus (`data/escalation_corpus.py::acquire_corpus`, the one corpus walk
      of one-datum decision 13), **scoped to this project's queue** with
@@ -320,7 +328,7 @@ by G3/G6 or by cost.
   - `waiting`.
 - **`ready`** means all of:
   - status pending;
-  - every local dependency done or cancelled in the status map;
+  - every local dependency done or cancelled in the composed population;
   - no `metadata.external_deps`;
   - no **unfired** milestone;
   - not a human gate.
@@ -731,9 +739,9 @@ raises `DatumContractError` and the key degrades to `unknown`, the endpoint stil
 - For every row, `sum(segments) == total` and `total − segments['done'] ≥ 1`: a PRD has a row
   exactly when it has an open member. Otherwise it is counted in `closed`.
 - `Σ total(prds) + closed.tasks + unattributed_done + dark_matter.total == c.total − c.counts['cancelled']`,
-  where `c = census.build_census(status_map)` is computed inside `prd_view` over the very map
-  the members were drawn from. It is never compared with `snapshot.census`, which may be a
-  last-good value while the map half failed.
+  where `c = census.build_census(population)` is computed inside `prd_view` over the very
+  composed map the members were drawn from. It is never compared with `snapshot.census`, which
+  comes from a different read (`get_status_counts`) and may be a last-good value.
 - `dark_matter.total == Σ len(members[r])`, and every id appears once across all rows'
   `direct_open_ids`/`followup_open` and the dark-matter `members`.
 - Every figure's `FigureId` is in `rules`.
@@ -760,8 +768,8 @@ a fixture runs.db, fixture sidecars or a fixture corpus. No test patches a priva
 | 5 | Stamp preserves the field [β] | sidecar with `signal_leaves`, planning batch | `commit_planning` stamps ids, field intact; stamper resolves the path via `sidecar_path` |
 | 6 | Drift audit [β] | signal label bound to a task of another PRD | audit reports it, naming label, task and both PRD values |
 | 7 | Attribution cases [γ1] | lineage fixture: direct; chains of 1–6 hops through done tasks; a cycle; 9 hops; `'reify:5569'`; dict link; `'cand-12'`; missing target; two link keys | each gets the expected `prd`/`hops`/`unresolved`; `multi_link == 1` |
-| 8 | Overlay and pending [γ1] | lineage older than a new active row; a status-map id in neither | active row's own PRD wins; the orphan id is `lineage_pending` in dark matter |
-| 9 | The census invariant [γ1] | snapshot fixture; a second fixture whose status-map half failed while its census is last-good | Σ equation of §5.5 holds against `build_census(status_map)`; a failed map half yields `unknown` with **the map's own reason** (not a validator reason); a forced breach yields `unknown` with the validator's reason; endpoint 200 throughout |
+| 8 | Overlay and pending [γ1] | lineage older than a new active row; a population id in neither | active row's own PRD wins; the orphan id is `lineage_pending` in dark matter |
+| 9 | The census invariant [γ1] | snapshot fixture; a second fixture whose composed population is `unknown` while its census is last-good | Σ equation of §5.5 holds against `build_census(population)`; an `unknown` population yields `unknown` with **the population's own reason** (not a validator reason); a forced breach yields `unknown` with the validator's reason; endpoint 200 throughout |
 | 10 | Segments and ready [γ1] | members: done, review, blocked, deferred, pending with a pending dep, with an external dep, with an unfired dated milestone, with a fired dated milestone, with a delayed milestone whose anchor is unset, a human gate, a clean pending | each lands in its segment (fired milestone → `ready`, unset delayed anchor → `waiting`); `sum == total`; cancelled member excluded |
 | 11 | Lineage failure and deadline [γ1] | lineage read fails before / after a first success; a lineage read slower than the handler deadline | `unknown` with reason / `stale` with last-good; the slow read does not hold the response past the deadline and lands for the next request; `PRD_CONTENTION` degrades alike, `unknown` before / `stale` with last-good after (esc-9310-2, esc-9310-3), while a scheduler-state failure degrades only `PRD_CONTENTION`; the composite is `fresh` only when every input is fresh in this project's scope |
 | 12 | Rules complete [γ1] | shaped payload | every `FigureId` has rule text; every figure names one; every open id appears exactly once across PRD rows and dark-matter `members` |
@@ -772,7 +780,7 @@ a fixture runs.db, fixture sidecars or a fixture corpus. No test patches a priva
 | 16 | Moving inputs [γ2] | runs.db fixture: starts 13 d and 15 d ago; done with event; done without event with/without `stamped_at` | 13 d and in-window done move the PRD; 15 d does not; unreadable runs.db → activity `unknown` and the view's state says so |
 | 17 | Parked [γ2] | all-deferred PRD with valid caller-kind records; one with an unrecorded deferral; one all-`planning`; a `held_by_session` record with a live holder (a real spawned process) and one with a dead holder; a pending member with an unfired milestone and one with a fired milestone | first parked; second stuck with "1 deferred with no recorded reason" and `record_deferral`; all-planning not parked ("planning births not yet committed"); live holder held, dead holder not; unfired milestone held, fired not |
 | 18 | Stuck line and age [γ2] | ready members with backfilled and real anchors | `oldest_pending_days` from the oldest; `oldest_is_lower_bound` true for a backfilled anchor; `dispatch` names it |
-| 19 | Contention [γ2] | scheduler state fixture with `lock_depth`, holders (one `pending` holder), a wanted key with no holder, a file `snapshot_at`; runs.db with/without `task_started` | top keys counted once per task; holder status from the status map; served `snapshot_at` is the file's, not the cache fill time; `never_started` from `task_started` only; scheduler offline → `PRD_CONTENTION` unknown, `PRD_VIEW` unaffected; the Scheduler tab's payload is unchanged (it now reads the same access datum) |
+| 19 | Contention [γ2] | scheduler state fixture with `lock_depth`, holders (one `pending` holder), a wanted key with no holder, a file `snapshot_at`; runs.db with/without `task_started` | top keys counted once per task; holder status from the composed population; served `snapshot_at` is the file's, not the cache fill time; `never_started` from `task_started` only; scheduler offline → `PRD_CONTENTION` unknown, `PRD_VIEW` unaffected; the Scheduler tab's payload is unchanged (it now reads the same access datum) |
 | 20 | Render [δ] | boundary payload fixture family `prd_view` | five sections in display order, Tail collapsed with count and names; each row's bar has six titled segments and a legend; each rule-titled figure's hover title ends with its served rule, after the row detail where there is one (§4.10); an `unknown` view renders its reason and the list mode still works; `prd_grouping.js` is gone and `classic_script_scope` agrees |
 | 21 | Mode default [δ] | no persisted preference / persisted `list` | by-PRD / list |
 
@@ -780,7 +788,7 @@ a fixture runs.db, fixture sidecars or a fixture corpus. No test patches a priva
 
 | Capability assumed | Evidence |
 |---|---|
-| Snapshot unit exposes raw active rows (full metadata) and the full status map | `dashboard/src/dashboard/data/task_snapshot.py::TaskSnapshot` (`rows: Datum[list[dict]]`, `status_map`) |
+| Snapshot unit exposes raw active rows (full metadata); the full status map it also exposed at `99ad2d7ddb` was replaced by the composed population (task 9310, esc-9310-2) | `dashboard/src/dashboard/data/task_snapshot.py::TaskSnapshot` (`rows: Datum[list[dict]]`); `dashboard/src/dashboard/data/prd_population.py::acquire_population` |
 | Census has nine members incl. `cancelled` | `dashboard/src/dashboard/data/census.py::build_census`; generated `task_vocab.js` |
 | `get_tasks` paging + `statuses`; **no** `fields` today | `fused-memory/src/fused_memory/server/tools.py::get_tasks` — queued as α |
 | Field-projection owner exists, pending, same files | task 4390 (pending, medium) — α delivers its part (2), §8 |
