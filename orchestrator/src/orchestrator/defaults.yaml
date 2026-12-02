@@ -78,7 +78,9 @@ max_failure_signature_repeat: 3
 # escalation.  Backstop against tight steward→REQUEUED loops (e.g. architect
 # returns empty output every time, steward classes it as transient).
 # Process-local; orchestrator restart resets it.
-requeue_cap: 3
+# 10 since task 12412 (Leo's ruling on reify esc-10648-7): 3 caught nothing
+# useful and blocked tasks on self-resolving contention such as plan lock conflicts.
+requeue_cap: 10
 # Higher ceiling for transient external-API (HTTP 529/5xx) REQUEUEDs that are
 # exempt from requeue_cap.  Guards against unbounded retry on a persistent
 # provider outage.  Process-local; orchestrator restart resets it.

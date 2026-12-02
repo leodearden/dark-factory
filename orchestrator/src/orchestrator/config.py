@@ -4460,7 +4460,7 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     requeue_cap: int = Field(
-        default=3,
+        default=10,
         ge=1,
         description=(
             'Max WorkflowOutcome.REQUEUED iterations per task before '
