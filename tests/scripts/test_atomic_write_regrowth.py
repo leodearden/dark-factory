@@ -645,6 +645,10 @@ class _ScannedModule(NamedTuple):
     write_helpers: tuple[tuple[str, bool], ...]
 
 
+def _scan_module(relpath: str, source: str) -> _ScannedModule:
+    raise NotImplementedError
+
+
 @functools.cache
 def _scan_source_trees() -> tuple[_ScannedModule, ...]:
     """Parse every file in ``_SRC_TREES`` exactly ONCE and cache the derived facts.
@@ -703,6 +707,43 @@ def _iter_source_files():
 #: deleting the assertion, which would restore the vacuity it exists to prevent.
 _DELEGATE_CONTROL = 'shared/src/shared/prompt_artifact.py::_atomic_write_text'
 
+_REGROWN = (
+    'import json, os\n'
+    'def _save_raw(self, state):\n'
+    '    tmp = self._path.with_suffix(".json.tmp")\n'
+    '    tmp.write_text(json.dumps(state), encoding="utf-8")\n'
+    '    os.replace(str(tmp), str(self._path))\n'
+)
+_OS_RENAME_VARIANT = (
+    'import os\n'
+    'class S:\n'
+    '    def _write(self, path, text):\n'
+    '        os.rename(tmp, path)\n'
+)
+_PATH_METHOD_VARIANT = (
+    'def _write(path, text):\n'
+    '    tmp = path.with_suffix(".tmp")\n'
+    '    tmp.write_text(text)\n'
+    '    tmp.rename(path)\n'
+)
+_PATH_REPLACE_VARIANT = (
+    'def _write(path, text):\n'
+    '    tmp.replace(path)\n'
+)
+_NESTED = (
+    'import os\n'
+    'class S:\n'
+    '    def _persist(self, payload):\n'
+    '        def _write():\n'
+    '            os.replace(tmp, self._path)\n'
+    '        return _write\n'
+)
+_LAMBDA_BODY = (
+    'def outer(dest):\n'
+    '    f = lambda p: p.replace(dest)\n'
+    '    return f\n'
+)
+
 
 class TestNoRegrownAtomicWriters:
     """The consolidated pattern cannot silently re-duplicate."""
@@ -714,39 +755,14 @@ class TestNoRegrownAtomicWriters:
         every other test in this class pass vacuously.  The sample below is
         the exact shape task 3223 removed from five call sites.
         """
-        regrown = (
-            'import json, os\n'
-            'def _save_raw(self, state):\n'
-            '    tmp = self._path.with_suffix(".json.tmp")\n'
-            '    tmp.write_text(json.dumps(state), encoding="utf-8")\n'
-            '    os.replace(str(tmp), str(self._path))\n'
-        )
-        assert _find_renamers(regrown) == ['_save_raw']
-
-        os_rename_variant = (
-            'import os\n'
-            'class S:\n'
-            '    def _write(self, path, text):\n'
-            '        os.rename(tmp, path)\n'
-        )
-        assert _find_renamers(os_rename_variant) == ['S._write']
+        assert _find_renamers(_REGROWN) == ['_save_raw']
+        assert _find_renamers(_OS_RENAME_VARIANT) == ['S._write']
 
         # Path-method spellings: the hole that let digest.write_digest_entry,
         # rereview.atomic_write_json and service_restart sit unseen by an
         # os.replace-only scan.
-        path_method_variant = (
-            'def _write(path, text):\n'
-            '    tmp = path.with_suffix(".tmp")\n'
-            '    tmp.write_text(text)\n'
-            '    tmp.rename(path)\n'
-        )
-        assert _find_renamers(path_method_variant) == ['_write']
-
-        path_replace_variant = (
-            'def _write(path, text):\n'
-            '    tmp.replace(path)\n'
-        )
-        assert _find_renamers(path_replace_variant) == ['_write']
+        assert _find_renamers(_PATH_METHOD_VARIANT) == ['_write']
+        assert _find_renamers(_PATH_REPLACE_VARIANT) == ['_write']
 
     def test_detector_attributes_a_rename_to_its_innermost_function(self):
         """A rename in a closure names the CLOSURE, not the chain enclosing it.
@@ -766,22 +782,8 @@ class TestNoRegrownAtomicWriters:
         NOWHERE.  A narrowing that loses a site is worse than the duplication
         it removes.
         """
-        nested = (
-            'import os\n'
-            'class S:\n'
-            '    def _persist(self, payload):\n'
-            '        def _write():\n'
-            '            os.replace(tmp, self._path)\n'
-            '        return _write\n'
-        )
-        assert _find_renamers(nested) == ['S._persist._write']
-
-        lambda_body = (
-            'def outer(dest):\n'
-            '    f = lambda p: p.replace(dest)\n'
-            '    return f\n'
-        )
-        assert _find_renamers(lambda_body) == ['outer']
+        assert _find_renamers(_NESTED) == ['S._persist._write']
+        assert _find_renamers(_LAMBDA_BODY) == ['outer']
 
         # A nested class's METHOD gets its own qualname; a rename in the class
         # BODY executes in the enclosing function's frame and stays there.
@@ -819,6 +821,26 @@ class TestNoRegrownAtomicWriters:
             '    safe_io.atomic_write_text(self._path, state)\n'
         )
         assert _find_renamers(prose_only) == []
+
+    @pytest.mark.parametrize('source', [
+        pytest.param(_REGROWN, id='regrown'),
+        pytest.param(_OS_RENAME_VARIANT, id='os-rename'),
+        pytest.param(_PATH_METHOD_VARIANT, id='path-rename'),
+        pytest.param(_PATH_REPLACE_VARIANT, id='path-replace'),
+        pytest.param(_NESTED, id='nested'),
+        pytest.param(_LAMBDA_BODY, id='lambda-body'),
+        pytest.param('import os\ndef w(a, b):\n    os . replace(a, b)\n', id='whitespace-around-the-dot'),
+        pytest.param('import os\ndef w(a, b):\n    os.\\\n        replace(a, b)\n', id='line-continuation'),
+        pytest.param('import os\ndef w(a, b):\n    (os.  # why\n     replace)(a, b)\n', id='comment-in-brackets'),
+        pytest.param('import os\ndef w(a, b):\n    os.\uff52eplace(a, b)\n', id='nfkc-spelling'),
+        pytest.param('def _atomic_write_text(path, text):\n    path.write_text(text)\n', id='write-helper'),
+    ])
+    def test_the_parse_prefilter_keeps_every_site_the_detector_finds(self, source):
+        unfiltered = _ScannedModule(
+            'x.py', tuple(_find_renamers(source)), tuple(_find_write_helpers(source, ast.parse(source))),
+        )
+        assert unfiltered.renamers or unfiltered.write_helpers
+        assert _scan_module('x.py', source) == unfiltered
 
     @pytest.mark.xdist_group(_SWEEP_GROUP_NAME)
     def test_no_unapproved_renamers_in_source_trees(self):
