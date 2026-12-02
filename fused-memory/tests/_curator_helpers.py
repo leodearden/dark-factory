@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
@@ -189,6 +190,34 @@ def invoke_by_role(*, single: InvokeArm, batch: InvokeArm) -> AsyncMock:
     return AsyncMock(side_effect=invoke)
 
 
+@dataclass
+class CuratorLlm:
+    """The curator's scripted LLM boundary: every curator stage before the call runs for real.
+
+    ``single`` holds single-call verdicts, consumed first in, first out; when it is empty a call
+    answers create. A batch call creates every candidate it carries. ``invoke`` is the
+    ``invoke_with_cap_retry`` stand-in to inject, and it records every call it answers.
+    """
+
+    single: list[dict[str, Any]] = field(default_factory=list)
+    invoke: AsyncMock = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.invoke = invoke_by_role(single=self._single_verdict, batch=self._batch_verdict)
+
+    def _single_verdict(self, _call: dict[str, Any]) -> AgentResult:
+        if self.single:
+            return agent_result(self.single.pop(0))
+        return agent_result({'action': 'create', 'justification': 'CuratorLlm default: create'})
+
+    def _batch_verdict(self, call: dict[str, Any]) -> AgentResult:
+        return batch_create_result(candidates_in(call['prompt']))
+
+    def prompts(self, role: str) -> list[str]:
+        """The prompt of every recorded call of ledger *role*, in call order."""
+        return [call.kwargs['prompt'] for call in self.invoke.call_args_list if call.kwargs.get('role') == role]
+
+
 def must_not_invoke() -> AsyncMock:
     """An ``invoke_with_cap_retry`` stand-in for paths that must never reach the LLM."""
     return AsyncMock(side_effect=tripwire('the curator must not call the LLM'))
@@ -225,18 +254,19 @@ def in_memory_corpus_curator(
     *,
     taskmaster: TaskBackendProtocol | None = None,
     qdrant_client: AsyncQdrantClient | None = None,
+    invoke: AsyncMock | None = None,
 ) -> TaskCurator:
     """A real TaskCurator over an in-memory Qdrant corpus embedded by *embedder*.
 
-    Its corpus also reads *taskmaster*'s store when one is given. It never
-    calls the LLM. *qdrant_client* replaces the fresh in-memory client, for a
-    test that records or refuses corpus writes. The caller awaits
-    ``curator.close()``.
+    Its corpus also reads *taskmaster*'s store when one is given. *invoke* is
+    its LLM boundary, :func:`must_not_invoke` by default. *qdrant_client*
+    replaces the fresh in-memory client, for a test that records or refuses
+    corpus writes. The caller awaits ``curator.close()``.
     """
     return TaskCurator(
         config=config or make_config(),
         taskmaster=taskmaster,
-        invoke=must_not_invoke(),
+        invoke=must_not_invoke() if invoke is None else invoke,
         embedder=embedder,
         qdrant_client=(
             AsyncQdrantClient(location=':memory:') if qdrant_client is None else qdrant_client

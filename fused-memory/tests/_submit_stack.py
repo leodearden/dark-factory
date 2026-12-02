@@ -3,7 +3,7 @@
 Import the fixtures in the explicit re-export form so pytest registers them in the importing module
 (the autouse ``passthrough_main_checkout`` included):
 
-    from _submit_stack import Stack, TwoProjects
+    from _submit_stack import Stack, TwoProjects, built_stack
     from _submit_stack import curator_creates as curator_creates
     from _submit_stack import curator_script as curator_script
     from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
@@ -24,6 +24,14 @@ A test uses one of the two, never both.
 The stack's curator reads the store and an in-memory Qdrant corpus embedded to one constant vector,
 never reaches a network service or the LLM, and takes its decisions from ``curator_creates`` /
 ``curator_script``.
+
+``built_stack(tmp_path, invoke=...)`` builds the same stack without a fixture. Its *invoke* is the
+curator's LLM boundary, so a test that hands it ``_curator_helpers.CuratorLlm().invoke`` runs every
+curator stage for real and scripts only the LLM's verdicts:
+
+    llm = CuratorLlm()
+    async with built_stack(tmp_path, invoke=llm.invoke) as stack:
+        ...
 """
 
 from __future__ import annotations
@@ -168,11 +176,14 @@ class TwoProjects:
 
 
 @asynccontextmanager
-async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry | None = None) -> AsyncIterator[Stack]:
+async def built_stack(
+    tmp_path: Path, *, invoke: AsyncMock | None = None, prefix_registry: ProjectPrefixRegistry | None = None,
+) -> AsyncIterator[Stack]:
     """A stack at ``tmp_path/'proj'``; with no *prefix_registry* its interceptor knows that root alone.
 
     The interceptor's own default knows the real dark-factory checkout, so a project id in a
-    test's ``external_deps`` could otherwise open and write the production task store.
+    test's ``external_deps`` could otherwise open and write the production task store. *invoke*
+    is the curator's LLM boundary, one that must never be reached by default.
     """
     root = str(tmp_path / 'proj')
     if prefix_registry is None:
@@ -187,7 +198,7 @@ async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry
     config.taskmaster = None
     config.curator = CuratorConfig()
     curator = in_memory_corpus_curator(
-        ExhaustibleEmbedder(config.embedder.dimensions), config, taskmaster=backend,
+        ExhaustibleEmbedder(config.embedder.dimensions), config, taskmaster=backend, invoke=invoke,
     )
     interceptor = TaskInterceptor(
         backend, None, event_buffer, config,
@@ -207,7 +218,7 @@ async def _built_stack(tmp_path: Path, *, prefix_registry: ProjectPrefixRegistry
 
 @pytest_asyncio.fixture
 async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
-    async with _built_stack(tmp_path) as built:
+    async with built_stack(tmp_path) as built:
         yield built
 
 
@@ -218,7 +229,7 @@ async def two_projects(tmp_path: Path) -> AsyncIterator[TwoProjects]:
     registry = ProjectPrefixRegistry(
         project_to_root={resolve_project_id(root): root for root in (home_root, other_root)},
     )
-    async with _built_stack(tmp_path, prefix_registry=registry) as home:
+    async with built_stack(tmp_path, prefix_registry=registry) as home:
         yield TwoProjects(home=home, other=dataclasses.replace(home, root=other_root))
 
 
