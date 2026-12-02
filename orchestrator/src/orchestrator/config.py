@@ -4476,7 +4476,7 @@ class OrchestratorConfig(BaseSettings):
         default=10,
         ge=1,
         description=(
-            'Higher ceiling for WorkflowOutcome.REQUEUED iterations caused by '
+            'Separate ceiling for WorkflowOutcome.REQUEUED iterations caused by '
             'transient external-API failures (HTTP 529/5xx "agent API error" '
             'summaries).  These are exempt from `requeue_cap` and counted '
             'separately in `_transient_requeue_counts`.  Guards against '

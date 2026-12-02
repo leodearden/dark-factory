@@ -86,6 +86,9 @@ class TestTransientRequeueCapConfig:
             OrchestratorConfig(project_root=tmp_path, transient_requeue_cap=0)
 
 
+# --- Config: requeue_cap field ---------------------------------------------
+
+
 @pytest.mark.usefixtures('code_default_config')
 class TestRequeueCapConfig:
     def test_default_is_10(self):
@@ -1010,30 +1013,31 @@ class TestHarnessIntegration:
 
     @pytest.mark.usefixtures('code_default_config')
     @pytest.mark.asyncio
-    async def test_shipped_default_cap_fires_on_tenth_requeue(
+    async def test_shipped_default_cap_fires_at_its_value(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         from orchestrator.workflow import WorkflowOutcome
 
         cfg = OrchestratorConfig(max_per_module=1, project_root=tmp_path)
+        cap = cfg.requeue_cap
         harness = _make_harness(cfg)
         trigger = AsyncMock()
         monkeypatch.setattr(harness.scheduler, 'trigger_retry_cap_exhausted', trigger)
 
-        for _ in range(9):
+        for _ in range(cap - 1):
             requeued = await harness._apply_retry_cap(
                 't1', _build_report(WorkflowOutcome.REQUEUED), True,
             )
             assert requeued is True
         assert trigger.await_count == 0
 
-        requeued_after_10 = await harness._apply_retry_cap(
+        requeued_at_cap = await harness._apply_retry_cap(
             't1', _build_report(WorkflowOutcome.REQUEUED), True,
         )
-        assert requeued_after_10 is False
+        assert requeued_at_cap is False
         assert trigger.await_count == 1
         assert trigger.await_args is not None
-        assert trigger.await_args.kwargs['cap'] == 10
+        assert trigger.await_args.kwargs['cap'] == cap
 
     @pytest.mark.asyncio
     async def test_done_clears_counter(self, config: OrchestratorConfig):
