@@ -1581,6 +1581,7 @@ def _make_mock_workflow():
         review_cycles=0,
     )
     wf._steward = None
+    wf.artifacts = None
     return wf
 
 

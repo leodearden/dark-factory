@@ -10829,7 +10829,11 @@ class Harness:
                 agent_invocations=workflow.metrics.agent_invocations,
                 execute_iterations=workflow.metrics.execute_iterations,
                 verify_attempts=workflow.metrics.verify_attempts,
-                review_cycles=workflow.metrics.review_cycles,
+                review_cycles=(
+                    workflow.artifacts.get_review_cycles_total()
+                    if workflow.artifacts is not None
+                    else 0
+                ),
                 steward_cost_usd=steward_cost,
                 steward_invocations=steward_invocations,
                 completed_at=datetime.now(UTC).isoformat(),

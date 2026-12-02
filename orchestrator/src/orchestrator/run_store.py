@@ -603,6 +603,11 @@ CREATE TABLE IF NOT EXISTS task_results (
     agent_invocations   INTEGER DEFAULT 0,
     execute_iterations  INTEGER DEFAULT 0,
     verify_attempts     INTEGER DEFAULT 0,
+    -- From 2026-12-02 (task 8560): task-lifetime blocking review rounds
+    -- (TaskArtifacts.get_review_cycles_total; reset only by a retired lineage
+    -- or an operator clear_review_counters).  Before that date: replans
+    -- completed in the row's own dispatch.  Not backfilled; runs.code_sha
+    -- tells which side of the cutover a row is on.
     review_cycles       INTEGER DEFAULT 0,
     steward_cost_usd    REAL DEFAULT 0.0,
     steward_invocations INTEGER DEFAULT 0,

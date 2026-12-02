@@ -68,6 +68,7 @@ async def _redispatch_to_a_pass(tmp_path: Path, events: EventStore) -> TaskWorkf
 
 
 def _harness(mock_orch_config: MagicMock, store: RunStore, events: EventStore) -> Harness:
+    mock_orch_config.fused_memory.project_id = 'dark_factory'
     with (
         patch('orchestrator.harness.McpLifecycle'),
         patch('orchestrator.harness.OverrideStore'),

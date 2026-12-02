@@ -74,6 +74,7 @@ class _GatedWorkflow:
         self._gate = gate
         self._exit = exit_
         self._steward = None
+        self.artifacts = None
         self.metrics = MagicMock(
             total_cost_usd=0.0,
             total_duration_ms=0,
