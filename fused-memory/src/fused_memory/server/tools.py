@@ -116,6 +116,7 @@ from fused_memory.middleware.task_interceptor import (
 from fused_memory.middleware.task_text_write_guard import TASK_TEXT_FP_KEY, text_fp_of
 from fused_memory.middleware.trigger_chain_guard import trigger_chain_open_error
 from fused_memory.models.enums import (
+    GRAPHITI_PRIMARY,
     MEM0_PRIMARY,
     MemoryCategory,
     SourceStore,
@@ -570,122 +571,60 @@ async def _open_park_eviction_db(project_root: str) -> aiosqlite.Connection:
     return db
 
 
-FUSED_MEMORY_INSTRUCTIONS = """\
-Fused Memory is a unified memory system that combines Graphiti (temporal knowledge graph)
-and Mem0 (vector memory store) behind a single interface. It also provides proxied access
-to Taskmaster AI for task management, with automatic reconciliation between memory and tasks.
+_CATEGORY_MEANINGS: Mapping[MemoryCategory, str] = MappingProxyType({
+    MemoryCategory.entities_and_relations: 'facts about things and how they connect',
+    MemoryCategory.temporal_facts: 'state that changes over time',
+    MemoryCategory.decisions_and_rationale: 'choices made and why',
+    MemoryCategory.preferences_and_norms: 'conventions, style rules',
+    MemoryCategory.procedural_knowledge: 'workflows, how-to steps',
+    MemoryCategory.observations_and_summaries: 'high-level takeaways',
+})
 
-It organizes memories into six categories:
-1. Entities & Relations — facts about things and how they connect (Graphiti)
-2. Temporal Facts — state that changes over time (Graphiti)
-3. Decisions & Rationale — choices made and why (Graphiti)
-4. Preferences & Norms — conventions, style rules (Mem0)
-5. Procedural Knowledge — workflows, how-to steps (Mem0)
-6. Observations & Summaries — high-level takeaways (Mem0)
 
-Write operations:
-- add_episode: Full ingestion pipeline (raw content → extraction → dual-store routing)
-- add_memory: Lightweight classified write (skip extraction, direct store)
+def _category_lines(primary_categories: frozenset[MemoryCategory], store_name: str) -> str:
+    return ''.join(
+        f'- {category.value} ({store_name}): {_CATEGORY_MEANINGS[category]}\n'
+        for category in MemoryCategory
+        if category in primary_categories
+    )
 
-Read operations:
-- search: Unified search across both stores with automatic routing. Finding any member of a
-  consolidated cluster IN YOUR RESULT WINDOW also surfaces that topic's CANONICAL record,
-  promoted to first and flagged topic_anchored=True (its relevance_score is not meaningful —
-  it is pinned by order, and the window stays exactly `limit` long, so the pin costs the
-  lowest-ranked result its slot; topics are read from the window you see, never from hits
-  that were cut). NOTE this is currently a no-op for almost every search: stamping coverage, not
-  ranking, is the binding constraint, and that coverage is still being built out.
-  When a topic_anchored canonical, or any result carrying metadata.topic, covers what you are
-  about to write, write it as a peer stamped with that topic (metadata={'topic': '<slug>'})
-  rather than as a new unstamped entry: unstamped re-emissions regrow the cluster.
-- get_entity: Direct entity lookup in the knowledge graph
-- get_episodes: Retrieve raw episode history
-- scan_memory_content: Literal substring scan over Mem0 memory TEXT (deterministic, not semantic) — use when search cannot find a string because it carries no semantic signal
 
-Task operations (when Taskmaster is connected):
-- get_tasks / get_task: Read task tree
-- get_statuses: Compact {id: status} mapping (~95% smaller than get_tasks) for status-only callers; pass page_size/offset to paginate (keep page_size <= 2000 — larger pages can exceed the MCP tool-response transport limit and be rejected wholesale), with auto_paginate=True as an opt-in one-page fallback (never automatic — see the tool docstring)
-- get_status_counts: Per-status task counts {'counts': {status: n}, 'total': n} from one request (no paging) — use instead of walking get_statuses when you only need a census
-- search_tasks: Semantic search over already-filed tasks (ranked by similarity, enriched with current status) — use to check if a task like X was already filed
-- find_tasks_by_metadata: Exact lookup of tasks carrying top-level metadata key K (value omitted = presence; a str/int matches a scalar by equality or a list by membership), across every status including deferred and cancelled; paged (limit <= 100; page on has_more with offset += returned); include_value=True adds matched_value; include_rows=True adds metadata and dependencies (echoed as include_rows)
-- set_task_status: Update status (triggers reconciliation for done/blocked/cancelled)
-- update_task / remove_task: Task CRUD
-- add_dependency / remove_dependency: Dependency management
-Management:
-- delete_memory: Remove a specific memory (edges for Graphiti, vector entries for Mem0)
-- consolidate_memories: The SANCTIONED path for folding a duplicate Mem0 cluster into one canonical entry — use it instead of hand-rolling add_memory + N delete_memory calls, which nets +1 entry per failed pass. Writes the canonical first, tags retained peers in place (the ratified default: peers keep their point ids), re-homes children before deleting their parent, and returns a `survivors` list CORROBORATED by a live re-read rather than inferred from the delete calls' return values. Requires run_id whenever supersedes is non-empty (it attributes the deletion). A `partial` result is NOT a retry signal — there is no resume arm, so re-running it for the same topic writes a SECOND canonical; finish the named ids by hand, per the envelope's `hint`.
-- delete_episode: Remove a Graphiti episode (with optional cascade)
-- redact_episode_content: Replace a Graphiti episode's raw content in place (non-destructive; PREFER over delete_episode(cascade=True) for corrupted text — preserves the extracted entities/edges a cascade would destroy)
-- update_edge: Update an existing Graphiti edge's fact text directly (no LLM pipeline)
-- refresh_entity_summary: Rebuild an entity node's summary from its valid edges (accepts entity_uuid or entity_name)
-- set_entity_summary: Overwrite an entity node's summary with explicit text (empty clears); bypasses edge-derivation — use to force-clear baked-in stale narrative
-- rename_entity: Rename an entity node to an exact new name (accepts entity_uuid or entity_name) — use to correct mis-named nodes (e.g. non-canonical task-entity names)
-- merge_entities: Consolidate two duplicate entity nodes (redirects edges, deletes deprecated)
-- reassign_edge: Re-point one edge's endpoint (source/target) onto a different entity node, losslessly (preserves uuid/fact/embedding/temporal/episodes); refreshes both affected summaries — use to un-conflate a fact attached to the wrong node
-- delete_entity: Delete an entity node by UUID (DETACH DELETE; guards on active edges unless force=True; refreshes neighbour summaries)
-- get_status: Health check for all backends
-- get_dead_letters: Inspect dead-lettered items from the durable write queue and event queue
-- replay_dead_letters: Reset dead-lettered queue items to pending for retry (the safe default, once the underlying cause is fixed)
-- delete_dead_letters: Permanently delete dead-lettered items by id — DESTRUCTIVE; discards the payload and the only evidence of the failure. Only once the cause is identified and the item is known unrecoverable
-
-Reconciliation:
-- Task status transitions (done/blocked/cancelled/deferred) trigger targeted reconciliation
-  automatically — memory_hints may be attached, completion knowledge written, dependent tasks flagged.
-- A background pipeline runs periodically for full-cycle reconciliation (consolidation,
-  cross-store integrity, task-knowledge sync).
+FUSED_MEMORY_INSTRUCTIONS = (
+    """\
+Fused Memory is one MCP interface over Graphiti (temporal knowledge graph) and Mem0 (vector
+store), plus the project's task store (SQLite; there is no Taskmaster proxy), with automatic
+reconciliation between memory and tasks. Each tool's own description is its full contract;
+this text carries only the conventions that span tools.
 
 Conventions:
 - Always include project_id on every call (scopes data isolation).
 - Include agent_id for attribution (e.g. "claude-interactive", "claude-task-7").
 - Prefer add_memory over add_episode for discrete, pre-distilled facts (lower cost: 0-3 vs 5-15 LLM calls).
-- Before writing a procedural_knowledge or preferences_and_norms memory, search first for an existing
-  entry on the same workflow/gotcha/norm and update or skip instead of writing a near-duplicate.
-  add_memory enforces this at write time with up to two guards: (1) a deterministic topic-cluster
-  guard — covering BOTH categories — that soft-blocks a write matching a known-contradictory topic
-  cluster (error_type=ProceduralKnowledgeKnownTopicClusterWriteRejected) — do not add another entry;
-  consolidate/update the existing entries or add context to the human gate task named in the hint;
-  and (2) a cosine guard, scoped to procedural_knowledge only, that soft-blocks a write matching an
-  existing entry at high similarity (error_type=ProceduralKnowledgeNearDuplicateWriteRejected). For either, override with
-  metadata={'allow_near_duplicate': True} only when the content is genuinely distinct. No agent
-  class is exempt. Both guards apply only while write_triage.enabled is false (the
-  shipped default); with it on, an explicit Mem0-primary write is REDIRECTED instead of rejected —
-  nothing is soft-blocked, the ack carries routed (stored | restated | amended | contested) plus
-  canonical_id on an attach, and a restated write becomes a sighting CHILD of the memory it
-  restates rather than a standalone entry, so the full text you submitted is kept and the canonical
-  is never edited; restated means a near-verbatim repeat that adds nothing, since a write merely
-  about the same thing is judged and filed amended or contested. There, allow_near_duplicate means force-store (store it standalone, do not
-  reroute it) rather than bypass-the-reject. Searching first is worth doing either way: it is how
-  you find the entry to update instead of restating it.
-- Never write raw MCP envelope markup into a payload. EVERY tool's string parameters are
-  REJECTED (error_type=mcp_markup_detected, or mcp_markup_unrepairable when the residue
-  cannot be parsed) when they carry a leaked tool-call envelope fragment; the response
-  names the matched pattern and the offending field. This catches a
-  harness serialization bug whose specimens are permanent once stored (and which made a task
-  parser derive a wrong priority silently), so strip the fragment and resubmit rather than
-  rewording around it. Override with metadata={'allow_mcp_markup': True} only when the markup
-  is quoted deliberately. A CLEANUP of a leaked record (amending or redacting it) is not
-  such a case: describe the removed fragment in words (tag kinds and parameter names), never
-  by its literal tags, and do not set the override — the guard scans `reason` too. The authoritative pattern list and
-  rationale live in fused_memory/server/markup_guard.py. The guard runs at the
-  dispatch boundary, so it covers EVERY tool and EVERY string parameter — including
-  add_system_record and update_memory, which never had a write-time check — and its
-  rejection carries a repaired_call: the COMPLETE argument map with the fragment
-  removed and any parameter it swallowed restored. Resubmit that verbatim rather
-  than rewording.
-- A store='mem0' delete_memory is REFUSED (error_type=CitationRepointRequired) while a live
-  (non-terminal) task still cites the entry in its metadata — dispatch follows those pointers,
-  and the delete is irreversible. This is a property of the RECORD, not of who is deleting, so
-  it applies to every caller. The refusal names each citing task and path. Retry with
-  replacement_memory_id=<the surviving entry's full 36-char UUID> and the citers are repointed
-  before the delete runs; that is the answer for a consolidation, which has a survivor by
-  definition. Only for a plain drop with NO survivor to repoint to, pass
-  metadata={'allow_dangling_citations': True} — literal boolean True only, same as above. The
-  override is recorded at WARNING and the response names every citation it strands. An
-  unreadable task DB fails CLOSED (CitationScanFailed), override or not.
-- Tasks may carry memory_hints in metadata — structured pointers (search queries + entity names)
-  that help future agents prefetch relevant context. Execute hint queries via search, look up
-  hint entities via get_entity.
+- Before writing a procedural_knowledge or preferences_and_norms memory, search first and update
+  or skip an existing entry instead of restating it. add_memory soft-blocks such writes; its
+  description names both guards, their error_types, the write_triage redirect and the
+  allow_near_duplicate override, which is only for genuinely distinct content.
+- When a search result carries metadata.topic (a topic_anchored canonical is pinned first) and
+  covers what you would write, write a peer stamped metadata={'topic': '<slug>'}, not a new
+  unstamped entry: unstamped re-emissions regrow the cluster.
+- Never write raw MCP envelope markup into a payload. EVERY tool rejects it in any string
+  parameter. error_type=mcp_markup_detected carries a repaired_call: resubmit that verbatim
+  rather than rewording. mcp_markup_unrepairable carries none: strip the fragment yourself
+  and resubmit. The override metadata={'allow_mcp_markup': True} is only for markup quoted
+  deliberately, never for cleaning up a leaked record: describe the removed fragment in
+  words. Pattern list: fused_memory/server/markup_guard.py.
+- A store='mem0' delete_memory is refused (error_type=CitationRepointRequired) while a live
+  task's metadata cites the entry; delete_memory's description gives the replacement_memory_id
+  repoint and the no-survivor override.
+- Task status transitions (done/blocked/cancelled/deferred) trigger targeted reconciliation.
+  Tasks may carry memory_hints (search queries plus entity names): prefetch them with search
+  and get_entity.
+
+Memory categories (primary store in parentheses):
 """
+    + _category_lines(GRAPHITI_PRIMARY, 'Graphiti')
+    + _category_lines(MEM0_PRIMARY, 'Mem0')
+)
 
 
 def _summarise_ticket_row(row: dict) -> dict:
