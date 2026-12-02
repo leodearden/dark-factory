@@ -27,6 +27,9 @@ from falkordb_soak_container import (
     require_private_name,
     wait_until_served,
 )
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 NAME = "falkordb-soak-12459-v621"
 IMAGE = "falkordb/falkordb@sha256:50f95836dbd6b6624f407ffdf1372dfc076bd0c57588a7eb3c610345a431dc0c"

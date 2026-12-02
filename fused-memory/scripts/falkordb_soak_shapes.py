@@ -18,6 +18,15 @@ On FalkorDB 4.18 the raw read returned 19 rows where 9 are true
 and exact counts on a loaded graph.
 
 Production is refused before any connection is made.
+
+It does not call the store-mutation preflight. That preflight guards the
+shared mem0/Qdrant store, and this script touches neither: it constructs no
+MemoryService and no Qdrant client. It writes FalkorDB only on a
+non-production server (``require_soak_endpoint``), and each of its two
+deletes removes a graph this run created, because both commands refuse to
+start on a graph name the server already holds (``_refuse_existing``). That
+reasoning dies if the script gains a MemoryService, a Qdrant client, a target
+that can be production, or a delete of a graph it did not create.
 """
 
 from __future__ import annotations

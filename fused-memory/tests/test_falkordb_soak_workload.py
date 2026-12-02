@@ -10,6 +10,7 @@ identical inputs.
 import random
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
@@ -29,7 +30,7 @@ def _vector(seed: int) -> tuple[float, ...]:
     return tuple(float(seed * 10 + k) for k in range(4))
 
 
-def _sample(entities: int = 4, edges: int = 4) -> object:
+def _sample(entities: int = 4, edges: int = 4) -> Any:
     return _mod.Sample(
         graph=GRAPH,
         seed=7,
@@ -196,14 +197,14 @@ class TestEpisodeWriteBatch:
         assert all(tuple(edge.fact_embedding) in sampled_facts for edge in batch.entity_edges)
 
     def test_the_same_round_and_iteration_give_identical_writes(self) -> None:
-        def dumped(batch: object) -> list[dict]:
+        def dumped(batch: Any) -> list[dict]:
             return [model.model_dump() for model in (batch.episode, *batch.entities, *batch.entity_edges,
                                                      *batch.mentions)]
 
         assert dumped(_mod.episode_write_batch(_sample(), 3, 4)) == dumped(_mod.episode_write_batch(_sample(), 3, 4))
 
     def test_ids_are_uuid5_and_differ_across_rounds_and_iterations(self) -> None:
-        def ids(batch: object) -> set[str]:
+        def ids(batch: Any) -> set[str]:
             return {batch.episode.uuid, *(n.uuid for n in batch.entities), *(e.uuid for e in batch.entity_edges),
                     *(m.uuid for m in batch.mentions)}
 
