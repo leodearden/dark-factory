@@ -685,7 +685,21 @@ _SWEEP_GROUP_NAME = 'atomic_write_regrowth_sweep'
 
 
 def _unapproved_renamers_failure(unapproved: Collection[tuple[str, str]]) -> str:
-    raise NotImplementedError
+    offenders = sorted(unapproved)
+    this_file = Path(__file__).resolve().relative_to(_REPO_ROOT).as_posix()
+    return '\n'.join([
+        f'{len(offenders)} new hand-rolled rename-into-place site(s):',
+        *(f'  {file}::{qualname}' for file, qualname in offenders),
+        'Fix each site one of two ways:',
+        '  1. Write through shared.safe_io.atomic_write_text (shared/src/shared/safe_io.py) instead of '
+        'renaming a temp file into place by hand; nothing else to edit.',
+        '  2. If the site cannot (it moves an existing file rather than writing one, say), add its key '
+        f'and the reason to _ALLOWED_RENAMERS in {this_file}:',
+        *(
+            f"    {(file, qualname)!r}: '<why this site cannot use atomic_write_text>',"
+            for file, qualname in offenders
+        ),
+    ])
 
 
 def _iter_source_files():
@@ -871,13 +885,7 @@ class TestNoRegrownAtomicWriters:
         }
 
         unapproved = actual - set(_ALLOWED_RENAMERS)
-        assert not unapproved, (
-            'New hand-rolled rename-into-place found:\n  '
-            + '\n  '.join(f'{f}::{q}' for f, q in sorted(unapproved))
-            + '\nUse shared.safe_io.atomic_write_text instead. If this site '
-            'genuinely cannot (it moves an existing file rather than writing '
-            'one, say), add it to _ALLOWED_RENAMERS with the reason.'
-        )
+        assert not unapproved, _unapproved_renamers_failure(unapproved)
 
         # HARD assert on stale entries, kept rather than downgraded to a
         # warning, for the same reason as the is_dir assert above: repo-level,
