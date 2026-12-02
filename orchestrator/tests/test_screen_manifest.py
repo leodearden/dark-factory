@@ -7,12 +7,11 @@ parse; only a whole-document fault yields no checks at all.
 from __future__ import annotations
 
 import dataclasses
-from pathlib import Path
 
 import pytest
 import yaml
+from _shipped_config import REPO_ROOT, shipped_config
 
-from orchestrator.config import load_config
 from orchestrator.screen_manifest import (
     CHECK_KEYS,
     MANIFEST_SENTINEL,
@@ -24,7 +23,6 @@ from orchestrator.screen_manifest import (
     parse_screen_manifest_text,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 REGISTERED = frozenset({'orchestrator', 'scripts', 'tests/scripts'})
 SOURCE = 'fixture/merge_screen.yaml'
 
@@ -176,8 +174,7 @@ def test_load_parses_a_readable_file(tmp_path):
 
 
 def test_the_shipped_manifest_parses_clean_against_the_shipped_registry(monkeypatch):
-    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(REPO_ROOT))
-    config = load_config(REPO_ROOT / 'dark-factory-orchestrator.yaml')
+    config = shipped_config(monkeypatch)
     registered = {mc.prefix for mc in config.module_configs_or_empty.values()}
 
     manifest = load_screen_manifest(REPO_ROOT / 'scripts' / 'merge_screen.yaml', registered)

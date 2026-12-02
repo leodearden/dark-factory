@@ -5,11 +5,9 @@ The scope mechanism is decision 2 of plans/merge-pre-verify-screen-prd.md: each 
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
+from _shipped_config import REPO_ROOT, shipped_config
 
-from orchestrator.config import load_config
 from orchestrator.verify import _worktree_pkg_test_lister
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_plan import (
@@ -21,8 +19,6 @@ from orchestrator.verify_plan import (
     task_screen,
     with_demanded_modules,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 GUARDS = (
     ('scripts', 'scripts/tests/test_inline_suppression_ratchet.py::test_the_live_tree_passes_the_gate_once_the_baseline_is_seeded'),
@@ -43,8 +39,7 @@ def _read(path: str) -> str | None:
 
 
 def _task_role_plan(monkeypatch: pytest.MonkeyPatch, touched: str, owner: str) -> VerifyPlan:
-    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(REPO_ROOT))
-    config = load_config(REPO_ROOT / 'dark-factory-orchestrator.yaml')
+    config = shipped_config(monkeypatch)
     module_configs = [config.module_configs_or_empty[owner]]
     files = [touched]
     screen = task_screen(config, module_configs, files, 'task', _read)
