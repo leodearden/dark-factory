@@ -2383,6 +2383,136 @@ is one edit, `verify_task_host_policy: local`, then
 `mcp__escalation__reload_config`. The next dispatch runs locally, and a leg
 already running finishes where it is.
 
+### Task-verify lanes on a verify host (task 10738)
+
+Design: `plans/task-verify-lanes-prd.md`. With `git.task_verify_lanes` above 0
+in a host's per-project YAML, a remote task verify runs in a persistent lane
+under `git.task_verify_lane_root` and keeps its build directories from one run
+to the next. With it at 0 (the default) the verify runs in a throwaway
+`_merge-*` tree. Lanes are a host-side setting: nothing changes on the
+workstation's orchestrator.
+
+**Enabling.** Run `scripts/deploy/install_laptop_task_verify_lanes.sh` on the
+workstation. It reads the host's ssh alias, its per-project YAML path, the
+project checkout and the worktree base from the roster entry. On the host it
+then refuses unless three things hold: the lane root lies outside the worktree
+base, its nearest existing directory is on the filesystem mounted at
+`LANE_MOUNT`, and any marker already there names this checkout. An unmounted
+disk leaves the mount point an empty directory on `/`, and the mount check
+catches that. It creates the lane root and its `.task-verify-lane-root`
+marker. It then writes `task_verify_lanes`, `task_verify_lane_root` and
+`task_verify_lane_min_free_gib` into the roster entry's `host_config.git`,
+backing the roster up to `<roster>.bak-<label>` first. Last, it runs
+`provision_verify_host.sh <host> --sync-config` to install the render.
+
+The keys go in the roster, not the host file, because the host file is a
+render of that entry. An edit on the host fails `check_verify_host.py` until
+the next sync overwrites it. Once overwritten, lanes are off with no alarm:
+a result with every lane field at its default counts as healthy.
+
+The env inputs and their defaults (the laptop's reify values) are in the
+script's header: `ROSTER_HOST`, `ROSTER_PROJECT`, `LANE_ROOT`, `LANE_MOUNT`,
+`LANE_COUNT`, `LANE_MIN_FREE_GIB` and `BACKUP_LABEL`.
+
+```bash
+scripts/deploy/install_laptop_task_verify_lanes.sh --check   # read-only; exit 0 when all is in place
+scripts/deploy/install_laptop_task_verify_lanes.sh           # apply; idempotent
+```
+
+The roster is rewritten from its parsed data, so comments are dropped. The
+script says so when the roster had any, and the backup keeps them. Nothing is
+restarted: `verify-task` reads the host YAML on every run, so the next remote
+task verify uses the lanes. **Rollback:** set `task_verify_lanes: 0` in the
+roster entry's `host_config.git`, then run
+`scripts/deploy/provision_verify_host.sh <host> --sync-config`. The lane
+directories stay where they are.
+
+**Running `verify-lanes` on a host.** Run the command through the gate binary
+for the project's running commit. This is the dispatcher's own remote shape
+(`orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._gate_command`):
+
+```bash
+ssh leo-laptop env ORCH_GATE_BIN=/home/leo/src/dark-factory-gate/<code-sha>/.venv/bin/orchestrator \
+    orchestrator verify-lanes status --config /home/leo/.config/orchestrator/reify-laptop.yaml
+ssh leo-laptop env ORCH_GATE_BIN=/home/leo/src/dark-factory-gate/<code-sha>/.venv/bin/orchestrator \
+    orchestrator verify-lanes reset --config /home/leo/.config/orchestrator/reify-laptop.yaml
+```
+
+`<code-sha>` is the CODE-SHA of reify's unit in
+`scripts/orchestrator-watchdog.py --report`. Its gate directory exists only
+once that orchestrator has run a remote verify on that commit, so
+`ssh leo-laptop ls /home/leo/src/dark-factory-gate` first. A plain
+`orchestrator` with no `ORCH_GATE_BIN` runs the shared `df_checkout_path`
+tree instead. That tree is not the code that runs verifies and may lack the
+command. `status` is read-only and prints one JSON object: the lane root,
+whether the marker is valid, and per lane whether it exists, is locked, is
+in use by a live process and has kept directories. `reset` drops each free
+lane's kept build directories and stops no process. It exits 0 when every
+lane was reset, 3 when a busy lane was skipped (re-run it when that lane is
+idle), and 1, touching nothing, when the lane root is unusable.
+
+**Reading lane facts.** Each dispatch record,
+`data/verify-logs/<task>/attempt-N.dispatch-<stamp>.json`, carries
+`host_lane`, `host_lane_kept`, `host_lane_note`, `remote_runner` and
+`recorded_at` (UTC). `remote_runner` names the host whose remote verdict the
+attempt obtained. `runner` names the host whose verdict was returned, which
+is the workstation on a cross-check or a red-confirm. `remote_runner` is null
+when there was no remote verdict. The lane fields show one of three states:
+
+- **Off:** `host_lane` empty, `host_lane_kept` false and `host_lane_note`
+  empty. Lanes are switched off, or the host's gate predates lanes.
+- **In a lane:** `host_lane` names the lane, for example `_task-verify-0`.
+  `host_lane_kept` is true when the run reused the lane's kept build
+  directories. It is false on the lane's first run, and when the note says
+  they were recreated or dropped.
+- **Configured but throwaway:** `host_lane` empty with a note. The run fell
+  back to a `_merge-*` tree.
+
+The note values are those of
+`orchestrator/src/orchestrator/task_verify_lane.py::LaneNote`.
+
+**The in-service check.** Run it against the project's verify-log archive,
+with `--host` set to the runner name (the roster host, as in `runner`) and
+`--since` set to the time lanes were enabled:
+
+```bash
+scripts/deploy/check_task_verify_lanes_in_service.py --verify-logs /home/leo/src/reify/data/verify-logs \
+    --host laptop --since <ISO time> --min-runs 5
+```
+
+The exit table is in its `--help` and in PRD C10. In short: 1 diverged or
+fell back, 0 in service, 2 not lane-configured, 75 not yet, 64 usage. Its
+JSON line also carries the window's counts and the latest record. It gives
+the median `remote_wall_secs` of the lane runs and of the host's records
+before `--since`, the throwaway-tree baseline. Compare those by eye: no
+threshold on them changes the exit.
+
+**The degraded-lane alarm.** A remote result is degraded when it is
+lane-configured and `host_lane_kept` is false. The dispatcher counts
+consecutive degraded results per host. At 2 it files an L1 `infra_issue`
+escalation with the sentinel `__task_verify_lane_degraded__<host>`. Every 2
+further degraded results it files again if none is pending. At 10 it files
+an L2 and resolves the L1. A healthy result resolves either: lane kept, or
+lanes off. The ladder lives in
+`orchestrator/src/orchestrator/task_verify_lane_alarm.py`. The streak is held
+in memory, so a restart starts it again. When the alarm fires, check:
+
+- `verify-lanes status`: a valid marker, and no lane stuck locked or in use;
+- the marker file, which must name the host's resolved checkout;
+- the mount: `findmnt -T <lane root>` on the host;
+- free space under the lane root against `task_verify_lane_min_free_gib`.
+  A `kept_dropped_low_disk` note means the floor was hit.
+
+**When to reset lanes.** A reset makes the next run in each lane start from
+fresh build directories. That costs one degraded result, which the alarm's
+threshold of 2 absorbs. Reset after:
+
+- a cross-check or red-confirm that disagrees on a lane run (the in-service
+  check exits 1 with `diverged`);
+- a power loss on the host, which can leave half-written build outputs;
+- a clock step on the host, which breaks the timestamps that freshness
+  checks read.
+
 ### Verify-host disk hygiene (leo-laptop, task 7269)
 
 A remote verify host keeps DF-owned leftovers whenever a verify dies before its
@@ -2557,12 +2687,10 @@ To enable:
    host's own reify orchestrator yaml, never in `verify_env`. Apply with
    `mcp__escalation__reload_config`; the section is hot-reloadable.
 4. Reset the host's task-verify lanes so their build directories are
-   recreated at CANON. `orchestrator verify-lanes reset --config <host yaml>`
-   does this (exit 3 means a busy lane was skipped, so re-run it), but it is
-   delivered by the task-verify-lanes PRD (`plans/task-verify-lanes-prd.md`
-   C10, tasks 10736–10739) and does not exist until those land. Until then,
-   halt the merge queue, wait for in-flight verifies to finish, and remove
-   the lanes' build directories by hand. Then drop the merge lane's build directory, as in
+   recreated at CANON, with `verify-lanes reset` as in
+   [Task-verify lanes on a verify host](#task-verify-lanes-on-a-verify-host-task-10738)
+   (exit 3 means a busy lane was skipped, so re-run it). Then drop the merge
+   lane's build directory, as in
    [Rebuilding the warm base](#rebuilding-the-warm-base).
 5. Once verifies have run, compare the drift probe on both hosts and run the
    in-service check. Only when it exits 0, set `build_canon.expect_canon: true`.
