@@ -15,7 +15,6 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from unittest.mock import patch
 
-import pytest
 from _canned_mcp import CannedMCP
 from _task_units import measured_unit
 
@@ -99,8 +98,7 @@ class TestComposePopulation:
 
     def test_the_population_is_read_only(self):
         population = compose_population({1: 'done'}, {}, asked=frozenset(), confirmed={})
-        with pytest.raises(TypeError):
-            population[2] = 'pending'  # type: ignore[index]
+        assert isinstance(population, MappingProxyType)
 
 
 # ---------------------------------------------------------------------------

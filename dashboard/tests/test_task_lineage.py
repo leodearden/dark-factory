@@ -8,6 +8,7 @@ import asyncio
 import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 from unittest.mock import patch
 
 import pytest
@@ -244,10 +245,8 @@ class TestAcquireLineage:
         assert datum.value is not None
         assert dict(datum.value.statuses) == {1: 'pending', 2: 'done'}
         assert set(datum.value.entries) == {1, 2, 3}
-        with pytest.raises(TypeError):
-            datum.value.statuses[4] = 'done'  # type: ignore[index]
-        with pytest.raises(TypeError):
-            datum.value.entries[4] = lineage_entry({}, ROOT)  # type: ignore[index]
+        assert isinstance(datum.value.statuses, MappingProxyType)
+        assert isinstance(datum.value.entries, MappingProxyType)
 
     async def test_a_served_value_keeps_its_identity_within_the_ttl(
         self, dummy_client, dummy_config,
