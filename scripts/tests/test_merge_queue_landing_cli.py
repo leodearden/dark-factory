@@ -387,7 +387,7 @@ SECOND = {PRD: b"# Demo PRD\n\nDecomposed again.\n"}
 
 
 def _deploy_branches(repo):
-    refs = git(repo, "for-each-ref", "--format=%(refname:short)", f"refs/heads/task/deploy-{LABEL}-")
+    refs = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/task/")
     return [branch for branch in refs.split() if DEPLOY_BRANCH.fullmatch(branch)]
 
 

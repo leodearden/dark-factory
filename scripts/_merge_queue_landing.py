@@ -126,6 +126,7 @@ class LandingFailure(enum.StrEnum):
     INVALID_CHANGE = "invalid_change"
     SCRATCH_WRITE_FAILED = "scratch_write_failed"
     GIT_FAILED = "git_failed"
+    DEPLOY_IN_FLIGHT = "deploy_in_flight"
 
 
 class LandingNotConfirmed(Exception):
@@ -206,6 +207,21 @@ class DeployStatus:
     reason: str | None
 
 
+class DeployInFlight(LandingNotConfirmed):
+    """A submit refused because earlier deploys of its label may still land:
+    *deploys* are their statuses."""
+
+    def __init__(self, deploys: tuple[DeployStatus, ...]):
+        named = ", ".join(f"{deploy.branch} ({deploy.state or 'its poll was dropped'})"
+                          for deploy in deploys)
+        super().__init__(
+            LandingFailure.DEPLOY_IN_FLIGHT,
+            f"an earlier deploy of this label may still land, so a second is not stacked beside "
+            f"it: {named}",
+        )
+        self.deploys = deploys
+
+
 def land_files(
     repo: str, files: Mapping[str, bytes], base_sha: str, *,
     port: str, label: str, message: str,
@@ -248,8 +264,17 @@ def submit_files(
     worktree are kept for the merge worker to read; `deploy_statuses` later
     reports how it settled. A submit the queue already settled as landed
     returns its confirmed Landing.
+
+    Every earlier deploy of *label* is first classified as `deploy_statuses`
+    does, tearing down those that can no longer land; DeployInFlight refuses
+    the submit while any may still land.
     """
     queue, target = _prepared(repo, files, base_sha, port=port, main_branch=main_branch)
+    in_flight = tuple(status for status in _deploy_statuses(target.repo, label, main_branch,
+                                                            queue=lambda: queue)
+                      if status.outcome is DeployOutcome.IN_FLIGHT)
+    if in_flight:
+        raise DeployInFlight(in_flight)
     with _stop_signals_held() as stop:
         return _on_deploy_branch(
             target, base_sha, label=label, message=message,

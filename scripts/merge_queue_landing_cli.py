@@ -26,6 +26,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from _merge_queue_landing import (
+    DeployInFlight,
     LandingFailure,
     LandingNotConfirmed,
     Submitted,
@@ -80,13 +81,16 @@ def _contents(pairs: list[list[str]]) -> dict[str, bytes]:
 
 
 def _refused(refusal: LandingNotConfirmed) -> dict:
-    return {
+    answer = {
         "outcome": "refused",
         "failure": refusal.failure.value,
         "state": refusal.state,
         "reason": refusal.reason,
         "detail": refusal.detail,
     }
+    if isinstance(refusal, DeployInFlight):
+        answer["in_flight"] = [asdict(status) for status in refusal.deploys]
+    return answer
 
 
 def _answer(answer: dict) -> None:
