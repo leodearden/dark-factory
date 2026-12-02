@@ -139,8 +139,10 @@ from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
+    MergeOutcome,
     MergeResult,
     RealMergeItem,
+    TerminalOutcomeRetention,
     VerifyWorktreeHandle,
 )
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
@@ -562,9 +564,6 @@ class TestLandedViaChainCarrier:
     ) -> None:
         """Task 7810: whose verify a request landed on reaches the durable row
         and the retention ring alike."""
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-        from orchestrator.merge_lane.types import MergeOutcome, TerminalOutcomeRetention
-
         config = self._config(tmp_path)
         db_path = tmp_path / 'runs.db'
         event_store = EventStore(db_path, 'run-7810-vouched')
@@ -593,9 +592,6 @@ class TestLandedViaChainCarrier:
     async def test_a_landing_on_its_own_verify_carries_null_vouching_keys(
         self, tmp_path: Path,
     ) -> None:
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-        from orchestrator.merge_lane.types import MergeOutcome
-
         config = self._config(tmp_path)
         db_path = tmp_path / 'runs.db'
         event_store = EventStore(db_path, 'run-7810-own')
@@ -614,8 +610,6 @@ class TestLandedViaChainCarrier:
         }
 
     async def test_landing_on_no_verdict_leaves_the_outcome_unchanged(self) -> None:
-        from orchestrator.merge_lane.types import MergeOutcome
-
         outcome = MergeOutcome(status='done', merge_sha='abc123', landed_via_chain=1)
 
         assert outcome.landed_on(None) == outcome

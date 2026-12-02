@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 import stat
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -455,8 +456,6 @@ class TestLandedRowChainFacts:
     def test_malformed_vouch_is_dropped_as_schema_drift(
         self, tmp_path: Path, caplog, vouched_by: object,
     ) -> None:
-        import logging
-
         path = tmp_path / 'landed_outbox.json'
         path.write_text(
             json.dumps({
@@ -624,8 +623,6 @@ class TestDelegatesToSharedAtomicWriter:
 
     def test_fail_open_boundary_is_unchanged(self, tmp_path: Path, caplog) -> None:
         """A delegated OSError increments save_failures, logs ERROR, escapes nothing."""
-        import logging
-
         import shared.safe_io as _safe_io
 
         outbox = LandedOutbox(tmp_path / 'landed_outbox.json')
