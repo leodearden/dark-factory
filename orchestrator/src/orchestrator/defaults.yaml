@@ -581,7 +581,9 @@ config_key_census:
 # Consequence: dual / lock_refused auto-pin the task when it has no overrides
 # row (source starvation_watchdog, ttl auto_pin_ttl_secs), at most
 # auto_pin_max_concurrent at once; firings beyond the cap share ONE level-1
-# escalation instead of one each.  park_blocked files a level-1 escalation
+# escalation instead of one each.  A task still pending when its pin lapses
+# may be pinned again, behind every waiting task not pinned since it became
+# ready (task 12331).  park_blocked files a level-1 escalation
 # naming the blocking holder.  Every firing emits a starvation_detected event.
 # Watchdog escalations no longer feed the digest's EWA numerator.
 #

@@ -845,7 +845,9 @@ class StarvationWatchdogConfig(BaseModel):
     overrides row auto-pins it (``source='starvation_watchdog'``, TTL
     ``auto_pin_ttl_secs``), at most ``auto_pin_max_concurrent`` at a time, with
     an INFO trail; firings beyond the cap file no per-task escalation, only one
-    shared level-1 escalation naming the capped cohort.  A ``park_blocked``
+    shared level-1 escalation naming the capped cohort.  A task still pending
+    when its pin lapses may be pinned again, behind every waiting task not
+    pinned since it became ready.  A ``park_blocked``
     firing files a level-1 INFO escalation naming the blocking holder.  Every
     firing emits a ``starvation_detected`` event.  Escalations auto-resolve
     when the task dispatches.
@@ -929,6 +931,8 @@ class StarvationWatchdogConfig(BaseModel):
         description=(
             'Lifetime, in seconds, of a watchdog-owned pin; the overrides TTL '
             'sweep removes it after that even if the task never dispatches.  '
+            'A task still pending when its pin lapses may be pinned again, '
+            'behind every waiting task not pinned since it became ready.  '
             'Must be > 0.  Default 86400s (24h).'
         ),
     )

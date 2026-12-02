@@ -382,6 +382,21 @@ auto-pin carries `ttl_until` (default 24h) and is released at both dispatch site
 `_resolve_starvation_escalation` already runs), clearing **only** pins whose `source` is the
 watchdog.
 
+*AMENDED 2026-12-01, task 12331.* A watchdog pin whose TTL lapses with its task still pending
+and not started lets the watchdog pin that task again. The next free slot goes to the waiting
+task least recently pinned (never pinned first), then oldest first, so no task is pinned twice
+while a waiting task has not been pinned once since it became ready. The pin's time and lapse
+are restored from `scheduler_eligibility.db`'s `watchdog_pins` table; the tasks already
+announced when that table is created count as pins that lapsed then. A re-pin files no second
+per-task escalation and never joins the cap cohort, because its per-task escalation already
+speaks for it. A lapsed task with any override row standing is not pinned again until the row
+goes. A watchdog row an operator has unpinned is no longer a pin, so its TTL expiry is not a
+lapse and the watchdog does not pin that task again. That rule does not cover a task announced
+before `watchdog_pins` existed: the earlier store kept no record of which announced tasks were
+pinned or which pins an operator removed, so every such task counts as a lapsed pin, and the
+watchdog may pin it again once no override row stands. The cap, TTL, thresholds, tail position
+and reservations are unchanged (Leo, 2026-11-13 and 2026-12-01).
+
 **Cap L1 (AMENDED 2026-11-13, task 9636; D9).** One level-1 escalation under the sentinel
 `__starvation_auto_pin_cap__` reports a CHANGE in the waiting cohort, and only when the watchdog
 can point at something a human should look at. Code: `orchestrator/src/orchestrator/starvation_cap.py`.
