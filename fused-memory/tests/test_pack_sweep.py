@@ -154,7 +154,7 @@ class TestNoRejudge:
 
         await sweep.tick()
 
-        first, second = world.ledger.runs(world.project_id)
+        _, second = world.ledger.runs(world.project_id)
         assert second.tally is not None
         assert (second.tally.judged, second.tally.candidates) == (0, 3)
         assert world.invoke.await_count == calls
@@ -231,7 +231,7 @@ class TestReimage:
         assert world.invoke.await_count == calls + 1
         rows = {row.proposal_id: row for row in world.ledger.proposals(world.project_id)}
         assert rows[stale.proposal_id].state is ProposalState.STALE
-        [rejudged] = [row for row in rows.values() if row.proposal_id > max(rows) - 1]
+        rejudged = rows[max(rows)]
         assert tuple(image.task_id for image in rejudged.proposal.members) == pool.pack_b
         assert rejudged.proposal.pack_key != stale.proposal.pack_key
         last_run = world.ledger.runs(world.project_id)[-1]
