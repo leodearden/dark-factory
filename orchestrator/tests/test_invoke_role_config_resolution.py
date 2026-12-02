@@ -34,6 +34,8 @@ docstring).
 
 from __future__ import annotations
 
+import dataclasses
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -245,28 +247,36 @@ class TestInvokeReviewerVariantOverrideStaysGreen:
 class TestInvokeResettledAdjudicatorTimeout:
     """The production ``_RESETTLED_ADJUDICATOR`` role (task 7382) resolves its
     per-role ceiling from its own ``timeouts.resettled_adjudicator`` field
-    rather than inheriting the 7200 s ``invocation_timeout`` fallback.
+    rather than inheriting the 7200 s ``invocation_timeout`` fallback, and a
+    role with no such field still gets that fallback but logs it.
 
     Imports the real role object so a rename of it cannot leave these green.
     """
 
     async def test_resettled_adjudicator_resolves_own_timeouts_field(
-        self, git_repo, git_ops, task_assignment,
+        self, git_repo, git_ops, task_assignment, caplog,
     ):
         config = OrchestratorConfig(
             **_base_config_kwargs(git_repo),
             timeouts=TimeoutsConfig(resettled_adjudicator=321.0),
         )
 
-        call_kwargs, _workflow = await _invoke_probe(
-            _RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
-        )
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            call_kwargs, _workflow = await _invoke_probe(
+                _RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
+            )
 
         assert call_kwargs.get('timeout_seconds') == 321.0, (
             f"Expected timeout_seconds==321.0 (timeouts.resettled_adjudicator) "
             f"but got {call_kwargs.get('timeout_seconds')!r}. The adjudicator "
             "must not fall back to invocation_timeout."
         )
+        assert not [
+            r for r in caplog.records
+            if r.name == 'orchestrator.workflow'
+            and r.levelno == logging.WARNING
+            and 'invocation_timeout' in r.getMessage()
+        ], 'a role with its own timeouts field must not log the fallback warning'
 
     @pytest.mark.usefixtures('code_default_config')
     async def test_stock_config_bounds_adjudicator_at_shipped_ceiling(
@@ -281,6 +291,41 @@ class TestInvokeResettledAdjudicatorTimeout:
         assert call_kwargs.get('timeout_seconds') == 1200.0
         assert TimeoutsConfig().resettled_adjudicator == 1200.0
         assert call_kwargs.get('timeout_seconds') < config.invocation_timeout
+
+    async def test_role_without_timeouts_field_warns_and_falls_back(
+        self, git_repo, git_ops, task_assignment, caplog,
+    ):
+        unseated = dataclasses.replace(
+            _RESETTLED_ADJUDICATOR, name='unseated_probe_role',
+        )
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo), invocation_timeout=4321.0,
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            call_kwargs, _workflow = await _invoke_probe(
+                unseated, config, git_ops, task_assignment,
+            )
+
+        assert call_kwargs.get('timeout_seconds') == 4321.0
+        fallback_warnings = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.workflow'
+            and r.levelno == logging.WARNING
+            and all(
+                needle in r.getMessage()
+                for needle in (
+                    'unseated_probe_role',
+                    'timeouts.unseated_probe_role',
+                    'invocation_timeout',
+                )
+            )
+        ]
+        assert len(fallback_warnings) == 1, (
+            'a role with no TimeoutsConfig field must log exactly one WARNING '
+            'naming the role, the missing timeouts.<key> field and '
+            f'invocation_timeout; got {[r.getMessage() for r in caplog.records]!r}'
+        )
 
 
 # ---------------------------------------------------------------------------
