@@ -2702,6 +2702,18 @@ class TestPreTriageSuggestionsPath:
             'mcp__verdict-tools__submit_triage',
         ]
 
+    async def test_pre_triage_passes_timeouts_triage_as_timeout_seconds(self, steward):
+        steward.config.timeouts.triage = 77.0
+        esc = self._esc_with_suggestions(12)
+        with patch('orchestrator.steward.invoke_agent',
+                   new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
+            await steward._pre_triage_suggestions(esc)
+
+        assert mock_invoke.call_args.kwargs.get('timeout_seconds') == 77.0, (
+            'the pre-triage attempt must be bounded by timeouts.triage, as the '
+            'steward main invoke is bounded by timeouts.steward'
+        )
+
     async def test_pre_triage_invocation_uses_verdict_tools_mcp_config(self, steward):
         """_pre_triage_suggestions wires the verdict-tools MCP server, drops output_schema.
 
