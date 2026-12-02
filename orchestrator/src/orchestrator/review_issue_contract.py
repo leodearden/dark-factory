@@ -42,6 +42,24 @@ def parse_severity(value: object) -> IssueSeverity | None:
     return _parse_member(IssueSeverity, value)
 
 
+class LocationKind(StrEnum):
+    """What an issue's ``location`` points at; an issue without the field points at the code."""
+
+    FILE = 'file'
+    COMMIT_MESSAGE = 'commit_message'
+    EDITED_TASK_RECORD = 'edited_task_record'
+
+
+#: The optional issue key a reviewer declares a LocationKind under. It is not an
+#: IssueField: intake checks those on every issue, and this one is usually absent.
+LOCATION_KIND_KEY = 'location_kind'
+
+
+def location_kind_of(issue: Mapping[str, Any]) -> LocationKind:
+    """What *issue*'s location points at, read like severity; anything unknown is FILE."""
+    return _parse_member(LocationKind, issue.get(LOCATION_KIND_KEY)) or LocationKind.FILE
+
+
 class IssueField(StrEnum):
     SEVERITY = 'severity'
     KIND = 'kind'
