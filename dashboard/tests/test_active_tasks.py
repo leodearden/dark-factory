@@ -16,8 +16,11 @@ import pytest
 from _canned_mcp import CannedMCP
 from _deferral_fixture import (
     CARRIED_LIVE,
+    CARRIER_ABSENT,
+    CARRIER_CANCELLED,
     CARRIER_DONE,
     CARRIER_GONE,
+    CARRIER_LIVE,
     CLOSABLE,
     HELD_LIVE,
     ORPHANED,
@@ -1972,6 +1975,31 @@ class TestDepsOutsideTheFetchedRows:
 
         assert deps[5]['done'] is False
 
+    async def test_outside_deps_are_read_by_id_and_a_done_one_renders_titleless(
+        self, monkeypatch, tmp_path, dummy_client
+    ):
+        """(e) The chip's done flag comes from one ids-filtered read of the outside deps."""
+        rows = [
+            _raw_row(1, 'in-progress', title='the active one'),
+            _raw_row(5, 'pending', title='an active dep'),
+            _raw_row(10, 'done', title='long-parked dep'),
+            _raw_row(11, 'done', title='nobody depends on this'),
+        ]
+        rows[0]['dependencies'] = ['5', '10', '999']
+        canned = CannedMCP(rows=rows, status_map={int(r['id']): r['status'] for r in rows})
+        monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', canned)
+
+        active, _snapshot = await TestShapeOneProjectNarrowing._share(
+            self._config(tmp_path), dummy_client,
+        )
+        row = next(r for r in active if r.get('status') == 'in-progress')
+        deps = {int(d['id'].rsplit('T-', 1)[-1]): d for d in row['deps']}
+
+        [referenced] = canned.calls_to('get_statuses')
+        assert sorted(int(task_id) for task_id in referenced['args']['ids']) == [10, 999]
+        assert (deps[10]['done'], deps[10]['title']) == (True, '')
+        assert 999 not in deps
+
     async def test_active_dep_outside_the_rows_yields_done_false(
         self, monkeypatch, tmp_path, dummy_client
     ):
@@ -3420,6 +3448,26 @@ class TestDeferredRowsCarryTheirHold:
             task_id: None if reason is None else reason.value
             for task_id, reason in expected.items()
         }
+
+    async def test_carrier_statuses_come_from_one_ids_filtered_read(
+        self, monkeypatch, tmp_path, dummy_client, fixture_rows
+    ):
+        """The carriers outside the rows are named to the store, and no read walks the rest."""
+        canned = CannedMCP(rows=raw_rows(fixture_rows), status_map=status_map(fixture_rows))
+        monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', canned)
+        root = tmp_path / 'dark-factory'
+        root.mkdir(parents=True, exist_ok=True)
+        active = rows_in_root_order(await collect_tasks_with_counts(
+            dummy_client, DashboardConfig(project_root=root), now=DEFERRAL_NOW,
+        ))
+        rows = {int(row['id'].rsplit('T-', 1)[-1]): row for row in active}
+
+        [referenced] = canned.calls_to('get_statuses')
+        asked = {int(task_id) for task_id in referenced['args']['ids']}
+        assert {CARRIER_DONE, CARRIER_CANCELLED, CARRIER_ABSENT} <= asked
+        assert CARRIER_LIVE not in asked, 'a carrier among the active rows is already known'
+        assert rows[CLOSABLE]['deferral']['label'].endswith(' (closable)')
+        assert rows[CARRIER_GONE]['deferral']['label'].endswith(' (carrier missing)')
 
     async def test_an_unread_status_map_leaves_every_carrier_unknown(
         self, monkeypatch, tmp_path, dummy_client, fixture_rows

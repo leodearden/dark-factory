@@ -19,7 +19,11 @@ from _canned_mcp import CannedMCP
 from _deferral_fixture import (
     CARRIED_LIVE,
     CARRIED_REASON,
+    CARRIER_ABSENT,
+    CARRIER_CANCELLED,
+    CARRIER_DONE,
     CARRIER_GONE,
+    CARRIER_LIVE,
     CLOSABLE,
     CONDITION,
     CONDITION_EXPIRING,
@@ -47,13 +51,14 @@ from _deferral_fixture import (
     status_map,
 )
 from shared.process_identity import Liveness, ProcessIdentity, capture
-from shared.task_deferral import HeldBySessionDeferral, record_to_json
+from shared.task_deferral import CarriedByDeferral, HeldBySessionDeferral, record_to_json
 from shared.task_statuses import TaskStatus
 
 from dashboard.data.deferral_summary import (
     UNREAD,
     HoldReads,
     HoldState,
+    carrier_ids,
     deferral_row_fields,
     read_liveness,
     session_holders,
@@ -272,6 +277,20 @@ class TestAgeAndDetail:
 
     def test_an_invalid_record_details_why_it_did_not_parse(self, rows, measured):
         assert 'carrier_task_id' in _summary(rows[INVALID], measured)['detail']
+
+
+class TestCarrierIds:
+    def test_only_deferred_rows_carried_by_another_name_a_carrier(self, rows):
+        stray_carried = {
+            'id': STRAY_HELD + 1,
+            'status': TaskStatus.PENDING.value,
+            'metadata': {'deferral': record_to_json(CarriedByDeferral(
+                carrier_task_id=CARRIER_ABSENT + 100, deferred_at=NOW, stamped_at=NOW,
+            ))},
+        }
+        assert carrier_ids([*rows.values(), stray_carried]) == frozenset({
+            CARRIER_DONE, CARRIER_CANCELLED, CARRIER_LIVE, CARRIER_ABSENT,
+        })
 
 
 class TestHolderReads:
