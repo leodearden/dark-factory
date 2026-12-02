@@ -73,7 +73,7 @@ class _RecordingQueue(EscalationQueue):
         hold, self.hold_next_read = self.hold_next_read, None
         if hold is not None:
             self.read_held.set()
-            hold.wait(timeout=10)
+            hold.wait()
         if self.read_fails is not None:
             raise self.read_fails
         return super().get_by_task(task_id, status=status, level=level, agent_role=agent_role)
@@ -99,6 +99,12 @@ async def _observe_each(
     for index, result in enumerate(results, start=1):
         queue.observation = index
         await alarm.observe(host, result)
+
+
+async def _yield_to_spawned_tasks() -> None:
+    """Let every task already spawned run as far as it can without waiting on a thread."""
+    for _ in range(3):
+        await asyncio.sleep(0)
 
 
 def _bound(tmp_path: Path) -> tuple[DegradedLaneAlarm, EscalationQueue]:
@@ -288,7 +294,9 @@ class TestDegradedLaneL1:
             assert await asyncio.to_thread(queue.read_held.wait, 10)
             filing.cancel()
             clearing = asyncio.create_task(alarm.observe('laptop', _KEPT))
-            await asyncio.sleep(0.2)
+            await _yield_to_spawned_tasks()
+            assert not filing.done()
+            assert not clearing.done()
             assert queue.ops == ['read']
         finally:
             release.set()
