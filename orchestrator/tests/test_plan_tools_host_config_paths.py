@@ -57,10 +57,16 @@ def _via_replace_plan_step(a: TaskArtifacts, description: str) -> tuple[dict[str
     return _replace_plan_step(a, 'step-1', 'impl', description), 'step-1', 'steps'
 
 
+def _via_replace_prerequisite(a: TaskArtifacts, description: str) -> tuple[dict[str, Any], str, str]:
+    _add_prerequisite(a, 'pre-1', 'clean')
+    return _replace_plan_step(a, 'pre-1', 'impl', description), 'pre-1', 'prerequisites'
+
+
 _Writer = Callable[[TaskArtifacts, str], tuple[dict[str, Any], str, str]]
 _WRITERS = pytest.mark.parametrize(
-    'write', [_via_add_plan_step, _via_add_prerequisite, _via_replace_plan_step],
-    ids=['add_plan_step', 'add_prerequisite', 'replace_plan_step'],
+    'write',
+    [_via_add_plan_step, _via_add_prerequisite, _via_replace_plan_step, _via_replace_prerequisite],
+    ids=['add_plan_step', 'add_prerequisite', 'replace_plan_step', 'replace_prerequisite'],
 )
 
 
