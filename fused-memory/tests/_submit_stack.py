@@ -47,7 +47,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from _curator_helpers import ExhaustibleEmbedder, hold_first_prepare, in_memory_corpus_curator
+from _curator_helpers import ExhaustibleEmbedder, file_as_one_batch, in_memory_corpus_curator
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from orchestrator.dependency_verdict import deps_verdict
@@ -159,19 +159,12 @@ class Stack:
     async def submit_as_one_batch(self, filings: Sequence[Mapping[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
         """File each of *filings* through submit_task as one curator worker batch.
 
-        Returns each ticket with its resolve_ticket answer, in filing order. The worker drains its
-        queue only once the first ticket's prepare step returns, and that step waits until every
-        filing is queued, so the first filing must carry a title.
+        Returns each ticket with its resolve_ticket answer, in filing order. The batch is formed by
+        ``_curator_helpers.file_as_one_batch``, so the first filing must carry a title.
         """
-        release = hold_first_prepare(self.curator)
-        tickets: list[str] = []
-        try:
-            for filing in filings:
-                submitted = await self.call('submit_task', **filing)
-                assert 'ticket' in submitted, submitted
-                tickets.append(submitted['ticket'])
-        finally:
-            release.set()
+        tickets = await file_as_one_batch(
+            self.curator, filings, lambda filing: self.call('submit_task', **filing),
+        )
         return [(ticket, await self.resolve(ticket)) for ticket in tickets]
 
     async def resolve(self, ticket: str, *, wait_seconds: float | None = None) -> dict[str, Any]:

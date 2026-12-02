@@ -431,16 +431,16 @@ def hold_first_prepare(curator: Any) -> asyncio.Event:
     return release
 
 
-async def submit_as_one_batch(
-    interceptor: TaskInterceptor,
-    curator: Any,
-    submissions: Sequence[Mapping[str, Any]],
-    *,
-    project_root: str = '/project',
-) -> list[str]:
-    """Submit every entry of *submissions* so the curator worker judges them in one batch.
+SubmitStep = Callable[[Mapping[str, Any]], Awaitable[Mapping[str, Any]]]
 
-    The worker drains its queue only after the first ticket's prepare step
+
+async def file_as_one_batch(
+    curator: Any, submissions: Sequence[Mapping[str, Any]], submit: SubmitStep,
+) -> list[str]:
+    """File every entry of *submissions* through *submit* so *curator*'s worker judges them in one batch.
+
+    *submit* files one submission and returns the submit_task answer. The
+    worker drains its queue only after the first ticket's prepare step
     returns, and that step is held until every submission is queued. The
     first submission must therefore carry a title, so that its prepare step
     reaches ``curator.prepare_candidate``. Returns the ticket ids in
@@ -450,9 +450,22 @@ async def submit_as_one_batch(
     ticket_ids: list[str] = []
     try:
         for submission in submissions:
-            response = await interceptor.submit_task(project_root, **submission)
+            response = await submit(submission)
             assert 'ticket' in response, f'submit_task returned no ticket: {response!r}'
             ticket_ids.append(response['ticket'])
     finally:
         release.set()
     return ticket_ids
+
+
+async def submit_as_one_batch(
+    interceptor: TaskInterceptor,
+    curator: Any,
+    submissions: Sequence[Mapping[str, Any]],
+    *,
+    project_root: str = '/project',
+) -> list[str]:
+    """:func:`file_as_one_batch` through ``interceptor.submit_task`` at *project_root*."""
+    return await file_as_one_batch(
+        curator, submissions, lambda submission: interceptor.submit_task(project_root, **submission),
+    )
