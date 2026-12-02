@@ -293,7 +293,7 @@ def test_a_slow_lineage_read_lands_for_the_next_request(client, tmp_path, monkey
         later = _render_until_fresh(render, T0 + timedelta(seconds=20))
 
     assert first['state'] == 'unknown'
-    assert first['reason'].startswith('lineage: ')
+    assert first['reason'].startswith('lineage index: ')
     assert later['state'] == 'fresh'
     assert {state['state'] for state in later['value']['inputs']} == {'fresh'}
     assert len(_lineage_reads(slow)) == 1
@@ -595,12 +595,29 @@ def test_a_cold_run_ledger_walk_past_its_wait_never_shapes_a_lanes_family_body(
     assert family['prd_lanes_scheduler_offline']['PRD_VIEW'][LANES_ROOT] == view
 
 
-def test_a_failed_lineage_read_degrades_only_the_view(bodies):
+def _without_inputs(value: dict[str, Any]) -> dict[str, Any]:
+    return {figure: served for figure, served in value.items() if figure != 'inputs'}
+
+
+def test_a_lineage_read_failing_before_any_success_makes_the_view_and_contention_unknown(bodies):
     failed = bodies['prd_lanes_lineage_failed']
     view = failed['PRD_VIEW'][LANES_ROOT]
+    contention = failed['PRD_CONTENTION'][LANES_ROOT]
     assert view['state'] == 'unknown'
-    assert view['reason'].startswith('lineage: ')
-    assert failed['PRD_CONTENTION'][LANES_ROOT] == bodies['prd_lanes']['PRD_CONTENTION'][LANES_ROOT]
+    assert view['reason'].startswith('lineage index: ')
+    assert contention['state'] == 'unknown'
+    assert 'lineage index: ' in contention['reason']
+
+
+def test_a_lineage_read_failing_after_a_success_serves_the_last_good_contention_stale(bodies):
+    healthy = bodies['prd_lanes']['PRD_CONTENTION'][LANES_ROOT]
+    contention = bodies['prd_lanes_lineage_lapsed']['PRD_CONTENTION'][LANES_ROOT]
+    assert contention['state'] == 'stale'
+    assert 'lineage index: ' in contention['reason']
+    assert _without_inputs(contention['value']) == _without_inputs(healthy['value'])
+    [degraded] = [state for state in contention['value']['inputs'] if state['state'] != 'fresh']
+    assert (degraded['name'], degraded['state']) == ('status_map', 'stale')
+    assert degraded['reason'].startswith('lineage index: ')
 
 
 def test_an_unreadable_run_ledger_makes_the_activity_input_unknown(bodies):

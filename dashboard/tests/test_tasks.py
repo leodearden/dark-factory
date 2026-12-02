@@ -364,5 +364,7 @@ class TestFetchStatusCounts:
 
         assert isinstance(result, dict)
         assert result.get('offline') is True
-        assert 'refused' in result['error']
-        assert 'database is locked' in result['error']
+        error = result['error']
+        assert isinstance(error, str)
+        assert 'refused' in error
+        assert 'database is locked' in error

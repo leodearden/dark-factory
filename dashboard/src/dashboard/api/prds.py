@@ -11,15 +11,16 @@ the same cache ``/tasks`` reads, its lineage index, its scheduler state and its
 run ledger's activity together, then its task population
 (``prd_population.py::acquire_population``, composed from the lineage read and
 the unit with one confirmation read), then the documents of the PRDs it
-draws. The
-escalation corpus and the run-ledger connections are acquired once per
+draws. The escalation corpus and the run-ledger connections are acquired once per
 request, each waited on at most ``REQUEST_READS_WAIT_SECONDS`` before the
 fan-out, and a read that fails or misses that wait degrades its own input,
 never the response. Each datum is then built
-at ``served_at`` and validated again here. The two degrade apart: a scheduler
-failure degrades only ``PRD_CONTENTION``, a lineage failure only
-``PRD_VIEW``, and any failure degrades that one root's datum to an explained
-``unknown``, so the endpoint always answers 200.
+at ``served_at`` and validated again here. A scheduler failure degrades only
+``PRD_CONTENTION``. A lineage failure degrades both, because both read their
+statuses from the one composed population: ``stale`` with the last good
+lineage read once one has succeeded, ``unknown`` before any has (rulings
+esc-9310-2, esc-9310-3). A failure degrades only its own root's datum, at
+worst to an explained ``unknown``, so the endpoint always answers 200.
 """
 
 from __future__ import annotations

@@ -297,8 +297,11 @@ by G3/G6 or by cost.
     and other tabs never poll `/prds`.
 - **Why a separate endpoint.** A failure of the scheduler state datum degrades only
   `PRD_CONTENTION`.
-  A lineage failure degrades only `PRD_VIEW`. The tasks payload's existing contract and
-  five-site key pin stay intact.
+  A lineage failure degrades `PRD_VIEW` and `PRD_CONTENTION` alike, because contention's
+  dependency and holder statuses come from the same composed task population as the view's
+  (ruling esc-9310-2 item 3, task 9310; amended by ruling esc-9310-3). After a first lineage
+  success the degrade is `stale` with the last good read; it is `unknown` only before one.
+  Either way the tasks payload's existing contract and five-site key pin stay intact.
 - **Retired client code.** The by-PRD toggle no longer fires `?terminal=<project>`, because
   the server's counts are exact. The Complete filter still uses it. This supersedes one-datum
   decision 8 (`≥ n/m` lower bound) and that PRD's out-of-scope bullet "a per-PRD server
@@ -760,7 +763,7 @@ a fixture runs.db, fixture sidecars or a fixture corpus. No test patches a priva
 | 8 | Overlay and pending [γ1] | lineage older than a new active row; a status-map id in neither | active row's own PRD wins; the orphan id is `lineage_pending` in dark matter |
 | 9 | The census invariant [γ1] | snapshot fixture; a second fixture whose status-map half failed while its census is last-good | Σ equation of §5.5 holds against `build_census(status_map)`; a failed map half yields `unknown` with **the map's own reason** (not a validator reason); a forced breach yields `unknown` with the validator's reason; endpoint 200 throughout |
 | 10 | Segments and ready [γ1] | members: done, review, blocked, deferred, pending with a pending dep, with an external dep, with an unfired dated milestone, with a fired dated milestone, with a delayed milestone whose anchor is unset, a human gate, a clean pending | each lands in its segment (fired milestone → `ready`, unset delayed anchor → `waiting`); `sum == total`; cancelled member excluded |
-| 11 | Lineage failure and deadline [γ1] | lineage read fails before / after a first success; a lineage read slower than the handler deadline | `unknown` with reason / `stale` with last-good; the slow read does not hold the response past the deadline and lands for the next request; `PRD_CONTENTION` unaffected; the composite is `fresh` only when every input is fresh in this project's scope |
+| 11 | Lineage failure and deadline [γ1] | lineage read fails before / after a first success; a lineage read slower than the handler deadline | `unknown` with reason / `stale` with last-good; the slow read does not hold the response past the deadline and lands for the next request; `PRD_CONTENTION` degrades alike, `unknown` before / `stale` with last-good after (esc-9310-2, esc-9310-3), while a scheduler-state failure degrades only `PRD_CONTENTION`; the composite is `fresh` only when every input is fresh in this project's scope |
 | 12 | Rules complete [γ1] | shaped payload | every `FigureId` has rule text; every figure names one; every open id appears exactly once across PRD rows and dark-matter `members` |
 | 12a | `/prds` budget [γ1] | the handler's budget constants | a structural test, like `test_tasks_budget.py`, that the per-root reads fit the whole-handler deadline and the deadline fits the browser abort |
 | 13 | Lane precedence [γ2] | one fixture PRD per precedence pair | each lands in the first matching lane; lanes partition |

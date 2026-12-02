@@ -65,7 +65,7 @@ import dashboard.data.task_snapshot as snapshot_mod
 from dashboard.app import app
 from dashboard.asset_build import app_asset_build
 from dashboard.config import DashboardConfig
-from dashboard.data import escalation_corpus
+from dashboard.data import escalation_corpus, task_lineage
 from dashboard.data.burndown import BURNDOWN_SCHEMA, collect_snapshot
 from dashboard.data.quality_marker_sampler import refresh_markers
 from dashboard.data.quality_markers import Marker, MarkerKind, MarkerSource, SourceType
@@ -893,7 +893,9 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     over the same substrate at the same instant as ``prd_lanes``.
     ``prd_lanes_scheduler_offline`` has an unreachable scheduler on
     :data:`LANES_ROOT`; ``prd_lanes_runs_db_unreadable`` a run ledger that is no
-    database; ``prd_lanes_lineage_failed`` a lineage read that fails;
+    database; ``prd_lanes_lineage_failed`` a lineage read that fails before
+    any succeeded; ``prd_lanes_lineage_lapsed`` one that fails after a first
+    success, served at the same instant so only the lineage read differs;
     ``prd_lanes_contended`` adds :data:`CONTENDED_IDS` under a scheduler whose
     lock :data:`CARRIER` holds; ``prd_lanes_queueless`` lays out no escalation
     queue, so its view is a lower bound that still draws every row. Every /prds
@@ -910,6 +912,7 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             schedulers: Mapping[str, Mapping[str, Any] | None] | None = None,
             ledger_readable: bool = True,
             lineage_fails: bool = False,
+            lineage_lapses: bool = False,
             contended: bool = False,
             tasks_body: str | None = None,
             queue: bool = True,
@@ -927,7 +930,13 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             with _canned_roots(
                 client, workdir / name, substrates, schedulers=schedulers, furnish=furnish,
             ) as render_tasks:
-                bodies[name] = render_prds_settled(client, T0)
+                if lineage_lapses:
+                    render_prds_settled(client, T0)
+                    substrate.fail_when = _lineage_read
+                    with patch.object(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0):
+                        bodies[name] = render_prds_settled(client, T0)
+                else:
+                    bodies[name] = render_prds_settled(client, T0)
                 if tasks_body is not None:
                     bodies[tasks_body] = render_tasks(T0)
 
@@ -935,6 +944,7 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         serve('prd_lanes_scheduler_offline', schedulers={LANES_ROOT: None})
         serve('prd_lanes_runs_db_unreadable', ledger_readable=False)
         serve('prd_lanes_lineage_failed', lineage_fails=True)
+        serve('prd_lanes_lineage_lapsed', lineage_lapses=True)
         serve(
             'prd_lanes_contended', contended=True,
             schedulers={LANES_ROOT: _CARRIER_HOLDS_LOCKED_MODULE},

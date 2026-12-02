@@ -106,7 +106,7 @@ async def acquire_population(
     lineage = aged_at(lineage, now)
     rows = aged_at(snapshot.rows, now)
     known = known_statuses(snapshot)
-    if lineage.value is None or known is None:
+    if lineage.value is None or known is None or lineage.as_of is None or rows.as_of is None:
         return unknown_datum(
             '; '.join(_named_reasons(lineage, rows)),
             max(lineage.freshness_bound_seconds, rows.freshness_bound_seconds),

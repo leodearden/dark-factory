@@ -125,10 +125,10 @@ def _snapshot(known=KNOWN, *, as_of=NOW - timedelta(seconds=5)):
     )
 
 
-def _substrate(**overrides) -> CannedMCP:
-    truth = {1: 'done', 2: 'cancelled', 3: 'done', 4: 'review', 6: 'review', 7: 'pending'}
-    truth.update(overrides)
-    return CannedMCP(status_map=truth)
+def _substrate() -> CannedMCP:
+    return CannedMCP(
+        status_map={1: 'done', 2: 'cancelled', 3: 'done', 4: 'review', 6: 'review', 7: 'pending'},
+    )
 
 
 async def _acquire(canned, dummy_client, dummy_config, *, lineage=None, snapshot=None):

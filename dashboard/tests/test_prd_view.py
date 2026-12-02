@@ -576,7 +576,7 @@ def test_an_unknown_population_makes_an_unknown_view_with_its_reason():
 
 
 def test_a_stale_population_makes_a_stale_view_naming_it():
-    population = Datum(
+    population: Datum[Mapping[int, str]] = Datum(
         MappingProxyType(STATUS_MAP), SNAPSHOT_AS_OF, DatumState.STALE,
         'population confirmation read exceeded its 4.4s budget', SNAPSHOT_BOUND,
     )
