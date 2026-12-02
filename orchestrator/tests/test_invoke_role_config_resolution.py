@@ -60,7 +60,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.workflow import TaskWorkflow
+from orchestrator.workflow import _RESETTLED_ADJUDICATOR, TaskWorkflow
 
 # ---------------------------------------------------------------------------
 # Fixtures -- mirrors test_agent_capability_wiring.py's git_repo/git_ops/
@@ -239,6 +239,48 @@ class TestInvokeReviewerVariantOverrideStaysGreen:
         assert call_kwargs.get('effort') == 'max'
         assert call_kwargs.get('timeout_seconds') == 555.0
         assert call_kwargs.get('backend') == 'gemini'
+
+
+@pytest.mark.asyncio
+class TestInvokeResettledAdjudicatorTimeout:
+    """The production ``_RESETTLED_ADJUDICATOR`` role (task 7382) resolves its
+    per-role ceiling from its own ``timeouts.resettled_adjudicator`` field
+    rather than inheriting the 7200 s ``invocation_timeout`` fallback.
+
+    Imports the real role object so a rename of it cannot leave these green.
+    """
+
+    async def test_resettled_adjudicator_resolves_own_timeouts_field(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo),
+            timeouts=TimeoutsConfig(resettled_adjudicator=321.0),
+        )
+
+        call_kwargs, _workflow = await _invoke_probe(
+            _RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('timeout_seconds') == 321.0, (
+            f"Expected timeout_seconds==321.0 (timeouts.resettled_adjudicator) "
+            f"but got {call_kwargs.get('timeout_seconds')!r}. The adjudicator "
+            "must not fall back to invocation_timeout."
+        )
+
+    @pytest.mark.usefixtures('code_default_config')
+    async def test_stock_config_bounds_adjudicator_at_shipped_ceiling(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(**_base_config_kwargs(git_repo))
+
+        call_kwargs, _workflow = await _invoke_probe(
+            _RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('timeout_seconds') == 1200.0
+        assert TimeoutsConfig().resettled_adjudicator == 1200.0
+        assert call_kwargs.get('timeout_seconds') < config.invocation_timeout
 
 
 # ---------------------------------------------------------------------------
