@@ -27,9 +27,10 @@ import asyncio
 import json
 import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -39,9 +40,11 @@ from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.safe_io import atomic_write_text
 
 from fused_memory.backends.falkor_indices import (
+    await_index_catalog_settled,
     expected_index_set,
     plan_index_statements,
     range_create_statement,
+    read_index_records,
 )
 from fused_memory.backends.falkor_string_bounds import exact_string_upper_bound
 from fused_memory.config.falkordb_endpoints import (
@@ -87,6 +90,7 @@ EXACT_UUID = (
     + ' RETURN count(n)'
 )
 COUNT_READ_TIMEOUT_MS = 300_000
+INDEX_SETTLE_TIMEOUT_S = 60.0
 EXIT_REFUSED = 2
 
 
@@ -183,7 +187,14 @@ class StringRangeProbe:
     exact_plan: tuple[str, ...]
 
 
-async def probe_string_range(client: Any, *, graph_name: str) -> StringRangeProbe:
+async def settle_indexes(graph: Any) -> None:
+    """Wait until every index on *graph* is OPERATIONAL: a read during construction is not an index read."""
+    await await_index_catalog_settled(partial(read_index_records, graph), graph_name=graph.name,
+                                      timeout_s=INDEX_SETTLE_TIMEOUT_S)
+
+
+async def probe_string_range(client: Any, *, graph_name: str,
+                             settle: Callable[[Any], Awaitable[None]] = settle_indexes) -> StringRangeProbe:
     await _refuse_existing(client, {graph_name})
     graph = client.select_graph(graph_name)
     params = {'start': WINDOW_START, 'end': WINDOW_END}
@@ -197,6 +208,7 @@ async def probe_string_range(client: Any, *, graph_name: str) -> StringRangeProb
             await graph.query(SEED_WINDOW_EDGE, {'a': str(uuid.uuid4()), 'b': str(uuid.uuid4()),
                                                  'u': edge_uuid, 'v': valid_at})
             seeded[edge_uuid] = valid_at
+        await settle(graph)
         raw = await graph.ro_query(RAW_WINDOW + 'e.uuid', params)
         exact = await graph.ro_query(EXACT_WINDOW + 'e.uuid', params)
         truth = {edge for edge, valid_at in seeded.items() if WINDOW_START <= valid_at <= WINDOW_END}

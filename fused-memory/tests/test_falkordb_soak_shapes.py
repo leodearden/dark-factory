@@ -9,7 +9,13 @@ import contextlib
 from pathlib import Path
 
 import pytest
-from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif, unique_graph_name
+from _fm_falkor_live import (
+    FALKOR_HOST,
+    FALKOR_PORT,
+    await_index_operational,
+    falkor_skipif,
+    unique_graph_name,
+)
 from _fm_helpers import load_script_module
 from falkordb.asyncio import FalkorDB
 from redis.exceptions import ResponseError
@@ -193,7 +199,9 @@ class TestStringRangeProbeLive:
         name = unique_graph_name('12459_string_range')
         client = FalkorDB(host=FALKOR_HOST, port=FALKOR_PORT)
         try:
-            probe = await _mod.probe_string_range(client, graph_name=name)
+            probe = await _mod.probe_string_range(
+                client, graph_name=name, settle=lambda graph: await_index_operational(graph, timeout_s=30.0),
+            )
 
             assert probe.verdict.truth == 9
             assert probe.verdict.exact == probe.verdict.truth
