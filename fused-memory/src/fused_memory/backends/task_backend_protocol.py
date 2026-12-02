@@ -103,6 +103,12 @@ class TaskBackendProtocol(Protocol):
         """Return ``{id_str: status_str}`` without decoding metadata columns."""
         ...
 
+    async def get_status_counts(
+        self, project_root: str, tag: str | None = None,
+    ) -> dict[str, int]:
+        """Return ``{status: n}`` per-status task counts from one read; ``NULL`` counts as ``'unknown'``."""
+        ...
+
     async def get_task_facts(
         self, ids: Sequence[str], project_root: str,
     ) -> dict[str, TaskFactsRow]:

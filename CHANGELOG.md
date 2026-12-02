@@ -70,6 +70,10 @@ ordinary combine path, under every combine guard.
   under `curator-v1` stop resolving, and the in-code baseline is used until
   they are re-pinned.
 
+#### A status-count read for census callers (task 9309)
+
+- fused-memory's new `get_status_counts(project_root, tag=None)` MCP read returns `{'counts': {status: n}, 'total': n}` from one SQL `GROUP BY`. A `NULL` status counts as `'unknown'`. It is the preferred census read for count-only callers, who before had to page the whole `get_statuses` map (task 9309).
+
 #### Held follow-ups are promoted (task 8418)
 
 A held follow-up now leaves the hold by promotion: one write drops its holder
