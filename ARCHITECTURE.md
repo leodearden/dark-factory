@@ -768,7 +768,7 @@ and are not restated here.
   any other record to L1 (§6 has the full predicate). A newer live workflow
   on the same task does not keep a prior incarnation's L0 alive. The two are easily conflated — one reaps
   directories, the other reaps queue rows.
-- **Retry caps** bound every retryable failure mode (`requeue_cap=3`,
+- **Retry caps** bound every retryable failure mode (`requeue_cap=10`,
   `transient_requeue_cap=10`, `max_consecutive_infra_resumes=3`,
   `max_consecutive_merge_thrash=2`, `max_failure_signature_repeat=3`) — past
   the cap, the task escalates instead of looping.
