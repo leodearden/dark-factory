@@ -572,6 +572,17 @@ def reconstruct_merge_request(
 # ---------------------------------------------------------------------------
 
 
+def _finalized_done(event_store: Any, request_id: str) -> bool:
+    """Whether any run already wrote a 'done' ``merge_finalized`` for *request_id*.
+
+    A failed read raises rather than reading as a miss, so the caller declines.
+    """
+    latest = event_store.latest_merge_finalized(
+        request_id=request_id, cross_run=True, fire_safe=False,
+    )
+    return latest is not None and latest['state'] == 'done'
+
+
 async def _finalize_dropped_landing(
     record: PersistedMergeRequest,
     branch: QueuedBranch,
@@ -584,12 +595,17 @@ async def _finalize_dropped_landing(
 
     A SIGTERM between a landing's advance and its resolve leaves the request
     journaled and never finalized (task 7810).  Its write-ahead
-    :class:`~orchestrator.merge_lane.landed_outbox.LandedRow` proves that THIS
-    request advanced main only when the row names the same ``request_id`` and
-    its ``advanced_sha`` is on *main_branch*.  Any other already-on-main drop
+    :class:`~orchestrator.merge_lane.landed_outbox.LandedRow` proves that this
+    request's own merge commit reached main only when the row names the same
+    ``request_id`` and its ``advanced_sha`` is on *main_branch*; a successor
+    stacked on that commit may have carried it there, which is still the
+    'done' the live path would have resolved.  Any other already-on-main drop
     (a train, a coalesced landing, a manual merge, a stale row of an earlier
-    request of the task) emits nothing.  Fail-open: an error is logged and
-    reads as not emitted.  Returns whether the row was emitted.
+    request of the task) emits nothing, and so does a request some run already
+    finalized 'done' (its live resolve wrote the row but the journal removal
+    failed), which would otherwise count one landing twice.  Fail-open: an
+    error, a failed read of the earlier rows included, is logged and reads as
+    not emitted.  Returns whether the row was emitted.
     """
     if event_store is None or landed_lookup is None:
         return False
@@ -598,6 +614,8 @@ async def _finalize_dropped_landing(
         if row is None or row.request_id != record.request_id:
             return False
         if not await git_ops.is_ancestor(row.advanced_sha, main_branch):
+            return False
+        if _finalized_done(event_store, record.request_id):
             return False
         outcome = MergeOutcome(
             'done', merge_sha=row.advanced_sha, landed_via_chain=row.landed_via_chain,
@@ -657,8 +675,8 @@ async def recover_pending_merges(
         - ``git_ops.is_ancestor(full_branch, main_branch)`` is ``True``
           (branch already landed on main — idempotency guard; when the
           request's landed-outbox row read through *landed_lookup* proves
-          THIS request advanced main, the drop also emits its
-          ``merge_finalized`` 'done', see :func:`_finalize_dropped_landing`), OR
+          this request's own merge commit reached main, the drop also emits
+          its ``merge_finalized`` 'done', see :func:`_finalize_dropped_landing`), OR
         - The persisted worktree path no longer exists on disk
           (pruned by crash cleanup / redeploy — drop so the scheduler can
           rediscover and re-dispatch through normal channels).

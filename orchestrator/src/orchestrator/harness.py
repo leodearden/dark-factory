@@ -13793,8 +13793,9 @@ class Harness:
 
         Delegates to ``recover_pending_merges`` which:
         - Drops records whose branch is missing or already landed on main.
-          A dropped request already on main whose landed-outbox row proves it
-          advanced main gets its ``merge_finalized`` 'done' (task 7810).  The
+          A dropped request already on main whose landed-outbox row proves its
+          own merge commit reached main gets its ``merge_finalized`` 'done'
+          (task 7810), unless a run already finalized it 'done'.  The
           row is read through ``landed_lookup=MergeProvenance.lookup``, which
           the merge worker binds at startup step 1b, before this step (1c0a);
           unbound, the lookup returns None and the drop stays silent.
