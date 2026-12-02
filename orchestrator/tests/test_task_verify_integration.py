@@ -80,11 +80,11 @@ from _workflow_helpers import (
 )
 from _xdist_crash_fixtures import XDIST_WORKER_CRASH_OUTPUT
 
+from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason, cold_fallback_sentinel
 from orchestrator.config import load_config
 from orchestrator.event_store import EventType
 from orchestrator.remote_gate import local_gate_identity
 from orchestrator.task_verify_lane import LANE_ROOT_MARKER
-from orchestrator.task_verify_lane_alarm import degraded_lane_sentinel
 from orchestrator.task_verify_run import prepare_task_verify_worktree
 from orchestrator.task_verify_spec import (
     build_task_verify_spec,
@@ -1184,7 +1184,7 @@ class TestTaskVerifyLanes:
                 datetime.fromisoformat(sidecar['recorded_at'])
 
     @_CLI_TIMEOUT
-    async def test_lanes_a_lane_root_without_its_marker_degrades_every_dispatch_and_the_second_files_one_l1(
+    async def test_lanes_a_lane_root_without_its_marker_files_one_l1_at_the_first_dispatch_and_the_second_appends(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         lane_root = tmp_path / 'lanes'
@@ -1195,14 +1195,23 @@ class TestTaskVerifyLanes:
             await create_server_kwargs(scene.harness)
 
             first = await scene.call([scene.module(MODULE)], attempt_id=1)
-            second = await scene.call([scene.module(MODULE)], attempt_id=2)
 
             assert first.passed, first.summary
+            [alarm] = scene.escalations('cold_build_fallback')
+            assert alarm.task_id == cold_fallback_sentinel(
+                ColdFallbackSite.TASK_VERIFY_LANE, ShortfallReason.LANE_ROOT_UNAVAILABLE,
+            )
+            assert alarm.level == 1
+            assert LAPTOP in alarm.detail
+
+            second = await scene.call([scene.module(MODULE)], attempt_id=2)
+
             assert second.passed, second.summary
             for attempt_id in (1, 2):
                 assert _lane_facts(scene.sidecar(attempt_id)) == (
                     LAPTOP, '', False, 'lane_root_unavailable',
                 )
-            [alarm] = scene.escalations('infra_issue')
-            assert alarm.task_id == degraded_lane_sentinel(LAPTOP)
-            assert alarm.level == 1
+            [appended] = scene.escalations('cold_build_fallback')
+            assert (appended.id, appended.dedupe_count) == (alarm.id, 1)
+            assert scene.escalations('infra_issue') == []
+            assert len(scene.events(EventType.cold_build_fallback)) == 2
