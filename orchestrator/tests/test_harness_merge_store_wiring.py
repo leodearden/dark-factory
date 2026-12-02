@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from orchestrator.harness import Harness
+from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.queue_store import MergeQueueStore, PersistedMergeRequest
 
 # ---------------------------------------------------------------------------
@@ -155,6 +156,17 @@ class TestStartMergeWorkerInjectsMergeStore:
 # ---------------------------------------------------------------------------
 
 
+async def _recover_through_spy(h: Harness) -> AsyncMock:
+    """Run *h*'s startup recovery against a spied ``recover_pending_merges``."""
+    with patch('orchestrator.harness.recover_pending_merges',
+               new=AsyncMock(return_value={
+                   'recovered': 0, 'dropped': 0, 'coalesced': 0, 'requests': [],
+               }),
+               ) as mock_recover:
+        await h._recover_pending_merges()
+    return mock_recover
+
+
 @pytest.mark.asyncio
 class TestRecoverPendingMergesDelegates:
     """harness._recover_pending_merges() delegates to recover_pending_merges."""
@@ -175,10 +187,7 @@ class TestRecoverPendingMergesDelegates:
         h = _build_harness(mock_orch_config)
         h.event_store = None
 
-        with patch('orchestrator.harness.recover_pending_merges',
-                   new=AsyncMock(return_value={'recovered': 0, 'dropped': 0, 'requests': []}),
-                   ) as mock_recover:
-            await h._recover_pending_merges()
+        mock_recover = await _recover_through_spy(h)
 
         assert mock_recover.called, '_recover_pending_merges did not call recover_pending_merges'
         call_args = mock_recover.call_args
@@ -228,12 +237,7 @@ class TestRecoverPendingMergesDelegates:
         h = _build_harness(mock_orch_config)
         h.event_store = None
 
-        with patch('orchestrator.harness.recover_pending_merges',
-                   new=AsyncMock(return_value={
-                       'recovered': 0, 'dropped': 0, 'coalesced': 0, 'requests': [],
-                   }),
-                   ) as mock_recover:
-            await h._recover_pending_merges()
+        mock_recover = await _recover_through_spy(h)
 
         assert mock_recover.called, (
             '_recover_pending_merges did not call recover_pending_merges'
@@ -244,3 +248,28 @@ class TestRecoverPendingMergesDelegates:
             'shared in-flight registry the live submit path uses); '
             f'got {kw.get("registry")!r}'
         )
+
+    async def test_recovery_reads_the_workers_landed_outbox(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        """Startup recovery reads landed rows through MergeProvenance (task 7810),
+        so a journaled request already on main whose row proves it advanced main
+        is finalized.  conftest's autouse ``_isolated_merge_provenance`` rebinds
+        a fresh outbox for every test, so this binding does not leak."""
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+        row = LandedRow(
+            task_id='7810', branch_tip_sha='sha-tip', advanced_sha='sha-adv',
+            landed_at=0.0, request_id='mr-7810',
+        )
+        outbox = LandedOutbox(tmp_path / 'landed_outbox.json')
+        outbox.record(row)
+        MergeProvenance.bind(outbox)
+
+        lookup = (await _recover_through_spy(h)).call_args.kwargs.get('landed_lookup')
+
+        assert callable(lookup), (
+            f'wrapper must forward landed_lookup=MergeProvenance.lookup; got {lookup!r}'
+        )
+        assert lookup('7810') == row
+        assert lookup('unknown') is None
