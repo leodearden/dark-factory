@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -19,7 +20,7 @@ from _curator_helpers import CuratorLlm, pooled_task_ids
 from _submit_stack import Stack, built_stack
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
-from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
+from shared.followup_hold_records import FINDING_SET_HOLD_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, item_key
 
 from fused_memory.middleware.curator_types import render_declared_scope
@@ -31,6 +32,8 @@ _I2 = {'summary': 'The cache key ignores the tenant', 'files': ['src/app/b.py']}
 _I3 = {'summary': 'The lock is never released on error', 'files': ['src/app/c.py']}
 _BUNDLE_ITEMS = (_I1, _I2, _I3)
 _I4 = {'summary': 'The retry budget is read twice per attempt', 'files': ['src/app/a.py']}
+_I5 = {'summary': 'The tenant id leaks into the log line', 'files': ['src/app/b.py']}
+_I6 = {'summary': 'The lock timeout is hard-coded', 'files': ['src/app/c.py']}
 _REWRITE = {
     'title': 'Harden the src/app request path',
     'description': 'The request-path follow-ups as one task.',
@@ -196,7 +199,64 @@ async def _started_parent(stack: Stack) -> str:
 
 async def _assert_held(stack: Stack, task_id: str, holder: str) -> None:
     assert holder in await stack.dependencies(task_id), task_id
-    assert str((await stack.metadata(task_id))[FOLLOWUP_HOLD_METADATA_KEY]['holder']) == holder, task_id
+    hold = (await stack.metadata(task_id))[FOLLOWUP_HOLD_METADATA_KEY]
+    assert (str(hold['holder']), hold.get('promoted')) == (holder, None), (task_id, hold)
+
+
+async def _assert_unheld(stack: Stack, task_id: str, holder: str) -> None:
+    assert holder not in await stack.dependencies(task_id), task_id
+    assert FOLLOWUP_HOLD_METADATA_KEY not in await stack.metadata(task_id), task_id
+
+
+async def _promoted_by(stack: Stack, task_id: str, holder: str) -> tuple[str, str | None]:
+    """The (by, ref) of *task_id*'s promotion, once its holder edge is asserted gone."""
+    assert holder not in await stack.dependencies(task_id), task_id
+    promotion = (await stack.metadata(task_id))[FOLLOWUP_HOLD_METADATA_KEY].get('promoted')
+    assert promotion is not None, task_id
+    return promotion['by'], promotion.get('ref')
+
+
+async def _assert_ready(stack: Stack, task_id: str) -> None:
+    """A dispatch candidate: pending, with every dependency satisfied by the scheduler's own predicate."""
+    assert (await stack.row(task_id))['status'] == 'pending', task_id
+    assert await stack.dependencies_satisfied(task_id), (task_id, await stack.dependencies(task_id))
+
+
+async def _landed_parent(stack: Stack) -> str:
+    parent = await _started_parent(stack)
+    await _land(stack, parent)
+    return parent
+
+
+async def _file_held(stack: Stack, parent: str, item: dict[str, Any]) -> str:
+    """A low follow-up of *parent* carrying the one *item*, asserted born held."""
+    held = await stack.file_normal(
+        title=item['summary'], description=f'{item["summary"]}: one observation.', priority='low',
+        metadata=_followup_bundle(parent, item),
+    )
+    [holder] = await stack.holder_ids()
+    await _assert_held(stack, held, holder)
+    return held
+
+
+async def _file_medium(stack: Stack, title: str) -> str:
+    return await stack.file_normal(
+        title=title, description=f'{title}: ordinary work.', priority='medium', metadata={'files': list(_AREA_FILES)},
+    )
+
+
+def _finding_set_member(title: str) -> dict[str, Any]:
+    return {
+        'title': title, 'description': f'{title}: one member of a finding set.', 'priority': 'low',
+        'metadata': {
+            'source': 'review-all', 'x_finding_key': ['fk-7b'],
+            FINDING_SET_HOLD_METADATA_KEY: {'ruling': 'Leo 2026-12-02 on fk-7b'}, 'files': list(_AREA_FILES),
+        },
+    }
+
+
+async def _promoted_events(stack: Stack) -> list[dict[str, Any]]:
+    return await stack.events(EventType.followup_promoted)
 
 
 @pytest.mark.asyncio
@@ -391,3 +451,242 @@ async def test_row_16_the_holder_is_in_no_pool_stream_and_never_a_combine_target
     assert resolved.get('status') == 'created', resolved
     assert str(resolved['task_id']) != holder
     assert await stack.row(holder) == holder_before
+
+
+@pytest.mark.asyncio
+async def test_row_7_a_medium_a_planned_and_a_cited_followup_are_not_held(gate: tuple[Stack, CuratorLlm]) -> None:
+    stack, _llm = gate
+    parent, _bundle, holder = await _scenario_one(stack)
+
+    medium = await stack.file_normal(
+        title='The retry budget is unnamed', description='A medium follow-up.', priority='medium',
+        metadata=_followup_bundle(parent, _I4),
+    )
+    planned = await stack.file_planned(
+        title='PRD leaf: name the retry budget', description='A planning-mode follow-up.', priority='low',
+        metadata={**_followup_bundle(parent, _I5), 'prd_path': 'plans/retry-budget-prd.md'},
+    )
+    cited = await stack.file_normal(
+        title='The tenant leaks into the log', description='A cited follow-up.', priority='low',
+        metadata={**_followup_bundle(parent, _I6), 'x_finding_key': ['fk-7']},
+    )
+
+    for task_id in (medium, planned, cited):
+        await _assert_unheld(stack, task_id, holder)
+
+
+@pytest.mark.asyncio
+async def test_row_7b_a_finding_set_member_is_held_on_both_filing_paths(gate: tuple[Stack, CuratorLlm]) -> None:
+    stack, _llm = gate
+
+    ticketed = await stack.file_normal(**_finding_set_member('Step 1: add the public name'))
+    planned = await stack.file_planned(**_finding_set_member('Step 2: judge.py imports it'))
+
+    [holder] = await stack.holder_ids()
+    held_events = await stack.events(EventType.followup_held)
+    for task_id in (ticketed, planned):
+        await _assert_held(stack, task_id, holder)
+        assert {'task_id': task_id, 'holder_id': holder} in held_events, held_events
+    _ok(await stack.call('commit_planning', task_ids=planned))
+    assert (await stack.row(planned))['status'] == 'pending'
+    await _assert_held(stack, planned, holder)
+
+
+@pytest.mark.asyncio
+async def test_row_8_an_edge_from_a_pending_task_promotes_the_held_task(gate: tuple[Stack, CuratorLlm]) -> None:
+    stack, _llm = gate
+    parent, bundle, holder = await _scenario_one(stack)
+    await _land(stack, parent)
+    new = await _file_medium(stack, 'Wire the retry budget into the client')
+    pending_since = (await stack.metadata(bundle)).get('pending_since')
+
+    _ok(await stack.call('add_dependency', id=new, depends_on=bundle))
+
+    assert await _promoted_by(stack, bundle, holder) == ('dependent', new)
+    assert (await stack.metadata(bundle)).get('pending_since') == pending_since
+    assert await _promoted_events(stack) == [{'task_id': bundle, 'by': 'dependent', 'ref': new}]
+    await _assert_ready(stack, bundle)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['in-progress', 'blocked'])
+async def test_row_8b_an_edge_from_an_in_progress_or_blocked_task_promotes_the_held_task(
+    gate: tuple[Stack, CuratorLlm], status: str,
+) -> None:
+    stack, _llm = gate
+    _parent, bundle, holder = await _scenario_one(stack)
+    dependent = await _file_medium(stack, 'Wire the retry budget into the client')
+    _ok(await stack.call('set_task_status', id=dependent, status=status))
+    assert (await stack.row(dependent))['status'] == status
+
+    _ok(await stack.call('add_dependency', id=dependent, depends_on=bundle))
+
+    assert await _promoted_by(stack, bundle, holder) == ('dependent', dependent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('flip', ['commit_planning', 'set_task_status', 'deferral_sweep'])
+async def test_row_9_a_planned_dependent_promotes_the_held_task_when_it_flips_to_pending(
+    gate: tuple[Stack, CuratorLlm], flip: str,
+) -> None:
+    stack, _llm = gate
+    _parent, bundle, holder = await _scenario_one(stack)
+    dependent = await stack.file_planned(
+        title='PRD leaf: ship the retry budget', description='A planning-mode task.', priority='medium',
+        metadata={'files': list(_AREA_FILES)},
+    )
+    assert (await stack.row(dependent))['status'] == 'deferred'
+
+    _ok(await stack.call('add_dependency', id=dependent, depends_on=bundle))
+
+    await _assert_held(stack, bundle, holder)
+    assert await _promoted_events(stack) == []
+    if flip == 'commit_planning':
+        _ok(await stack.call('commit_planning', task_ids=dependent))
+    elif flip == 'set_task_status':
+        _ok(await stack.call('set_task_status', id=dependent, status='pending'))
+    else:
+        _ok(await stack.call(
+            'set_task_status', id=dependent, status='pending', client_op_id=f'deferral-sweep-{uuid.uuid4()}',
+        ))
+    assert (await stack.row(dependent))['status'] == 'pending'
+    assert await _promoted_by(stack, bundle, holder) == ('dependent', dependent)
+
+
+@pytest.mark.asyncio
+async def test_row_9b_a_cited_held_task_promotes_its_held_dependency_and_waits_for_it_to_land(
+    gate: tuple[Stack, CuratorLlm],
+) -> None:
+    stack, _llm = gate
+    parent = await _landed_parent(stack)
+    upstream = await _file_held(stack, parent, _I1)
+    cited = await _file_held(stack, parent, _I2)
+    [holder] = await stack.holder_ids()
+
+    _ok(await stack.call('add_dependency', id=cited, depends_on=upstream))
+    await _assert_held(stack, cited, holder)
+    await _assert_held(stack, upstream, holder)
+
+    _ok(await stack.call('update_task', id=cited, metadata={'x_finding_key': ['fk-9b']}, metadata_mode='additive'))
+    assert await _promoted_by(stack, cited, holder) == ('citation', 'fk-9b')
+    assert await _promoted_by(stack, upstream, holder) == ('dependent', cited)
+    assert (await stack.row(upstream))['status'] == 'pending'
+    assert not await stack.dependencies_satisfied(cited)
+
+    await _land(stack, upstream)
+    await _assert_ready(stack, cited)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('settled', ['done', 'cancelled'])
+async def test_row_9c_a_settled_dependent_promotes_the_held_task_only_when_reopened(
+    gate: tuple[Stack, CuratorLlm], settled: str,
+) -> None:
+    stack, _llm = gate
+    _parent, bundle, holder = await _scenario_one(stack)
+    dependent = await _file_medium(stack, 'Wire the retry budget into the client')
+    if settled == 'done':
+        await _land(stack, dependent)
+    else:
+        _ok(await stack.call('set_task_status', id=dependent, status='cancelled'))
+    assert (await stack.row(dependent))['status'] == settled
+
+    _ok(await stack.call('add_dependency', id=dependent, depends_on=bundle))
+    await _assert_held(stack, bundle, holder)
+
+    _ok(await stack.call(
+        'set_task_status', id=dependent, status='pending', reopen_reason='reopened: the retry budget regressed',
+    ))
+    assert (await stack.row(dependent))['status'] == 'pending'
+    assert await _promoted_by(stack, bundle, holder) == ('dependent', dependent)
+
+
+@pytest.mark.asyncio
+async def test_row_10_an_edge_between_two_held_followups_promotes_neither(gate: tuple[Stack, CuratorLlm]) -> None:
+    stack, _llm = gate
+    parent, bundle, holder = await _scenario_one(stack)
+    other = await _file_held(stack, parent, _I4)
+
+    _ok(await stack.call('add_dependency', id=other, depends_on=bundle))
+
+    await _assert_held(stack, bundle, holder)
+    await _assert_held(stack, other, holder)
+    assert await _promoted_events(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_row_11_citing_a_held_task_promotes_it_by_citation(gate: tuple[Stack, CuratorLlm]) -> None:
+    stack, _llm = gate
+    _parent, bundle, holder = await _scenario_one(stack)
+
+    _ok(await stack.call('update_task', id=bundle, metadata={'x_finding_key': ['fk-11']}, metadata_mode='additive'))
+
+    assert await _promoted_by(stack, bundle, holder) == ('citation', 'fk-11')
+
+
+@pytest.mark.asyncio
+async def test_row_11b_citing_a_finding_set_member_defers_until_a_human_removes_the_holder_edge(
+    gate: tuple[Stack, CuratorLlm],
+) -> None:
+    stack, _llm = gate
+    member = await stack.file_normal(**_finding_set_member('Step 1: add the public name'))
+    [holder] = await stack.holder_ids()
+
+    _ok(await stack.call(
+        'update_task', id=member, metadata={'x_finding_key': ['fk-7b', 'fk-11b']}, metadata_mode='additive',
+    ))
+
+    await _assert_held(stack, member, holder)
+    [deferred] = await stack.events(EventType.followup_promotion_deferred)
+    assert (deferred['guard'], deferred['by']) == ('finding_set_hold', 'citation'), deferred
+    _ok(await stack.call('remove_dependency', id=member, depends_on=holder))
+    by, _ref = await _promoted_by(stack, member, holder)
+    assert by == 'human'
+
+
+@pytest.mark.asyncio
+async def test_row_13_a_human_removing_the_holder_edge_makes_the_task_ready(gate: tuple[Stack, CuratorLlm]) -> None:
+    stack, _llm = gate
+    parent = await _landed_parent(stack)
+    held = await _file_held(stack, parent, _I1)
+    [holder] = await stack.holder_ids()
+
+    _ok(await stack.call('remove_dependency', id=held, depends_on=holder))
+
+    by, ref = await _promoted_by(stack, held, holder)
+    assert by == 'human'
+    assert await _promoted_events(stack) == [{'task_id': held, 'by': 'human', 'ref': ref}]
+    await _assert_ready(stack, held)
+
+
+@pytest.mark.asyncio
+async def test_row_14b_setting_trigger_met_on_the_holder_is_refused(gate: tuple[Stack, CuratorLlm]) -> None:
+    stack, _llm = gate
+    _parent, _bundle, holder = await _scenario_one(stack)
+
+    answer = await stack.call('update_task', id=holder, metadata={'trigger_met': True})
+
+    assert answer.get('error_type') == 'FollowupHolderProtectedError', answer
+    metadata = await stack.metadata(holder)
+    assert 'trigger_met' not in metadata
+    assert metadata['deferred_watch']
+
+
+@pytest.mark.asyncio
+async def test_row_15_releasing_the_holder_promotes_its_three_held_tasks_by_human(
+    gate: tuple[Stack, CuratorLlm],
+) -> None:
+    stack, _llm = gate
+    parent = await _landed_parent(stack)
+    held = [await _file_held(stack, parent, item) for item in _BUNDLE_ITEMS]
+    [holder] = await stack.holder_ids()
+
+    _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
+
+    assert (await stack.row(holder))['status'] == 'cancelled'
+    for task_id in held:
+        assert holder not in await stack.dependencies(task_id), task_id
+        await _assert_ready(stack, task_id)
+    events = await _promoted_events(stack)
+    assert sorted(event['task_id'] for event in events) == sorted(held), events
+    assert [event['by'] for event in events] == ['human'] * 3, events
