@@ -1,0 +1,39 @@
+{
+  "command": "FALKOR_HOST=127.0.0.1 FALKOR_PORT=<port> uv run --project fused-memory pytest fused-memory/tests/test_falkor_string_upper_bounds.py -m integration -p no:cacheprovider",
+  "servers": {
+    "v418": {
+      "container": "falkordb-soak-12459-v418 (4.18.0 control)",
+      "tests": 7,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "timestamp": "2026-12-02T15:58:23.295125+00:00",
+      "cases": {
+        "TestExactStringUpperBoundLiveFalkorDB::test_lower_bound_keeps_the_range_index": "passed",
+        "TestExactStringUpperBoundLiveFalkorDB::test_window_with_exact_upper_bound_matches_ground_truth": "passed",
+        "TestPreviousEpisodeReadLiveFalkorDB::test_previous_episodes_precede_the_reference_time": "passed",
+        "TestPreviousEpisodeReadLiveFalkorDB::test_reference_after_every_episode_returns_the_newest": "passed",
+        "TestPreviousEpisodeReadLiveFalkorDB::test_reference_time_is_inclusive": "passed",
+        "TestQueryEdgesByTimeRangeLiveFalkorDB::test_both_bounds_are_inclusive": "passed",
+        "TestQueryEdgesByTimeRangeLiveFalkorDB::test_returns_exactly_the_edges_in_the_window": "passed"
+      }
+    },
+    "v621": {
+      "container": "falkordb-soak-12459-v621 (6.2.1-redis)",
+      "tests": 7,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "timestamp": "2026-12-02T15:57:54.514239+00:00",
+      "cases": {
+        "TestExactStringUpperBoundLiveFalkorDB::test_lower_bound_keeps_the_range_index": "passed",
+        "TestExactStringUpperBoundLiveFalkorDB::test_window_with_exact_upper_bound_matches_ground_truth": "passed",
+        "TestPreviousEpisodeReadLiveFalkorDB::test_previous_episodes_precede_the_reference_time": "passed",
+        "TestPreviousEpisodeReadLiveFalkorDB::test_reference_after_every_episode_returns_the_newest": "passed",
+        "TestPreviousEpisodeReadLiveFalkorDB::test_reference_time_is_inclusive": "passed",
+        "TestQueryEdgesByTimeRangeLiveFalkorDB::test_both_bounds_are_inclusive": "passed",
+        "TestQueryEdgesByTimeRangeLiveFalkorDB::test_returns_exactly_the_edges_in_the_window": "passed"
+      }
+    }
+  }
+}
