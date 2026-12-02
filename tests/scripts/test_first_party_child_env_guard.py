@@ -29,7 +29,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SPAWN_CALLEES = frozenset(
     {'run', 'Popen', 'call', 'check_call', 'check_output', 'create_subprocess_exec'},
 )
-_ENV_BLIND_FLAG = re.compile(r'-[bBdhiOPqsSuvVx]*[IE][bBdEhiIOPqsSuvVx]*')
+_OPTION_CLUSTER = re.compile(r'-(?P<flags>[bBdEhiIOPqRsSuvVx]*)(?:(?P<option>[cm])(?P<inline>.*))?', re.DOTALL)
+_ENV_BLIND_FLAGS = frozenset('IE')
 _VENDORED_PARTS = frozenset({'graphiti', 'mem0', 'taskmaster-ai'})
 MIN_FIRST_PARTY_CHILDREN = 30
 _UNIT_PACKAGES = frozenset({'escalation', 'shared', 'orchestrator'})
@@ -70,6 +71,26 @@ def _terminal_name(node: ast.expr) -> str | None:
     return None
 
 
+def _unread_binding(node: ast.AST, assigned_targets: set[int]) -> str | None:
+    """The name *node* binds to a value no readable assignment spells, if it binds one."""
+    match node:
+        case ast.Name(id=name, ctx=ast.Store()) if id(node) not in assigned_targets:
+            return name
+        case ast.arg(arg=name):
+            return name
+        case (
+            ast.ExceptHandler(name=str() as name)
+            | ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name)
+            | ast.MatchAs(name=str() as name) | ast.MatchStar(name=str() as name)
+            | ast.MatchMapping(rest=str() as name)
+        ):
+            return name
+        case ast.alias(name=imported, asname=asname) if imported != '*':
+            return asname or imported.partition('.')[0]
+        case _:
+            return None
+
+
 def _name_bindings(tree: ast.Module) -> dict[str, list[ast.expr | None]]:
     bindings: dict[str, list[ast.expr | None]] = {}
     assigned_targets: set[int] = set()
@@ -86,13 +107,8 @@ def _name_bindings(tree: ast.Module) -> dict[str, list[ast.expr | None]]:
                 if value is not None:
                     bindings.setdefault(target.id, []).append(value)
     for node in ast.walk(tree):
-        if isinstance(node, ast.arg):
-            bindings.setdefault(node.arg, []).append(None)
-        elif (
-            isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-            and id(node) not in assigned_targets
-        ):
-            bindings.setdefault(node.id, []).append(None)
+        if (name := _unread_binding(node, assigned_targets)) is not None:
+            bindings.setdefault(name, []).append(None)
     return bindings
 
 
@@ -179,16 +195,21 @@ def _first_party_kind(
         return None
     arguments = iter(argv[1:])
     for argument in arguments:
-        option = _spelled(argument, bindings)
-        if not option.complete:
+        spelled = _spelled(argument, bindings)
+        cluster = _OPTION_CLUSTER.fullmatch(spelled.text) if spelled.complete else None
+        if cluster is None:
             continue
-        if _ENV_BLIND_FLAG.fullmatch(option.text):
+        if _ENV_BLIND_FLAGS & set(cluster['flags']):
             return None
-        if option.text in ('-m', '-c'):
-            operand_node = next(arguments, None)
-            if operand_node is None:
-                return None
-            return _operand_kind(option.text, _spelled(operand_node, bindings), packages)
+        if cluster['option'] is None:
+            continue
+        if cluster['inline']:
+            operand = Spelled(cluster['inline'], complete=True)
+        elif (operand_node := next(arguments, None)) is not None:
+            operand = _spelled(operand_node, bindings)
+        else:
+            return None
+        return _operand_kind(f"-{cluster['option']}", operand, packages)
     return None
 
 
@@ -359,6 +380,26 @@ def _unit_scan(source: str) -> list[FirstPartyChild]:
             '-c', False, True,
             id='parameter-with-env',
         ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-Sc', 'import shared'])",
+            '-c', True, False,
+            id='flag-cluster-c',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-uRm', 'escalation.archive'])",
+            '-m', True, False,
+            id='flag-cluster-m',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-Scimport shared.x'])",
+            '-c', True, False,
+            id='inline-operand-c',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-morchestrator.cli'])",
+            '-m', True, False,
+            id='inline-operand-m',
+        ),
     ],
 )
 def test_scanner_finds_first_party_children(
@@ -403,10 +444,100 @@ def test_scanner_finds_first_party_children(
             """,
             id='isolated-parameter',
         ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-sE', '-c', 'import shared'])",
+            id='env-blind-cluster',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-IS', '-m', 'shared.x'])",
+            id='isolated-cluster',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-Ic', 'import shared'])",
+            id='isolated-cluster-c',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-cimport json'])",
+            id='inline-stdlib',
+        ),
+        pytest.param(
+            """
+            probe = 'import json'
+            subprocess.run([sys.executable, '-c', probe])
+            """,
+            id='named-stdlib',
+        ),
     ],
 )
 def test_scanner_ignores_children_that_run_no_workspace_package(source: str) -> None:
     assert _unit_scan(source) == []
+
+
+@pytest.mark.parametrize(
+    'binding',
+    [
+        pytest.param(
+            """
+            try:
+                pass
+            except ValueError as probe:
+                pass
+            """,
+            id='except-as',
+        ),
+        pytest.param('from helpers import probe', id='from-import'),
+        pytest.param('import helpers.x as probe', id='import-as'),
+        pytest.param('import probe.x', id='dotted-import'),
+        pytest.param(
+            """
+            match spec:
+                case {'code': probe}:
+                    pass
+            """,
+            id='match-capture',
+        ),
+        pytest.param(
+            """
+            match spec:
+                case [*probe]:
+                    pass
+            """,
+            id='match-star',
+        ),
+        pytest.param(
+            """
+            match spec:
+                case {**probe}:
+                    pass
+            """,
+            id='match-mapping-rest',
+        ),
+        pytest.param('def probe(): pass', id='function'),
+        pytest.param('class probe: pass', id='class'),
+    ],
+)
+def test_a_name_bound_beyond_a_readable_assignment_is_unread(binding: str) -> None:
+    found = _unit_scan(
+        dedent(binding)
+        + "\nprobe = 'import json'\n"
+        + "subprocess.run([sys.executable, '-c', probe])\n",
+    )
+
+    assert [(child.kind, child.import_seen, child.passes_env) for child in found] == [
+        ('-c', False, False),
+    ]
+
+
+def test_a_child_names_its_site_and_marks_an_unread_operand() -> None:
+    found = _unit_scan(
+        """
+        def spawn(code):
+            subprocess.run([sys.executable, '-c', code])
+        subprocess.run([sys.executable, '-m', 'shared.x'])
+        """,
+    )
+
+    assert [str(child) for child in found] == ['unit.py:3 [-c?]', 'unit.py:4 [-m]']
 
 
 def _scanned_test_dirs() -> list[Path]:
