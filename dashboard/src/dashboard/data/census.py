@@ -170,10 +170,10 @@ def _vocabulary_drift_message(offenders: Sequence[tuple[Any, str]]) -> str:
 
     Grouped by value and capped at :data:`REPORTED_VALUES`, deliberately. The
     realistic drifts make EVERY row an offender at once — a tenth status
-    shipping upstream, or ``fetch_statuses`` changing the shape of its values
-    — so a per-row enumeration would grow with the task tree. This message is
-    served verbatim to the browser as a Datum's ``reason``, which would turn
-    a diagnostic into a payload-degradation event on every poll of every
+    shipping upstream, or a reader changing the shape of its values — so a
+    per-row enumeration would grow with the task tree. This message is served
+    verbatim to the browser as a Datum's ``reason``, which would turn a
+    diagnostic into a payload-degradation event on every poll of every
     project. A thousand rows sharing one unknown status carry one bit of
     information: the distinct VALUES are the diagnosis, and the two counts —
     rows and distinct values, both exact — say how far the drift reaches.
@@ -186,18 +186,35 @@ def _vocabulary_drift_message(offenders: Sequence[tuple[Any, str]]) -> str:
     by_value: dict[str, list[Any]] = {}
     for task_id, status in offenders:
         by_value.setdefault(repr(status), []).append(task_id)
-
-    shown = list(by_value.items())[:REPORTED_VALUES]
-    listed = ', '.join(
-        f'{value} ({len(ids)} row(s), first id={ids[0]!r})' for value, ids in shown
+    return _bounded_drift_message(
+        'status map',
+        rows=len(offenders),
+        values=[
+            f'{value} ({len(ids)} row(s), first id={ids[0]!r})'
+            for value, ids in by_value.items()
+        ],
     )
-    if len(by_value) > len(shown):
-        listed += f', (+{len(by_value) - len(shown)} more distinct value(s))'
 
+
+def _count_drift_message(offenders: Sequence[tuple[str, int]]) -> str:
+    """The same bounded summary for a count reply, already grouped by value."""
+    return _bounded_drift_message(
+        'status counts',
+        rows=sum(count for _, count in offenders),
+        values=[f'{status!r} ({count} task(s))' for status, count in offenders],
+    )
+
+
+def _bounded_drift_message(source: str, *, rows: int, values: Sequence[str]) -> str:
+    """Name at most :data:`REPORTED_VALUES` rendered *values*, then the legal members."""
+    shown = values[:REPORTED_VALUES]
+    listed = ', '.join(shown)
+    if len(values) > len(shown):
+        listed += f', (+{len(values) - len(shown)} more distinct value(s))'
     legal = ', '.join(repr(member.value) for member in TaskStatus)
     return (
-        f'status map carried {len(offenders)} row(s) outside TaskStatus '
-        f'across {len(by_value)} distinct value(s): {listed}. '
+        f'{source} carried {rows} row(s) outside TaskStatus '
+        f'across {len(values)} distinct value(s): {listed}. '
         f'Legal members are: {legal}'
     )
 
@@ -208,11 +225,13 @@ def build_census(status_map: Mapping[Any, str]) -> TaskCensus:
     Pure: reads no clock, performs no I/O, and mutates nothing it was handed.
 
     Args:
-        status_map: ``{task id: status value}``, the shape
-            ``tasks.py::fetch_statuses`` returns. Ids are carried only so an
-            off-vocabulary value can name the row that held it, so the key
-            type is deliberately unconstrained. It is spelled ``Any`` rather
-            than ``object`` because ``Mapping``'s key parameter is INVARIANT:
+        status_map: ``{task id: status value}``, the PRD view's composed
+            population (``prd_population.py::compose_population``). The
+            dashboard's own census comes from :func:`census_from_counts`
+            instead. Ids are carried only so an off-vocabulary value can name
+            the row that held it, so the key type is deliberately
+            unconstrained. It is spelled ``Any`` rather than ``object``
+            because ``Mapping``'s key parameter is INVARIANT:
             ``Mapping[object, str]`` would reject the very ``dict[int, str]``
             this docstring describes.
 
@@ -237,6 +256,39 @@ def build_census(status_map: Mapping[Any, str]) -> TaskCensus:
 
     if offenders:
         raise CensusVocabularyError(_vocabulary_drift_message(offenders))
+    return _census_of(counts)
+
+
+def census_from_counts(counts: Mapping[str, int]) -> TaskCensus:
+    """Tally a ``{status: task count}`` reply into a :class:`TaskCensus`.
+
+    The shape ``tasks.py::fetch_status_counts`` returns: a status nobody is in
+    is absent, and fused-memory reports a NULL status as ``'unknown'``, which
+    is off-vocabulary like any other drift. Pure, like :func:`build_census`,
+    and tallied by the same rule, so the two entry points cannot disagree.
+
+    Raises:
+        CensusVocabularyError: If any key falls outside ``TaskStatus``, naming
+            each offending value with its task count, capped as
+            :func:`build_census`'s message is.
+    """
+    tallied = dict.fromkeys(TaskStatus, 0)
+    offenders: list[tuple[str, int]] = []
+    for status, count in counts.items():
+        try:
+            member = TaskStatus(status)
+        except ValueError:
+            offenders.append((status, count))
+        else:
+            tallied[member] += count
+
+    if offenders:
+        raise CensusVocabularyError(_count_drift_message(offenders))
+    return _census_of(tallied)
+
+
+def _census_of(counts: dict[TaskStatus, int]) -> TaskCensus:
+    """The one tally rule: *counts* (all nine members) into totals and views."""
 
     def tally(members: frozenset[TaskStatus]) -> int:
         return sum(counts[member] for member in members)
