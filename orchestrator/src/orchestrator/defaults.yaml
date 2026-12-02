@@ -219,7 +219,6 @@ timeouts:
   steward: 1800
   triage: 300
   module_tagger: 300
-  deep_reviewer: 2400
   judge: 300
   resettled_adjudicator: 1200
   # Dedicated per-role knob, deliberately decoupled from invocation_timeout

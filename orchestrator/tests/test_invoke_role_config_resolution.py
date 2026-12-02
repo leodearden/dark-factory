@@ -290,7 +290,7 @@ class TestInvokeResettledAdjudicatorTimeout:
 
         assert call_kwargs.get('timeout_seconds') == 1200.0
         assert TimeoutsConfig().resettled_adjudicator == 1200.0
-        assert call_kwargs.get('timeout_seconds') < config.invocation_timeout
+        assert call_kwargs['timeout_seconds'] < config.invocation_timeout
 
     async def test_role_without_timeouts_field_warns_and_falls_back(
         self, git_repo, git_ops, task_assignment, caplog,

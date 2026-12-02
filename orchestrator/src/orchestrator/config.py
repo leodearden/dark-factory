@@ -389,7 +389,6 @@ class TimeoutsConfig(BaseModel):
     steward: float = Field(default=1800.0)
     triage: float = Field(default=300.0)
     module_tagger: float = Field(default=300.0)
-    deep_reviewer: float = Field(default=2400.0)
     judge: float = Field(default=300.0, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     # Dedicated per-role knob (deliberately decoupled from
     # OrchestratorConfig.invocation_timeout — see that field's docstring):
