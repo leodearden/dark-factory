@@ -15,12 +15,15 @@ from shared.defects import IssueKind, IssueKindFlag, IssueKindReading, issue_kin
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.review_issue_contract import (
+    LOCATION_KIND_KEY,
     Deviation,
     IssueDeviation,
     IssueField,
     IssueIntake,
     IssueSeverity,
+    LocationKind,
     check_issues,
+    location_kind_of,
     parse_severity,
 )
 from orchestrator.review_payload import ReviewPayload, Verdict
@@ -226,6 +229,39 @@ class TestOneReadingOfSeverity:
         assert bool(payload.blocking_issues) == (
             recorded['severity'] == IssueSeverity.BLOCKING
         )
+
+
+class TestLocationKind:
+    """The optional ``location_kind``: what an issue's ``location`` points at (task 8031)."""
+
+    def test_the_key_is_location_kind(self):
+        assert LOCATION_KIND_KEY == 'location_kind'
+
+    def test_an_issue_without_the_field_points_at_a_file(self):
+        assert location_kind_of(contract_issue()) is LocationKind.FILE
+
+    @pytest.mark.parametrize(
+        ('value', 'kind'),
+        [
+            ('commit_message', LocationKind.COMMIT_MESSAGE),
+            (' Commit_Message ', LocationKind.COMMIT_MESSAGE),
+            ('edited_task_record', LocationKind.EDITED_TASK_RECORD),
+            ('file', LocationKind.FILE),
+            ('commit', LocationKind.FILE),
+            (42, LocationKind.FILE),
+            (None, LocationKind.FILE),
+        ],
+    )
+    def test_the_value_is_read_like_severity_and_anything_unknown_is_a_file(self, value, kind):
+        assert location_kind_of(contract_issue(location_kind=value)) is kind
+
+    def test_intake_records_the_field_unchanged_without_a_deviation(self):
+        issue = contract_issue(location_kind='commit_message')
+
+        intake = check_issues([issue])
+
+        assert intake.issues[0]['location_kind'] == 'commit_message'
+        assert intake.deviations == ()
 
 
 class TestLocationFallback:
