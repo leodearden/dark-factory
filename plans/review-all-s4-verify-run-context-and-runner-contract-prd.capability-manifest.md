@@ -80,7 +80,7 @@ body would otherwise match forever. No check names a script.
 | One re-run command builder already shared | substrate — `verify.py::_node_id_test_config` (task 7918, `fca89bd55b`) | PASS |
 | Ephemeral worktree helper with protected prefixes | substrate — `git_ops.py::GitOps.ephemeral_worktree`, `WorktreeKind`, `PROTECTED_PREFIXES` | PASS |
 | Ledger call-site vocabulary each row may name | substrate — `flake_ledger.py::FlakeCallSite` | PASS |
-| `RerunSite`, `MAIN_SWEEP_CONFIRM`; the sweep sites' own re-run paths and the hand-rolled worktree gone | produced by ζ | PASS (ζ delivers) |
+| `RerunSite` (the sweep rows, `MAIN_SWEEP_CONFIRM` and the sweep re-run deletions retired 2026-12-02 with the main-tip sweep: gate 11490, task 12492) | produced by ζ | PASS (ζ delivers) |
 
 ## η — One merge-verify profile drives both legs
 

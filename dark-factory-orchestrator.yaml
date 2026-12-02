@@ -1954,3 +1954,8 @@ fairness:
 # Green tier; apply with reload_config and read the shadow_eval.max_concurrent disposition.
 shadow_eval:
   max_concurrent: 2
+
+# Leo 2026-11-29, gate esc-10458-1 ruling 4 (rules gate 11490 early): main-tip sweep off
+# for all projects. Restart-tier: takes effect at this orchestrator's next restart.
+# Code removal: task 12492.
+main_tip_sweep_enabled: false

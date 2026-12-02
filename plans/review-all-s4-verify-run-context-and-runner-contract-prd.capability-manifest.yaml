@@ -361,29 +361,20 @@ tasks:
     binding: capability→producer (ζ) — WorktreeKind.MAIN_SWEEP_CONFIRM, protected by construction
     verdict: PASS
     delivered_check:
-      kind: grep
-      pattern: MAIN_SWEEP_CONFIRM
-      paths:
-      - orchestrator/src/orchestrator/
-      expect: present
+      kind: manual
+      reason: 'retired 2026-12-02: Leo retired the main-tip sweep for all projects (gate 10458 ruling 4, gate 11490), so 9132 builds only the MERGE_GATE and MAIN_PROBE rows and task 12492 deletes the sweep code; the tree check was removed from the delivered_checks of task 9132'
   - name: hand-rolled-confirm-worktree-gone
     binding: anti-inversion (ζ) — no inline _mainsweepconfirm- path f-string
     verdict: PASS
     delivered_check:
-      kind: grep
-      pattern: _mainsweepconfirm-\{
-      paths:
-      - orchestrator/src/
-      expect: absent
+      kind: manual
+      reason: 'retired 2026-12-02: Leo retired the main-tip sweep for all projects (gate 10458 ruling 4, gate 11490), so 9132 builds only the MERGE_GATE and MAIN_PROBE rows and task 12492 deletes the sweep code; the tree check was removed from the delivered_checks of task 9132'
   - name: sweep-prefilter-implementation-gone
     binding: anti-inversion (ζ) — the prefilter is a RerunSite row
     verdict: PASS
     delivered_check:
-      kind: grep
-      pattern: def _sweep_failure_reproduces_in_isolation
-      paths:
-      - orchestrator/src/
-      expect: absent
+      kind: manual
+      reason: 'retired 2026-12-02: Leo retired the main-tip sweep for all projects (gate 10458 ruling 4, gate 11490), so 9132 builds only the MERGE_GATE and MAIN_PROBE rows and task 12492 deletes the sweep code; the tree check was removed from the delivered_checks of task 9132'
   - name: ephemeral-worktree-helper
     binding: substrate — git_ops.py::GitOps.ephemeral_worktree (S5 ξ may move it)
     verdict: PASS
