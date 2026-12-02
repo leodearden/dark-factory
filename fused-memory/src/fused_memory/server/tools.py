@@ -3583,7 +3583,6 @@ def create_mcp_server(
             task_facts = await written_task_facts(
                 content,
                 written_ids=[episode_id] if isinstance(episode_id, str) else [],
-                store=SourceStore.graphiti,
                 declared=entities,
                 metadata=None,
                 project_id=project_id,
@@ -4458,11 +4457,9 @@ def create_mcp_server(
                     # can find the filed record without grepping logs — the
                     # same convention add_episode uses for its own escalation.
                     ack[FAIL_OPEN_ESCALATION_ID_KEY] = esc_id
-        memory_ids = ack.get('memory_ids') or []
         task_facts = await written_task_facts(
             content,
-            written_ids=memory_ids,
-            store=SourceStore.mem0 if memory_ids else SourceStore.graphiti,
+            written_ids=ack.get('memory_ids') or [],
             declared=entities,
             metadata=cleaned_meta,
             project_id=project_id,
@@ -6337,7 +6334,6 @@ def create_mcp_server(
         task_facts = await written_task_facts(
             content,
             written_ids=[memory_id],
-            store=SourceStore.mem0,
             declared=None,
             metadata=None,
             project_id=project_id,

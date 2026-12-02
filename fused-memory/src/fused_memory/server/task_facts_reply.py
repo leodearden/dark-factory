@@ -96,7 +96,6 @@ async def written_task_facts(
     content: str,
     *,
     written_ids: Sequence[str],
-    store: SourceStore,
     declared: Any,
     metadata: Mapping[str, Any] | None,
     project_id: str,
@@ -110,7 +109,7 @@ async def written_task_facts(
     """
     field = await _contained_field(
         lambda: _written_results(
-            content, written_ids=written_ids, store=store, declared=declared,
+            content, written_ids=written_ids, declared=declared,
             metadata=metadata, project_id=project_id,
         ),
         project_id=project_id, reader=reader, known_projects=known_projects,
@@ -211,12 +210,14 @@ def _written_results(
     content: str,
     *,
     written_ids: Sequence[str],
-    store: SourceStore,
     declared: Any,
     metadata: Mapping[str, Any] | None,
     project_id: str,
 ) -> list[MemoryResult]:
-    """One result per written id (one with id '' when the reply names none), its entities the declared tasks."""
+    """One result per written id (one with id '' when the reply names none), its entities the declared tasks.
+
+    The join reads only id, content, entities and metadata, so ``source_store`` is a placeholder.
+    """
     entities = [] if declared is None else [
         referent.node_name
         for referent in resolve_referents(
@@ -225,7 +226,7 @@ def _written_results(
     ]
     return [
         MemoryResult(
-            id=written_id, content=content, source_store=store,
+            id=written_id, content=content, source_store=SourceStore.mem0,
             metadata=dict(metadata or {}), entities=entities,
         )
         for written_id in (written_ids or [''])

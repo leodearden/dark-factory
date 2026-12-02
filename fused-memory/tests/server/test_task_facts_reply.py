@@ -156,7 +156,7 @@ async def _written(
     reader: TaskFactsReader | None,
 ) -> dict[str, Any] | None:
     return await written_task_facts(
-        content, written_ids=list(written_ids), store=SourceStore.mem0, declared=declared,
+        content, written_ids=list(written_ids), declared=declared,
         metadata=metadata, project_id=PROJECT, reader=reader, known_projects=store.known_projects,
     )
 
