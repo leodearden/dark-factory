@@ -109,17 +109,26 @@ def lanes_off(minutes: int, **fields: Any) -> dict[str, Any]:
     return record(minutes, host_lane="", kept=False, note="", **fields)
 
 
+def write_file(verify_logs: Path, task: str, name: str, text: str) -> None:
+    task_dir = verify_logs / task
+    task_dir.mkdir(parents=True, exist_ok=True)
+    (task_dir / name).write_text(text)
+
+
 def write_records(
     tmp_path: Path, records: list[dict[str, Any]], *, task: str | None = None
 ) -> Path:
+    """Each record under its own task directory, named as the dispatcher names it."""
     verify_logs = tmp_path / "verify-logs"
-    verify_logs.mkdir(exist_ok=True)
+    verify_logs.mkdir(parents=True, exist_ok=True)
     for index, payload in enumerate(records):
-        task_dir = verify_logs / (task or str(1000 + index))
-        task_dir.mkdir(exist_ok=True)
         stamp = datetime.fromisoformat(payload["recorded_at"]).strftime("%Y%m%dT%H%M%S_%fZ")
-        path = task_dir / f"attempt-{index + 1}.dispatch-{stamp}.json"
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+        write_file(
+            verify_logs,
+            task or str(1000 + index),
+            f"attempt-{index + 1}.dispatch-{stamp}.json",
+            json.dumps(payload, indent=2, sort_keys=True),
+        )
     return verify_logs
 
 
@@ -128,9 +137,9 @@ def run_check(
     *,
     host: str = HOST,
     since: str | None = None,
-    min_runs: str = "3",
-    extra: tuple[str, ...] = (),
+    min_runs: str | None = "3",
 ) -> tuple[int, dict[str, Any], str]:
+    min_runs_args = [] if min_runs is None else ["--min-runs", min_runs]
     proc = subprocess.run(
         [
             sys.executable,
@@ -142,9 +151,7 @@ def run_check(
             host,
             "--since",
             since if since is not None else SINCE.isoformat(),
-            "--min-runs",
-            min_runs,
-            *extra,
+            *min_runs_args,
         ],
         capture_output=True,
         text=True,
@@ -237,3 +244,152 @@ class TestFirstMatchWins:
         code, report, _ = run_check(write_records(tmp_path, records))
         assert code == 1
         assert report["verdict"] == "diverged"
+
+
+class TestSelection:
+    def test_other_hosts_and_local_only_dispatches_are_ignored(self, tmp_path: Path) -> None:
+        records = [
+            *in_service_set(),
+            lane_run(3, host=OTHER_HOST, cross_check=(True, False)),
+            record(4, host=None),
+        ]
+        code, report, _ = run_check(write_records(tmp_path, records))
+        assert code == 0
+        assert report["verdict"] == "in_service"
+        assert report["counts"]["records"] == 3
+
+    def test_records_before_since_never_decide_but_feed_the_baseline(
+        self, tmp_path: Path
+    ) -> None:
+        records = [
+            lane_run(-10, cross_check=(True, False), remote_wall_secs=300.0),
+            *in_service_set(),
+        ]
+        code, report, _ = run_check(write_records(tmp_path, records))
+        assert code == 0
+        assert report["counts"]["before_since"] == 1
+        assert report["median_remote_wall_secs"]["before_since"] == 300.0
+
+    def test_file_names_never_select(self, tmp_path: Path) -> None:
+        plain_code, plain, _ = run_check(write_records(tmp_path / "plain", in_service_set()))
+        one_dir_code, one_dir, _ = run_check(
+            write_records(tmp_path / "one-dir", in_service_set(), task="1000")
+        )
+        misleading = tmp_path / "misleading" / "verify-logs"
+        for index, payload in enumerate(in_service_set()):
+            write_file(
+                misleading,
+                "9999",
+                f"attempt-{9 - index}.dispatch-20200101T000000_000000Z.json",
+                json.dumps(payload),
+            )
+        misleading_code, misleading_report, _ = run_check(misleading)
+        assert plain_code == one_dir_code == misleading_code == 0
+        assert plain["counts"] == one_dir["counts"] == misleading_report["counts"]
+        assert plain["latest"] == one_dir["latest"] == misleading_report["latest"]
+
+    def test_a_naive_since_is_read_as_utc(self, tmp_path: Path) -> None:
+        records = [lane_run(-5, cross_check=(True, False)), *in_service_set()]
+        code, report, _ = run_check(
+            write_records(tmp_path, records), since=SINCE.replace(tzinfo=None).isoformat()
+        )
+        assert code == 0
+        assert report["counts"]["before_since"] == 1
+
+
+class TestReport:
+    def test_counts_medians_and_latest(self, tmp_path: Path) -> None:
+        records = [
+            lane_run(-30, remote_wall_secs=200.0),
+            lanes_off(-20, remote_wall_secs=300.0),
+            lane_run(0, kept=False, note="lane_recreated", remote_wall_secs=100.0),
+            lane_run(1, cross_check=(True, True), remote_wall_secs=40.0),
+            lane_run(2, remote_wall_secs=60.0),
+            fallback(3),
+            lanes_off(4),
+            lane_run(5, without_lane_keys=True),
+            lane_run(6, remote_wall_secs=50.0),
+        ]
+        code, report, _ = run_check(write_records(tmp_path, records))
+        assert code == 0
+        assert report["host"] == HOST
+        assert report["since"] == SINCE.isoformat()
+        assert report["counts"] == {
+            "records": 7,
+            "lane_configured": 5,
+            "lane_runs": 4,
+            "kept_lane_runs": 3,
+            "fallbacks": 1,
+            "without_lane_keys": 1,
+            "compared_with_local": 1,
+            "agreed": 1,
+            "disagreed": 0,
+            "before_since": 2,
+            "malformed": 0,
+        }
+        assert report["median_remote_wall_secs"] == {"lane_runs": 55.0, "before_since": 250.0}
+        assert report["latest"] == {
+            "recorded_at": at(6).isoformat(),
+            "host_lane": LANE,
+            "host_lane_kept": True,
+            "host_lane_note": "",
+        }
+
+    def test_medians_are_null_without_values(self, tmp_path: Path) -> None:
+        records = [lane_run(i, remote_wall_secs=None) for i in range(2)]
+        _, report, _ = run_check(write_records(tmp_path, records))
+        assert report["median_remote_wall_secs"] == {"lane_runs": None, "before_since": None}
+
+    def test_no_wall_time_threshold_changes_the_exit(self, tmp_path: Path) -> None:
+        records = [
+            lane_run(-30, remote_wall_secs=10.0),
+            lane_run(0, remote_wall_secs=10_000.0),
+            lane_run(1, cross_check=(True, True), remote_wall_secs=10_000.0),
+            lane_run(2, remote_wall_secs=10_000.0),
+        ]
+        code, report, _ = run_check(write_records(tmp_path, records))
+        assert code == 0
+        assert report["median_remote_wall_secs"] == {
+            "lane_runs": 10_000.0,
+            "before_since": 10.0,
+        }
+
+    def test_malformed_records_are_counted_and_skipped(self, tmp_path: Path) -> None:
+        verify_logs = write_records(tmp_path, in_service_set())
+        no_time = lane_run(10, cross_check=(True, False))
+        del no_time["recorded_at"]
+        other_host_no_time = lane_run(11, host=OTHER_HOST)
+        del other_host_no_time["recorded_at"]
+        write_file(verify_logs, "2000", "attempt-1.dispatch-x.json", "not json at all")
+        write_file(verify_logs, "2001", "attempt-1.dispatch-x.json", json.dumps(no_time))
+        write_file(
+            verify_logs, "2002", "attempt-1.dispatch-x.json", json.dumps(other_host_no_time)
+        )
+        code, report, _ = run_check(verify_logs)
+        assert code == 0
+        assert report["verdict"] == "in_service"
+        assert report["counts"]["malformed"] == 2
+
+    def test_stderr_carries_a_prefixed_summary(self, tmp_path: Path) -> None:
+        _, _, stderr = run_check(write_records(tmp_path, in_service_set()))
+        assert "check_task_verify_lanes_in_service:" in stderr
+
+
+class TestUsage:
+    def test_missing_min_runs_is_a_usage_error(self, tmp_path: Path) -> None:
+        code, report, _ = run_check(write_records(tmp_path, in_service_set()), min_runs=None)
+        assert code == 64
+        assert report == {}
+
+    def test_verify_logs_that_is_not_a_directory_is_a_usage_error(
+        self, tmp_path: Path
+    ) -> None:
+        not_a_dir = tmp_path / "records.json"
+        not_a_dir.write_text("{}")
+        code, report, _ = run_check(not_a_dir)
+        assert code == 64
+        assert report == {}
+
+    def test_min_runs_zero_is_a_usage_error(self, tmp_path: Path) -> None:
+        code, _, _ = run_check(write_records(tmp_path, in_service_set()), min_runs="0")
+        assert code == 64
