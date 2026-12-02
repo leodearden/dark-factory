@@ -429,10 +429,14 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
 ### Per-leg pytest temp roots (task 10939)
 
 - **Where they live.** Every verify leg and every offline-lane sub-run runs
-  pytest with `PYTEST_DEBUG_TEMPROOT` set to its own directory under
-  `<tmp>/df-pytest-temproots-<uid>/`, one per running leg, created at leg
+  pytest with `PYTEST_DEBUG_TEMPROOT` set to its own directory
+  `<tmp>/dfpt-<uid>/<4 hex chars>`, one per running leg, created at leg
   start. `<tmp>` is Python's `tempfile.gettempdir()`, normally `/tmp`. The
   code is `orchestrator/src/orchestrator/pytest_temp_root.py::private_pytest_temp_root`.
+  The path is kept short so that a test's `tmp_path` plus a socket name stays
+  under the 108-byte AF_UNIX path limit (task 12494).
+  `orchestrator/tests/test_pytest_temp_root.py::test_a_socket_in_a_tests_tmp_path_under_a_root_leaves_10_bytes_under_the_af_unix_limit`
+  pins that headroom.
 - **When they go.** A leg's directory is removed when the leg ends, so verify
   legs and lane sub-runs no longer write to or clean `/tmp/pytest-of-<user>`.
   Only pytest runs outside verify still use that root: agent shells and
@@ -451,7 +455,10 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
   `orchestrator/src/orchestrator/pytest_temp_root.py::STALE_ROOT_AGE_SECS`;
   on a host where no leg ends, the systemd-tmpfiles rule for `/tmp`
   (`D /tmp 1777 root root 30d`) still ages it out. Measure them with
-  `du -sh /tmp/df-pytest-temproots-$(id -u)`.
+  `du -sh /tmp/dfpt-$(id -u)`.
+- **Roots from before task 12494** sit in `<tmp>/df-pytest-temproots-<uid>/`.
+  Legs reap that directory by the same age rule and remove it once it is
+  empty, so `du` it too until it has gone.
 - **Reaping.** Legs reap stale roots on exit (task 12088); there is no
   periodic reaper. A leg first renames each stale root to `.reaping-<hex>`,
   so exactly one leg removes it. A leftover `.reaping-*` entry is a reap

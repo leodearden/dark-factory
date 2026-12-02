@@ -5,7 +5,10 @@ root and its exit hook deletes other sessions' leftovers outside any test
 timeout. Why: task 10939 (esc-6986-4,
 plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B). A leg also removes
 the roots that legs killed without unwinding left behind, once they are older
-than STALE_ROOT_AGE_SECS (task 12088).
+than STALE_ROOT_AGE_SECS (task 12088). Roots sit at <tmp>/dfpt-<uid>/<4 hex>,
+short enough for a socket in a test's tmp_path to fit the AF_UNIX path limit
+(task 12494); the pre-12494 <tmp>/df-pytest-temproots-<uid> dir is reaped the
+same way and removed once empty.
 """
 
 from __future__ import annotations
