@@ -16,6 +16,7 @@ import pytest
 from _merged_in_branch import branch_with_main_merged_in, git
 from _workflow_helpers import _make, _make_git_ops
 
+from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.asyncio
@@ -27,7 +28,7 @@ async def _submit_through_the_gate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     plan_files: list[str],
-    narrow: Callable[[TaskWorkflow], Callable[[list[str]], Awaitable[bool]]],
+    narrow: Callable[[TaskWorkflow], Callable[[PlanFilesTouchedResult], Awaitable[bool]]],
 ) -> AsyncMock:
     merged = branch_with_main_merged_in(
         tmp_path, base_files={'.gitignore': '.task/\n', 'x.py': 'x = 1\n'},
@@ -58,15 +59,15 @@ def _declines(_wf: TaskWorkflow) -> AsyncMock:
     return AsyncMock(return_value=False)
 
 
-def _drops_x_py(wf: TaskWorkflow) -> Callable[[list[str]], Awaitable[bool]]:
-    async def narrow(_not_touched: list[str]) -> bool:
+def _drops_x_py(wf: TaskWorkflow) -> Callable[[PlanFilesTouchedResult], Awaitable[bool]]:
+    async def narrow(_check: PlanFilesTouchedResult) -> bool:
         wf.plan = {'files': ['a.py', 'm1.py']}
         return True
     return narrow
 
 
-def _merges_main_again(wf: TaskWorkflow) -> Callable[[list[str]], Awaitable[bool]]:
-    async def narrow(_not_touched: list[str]) -> bool:
+def _merges_main_again(wf: TaskWorkflow) -> Callable[[PlanFilesTouchedResult], Awaitable[bool]]:
+    async def narrow(_check: PlanFilesTouchedResult) -> bool:
         assert wf.worktree is not None
         repo = Path(wf.config.project_root)
         (repo / 'm2.py').write_text('m2 = 1\n')

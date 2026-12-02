@@ -12740,7 +12740,7 @@ class TaskWorkflow:
             evidence=verdict.evidence(),
         )
 
-    async def _try_narrow_plan(self, not_touched: list[str]) -> bool:
+    async def _try_narrow_plan(self, check: PlanFilesTouchedResult) -> bool:
         """Give the architect ONE chance to narrow the plan after the
         merge gate flagged declared-but-untouched files.
 
@@ -12752,9 +12752,15 @@ class TaskWorkflow:
         for pass/fail.
 
         Returns True when the narrowing pass should be re-checked
-        against the gate, False otherwise (one-shot already fired,
-        architect invocation failed, or the candidate added new files,
-        derives zero lock modules, or needs an unheld module).
+        against the gate, False otherwise (one-shot already fired, a
+        rebase dropped a flagged entry, architect invocation failed, or the
+        candidate added new files, derives zero lock modules, or needs an
+        unheld module).
+
+        A rebase-dropped entry skips the pass without spending the one-shot:
+        the re-check reads the same HEAD, so it cannot pass while that entry
+        stays declared, and narrowing it away would land the merge without
+        the change (task 10102).
 
         An accepted candidate is committed through ``_set_task_scope``, so
         metadata.files and the held lock modules follow plan.files. Every
@@ -12770,13 +12776,21 @@ class TaskWorkflow:
         """
         if self._plan_tightened:
             return False
+        if check.dropped_by_rebase:
+            logger.info(
+                'Task %s: narrowing pass skipped, a rebase dropped the commits '
+                'touching %s',
+                self.task_id, sorted(check.dropped_by_rebase),
+            )
+            return False
         self._plan_tightened = True
 
         before = set(self.plan.get('files', []))
 
         async def build_prompt() -> str:
             return await self.briefing.build_plan_tightening_prompt(
-                self.task, self._live_plan(), not_touched, worktree=self.worktree,
+                self.task, self._live_plan(), check.not_touched,
+                worktree=self.worktree,
             )
 
         assert self.worktree is not None
@@ -13183,7 +13197,7 @@ class TaskWorkflow:
                     )
                     if unmeasured is not None:
                         return unmeasured
-                    narrowed = await self._try_narrow_plan(check.not_touched)
+                    narrowed = await self._try_narrow_plan(check)
                     exit_outcome = await self._consume_narrowing_exit_report(
                         merge_phase=merge_phase,
                     )

@@ -400,7 +400,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         _stub_architect(wf, narrowed)
 
-        result = await wf._try_narrow_plan(['a/b/c/d/f.py'])
+        result = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['a/b/c/d/f.py']))
 
         assert result is True
         assert backend.blast_radius_calls == []
@@ -438,7 +438,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         _stub_architect(wf, rewrite, success=success)
 
-        result = await wf._try_narrow_plan(['pkg_b/mod/y.py'])
+        result = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['pkg_b/mod/y.py']))
 
         assert result is False
         await _assert_declined_pass_left_scope_untouched(wf, backend, pre)
@@ -461,7 +461,7 @@ class TestSubmitToMergeQueuePlanTightening:
         )
 
         with pytest.raises(asyncio.CancelledError):
-            await wf._try_narrow_plan(['pkg_b/mod/y.py'])
+            await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['pkg_b/mod/y.py']))
 
         await _assert_declined_pass_left_scope_untouched(wf, backend, pre)
 
@@ -489,7 +489,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         _stub_architect(wf, candidate)
 
-        result = await wf._try_narrow_plan(['pkg_b/mod/y.py'])
+        result = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['pkg_b/mod/y.py']))
 
         assert result is False
         await _assert_declined_pass_left_scope_untouched(wf, backend, pre)
@@ -589,8 +589,8 @@ class TestSubmitToMergeQueuePlanTightening:
 
         invocations = _stub_architect(wf, ['b.py', 'c.py'])
 
-        first = await wf._try_narrow_plan(['a.py'])
-        second = await wf._try_narrow_plan(['a.py'])
+        first = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['a.py']))
+        second = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['a.py']))
 
         assert first is True
         assert second is False

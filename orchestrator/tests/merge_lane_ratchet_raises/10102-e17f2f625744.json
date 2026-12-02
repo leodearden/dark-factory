@@ -1,0 +1,12 @@
+{
+  "task_id": "10102",
+  "reason": "Cluster membership only, no new private access (task 10102 step-2): _try_narrow_plan now takes the gate's whole PlanFilesTouchedResult so it can skip the narrowing pass when a rebase dropped a declared entry. test_workflow_prompt_builder.py (its 'tightening' site must build a real PlanFilesTouchedResult) and test_workflow_plan_files_gate_own_work_base.py (its narrow stand-ins' annotations name the type) therefore import orchestrator.merge_lane.gates and join the measured test population. Their 20 and 2 private reads are pre-existing reaches into TaskWorkflow (workflow.py is outside the cluster), none added by this change; test_workflow.py, already counted, stays at 142.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6105,
+      "current": 6127
+    }
+  ]
+}
