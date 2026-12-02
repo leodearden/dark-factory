@@ -7,7 +7,13 @@ from __future__ import annotations
 
 import pytest
 
-from orchestrator.mcp.host_config_paths import host_config_paths
+from orchestrator.mcp.host_config_paths import (
+    HOST_CONFIG_PATHS_KEY,
+    HOST_CONFIG_PATHS_NOTE,
+    annotate,
+    host_config_paths,
+    step_findings,
+)
 
 
 class TestHostConfigPaths:
@@ -68,3 +74,45 @@ class TestHostConfigPaths:
 
     def test_empty_text_reports_nothing(self):
         assert host_config_paths('') == ()
+
+
+class TestStepFindingsAndAnnotate:
+    _UNIT = '~/.config/systemd/user/x.service'
+
+    def test_each_entry_id_maps_to_the_paths_its_description_names(self):
+        entries = [
+            {'id': 'pre-1', 'description': f'read {self._UNIT}'},
+            {'id': 'step-1', 'description': f'install x {self._UNIT} and /etc/x.conf'},
+        ]
+        assert step_findings(entries) == {
+            'pre-1': [self._UNIT],
+            'step-1': [self._UNIT, '/etc/x.conf'],
+        }
+
+    def test_clean_non_dict_and_descriptionless_entries_are_absent(self):
+        entries = [
+            {'id': 'step-1', 'description': 'edit mod/a.py'},
+            'not-a-dict',
+            {'id': 'step-2', 'description': None},
+            {'id': 'step-3'},
+        ]
+        assert step_findings(entries) == {}
+
+    def test_findings_attach_the_paths_and_the_note_and_keep_other_keys(self):
+        response = {'status': 'ok', 'step_id': 'step-1'}
+        findings = {'step-1': [self._UNIT]}
+
+        result = annotate(response, findings)
+
+        assert result is response
+        assert result == {
+            'status': 'ok',
+            'step_id': 'step-1',
+            HOST_CONFIG_PATHS_KEY: {'paths': findings, 'note': HOST_CONFIG_PATHS_NOTE},
+        }
+
+    def test_no_findings_leaves_the_response_without_the_key(self):
+        assert annotate({'status': 'ok'}, {}) == {'status': 'ok'}
+
+    def test_the_wire_key_is_the_name_the_doc_gives(self):
+        assert HOST_CONFIG_PATHS_KEY == 'host_config_paths'
