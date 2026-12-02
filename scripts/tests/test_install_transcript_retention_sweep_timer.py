@@ -4,8 +4,10 @@ Under test: scripts/install-transcript-retention-sweep-timer.sh, driven by
 subprocess with `scripts/tests/conftest.py::fake_timer_systemctl` first on PATH; the
 committed transcript-retention-sweep.{service,timer}, read through
 `scripts/tests/conftest.py::unit_values` rather than grepped; and
-scripts/transcript-retention-sweep.sh, with a fake interpreter-prefix recorder at
-its TRANSCRIPT_RETENTION_SWEEP_CMD seam. Real systemd is never touched.
+scripts/transcript-retention-sweep.sh. The installer's first-enablement gate and
+the wrapper both run the sweep and the alarm through a fake interpreter-prefix
+recorder at their shared TRANSCRIPT_RETENTION_SWEEP_CMD seam. Real systemd, the
+real sweep and the live archive are never touched.
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = SCRIPTS_DIR.parent
 SCRIPT = SCRIPTS_DIR / 'install-transcript-retention-sweep-timer.sh'
 WRAPPER = SCRIPTS_DIR / 'transcript-retention-sweep.sh'
 
@@ -34,14 +37,68 @@ TIMER_NAME = 'transcript-retention-sweep.timer'
 PATH_TWIN = 'exception-owner-sweep.service'
 
 
-def _run_script(fake_timer_systemctl, *, env=None, reset_state=True):
+# ── the fake interpreter prefix ─────────────────────────────────────────────
+
+CANNED_REPORT = json.dumps({'check': False, 'failed': 0, 'canned': 'report'})
+
+_RECORDER_SRC = f'''#!{sys.executable}
+"""Fake interpreter prefix: logs each invocation's argv (and the alarm's stdin) to $FAKE_RECORD, one JSON line each.
+
+Invoked on gc_agent_transcripts.py it prints $FAKE_SWEEP_STDOUT and exits $FAKE_SWEEP_RC; otherwise it exits
+$FAKE_ALARM_RC.
+"""
+import json
+import os
+import sys
+
+is_sweep = any(arg.endswith("/gc_agent_transcripts.py") for arg in sys.argv[1:])
+stdin = None if is_sweep else sys.stdin.read()
+with open(os.environ["FAKE_RECORD"], "a") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "stdin": stdin}}) + "\\n")
+if is_sweep:
+    sys.stdout.write(os.environ["FAKE_SWEEP_STDOUT"])
+    sys.exit(int(os.environ.get("FAKE_SWEEP_RC", "0")))
+sys.exit(int(os.environ.get("FAKE_ALARM_RC", "0")))
+'''
+
+
+def _recorder(tmp_path: Path) -> Path:
+    recorder = tmp_path / 'fake-prefix'
+    recorder.write_text(_RECORDER_SRC)
+    recorder.chmod(0o755)
+    return recorder
+
+
+def _invocations(record: Path) -> list[dict]:
+    return [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
+
+
+def _run_script(
+    fake_timer_systemctl, tmp_path: Path, *, reset_state: bool = True, **env: str | None
+) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+    """Run the installer into ``tmp_path/xdg-config``; an *env* value of None removes that key.
+
+    Returns the completed installer and every recorded prefix invocation, in order.
+    """
     if reset_state:
         fake_timer_systemctl.reset()
-    full_env = dict(os.environ)
-    full_env['PATH'] = f'{fake_timer_systemctl.bin_dir}{os.pathsep}{full_env["PATH"]}'
-    if env:
-        full_env.update(env)
-    return subprocess.run(['bash', str(SCRIPT)], env=full_env, capture_output=True, text=True)
+    record = tmp_path / 'installer-invocations.jsonl'
+    merged = {
+        **os.environ,
+        'PATH': f'{fake_timer_systemctl.bin_dir}{os.pathsep}{os.environ["PATH"]}',
+        'XDG_CONFIG_HOME': str(tmp_path / 'xdg-config'),
+        'TRANSCRIPT_RETENTION_SWEEP_CMD': str(_recorder(tmp_path)),
+        'FAKE_RECORD': str(record),
+        'FAKE_SWEEP_STDOUT': CANNED_REPORT + '\n',
+        **env,
+    }
+    full_env = {k: v for k, v in merged.items() if v is not None}
+    completed = subprocess.run(['bash', str(SCRIPT)], env=full_env, capture_output=True, text=True)
+    return completed, _invocations(record)
+
+
+def _unit_dir(tmp_path: Path) -> Path:
+    return tmp_path / 'xdg-config' / 'systemd' / 'user'
 
 
 def _path_env(unit_values, name) -> list[str]:
@@ -62,13 +119,11 @@ def test_script_is_executable():
 
 
 def test_install_copies_both_units_and_enables_the_timer(fake_timer_systemctl, tmp_path):
-    xdg_config = tmp_path / 'xdg-config'
-    result = _run_script(fake_timer_systemctl, env={'XDG_CONFIG_HOME': str(xdg_config)})
+    result, _ = _run_script(fake_timer_systemctl, tmp_path)
     assert result.returncode == 0, f'stdout={result.stdout!r} stderr={result.stderr!r}'
 
-    unit_dir = xdg_config / 'systemd' / 'user'
     for name in (SERVICE_NAME, TIMER_NAME):
-        assert (unit_dir / name).read_bytes() == (SCRIPTS_DIR / name).read_bytes()
+        assert (_unit_dir(tmp_path) / name).read_bytes() == (SCRIPTS_DIR / name).read_bytes()
     calls = fake_timer_systemctl.calls()
     assert ['daemon-reload'] in calls, calls
     assert ['enable', '--now', TIMER_NAME] in calls, calls
@@ -76,32 +131,76 @@ def test_install_copies_both_units_and_enables_the_timer(fake_timer_systemctl, t
 
 
 def test_install_is_idempotent(fake_timer_systemctl, tmp_path):
-    env = {'XDG_CONFIG_HOME': str(tmp_path / 'xdg-config')}
-    first = _run_script(fake_timer_systemctl, env=env)
-    second = _run_script(fake_timer_systemctl, env=env, reset_state=False)
+    first, _ = _run_script(fake_timer_systemctl, tmp_path)
+    second, _ = _run_script(fake_timer_systemctl, tmp_path, reset_state=False)
     assert first.returncode == 0, first.stderr
     assert second.returncode == 0, second.stderr
 
-    unit_dir = tmp_path / 'xdg-config' / 'systemd' / 'user'
     for name in (SERVICE_NAME, TIMER_NAME):
-        assert (unit_dir / name).read_bytes() == (SCRIPTS_DIR / name).read_bytes()
+        assert (_unit_dir(tmp_path) / name).read_bytes() == (SCRIPTS_DIR / name).read_bytes()
 
 
 def test_install_fails_loud_when_the_timer_is_absent_from_list_timers(fake_timer_systemctl, tmp_path):
-    result = _run_script(fake_timer_systemctl, env={
-        'XDG_CONFIG_HOME': str(tmp_path / 'xdg'),
-        'FAKE_SYSTEMCTL_OMIT_LIST_TIMERS': '1',
-    })
+    result, _ = _run_script(fake_timer_systemctl, tmp_path, FAKE_SYSTEMCTL_OMIT_LIST_TIMERS='1')
     assert result.returncode != 0, f'stdout={result.stdout!r} stderr={result.stderr!r}'
     assert TIMER_NAME in result.stderr, result.stderr
 
 
 def test_install_does_not_kick_an_immediate_run(fake_timer_systemctl, tmp_path):
     """The first real run deletes the whole >90-day backlog; it belongs to the deploy that read a --check first."""
-    result = _run_script(fake_timer_systemctl, env={'XDG_CONFIG_HOME': str(tmp_path / 'xdg')})
+    result, _ = _run_script(fake_timer_systemctl, tmp_path)
     assert result.returncode == 0, result.stderr
     for call in fake_timer_systemctl.calls():
         assert call[:1] != ['start'], f'unexpected immediate run: {call!r}'
+
+
+def _gate_calls(*prefix: str) -> list[list[str]]:
+    return [
+        [*prefix, f'{REPO_ROOT}/scripts/gc_agent_transcripts.py', '--check'],
+        [*prefix, f'{REPO_ROOT}/scripts/gc_agent_transcripts_alarm.py', '--check'],
+    ]
+
+
+def test_install_gates_on_a_dry_run_of_the_sweep_read_by_the_alarm(fake_timer_systemctl, tmp_path):
+    result, invocations = _run_script(fake_timer_systemctl, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert [call['argv'] for call in invocations] == _gate_calls(), result.stderr
+    assert invocations[-1]['stdin'] == CANNED_REPORT + '\n'
+    assert CANNED_REPORT in result.stdout
+
+
+def test_install_refuses_to_arm_while_the_dry_run_would_escalate(fake_timer_systemctl, tmp_path):
+    """The first real run must not delete history the age policy keeps, so arming waits on a clean dry run."""
+    result, _ = _run_script(fake_timer_systemctl, tmp_path, FAKE_ALARM_RC='3')
+
+    assert result.returncode != 0, result.stdout
+    assert f'{TIMER_NAME} NOT armed' in result.stderr
+    assert 'alarm=3' in result.stderr
+    assert not _unit_dir(tmp_path).exists()
+    assert fake_timer_systemctl.calls() == []
+
+
+def test_install_refuses_when_no_uv_can_run_the_dry_run(fake_timer_systemctl, tmp_path):
+    result, invocations = _run_script(
+        fake_timer_systemctl, tmp_path, TRANSCRIPT_RETENTION_SWEEP_CMD=None, UV_BIN=str(tmp_path / 'no-such-uv'),
+    )
+
+    assert result.returncode != 0, result.stdout
+    assert invocations == []
+    assert 'UV_BIN' in result.stderr
+    assert not _unit_dir(tmp_path).exists()
+    assert fake_timer_systemctl.calls() == []
+
+
+def test_the_installers_default_prefix_runs_the_resolved_uv(fake_timer_systemctl, tmp_path):
+    result, invocations = _run_script(
+        fake_timer_systemctl, tmp_path, TRANSCRIPT_RETENTION_SWEEP_CMD=None, UV_BIN=str(_recorder(tmp_path)),
+    )
+
+    assert result.returncode == 0, result.stderr
+    prefix = ('run', '--no-sync', '--project', f'{REPO_ROOT}/shared', 'python')
+    assert [call['argv'] for call in invocations] == _gate_calls(*prefix), result.stderr
 
 
 # ── the committed units ─────────────────────────────────────────────────────
@@ -155,36 +254,6 @@ def test_timer_does_not_collide_with_an_occupied_slot(unit_values):
 
 # ── the wrapper ─────────────────────────────────────────────────────────────
 
-CANNED_REPORT = json.dumps({'check': False, 'failed': 0, 'canned': 'report'})
-
-_RECORDER_SRC = f'''#!{sys.executable}
-"""Fake interpreter prefix: logs each invocation's argv (and the alarm's stdin) to $FAKE_RECORD, one JSON line each.
-
-Invoked on gc_agent_transcripts.py it prints $FAKE_SWEEP_STDOUT and exits $FAKE_SWEEP_RC; otherwise it exits
-$FAKE_ALARM_RC.
-"""
-import json
-import os
-import sys
-
-is_sweep = any(arg.endswith("/gc_agent_transcripts.py") for arg in sys.argv[1:])
-stdin = None if is_sweep else sys.stdin.read()
-with open(os.environ["FAKE_RECORD"], "a") as f:
-    f.write(json.dumps({{"argv": sys.argv[1:], "stdin": stdin}}) + "\\n")
-if is_sweep:
-    sys.stdout.write(os.environ["FAKE_SWEEP_STDOUT"])
-    sys.exit(int(os.environ.get("FAKE_SWEEP_RC", "0")))
-sys.exit(int(os.environ.get("FAKE_ALARM_RC", "0")))
-'''
-
-
-def _recorder(tmp_path: Path) -> Path:
-    recorder = tmp_path / 'fake-prefix'
-    recorder.write_text(_RECORDER_SRC)
-    recorder.chmod(0o755)
-    return recorder
-
-
 def _run_wrapper(
     tmp_path: Path, *args: str, **env: str | None
 ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
@@ -208,8 +277,7 @@ def _run_wrapper(
         ['bash', str(WRAPPER), *args],
         env=full_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
     )
-    invocations = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
-    return completed, invocations
+    return completed, _invocations(record)
 
 
 def _sweep(tmp_path: Path) -> str:

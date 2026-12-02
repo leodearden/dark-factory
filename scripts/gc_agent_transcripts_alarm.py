@@ -6,8 +6,10 @@ only signal; scripts/transcript-retention-sweep.sh feeds it here on stdin. The
 report is this module's whole interface: it never consults an exit status and
 never imports the sweep. Operator view: OPERATIONS.md §"Transcript retention
 sweep (01:15)". A dry run (--check, or a report the sweep printed under
---check) prints what it would file and posts nothing. Exit 0 when every due
-escalation landed, none was due, or it was a dry run; 2 when any was not posted.
+--check) prints what it would file and posts nothing, exiting 3 when there is
+anything: scripts/install-transcript-retention-sweep-timer.sh refuses to arm
+the timer on that. Otherwise exit 0 when every due escalation landed or none
+was due, 2 when any was not posted.
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ AGENT_ROLE = 'transcript-retention-sweep'
 UNIT = 'transcript-retention-sweep.service'
 EXIT_POSTED = 0
 EXIT_NOT_POSTED = 2
+EXIT_WOULD_FILE = 3
 FAILED_PATHS_SHOWN = 20
 POST_TIMEOUT_SECS = 30.0
 _LOG_PREFIX = 'gc_agent_transcripts_alarm:'
@@ -390,7 +393,10 @@ def _due(text: str) -> tuple[tuple[Alarm, ...], bool]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="File one escalation per alarm reason in the transcript-retention sweep's report (stdin).",
-        epilog='Exit codes: 0 every due escalation landed, or none was due; 2 one was not posted.',
+        epilog=(
+            'Exit codes: 0 every due escalation landed, or none was due; 2 one was not posted; '
+            '3 a dry run would have filed one.'
+        ),
     )
     parser.add_argument(
         '--check',
@@ -423,7 +429,7 @@ def main(
     if args.check or report_is_dry_run:
         for alarm in due:
             print(f'{_LOG_PREFIX} would file: {alarm.summary}', file=sys.stderr)
-        return EXIT_POSTED
+        return EXIT_WOULD_FILE if due else EXIT_POSTED
     if not due:
         return EXIT_POSTED
     for alarm in due:

@@ -123,6 +123,7 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/install-exception-owner-sweep-timer.sh",
         "scripts/install-lock-charter-drift-check-timer.sh",
         "scripts/install-timeout-headroom-selfcheck-timer.sh",
+        "scripts/install-transcript-retention-sweep-timer.sh",
         "scripts/legibility/install-transcript-check-timer.sh",
         "scripts/legibility/install-trickle-health-timer.sh",
         "scripts/legibility/install-trickle-timer.sh",

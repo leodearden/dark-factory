@@ -339,12 +339,12 @@ class TestMain:
         assert JOURNAL_COMMAND in arguments['detail']
         assert arguments['summary'] in capsys.readouterr().err
 
-    def test_a_dry_run_report_prints_what_it_would_file_and_posts_nothing(self, capsys):
+    def test_a_dry_run_report_prints_what_it_would_file_posts_nothing_and_exits_3(self, capsys):
         report = _with_breach(_with_failures(_clean_report(), [f'{ROOT}/1']))
         report['check'] = True
         poster = _Recorder()
 
-        assert _main(json.dumps(report), poster) == 0
+        assert _main(json.dumps(report), poster) == 3
 
         assert poster.calls == []
         err = capsys.readouterr().err
@@ -370,11 +370,22 @@ class TestMain:
 
         code = alarm.main(['--check', '--escalation-url', ESCALATION_URL], stdin=io.StringIO(text), poster=poster)
 
-        assert code == 0
+        assert code == 3
         assert poster.calls == []
         (line,) = capsys.readouterr().err.splitlines()
         assert line.startswith('gc_agent_transcripts_alarm: would file: ')
         assert would_file in line
+
+    def test_a_dry_run_with_nothing_to_file_exits_0_silently(self, capsys):
+        poster = _Recorder()
+
+        code = alarm.main(
+            ['--check', '--escalation-url', ESCALATION_URL], stdin=io.StringIO(json.dumps(_clean_report())), poster=poster,
+        )
+
+        assert code == 0
+        assert poster.calls == []
+        assert capsys.readouterr().err == ''
 
     @pytest.mark.parametrize(
         'poster',

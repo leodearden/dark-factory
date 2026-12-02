@@ -5459,7 +5459,8 @@ above; this section does not claim the timer is armed.
   one JSON report line; the wrapper journals it and hands the same line to
   `scripts/gc_agent_transcripts_alarm.py` on stdin, then narrates
   `transcript-retention-sweep: done (sweep=<rc> alarm=<rc>)`. The alarm exits
-  2 when an escalation it owed did not land. It needs Python to start, though:
+  2 when an escalation it owed did not land, and 3 when a dry run would have
+  filed one. It needs Python to start, though:
   when the wrapper cannot resolve `uv`, or `uv run` cannot start Python, the
   alarm fails with the sweep and files nothing. That narrated line, both codes
   non-zero (`sweep=127 alarm=127` for an unresolvable `uv`), is then the only
@@ -5498,14 +5499,18 @@ from task 5278's branch (base main `b41d0999c5`): 7,321 task dirs scanned,
 1,121 would be pruned, all by age (`reason_counts` `{"age": 1121}`),
 `count_cap.bound` false, `failed` 0. `derived_bound` measured a raw-max peak of
 170/day over 136 complete days, requiring 45,900 against the 100,000 cap, so
-not breached. That reading is days old by the time anyone arms the timer. Run
-`--check` again immediately before installing, and do not install while its
-report shows `count_cap.bound` true: the first run would then delete history
-the age policy keeps, and the cap needs re-deriving first.
+not breached. That reading is days old by the time anyone arms the timer, so
+the installer takes its own. It dry-runs the sweep and refuses to arm, exiting
+non-zero with `transcript-retention-sweep.timer NOT armed`, while the dry run's
+alarm would file anything: no readable report, `window-truncated` or
+`derived-bound-breached`. What it would file is printed above that line. A
+`window-truncated` refusal means the first run would delete history the age
+policy keeps: re-derive the cap first.
 
 **Installing** is a post-merge operational deploy:
 `scripts/install-transcript-retention-sweep-timer.sh`, or
-`scripts/user_timers.py arm`. Neither kicks a run; for one now,
+`scripts/user_timers.py arm`, which runs that installer and so the same gate.
+Neither kicks a run; for one now,
 `systemctl --user start transcript-retention-sweep.service`, and read it with
 `journalctl --user -u transcript-retention-sweep.service`.
 
