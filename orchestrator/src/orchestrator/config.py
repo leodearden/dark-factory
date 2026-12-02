@@ -397,6 +397,9 @@ class TimeoutsConfig(BaseModel):
     # role_key, self.config.invocation_timeout) fallback, so at stock config
     # (invocation_timeout=7200.0) this literal is byte-equivalent.
     simple_task: float = Field(default=7200.0)
+    # Classification-only adjudicator dispatched through
+    # workflow.py::TaskWorkflow._invoke; matches the shipped reviewer ceiling.
+    resettled_adjudicator: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
         description=(
@@ -5960,13 +5963,14 @@ class OrchestratorConfig(BaseSettings):
     # 2531 retired the old split('_')[0] derivation), so this only engages
     # for a role whose full name has no matching TimeoutsConfig field —
     # every role _invoke currently routes (architect/implementer/debugger/
-    # judge/merger/reviewer_*/simple_task) has one, so today this is a
-    # defensive catch-all for a future role added without a submodel field,
-    # not a live fallback. module_tagger and deep_reviewer never reach this
-    # path at all — both are dispatched out-of-band (harness.py /
-    # review_checkpoint.py) via their own full-name config lookups, not
-    # through _invoke; (2) the working-regime ABSOLUTE CAP — the outer
-    # bound on the post-turn-1 progress extension (see
+    # judge/merger/reviewer_*/simple_task/resettled_adjudicator) has one,
+    # so today this is a defensive catch-all for a future role added
+    # without a submodel field, not a live fallback. module_tagger and
+    # deep_reviewer never reach this path at all — both are dispatched
+    # out-of-band (harness.py / review_checkpoint.py) via their own
+    # full-name config lookups, not through _invoke; (2) the
+    # working-regime ABSOLUTE CAP — the outer bound on the post-turn-1
+    # progress extension (see
     # TimeoutsConfig.working_idle_secs), regardless of how much the
     # transcript keeps advancing. Default 7200.0 matches defaults.yaml,
     # which has shipped this value since before this scalar was repurposed

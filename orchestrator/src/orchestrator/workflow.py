@@ -1073,7 +1073,8 @@ def _session_took_turn(result: AgentResult) -> bool:
 # `--allowed-tools` as None and the synthetic `StructuredOutput` schema tool is
 # not gated out), driven by a system prompt that asks ONLY for the decisions
 # schema.  It borrows REVIEWER_COMPREHENSIVE's model/budget/max-turns so the
-# routing cost profile is unchanged.  Defined here rather than in
+# routing cost profile is unchanged; its timeout is NOT borrowed but is its own
+# `timeouts.resettled_adjudicator`.  Defined here rather than in
 # agents/roles.py because this amendment is scoped to workflow.py; it is a
 # local role object, never registered in the ROLES registry (an unknown role
 # name resolves safely to its `role_default` layer in routing.resolve_route).
