@@ -94,6 +94,8 @@ class DegradedLaneAlarm:
             return
         if await self._run(host, functools.partial(_resolve_pending, host=host)):
             self._checked.add(host)
+        else:
+            self._checked.discard(host)
 
     async def _run(self, host: str, section: _Section) -> bool:
         """Run *section* against the bound queue off the event loop, in arrival order;
