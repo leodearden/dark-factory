@@ -574,6 +574,10 @@ CREATE TABLE IF NOT EXISTS runs (
     blocked        INTEGER DEFAULT 0,
     escalated      INTEGER DEFAULT 0,
     total_cost_usd REAL DEFAULT 0.0,
+    -- Task 8560: gate-level pause seconds (UsageGate.total_pause_secs), clean-exit
+    -- runs only: written by finish_run at shutdown, so a run killed before its
+    -- finally reads 0.  Every row before task 8560 landed reads 0 (the gate was
+    -- read after finish_run).
     paused_for_cap INTEGER DEFAULT 0,
     cap_pause_secs REAL DEFAULT 0.0,
     -- Task 6565: the commit the process's verify wire path was imported from

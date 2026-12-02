@@ -2453,6 +2453,15 @@ class Harness:
         if window_end is not None:
             self._last_digest_window_end_iso = window_end.isoformat()
 
+    def _record_cap_pause(self) -> None:
+        """Copy the usage gate's pause seconds onto the report; run() calls it before finish_run (task 8560)."""
+        if not self.usage_gate:
+            return
+        total_pause_secs = self.usage_gate.total_pause_secs
+        if total_pause_secs > 0:
+            self.report.paused_for_cap = True
+            self.report.cap_pause_duration_secs = total_pause_secs
+
     def _build_lifecycle_registry(self) -> None:
         """Build ``self._lifecycle`` in the canonical service order.
 
@@ -3277,6 +3286,7 @@ class Harness:
             # Finalize run metrics in SQLite (task_results were written
             # incrementally by _collect_slot_report; this updates the
             # runs row with final aggregates).
+            self._record_cap_pause()
             if self._run_store and self._run_id:
                 try:
                     self._run_store.finish_run(
@@ -3298,9 +3308,6 @@ class Harness:
                 self._save_harness_report()
 
             if self.usage_gate:
-                if self.usage_gate.total_pause_secs > 0:
-                    self.report.paused_for_cap = True
-                    self.report.cap_pause_duration_secs = self.usage_gate.total_pause_secs
                 try:
                     await self.usage_gate.shutdown()
                 except Exception as e:
