@@ -14,6 +14,7 @@ import contextlib
 import inspect
 import json
 import logging
+import textwrap
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
@@ -3145,20 +3146,37 @@ class ReconReportState:
 # DISALLOW_RECON_REPORT_LEDGER_WRITES + DISALLOW_RECON_REPORT_JOURNAL_WRITES
 # (cli_stage_runner.py) — the lists that actually reach --disallowed-tools — so
 # these must move together.
+#
+# STAGE_GATED_REPORT_TOOL_HOLDERS names the stages that HOLD each stage-gated
+# tool; every other stage denies it. RECON_REPORT_INSTRUCTIONS renders its
+# gating lines from it, and
+# tests/test_recon_report_stage_gated_tool_advertisement.py derives the same
+# holding stages from the live STAGE{1,2,3}_DISALLOWED lists and requires them
+# to match, so the gating every agent is told cannot drift from the enforcement.
 HARNESS_CALLED_REPORT_TOOLS: frozenset[str] = frozenset({'start_report'})
-STAGE_GATED_REPORT_TOOLS: frozenset[str] = frozenset(
-    {'write_entity_standing_decision', 'repair_memory_citation'}
-)
+STAGE_GATED_REPORT_TOOL_HOLDERS: Mapping[str, tuple[int, ...]] = MappingProxyType({
+    'write_entity_standing_decision': (2,),
+    'repair_memory_citation': (1, 2),
+})
+STAGE_GATED_REPORT_TOOLS: frozenset[str] = frozenset(STAGE_GATED_REPORT_TOOL_HOLDERS)
 
-RECON_REPORT_INSTRUCTIONS = """\
+
+def _stage_gated_entry(tool_name: str, purpose: str) -> str:
+    stages = ' and '.join(f'Stage {n}' for n in STAGE_GATED_REPORT_TOOL_HOLDERS[tool_name])
+    entry = f'- {tool_name}: {stages} only. {purpose}'
+    return textwrap.fill(entry, width=78, subsequent_indent='  ', break_on_hyphens=False) + '\n'
+
+
+RECON_REPORT_INSTRUCTIONS = (
+    """\
 This server provides the recon_report MCP namespace for the Dark Factory
 reconciliation pipeline: one report per (run_id, stage), the findings filed
 into it, and the citations attached to those findings.
 
 - run_id is always YOUR current run; write_entity_standing_decision is the
   one tool that takes no run_id.
-- Each tool's own description is its full contract: every gate, default and
-  structured error is listed there, once.
+- Each tool's own description is its contract: read it before the first call.
+  This listing adds only stage gating and a few one-line facts.
 - Your stage prompt says which of these tools you hold and when to call them.
 
 Report lifecycle:
@@ -3175,14 +3193,19 @@ Citations (after add_finding):
   reference to a finding. Copy cited_run_id verbatim from a fresh tool result.
 
 Stage-gated (a stage that does not hold one must not try to call it):
-- write_entity_standing_decision: Stage 2 ONLY. A durable ledger write
-  recording that a class of complaint about an entity was investigated and
-  dismissed. Always evidence-gated; omit evidence when relying on the
-  record-history arm.
-- repair_memory_citation: Stage 1 and Stage 2, denied in Stage 3. Repairs a
-  citation on a PRIOR, completed run's finding: run_id is your run,
-  target_run_id is the run that owns the finding.
 """
+    + _stage_gated_entry(
+        'write_entity_standing_decision',
+        'A durable ledger write recording that a class of complaint about an entity'
+        ' was investigated and dismissed. Always evidence-gated; omit evidence when'
+        ' relying on the record-history arm.',
+    )
+    + _stage_gated_entry(
+        'repair_memory_citation',
+        "Repairs a citation on a PRIOR, completed run's finding: run_id is your run,"
+        ' target_run_id is the run that owns the finding.',
+    )
+)
 
 
 def create_recon_report_server(state: ReconReportState):  # -> FastMCP

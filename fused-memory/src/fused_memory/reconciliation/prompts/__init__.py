@@ -68,9 +68,9 @@ destroys entities and edges exclusively sourced from that episode.\
 #
 # The stage-agnostic server-level listing is NOT the channel for this: held
 # under shared/src/shared/mcp_server_instructions.py::CLIENT_INSTRUCTIONS_CAP,
-# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) deliberately carries only
-# tool names and stage gating, never call shapes. So this block states the call
-# shape and the two-id contract in full rather than deferring to the listing.
+# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) carries tool names, stage
+# gating and a few one-line facts, never call shapes. So this block states the
+# call shape and the two-id contract in full rather than deferring to the listing.
 #
 # SHARED between Stage 1 and Stage 2 because every sentence below is true
 # verbatim in both: the holding map, the two-id contract, and the reasons
@@ -211,9 +211,10 @@ REFERENT_DECLARATION_GUIDANCE = render_referent_declaration_guidance()
 #
 # The server-level listing is not an alternative channel: held under
 # shared/src/shared/mcp_server_instructions.py::CLIENT_INSTRUCTIONS_CAP,
-# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) carries only this tool's name and
-# its Stage-2-ONLY gating, never its evidence arms or call shape. That is why the text
-# below states the contract in full instead of pointing at the listing.
+# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) carries this tool's name, its
+# Stage-2-only gating and a one-line summary, never both evidence arms or its call
+# shape. That is why the text below states the contract in full instead of pointing at
+# the listing.
 #
 # MUST NOT contain the literal '## Available Tools' — build_stage2_system_prompt
 # raises RuntimeError unless that sentinel appears exactly once in
@@ -1125,7 +1126,7 @@ def _render_recon_report_tool_guidance(
     if extra:
         bullets = '\n'.join(f'- `{render_call(tool)}`' for tool in extra)
         sections.append(
-            '\nAlso registered on this server (see each tool description for its full'
+            '\nAlso registered on this server (see each tool description for its'
             f' contract):\n{bullets}'
         )
 
