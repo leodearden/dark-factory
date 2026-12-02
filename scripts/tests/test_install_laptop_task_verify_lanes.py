@@ -250,7 +250,8 @@ class TestRefusals:
         assert scene.ssh_argvs() == []
 
 
-def test_nothing_is_restarted(scene: Scene) -> None:
+def test_no_ssh_call_touches_a_unit(scene: Scene) -> None:
+    """The tmp path carries the test name, so this name must not say "restart"."""
     assert scene.run().returncode == 0
     assert scene.run("--check").returncode == 0
     argvs = scene.ssh_argvs()
