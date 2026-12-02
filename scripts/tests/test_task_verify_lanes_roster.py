@@ -18,6 +18,9 @@ import pytest
 import yaml
 from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.config import GitConfig
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "task_verify_lanes_roster.py"
 CLI_TIMEOUT = cli_timeout_from_env("TASK_VERIFY_LANES_ROSTER_TEST_TIMEOUT")
