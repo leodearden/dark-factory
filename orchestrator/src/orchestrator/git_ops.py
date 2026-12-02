@@ -1006,6 +1006,9 @@ class ScreenLaneUnavailable(RuntimeError):
         self.wait_secs = wait_secs
 
 
+#: The merge-speculation pool's lane-name prefix.
+SPEC_LANE_PREFIX = '_spec-'
+
 # Band-ownership registry for worktree_base's ephemeral-worktree namespace
 # (gitops-chokepoints PRD, Mechanism 3 / task ε).  Maps a band TOKEN to an
 # owner tag identifying the subsystem that mints/reaps it.  A key ending in
@@ -1018,7 +1021,7 @@ class ScreenLaneUnavailable(RuntimeError):
 # above (not independent literals) so this registry cannot drift from them.
 PROTECTED_PREFIXES: dict[str, str] = {
     '_lane-': 'warm-lane-pool',
-    '_spec-': 'merge-speculation-pool',
+    SPEC_LANE_PREFIX: 'merge-speculation-pool',
     '_merge-': 'merge-queue',
     '_solo-': 'attribution-solo',
     '_substrate-gate-': 'harness-substrate-gate',
@@ -1048,10 +1051,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
 #: vocabulary :meth:`GitOps._refuse_foreign_band` already takes an ``owned``
 #: argument in, so the Python guard and the bash consumer agree on what
 #: "owned" means.
-PROTECT_GLOB_OWNED_POOL_BANDS: frozenset[str] = frozenset({'_lane-', '_spec-'})
-
-#: The merge-speculation pool's lane-name prefix.
-SPEC_LANE_PREFIX = '_spec-'
+PROTECT_GLOB_OWNED_POOL_BANDS: frozenset[str] = frozenset({'_lane-', SPEC_LANE_PREFIX})
 
 
 def default_protected_prefixes(iact_prefix: str | None = None) -> dict[str, str]:
@@ -7133,7 +7133,7 @@ class GitOps:
             # Pool exhausted — inv.6: cold ephemeral fallback, never block.
             self._cold_fallbacks.report(
                 ColdFallbackSite.SPEC_LANE,
-                WarmShortfall(ShortfallReason.POOL_EXHAUSTED, 'pool exhausted: no FREE _spec- lane'),
+                WarmShortfall(ShortfallReason.POOL_EXHAUSTED, f'pool exhausted: no FREE {SPEC_LANE_PREFIX} lane'),
                 commit=merge_commit, wanted_lane=SPEC_LANE_PREFIX,
                 pool_census=pool.census(None),
             )
