@@ -1780,7 +1780,10 @@ port>`, `--label <label>` and `--main-branch` (default `main`).
   `task/deploy-<label>-<UTC stamp>`, in a worktree outside the checkout. It
   submits that branch to the normal lane, unverified, with `wait_secs=0`, and
   returns at once. The request is left in flight with its deploy kept; the
-  command never waits for it and never cancels it. The outcomes:
+  command never waits for it and never cancels it. Before it submits, it
+  tears down every earlier deploy of the label that can no longer land, and
+  does not report them, so call `status` first to collect their results.
+  The outcomes:
   - `submitted`, with `request_id`, `branch`, `tip_sha` and `state`. When the
     submit's reply was lost, `request_id` is null and `state` is `unknown`.
   - `landed`, with `landed_as`, when the queue settled the request within the
@@ -1806,8 +1809,11 @@ port>`, `--label <label>` and `--main-branch` (default `main`).
 Stdout carries exactly one JSON object; stderr carries the operator
 narration. Exit 0 means the operation answered. Exit 1 means it was refused,
 and the object is `{"outcome": "refused", "failure", "state", "reason",
-"detail"}`. Exit 2 is a usage error. Branch on `outcome` and `failure`;
-`detail` is for the operator.
+"detail"}`. Exit 2 is a usage error. Exit 3 means the command crashed: the
+object is `{"outcome": "crashed", "error"}`, and the traceback is on stderr.
+A run that prints no object never reached an answer, whatever its exit
+status, so read stdout before branching on the code. Branch on `outcome` and
+`failure`; `detail` is for the operator.
 
 The cadence pattern is to call `status` first. While any deploy of the label
 is `in_flight`, skip the run; a `submit` would be refused as

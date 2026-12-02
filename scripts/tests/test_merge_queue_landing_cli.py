@@ -242,6 +242,36 @@ def test_uncommitted_state_at_a_landed_path_is_refused_before_any_call(repo, scr
     _assert_scratch_empty(scratch)
 
 
+def test_a_scratch_directory_the_host_refuses_is_refused_before_any_call(repo, tmp_path,
+                                                                       monkeypatch, capsys):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "no-such-tmpdir"))
+    queue = FakeMergeQueue(repo)
+
+    code, answer, calls = _submit(repo, queue, tmp_path, capsys)
+
+    assert code == 1, answer
+    assert set(answer) == REFUSAL_KEYS, answer
+    assert answer["failure"] == "scratch_write_failed", answer
+    assert calls == []
+    assert_no_landing_left_behind(repo)
+
+
+def test_a_crash_is_answered_apart_from_a_refusal(repo, scratch, tmp_path, capsys):
+    """A submit reply this client cannot read, polled by a task it does not
+    name, crashes the command: an answer with its own outcome and exit code,
+    which a caller branching on a refusal's cannot mistake for one."""
+    queue = FakeMergeQueue(repo, submit={"status": "queued", "poll_by": "task_id"})
+
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys)
+
+    assert code == 3, answer
+    assert set(answer) == {"outcome", "error"}, answer
+    assert answer["outcome"] == "crashed"
+    assert answer["error"].startswith("KeyError"), answer
+    assert_no_landing_left_behind(repo)
+    _assert_scratch_empty(scratch)
+
+
 def test_a_submit_the_server_refuses_names_its_reason(repo, scratch, tmp_path, capsys):
     refusal = "worktree is not a git checkout"
     queue = FakeMergeQueue(repo, submit={"error": refusal})

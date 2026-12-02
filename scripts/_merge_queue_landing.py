@@ -27,8 +27,8 @@ through a symlink in it, with a .git component, or the checkout itself; two
 spellings of one path; a path whose content equals its copy at *base_sha* (a
 path the base lacks is a new file); all INVALID_CHANGE. Uncommitted state at
 a landed path is CHECKOUT_DIRTY. A path the target ignores is refused by git
-itself, as GIT_FAILED, and a write the host refuses in the scratch
-directory is SCRATCH_WRITE_FAILED.
+itself, as GIT_FAILED, and a scratch directory, or a write in it, that the
+host refuses is SCRATCH_WRITE_FAILED.
 
 A confirmed landing returns `Landing`, whose `landed_as` is the commit the
 queue landed it as. Any other outcome raises `LandingNotConfirmed`: `.failure`
@@ -804,7 +804,13 @@ class _DeployBranch:
 
     @classmethod
     def create(cls, target: _Target, base_sha: str, *, label: str, message: str) -> _DeployBranch:
-        scratch = Path(tempfile.mkdtemp(prefix=_SCRATCH_PREFIX))
+        try:
+            scratch = Path(tempfile.mkdtemp(prefix=_SCRATCH_PREFIX))
+        except OSError as exc:
+            raise LandingNotConfirmed(
+                LandingFailure.SCRATCH_WRITE_FAILED,
+                f"the host refused a scratch directory for the deploy worktree: {exc}",
+            ) from exc
         branch = _deploy_branch_name(label, datetime.now(UTC))
         worktree = _worktree_in(scratch)
         try:

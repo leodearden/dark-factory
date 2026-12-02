@@ -13,14 +13,17 @@ is still in flight, or settled without landing.
 
 Stdout carries exactly one JSON object; the operator narration goes to
 stderr. Exit 0: the operation answered. Exit 1: it was refused, and the
-object's `failure` names why. Exit 2: a usage error. The implementation is
-scripts/_merge_queue_landing.py's.
+object's `failure` names why. Exit 2: a usage error. Exit 3: it crashed, the
+object's `error` names the exception, and its traceback is on stderr. A run
+that prints no object never reached an answer, whatever its exit status. The
+implementation is scripts/_merge_queue_landing.py's.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import traceback
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -36,6 +39,7 @@ from _merge_queue_landing import (
 
 EXIT_ANSWERED = 0
 EXIT_REFUSED = 1
+EXIT_CRASHED = 3
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -46,6 +50,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(refusal.detail, file=sys.stderr)
         _answer(_refused(refusal))
         return EXIT_REFUSED
+    except Exception as crash:
+        traceback.print_exc()
+        _answer({"outcome": "crashed", "error": f"{type(crash).__name__}: {crash}"})
+        return EXIT_CRASHED
     _answer(answer)
     return EXIT_ANSWERED
 
