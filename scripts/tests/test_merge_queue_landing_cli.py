@@ -250,9 +250,9 @@ def _submitted(repo, queue, tmp_path, capsys):
 def _status(repo, queue, capsys, *, label=LABEL):
     """`status` of *label* through a fresh server over *queue*. Returns (the
     deploys it reported, the tool calls it made)."""
-    argv_of_port = lambda port: [  # noqa: E731
-        "status", "--repo", str(repo), "--port", str(port), "--label", label,
-    ]
+    def argv_of_port(port):
+        return ["status", "--repo", str(repo), "--port", str(port), "--label", label]
+
     code, answer, calls = _run(queue, argv_of_port, capsys)
     assert code == 0, answer
     assert set(answer) == {"deploys"}, answer
