@@ -406,6 +406,21 @@ class TestJudgeStops:
         assert world.invoke.await_count == 2
         assert _judged_packs(world) == [pool.pack_a, pool.pack_b]
 
+    @pytest.mark.defect('review:8452-cancelled-tick-finished')
+    @pytest.mark.asyncio
+    async def test_a_cancellation_during_a_judge_call_leaves_the_run_unfinished(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        world.invoke.side_effect = _failing_on_call(2, asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError):
+            await world.build_sweep().tick()
+
+        [run] = world.ledger.runs(world.project_id)
+        assert run.tally is None
+        assert _judged_packs(world) == [pool.pack_a]
+        assert world.invoke.await_count == 2
+
 
 class TestSkips:
     @pytest.mark.asyncio
@@ -715,6 +730,7 @@ class TestRunLoop:
         [run] = world.ledger.runs(world.project_id)
         assert run.started_at == world.sweep_now + timedelta(seconds=DAY)
 
+    @pytest.mark.defect('review:8452-cancelled-tick-finished')
     @pytest.mark.asyncio
     async def test_a_cancellation_inside_a_tick_ends_the_loop(self, world: SweepWorld) -> None:
         async def cancelled() -> Collection[str]:
@@ -725,6 +741,8 @@ class TestRunLoop:
         await _run_until_cancelled(world, time, projects_with_pending_tickets=cancelled)
 
         assert time.delays == [0.0]
+        [run] = world.ledger.runs(world.project_id)
+        assert run.tally is None
 
     @pytest.mark.asyncio
     async def test_a_reload_changes_the_next_tick_s_mode_and_the_next_sleep(
