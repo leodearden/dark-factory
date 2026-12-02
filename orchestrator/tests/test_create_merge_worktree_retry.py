@@ -45,7 +45,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
-from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
+from _git_fixtures import seed_repo
 from _worktree_add_fakes import make_fake_run
 
 import orchestrator.git_ops as git_ops_mod
@@ -774,21 +774,6 @@ TRANSIENT_4777_STDERR = (
 )
 
 
-def _init_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=repo, check=True)
-    assert_isolated_git_repo(repo)
-    env = git_env_with_ceiling(repo)
-    for cmd in (
-        ['git', 'config', 'user.email', 'test@test.com'],
-        ['git', 'config', 'user.name', 'Test'],
-        ['git', 'commit', '-q', '--allow-empty', '-m', 'Initial commit'],
-    ):
-        subprocess.run(cmd, cwd=repo, check=True, env=env)
-    return repo
-
-
 def _real_run_failing_first_adds(
     failures: list[tuple[int, str, str]], add_calls: list[list[str]],
 ):
@@ -827,7 +812,7 @@ class TestCreateWorktreeRetry:
     def test_the_4777_sibling_admin_dir_race_is_absorbed(
         self, tmp_path: Path,
     ) -> None:
-        repo = _init_repo(tmp_path)
+        repo = seed_repo(tmp_path / 'repo')
         git_ops = GitOps(GitConfig(), repo)
         add_calls: list[list[str]] = []
 
@@ -853,7 +838,7 @@ class TestCreateWorktreeRetry:
         assert mock_sleep.await_args_list == [call(0.5)]
 
     def test_enospc_fails_fast_with_a_diagnosable_error(self, tmp_path: Path) -> None:
-        repo = _init_repo(tmp_path)
+        repo = seed_repo(tmp_path / 'repo')
         git_ops = GitOps(GitConfig(), repo)
         add_calls: list[list[str]] = []
 
@@ -882,7 +867,7 @@ class TestCreateWorktreeRetry:
         """The branch minted before the failed adds is left at main with no
         commits — the shape the next dispatch already cleans up — so one
         exhausted retry costs a requeue, never a wedged task id."""
-        repo = _init_repo(tmp_path)
+        repo = seed_repo(tmp_path / 'repo')
         git_ops = GitOps(GitConfig(), repo)
         add_calls: list[list[str]] = []
 
