@@ -5,7 +5,6 @@ import contextlib
 import dataclasses
 import json
 import logging
-import os
 import uuid as uuid_mod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -226,6 +225,7 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.stale_gate_citation_guard import (
     stale_gate_citation_error,
 )
+from fused_memory.utils.data_dir import dark_factory_data_dir
 
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
@@ -7441,7 +7441,7 @@ def _combine_audit_path() -> Path:
     Honours ``DARK_FACTORY_DATA_DIR``; defaults to ``data/`` relative to the
     process CWD (which for the shared systemd server is the repo root).
     """
-    return Path(os.getenv('DARK_FACTORY_DATA_DIR', 'data')) / 'combine_audit.jsonl'
+    return dark_factory_data_dir() / 'combine_audit.jsonl'
 
 
 # Refusal-reason vocabulary for the combine audit (task 4035). Stable
