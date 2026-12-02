@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from unittest.mock import patch
 
+import pytest
 from _canned_mcp import CannedMCP
 from _task_units import measured_unit
 
@@ -237,6 +238,7 @@ class TestAcquirePopulation:
         assert 'lineage read exceeded its 20.0s budget' in datum.reason
         assert 'active rows read raised OSError: x' in datum.reason
 
+    @pytest.mark.timing(reason="the confirmation read's budget expiry is the behaviour under test")
     async def test_a_confirmation_read_that_times_out_serves_the_unconfirmed_composition_stale(
         self, dummy_client, dummy_config, monkeypatch,
     ):

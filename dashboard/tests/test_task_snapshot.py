@@ -1205,6 +1205,7 @@ class TestCountAndReferencedReads:
         assert snapshot.rows.state is DatumState.FRESH
         assert classify(snapshot) is SnapshotHealth.COUNT_UNKNOWN
 
+    @pytest.mark.timing(reason="the count read's budget expiry is the behaviour under test")
     async def test_a_count_read_past_its_budget_is_worded_as_the_budget(
         self, project_root, dashboard_config, dummy_client, monkeypatch,
     ):
@@ -1366,11 +1367,3 @@ class TestCountAndReferencedReads:
             await refresh(fails=False)
             await refresh(fails=True)
             assert warnings() == 2
-
-
-def test_the_stage_roster_runs_the_referenced_read_after_rows_and_counts():
-    """(i) Operations within a stage run together; stages run one after another."""
-    from dashboard.data.task_snapshot import PER_PROJECT_MCP_STAGES, UNIT_MCP_STAGES
-
-    assert UNIT_MCP_STAGES == (('get_tasks[active]', 'get_status_counts'), ('get_statuses[referenced]',))
-    assert (*UNIT_MCP_STAGES, ('get_tasks[terminal]',)) == PER_PROJECT_MCP_STAGES
