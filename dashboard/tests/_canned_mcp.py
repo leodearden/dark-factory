@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -60,6 +61,13 @@ class CannedMCP:
       total``. That includes serving a page SMALLER than requested, which is
       the case that tells a loop advancing by ``returned`` apart from one
       advancing by the size it asked for.
+    * ``get_statuses`` with ``ids`` filters SERVER-side first, as
+      ``sqlite_task_backend.py::get_statuses_raw`` does: only the named ids
+      it holds are served, an unknown id is omitted, and the paging above
+      runs over the filtered map, so ``total`` is the filtered count.
+    * ``get_status_counts`` tallies :attr:`status_map` as
+      ``fused_memory/server/tools.py::get_status_counts`` does:
+      ``{'counts': {status: n}, 'total': n}``, a status nobody is in absent.
     * ``get_task`` answers ONE row by id from the same :attr:`rows`, whatever
       its status, or — for an id it does not hold — the structured
       ``TaskNotFoundError`` answer fused-memory gives. It honours a per-id
@@ -70,7 +78,7 @@ class CannedMCP:
         rows: Raw MCP ``get_tasks`` rows (string ids), as
             :func:`_raw_row` builds them.
         status_map: ``{int id: status}`` — the population ``get_statuses``
-            serves.
+            serves and ``get_status_counts`` tallies.
         status_page_size: The server's own page cap. ``None`` (default) is the
             backward-compatible mode: the whole map in one response with NO
             ``pagination`` key, which the contract defines as COMPLETE.
@@ -132,6 +140,8 @@ class CannedMCP:
             raise httpx.ReadTimeout(f'canned {tool} read timeout')
         if tool == 'get_statuses':
             return self._statuses(args)
+        if tool == 'get_status_counts':
+            return self._status_counts()
         if tool == 'get_tasks':
             if is_metadata_projection(args):
                 await asyncio.sleep(self.metadata_projection_delay)
@@ -140,8 +150,15 @@ class CannedMCP:
             return await self._task(args)
         raise AssertionError(f'unexpected tool {tool!r}')
 
+    def _status_counts(self) -> dict:
+        return {'counts': dict(Counter(self.status_map.values())), 'total': len(self.status_map)}
+
     def _statuses(self, args: dict) -> dict:
-        ordered = sorted(self.status_map.items(), key=lambda item: int(item[0]))
+        population = self.status_map
+        if args.get('ids') is not None:
+            named = {int(raw_id) for raw_id in args['ids']}
+            population = {tid: status for tid, status in population.items() if int(tid) in named}
+        ordered = sorted(population.items(), key=lambda item: int(item[0]))
         if self.status_page_size is None:
             return {'statuses': {str(tid): status for tid, status in ordered}}
 
@@ -243,7 +260,7 @@ def _projection_refusal(fields: object) -> dict | None:
 
 
 def is_metadata_projection(args: Mapping) -> bool:
-    """Whether a ``get_tasks`` *args* asks for ids and metadata keys only.
+    """Whether a ``get_tasks`` *args* asks for ids, status and metadata keys only.
 
     That is the shape ``dashboard.data.tasks::fetch_metadata_projection`` builds
     for the lineage read, and no row read can take it: a row read names
@@ -251,7 +268,8 @@ def is_metadata_projection(args: Mapping) -> bool:
     """
     fields = args.get('fields')
     return fields is not None and all(
-        entry == 'id' or entry.startswith(_METADATA_FIELD_PREFIX) for entry in fields
+        entry in ('id', 'status') or entry.startswith(_METADATA_FIELD_PREFIX)
+        for entry in fields
     )
 
 
