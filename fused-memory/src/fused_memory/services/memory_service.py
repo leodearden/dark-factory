@@ -2812,6 +2812,7 @@ class MemoryService:
                 item_id=event.item_id,
                 attempts=event.attempts,
                 error=event.error,
+                error_class=event.failure.error_class,
                 post_execute=event.post_execute,
                 content_preview=content_preview,
                 write_op_id=event.write_op_id,

@@ -186,13 +186,46 @@ CallbackFn = Callable[[QueuedWrite, Any], Coroutine[Any, Any, None]]
 TerminalHookFn = Callable[[str, str, str | None], Coroutine[Any, Any, None]]
 
 
+# Prefix applied to the reported error when an item dead-letters after a
+# backend write for it LANDED, in this attempt or an earlier one — i.e. the
+# registered callback (or the completion commit) is what kept failing, not the
+# backend write. 'dead' alone means only "the queue exhausted its attempts"; it
+# does NOT imply the write never happened, and blind-replaying such an item
+# DUPLICATES it. Reported so the two cases are separable in whatever the hook
+# writes them to. The fact itself is the row's `executed` column, reported by
+# DurableWriteQueue.get_dead_items.
+POST_EXECUTE_DEAD_PREFIX = (
+    'post-execute failure (the backend write LANDED; do not blind-replay): '
+)
+
+
+@dataclass(frozen=True)
+class WriteFailure:
+    """One failed attempt's exception, and the one home of the queue's error
+    text: consumers read ``error_class`` rather than parsing the text back."""
+
+    error_class: str
+    message: str
+
+    @classmethod
+    def from_exception(cls, exc: BaseException) -> WriteFailure:
+        return cls(type(exc).__name__, str(exc))
+
+    @property
+    def text(self) -> str:
+        return f'{self.error_class}: {self.message}'
+
+    def reported(self, *, post_execute: bool) -> str:
+        return f'{POST_EXECUTE_DEAD_PREFIX}{self.text}' if post_execute else self.text
+
+
 @dataclass(frozen=True)
 class DeadLetterEvent:
     """Everything an operator alarm needs about one permanently-abandoned write.
 
-    A frozen dataclass rather than positional hook arguments: the event has
-    eight fields with no natural order, and a consumer that had to remember
-    which position held ``operation`` versus ``group_id`` would be a meaningful
+    A frozen dataclass rather than positional hook arguments: the event's
+    fields have no natural order, and a consumer that had to remember which
+    position held ``operation`` versus ``group_id`` would be a meaningful
     string in disguise (structured data, not positional convention). Frozen
     because the hook runs after the item's state is already committed — there
     is nothing a consumer could usefully mutate, and a mutation would only
@@ -204,9 +237,11 @@ class DeadLetterEvent:
 
     ``post_execute`` is the structured form of ``POST_EXECUTE_DEAD_PREFIX``:
     True means the backend write LANDED and only the post-execute work kept
-    failing, so a blind replay DUPLICATES it. The prefix is still applied to
-    ``error`` — nothing about the journal contract changes — but a consumer
-    branching on remediation should read this flag rather than re-parse it.
+    failing, so a blind replay DUPLICATES it. ``failure.error_class`` is the
+    structured exception class. ``error`` is derived from the two: the
+    reported text, prefix included, exactly as the journal records it. A
+    consumer branching on remediation or class reads the structured fields
+    rather than parsing ``error``.
 
     ``operation`` is the row's raw string, which an undecodable row may not
     hold as a ``QueueOperation``. ``value`` is the decoded write, or ``None``
@@ -218,11 +253,15 @@ class DeadLetterEvent:
     group_id: str
     operation: str
     attempts: int
-    error: str | None
+    failure: WriteFailure
     write_op_id: str | None
     value: QueuedWrite | None
     raw_payload: str
     post_execute: bool
+
+    @property
+    def error(self) -> str:
+        return self.failure.reported(post_execute=self.post_execute)
 
 
 # (event) -> None. Invoked once per item that reaches 'dead', and never on
@@ -271,18 +310,6 @@ class ParkPolicy(Protocol):
 
     async def on_cleared(self) -> None: ...
 
-
-# Prefix applied to the reported error when an item dead-letters after a
-# backend write for it LANDED, in this attempt or an earlier one — i.e. the
-# registered callback (or the completion commit) is what kept failing, not the
-# backend write. 'dead' alone means only "the queue exhausted its attempts"; it
-# does NOT imply the write never happened, and blind-replaying such an item
-# DUPLICATES it. Reported so the two cases are separable in whatever the hook
-# writes them to. The fact itself is the row's `executed` column, reported by
-# DurableWriteQueue.get_dead_items.
-POST_EXECUTE_DEAD_PREFIX = (
-    'post-execute failure (the backend write LANDED; do not blind-replay): '
-)
 
 _CLAIMABLE_SQL = 'status IN ({})'.format(', '.join(f"'{s}'" for s in CLAIMABLE))
 
@@ -608,7 +635,8 @@ class DurableWriteQueue:
         row. All of them share the same discipline: none can send a settled
         item back through ``_handle_failure``.
         """
-        terminal: tuple[str, str | None] | None = None
+        completed = False
+        failure: WriteFailure | None = None
         parked: ParkedWriteEvent | None = None
         landed_after_park = False
         value: QueuedWrite | None = None
@@ -649,12 +677,12 @@ class DurableWriteQueue:
                 if callback is not None and callback in self._callbacks:
                     await self._callbacks[callback](value, result)
                 await self._mark_completed(item)
-                terminal = ('completed', None)
+                completed = True
                 landed_after_park = item.status == 'parked'
             except Exception as exc:
                 decision = self._park_decision(exc, executed=executed)
                 if decision is None:
-                    terminal = await self._handle_failure(item, exc, executed=executed)
+                    failure = await self._handle_failure(item, exc, executed=executed)
                 else:
                     parked = await self._park(item, exc, decision)
 
@@ -662,18 +690,18 @@ class DurableWriteQueue:
             await self._notify_parked(parked)
         if landed_after_park:
             await self._release_parked(item)
-        if terminal is not None:
-            status, error = terminal
-            if status == 'dead' and executed:
-                error = f'{POST_EXECUTE_DEAD_PREFIX}{error}'
-            await self._notify_terminal(item.id, write_op_id, status, error)
-            if status == 'dead':
-                # AFTER the journal write-back, deliberately: the durable audit
-                # trail must land before the best-effort alarm gets a chance to
-                # misbehave.
-                await self._notify_dead_letter(
-                    item, value, write_op_id, error, post_execute=executed
-                )
+        if completed:
+            await self._notify_terminal(item.id, write_op_id, 'completed', None)
+        elif failure is not None:
+            await self._notify_terminal(
+                item.id, write_op_id, 'dead', failure.reported(post_execute=executed)
+            )
+            # AFTER the journal write-back, deliberately: the durable audit
+            # trail must land before the best-effort alarm gets a chance to
+            # misbehave.
+            await self._notify_dead_letter(
+                item, value, write_op_id, failure, post_execute=executed
+            )
 
     @contextlib.contextmanager
     def _executing(self, item: QueueItem) -> Iterator[None]:
@@ -763,7 +791,7 @@ class DurableWriteQueue:
         item: QueueItem,
         value: QueuedWrite | None,
         write_op_id: str | None,
-        error: str | None,
+        failure: WriteFailure,
         *,
         post_execute: bool,
     ) -> None:
@@ -797,11 +825,10 @@ class DurableWriteQueue:
             operation=item.operation,
             # The committed count: _handle_failure wrote item.attempts + 1.
             attempts=item.attempts + 1,
-            error=error,
+            failure=failure,
             write_op_id=write_op_id,
             value=value,
             raw_payload=item.payload,
-            # Structured, so the consumer never re-parses POST_EXECUTE_DEAD_PREFIX.
             post_execute=post_execute,
         )
         try:
@@ -936,7 +963,7 @@ class DurableWriteQueue:
         rows parked for different reasons pull each other onto the latest
         park's horizon, because a row does not record which reason parked it."""
         reason = decision.reason
-        error_msg = f'parked ({reason}): {type(exc).__name__}: {exc}'
+        error_msg = f'parked ({reason}): {WriteFailure.from_exception(exc).text}'
         now = self._clock()
         if decision.retry_at is not None:
             horizon = max(decision.retry_at, now)
@@ -966,12 +993,12 @@ class DurableWriteQueue:
 
     async def _handle_failure(
         self, item: QueueItem, exc: Exception, *, executed: bool
-    ) -> tuple[str, str | None] | None:
+    ) -> WriteFailure | None:
         """Dead-letter or schedule a retry.
 
-        Returns ``('dead', error_msg)`` when the item reached its terminal
-        dead state, or ``None`` when it was merely rescheduled — the caller
-        uses that to decide whether to fire the terminal hook.
+        Returns the ``WriteFailure`` when the item reached its terminal dead
+        state, or ``None`` when it was merely rescheduled — the caller uses
+        that to decide whether to fire the terminal hooks.
 
         *executed* (a backend write for this item has landed) is recorded in
         the same commit, because ``_mark_executed`` is best-effort. The CASE
@@ -979,7 +1006,7 @@ class DurableWriteQueue:
         column as it was, so a legacy NULL stays unknown.
         """
         new_attempts = item.attempts + 1
-        error_msg = f'{type(exc).__name__}: {exc}'
+        failure = WriteFailure.from_exception(exc)
         classification, limit = self._classify_failure(item, exc)
         died = new_attempts >= limit
         async with self._require_access().write() as db:
@@ -987,7 +1014,7 @@ class DurableWriteQueue:
                 await db.execute(
                     "UPDATE write_queue SET status = 'dead', attempts = ?, error = ?, "
                     "executed = CASE WHEN ? THEN 1 ELSE executed END WHERE id = ?",
-                    (new_attempts, error_msg, executed, item.id),
+                    (new_attempts, failure.text, executed, item.id),
                 )
                 # operation / group_id / classification are what a triager needs
                 # first, and the log line is all that survives once the queue row is
@@ -996,7 +1023,7 @@ class DurableWriteQueue:
                 logger.warning(
                     'Item %d (%s, group_id=%s) dead-lettered after %d attempts [%s]: %s',
                     item.id, item.operation, item.group_id, new_attempts,
-                    classification, error_msg,
+                    classification, failure.text,
                 )
             else:
                 delay = min(
@@ -1009,7 +1036,7 @@ class DurableWriteQueue:
                     "UPDATE write_queue SET status = 'retry', attempts = ?, "
                     "next_retry_at = ?, error = ?, "
                     "executed = CASE WHEN ? THEN 1 ELSE executed END WHERE id = ?",
-                    (new_attempts, next_retry, error_msg, executed, item.id),
+                    (new_attempts, next_retry, failure.text, executed, item.id),
                 )
                 # Kept symmetrical with the dead-letter line above so a retry storm
                 # is attributable to an operation and a project without a second
@@ -1017,9 +1044,9 @@ class DurableWriteQueue:
                 logger.info(
                     'Item %d (%s, group_id=%s) retry %d/%d in %.1fs [%s]: %s',
                     item.id, item.operation, item.group_id, new_attempts, limit,
-                    delay, classification, error_msg,
+                    delay, classification, failure.text,
                 )
-        return ('dead', error_msg) if died else None
+        return failure if died else None
 
     # -- recovery -------------------------------------------------------------
 

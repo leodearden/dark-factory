@@ -14835,7 +14835,7 @@ class TestDeadLetterAlarmWiring:
         doing it — a silent misfile is strictly worse than a logged refusal,
         because it also destroys the evidence the alarm ever fired.
         """
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         emitted = []
         monkeypatch.setattr(
@@ -14846,7 +14846,7 @@ class TestDeadLetterAlarmWiring:
 
         event = DeadLetterEvent(
             item_id=3, group_id='orphan', operation='add_episode', attempts=5,
-            error='RuntimeError: boom', write_op_id='W1',
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id='W1',
             value=episode_write(content='x'), raw_payload='{"content": "x"}',
             post_execute=False,
         )
@@ -14865,7 +14865,7 @@ class TestDeadLetterAlarmWiring:
         """`EscalationQueue.submit` is blocking file I/O and this hook runs on
         the event loop inside the queue worker, so the emit must go through
         `asyncio.to_thread` — the same discipline as `_record_entity_mint`."""
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         calls = []
         monkeypatch.setattr(
@@ -14885,7 +14885,7 @@ class TestDeadLetterAlarmWiring:
 
         event = DeadLetterEvent(
             item_id=3, group_id='proj1', operation='add_episode', attempts=5,
-            error='RuntimeError: boom', write_op_id='W1',
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id='W1',
             value=episode_write(content='lost content', correlation_id='corr-1'),
             raw_payload='{"content": "lost content"}', post_execute=False,
         )
@@ -14901,6 +14901,8 @@ class TestDeadLetterAlarmWiring:
         assert kwargs['attempts'] == 5
         assert kwargs['write_op_id'] == 'W1'
         assert kwargs['post_execute'] is False
+        assert kwargs['error_class'] == 'RuntimeError'
+        assert kwargs['error'] == 'RuntimeError: boom'
         assert kwargs['content_preview'] == 'lost content'
         assert kwargs['caller_reference'] == 'corr-1'
         assert dead_letter_escalator.emit_dead_letter_escalation in threads, (
@@ -14912,7 +14914,7 @@ class TestDeadLetterAlarmWiring:
         self, service_with_projects, monkeypatch, caplog,
     ):
         """Belt to the escalator's own never-raise braces."""
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         def _explode(*_a, **_kw):
             raise OSError('escalation queue is on fire')
@@ -14924,7 +14926,7 @@ class TestDeadLetterAlarmWiring:
 
         event = DeadLetterEvent(
             item_id=3, group_id='proj1', operation='add_episode', attempts=5,
-            error='RuntimeError: boom', write_op_id=None,
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id=None,
             value=None, raw_payload='', post_execute=False,
         )
         with caplog.at_level(logging.ERROR, logger=memory_service.__name__):
@@ -14936,7 +14938,7 @@ class TestDeadLetterAlarmWiring:
     async def test_a_missing_payload_still_files(self, service_with_projects, monkeypatch):
         """`value` is None when the queue row would not decode; the alarm is
         needed MORE in that case, not less, and the preview is the raw row text."""
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         calls = []
         monkeypatch.setattr(
@@ -14948,7 +14950,7 @@ class TestDeadLetterAlarmWiring:
         event = DeadLetterEvent(
             item_id=3, group_id='mem0_proj1',
             operation='mem0_classify_and_add', attempts=5,
-            error='RuntimeError: boom', write_op_id=None,
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id=None,
             value=None, raw_payload='not json {', post_execute=False,
         )
         await service._report_queue_dead_letter(event)
@@ -14960,7 +14962,7 @@ class TestDeadLetterAlarmWiring:
 
     @pytest.mark.asyncio
     async def test_a_mem0_fact_previews_its_fact_text(self, service_with_projects, monkeypatch):
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         calls = []
         monkeypatch.setattr(
@@ -14972,7 +14974,7 @@ class TestDeadLetterAlarmWiring:
         event = DeadLetterEvent(
             item_id=3, group_id='mem0_proj1',
             operation='mem0_classify_and_add', attempts=5,
-            error='RuntimeError: boom', write_op_id=None,
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id=None,
             value=mem0_fact(fact_text='Redis uses port 6379'),
             raw_payload='{}', post_execute=False,
         )
