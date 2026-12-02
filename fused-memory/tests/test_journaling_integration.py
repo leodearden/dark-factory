@@ -3,6 +3,7 @@
 import asyncio
 import json
 import uuid
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -12,7 +13,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from _fm_helpers import mock_memory_backends
-from _fm_polling import poll_until
 from _queued_write_fixtures import enqueued, envelope, episode_write, queued
 
 from fused_memory.backends.llm_token_usage import (
@@ -1192,23 +1192,77 @@ async def test_a_search_without_causation_journals_nothing(service, write_journa
 # ── row 8: the queue executors over a real DurableWriteQueue ──────────
 
 
-@pytest.fixture
-def dead_letter_alarms(monkeypatch) -> list[dict]:
-    alarms: list[dict] = []
-    monkeypatch.setattr(
-        dead_letter_escalator, 'emit_dead_letter_escalation',
-        lambda *args, **kwargs: alarms.append(kwargs),
-    )
+class TerminalSignallingJournal(WriteJournal):
+    """A real WriteJournal that announces each write_op's terminal write-back once it lands."""
+
+    def __init__(self, path) -> None:
+        super().__init__(path)
+        self._terminal: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
+
+    async def record_terminal_outcome(
+        self, *, write_op_id: str, terminal_status: str, terminal_error: str | None = None,
+    ) -> bool:
+        recorded = await super().record_terminal_outcome(
+            write_op_id=write_op_id,
+            terminal_status=terminal_status,
+            terminal_error=terminal_error,
+        )
+        self._terminal[write_op_id].set()
+        return recorded
+
+    async def terminal_row(self, write_op_id: str) -> dict:
+        """The write_op row, once the queue has written its terminal outcome back."""
+        await self._terminal[write_op_id].wait()
+        row = await self.get_write_op(write_op_id)
+        assert row is not None, write_op_id
+        return row
+
+
+class DeadLetterAlarms:
+    """Records each dead-letter alarm; the service emits them from a worker thread."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.raised: list[dict] = []
+        self._loop = loop
+        self._first = asyncio.Event()
+
+    def emit(self, *_args, **kwargs) -> None:
+        self.raised.append(kwargs)
+        self._loop.call_soon_threadsafe(self._first.set)
+
+    async def first(self) -> list[dict]:
+        await self._first.wait()
+        return self.raised
+
+
+@pytest_asyncio.fixture
+async def terminal_journal(tmp_path):
+    journal = TerminalSignallingJournal(tmp_path / 'wj_terminal')
+    await journal.initialize()
+    yield journal
+    await journal.close()
+
+
+@pytest_asyncio.fixture
+async def dead_letter_alarms(monkeypatch) -> DeadLetterAlarms:
+    alarms = DeadLetterAlarms(asyncio.get_running_loop())
+    monkeypatch.setattr(dead_letter_escalator, 'emit_dead_letter_escalation', alarms.emit)
     return alarms
 
 
 @pytest_asyncio.fixture
 async def started_service(
-    build_memory_service, mock_config, write_journal, dead_letter_alarms, tmp_path,
+    build_memory_service, mock_config, terminal_journal, dead_letter_alarms, tmp_path,
 ):
-    """A started MemoryService draining a real DurableWriteQueue into a real WriteJournal."""
+    """A started MemoryService draining a real DurableWriteQueue into a real WriteJournal.
+
+    Its retries back off by zero seconds, so a retried row is claimable again at once.
+    """
+    config = mock_config.model_copy(update={
+        'queue': mock_config.queue.model_copy(update={'retry_base_seconds': 0.0}),
+    })
     svc = mock_memory_backends(build_memory_service(
-        mock_config, write_journal=write_journal, known_projects={'test': str(tmp_path)},
+        config, write_journal=terminal_journal, known_projects={'test': str(tmp_path)},
     ))
     svc.classifier.classify = AsyncMock(return_value=ClassificationResult(
         primary=MemoryCategory.preferences_and_norms, confidence=0.95,
@@ -1230,14 +1284,9 @@ def _extracted_fact(cid: str) -> QueuedMem0Fact:
     )
 
 
-async def _terminal_row(write_journal, write_op_id: str, status: str) -> dict | None:
-    row = await write_journal.get_write_op(write_op_id)
-    return row if row is not None and row['terminal_status'] == status else None
-
-
 @pytest.mark.asyncio
 async def test_a_retried_fact_journals_one_row_under_its_carried_id(
-    started_service, write_journal,
+    started_service, terminal_journal,
 ):
     cid = str(uuid.uuid4())
     started_service.mem0.add = AsyncMock(side_effect=[
@@ -1251,22 +1300,20 @@ async def test_a_retried_fact_journals_one_row_under_its_carried_id(
 
     await started_service.durable_queue.enqueue(fact)
 
-    await poll_until(
-        lambda: _terminal_row(write_journal, write_op_id, 'completed'),
-        message='the retried fact never completed',
-    )
-    rows = await _write_op_rows(write_journal, cid)
+    row = await terminal_journal.terminal_row(write_op_id)
+    assert row['terminal_status'] == 'completed'
+    rows = await _write_op_rows(terminal_journal, cid)
     assert [row['id'] for row in rows] == [write_op_id]
     assert rows[0]['operation'] == 'add_memory'
     assert rows[0]['provenance'] == 'derived'
     assert rows[0]['success'] == 1
-    backend_rows = await write_journal.get_backend_ops_for_write_op(write_op_id)
+    backend_rows = await terminal_journal.get_backend_ops_for_write_op(write_op_id)
     assert [row['success'] for row in backend_rows] == [0, 0, 1]
 
 
 @pytest.mark.asyncio
 async def test_a_fact_dead_before_its_executor_logged_leaves_an_operation_null_stub(
-    started_service, write_journal, dead_letter_alarms,
+    started_service, terminal_journal, dead_letter_alarms,
 ):
     started_service.classifier.classify = AsyncMock(
         side_effect=RuntimeError('classifier down'),
@@ -1277,19 +1324,17 @@ async def test_a_fact_dead_before_its_executor_logged_leaves_an_operation_null_s
 
     await started_service.durable_queue.enqueue(fact)
 
-    row = await poll_until(
-        lambda: _terminal_row(write_journal, write_op_id, 'dead'),
-        message='the dead fact never reached write_ops',
-    )
+    row = await terminal_journal.terminal_row(write_op_id)
+    assert row['terminal_status'] == 'dead'
     assert row['operation'] is None
     assert row['source'] == 'durable_queue'
-    await poll_until(lambda: dead_letter_alarms or None, message='no dead-letter alarm')
-    assert [alarm['write_op_id'] for alarm in dead_letter_alarms] == [write_op_id]
+    alarms = await dead_letter_alarms.first()
+    assert [alarm['write_op_id'] for alarm in alarms] == [write_op_id]
 
 
 @pytest.mark.asyncio
 async def test_a_failed_mem0_add_row_lives_under_its_carried_id(
-    started_service, write_journal,
+    started_service, terminal_journal,
 ):
     started_service.mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
 
@@ -1300,11 +1345,9 @@ async def test_a_failed_mem0_add_row_lives_under_its_carried_id(
         'metadata': {'category': 'preferences_and_norms'},
     }))
 
-    row = await poll_until(
-        lambda: _terminal_row(write_journal, 'W-mem0', 'dead'),
-        message='the failed mem0_add never dead-lettered',
-    )
+    row = await terminal_journal.terminal_row('W-mem0')
+    assert row['terminal_status'] == 'dead'
     assert row['operation'] == 'add_memory'
     assert row['success'] == 0
-    journaled = await write_journal.get_stored_ops_since('2000-01-01T00:00:00')
+    journaled = await terminal_journal.get_stored_ops_since('2000-01-01T00:00:00')
     assert [op['id'] for op in journaled] == ['W-mem0']
