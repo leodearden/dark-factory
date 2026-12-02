@@ -292,6 +292,11 @@ _GRANTS: tuple[AccessGrant, ...] = (
         'and row access implementation',
     ),
     AccessGrant(
+        'data/prd_population.py', None, frozenset({'fetch_statuses'}),
+        "the PRD population's one confirmation read, of the open ids lineage "
+        'recorded that the snapshot unit does not carry (task 9310 ruling esc-9310-2)',
+    ),
+    AccessGrant(
         'data/task_lineage.py', None, frozenset({'fetch_metadata_projection'}),
         'the lineage index is the one access implementation of the projected '
         'task read (PRD dashboard-prd-lanes §4.12, INV-12)',

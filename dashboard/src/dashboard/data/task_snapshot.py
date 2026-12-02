@@ -773,6 +773,21 @@ answer crosses the wire as ``LOWER_BOUND`` rather than as a plain list.
 """
 
 
+def known_statuses(snapshot: TaskSnapshot) -> Mapping[int, str] | None:
+    """The statuses *snapshot* itself measured, or ``None`` if its rows were never measured.
+
+    Its active rows' own statuses, as of the rows' ``as_of``: the freshest
+    status the dashboard holds for any task those rows name.
+    """
+    rows = snapshot.rows.value
+    if rows is None:
+        return None
+    return MappingProxyType({
+        row['id']: row['status'] for row in rows
+        if isinstance(row.get('id'), int) and isinstance(row.get('status'), str)
+    })
+
+
 def measured_status_map(snapshot: TaskSnapshot) -> Mapping[int, str] | None:
     """*snapshot*'s ``{id: status}`` map, or ``None`` if it did not measure one.
 
