@@ -214,7 +214,7 @@ def serial_confirm_command(
     """The narrowed confirm of *ids*: serial, with a per-test timeout, writing junit to *junit_path*."""
     narrowed = _narrowed(cmd, ids)
     serial = _serial_confirm_pytest_str(narrowed, invocation_dir=invocation_dir) or narrowed
-    timed = _with_pytest_timeout_str(serial, CONFIRM_TEST_TIMEOUT_SECS) or serial
+    timed = _with_pytest_timeout_str(serial, CONFIRM_TEST_TIMEOUT_SECS, invocation_dir=invocation_dir) or serial
     return _with_junitxml_str(timed, str(junit_path)) or timed
 
 
