@@ -43,12 +43,12 @@ tasks:
           paths: ["fused-memory/src/fused_memory/server/"]
           expect: absent
       - name: "task-status-probe-removed"
-        binding: "built here; present on main f7cf796a39 (server/tools.py and services/completion_claim_gate.py only), must become absent"
+        binding: "built here; present on main f7cf796a39 (server/tools.py, services/completion_claim_gate.py and the audit script's task-status chain), must become absent"
         verdict: PASS
         delivered_check:
           kind: grep
           pattern: "task_status_probe"
-          paths: ["fused-memory/src/fused_memory/"]
+          paths: ["fused-memory/src/fused_memory/", "fused-memory/scripts/audit_unverified_completion_claims.py"]
           expect: absent
       - name: "policy-row-removed"
         binding: "built here; present on main f7cf796a39, must become absent"
