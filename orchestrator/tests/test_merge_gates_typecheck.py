@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shlex
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,9 @@ from orchestrator.merge_lane import (
 )
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+from orchestrator.verify_plan import derive_verify_plan
 
 GIT_CONFIG = GitConfig(
     main_branch='main',
@@ -284,3 +288,92 @@ async def test_a_timed_out_post_advance_check_lands_and_names_the_sha_and_task(
         'failing open' in m and f'on {landed[:12]}' in m and f'task_id={task_id}' in m
         for m in messages
     ), messages
+
+
+def _head_tree(worktree: Path) -> str:
+    return subprocess.run(
+        ['git', 'rev-parse', 'HEAD^{tree}'],
+        cwd=worktree, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _type_checked_green_by_the_scoped_leg(
+    module: ModuleConfig, config: OrchestratorConfig,
+) -> VerifyResult:
+    """A passing scoped verify whose FULL_SUITE pyright of *module* ran green."""
+    plan = derive_verify_plan(
+        [f'{module.prefix}/mod.py'], [module], config, lambda _path: None, 'merge',
+    )
+    green = VerifyUnit(
+        unit=module_leg_name(module.prefix, Leg.TYPE), tier=UnitTier.MODULE,
+        key=None, outcome=UnitOutcome.RAN_GREEN,
+    )
+    return VerifyResult(
+        passed=True, test_output='', lint_output='', type_output='', summary='ok',
+        plan=plan.to_dict(), units=(green,),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_passing_gate_reports_the_tree_it_checked(
+    git_ops: GitOps, trace: Path,
+) -> None:
+    worktree = await _branch_with(git_ops, 'tc10998-tree', 'mod.txt')
+    module = _module('pkg', type_cmd=f'echo ran >> {_at(trace, "runs")}')
+
+    result = await _typecheck(
+        worktree, _config(git_ops.project_root), [module], block_on_timeout=True,
+    )
+
+    assert (trace / 'runs').read_text().splitlines() == ['ran']
+    assert not result.broken
+    assert result.checked_tree == _head_tree(worktree)
+
+
+@pytest.mark.asyncio
+async def test_a_gate_with_no_type_command_still_reports_the_tree(git_ops: GitOps) -> None:
+    worktree = await _branch_with(git_ops, 'tc10998-untyped', 'mod.txt')
+    untyped = ModuleConfig(
+        prefix='pkg', test_command=None, lint_command=None, type_check_command=None,
+    )
+
+    result = await _typecheck(
+        worktree, _config(git_ops.project_root), [untyped], block_on_timeout=True,
+    )
+
+    assert result == PostMergePyrightResult(checked_tree=_head_tree(worktree))
+
+
+@pytest.mark.asyncio
+async def test_a_gate_the_scoped_leg_already_covered_still_reports_the_tree(
+    git_ops: GitOps, trace: Path,
+) -> None:
+    worktree = await _branch_with(git_ops, 'tc10998-covered', 'mod.txt')
+    config = _config(git_ops.project_root, merge_verify_breadth='full')
+    module = _module('pkg', type_cmd=f'echo ran >> {_at(trace, "runs")}')
+
+    result = await PRODUCTION_VERIFIER.run_unscoped_typechecks(
+        worktree, config, [module], block_on_timeout=True,
+        executed=_type_checked_green_by_the_scoped_leg(module, config),
+    )
+
+    assert not (trace / 'runs').exists()
+    assert not result.broken
+    assert result.checked_tree == _head_tree(worktree)
+
+
+@pytest.mark.asyncio
+async def test_a_gate_outside_a_git_worktree_reports_no_tree(
+    tmp_path: Path, worktree: Path,
+) -> None:
+    config = _config(tmp_path)
+
+    passing = await _typecheck(
+        worktree, config, [_module('pkg', type_cmd='true')], block_on_timeout=True,
+    )
+    failing = await _typecheck(
+        worktree, config, [_module('pkg', type_cmd='exit 1')], block_on_timeout=True,
+    )
+
+    assert (passing.checked_tree, passing.failing_subprojects) == (None, [])
+    assert (failing.checked_tree, failing.failing_subprojects) == (None, ['pkg'])

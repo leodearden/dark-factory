@@ -1514,6 +1514,90 @@ def test_a_full_gate_stamp_is_refused_at_decode():
         result_from_json(json.dumps(payload))
 
 
+@pytest.mark.asyncio
+class TestLocalRunnerReportsTheTypeGateTree:
+    """Task 10998: a merge verify whose unscoped type gate passed names the tree
+    it passed on; every other verdict names none."""
+
+    async def test_a_passing_gate_tree_rides_the_passing_result(self):
+        scoped = _make_pass_result()
+        runner = _make_local_runner(
+            run_scoped=AsyncMock(return_value=scoped),
+            run_unscoped=AsyncMock(return_value=PostMergePyrightResult(checked_tree='abc')),
+        )
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result.passed is True
+        assert result.typecheck_gate_passed_tree == 'abc'
+        assert dataclasses.replace(result, typecheck_gate_passed_tree=None) == scoped
+
+    @pytest.mark.parametrize('timed_out', [False, True])
+    async def test_a_broken_gate_reports_no_tree(self, timed_out):
+        gate = PostMergePyrightResult(
+            failing_subprojects=['pkg'],
+            timed_out_subprojects=['pkg'] if timed_out else [],
+            checked_tree='abc',
+        )
+        runner = _make_local_runner(run_unscoped=AsyncMock(return_value=gate))
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result.passed is False
+        assert result.timed_out is timed_out
+        assert result.typecheck_gate_passed_tree is None
+
+    async def test_a_clean_gate_that_saw_no_tree_returns_the_scoped_result_itself(self):
+        scoped = _make_pass_result()
+        runner = _make_local_runner(
+            run_scoped=AsyncMock(return_value=scoped),
+            run_unscoped=AsyncMock(return_value=PostMergePyrightResult()),
+        )
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result is scoped
+        assert result.typecheck_gate_passed_tree is None
+
+    async def test_a_red_scoped_verify_reports_no_tree(self):
+        run_unscoped = AsyncMock(return_value=PostMergePyrightResult(checked_tree='abc'))
+        runner = _make_local_runner(
+            run_scoped=AsyncMock(return_value=_make_fail_result()), run_unscoped=run_unscoped,
+        )
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result.passed is False
+        assert result.typecheck_gate_passed_tree is None
+        run_unscoped.assert_not_awaited()
+
+    async def test_a_narrow_verdict_never_meets_the_gate_and_reports_no_tree(self):
+        narrow = _make_pass_result(narrow_gate=MergeGateResolution.DOCS)
+        run_unscoped = AsyncMock(return_value=PostMergePyrightResult(checked_tree='abc'))
+        runner = _narrow_local_runner(
+            AsyncMock(return_value=narrow), run_unscoped, narrow_gate=_DOCS_DECISION,
+        )
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result.typecheck_gate_passed_tree is None
+        run_unscoped.assert_not_awaited()
+
+
+def test_the_type_gate_tree_round_trips_the_wire_codec():
+    sent = _make_pass_result(typecheck_gate_passed_tree='abc')
+
+    assert result_from_dict(result_to_dict(sent)) == sent
+    assert result_from_json(result_to_json(sent)).typecheck_gate_passed_tree == 'abc'
+
+
+def test_a_payload_without_the_type_gate_tree_decodes_to_none():
+    payload = result_to_dict(_make_pass_result())
+    del payload['typecheck_gate_passed_tree']
+
+    assert result_from_dict(payload).typecheck_gate_passed_tree is None
+
+
 # ---------------------------------------------------------------------------
 # Step-5: VerifyRunnerPool.dispatch
 # ---------------------------------------------------------------------------
