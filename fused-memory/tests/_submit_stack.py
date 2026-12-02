@@ -50,6 +50,7 @@ import pytest_asyncio
 from _curator_helpers import ExhaustibleEmbedder, hold_first_prepare, in_memory_corpus_curator
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from orchestrator.dependency_verdict import deps_verdict
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.project_layout import escalation_queue_dir
 
@@ -115,6 +116,11 @@ class Stack:
     async def dependencies(self, task_id: str) -> list[str]:
         """The task's local dependency ids, as strings."""
         return [str(dependency) for dependency in (await self.row(task_id)).get('dependencies') or []]
+
+    async def dependencies_satisfied(self, task_id: str) -> bool:
+        """Whether the scheduler's own dependency predicate finds *task_id*'s dependencies satisfied."""
+        statuses = {str(task['id']): task['status'] for task in (await self.call('get_tasks'))['tasks']}
+        return deps_verdict(await self.row(task_id), statuses).satisfied
 
     async def holder_ids(self) -> list[str]:
         """Every task carrying the follow-up holder marker, in any status."""
