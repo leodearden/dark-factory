@@ -1008,6 +1008,7 @@ class TestHarnessIntegration:
         assert call is not None
         assert call.args == ('t1',)
         assert call.kwargs['run_id'] == 'run-test'
+        assert call.kwargs['cap'] == config.requeue_cap
         # cumulative cost summed across all 3 attempts
         assert call.kwargs['cost_usd'] == pytest.approx(3 * (5.0 + 2.5))
 
