@@ -1707,25 +1707,22 @@ class TestProbeBuilders:
         probe = await _mod._build_ticket_probe(None, ['tkt_ANY'])
         assert probe('tkt_ANY') is UNRESOLVABLE
 
-    def test_failing_config_load_resolves_no_ticket_db_path(
-        self, monkeypatch
-    ) -> None:
-        def boom(config_path=None):
-            raise RuntimeError('config unreadable')
-
-        monkeypatch.setattr(_mod, '_load_config', boom)
-        assert _mod._default_ticket_db_path(None) is None
+    @pytest.mark.defect('explore:20261202T072310:4')
+    def test_failing_config_load_resolves_no_ticket_db_path(self, tmp_path) -> None:
+        bad = tmp_path / 'bad.yaml'
+        bad.write_text('reconciliation:\n  data_dir: [1, 2]\n')
+        assert _mod._default_ticket_db_path(str(bad)) is None
+        assert not (tmp_path / 'data').exists()
 
     def test_loaded_config_resolves_ticket_db_via_resolve_data_dir(
-        self, monkeypatch, tmp_path
+        self, tmp_path
     ) -> None:
-        from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
-
-        config = FusedMemoryConfig(
-            reconciliation=ReconciliationConfig(data_dir=str(tmp_path))
+        cfg = tmp_path / 'config.yaml'
+        cfg.write_text(f'reconciliation:\n  data_dir: {tmp_path / "recon"}\n')
+        assert (
+            _mod._default_ticket_db_path(str(cfg))
+            == tmp_path / 'recon' / 'tickets.db'
         )
-        monkeypatch.setattr(_mod, '_load_config', lambda config_path=None: config)
-        assert _mod._default_ticket_db_path(None) == tmp_path / 'tickets.db'
 
     async def test_ticket_probe_unopenable_db_is_unresolvable(self, tmp_path) -> None:
         """A corrupt/foreign file is an unreadable registry, not a fabrication."""
