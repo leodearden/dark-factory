@@ -2256,7 +2256,7 @@ class TestTerminalHook:
 
     @pytest.mark.asyncio
     async def test_payload_without_write_op_id_skips_hook(self, tmp_path):
-        """replay_from_store / mem0_classify_and_add carry no _write_op_id."""
+        """replay_from_store and legacy mem0_classify_and_add rows carry no _write_op_id."""
         calls, hook = self._recorder()
         q = DurableWriteQueue(
             data_dir=tmp_path / 'queue',
@@ -2730,11 +2730,11 @@ class TestDeadLetterHook:
 
         `_notify_terminal` skips a payload with no `_write_op_id` — correctly,
         since there is genuinely nothing to join the outcome back to, and its
-        docstring names `replay_from_store` and `mem0_classify_and_add` as the
-        operations that shape. But that gate silently exempts every
-        `mem0_classify_and_add` (one per extracted fact per episode) from the
-        alarm, whose death today reaches nothing but a log line. An operator
-        alarm needs no join key.
+        docstring names `replay_from_store` and legacy `mem0_classify_and_add`
+        rows (enqueued before each extracted fact carried its own id) as that
+        shape. Inheriting that gate would exempt every such write from the
+        alarm, leaving its death to a log line. An operator alarm needs no join
+        key.
         """
         events, hook = self._recorder()
         terminal_calls: list = []

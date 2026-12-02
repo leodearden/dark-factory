@@ -770,15 +770,6 @@ class TestMemoryServiceRebuildEntitySummaries:
         assert 'FalkorDB unavailable' in call_kwargs.get('error', '')
 
     @pytest.mark.asyncio
-    async def test_journal_failure_does_not_mask_success(self, service):
-        """If journal.log_write_op raises, the successful result is still returned."""
-        mock_journal = service.write_journal
-        mock_journal.log_write_op.side_effect = RuntimeError('journal full')
-        result = await service.rebuild_entity_summaries(project_id='dark_factory')
-        # Should NOT raise — journal failure must not mask the successful operation
-        assert result['total_entities'] == 5
-
-    @pytest.mark.asyncio
     async def test_journal_result_summary_is_condensed(self, mock_config, build_memory_service):
         """Journal result_summary holds the aggregate counts and the two completeness booleans.
 

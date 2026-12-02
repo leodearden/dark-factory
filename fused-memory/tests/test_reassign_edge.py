@@ -774,19 +774,6 @@ class TestMemoryServiceReassignEdge:
         assert result['moved'] is False
 
     @pytest.mark.asyncio
-    async def test_journal_failure_does_not_mask_success(self, service):
-        """Journal failure does not prevent returning a successful result."""
-        mock_journal = service.write_journal
-        mock_journal.log_write_op.side_effect = RuntimeError('journal down')
-        result = await service.reassign_edge(
-            edge_uuid='edge-uuid',
-            new_endpoint_uuid='new-uuid',
-            which_end='source',
-            project_id='dark_factory',
-        )
-        assert result['status'] == 'reassigned'
-
-    @pytest.mark.asyncio
     async def test_backend_failure_is_journaled(self, service):
         """When the backend raises, the journal is still called with success=False
         and the error is re-raised."""

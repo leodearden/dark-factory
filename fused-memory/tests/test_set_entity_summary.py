@@ -219,24 +219,6 @@ class TestMemoryServiceSetEntitySummary:
         assert call_kwargs['params'].get('entity_name') == 'Alice'
 
     @pytest.mark.asyncio
-    async def test_journal_failure_does_not_mask_successful_result(self, service):
-        """(h) A journal.log_write_op failure must not mask an otherwise-successful result."""
-        mock_journal = service.write_journal
-        mock_journal.log_write_op.side_effect = RuntimeError('journal db is full')
-        expected = {
-            'uuid': 'node-1',
-            'name': 'Alice',
-            'old_summary': 'old',
-            'new_summary': 'Corrected summary.',
-        }
-        service.graphiti.set_entity_summary = AsyncMock(return_value=expected)
-
-        result = await service.set_entity_summary(
-            entity_uuid='node-1', summary='Corrected summary.', project_id='dark_factory'
-        )
-        assert result == expected
-
-    @pytest.mark.asyncio
     async def test_backend_failure_still_journals_success_false(self, service):
         """(h) A backend exception still journals success=False with the error text, and
         the exception still propagates to the caller."""

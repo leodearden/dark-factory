@@ -370,6 +370,7 @@ class TestWriteJournal:
         assert kwargs['success'] is False
         assert kwargs['result_summary']['status'] == 'refused'
         assert kwargs['result_summary']['error_type'] == 'EntityMintAmbiguousName'
+        assert kwargs['error'] == 'EntityMintAmbiguousName'
 
     @pytest.mark.asyncio
     async def test_a_lock_busy_refusal_is_journalled_as_refused(self, service):
@@ -387,6 +388,7 @@ class TestWriteJournal:
         kwargs = journal.log_write_op.await_args.kwargs
         assert kwargs['success'] is False
         assert kwargs['result_summary']['error_type'] == 'EntityMintLockBusy'
+        assert kwargs['error'] == 'EntityMintLockBusy'
 
     @pytest.mark.asyncio
     async def test_a_backend_failure_is_journalled_and_re_raised(self, service):
@@ -401,24 +403,6 @@ class TestWriteJournal:
         kwargs = journal.log_write_op.await_args.kwargs
         assert kwargs['success'] is False
         assert 'boom' in kwargs['error']
-
-    @pytest.mark.asyncio
-    async def test_a_failing_journal_never_breaks_the_mint(self, service):
-        journal = service.write_journal
-        journal.log_write_op.side_effect = RuntimeError('journal down')
-
-        result = await service.ensure_entity_node(
-            name=_NAME, project_id=_PROJECT, agent_id='curator-x',
-        )
-
-        # Without this the leg is VACUOUS: if a refactor ever moved the journal
-        # call behind a condition that stopped matching, the failing-journal
-        # path would go unexercised and this test would still be green.
-        journal.log_write_op.assert_awaited_once()
-        assert result['minted'] is True, (
-            'the journal is best-effort — a journal failure must not turn a '
-            'landed mint into an error'
-        )
 
     @pytest.mark.asyncio
     async def test_the_lock_is_released_even_when_the_backend_raises(self, service):

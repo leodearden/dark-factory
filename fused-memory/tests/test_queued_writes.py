@@ -206,6 +206,32 @@ class TestFrozenRoundTrip:
         assert not isinstance(value.metadata, MutableMapping)
 
 
+class TestExtractedFact:
+    @staticmethod
+    def _extracted() -> QueuedMem0Fact:
+        return QueuedMem0Fact.extracted(
+            FACT_ENVELOPE,
+            fact_text='Task 3127 RELATES_TO reify:2500',
+            temporal_context='planning',
+            unverified_claim=True,
+        )
+
+    def test_it_mints_a_write_op_id_and_keeps_everything_else(self):
+        fact = self._extracted()
+        assert isinstance(fact.envelope.write_op_id, str)
+        assert fact.envelope.write_op_id
+        assert dataclasses.replace(fact.envelope, write_op_id=None) == FACT_ENVELOPE
+        assert fact == _mem0_fact(envelope=fact.envelope)
+
+    def test_each_extracted_fact_gets_its_own_id(self):
+        assert self._extracted().envelope.write_op_id != self._extracted().envelope.write_op_id
+
+    def test_the_minted_id_survives_the_wire(self):
+        fact = self._extracted()
+        decoded = QueuedMem0Fact.from_json(fact.to_json(), group_id=fact.envelope.group_id)
+        assert decoded.envelope.write_op_id == fact.envelope.write_op_id
+
+
 class TestWireKeys:
     def test_episode_keys_are_exactly_todays(self):
         assert set(json.loads(_episode().to_json())) == EPISODE_WIRE_KEYS

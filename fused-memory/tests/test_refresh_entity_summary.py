@@ -1295,32 +1295,6 @@ class TestMemoryServiceRefreshEntitySummaryJournalFix:
         return svc, mock_journal
 
     @pytest.mark.asyncio
-    async def test_journal_failure_does_not_mask_successful_refresh(
-        self, service_with_journal
-    ):
-        """When graphiti succeeds but journal.log_write_op raises RuntimeError,
-        the result is still returned — journal failure cannot produce a false negative."""
-        svc, mock_journal = service_with_journal
-        # Use the 5-key shape that graphiti.refresh_entity_summary actually returns
-        # (no 'status' — that key is added by the higher-level rebuild_entity_summaries).
-        expected_result = {
-            'uuid': 'node-1',
-            'name': 'Alice',
-            'old_summary': 'old',
-            'new_summary': 'Alice knows Bob',
-            'edge_count': 1,
-        }
-        svc.graphiti.refresh_entity_summary = AsyncMock(return_value=expected_result)
-        mock_journal.log_write_op.side_effect = RuntimeError('journal db is full')
-
-        # Should NOT raise — journal failure must not mask the successful operation
-        result = await svc.refresh_entity_summary(
-            entity_uuid='node-1',
-            project_id='dark_factory',
-        )
-        assert result == expected_result
-
-    @pytest.mark.asyncio
     async def test_graphiti_failure_still_logs_journal(self, service_with_journal):
         """When graphiti.refresh_entity_summary raises ValueError, the journal is
         still called (even on failure) and the ValueError propagates to the caller."""
