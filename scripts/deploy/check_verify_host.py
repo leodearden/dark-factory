@@ -3,7 +3,9 @@
 
 Observes the workstation and, over the dispatcher's own ssh options, the host,
 then prints one row per verify_host_contract.REQUIREMENTS entry: requirement,
-verdict (ok | fail | warn), observed, needed.
+verdict (ok | fail | warn | waived), observed, needed.
+A waived row is a failing row the roster records as a ruled exception for this
+host (its `waived` map); it prints its reason and does not fail the check.
 
 Usage: check_verify_host.py HOST [--roster FILE] [--json]
 Exit 0 iff no row fails; 1 when one does; 2 on a usage or roster error.
@@ -82,19 +84,25 @@ def observe(spec: contract.HostSpec, ssh_bin: str) -> contract.Observation:
     return contract.Observation(network=network, host=host, unobserved_reason=reason)
 
 
-def evaluate(spec: contract.HostSpec, observation: contract.Observation, reference: EnvironmentFacts) -> list[dict[str, str]]:
+Row = dict[str, str | None]
+
+
+def evaluate(spec: contract.HostSpec, observation: contract.Observation, reference: EnvironmentFacts) -> list[Row]:
     return [
         {'requirement': row.id, **asdict(row.evaluate(observation, reference, spec))}
         for row in contract.REQUIREMENTS
     ]
 
 
-def _table(rows: list[dict[str, str]]) -> str:
-    width = max(len(row['requirement']) for row in rows)
+def _table_line(row: Row, width: int) -> str:
+    line = f'{row["requirement"]:<{width}}  {row["verdict"]:<7}  {row["observed"]}  [{row["needed"]}]'
+    return line if row['waiver_reason'] is None else f'{line}  (waived: {row["waiver_reason"]})'
+
+
+def _table(rows: list[Row]) -> str:
+    width = max(len(str(row['requirement'])) for row in rows)
     lines = [f'{"requirement":<{width}}  verdict  observed  [needed]']
-    lines += [
-        f'{row["requirement"]:<{width}}  {row["verdict"]:<7}  {row["observed"]}  [{row["needed"]}]' for row in rows
-    ]
+    lines += [_table_line(row, width) for row in rows]
     return '\n'.join(lines)
 
 
