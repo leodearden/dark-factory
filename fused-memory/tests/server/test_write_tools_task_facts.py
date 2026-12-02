@@ -12,6 +12,7 @@ import pytest_asyncio
 from _task_facts_store import TaskFactsStore, open_task_facts_store
 from mcp.server.fastmcp import FastMCP
 
+from fused_memory.config.schema import Mem0UpdateConfig
 from fused_memory.models.memory import AddEpisodeResponse, EpisodeStatus
 from fused_memory.server.tools import create_mcp_server
 from server.write_triage_harness import configure_pass_through_add_memory, configure_triage_config
@@ -188,4 +189,69 @@ class TestAddEpisode:
         assert reply.get('error_type') == 'ValidationError', reply
         assert 'task_facts' not in reply
         service.add_episode.assert_not_awaited()
+        interceptor.get_task_facts.assert_not_awaited()
+
+
+class TestUpdateMemory:
+    MEMORY_ID = '77a3f6bc-0000-0000-0000-000000000000'
+    # On the default content-amend allowlist, as in tests/test_update_memory_tool.py.
+    AMENDER = 'recon-stage-memory_consolidator'
+
+    AMENDED = {
+        'status': 'updated', 'store': 'mem0', 'id': MEMORY_ID, 'content_amended': True, 'metadata_patched': False,
+    }
+
+    @classmethod
+    def _service(cls, reply: dict[str, Any] | None = None) -> AsyncMock:
+        service = AsyncMock()
+        service.config.mem0_update = Mem0UpdateConfig()
+        service.update_memory = AsyncMock(return_value=dict(reply or cls.AMENDED))
+        return service
+
+    @classmethod
+    async def _call(cls, server: FastMCP, **args: Any) -> dict[str, Any]:
+        return await server._tool_manager.call_tool('update_memory', {
+            'memory_id': cls.MEMORY_ID, 'store': 'mem0', 'project_id': PROJECT, 'agent_id': cls.AMENDER,
+            **args,
+        })
+
+    @pytest.mark.asyncio
+    async def test_a_content_amend_naming_a_task_carries_its_live_status(self, store: TaskFactsStore):
+        task_id = await store.add('Ship the fix')
+        store.merge(task_id, 'abc123def')
+        service = self._service()
+        server, _ = _served(store, service)
+
+        reply = await self._call(server, content=f'Task {task_id} is still pending', reason='correction')
+
+        assert {key: value for key, value in reply.items() if key != 'task_facts'} == self.AMENDED
+        [entry] = reply['task_facts']['tasks']
+        assert {key: entry[key] for key in ('ref', 'binding', 'result_ids', 'status')} == {
+            'ref': f'{PROJECT}:{task_id}', 'binding': 'mentioned', 'result_ids': [self.MEMORY_ID], 'status': 'done',
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_metadata_only_patch_gets_no_field(self, store: TaskFactsStore):
+        service = self._service({
+            'status': 'updated', 'store': 'mem0', 'id': self.MEMORY_ID,
+            'content_amended': False, 'metadata_patched': True,
+        })
+        server, interceptor = _served(store, service)
+
+        reply = await self._call(server, metadata_patch={'topic': 'some-topic'})
+
+        service.update_memory.assert_awaited_once()
+        assert 'task_facts' not in reply
+        interceptor.get_task_facts.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_error_envelope_gets_no_field(self, store: TaskFactsStore):
+        task_id = await store.add('Ship the fix')
+        service = self._service({'error': 'no such memory', 'error_type': 'MemoryNotFound'})
+        server, interceptor = _served(store, service)
+
+        reply = await self._call(server, content=f'Task {task_id} is still pending', reason='correction')
+
+        service.update_memory.assert_awaited_once()
+        assert reply == {'error': 'no such memory', 'error_type': 'MemoryNotFound'}
         interceptor.get_task_facts.assert_not_awaited()
