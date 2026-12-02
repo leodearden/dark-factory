@@ -61,6 +61,20 @@ class TestEveryLaneNoteReports:
             assert fact in record.detail
         assert len(stores.all_pending()) == 1
 
+    def test_a_note_outside_lane_note_reports_as_lane_prepare_failed(
+        self, stores: ReportedStores,
+    ) -> None:
+        alarm = DegradedLaneAlarm(stores.reporter)
+
+        reported = alarm.observe(
+            'laptop', _lane_result('', False, 'some_future_note'), commit=_COMMIT,
+        )
+
+        assert reported is not None
+        [record] = _task_verify_lane_pending(stores, ShortfallReason.LANE_PREPARE_FAILED)
+        assert 'some_future_note' in record.detail
+        assert len(stores.all_pending()) == 1
+
     def test_a_second_host_with_the_same_note_appends(self, stores: ReportedStores) -> None:
         alarm = DegradedLaneAlarm(stores.reporter)
         alarm.observe('laptop', _NO_FREE_LANE, commit=_COMMIT)
@@ -102,9 +116,12 @@ def test_a_healthy_result_does_not_close_the_record(stores: ReportedStores) -> N
     assert _task_verify_lane_pending(stores, ShortfallReason.NO_FREE_LANE) == [filed]
 
 
-def test_an_unbound_reporter_files_nothing_and_never_raises() -> None:
-    alarm = DegradedLaneAlarm(ColdFallbackReporter(project_id='p', host='workstation'))
+def test_an_unbound_reporter_files_nothing_and_never_raises(stores: ReportedStores) -> None:
+    unbound = ColdFallbackReporter(project_id='p', host='workstation')
+    alarm = DegradedLaneAlarm(unbound)
 
     reports = [alarm.observe('laptop', _NO_FREE_LANE, commit=_COMMIT) for _ in range(10)]
+    unbound.bind(escalation_queue=stores.queue, event_store=None, filing_claimant_run_id=None)
 
     assert all(report is not None for report in reports)
+    assert stores.all_pending() == []
