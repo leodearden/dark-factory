@@ -1,14 +1,17 @@
 """fused-memory/scripts/falkordb_soak_shapes.py: defect shapes for the 6.2.1-redis soak (task 12459).
 
 The unit tests drive the AOF-shape seeder over a client that records every
-statement and GRAPH.DELETE it is sent. The one live test runs the task-7548
-string-range probe against the scratch server on a throwaway graph.
+statement and GRAPH.DELETE it is sent, and the default index settle over a
+catalog double that turns OPERATIONAL after a few reads. The one live test
+runs the task-7548 string-range probe against the scratch server on a
+throwaway graph.
 """
 
 import contextlib
 from pathlib import Path
 
 import pytest
+from _falkor_index_doubles import LIVE_HEADER, rows_for
 from _fm_falkor_live import (
     FALKOR_HOST,
     FALKOR_PORT,
@@ -20,8 +23,11 @@ from _fm_helpers import load_script_module
 from falkordb.asyncio import FalkorDB
 from redis.exceptions import ResponseError
 
-from fused_memory.backends.falkor_indices import expected_index_set, plan_index_statements
-from fused_memory.config.falkordb_endpoints import ProductionFalkorDBTarget
+from fused_memory.backends.falkor_indices import (
+    INDEX_CATALOG_QUERY,
+    expected_index_set,
+    plan_index_statements,
+)
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'falkordb_soak_shapes.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='falkordb_soak_shapes')
@@ -82,10 +88,6 @@ class TestEndpointGuard:
         assert rc != 0
         assert connected == []
         assert not (tmp_path / 'r.json').exists()
-
-    def test_the_guard_raises_the_shared_production_error(self) -> None:
-        with pytest.raises(ProductionFalkorDBTarget):
-            _mod.require_soak_endpoint('127.0.0.1', 6379)
 
 
 class TestSeedAofShape:
@@ -164,6 +166,43 @@ class TestSeedAofShape:
         with pytest.raises(_mod.ShapeGraphExists, match='soak_shape_0'):
             await _mod.seed_aof_shape(client, 4)
         assert client.log == []
+
+
+UNDER_CONSTRUCTION = '[Indexing] 1/2: UNDER CONSTRUCTION'
+STATUS_COLUMN = [name for _, name in LIVE_HEADER].index('status')
+
+
+class SettlingCatalogGraph:
+    """A graph whose ``CALL db.indexes()`` reports one index under construction until read ``settled_on``."""
+
+    def __init__(self, settled_on: int) -> None:
+        self.name = 'soak_7548_window_settling'
+        self.settled_on = settled_on
+        self.reads = 0
+
+    async def ro_query(self, query: str, params=None, timeout=None):
+        assert query == INDEX_CATALOG_QUERY, query
+        self.reads += 1
+        rows = rows_for({spec for spec in expected_index_set() if spec[3] == 'RANGE'})
+        if self.reads < self.settled_on:
+            rows[0][STATUS_COLUMN] = UNDER_CONSTRUCTION
+        return CatalogResult(LIVE_HEADER, rows)
+
+
+class CatalogResult:
+    def __init__(self, header: list, rows: list) -> None:
+        self.header = header
+        self.result_set = rows
+
+
+class TestSettleIndexes:
+    @pytest.mark.asyncio
+    async def test_waits_until_the_catalog_reads_operational(self) -> None:
+        graph = SettlingCatalogGraph(settled_on=3)
+
+        await _mod.settle_indexes(graph)
+
+        assert graph.reads == 3
 
 
 class TestStringRangeVerdict:

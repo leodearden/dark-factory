@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -25,7 +26,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from falkordb.asyncio import FalkorDB
 from redis.exceptions import ResponseError
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.safe_io import atomic_write_text
@@ -41,29 +41,23 @@ from fused_memory.backends.falkor_indices import (
 )
 from fused_memory.backends.falkor_server_identity import read_falkor_server_identity
 from fused_memory.backends.falkor_server_settings import read_falkor_server_settings
-from fused_memory.config.falkordb_endpoints import (
-    FalkorEndpoint,
-    ProductionFalkorDBTarget,
-    is_production_falkordb,
-)
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint, ProductionFalkorDBTarget
 from fused_memory.config.schema import FusedMemoryConfig
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _falkordb_soak_common import (
+    COUNT_READ_TIMEOUT_MS,
+    EXIT_REFUSED,
+    open_client,
+    read_server_versions,
+    require_soak_endpoint,
+    text,
+)
 
 LABEL_COUNTS_QUERY = 'MATCH (n) RETURN labels(n), count(n)'
 TYPE_COUNTS_QUERY = 'MATCH ()-[e]->() RETURN type(e), count(e)'
-COUNT_READ_TIMEOUT_MS = 300_000
-GRAPH_MODULE_NAME = 'graph'
 LABEL_JOINER = ':'
 RECORDED_READ_ERRORS = (IndexHeaderShapeError, IndexRecordShapeError, ResponseError)
-EXIT_REFUSED = 2
-
-
-def require_soak_endpoint(host: str, port: int) -> FalkorEndpoint:
-    endpoint = FalkorEndpoint(host, port)
-    if is_production_falkordb(endpoint):
-        raise ProductionFalkorDBTarget(
-            f'{endpoint.uri} is the production FalkorDB; the soak census reads only private soak containers'
-        )
-    return endpoint
 
 
 @dataclass(frozen=True)
@@ -136,21 +130,19 @@ class Census:
 async def read_census(client: Any, *, expected_graph_timeout_ms: int) -> Census:
     settings = await read_falkor_server_settings(client, expected_graph_timeout_ms=expected_graph_timeout_ms)
     identity = await read_falkor_server_identity(client)
-    info = await client.connection.info('server')
-    modules = await client.connection.module_list()
-    graph_module = next((module for module in modules if _text(module['name']) == GRAPH_MODULE_NAME), None)
+    versions = await read_server_versions(client)
     pairs = await client.connection.execute_command('GRAPH.CONFIG', 'GET', '*')
     server = ServerFacts(
-        redis_version=_text(info['redis_version']),
-        graph_module_version=int(graph_module['ver']) if graph_module is not None else None,
+        redis_version=versions.redis_version,
+        graph_module_version=versions.graph_module_version,
         run_id=identity.run_id,
         uptime_seconds=identity.uptime_seconds,
-        graph_config={_text(name): _plain(value) for name, value in pairs},
+        graph_config={text(name): _plain(value) for name, value in pairs},
         appendonly=settings.appendonly,
     )
     expected = expected_index_set()
     graphs = {}
-    for name in sorted(_text(graph) for graph in await client.list_graphs()):
+    for name in sorted(text(graph) for graph in await client.list_graphs()):
         graphs[name] = await read_graph_census(client.select_graph(name), expected)
     return Census(server, settings.to_status(), graphs)
 
@@ -190,10 +182,6 @@ async def _counts(graph: Any, query: str, key: Callable[[Any], str]) -> dict[str
 async def _catalog(graph: Any) -> tuple[set[IndexSpec], list[tuple[object, object]]]:
     records = await read_index_records(graph)
     return normalize_index_records(records), unsettled_index_statuses(records)
-
-
-def _text(value: Any) -> str:
-    return value.decode() if isinstance(value, bytes) else str(value)
 
 
 def _plain(value: Any) -> Any:
@@ -253,10 +241,6 @@ def _frozen(value: Any) -> Any:
     return tuple(value) if isinstance(value, list) else value
 
 
-def _connect(endpoint: FalkorEndpoint) -> FalkorDB:
-    return FalkorDB(host=endpoint.host, port=endpoint.port)
-
-
 async def _census_and_close(client: Any, expected_graph_timeout_ms: int) -> Census:
     try:
         return await read_census(client, expected_graph_timeout_ms=expected_graph_timeout_ms)
@@ -290,7 +274,7 @@ def _write_json(path: Path, record: Any) -> None:
     atomic_write_text(path, json.dumps(record, indent=2, default=list) + '\n', mkdir=True)
 
 
-def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], Any] = _connect) -> int:
+def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], Any] = open_client) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == 'diff':
         left = Census.from_json(json.loads(args.left.read_text())['census'])

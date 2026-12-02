@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import uuid
 from collections.abc import Awaitable, Callable
@@ -43,7 +44,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from falkordb.asyncio import FalkorDB
 from redis.exceptions import ResponseError
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.safe_io import atomic_write_text
@@ -56,10 +56,15 @@ from fused_memory.backends.falkor_indices import (
     read_index_records,
 )
 from fused_memory.backends.falkor_string_bounds import exact_string_upper_bound
-from fused_memory.config.falkordb_endpoints import (
-    FalkorEndpoint,
-    ProductionFalkorDBTarget,
-    is_production_falkordb,
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint, ProductionFalkorDBTarget
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _falkordb_soak_common import (
+    COUNT_READ_TIMEOUT_MS,
+    EXIT_REFUSED,
+    open_client,
+    plan_operators,
+    require_soak_endpoint,
 )
 
 SHAPE_GRAPH_PREFIX = 'soak_shape_'
@@ -98,18 +103,7 @@ EXACT_UUID = (
     'MATCH (n:Entity) WHERE ' + exact_string_upper_bound('n.uuid', 'upper', inclusive=False)
     + ' RETURN count(n)'
 )
-COUNT_READ_TIMEOUT_MS = 300_000
 INDEX_SETTLE_TIMEOUT_S = 60.0
-EXIT_REFUSED = 2
-
-
-def require_soak_endpoint(host: str, port: int) -> FalkorEndpoint:
-    endpoint = FalkorEndpoint(host, port)
-    if is_production_falkordb(endpoint):
-        raise ProductionFalkorDBTarget(
-            f'{endpoint.uri} is the production FalkorDB; the soak shapes write only to private soak containers'
-        )
-    return endpoint
 
 
 class ShapeGraphExists(RuntimeError):
@@ -229,8 +223,8 @@ async def probe_string_range(client: Any, *, graph_name: str,
             range_indexes=len(range_specs),
             verdict=string_range_verdict({row[0] for row in raw.result_set},
                                          {row[0] for row in exact.result_set}, truth),
-            raw_plan=operator_names(await graph.explain(RAW_WINDOW + 'e.uuid', params)),
-            exact_plan=operator_names(await graph.explain(EXACT_WINDOW + 'e.uuid', params)),
+            raw_plan=plan_operators(await graph.explain(RAW_WINDOW + 'e.uuid', params)),
+            exact_plan=plan_operators(await graph.explain(EXACT_WINDOW + 'e.uuid', params)),
         )
     finally:
         if graph_name in {str(name) for name in await client.list_graphs()}:
@@ -253,23 +247,8 @@ async def real_graph_string_ranges(client: Any, graph_name: str) -> dict[str, An
     for key, (query, params) in reads.items():
         result = await graph.ro_query(query, params, timeout=COUNT_READ_TIMEOUT_MS)
         record[key] = int(result.result_set[0][0])
-        record[f'{key}_plan'] = list(operator_names(await graph.explain(query, params)))
+        record[f'{key}_plan'] = list(plan_operators(await graph.explain(query, params)))
     return record
-
-
-def operator_names(plan: Any) -> tuple[str, ...]:
-    """The plan's operators, depth first, each as ``name`` or ``name | args`` as FalkorDB printed it."""
-    names: list[str] = []
-    pending = [plan.structured_plan]
-    while pending:
-        operation = pending.pop()
-        names.append(operation.name if not operation.args else f'{operation.name} | {operation.args}')
-        pending.extend(reversed(operation.children))
-    return tuple(names)
-
-
-def _connect(endpoint: FalkorEndpoint) -> FalkorDB:
-    return FalkorDB(host=endpoint.host, port=endpoint.port)
 
 
 async def _run(args: argparse.Namespace, client: Any) -> dict[str, Any]:
@@ -301,7 +280,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], Any] = _connect) -> int:
+def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], Any] = open_client) -> int:
     args = _build_parser().parse_args(argv)
     try:
         endpoint = require_soak_endpoint(args.host, args.port)

@@ -2,13 +2,19 @@
 
 Unit tests only. The workload's timing loop runs over a fake clock that each
 fake op advances itself, so a sample's latency is fixed by the op, not by how
-often the loop reads the clock. The sample, the embedder double and the write
-batches are checked for the determinism that lets two servers receive
-identical inputs.
+often the loop reads the clock. The sample, the embedder double, the write
+batches and the concurrent phase's seeded draw are checked for the determinism
+that lets two servers receive identical inputs. Fake ops note their Cypher on
+the recorder the way RecordingGraph does, and graph doubles answer the
+sample's paged reads and EXPLAIN.
 """
 
+import asyncio
+import json
 import random
+import re
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +23,7 @@ from _fm_helpers import load_script_module
 from falkordb.execution_plan import ExecutionPlan
 from graphiti_core.edges import EntityEdge, EpisodicEdge
 from graphiti_core.nodes import EntityNode, EpisodicNode
-
-from fused_memory.config.falkordb_endpoints import ProductionFalkorDBTarget
+from redis.exceptions import ResponseError
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'falkordb_soak_workload.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='falkordb_soak_workload')
@@ -74,7 +79,7 @@ class TestLatencySummary:
 
 class TestRunOpIterations:
     @pytest.mark.asyncio
-    async def test_one_latency_per_success_and_errors_counted_by_type(self) -> None:
+    async def test_one_latency_per_success_and_errors_counted_by_type_with_the_first_message(self) -> None:
         clock = FakeClock()
         calls: list[int] = []
 
@@ -82,15 +87,20 @@ class TestRunOpIterations:
             calls.append(i)
             clock.now += 0.001 * (i + 1)
             if i == 1:
-                raise TimeoutError('slow')
+                raise ResponseError("'node' not defined")
             if i == 3:
+                raise ResponseError('Query timed out')
+            if i == 5:
                 raise KeyError('gone')
 
-        run = await _mod.run_op_iterations(_mod.Op('flaky', _mod.OpKind.READ, call), 5, clock)
+        run = await _mod.run_op_iterations(_mod.Op('flaky', _mod.OpKind.READ, call), 6, clock)
 
-        assert calls == [0, 1, 2, 3, 4]
+        assert calls == [0, 1, 2, 3, 4, 5]
         assert run.samples_ms == pytest.approx((1.0, 3.0, 5.0))
-        assert run.errors == {'TimeoutError': 1, 'KeyError': 1}
+        assert run.errors == {
+            'ResponseError': {'count': 2, 'first_message': "'node' not defined"},
+            'KeyError': {'count': 1, 'first_message': "'gone'"},
+        }
 
     @pytest.mark.asyncio
     async def test_a_clean_op_has_no_errors(self) -> None:
@@ -216,46 +226,251 @@ class TestEpisodeWriteBatch:
         assert base.isdisjoint(ids(_mod.episode_write_batch(_sample(), 1, 1)))
 
 
-class TestPlanOperators:
-    def test_operators_are_listed_depth_first_with_their_arguments(self) -> None:
-        plan = ExecutionPlan([
-            'Results',
-            '    Project',
-            '        Apply',
-            '            Node By Index Scan | (n:Entity)',
-            '            Conditional Traverse | (n)-[e:RELATES_TO]->(m)',
-            '                Argument',
-        ])
+def _recording_op(name: str, recorder: Any, clock: FakeClock, calls: list[tuple[str, int]],
+                  kind: Any = None) -> Any:
+    """An op that notes one Cypher per call on *recorder*, as RecordingGraph does, and yields once."""
 
-        assert _mod.plan_operators(plan) == (
-            'Results',
-            'Project',
-            'Apply',
-            'Node By Index Scan | (n:Entity)',
-            'Conditional Traverse | (n)-[e:RELATES_TO]->(m)',
-            'Argument',
-        )
+    async def call(i: int) -> None:
+        recorder.note(f'MATCH ({name}) RETURN {i}', {'i': i, 'routing_': 'r'})
+        calls.append((name, i))
+        clock.now += 0.001
+        await asyncio.sleep(0)
+
+    return _mod.Op(name, kind or _mod.OpKind.READ, call)
+
+
+SHAPE = _mod.WorkloadShape(read_iterations=4, write_iterations=2, concurrency=3, concurrent_ops=40)
+
+
+class TestRunSequential:
+    @pytest.mark.asyncio
+    async def test_cypher_is_captured_from_the_warm_up_call_only(self) -> None:
+        recorder, clock, calls = _mod.CypherRecorder(), FakeClock(), []
+        ops = [_recording_op('a', recorder, clock, calls), _recording_op('w', recorder, clock, calls, _mod.OpKind.WRITE)]
+
+        record = await _mod.run_sequential(ops, SHAPE, recorder, clock)
+
+        assert [(op, cypher) for op, cypher, _ in recorder.captured] == [
+            ('a', 'MATCH (a) RETURN 0'), ('w', 'MATCH (w) RETURN 0')]
+        assert calls == [('a', i) for i in range(5)] + [('w', i) for i in range(3)]
+        assert (record['a']['summary']['n'], record['w']['summary']['n']) == (4, 2)
+        assert recorder.op is None
+
+    @pytest.mark.asyncio
+    async def test_a_clean_warm_up_that_records_no_cypher_fails_the_run(self) -> None:
+        recorder, clock = _mod.CypherRecorder(), FakeClock()
+
+        async def unrecorded(i: int) -> None:
+            clock.now += 0.001
+
+        with pytest.raises(_mod.CypherNotCaptured, match='edges_by_node'):
+            await _mod.run_sequential([_mod.Op('edges_by_node', _mod.OpKind.TRAVERSAL, unrecorded)], SHAPE,
+                                      recorder, clock)
+
+    @pytest.mark.asyncio
+    async def test_a_warm_up_that_fails_before_any_query_is_recorded_not_raised(self) -> None:
+        recorder, clock = _mod.CypherRecorder(), FakeClock()
+
+        async def refused(i: int) -> None:
+            raise _mod.UnsampledText('no sampled vector for text')
+
+        record = await _mod.run_sequential([_mod.Op('search_nodes', _mod.OpKind.READ, refused)], SHAPE,
+                                           recorder, clock)
+
+        assert record['search_nodes']['warm_up_errors'] == {
+            'UnsampledText': {'count': 1, 'first_message': 'no sampled vector for text'}}
+        assert record['search_nodes']['summary'] is None
+
+
+class TestRunConcurrent:
+    @staticmethod
+    def _ops(calls: list[tuple[str, int]], recorder: Any = None) -> list[Any]:
+        recorder, clock = recorder or _mod.CypherRecorder(), FakeClock()
+        return [_recording_op(name, recorder, clock, calls) for name in ('a', 'b', 'c')] + [
+            _recording_op('w', recorder, clock, calls, _mod.OpKind.WRITE)]
+
+    @pytest.mark.asyncio
+    async def test_the_same_seed_draws_the_same_ops_at_the_same_indices(self) -> None:
+        first: list[tuple[str, int]] = []
+        second: list[tuple[str, int]] = []
+        other: list[tuple[str, int]] = []
+
+        await _mod.run_concurrent(self._ops(first), SHAPE, '7:1', FakeClock())
+        await _mod.run_concurrent(self._ops(second), SHAPE, '7:1', FakeClock())
+        await _mod.run_concurrent(self._ops(other), SHAPE, '7:2', FakeClock())
+
+        assert len(first) == SHAPE.concurrent_ops
+        assert Counter(first) == Counter(second)
+        assert Counter(first) != Counter(other)
+
+    @pytest.mark.asyncio
+    async def test_concurrent_indices_never_reuse_a_sequential_index(self) -> None:
+        calls: list[tuple[str, int]] = []
+        recorder = _mod.CypherRecorder()
+        ops = self._ops(calls, recorder)
+
+        await _mod.run_sequential(ops, SHAPE, recorder, FakeClock())
+        sequential = len(calls)
+        await _mod.run_concurrent(ops, SHAPE, '7:1', FakeClock())
+
+        concurrent_indices = [i for _, i in calls[sequential:]]
+        assert min(concurrent_indices) > max(i for _, i in calls[:sequential])
+        assert len(set(concurrent_indices)) == SHAPE.concurrent_ops
+        write_indices = [i for name, i in calls if name == 'w']
+        assert len(write_indices) == len(set(write_indices))
+
+
+class ExplainingGraph:
+    def __init__(self, refused: set[str]) -> None:
+        self.refused = refused
+        self.explained: list[tuple[str, dict]] = []
+
+    async def explain(self, cypher: str, params: dict | None = None) -> ExecutionPlan:
+        self.explained.append((cypher, dict(params or {})))
+        if cypher in self.refused:
+            raise ResponseError("'node' not defined")
+        return ExecutionPlan(['Results', '    Project'])
+
+
+class GraphClient:
+    def __init__(self, graph: Any) -> None:
+        self.graph = graph
+
+    def select_graph(self, name: str) -> Any:
+        assert name == GRAPH
+        return self.graph
+
+
+class TestExplainCaptured:
+    @pytest.mark.asyncio
+    async def test_each_cypher_is_explained_once_without_the_routing_param_naming_every_op(self) -> None:
+        graph = ExplainingGraph(refused={'Q2'})
+        captured = [
+            ('search_edges', 'Q1', {'q': 1, 'routing_': 'r'}),
+            ('search_centered', 'Q1', {'q': 2, 'routing_': 'r'}),
+            ('search_edges', 'Q1', {'q': 3, 'routing_': 'r'}),
+            ('edge_bfs_d1', 'Q2', {'x': 1, 'routing_': 'r'}),
+        ]
+
+        plans = await _mod.explain_captured(GraphClient(graph), GRAPH, captured)
+
+        assert graph.explained == [('Q1', {'q': 1}), ('Q2', {'x': 1})]
+        assert plans == [
+            {'ops': ['search_edges', 'search_centered'], 'cypher': 'Q1', 'operators': ['Results', 'Project']},
+            {'ops': ['edge_bfs_d1'], 'cypher': 'Q2', 'explain_error': "ResponseError: 'node' not defined"},
+        ]
+
+
+class ReadResult:
+    def __init__(self, rows: list) -> None:
+        self.result_set = rows
+
+
+class SampleSourceGraph:
+    """Answers read_sample's census, paged population and detail reads; ``unseen_entities`` are counted but
+    never paged, as on a server whose row cap truncated the read."""
+
+    PAGE_BOUNDS = re.compile(r'SKIP (\d+) LIMIT (\d+)')
+
+    def __init__(self, entities: list[list], edge_rows: list[list], *, unseen_entities: int = 0) -> None:
+        self.entities = sorted(entities)
+        self.edge_rows = sorted(edge_rows, key=lambda row: (row[0], row[3], row[4]))
+        self.unseen_entities = unseen_entities
+
+    async def ro_query(self, query: str, params: dict | None = None, timeout: int | None = None) -> ReadResult:
+        edge_uuids = sorted({row[0] for row in self.edge_rows})
+        if query == _mod.ENTITY_CENSUS:
+            return ReadResult([[len(self.entities) + self.unseen_entities]])
+        if query == _mod.EDGE_CENSUS:
+            return ReadResult([[len(edge_uuids)]])
+        if query.startswith(_mod.ENTITY_POPULATION.partition('{skip}')[0]):
+            return ReadResult(self._page(query, [[row[0]] for row in self.entities]))
+        if query.startswith(_mod.EDGE_POPULATION.partition('{skip}')[0]):
+            return ReadResult(self._page(query, [[uuid_] for uuid_ in edge_uuids]))
+        assert params is not None
+        if query == _mod.ENTITY_DETAILS:
+            return ReadResult([row for row in self.entities if row[0] in params['uuids']])
+        if query == _mod.EDGE_DETAILS:
+            return ReadResult([row for row in self.edge_rows if row[0] in params['uuids']])
+        raise AssertionError(f'unexpected read {query!r}')
+
+    def _page(self, query: str, rows: list) -> list:
+        bounds = self.PAGE_BOUNDS.search(query)
+        assert bounds is not None, query
+        skip, limit = int(bounds.group(1)), int(bounds.group(2))
+        return rows[skip:skip + limit]
+
+
+ENTITY_ROWS = [[f'e{n}', f'entity name {n}', list(_vector(n))] for n in range(3)]
+EDGE_ROWS = [
+    ['r0', 'fact number 0', list(_vector(100)), 'e0', 'e1'],
+    ['r1', 'fact number 1', list(_vector(101)), 'e1', 'e2'],
+    ['r1', 'fact number 1', list(_vector(101)), 'e2', 'e0'],
+]
+
+
+class TestReadSample:
+    @pytest.mark.asyncio
+    async def test_a_duplicated_edge_uuid_is_sampled_once_from_its_first_row(self) -> None:
+        sample, populations = await _mod.read_sample(GraphClient(SampleSourceGraph(ENTITY_ROWS, EDGE_ROWS)), GRAPH,
+                                                     seed=7, size=10)
+
+        assert populations == {'entities': 3, 'edges': 2}
+        assert [entity.uuid for entity in sample.entities] == ['e0', 'e1', 'e2']
+        assert [(edge.uuid, edge.source_uuid, edge.target_uuid) for edge in sample.edges] == [
+            ('r0', 'e0', 'e1'), ('r1', 'e1', 'e2')]
+        assert sample.edges[0].fact_embedding == _vector(100)
+
+    @pytest.mark.asyncio
+    async def test_a_population_short_of_its_census_is_refused(self) -> None:
+        graph = SampleSourceGraph(ENTITY_ROWS, EDGE_ROWS, unseen_entities=2)
+
+        with pytest.raises(_mod.IncompleteSample, match='entities'):
+            await _mod.read_sample(GraphClient(graph), GRAPH, seed=7, size=10)
+
+
+class Reached(Exception):
+    pass
+
+
+def _reach(endpoint: Any, recorder: Any) -> Any:
+    raise Reached(endpoint)
 
 
 class TestEndpointGuard:
-    def test_the_guard_raises_the_shared_production_error(self) -> None:
-        with pytest.raises(ProductionFalkorDBTarget):
-            _mod.require_soak_endpoint('localhost', 6379)
+    @pytest.fixture
+    def commands(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
+        monkeypatch.setenv('GRAPHITI_TELEMETRY_ENABLED', 'false')
+        sample_file = tmp_path / 'sample.json'
+        sample_file.write_text(json.dumps(_sample().to_json()))
+        return {
+            'sample': ['sample', '--graph', GRAPH, '--seed', '1', '--size', '5'],
+            'run': ['run', '--graph', GRAPH, '--sample', str(sample_file), '--round', '1', '--label', 'v418-r1',
+                    '--read-iterations', '2', '--write-iterations', '1', '--concurrency', '2',
+                    '--concurrent-ops', '4'],
+        }
 
-    def test_a_private_loopback_port_is_accepted(self) -> None:
-        assert _mod.require_soak_endpoint('127.0.0.1', 32801).port == 32801
-
-    @pytest.mark.parametrize('command', [
-        ['sample', '--graph', GRAPH, '--seed', '1', '--size', '5'],
-        ['run', '--graph', GRAPH, '--sample', 'sample.json', '--round', '1', '--label', 'v418-r1',
-         '--read-iterations', '2', '--write-iterations', '1', '--concurrency', '2', '--concurrent-ops', '4'],
-    ])
-    def test_production_is_refused_before_connecting(self, command: list[str], tmp_path: Path) -> None:
+    @pytest.mark.parametrize('command', ['sample', 'run'])
+    def test_production_is_refused_before_connecting(self, command: str, commands: dict[str, list[str]],
+                                                     tmp_path: Path) -> None:
         connected = []
+        argv = commands[command]
 
-        rc = _mod.main([command[0], '--host', '127.0.0.1', '--port', '6379', *command[1:],
-                        '--out', str(tmp_path / 'r.json')], connect=lambda endpoint: connected.append(endpoint))
+        rc = _mod.main([argv[0], '--host', '127.0.0.1', '--port', '6379', *argv[1:], '--out',
+                        str(tmp_path / 'r.json')], connect=lambda endpoint, recorder: connected.append(endpoint))
 
         assert rc != 0
         assert connected == []
         assert not (tmp_path / 'r.json').exists()
+
+    @pytest.mark.parametrize('command', ['sample', 'run'])
+    def test_a_private_port_connects_through_the_injected_factory(self, command: str,
+                                                                  commands: dict[str, list[str]],
+                                                                  tmp_path: Path) -> None:
+        argv = commands[command]
+
+        with pytest.raises(Reached) as reached:
+            _mod.main([argv[0], '--host', '127.0.0.1', '--port', '32801', *argv[1:], '--out',
+                       str(tmp_path / 'r.json')], connect=_reach)
+
+        assert reached.value.args[0].port == 32801

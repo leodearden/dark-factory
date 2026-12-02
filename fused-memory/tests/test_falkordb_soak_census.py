@@ -14,7 +14,6 @@ from _falkor_index_doubles import LIVE_HEADER, rows_for
 from _fm_helpers import load_script_module
 
 from fused_memory.backends.falkor_indices import expected_index_set
-from fused_memory.config.falkordb_endpoints import ProductionFalkorDBTarget
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'falkordb_soak_census.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='falkordb_soak_census')
@@ -121,15 +120,6 @@ class TestEndpointGuard:
         assert rc != 0
         assert connected == []
         assert not (tmp_path / 'c.json').exists()
-
-    def test_the_guard_raises_the_shared_production_error(self) -> None:
-        with pytest.raises(ProductionFalkorDBTarget):
-            _mod.require_soak_endpoint('localhost', 6379)
-
-    def test_a_private_loopback_port_is_accepted(self) -> None:
-        endpoint = _mod.require_soak_endpoint('127.0.0.1', 32771)
-
-        assert (endpoint.host, endpoint.port) == ('127.0.0.1', 32771)
 
 
 class TestReadCensus:

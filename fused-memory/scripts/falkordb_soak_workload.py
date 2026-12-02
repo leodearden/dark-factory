@@ -10,14 +10,16 @@ RELATES_TO traversals and add_episode's database half (graphiti_core 0.28.2's
 dedup reads from resolve_extracted_nodes/resolve_extracted_edges, then
 add_nodes_and_edges_bulk). Each op runs one warm-up call with its Cypher
 captured, then timed iterations, then a concurrent phase draws a seeded op
-mix. Every distinct captured Cypher is EXPLAINed.
+mix. Every distinct captured Cypher is EXPLAINed. Each error type an op raises
+is counted with its first message.
 
 No LLM is reached: queries embed through the sample's own vectors, and the
 LLM and cross-encoder are doubles that refuse every call. Write ids are uuid5
 of (round, iteration), so two servers given the same round end up holding
 identical graphs.
 
-Production is refused before any connection is made.
+Production is refused before any connection is made, by both subcommands,
+and both connect through the one injectable client factory.
 """
 
 from __future__ import annotations
@@ -30,7 +32,6 @@ import random
 import sys
 import time
 import uuid
-from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -57,19 +58,22 @@ from graphiti_core.utils.bulk_utils import add_nodes_and_edges_bulk
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.safe_io import atomic_write_text
 
+from fused_memory.backends.falkor_server_identity import read_falkor_server_identity
 from fused_memory.backends.graphiti_client import GraphitiBackend, _MultiTenantFalkorDriver
 from fused_memory.backends.paged_read import paged_ro_query
 from fused_memory.backends.relates_to_schema import ACTIVE_EDGE_PREDICATE, active_edge_filter
-from fused_memory.config.falkordb_endpoints import (
-    FalkorEndpoint,
-    ProductionFalkorDBTarget,
-    is_production_falkordb,
-)
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint, ProductionFalkorDBTarget
 from fused_memory.config.schema import FusedMemoryConfig
 
-EXIT_REFUSED = 2
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _falkordb_soak_common import (
+    EXIT_REFUSED,
+    plan_operators,
+    read_server_versions,
+    require_soak_endpoint,
+)
+
 EXIT_INCOMPLETE_SAMPLE = 3
-GRAPH_MODULE_NAME = 'graph'
 ROUTING_PARAM = 'routing_'
 SEARCH_RESULTS = 10
 EPISODE_WINDOW = 10
@@ -107,15 +111,6 @@ EDGE_DETAILS = (
 )
 
 
-def require_soak_endpoint(host: str, port: int) -> FalkorEndpoint:
-    endpoint = FalkorEndpoint(host, port)
-    if is_production_falkordb(endpoint):
-        raise ProductionFalkorDBTarget(
-            f'{endpoint.uri} is the production FalkorDB; the soak workload runs only against private soak containers'
-        )
-    return endpoint
-
-
 @dataclass(frozen=True)
 class LatencySummary:
     n: int
@@ -151,23 +146,42 @@ class Op:
 
 
 @dataclass(frozen=True)
+class Failure:
+    error_type: str
+    message: str
+
+
+def error_tally(failures: Iterable[Failure]) -> dict[str, dict[str, Any]]:
+    """Per error type, how many calls raised it and the first of their messages."""
+    tally: dict[str, dict[str, Any]] = {}
+    for failure in failures:
+        entry = tally.setdefault(failure.error_type, {'count': 0, 'first_message': failure.message})
+        entry['count'] += 1
+    return tally
+
+
+@dataclass(frozen=True)
 class OpRun:
     samples_ms: tuple[float, ...]
-    errors: dict[str, int]
+    failures: tuple[Failure, ...]
+
+    @property
+    def errors(self) -> dict[str, dict[str, Any]]:
+        return error_tally(self.failures)
 
 
 async def run_op_iterations(op: Op, n: int, clock: Callable[[], float], *, start: int = 0) -> OpRun:
     samples: list[float] = []
-    errors: Counter[str] = Counter()
+    failures: list[Failure] = []
     for i in range(start, start + n):
         began = clock()
         try:
             await op.call(i)
         except Exception as exc:
-            errors[type(exc).__name__] += 1
+            failures.append(Failure(type(exc).__name__, str(exc)))
             continue
         samples.append((clock() - began) * 1000.0)
-    return OpRun(tuple(samples), dict(errors))
+    return OpRun(tuple(samples), tuple(failures))
 
 
 @dataclass(frozen=True)
@@ -322,17 +336,6 @@ def episode_write_batch(sample: Sample, round_no: int, i: int) -> WriteBatch:
     return WriteBatch(episode, entities, edges, mentions)
 
 
-def plan_operators(plan: Any) -> tuple[str, ...]:
-    """The plan's operators, depth first, each as ``name`` or ``name | args`` as FalkorDB printed it."""
-    names: list[str] = []
-    pending = [plan.structured_plan]
-    while pending:
-        operation = pending.pop()
-        names.append(operation.name if not operation.args else f'{operation.name} | {operation.args}')
-        pending.extend(reversed(operation.children))
-    return tuple(names)
-
-
 @dataclass
 class CypherRecorder:
     """Captures (op, cypher, params) for every query issued while an op name is set."""
@@ -343,6 +346,9 @@ class CypherRecorder:
     def note(self, cypher: str, params: Mapping[str, Any] | None) -> None:
         if self.op is not None:
             self.captured.append((self.op, cypher, dict(params or {})))
+
+    def captured_for(self, op: str) -> int:
+        return sum(captured_op == op for captured_op, _, _ in self.captured)
 
 
 class RecordingGraph(AsyncGraph):
@@ -363,6 +369,17 @@ class RecordingFalkorDB(FalkorDB):
 
     def select_graph(self, graph_id: str) -> AsyncGraph:
         return RecordingGraph(self, graph_id, self.recorder)
+
+
+ClientFactory = Callable[[FalkorEndpoint, CypherRecorder], Any]
+
+
+def recording_client(endpoint: FalkorEndpoint, recorder: CypherRecorder) -> RecordingFalkorDB:
+    return RecordingFalkorDB(host=endpoint.host, port=endpoint.port, recorder=recorder)
+
+
+class CypherNotCaptured(RuntimeError):
+    """A warm-up call succeeded but no Cypher was recorded, so its plans would be silently missing."""
 
 
 class IncompleteSample(RuntimeError):
@@ -475,6 +492,9 @@ async def run_sequential(ops: Sequence[Op], shape: WorkloadShape, recorder: Cyph
             warm_up = await run_op_iterations(op, 1, clock)
         finally:
             recorder.op = None
+        if not warm_up.failures and not recorder.captured_for(op.name):
+            raise CypherNotCaptured(f'op {op.name!r} ran its warm-up call cleanly but no Cypher was recorded: '
+                                    'RecordingGraph no longer sees the queries the client issues')
         timed = await run_op_iterations(op, shape.iterations(op), clock, start=1)
         record[op.name] = {'kind': str(op.kind), 'warm_up_errors': warm_up.errors, **_summary_record(timed, op.name)}
     return record
@@ -488,14 +508,14 @@ async def run_concurrent(ops: Sequence[Op], shape: WorkloadShape, seed: str,
     for position in range(shape.concurrent_ops):
         queue.put_nowait((rng.choice(ops), first_index + position))
     samples: dict[str, list[float]] = {op.name: [] for op in ops}
-    errors: dict[str, Counter[str]] = {op.name: Counter() for op in ops}
+    failures: dict[str, list[Failure]] = {op.name: [] for op in ops}
 
     async def worker() -> None:
         while not queue.empty():
             op, i = queue.get_nowait()
             run = await run_op_iterations(op, 1, clock, start=i)
             samples[op.name].extend(run.samples_ms)
-            errors[op.name].update(run.errors)
+            failures[op.name].extend(run.failures)
 
     began = clock()
     await asyncio.gather(*(worker() for _ in range(shape.concurrency)))
@@ -503,7 +523,7 @@ async def run_concurrent(ops: Sequence[Op], shape: WorkloadShape, seed: str,
     return {
         'wall_s': wall_s,
         'ops_per_s': shape.concurrent_ops / wall_s if wall_s > 0 else None,
-        'ops': {name: _summary_record(OpRun(tuple(samples[name]), dict(errors[name])), name) for name in samples},
+        'ops': {name: _summary_record(OpRun(tuple(samples[name]), tuple(failures[name])), name) for name in samples},
     }
 
 
@@ -527,15 +547,9 @@ async def explain_captured(client: Any, graph_name: str, captured: Sequence[tupl
 
 
 async def read_server(client: Any) -> dict[str, Any]:
-    info = await client.connection.info('server')
-    modules = await client.connection.module_list()
-    graph_module = next((m for m in modules if _text(m['name']) == GRAPH_MODULE_NAME), None)
-    return {'redis_version': _text(info['redis_version']), 'run_id': _text(info['run_id']),
-            'graph_module_version': int(graph_module['ver']) if graph_module is not None else None}
-
-
-def _text(value: Any) -> str:
-    return value.decode() if isinstance(value, bytes) else str(value)
+    versions = await read_server_versions(client)
+    identity = await read_falkor_server_identity(client)
+    return {**asdict(versions), 'run_id': identity.run_id}
 
 
 def _loadavg() -> tuple[float, float, float]:
@@ -543,9 +557,10 @@ def _loadavg() -> tuple[float, float, float]:
 
 
 async def run_workload(endpoint: FalkorEndpoint, sample: Sample, *, round_no: int, label: str,
-                       shape: WorkloadShape, clock: Callable[[], float] = time.perf_counter) -> dict[str, Any]:
+                       shape: WorkloadShape, connect: ClientFactory = recording_client,
+                       clock: Callable[[], float] = time.perf_counter) -> dict[str, Any]:
     recorder = CypherRecorder()
-    client = RecordingFalkorDB(host=endpoint.host, port=endpoint.port, recorder=recorder)
+    client = connect(endpoint, recorder)
     driver = _MultiTenantFalkorDriver(falkor_db=client, database=sample.graph)
     embedder = SampledVectorEmbedder(sample)
     llm, cross_encoder = RefusingLLMClient(), RefusingCrossEncoder()
@@ -568,10 +583,6 @@ async def run_workload(endpoint: FalkorEndpoint, sample: Sample, *, round_no: in
     finally:
         await backend.close()
     return record
-
-
-def _connect(endpoint: FalkorEndpoint) -> FalkorDB:
-    return FalkorDB(host=endpoint.host, port=endpoint.port)
 
 
 async def _sample_and_close(client: Any, args: argparse.Namespace) -> dict[str, Any]:
@@ -605,7 +616,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], Any] = _connect) -> int:
+def main(argv: list[str] | None = None, *, connect: ClientFactory = recording_client) -> int:
     args = _build_parser().parse_args(argv)
     try:
         endpoint = require_soak_endpoint(args.host, args.port)
@@ -614,7 +625,8 @@ def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], A
         return EXIT_REFUSED
     if args.command == 'sample':
         try:
-            record = asyncio.run(_sample_and_close(connect(endpoint), args))
+            idle_recorder = CypherRecorder()
+            record = asyncio.run(_sample_and_close(connect(endpoint, idle_recorder), args))
         except IncompleteSample as exc:
             print(f'INCOMPLETE: {exc}', file=sys.stderr)
             return EXIT_INCOMPLETE_SAMPLE
@@ -625,7 +637,8 @@ def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], A
             return EXIT_REFUSED
         os.environ.setdefault('GRAPHITI_TELEMETRY_ENABLED', 'false')
         shape = WorkloadShape(args.read_iterations, args.write_iterations, args.concurrency, args.concurrent_ops)
-        record = asyncio.run(run_workload(endpoint, sample, round_no=args.round, label=args.label, shape=shape))
+        record = asyncio.run(run_workload(endpoint, sample, round_no=args.round, label=args.label, shape=shape,
+                                          connect=connect))
         record['endpoint'] = endpoint.uri
     atomic_write_text(args.out, json.dumps(record, indent=2) + '\n', mkdir=True)
     print(f'{args.command} on {endpoint.uri}: written to {args.out}')
