@@ -176,6 +176,24 @@ def test_a_submit_whose_reply_was_lost_is_reported_in_flight(repo, scratch, tmp_
     assert pathlib.Path(submitted["worktree"]).is_dir()
 
 
+def test_a_submit_the_queue_settles_as_landed_answers_landed(repo, scratch, tmp_path, capsys):
+    queue = FakeMergeQueue(repo, submit="already_merged")
+
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys)
+
+    assert code == 0, answer
+    assert answer == {
+        "outcome": "landed",
+        "request_id": queue.request_id,
+        "branch": answer["branch"],
+        "tip_sha": answer["tip_sha"],
+        "landed_as": queue.merge_sha,
+    }
+    assert queue.merge_sha == _main(repo)
+    assert queue.calls_to("merge_status") == []
+    _assert_torn_down(repo, scratch)
+
+
 def test_an_attached_submit_polled_by_branch_reports_no_request_id(repo, scratch, tmp_path,
                                                                     capsys):
     """Polled by branch, the attached reply's request_id is the submitting
@@ -240,6 +258,17 @@ def test_uncommitted_state_at_a_landed_path_is_refused_before_any_call(repo, scr
     assert calls == []
     assert_no_landing_left_behind(repo)
     _assert_scratch_empty(scratch)
+
+
+def test_a_path_given_twice_is_refused_before_any_call(repo, scratch, tmp_path, capsys):
+    queue = FakeMergeQueue(repo)
+    file_args = _content_files(tmp_path, {PRD: DOCS[PRD]}) * 2
+
+    code, answer, calls = _run(queue, lambda port: _submit_argv(repo, port, file_args), capsys)
+
+    _assert_refused(code, answer, "invalid_change", repo, scratch)
+    assert "given twice" in answer["detail"], answer
+    assert calls == []
 
 
 def test_a_scratch_directory_the_host_refuses_is_refused_before_any_call(repo, tmp_path,
@@ -462,6 +491,25 @@ def test_a_status_that_fails_partway_loses_no_deploys_result(repo, scratch, tmp_
     _assert_torn_down(repo, scratch)
 
 
+def test_a_status_git_cannot_answer_is_refused_and_tears_nothing_down(repo, scratch, tmp_path,
+                                                                      capsys):
+    queue = FakeMergeQueue(repo, states=["verifying"])
+    submitted = _submitted(repo, queue, tmp_path, capsys)
+
+    code, answer, calls = _run(queue, lambda port: [
+        "status", "--repo", str(repo), "--port", str(port), "--label", LABEL,
+        "--main-branch", "no-such-branch",
+    ], capsys)
+
+    assert code == 1, answer
+    assert set(answer) == REFUSAL_KEYS, answer
+    assert answer["outcome"] == "refused"
+    assert answer["failure"] == "git_failed", answer
+    assert "no-such-branch" in answer["detail"], answer
+    assert calls == []
+    _assert_kept(repo, queue, submitted)
+
+
 def test_a_checkout_without_a_deploy_of_the_label_reports_none_and_asks_nothing(repo, scratch,
                                                                                 tmp_path, capsys):
     other = f"task/deploy-{LABEL}-x-20261114T050000Z"
@@ -512,6 +560,26 @@ def test_a_second_submit_while_the_first_may_still_land_is_refused(repo, scratch
     }]
     assert len(queue.calls_to("merge_request")) == 1
     assert _deploy_branches(repo) == [first["branch"]]
+    _assert_kept(repo, queue, first)
+
+
+def test_a_second_submit_while_the_first_ones_poll_is_dropped_is_refused(repo, scratch,
+                                                                         tmp_path, capsys):
+    """A dropped poll cannot rule out that the first request lands."""
+    queue = FakeMergeQueue(repo, states=[TRANSPORT_FAULT])
+    first = _submitted(repo, queue, tmp_path, capsys)
+
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys, SECOND)
+
+    assert code == 1, answer
+    assert answer["failure"] == "deploy_in_flight", answer
+    assert "its poll was dropped" in answer["detail"], answer
+    (deploy,) = answer["in_flight"]
+    assert deploy["branch"] == first["branch"]
+    assert deploy["outcome"] == "in_flight"
+    assert deploy["state"] is None
+    assert deploy["request_id"] is None
+    assert len(queue.calls_to("merge_request")) == 1
     _assert_kept(repo, queue, first)
 
 
