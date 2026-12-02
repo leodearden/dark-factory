@@ -1,4 +1,4 @@
-"""Which file a reviewer issue's ``location`` names.
+"""Which file, and which line, a reviewer issue's ``location`` names.
 
 Reviewers write ``file:line``, ``file:start-end``, ``path::symbol``,
 ``path (symbol)`` and comma- or semicolon-separated lists of these.  This
@@ -39,3 +39,28 @@ def location_file(location: object) -> str | None:
     """
     split = split_location(location)
     return split[0] if split else None
+
+
+def file_and_line(location: object) -> tuple[str, int | None] | None:
+    """Parse a suggestion ``location`` into ``(file, line)``.
+
+    The file part is :func:`split_location`'s.
+    Tolerant of the malformed inputs reviewers occasionally emit: never raises.
+
+    Returns:
+        - ``None`` when the location is unusable: it has no file part, or a
+          ``:line`` suffix does not parse as an integer.
+        - ``(file, None)`` for a file-level location (no ``:`` at all).
+        - ``(file, line)`` for a well-formed ``file:line``.
+    """
+    split = split_location(location)
+    if split is None:
+        return None
+    file_path, line_suffix = split
+    if line_suffix is None:
+        return (file_path, None)
+    try:
+        return (file_path, int(line_suffix.strip()))
+    except ValueError:
+        # ':line' present but not an integer — unusable.
+        return None

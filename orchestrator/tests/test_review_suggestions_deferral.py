@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import pytest
 from _review_fixtures import review_issue
+
 from orchestrator.review_suggestions.deferral import (
     DeferredSuggestion,
     latest_raises,
     partition_rewritten,
 )
-
 from orchestrator.review_suggestions.not_filed import NotFiledReason, UnfiledSuggestion
 
 

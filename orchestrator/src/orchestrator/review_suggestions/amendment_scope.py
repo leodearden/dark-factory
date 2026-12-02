@@ -10,7 +10,7 @@ suggestions stay in the verdict; out-of-delta suggestions are routed to the
 curator by the caller instead of re-arming the amendment loop.
 
 Sibling of :mod:`orchestrator.review_suggestions.dedup`.  Pure functions —
-no git invocation, no workflow state.  A location's file part is read by
+no git invocation, no workflow state.  A location's file and line are read by
 :mod:`orchestrator.review_suggestions.location`.  The range-membership check
 reuses the closed-interval overlap idea from
 ``merge_lane/train_selection.py::line_ranges_stackable`` (``s1 <= e2 and s2 <= e1``).
@@ -18,35 +18,10 @@ reuses the closed-interval overlap idea from
 
 from __future__ import annotations
 
-from orchestrator.review_suggestions.location import split_location
+from orchestrator.review_suggestions.location import file_and_line
 
 
-def _parse_location(location: object) -> tuple[str, int | None] | None:
-    """Parse a suggestion ``location`` into ``(file, line)``.
-
-    The file part is :func:`~orchestrator.review_suggestions.location.split_location`'s.
-    Tolerant of the malformed inputs reviewers occasionally emit: never raises.
-
-    Returns:
-        - ``None`` when the location is unusable: it has no file part, or a
-          ``:line`` suffix does not parse as an integer.
-        - ``(file, None)`` for a file-level location (no ``:`` at all).
-        - ``(file, line)`` for a well-formed ``file:line``.
-    """
-    split = split_location(location)
-    if split is None:
-        return None
-    file_path, line_suffix = split
-    if line_suffix is None:
-        return (file_path, None)
-    try:
-        return (file_path, int(line_suffix.strip()))
-    except ValueError:
-        # ':line' present but not an integer — unusable (out of delta).
-        return None
-
-
-def _line_in_ranges(
+def line_in_ranges(
     line: int, ranges: list[tuple[int, int]], context_lines: int,
 ) -> bool:
     """Return True iff *line* falls within any range (± ``context_lines``).
@@ -87,7 +62,7 @@ def partition_suggestions_by_delta(
     in_delta: list[dict] = []
     out_of_delta: list[dict] = []
     for s in suggestions:
-        parsed = _parse_location(s.get('location'))
+        parsed = file_and_line(s.get('location'))
         if parsed is None:
             out_of_delta.append(s)
             continue
@@ -101,7 +76,7 @@ def partition_suggestions_by_delta(
             # File-level location on a touched file — in delta by construction.
             in_delta.append(s)
             continue
-        if _line_in_ranges(line, ranges, context_lines):
+        if line_in_ranges(line, ranges, context_lines):
             in_delta.append(s)
         else:
             out_of_delta.append(s)
