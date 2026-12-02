@@ -51,9 +51,9 @@ def _utc_now() -> datetime:
 class PlanCapAlarm:
     """The plan route's listener: pages a cap once and keeps that page current.
 
-    The page counts the writes parked or in flight: the write whose call
-    trips or re-confirms the cap is still in flight while the page is written.
-    No method raises.
+    The page counts the writes parked or in flight, so the write whose call
+    tripped or re-confirmed the cap is counted whether its page lands before
+    or after it parks. No method raises.
     """
 
     def __init__(
