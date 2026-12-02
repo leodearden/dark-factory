@@ -1859,8 +1859,9 @@ class TaskWorkflow:
         self._loaded_persisted_step_escalations: bool = False
 
         # One-shot guard for the architect plan-tightening retry.  Set
-        # True on first _try_narrow_plan call regardless of outcome so
-        # the workflow never loops the narrowing pass on the same task.
+        # True once the narrowing pass actually runs, whatever its outcome,
+        # so the workflow never loops it on the same task.  A pass skipped
+        # for a rebase-dropped entry does not spend it (_try_narrow_plan).
         self._plan_tightened: bool = False
 
         # Pending resume, armed by crash recovery (the harness detected a
@@ -12758,9 +12759,9 @@ class TaskWorkflow:
         unheld module).
 
         A rebase-dropped entry skips the pass without spending the one-shot:
-        the re-check reads the same HEAD, so it cannot pass while that entry
-        stays declared, and narrowing it away would land the merge without
-        the change (task 10102).
+        the narrowing pass cannot re-write the dropped change, so the re-check
+        cannot pass while that entry stays declared, and narrowing it away
+        would land the merge without the change (task 10102).
 
         An accepted candidate is committed through ``_set_task_scope``, so
         metadata.files and the held lock modules follow plan.files. Every
