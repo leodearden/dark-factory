@@ -2229,7 +2229,7 @@ class Harness:
             on_unavailable=self._bench_verify_host,
         )
         self._verify_cache = CacheAccess.on_dispatcher(config.project_root, deployed=deployed_sha)
-        self._task_verify_lane_alarm = DegradedLaneAlarm()
+        self._task_verify_lane_alarm = DegradedLaneAlarm(self._cold_fallbacks)
         self._task_verify_dispatcher = TaskVerifyDispatcher(
             self._host_pool, self.git_ops, policy_of=policy_from_config,
             verify_cache=self._verify_cache,
@@ -13371,9 +13371,6 @@ class Harness:
         # without this, scheduler.escalation_queue stays None and the sweep
         # never flips anything (see Scheduler._phase_redispatch_stranded_blocked).
         self.scheduler.escalation_queue = self._escalation_queue
-
-        # Bound late like the sinks above (plans/task-verify-lanes-prd.md C9); unbound, it only counts.
-        self._task_verify_lane_alarm.bind_queue(self._escalation_queue)
 
         mcp_server = create_server(  # type: ignore[possibly-unbound]
             self._escalation_queue,

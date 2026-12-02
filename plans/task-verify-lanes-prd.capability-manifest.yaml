@@ -114,13 +114,13 @@ tasks:
       - orchestrator/src/orchestrator/task_verify_dispatch.py
       expect: present
   - name: degraded-lane-alarm
-    binding: 'built here: the alarm module and its sentinel (C9)'
+    binding: 'built here: the alarm module (C9). Task 11488 replaced its per-host streak and sentinel with a first-occurrence cold_build_fallback report through cold_fallback.py, so the check names the module''s class'
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: __task_verify_lane_degraded__
+      pattern: class DegradedLaneAlarm
       paths:
-      - orchestrator/src/orchestrator/
+      - orchestrator/src/orchestrator/task_verify_lane_alarm.py
       expect: present
   - name: integration-row-21
     binding: 'built here: real verify-task behind the ssh seam, two dispatches, second record kept true'

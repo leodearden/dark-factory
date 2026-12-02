@@ -36,7 +36,7 @@ Signal leaf: ε.
 | born-at-l2-filing-precedent | `grep:orchestrator/src/orchestrator/deterministic_runner.py` (its born-at-L2 escalation helpers: level 2 with a sentinel role and severity the server keeps at level 2) | PASS | none (on-main or upstream evidence) |
 | registered-category-infra-issue | `grep:escalation/src/escalation/categories.py` (INFRA_ISSUE = 'infra_issue') | PASS | none (on-main or upstream evidence) |
 | lane-facts-on-dispatch-record | built here: DispatchDecision carries the three facts, remote_runner and recorded_at for every dispatch that obtained a remote result (C8) | PASS | grep `remote_runner` present in orchestrator/src/orchestrator/task_verify_dispatch.py |
-| degraded-lane-alarm | built here: the alarm module and its sentinel (C9) | PASS | grep `__task_verify_lane_degraded__` present in orchestrator/src/orchestrator/ |
+| degraded-lane-alarm | built here: the alarm module (C9). Task 11488 replaced its per-host streak and sentinel with a first-occurrence cold_build_fallback report through cold_fallback.py, so the check names the module's class | PASS | grep `class DegradedLaneAlarm` present in orchestrator/src/orchestrator/task_verify_lane_alarm.py |
 | integration-row-21 | built here: real verify-task behind the ssh seam, two dispatches, second record kept true | PASS | grep `host_lane` present in orchestrator/tests/test_task_verify_integration.py |
 
 ## γ. Host provisioning script, in-service check and operations notes
