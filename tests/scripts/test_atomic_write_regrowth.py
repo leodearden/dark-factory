@@ -66,7 +66,7 @@ import ast
 import functools
 import re
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -684,6 +684,10 @@ def _scan_source_trees() -> tuple[_ScannedModule, ...]:
 _SWEEP_GROUP_NAME = 'atomic_write_regrowth_sweep'
 
 
+def _unapproved_renamers_failure(unapproved: Collection[tuple[str, str]]) -> str:
+    raise NotImplementedError
+
+
 def _iter_source_files():
     """Yield (repo-relative posix path, source text) for every tree in ``_SRC_TREES``.
 
@@ -841,6 +845,21 @@ class TestNoRegrownAtomicWriters:
         )
         assert unfiltered.renamers or unfiltered.write_helpers
         assert _scan_module('x.py', source) == unfiltered
+
+    def test_an_unapproved_renamer_failure_names_both_fixes(self):
+        unapproved = {('orchestrator/src/orchestrator/x.py', 'C._write'), ('fused-memory/src/fused_memory/y.py', '_spool')}
+
+        message = _unapproved_renamers_failure(unapproved)
+
+        assert 'shared.safe_io.atomic_write_text' in message
+        assert any(
+            'tests/scripts/test_atomic_write_regrowth.py' in line and '_ALLOWED_RENAMERS' in line
+            for line in message.splitlines()
+        ), message
+        entry_lines = [line.strip() for line in message.splitlines() if line.strip().startswith('(')]
+        entries = ast.literal_eval('{' + ''.join(entry_lines) + '}')
+        assert set(entries) == unapproved
+        assert all(isinstance(reason, str) for reason in entries.values())
 
     @pytest.mark.xdist_group(_SWEEP_GROUP_NAME)
     def test_no_unapproved_renamers_in_source_trees(self):
