@@ -183,6 +183,7 @@ async def test_a_leg_dir_name_already_taken_is_skipped_not_adopted(
     taken = _taken_leg_dir('beef')
 
     async with private_pytest_temp_root() as root:
+        assert root.path is not None
         assert root.path == private_roots_dir() / 'cafe'
         assert list(root.path.iterdir()) == []
 
