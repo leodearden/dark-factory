@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator.config import load_config
+from orchestrator.verify import _worktree_pkg_test_lister
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_plan import (
     ScopeKind,
@@ -48,12 +49,16 @@ def _task_role_plan(monkeypatch: pytest.MonkeyPatch, touched: str, owner: str) -
     files = [touched]
     screen = task_screen(config, module_configs, files, 'task', _read)
     widened = with_demanded_modules(config, module_configs, files, 'task', screen)
-    return derive_verify_plan(files, widened, config, _read, 'task', screen=screen)
+    return derive_verify_plan(
+        files, widened, config, _read, 'task',
+        list_pkg_tests=_worktree_pkg_test_lister(REPO_ROOT), screen=screen,
+    )
 
 
 def _covers(plan: VerifyPlan, module: str, node_id: str) -> bool:
+    node_file = node_id.partition('::')[0]
     return any(
-        run.scope_kind is ScopeKind.FULL_SUITE or node_id in run.scoped_targets
+        run.scope_kind is ScopeKind.FULL_SUITE or node_id in run.scoped_targets or node_file in run.scoped_targets
         for run in plan.runs
         if module_of(run) == module and planned_run_leg(run) is Leg.TEST
     )
