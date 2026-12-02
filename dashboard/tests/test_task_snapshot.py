@@ -92,12 +92,66 @@ class TestCannedMCP:
 
         assert [row['id'] for row in page['tasks']] == ['3', '5']
 
-    def test_a_metadata_projection_names_only_id_and_metadata_keys(self):
+    def test_a_metadata_projection_names_only_id_status_and_metadata_keys(self):
         assert is_metadata_projection({'fields': ['id', 'metadata.prd_path']})
         assert is_metadata_projection({'fields': ['metadata.prd_path']})
+        assert is_metadata_projection({'fields': ['id', 'status', 'metadata.prd_path']})
         assert not is_metadata_projection({'fields': ['id', 'title', 'metadata.files']})
+        assert not is_metadata_projection(
+            {'fields': ['id', 'status', 'title', 'metadata.files']},
+        )
         assert not is_metadata_projection({'project_root': '/p'})
         assert not is_metadata_projection({'fields': None})
+
+    async def test_a_lineage_projection_carries_each_rows_status(self):
+        canned = CannedMCP(rows=[
+            _raw_row(1, 'pending', metadata={'prd_path': 'plans/a.md', 'files': ['x']}),
+            _raw_row(2, 'done'),
+        ])
+        answer = await canned(None, 'u', 'get_tasks', {
+            'project_root': '/p', 'fields': ['id', 'status', 'metadata.prd_path'],
+        })
+
+        assert answer['tasks'] == [
+            {'id': '1', 'status': 'pending', 'metadata': {'prd_path': 'plans/a.md'}},
+            {'id': '2', 'status': 'done', 'metadata': {}},
+        ]
+
+    async def test_status_counts_tally_the_status_map_as_fused_memory_does(self):
+        """``tools.py::get_status_counts``: a status nobody is in is absent."""
+        canned = CannedMCP(status_map={1: 'done', 2: 'done', 3: 'pending', 4: 'unknown'})
+        answer = await canned(None, 'u', 'get_status_counts', {'project_root': '/p'})
+
+        assert answer == {'counts': {'done': 2, 'pending': 1, 'unknown': 1}, 'total': 4}
+
+    async def test_an_injected_failure_can_target_the_count_read(self):
+        canned = CannedMCP(status_map={1: 'done'})
+        canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
+
+        with pytest.raises(httpx.ReadTimeout):
+            await canned(None, 'u', 'get_status_counts', {'project_root': '/p'})
+        assert (await canned(None, 'u', 'get_statuses', {'project_root': '/p'}))['statuses']
+
+    async def test_statuses_by_ids_serve_only_named_ids_it_holds(self):
+        canned = CannedMCP(status_map={1: 'done', 2: 'pending', 3: 'review'})
+        answer = await canned(None, 'u', 'get_statuses',
+                              {'project_root': '/p', 'ids': ['3', '1', '99']})
+
+        assert answer == {'statuses': {'1': 'done', '3': 'review'}}
+
+    async def test_statuses_by_ids_page_the_filtered_map(self):
+        canned = CannedMCP(status_map={i: 'done' for i in range(1, 11)},
+                           status_page_size=2)
+        args = {'project_root': '/p', 'ids': ['2', '4', '6', '99'], 'page_size': 2}
+        first = await canned(None, 'u', 'get_statuses', {**args, 'offset': 0})
+        second = await canned(None, 'u', 'get_statuses', {**args, 'offset': 2})
+
+        assert first['statuses'] == {'2': 'done', '4': 'done'}
+        assert first['pagination'] == {
+            'total': 3, 'offset': 0, 'page_size': 2, 'returned': 2, 'has_more': True,
+        }
+        assert second['statuses'] == {'6': 'done'}
+        assert second['pagination']['has_more'] is False
 
     async def test_the_metadata_projection_delay_spares_a_row_projection(self):
         canned = CannedMCP(rows=[_raw_row(1, 'pending')], metadata_projection_delay=10.0)
