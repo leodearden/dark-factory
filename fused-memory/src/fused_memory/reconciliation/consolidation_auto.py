@@ -11,7 +11,8 @@ Import-leaf rule
 ----------------
 This module imports **only the standard library**, plus the stdlib-only
 ``shared.memory_supersession`` constant and the stdlib-only
-``fused_memory.canonical_marker`` leaf, and must keep doing so.
+``fused_memory.canonical_marker`` and ``fused_memory.topic_marker`` leaves, and
+must keep doing so.
 :class:`~fused_memory.config.schema.ConsolidationAutoConfig` is referenced under
 ``TYPE_CHECKING`` only, so importing this module never loads config, pydantic,
 yaml or the mem0 SDK. That is a STRICTLY STRONGER property than its sibling leaf
@@ -51,6 +52,7 @@ from typing import TYPE_CHECKING, Any
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
 
 from fused_memory.canonical_marker import is_canonical
+from fused_memory.topic_marker import is_stamped_with_other_topic
 
 if TYPE_CHECKING:  # pragma: no cover - a runtime import here would cost the leaf
     from fused_memory.config.schema import ConsolidationAutoConfig
@@ -586,7 +588,7 @@ def _member_hazards(
 
         metadata = _metadata(record)
         topic = metadata.get('topic')
-        foreign_topic = topic is not None and topic != proposal.topic
+        foreign_topic = is_stamped_with_other_topic(metadata, proposal.topic)
 
         # The conjunct is `not is_incumbent`, NOT `foreign_topic`: a record
         # stamped `canonical: True` with NO topic key trips neither, and would
