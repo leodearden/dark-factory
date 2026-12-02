@@ -9,17 +9,30 @@ server: INFO and CONFIG GET through redis-cli, and the host files its data
 mount holds. Stdlib only, beside falkordb_aof_gate.py whose helpers it reuses.
 """
 
+import argparse
 import enum
 import json
+import os
+import subprocess
+import sys
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
-from falkordb_aof_gate import Runner, redis_cli
+from falkordb_aof_gate import DATA_DIR_IN_CONTAINER, CommandResult, Runner, redis_cli, run_command
 
 PRIVATE_NAME_PREFIX = "falkordb-soak-"
 PONG = "PONG"
 DEFAULT_POLL_SECS = 1.0
+DEFAULT_MEMORY = "16g"
+REDIS_PORT = "6379/tcp"
+COPY_TIMEOUT_SECS = 3600
+RESTART_STOP_TIMEOUT_SECS = "10"
+AOF_MANIFEST_IN_CONTAINER = f"{DATA_DIR_IN_CONTAINER}/appendonlydir/appendonly.aof.manifest"
+CRASH_LOG_MARKER = "crashed by signal"
 
 
 class NotAPrivateContainer(ValueError):
@@ -95,3 +108,205 @@ def wait_until_served(
         if elapsed >= deadline_secs:
             return StartOutcome(OutcomeKind.STALLED, elapsed, last_reply, state.status)
         sleep(poll_secs)
+
+
+def run_soak_command(argv: Sequence[str]) -> CommandResult:
+    """falkordb_aof_gate.run_command, except that a ``docker cp`` of a multi-GB data copy gets its own bound."""
+    if list(argv[:2]) != ["docker", "cp"]:
+        return run_command(argv)
+    try:
+        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=COPY_TIMEOUT_SECS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return CommandResult(127, "", repr(exc))
+    return CommandResult(done.returncode, done.stdout, done.stderr)
+
+
+@dataclass(frozen=True)
+class Harness:
+    run: Runner
+    clock: Callable[[], float]
+    sleep: Callable[[float], None]
+    poll_secs: float
+
+    def check(self, argv: Sequence[str]) -> str:
+        result = self.run(argv)
+        if result.returncode != 0:
+            raise HarnessFailed(f"`{' '.join(argv)}` exited {result.returncode}: {result.stderr.strip()}")
+        return result.stdout
+
+    def wait_until_served(self, name: str, deadline_secs: float) -> StartOutcome:
+        return wait_until_served(self.run, name, deadline_secs, clock=self.clock, sleep=self.sleep,
+                                 poll_secs=self.poll_secs)
+
+
+def outcome_record(outcome: StartOutcome) -> dict[str, Any]:
+    return {
+        "kind": outcome.kind.value,
+        "seconds": round(outcome.seconds, 3),
+        "last_reply": outcome.last_reply,
+        "status": outcome.status,
+        "exit_code": outcome.exit_code,
+        "oom_killed": outcome.oom_killed,
+    }
+
+
+def write_record(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    with os.fdopen(fd, "w") as handle:
+        json.dump(record, handle, indent=2)
+        handle.write("\n")
+    os.replace(temp, path)
+
+
+def log(message: str) -> None:
+    print(f"[falkordb-soak-container] {message}", file=sys.stderr, flush=True)
+
+
+def start(args: argparse.Namespace, harness: Harness) -> int:
+    name = require_private_name(args.name)
+    harness.check([
+        "docker", "create", "--name", name, "--restart", "no", "--memory", args.memory,
+        "-p", "127.0.0.1::6379", "-e", f"REDIS_ARGS={args.redis_args}", "-e", f"FALKORDB_ARGS={args.falkordb_args}",
+        args.image,
+    ])
+    if args.data is not None:
+        harness.check(["docker", "cp", f"{args.data}/.", f"{name}:{DATA_DIR_IN_CONTAINER}/"])
+    harness.check(["docker", "start", name])
+    outcome = harness.wait_until_served(name, args.deadline_secs)
+    served = outcome.kind is OutcomeKind.SERVED
+    record = {
+        "name": name,
+        "image": args.image,
+        "image_id": harness.check(["docker", "inspect", "--format", "{{.Image}}", name]).strip(),
+        "host_port": _host_port(harness.check(["docker", "port", name, REDIS_PORT])) if served else None,
+        "redis_args": args.redis_args,
+        "falkordb_args": args.falkordb_args,
+        "data": str(args.data) if args.data is not None else None,
+        "outcome": outcome_record(outcome),
+        "seconds": round(outcome.seconds, 3),
+    }
+    write_record(args.out, record)
+    log(f"{name}: {outcome.kind.value} after {outcome.seconds:.1f}s, port {record['host_port']}")
+    return 0 if served else 1
+
+
+def _host_port(port_reply: str) -> int:
+    first = port_reply.strip().splitlines()[0]
+    return int(first.rpartition(":")[2])
+
+
+class StopMode(enum.Enum):
+    TERM = "term"
+    KILL = "kill"
+
+
+def restart_soak(args: argparse.Namespace, harness: Harness) -> int:
+    name = require_private_name(args.name)
+    mode = StopMode(args.stop_mode)
+    manifest_before = _read_manifest(harness, name)
+    cycles = []
+    for cycle in range(1, args.restarts + 1):
+        began = harness.clock()
+        _stop_and_start(harness, name, mode)
+        command_secs = harness.clock() - began
+        outcome = harness.wait_until_served(name, args.deadline_secs)
+        if outcome.kind is OutcomeKind.STALLED:
+            harness.check(["docker", "kill", name])
+        cycles.append({"cycle": cycle, "command_secs": round(command_secs, 3), "outcome": outcome_record(outcome)})
+        log(f"{name} cycle {cycle}/{args.restarts} ({mode.value}): {outcome.kind.value} after {outcome.seconds:.1f}s")
+    manifest_after = _read_manifest(harness, name)
+    tallies = {kind.value: sum(c["outcome"]["kind"] == kind.value for c in cycles) for kind in OutcomeKind}
+    unchanged = None if manifest_before is None or manifest_after is None else manifest_before == manifest_after
+    record = {
+        "name": name,
+        "stop_mode": mode.value,
+        "restarts": args.restarts,
+        "deadline_secs": args.deadline_secs,
+        "cycles": cycles,
+        "tallies": tallies,
+        "manifest_before": manifest_before,
+        "manifest_after": manifest_after,
+        "manifest_unchanged": unchanged,
+        "crashed_by_signal_lines": _crash_lines(harness, name),
+    }
+    write_record(args.out, record)
+    log(f"{name}: tallies {tallies}, manifest unchanged: {unchanged}")
+    return 0 if tallies[OutcomeKind.SERVED.value] == args.restarts and unchanged else 1
+
+
+def _stop_and_start(harness: Harness, name: str, mode: StopMode) -> None:
+    if mode is StopMode.TERM:
+        harness.check(["docker", "restart", "-t", RESTART_STOP_TIMEOUT_SECS, name])
+        return
+    if ContainerState.read(harness.run, name).status == "running":
+        harness.check(["docker", "kill", name])
+    harness.check(["docker", "start", name])
+
+
+def _read_manifest(harness: Harness, name: str) -> str | None:
+    result = harness.run(["docker", "exec", name, "cat", AOF_MANIFEST_IN_CONTAINER])
+    return result.stdout if result.returncode == 0 else None
+
+
+def _crash_lines(harness: Harness, name: str) -> int:
+    result = harness.run(["docker", "logs", name])
+    return sum(CRASH_LOG_MARKER in line for line in (result.stdout + result.stderr).splitlines())
+
+
+def remove(args: argparse.Namespace, harness: Harness) -> int:
+    name = require_private_name(args.name)
+    result = harness.run(["docker", "rm", "-f", name])
+    log(f"docker rm -f {name}: exit {result.returncode} {(result.stdout + result.stderr).strip()}")
+    return result.returncode
+
+
+def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run private FalkorDB containers for the 6.2.1-redis soak.")
+    parser.set_defaults(poll_secs=DEFAULT_POLL_SECS)
+    commands = parser.add_subparsers(dest="command", required=True)
+    polling = argparse.ArgumentParser(add_help=False)
+    polling.add_argument("--poll-secs", type=float, default=DEFAULT_POLL_SECS)
+    polling.add_argument("--deadline-secs", type=float, required=True,
+                         help="a boot still not answering PONG after this long is STALLED")
+    polling.add_argument("--out", type=Path, required=True, help="JSON record to write")
+
+    start_cmd = commands.add_parser("start", parents=[polling], help="create and start a private container")
+    start_cmd.add_argument("--name", required=True)
+    start_cmd.add_argument("--image", required=True)
+    start_cmd.add_argument("--data", type=Path, help="host dir whose contents are copied into the data dir")
+    start_cmd.add_argument("--redis-args", required=True)
+    start_cmd.add_argument("--falkordb-args", required=True)
+    start_cmd.add_argument("--memory", default=DEFAULT_MEMORY)
+    start_cmd.set_defaults(handler=start)
+
+    soak_cmd = commands.add_parser("restart-soak", parents=[polling], help="restart a private container N times")
+    soak_cmd.add_argument("--name", required=True)
+    soak_cmd.add_argument("--restarts", type=int, required=True)
+    soak_cmd.add_argument("--stop-mode", choices=[mode.value for mode in StopMode], required=True)
+    soak_cmd.set_defaults(handler=restart_soak)
+
+    remove_cmd = commands.add_parser("remove", help="force-remove a private container")
+    remove_cmd.add_argument("--name", required=True)
+    remove_cmd.set_defaults(handler=remove)
+    return parser.parse_args(argv)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    run: Runner = run_soak_command,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    args = parse_args(argv)
+    harness = Harness(run, clock, sleep, args.poll_secs)
+    try:
+        return args.handler(args, harness)
+    except (NotAPrivateContainer, HarnessFailed) as exc:
+        log(f"FAILED: {exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
