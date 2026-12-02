@@ -125,17 +125,30 @@ for a paged ids read is the only place its total cost is capped. The two
 layers are complementary rather than redundant, the same idiom
 ``task_runtime.py`` and ``collect_tasks_with_counts`` already use.
 
-MEASURED 2026-09-07 against the live fused-memory (localhost:8002), 9
-configured roots, caches cleared per root, per-call timeout temporarily raised
-to 10.0 so a slow root reported its real latency instead of a ReadTimeout:
-per-CALL max 2.696 s, per-ROOT wall max 2.876 s (dark-factory 5128 tasks,
-reify 7279), p95 across roots 1.695 s. Everything else was under 0.1 s — the
-distribution is two big trees and seven small ones, not a uniform cost.
+MEASURED 2026-12-02 against the live fused-memory (localhost:8002), on a host
+at load average ~150 on 32 cores: all 12 configured roots x 5 repetitions,
+then dark-factory (12,420 tasks, 4,757 active rows, 516 referenced ids) and
+reify (10,942 tasks, 3,092 active rows, 542 referenced ids) x 10 more. Reads
+were issued in :data:`UNIT_MCP_STAGES` order with the per-call timeout raised
+to 10.0 so a slow read reported its real latency. Medians on the two big
+trees: rows ~1.2 s, counts ~0.4 s, referenced read ~0.03 s. Per-CALL max:
+rows 9.12 s, counts 5.15 s, referenced 3.64 s. Per-ROOT stage wall
+(``max(rows, counts) + referenced``) max 10.42 s, p95 over every repetition
+2.80 s. The worst repetitions were slow in every read at once.
 
-4.4 = 1.5 * the 2.876 s per-root wall max, rounded up to one decimal.
+THE BINDING READ is the active rows read. The count read that replaced the
+full status walk is the cheap one: task 9310's ruling measured it at
+0.01-0.08 s typical and 1.7 s worst, against 0.8-8.1 s for the walk.
+
+4.4 IS NOT RE-DERIVED from that measurement. It is 1.5 x the 2026-09-07
+per-root wall max (2.876 s; dark-factory 5,128 tasks, reify 7,279), rounded
+up. The loaded-host tail above is past it, but a value derived from that tail
+would break ``PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_STAGES) <=
+active_tasks.TASKS_PER_PROJECT_BUDGET``, so the re-calibration is escalated
+(esc-9310-5) rather than made here.
 
 WHY 2.0 IS TOO SMALL, on evidence rather than on principle: at
-``tasks.DEFAULT_PER_CALL_TIMEOUT`` the same measurement's truly-cold render
+``tasks.DEFAULT_PER_CALL_TIMEOUT`` the 2026-09-07 measurement's truly-cold render
 marked dark-factory, reify AND autopilot-video OFFLINE and shipped 208 of 3045
 active rows — the Tasks tab reporting the three largest projects unreachable
 while fused-memory was serving them fine. Offline is a claim that a read
