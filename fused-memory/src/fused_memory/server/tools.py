@@ -6206,6 +6206,9 @@ def create_mcp_server(
         metadata is fixable by reshaping the patch, a canonical collision is
         not, and its message names the incumbent record to go look at.
 
+        A content amend that names a task carries add_memory's ``task_facts``
+        field.
+
         Args:
             memory_id: The memory ID (from search results)
             store: Must be "mem0"
@@ -6316,7 +6319,7 @@ def create_mcp_server(
             return err
 
         causation_id, source, _ = _extract_causation(metadata, agent_id)
-        return await memory_service.update_memory(
+        reply = await memory_service.update_memory(
             memory_id=memory_id,
             project_id=project_id,
             content=content,
@@ -6329,6 +6332,19 @@ def create_mcp_server(
             causation_id=causation_id,
             _source=source,
         )
+        if content is None or not isinstance(reply, dict) or 'error_type' in reply:
+            return reply
+        task_facts = await written_task_facts(
+            content,
+            written_ids=[memory_id],
+            store=SourceStore.mem0,
+            declared=None,
+            metadata=None,
+            project_id=project_id,
+            reader=_task_facts_reader,
+            known_projects=_kp,
+        )
+        return reply if task_facts is None else {**reply, 'task_facts': task_facts}
 
     @mcp.tool()
     @mcp_tool_errors()
