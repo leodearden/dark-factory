@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import itertools
 import logging
 import os
+import secrets
 import tempfile
 import time
 from pathlib import Path
@@ -24,6 +26,10 @@ from orchestrator.pytest_temp_root import (
 )
 
 pytestmark = pytest.mark.asyncio
+
+AF_UNIX_PATH_LIMIT_BYTES = 108
+SOCKET_HEADROOM_BYTES = 10
+REPRESENTATIVE_HOST_TEMP_DIR = Path('/tmp')
 
 
 @pytest.fixture
@@ -45,7 +51,7 @@ def build_pytest_shaped_tree(root: Path) -> None:
 
 
 async def test_a_root_is_a_fresh_empty_dir_in_the_private_roots_dir(temp_dir: Path) -> None:
-    assert private_roots_dir() == temp_dir / f'df-pytest-temproots-{os.getuid()}'
+    assert private_roots_dir() == temp_dir / f'dfpt-{os.getuid()}'
     async with private_pytest_temp_root() as outer, private_pytest_temp_root() as inner:
         for root in (outer, inner):
             assert root.path is not None
@@ -53,6 +59,25 @@ async def test_a_root_is_a_fresh_empty_dir_in_the_private_roots_dir(temp_dir: Pa
             assert list(root.path.iterdir()) == []
             assert root.path.parent == private_roots_dir()
         assert outer.path != inner.path
+
+
+async def test_a_socket_in_a_tests_tmp_path_under_a_root_leaves_10_bytes_under_the_af_unix_limit(
+    temp_dir: Path,
+) -> None:
+    async with private_pytest_temp_root() as root:
+        assert root.path is not None
+        root_on_the_host = REPRESENTATIVE_HOST_TEMP_DIR / root.path.relative_to(temp_dir)
+    tmp_path_name_truncated_by_pytest = 't' * 30 + '0'
+    socket_path = (
+        root_on_the_host / 'pytest-of-leo' / 'pytest-0' / 'popen-gw3'
+        / tmp_path_name_truncated_by_pytest / 'daemon.sock'
+    )
+    socket_path_bytes = len(os.fsencode(socket_path))
+    headroom = AF_UNIX_PATH_LIMIT_BYTES - socket_path_bytes
+    assert headroom >= SOCKET_HEADROOM_BYTES, (
+        f'{socket_path} is {socket_path_bytes} bytes, leaving {headroom} under the '
+        f'{AF_UNIX_PATH_LIMIT_BYTES}-byte AF_UNIX limit; at least {SOCKET_HEADROOM_BYTES} are required'
+    )
 
 
 async def test_export_names_the_root_over_any_ambient_one(temp_dir: Path) -> None:
@@ -126,6 +151,66 @@ async def test_allocation_failure_runs_the_body_with_env_unchanged(
         record.name == 'orchestrator.pytest_temp_root' and record.levelno == logging.WARNING
         for record in caplog.records
     )
+
+
+def _leg_dir_names_drawn_from(
+    names: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> list[int]:
+    """Make secrets.token_hex hand out *names* in order, repeating the last; returns the nbytes it is asked for."""
+    requested_nbytes: list[int] = []
+    drawn = itertools.chain(names, itertools.repeat(names[-1]))
+
+    def token_hex(nbytes: int) -> str:
+        requested_nbytes.append(nbytes)
+        return next(drawn)
+
+    monkeypatch.setattr(secrets, 'token_hex', token_hex)
+    return requested_nbytes
+
+
+def _taken_leg_dir(name: str) -> Path:
+    private_roots_dir().mkdir(mode=0o700)
+    taken = private_roots_dir() / name
+    taken.mkdir()
+    (taken / 'file').write_text('x')
+    return taken
+
+
+async def test_a_leg_dir_name_already_taken_is_skipped_not_adopted(
+    temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested_nbytes = _leg_dir_names_drawn_from(['beef', 'cafe'], monkeypatch)
+    taken = _taken_leg_dir('beef')
+
+    async with private_pytest_temp_root() as root:
+        assert root.path == private_roots_dir() / 'cafe'
+        assert list(root.path.iterdir()) == []
+
+    assert requested_nbytes == [2, 2]
+    assert [entry.name for entry in taken.iterdir()] == ['file']
+    assert (taken / 'file').read_text() == 'x'
+
+
+async def test_allocation_falls_back_to_pytests_default_when_every_leg_dir_name_is_taken(
+    temp_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    requested_nbytes = _leg_dir_names_drawn_from(['beef'], monkeypatch)
+    taken = _taken_leg_dir('beef')
+    env = {'A': '1'}
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+        async with private_pytest_temp_root() as root:
+            assert root.path is None
+            assert root.export_into(env) == env
+
+    assert requested_nbytes
+    assert set(requested_nbytes) == {2}
+    assert any(
+        record.name == 'orchestrator.pytest_temp_root' and record.levelno == logging.WARNING
+        for record in caplog.records
+    )
+    assert [entry.name for entry in taken.iterdir()] == ['file']
+    assert (taken / 'file').read_text() == 'x'
 
 
 def _symlinked_to_a_dir_elsewhere(parent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
