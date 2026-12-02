@@ -44,7 +44,10 @@ so the count cap cost no history. Under count-only retention
 report carries ``count_cap.age_axis_disabled`` and the WARNING switches to a
 variant that states what the cap costs without the window claim. ``max_task_dirs`` is sized as a DERIVED
 bound precisely so this alarm stays quiet in normal operation; see
-:func:`required_max_task_dirs`.
+:func:`required_max_task_dirs`. Every sweep re-measures that derivation
+against the archive it just scanned and reports it as a ``derived_bound``
+block (see :func:`summarize_derived_bound`), whose ``breached`` warns before
+the cap ever binds.
 
 Posture: best-effort, LOUD, never-raise (mirrors α's archival posture and
 docs/legibility/design-invariants.md INV-4 loud-over-silent). Every dropped
@@ -74,15 +77,12 @@ Usage
 
 Scheduling
 ----------
-Resolves PRD open-question 3 as "default standalone script + a documented
-cron/watchdog hook"; the exact cadence and an actual systemd timer are
-deferred/out-of-scope for this task. Run it standalone as above, or wire the
-documented hook: invoke ``scripts/gc_agent_transcripts.py`` on a low cadence
-(e.g. a daily user cron entry, or a periodic call from the orchestrator
-watchdog alongside the other disk-hygiene sweeps). Because the sweep is
-best-effort and always exits 0, a cron/watchdog wrapper will not alarm on
-routine per-dir hiccups — the machine-readable failure list in the JSON report
-carries that signal instead.
+Runs nightly at 01:15 via ``scripts/transcript-retention-sweep.{service,timer}``
+through the wrapper ``scripts/transcript-retention-sweep.sh``. Its JSON report
+goes to the journal, and ``scripts/gc_agent_transcripts_alarm.py`` files an
+escalate_info off the report's fields (``failed``, ``count_cap``,
+``derived_bound``), never off the exit status. Runbook: OPERATIONS.md §12
+"Transcript retention sweep (01:15)".
 
 This module imports only the stdlib and shared's stdlib-only layout leaf, by
 design: it does NOT import/load ``OrchestratorConfig`` (``load_config`` is
