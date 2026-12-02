@@ -323,6 +323,34 @@ tasks — never a count copied out of prose, this skill's included. Re-read each
 gate before ruling: clusters drift, and many reify gates are **stale-claim
 corrections, not dedups** — a gate's own text can itself be stale.
 
+**Resolve cross-gate member ownership before any per-gate work.** A memory
+holds exactly one `metadata.topic`, so a member two gates list can end up in
+only one of their topics. Build a member → gates map across the whole Phase 0a
+scope from every enumeration a gate carries:
+`x_recon_consolidation_gate.provenance.observed_members`,
+`x_recon_consolidation_gate.member_list_hint.ids`, the top-level hand-rolled
+keys in
+`fused-memory/src/fused_memory/reconciliation/consolidation_gate.py::HANDROLLED_MEMBER_KEYS`,
+and the member ids its description names. For each id in more than one gate,
+read its LIVE `metadata.topic` with `get_memory_by_id`; the live topic decides:
+
+- **It carries gate A's topic:** gate A owns it, and every other gate leaves it
+  alone. Where it is in another gate's `provenance.observed_members`, record a
+  waiver in that gate's `x_recon_consolidation_gate.considered_and_kept`:
+  `{id, note, recorded_at, recorded_by}`, the note naming the owning topic and
+  gate (shape: `consolidation_gate.py::_apply_waivers`). Without the waiver
+  that gate's closure check refuses with `unstamped_cluster_member`, and its
+  stamp-or-delete remedy is wrong here.
+- **It carries neither gate's topic:** the sitting decides ownership once,
+  records the decision in both gates' dispositions, and waives the member as
+  above in each gate that does not own it.
+
+If gates are fanned out to subagents, the parent does this before dispatch and
+hands each subagent its resolved ownership; a subagent never re-homes a member.
+`consolidate_memories` refuses such a retain anyway (`RetainedPeerInOtherTopic`,
+naming `current_topic`). Treat that refusal as this rule's backstop, not as the
+detector.
+
 ### Phase 2 — Adjudicate each gate
 
 For each gate task, in whatever order you like (adjudication is read-only):
@@ -350,6 +378,24 @@ For each gate task, in whatever order you like (adjudication is read-only):
      3200's third decision makes the gate's premise moot. Record why.
 5. Draft the disposition text now, per gate — Phase 3 writes it.
 
+**A referenced follow-up task: widen it if `pending`, else file new.** When a
+disposition needs work outside the corpus and the gate or a member names an
+existing task for that work, read the task's live status with `get_task`. If
+it is `pending`, widen it through `update_task`, using Phase 3 step 2's
+safe-append protocol. At any other status, file a new task with `submit_task`
+that cites the referenced one. Do not stop to ask: a pending task has no plan
+or worktree yet, so widening it is free, while an in-flight or terminal task's
+scope is fixed.
+
+**Recheck the surviving members for staleness at execution time,
+unconditionally.** A gate's claims and its members' contents are snapshots from
+filing time. Before executing a disposition, re-verify every member that will
+survive (each retained peer, and the subject the canonical indexes) against
+the current source of truth. Correct a still-stale one in place with
+`content_amend` and a `reason`; record an already-current one as checked in the
+disposition. Retain-and-tag preserves and re-indexes a peer verbatim, so a
+stale peer retained unchecked gets promoted.
+
 ### Phase 3 — Execute, per gate, in the INVERTED order
 
 For each gate with real work, in this order:
@@ -360,7 +406,10 @@ For each gate with real work, in this order:
    `add_memory` for the short canonical (stamped `topic` + `canonical: true`),
    `update_memory` `metadata_patch` stamps for each retained peer,
    `delete_memory` for each genuinely absorbed entry. All writes carry
-   `project_id` and your `curator-<slug>` `agent_id`.
+   `project_id` and your `curator-<slug>` `agent_id`. On the hand-sequenced
+   path, read each peer's live `metadata.topic` before its `update_memory`
+   stamp: `update_memory` has no cross-topic guard, and a peer carrying another
+   topic is governed by Phase 1's ownership rule.
    **The one shape `consolidate_memories` CANNOT execute** is repairing a topic
    that already carries TWO canonicals where the good one must survive with its
    identity. Its `content_amend=False` is load-bearing, so it cannot fold new
