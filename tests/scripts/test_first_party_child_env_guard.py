@@ -169,24 +169,30 @@ def _unit_scan(source: str) -> list[FirstPartyChild]:
 
 
 @pytest.mark.parametrize(
-    ('source', 'kind', 'passes_env'),
+    ('source', 'kind', 'import_seen', 'passes_env'),
     [
-        ("subprocess.run([sys.executable, '-m', 'escalation.archive'])", '-m', False),
-        (
+        pytest.param(
+            "subprocess.run([sys.executable, '-m', 'escalation.archive'])",
+            '-m', True, False,
+            id='dash-m',
+        ),
+        pytest.param(
             """
             probe = 'import shared.x'
             subprocess.run([sys.executable, '-c', probe])
             """,
-            '-c', False,
+            '-c', True, False,
+            id='named-probe',
         ),
-        (
+        pytest.param(
             """
             probe = ('import sys; import orchestrator.y as y; ' 'print(y)')
             subprocess.run([sys.executable, '-c', probe], capture_output=True)
             """,
-            '-c', False,
+            '-c', True, False,
+            id='implicit-concat-after-semicolon',
         ),
-        (
+        pytest.param(
             '''
             PROBE = """import json
             import os
@@ -195,18 +201,20 @@ def _unit_scan(source: str) -> list[FirstPartyChild]:
             def spawn():
                 return subprocess.run([sys.executable, '-c', PROBE])
             ''',
-            '-c', False,
+            '-c', True, False,
+            id='module-triple-quoted',
         ),
-        (
+        pytest.param(
             """
             async def spawn(e):
                 await asyncio.create_subprocess_exec(
                     sys.executable, '-c', 'from orchestrator.cli import main', env=e,
                 )
             """,
-            '-c', True,
+            '-c', True, True,
+            id='create-subprocess-exec-with-env',
         ),
-        (
+        pytest.param(
             """
             def spawn(src):
                 probe = textwrap.dedent('''
@@ -215,40 +223,140 @@ def _unit_scan(source: str) -> list[FirstPartyChild]:
                 ''')
                 return subprocess.check_output([sys.executable, '-S', '-c', probe])
             """,
-            '-c', False,
+            '-c', True, False,
+            id='dedent-probe',
         ),
-        (
+        pytest.param(
             "subprocess.Popen((sys.executable, '-c', f'import sys; {x}; import shared.q'))",
-            '-c', False,
+            '-c', True, False,
+            id='f-string-parts',
         ),
-        (
+        pytest.param(
             "subprocess.run([sys.executable, '-c', 'import os; ' + 'import shared.p'])",
-            '-c', False,
+            '-c', True, False,
+            id='plus-concat',
         ),
-    ],
-    ids=[
-        'dash-m', 'named-probe', 'implicit-concat-after-semicolon', 'module-triple-quoted',
-        'create-subprocess-exec-with-env', 'dedent-probe', 'f-string-parts', 'plus-concat',
+        pytest.param(
+            """
+            def spawn(code):
+                return subprocess.run([sys.executable, '-c', code])
+            """,
+            '-c', False, False,
+            id='parameter-operand',
+        ),
+        pytest.param(
+            """
+            def spawn(module):
+                return subprocess.run([sys.executable, '-m', module])
+            """,
+            '-m', False, False,
+            id='parameter-module',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-c', f'import {name}'])",
+            '-c', False, False,
+            id='formatted-module-name',
+        ),
+        pytest.param(
+            """
+            probe = '\\n'.join(('import json', 'print(1)'))
+            subprocess.run([sys.executable, '-c', probe])
+            """,
+            '-c', False, False,
+            id='unread-call',
+        ),
+        pytest.param(
+            """
+            CODE = 'import json'
+            def spawn(CODE):
+                subprocess.run([sys.executable, '-c', CODE])
+            """,
+            '-c', False, False,
+            id='shadowed-by-parameter',
+        ),
+        pytest.param(
+            """
+            probe = 'import json'
+            probe += '; import shared'
+            subprocess.run([sys.executable, '-c', probe])
+            """,
+            '-c', False, False,
+            id='augmented',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-c', 'import sys, shared.x; print(1)'])",
+            '-c', True, False,
+            id='comma-list',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-c', 'import json as j, orchestrator.y'])",
+            '-c', True, False,
+            id='comma-list-alias',
+        ),
+        pytest.param(
+            '''
+            PROBE = """import importlib, sys
+            for n in sys.argv[1:]:
+                importlib.import_module(n)
+            """
+            subprocess.run([sys.executable, '-c', PROBE])
+            ''',
+            '-c', False, False,
+            id='dynamic-import',
+        ),
+        pytest.param(
+            """
+            def spawn(code, e):
+                subprocess.run([sys.executable, '-c', code], env=e)
+            """,
+            '-c', False, True,
+            id='parameter-with-env',
+        ),
     ],
 )
-def test_scanner_finds_first_party_children(source: str, kind: str, passes_env: bool) -> None:
+def test_scanner_finds_first_party_children(
+    source: str, kind: str, import_seen: bool, passes_env: bool,
+) -> None:
     found = _unit_scan(source)
 
-    assert [(child.kind, child.passes_env) for child in found] == [(kind, passes_env)]
+    assert [(child.kind, child.import_seen, child.passes_env) for child in found] == [
+        (kind, import_seen, passes_env),
+    ]
 
 
 @pytest.mark.parametrize(
     'source',
     [
-        "subprocess.run([sys.executable, '-c', 'import json'])",
-        "subprocess.run([sys.executable, '-c', 'import sys; print(1)'])",
-        "subprocess.run([sys.executable, '-m', 'pytest'])",
-        "subprocess.run([sys.executable, '-I', '-c', 'import shared'])",
-        "subprocess.run([sys.executable, '-c', 'import shared_helpers'])",
-        "subprocess.run([python, '-c', 'import shared'])",
+        pytest.param("subprocess.run([sys.executable, '-c', 'import json'])", id='stdlib'),
+        pytest.param(
+            "subprocess.run([sys.executable, '-c', 'import sys; print(1)'])",
+            id='stdlib-after-semicolon',
+        ),
+        pytest.param("subprocess.run([sys.executable, '-m', 'pytest'])", id='third-party-m'),
+        pytest.param(
+            "subprocess.run([sys.executable, '-I', '-c', 'import shared'])", id='isolated',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-c', 'import shared_helpers'])",
+            id='word-boundary',
+        ),
+        pytest.param("subprocess.run([python, '-c', 'import shared'])", id='not-sys-executable'),
+        pytest.param(
+            "subprocess.run([sys.executable, '-c', 'import sys, json; print(1)'])",
+            id='stdlib-comma-list',
+        ),
+        pytest.param(
+            "subprocess.run([sys.executable, '-c', 'import json, shared_helpers'])",
+            id='comma-list-word-boundary',
+        ),
+        pytest.param(
+            """
+            def spawn(code):
+                subprocess.run([sys.executable, '-I', '-c', code])
+            """,
+            id='isolated-parameter',
+        ),
     ],
-    ids=['stdlib', 'stdlib-after-semicolon', 'third-party-m', 'isolated', 'word-boundary',
-         'not-sys-executable'],
 )
 def test_scanner_ignores_children_that_run_no_workspace_package(source: str) -> None:
     assert _unit_scan(source) == []
