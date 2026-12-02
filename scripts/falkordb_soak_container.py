@@ -10,9 +10,11 @@ mount holds. Stdlib only, beside falkordb_aof_gate.py whose helpers it reuses.
 """
 
 import argparse
+import dataclasses
 import enum
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,7 +24,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from falkordb_aof_gate import DATA_DIR_IN_CONTAINER, CommandResult, Runner, redis_cli, run_command
+from falkordb_aof_gate import (
+    AOF_CONFIG_KEYS,
+    DATA_DIR_IN_CONTAINER,
+    CommandResult,
+    Container,
+    Runner,
+    ServerAofConfig,
+    loaded_aof_file_names,
+    redis_cli,
+    run_command,
+)
+from falkordb_export_copy import RDB_FILE, ExportFailed, SaveState
 
 PRIVATE_NAME_PREFIX = "falkordb-soak-"
 PONG = "PONG"
@@ -261,6 +274,84 @@ def remove(args: argparse.Namespace, harness: Harness) -> int:
     return result.returncode
 
 
+def copy_out(args: argparse.Namespace, harness: Harness) -> int:
+    """Copy a running server's restore set by reading its host data dir; the server is never driven."""
+    source = args.source_container
+    container = Container.parse(source, harness.check(["docker", "inspect", source]))
+    if container.status != "running" or container.data_mount is None:
+        raise HarnessFailed(f"{source} is {container.status} with data mount {container.data_mount}; "
+                            f"copy-out reads a running server's mounted {DATA_DIR_IN_CONTAINER}")
+    host_dir = Path(container.data_mount)
+    config = ServerAofConfig.parse(harness.check(redis_cli(source, "--json", "CONFIG", "GET", *AOF_CONFIG_KEYS)))
+    if config.dir != DATA_DIR_IN_CONTAINER or config.appendonly != "yes":
+        raise HarnessFailed(f"{source} has dir {config.dir} and appendonly {config.appendonly}; copy-out needs "
+                            f"the AOF on and written to the mounted {DATA_DIR_IN_CONTAINER}")
+    copied_manifest = args.dest / config.appenddirname / config.manifest_name
+    began = harness.clock()
+    try:
+        copied_manifest.unlink(missing_ok=True)
+        before = _persistence(harness, source)
+        manifest_text, files = _copy_restore_set(host_dir, config, args.dest)
+        after = _persistence(harness, source)
+        _require_no_rewrite(before, after)
+    except BaseException:
+        copied_manifest.unlink(missing_ok=True)
+        log(f"left no {config.manifest_name} under {args.dest}, so the partial copy is not loadable")
+        raise
+    record = {
+        "source_container": source,
+        "host_dir": str(host_dir),
+        "dest": str(args.dest),
+        "manifest": manifest_text,
+        "files": files,
+        "before": dataclasses.asdict(before),
+        "after": dataclasses.asdict(after),
+        "rdb_saved_during_copy": after.rdb_saves != before.rdb_saves,
+        "seconds": round(harness.clock() - began, 3),
+    }
+    write_record(args.out, record)
+    log(f"copied {len(files)} files ({sum(files.values())} bytes) from {host_dir} to {args.dest}")
+    return 0
+
+
+def _persistence(harness: Harness, source: str) -> SaveState:
+    try:
+        return SaveState.parse(harness.check(redis_cli(source, "INFO", "persistence")))
+    except ExportFailed as exc:
+        raise HarnessFailed(str(exc)) from exc
+
+
+def _require_no_rewrite(before: SaveState, after: SaveState) -> None:
+    problems = [f"aof_rewrites {before.aof_rewrites}->{after.aof_rewrites}"] if (
+        before.aof_rewrites != after.aof_rewrites) else []
+    for when, state in (("before", before), ("after", after)):
+        busy = {"loading": state.loading, "aof_rewrite_in_progress": state.aof_rewrite_in_progress,
+                "aof_rewrite_scheduled": state.aof_rewrite_scheduled}
+        problems += [f"{field}:{value} {when} the copy" for field, value in busy.items() if value != "0"]
+        if state.aof_enabled != "1":
+            problems.append(f"aof_enabled:{state.aof_enabled} {when} the copy")
+    if problems:
+        raise HarnessFailed(f"an AOF rewrite or load overlapped the copy ({'; '.join(problems)}): the manifest "
+                            "may name files that were replaced mid-copy, so the copy is refused; re-run it")
+
+
+def _copy_restore_set(host_dir: Path, config: ServerAofConfig, dest: Path) -> tuple[str, dict[str, int]]:
+    manifest = Path(config.appenddirname) / config.manifest_name
+    try:
+        manifest_bytes = (host_dir / manifest).read_bytes()
+        loaded = [Path(config.appenddirname) / name for name in loaded_aof_file_names(manifest_bytes.decode())]
+        (dest / config.appenddirname).mkdir(parents=True, exist_ok=True)
+        for relative in (Path(RDB_FILE), *loaded):
+            shutil.copy2(host_dir / relative, dest / relative)
+        (dest / manifest).write_bytes(manifest_bytes)
+        shutil.copystat(host_dir / manifest, dest / manifest)
+    except OSError as exc:
+        raise HarnessFailed(f"copying the restore set failed ({exc}); a vanished file means a rewrite "
+                            "replaced it mid-copy") from exc
+    files = {str(relative): (dest / relative).stat().st_size for relative in (Path(RDB_FILE), *loaded, manifest)}
+    return manifest_bytes.decode(), files
+
+
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run private FalkorDB containers for the 6.2.1-redis soak.")
     parser.set_defaults(poll_secs=DEFAULT_POLL_SECS)
@@ -286,6 +377,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     soak_cmd.add_argument("--stop-mode", choices=[mode.value for mode in StopMode], required=True)
     soak_cmd.set_defaults(handler=restart_soak)
 
+    copy_cmd = commands.add_parser("copy-out", help="read-only copy of a running server's restore set")
+    copy_cmd.add_argument("--source-container", required=True)
+    copy_cmd.add_argument("--dest", type=Path, required=True)
+    copy_cmd.add_argument("--out", type=Path, required=True, help="JSON record to write")
+    copy_cmd.set_defaults(handler=copy_out)
+
     remove_cmd = commands.add_parser("remove", help="force-remove a private container")
     remove_cmd.add_argument("--name", required=True)
     remove_cmd.set_defaults(handler=remove)
@@ -305,6 +402,9 @@ def main(
         return args.handler(args, harness)
     except (NotAPrivateContainer, HarnessFailed) as exc:
         log(f"FAILED: {exc}")
+        return 2
+    except (ValueError, LookupError, TypeError) as exc:
+        log(f"FAILED: docker or redis-cli gave a reply this harness cannot read ({type(exc).__name__}: {exc})")
         return 2
 
 
