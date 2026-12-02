@@ -20,7 +20,10 @@ cannot boot production's AOF as it stands: the 4.18.0-written incr file stops
 it with "effects buffer is version 1, this build reads 3", and it boots with
 data equal to the control only after a 4.18.0 `BGREWRITEAOF` (criterion 1).
 Its one-hop graphiti BFS, `edge_bfs_d1`, is 9.9x slower at p95 because 6.2's
-planning drops the origin index scan (criterion 4). And 80 fused-memory live
+planning drops the origin index scan, and `valid_edges_for_node` is 2.5x
+slower at p95. Both ratios lie outside the round-to-round spread on both
+versions, which makes both regressions under the pre-registered rule
+(criterion 4). And 80 fused-memory live
 tests that pass on 4.18.0 fail on it, 75 of them because it refuses
 fused-memory's node FULLTEXT provisioning call, so a new or re-provisioned
 graph would get no node fulltext index (criterion 6). Restarts, workload
@@ -36,6 +39,13 @@ A re-soak becomes worthwhile once all of the following hold:
   `CREATE FULLTEXT INDEX … ON (…)`, which 6.2.1 accepts;
 - the BFS planning regression is fixed upstream or worked around in the
   query;
+- a re-measurement brings `valid_edges_for_node`'s p95 within 1.5x of
+  4.18.0's, or inside the round-to-round spread. Its 2.46x here was a
+  tail-latency ratio with an unchanged p50 on a heavily loaded host (step 4),
+  so the re-soak should check it on a quieter host or with more iterations.
+  The same re-soak should settle `entity_by_uuid` (2.32x). That ratio lies
+  inside 6.2.1's spread but outside 4.18.0's, and the criterion does not say
+  which spread governs;
 - the upgrade procedure includes a `BGREWRITEAOF` on 4.18.0 before the
   switch, and keeps a set-aside copy for rollback. With no downgrade path,
   rolling back means restoring that copy and losing the writes made since;
@@ -50,7 +60,7 @@ A re-soak becomes worthwhile once all of the following hold:
 | 1 | AOF-mode load of the copy serves PING; every graph and expected index OPERATIONAL; label/type counts equal the 4.18.0 control | **FAIL** as stated: the production AOF exits 1, twice. After a 4.18.0 `BGREWRITEAOF`, PASS (16/16 graphs equal) | step1-load-summary.json, logs-v621-aof-load.txt, v621-aof-reboot.json, census-diff.json |
 | 2 | 0 EXITED, 0 STALLED over ≥30 term + ≥10 kill restarts of the #3483 shape and the real-data restarts; manifest unchanged | **PASS**: 30/30, 10/10 and 3/3 served, manifest unchanged | step2-restart-summary.json |
 | 3 | Zero workload errors, sequential and concurrent | **PASS**: 0 errors in 4 rounds | workload-summary.json `error_free` |
-| 4 | Read and traversal p95 ≤ 1.5x the 4.18 p95, episode_write ≤ 2x, judged against the round-to-round spread | **FAIL**: edge_bfs_d1 9.85x (spread 1.46 / 1.06). Marginal: valid_edges_for_node 2.46x (spread 2.00 / 1.06, p50 ratio 0.95) | workload-summary.json |
+| 4 | Read and traversal p95 ≤ 1.5x the 4.18 p95, episode_write ≤ 2x, judged against the round-to-round spread | **FAIL**, two ops outside both spreads: edge_bfs_d1 9.85x (spread 1.46 / 1.06) and valid_edges_for_node 2.46x (spread 2.00 / 1.06). Context, not the ruling: valid_edges_for_node's p50 ratio is 0.95 on a host at loadavg 150 to 300 | workload-summary.json |
 | 5 | Compose `FALKORDB_ARGS` honored; fused-memory's settings, identity and index-catalog readers work unchanged | **PASS** | step6-config-and-pin.json |
 | 6 | No fused-memory live test passes on 4.18.0 and fails on 6.2.1 | **FAIL**: 80 tests | suite-compat.json |
 
@@ -167,6 +177,9 @@ alternate cycles. One deleted name was re-created.
 
 Records: restart-soak-term.json, restart-soak-kill.json,
 restart-soak-real.json, shape-seed-real.json and step2-restart-summary.json.
+Their "crashed by signal" counts cover each container's whole log, not only
+the soak, because the harness learned to subtract pre-soak lines after these
+runs. A whole-log count of 0 bounds the soak's own count at 0.
 
 - After 40 restarts, all three surviving shape graphs still held 6 nodes and
   9 indexes.
@@ -234,17 +247,35 @@ Per-op figures are in workload-summary.json.
 | edge_bfs_d3 | 1.30 |
 | search_centered | 0.89 |
 
-Of these, only edge_bfs_d1 lies clearly outside the spread, and its p50
-moves with it. The p95s of millisecond-scale ops (entity_by_uuid,
-valid_edges_for_node) are tail samples on a host at loadavg 150 to 300, and
-their p50 ratios are 0.92 and 0.95.
+Criterion 4 counts a ratio outside the round-to-round spread as a
+regression. Two traversal ratios lie outside both versions' spreads, so both
+are regressions under that rule:
+
+- edge_bfs_d1 at 9.85x (spreads 1.46 / 1.06);
+- valid_edges_for_node at 2.46x (spreads 2.00 / 1.06). Both 6.2.1 rounds'
+  p95s (30.5 and 32.3 ms) sit above both 4.18 rounds' (17.0 and 8.5 ms).
+
+The two differ in what lies behind them, and that is context, not the
+ruling. edge_bfs_d1's p50 moves with its p95 (30.59x), and its plan explains
+it (below). valid_edges_for_node's p50 ratio is 0.95: its p95 is a tail
+sample of a millisecond-scale op on a host at loadavg 150 to 300. Its plan
+changed exactly as connected_entities' did, and connected_entities got
+faster (0.70x).
+
+The read op entity_by_uuid (2.32x) lies inside 6.2.1's spread (3.13) but
+outside 4.18's (1.52). The criterion does not say which spread governs, so it
+is left open for the re-soak to settle.
 
 **Plans.** The workload issued 22 distinct Cypher statements. Every one was
 EXPLAINed on every run.
 
 - Plans were stable within each version.
-- All 22 differ between versions. In 11 the only difference is cosmetic:
-  6.2 no longer prints `Results`, and it adds `Filter` operators.
+- All 22 differ between versions. In 11 the differences are only in how
+  the plan is printed: 6.2 no longer prints `Results`, and it adds `Filter`
+  operators. Four of these 11 (connected_entities, edges_by_node,
+  search_centered, valid_edges_for_node) also print their undirected
+  traverse as `-` on 6.2.1, where 4.18 printed `->`. That change is shared
+  by ops that got faster and ops that got slower.
 - The other 11 are:
   - the fulltext procedure calls, which became `Node/Edge By Fulltext Index
     Scan`;
@@ -363,13 +394,15 @@ fresh empty private servers:
 | 4.18.0 | 1444 | 9 | 0 | 274 s |
 | 6.2.1-redis | 1364 | 66 | 23 | 190 s |
 
-Nine fail identically on both, and are environment-bound:
+Nine fail identically on both. Seven are environment-bound: the
+`test_lane_dependency_probe` tests fail because the agent sandbox cannot
+write `~/.mem0`.
 
-- 7 `test_lane_dependency_probe` tests. The agent sandbox cannot write
-  `~/.mem0`.
-- 2 `test_falkor_index_barrier_guard` cases. These were this task's own
-  defect, fixed in the commit "fix(12459): the string-range probe settles
-  its indexes before it reads".
+The other two are not an environment property. The 2
+`test_falkor_index_barrier_guard` cases failed on this task's own defect: the
+string-range probe read its RANGE indexes without waiting for them to
+settle. That was fixed in the commit "fix(12459): the string-range probe
+settles its indexes before it reads".
 
 80 tests pass on 4.18.0 and not on 6.2.1:
 
