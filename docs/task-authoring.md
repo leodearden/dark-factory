@@ -1402,6 +1402,56 @@ rather than a `DeterministicRunner` action or a code merge.
 **Dep convention:** deterministic deploys and gates use **normal**
 dependencies — including cross-project `project_id:task_id` deps (§3.2).
 
+### Host-state mutation is deterministic work
+
+**The rule.** A step that writes host state outside the task worktree is
+never a step of a normal task. That covers installing or editing an
+INSTALLED systemd user unit, any write under `~/.config`, `/etc` or another
+`$HOME` path, and running an installer that copies onto the host. Every lane
+of a normal task runs in the OS sandbox, which grants only
+`orchestrator/src/orchestrator/agents/write_set.py::WriteSet.writable_paths`.
+Everything else, `$HOME` included, is read-only: the write fails with EACCES
+even where POSIX bits permit it, and `dangerouslyDisableSandbox` does not lift
+it. A deterministic task gets no worktree, branch or agent, because
+`orchestrator/src/orchestrator/harness.py::Harness._run_slot` routes it before
+any is created; `DeterministicRunner` then runs its committed `before_done`
+from `project_root`. Tasks 3642, 3713, 3763 and 4510 each planned such a write
+as a normal step, and each failed on it (esc-4510-3).
+
+**The scope boundary.** Editing a unit template that lives in the repo is
+ordinary normal work; only the copy onto the host is deterministic. Task 4510
+is the worked split: a repo-owned pin plus its tests as a normal task, with
+the deploy in deterministic siblings 4543 and 4544. Earlier precedent: tasks
+2584/2585 and 3617.
+
+**Filing the host half.** File it as a follow-up of the repo-half task, so
+§3.5's parent edge holds it until that task lands:
+
+- If the installer is already on main, file it `task_kind='deterministic'`
+  with `before_done` naming the installer.
+- If the repo half creates the installer, `before_done.script` cannot name it
+  yet: the script must already exist and be executable under `project_root`
+  at `submit_task` (above). File it with
+  `metadata.execution_class='operational'` instead, which §4 converts to a
+  deterministic pure gate.
+
+**Enforcement.** plan-tools flags such a step when it is authored. The
+`add_plan_step`, `add_prerequisite`, `replace_plan_step` and `confirm_plan`
+responses carry `host_config_paths` (`{paths: {<step id>: [<path>]}, note}`)
+for any `~/.config` or `/etc` path an entry names
+(`orchestrator/src/orchestrator/mcp/host_config_paths.py`). The flag is
+advisory: prose cannot tell a read from a write. Its sibling for another
+task's `.task-meta` is `foreign_task_meta` (§9, "Superseding another task's
+plan").
+
+**`systemd-run --user` is not a route.** A transient `systemd-run --user`
+unit runs under the user manager, outside the lane's sandbox, so it can
+complete such a write (measured in task 3713). Do not use it from a lane. It
+defeats the containment the sandbox exists to provide. It makes an unreviewed
+host change outside the merge, with no `done_provenance`. And
+`systemctl --user daemon-reload`/`restart` report success even when the write
+behind them failed. Use the deterministic route.
+
 ### Gitignored-only deliverables are flagged at submit
 
 A `task_kind='normal'` submission is flagged when **every** declared
