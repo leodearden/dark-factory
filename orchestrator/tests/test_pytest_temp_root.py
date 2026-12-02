@@ -547,3 +547,23 @@ async def test_a_legacy_roots_dir_another_user_could_control_is_neither_reaped_n
 
     assert aged.is_dir()
     assert is_still_the_same_kind(legacy.lstat().st_mode)
+
+
+async def test_the_legacy_roots_dir_retired_is_the_one_beside_the_legs_own_roots_dir(
+    tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy = _legacy_roots_dir(temp_dir)
+    legacy.mkdir(mode=0o700)
+    _aged_root_in(legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
+    another_temp_dir = tmp_path / 'another-tmp'
+    another_temp_dir.mkdir()
+    another_legacy = _legacy_roots_dir(another_temp_dir)
+    another_legacy.mkdir(mode=0o700)
+    _aged_root_in(another_legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root() as root:
+        assert root.path is not None
+        monkeypatch.setattr(tempfile, 'tempdir', str(another_temp_dir))
+
+    assert not os.path.lexists(legacy)
+    assert [entry.name for entry in another_legacy.iterdir()] == ['stale']
