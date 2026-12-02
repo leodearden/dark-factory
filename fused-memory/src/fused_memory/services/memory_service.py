@@ -165,7 +165,12 @@ from fused_memory.services.overreach_shadow import (
     shadow_job_from_write,
 )
 from fused_memory.services.plan_cap_alarm import PlanCapAlarm
-from fused_memory.services.plan_route import PlanRoute, PlanRouteParkGuard, PlanRouteSite
+from fused_memory.services.plan_route import (
+    DetachedPlanCapListener,
+    PlanRoute,
+    PlanRouteParkGuard,
+    PlanRouteSite,
+)
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.provider_billing import (
     BillingSource,
@@ -2220,7 +2225,8 @@ class MemoryService:
             clock=queue_moment,
         )
         self.plan_route = PlanRoute(
-            config.plan_route, listener=self._plan_cap_alarm, clock=queue_moment,
+            config.plan_route, listener=DetachedPlanCapListener(self._plan_cap_alarm),
+            clock=queue_moment,
         )
         qcfg = config.queue
         self.durable_queue = DurableWriteQueue(
