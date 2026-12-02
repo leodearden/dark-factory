@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from orchestrator.agents.triage import suggestion_hash
+from orchestrator.review_issue_contract import LocationKind, location_kind_of
 
 _DETAIL_FIELDS = ('reviewer', 'severity', 'category', 'location', 'suggested_fix')
 
@@ -30,8 +31,15 @@ def render_suggestion_details(suggestion: Mapping[str, Any], *, task_id: str) ->
 def review_suggestion_submit_arguments(
     suggestion: Mapping[str, Any], *, task_id: str, project_root: str,
 ) -> dict[str, Any]:
-    category = suggestion.get('category', '')
+    kind = location_kind_of(suggestion)
     location = suggestion.get('location', '')
+    if kind is not LocationKind.FILE:
+        raise ValueError(
+            f'no standalone task can deliver a suggestion targeting a {kind.value} '
+            f'(location {location!r}); review_suggestions.target.partition_by_target '
+            'holds such a suggestion on the reviewed task instead (task 8031)'
+        )
+    category = suggestion.get('category', '')
     description = suggestion.get('description', '')
     return {
         'title': f'[{category}] {location}: {description[:60]}',
