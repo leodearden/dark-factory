@@ -1,4 +1,7 @@
-"""The ``task_facts`` field of a read tool's reply: plans/live-task-facts-at-recall-prd.md C3."""
+"""The ``task_facts`` field of a read or write tool's reply: plans/live-task-facts-at-recall-prd.md C3.
+
+A write reply carries the field only when it is unavailable or names a task or an ambiguous number.
+"""
 
 from __future__ import annotations
 
@@ -18,10 +21,17 @@ from fused_memory.middleware.task_facts import (
 )
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
+from fused_memory.utils.referent_resolution import resolve_referents
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['entity_task_facts', 'episode_task_facts', 'node_task_facts', 'task_facts_field']
+__all__ = [
+    'entity_task_facts',
+    'episode_task_facts',
+    'node_task_facts',
+    'task_facts_field',
+    'written_task_facts',
+]
 
 
 async def task_facts_field(
@@ -80,6 +90,34 @@ async def episode_task_facts(
         lambda: _episode_results(episodes),
         project_id=project_id, reader=reader, known_projects=known_projects,
     )
+
+
+async def written_task_facts(
+    content: str,
+    *,
+    written_ids: Sequence[str],
+    store: SourceStore,
+    declared: Any,
+    metadata: Mapping[str, Any] | None,
+    project_id: str,
+    reader: TaskFactsReader | None,
+    known_projects: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """``task_facts_field`` over the text a write just stored, or None when it names nothing.
+
+    Declared tasks and a completion record's task bind structural, as a read of
+    the stored record would bind them; never raises.
+    """
+    field = await _contained_field(
+        lambda: _written_results(
+            content, written_ids=written_ids, store=store, declared=declared,
+            metadata=metadata, project_id=project_id,
+        ),
+        project_id=project_id, reader=reader, known_projects=known_projects,
+    )
+    if 'unavailable' in field or field['tasks'] or field['ambiguous']:
+        return field
+    return None
 
 
 async def _contained_field(
@@ -166,6 +204,31 @@ def _entity_reply_results(reply: Mapping[str, Any]) -> list[MemoryResult]:
             )
             for edge in reply.get('edges', [])
         ),
+    ]
+
+
+def _written_results(
+    content: str,
+    *,
+    written_ids: Sequence[str],
+    store: SourceStore,
+    declared: Any,
+    metadata: Mapping[str, Any] | None,
+    project_id: str,
+) -> list[MemoryResult]:
+    """One result per written id (one with id '' when the reply names none), its entities the declared tasks."""
+    entities = [] if declared is None else [
+        referent.node_name
+        for referent in resolve_referents(
+            declared=declared, metadata=None, content=None, group_id=project_id,
+        ).referents
+    ]
+    return [
+        MemoryResult(
+            id=written_id, content=content, source_store=store,
+            metadata=dict(metadata or {}), entities=entities,
+        )
+        for written_id in (written_ids or [''])
     ]
 
 
