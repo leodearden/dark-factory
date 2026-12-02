@@ -145,8 +145,8 @@ full status walk is the cheap one: task 9310's ruling measured it at
 per-root wall max (2.876 s; dark-factory 5,128 tasks, reify 7,279), rounded
 up. The loaded-host tail above is past it, but a value derived from that tail
 would break ``PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_STAGES) <=
-active_tasks.TASKS_PER_PROJECT_BUDGET``, so the re-calibration is escalated
-(esc-9310-5) rather than made here.
+active_tasks.TASKS_PER_PROJECT_BUDGET``, so the re-calibration is task 12458's
+rather than made here.
 
 WHY 2.0 IS TOO SMALL, on evidence rather than on principle: at
 ``tasks.DEFAULT_PER_CALL_TIMEOUT`` the 2026-09-07 measurement's truly-cold render

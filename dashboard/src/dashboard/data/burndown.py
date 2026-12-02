@@ -83,7 +83,7 @@ SAMPLE_INTERVAL_SECONDS = 600
 # CEILING: half of SAMPLE_INTERVAL_SECONDS, so one collector cycle is
 # finished before the next begins.
 #
-# 60.0 is ~3x the floor. Both bounds pinned by TestCollectSnapshotPerRootBudget
+# 60.0 is ~2.5x the floor. Both bounds pinned by TestCollectSnapshotPerRootBudget
 # in dashboard/tests/test_burndown_data.py.
 _SNAPSHOT_PER_ROOT_BUDGET = 60.0
 
