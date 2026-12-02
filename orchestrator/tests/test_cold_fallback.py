@@ -7,14 +7,12 @@ cold build still builds cold, and also escalates so the cause is investigated.
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
-import sqlite3
 from pathlib import Path
 
 import pytest
+from _cold_fallback_fixtures import ReportedStores, bound_reporter
 from escalation.categories import EscalationCategory
-from escalation.queue import EscalationQueue
 
 from orchestrator.cold_fallback import (
     HANDLER_GUIDANCE_PATH,
@@ -22,9 +20,7 @@ from orchestrator.cold_fallback import (
     ColdFallbackSite,
     ShortfallReason,
     WarmShortfall,
-    cold_fallback_sentinel,
 )
-from orchestrator.event_store import EventStore
 from orchestrator.warm_lane_pool import WarmLanePoolCensus
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,39 +33,9 @@ _CENSUS = WarmLanePoolCensus(
 _EXHAUSTED = WarmShortfall(ShortfallReason.POOL_EXHAUSTED, 'no FREE _spec- lane')
 
 
-@dataclasses.dataclass
-class _Stores:
-    queue: EscalationQueue
-    events_db: Path
-    reporter: ColdFallbackReporter
-
-    def pending(self, site: ColdFallbackSite, reason: ShortfallReason):
-        return self.queue.get_by_task(
-            cold_fallback_sentinel(site, reason), status='pending', level=1,
-        )
-
-    def events(self) -> list[dict]:
-        conn = sqlite3.connect(self.events_db)
-        try:
-            rows = conn.execute(
-                "SELECT data FROM events WHERE event_type = 'cold_build_fallback' ORDER BY id",
-            ).fetchall()
-        finally:
-            conn.close()
-        return [json.loads(row[0]) for row in rows]
-
-
 @pytest.fixture
-def stores(tmp_path: Path) -> _Stores:
-    queue = EscalationQueue(tmp_path / 'queue')
-    events_db = tmp_path / 'runs.db'
-    reporter = ColdFallbackReporter(project_id='proj-x', host='host-a')
-    reporter.bind(
-        escalation_queue=queue,
-        event_store=EventStore(events_db, 'run-x'),
-        filing_claimant_run_id='run-x',
-    )
-    return _Stores(queue=queue, events_db=events_db, reporter=reporter)
+def stores(tmp_path: Path) -> ReportedStores:
+    return bound_reporter(tmp_path)
 
 
 def _report_exhausted(reporter: ColdFallbackReporter, commit: str = _COMMIT_A):
@@ -80,7 +46,7 @@ def _report_exhausted(reporter: ColdFallbackReporter, commit: str = _COMMIT_A):
 
 
 class TestFirstOccurrenceFilesOneL1:
-    def test_the_record_is_an_l1_cold_build_fallback(self, stores: _Stores) -> None:
+    def test_the_record_is_an_l1_cold_build_fallback(self, stores: ReportedStores) -> None:
         _report_exhausted(stores.reporter)
 
         [record] = stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.POOL_EXHAUSTED)
@@ -89,7 +55,7 @@ class TestFirstOccurrenceFilesOneL1:
         assert record.category == EscalationCategory.COLD_BUILD_FALLBACK
         assert record.agent_role == 'orchestrator-cold-fallback'
 
-    def test_the_detail_names_every_fact_of_the_occurrence(self, stores: _Stores) -> None:
+    def test_the_detail_names_every_fact_of_the_occurrence(self, stores: ReportedStores) -> None:
         _report_exhausted(stores.reporter)
 
         [record] = stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.POOL_EXHAUSTED)
@@ -97,7 +63,7 @@ class TestFirstOccurrenceFilesOneL1:
                      '_spec-', _CENSUS.render()):
             assert fact in record.detail
 
-    def test_the_suggested_action_points_at_a_live_guidance_file(self, stores: _Stores) -> None:
+    def test_the_suggested_action_points_at_a_live_guidance_file(self, stores: ReportedStores) -> None:
         _report_exhausted(stores.reporter)
 
         [record] = stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.POOL_EXHAUSTED)
@@ -106,7 +72,7 @@ class TestFirstOccurrenceFilesOneL1:
 
 
 class TestRepeatsAppendToThePendingRecord:
-    def test_a_same_key_repeat_refreshes_and_names_both_commits(self, stores: _Stores) -> None:
+    def test_a_same_key_repeat_refreshes_and_names_both_commits(self, stores: ReportedStores) -> None:
         _report_exhausted(stores.reporter, _COMMIT_A)
         [first] = stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.POOL_EXHAUSTED)
 
@@ -118,7 +84,7 @@ class TestRepeatsAppendToThePendingRecord:
         assert _COMMIT_A in refreshed.detail
         assert _COMMIT_B in refreshed.detail
 
-    def test_a_different_reason_files_a_separate_record(self, stores: _Stores) -> None:
+    def test_a_different_reason_files_a_separate_record(self, stores: ReportedStores) -> None:
         _report_exhausted(stores.reporter)
         stores.reporter.report(
             ColdFallbackSite.SPEC_LANE,
@@ -130,7 +96,7 @@ class TestRepeatsAppendToThePendingRecord:
         [seed] = stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.SEED_FAILED)
         assert exhausted.id != seed.id
 
-    def test_after_a_close_the_next_occurrence_files_afresh(self, stores: _Stores) -> None:
+    def test_after_a_close_the_next_occurrence_files_afresh(self, stores: ReportedStores) -> None:
         _report_exhausted(stores.reporter, _COMMIT_A)
         [first] = stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.POOL_EXHAUSTED)
         stores.queue.resolve(
@@ -146,7 +112,7 @@ class TestRepeatsAppendToThePendingRecord:
 
 
 class TestEveryOccurrenceIsAnEvent:
-    def test_each_report_writes_one_event_row(self, stores: _Stores) -> None:
+    def test_each_report_writes_one_event_row(self, stores: ReportedStores) -> None:
         _report_exhausted(stores.reporter, _COMMIT_A)
         _report_exhausted(stores.reporter, _COMMIT_B)
 
@@ -159,7 +125,7 @@ class TestEveryOccurrenceIsAnEvent:
         assert first['host'] == 'host-a'
         assert first['wanted_lane'] == '_spec-'
 
-    def test_a_remote_host_overrides_the_reporters_own(self, stores: _Stores) -> None:
+    def test_a_remote_host_overrides_the_reporters_own(self, stores: ReportedStores) -> None:
         stores.reporter.report(
             ColdFallbackSite.TASK_VERIFY_LANE,
             WarmShortfall(ShortfallReason.NO_FREE_LANE, 'x'),
@@ -190,7 +156,7 @@ class TestReportNeverRaises:
             assert fact in message
 
     def test_a_failing_queue_is_logged_and_the_event_still_lands(
-        self, stores: _Stores, monkeypatch: pytest.MonkeyPatch,
+        self, stores: ReportedStores, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         def refuse(_escalation):
@@ -206,7 +172,7 @@ class TestReportNeverRaises:
         assert len(stores.events()) == 1
 
 
-def test_the_record_is_frozen(stores: _Stores) -> None:
+def test_the_record_is_frozen(stores: ReportedStores) -> None:
     record = _report_exhausted(stores.reporter)
 
     with pytest.raises(dataclasses.FrozenInstanceError):
