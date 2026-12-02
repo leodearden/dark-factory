@@ -8,14 +8,18 @@ A host's per-project YAML is a render of its entry in the verify-host roster
 ORCH_VERIFY_HOSTS_FILE names, else the default location.
 
 Usage:
+  task_verify_lanes_roster.py validate --lane-root PATH --lanes N --min-free-gib N
+                              [--backup-label LABEL]
   task_verify_lanes_roster.py resolve HOST PROJECT
   task_verify_lanes_roster.py set HOST PROJECT --lane-root PATH --lanes N
                               --min-free-gib N [--check] [--backup-label LABEL]
   task_verify_lanes_roster.py check-host-yaml --lane-root PATH --lanes N
                               --min-free-gib N  < host.yaml
 
-resolve prints the entry's SSH_HOST, CONFIG_PATH, PROJECT_ROOT and
-WORKTREE_BASE as shell assignments. set writes the three keys after copying
+validate checks the requested values without reading the roster, so a driver
+can refuse a bad request before it touches a host. resolve prints the entry's
+SSH_HOST, CONFIG_PATH, PROJECT_ROOT and WORKTREE_BASE as shell assignments.
+set writes the three keys after copying
 the roster to <roster>.bak-<label>; with --check it only compares. A rewritten
 roster keeps its data but not its comments, which stay in the backup.
 check-host-yaml compares the git block of a host YAML read from stdin.
@@ -97,6 +101,18 @@ def _requested(args: argparse.Namespace) -> dict[str, Any]:
     return requested
 
 
+def _check_backup_label(label: str) -> None:
+    if not _BACKUP_LABEL.fullmatch(label):
+        raise Refusal(f'--backup-label must match {_BACKUP_LABEL.pattern}, got {label!r}')
+
+
+def validate(args: argparse.Namespace) -> tuple[int, str]:
+    _requested(args)
+    if args.backup_label is not None:
+        _check_backup_label(args.backup_label)
+    return 0, 'the requested lane keys are valid\n'
+
+
 def _entry(roster_path: Path, host_name: str, project_name: str) -> tuple[RosterHost, RosterProject]:
     host = load_roster(roster_path).host(host_name)
     try:
@@ -172,8 +188,7 @@ def _prove(new_text: str, expected: object, roster_path: Path) -> None:
 
 def set_keys(args: argparse.Namespace) -> tuple[int, str]:
     requested = _requested(args)
-    if not _BACKUP_LABEL.fullmatch(args.backup_label):
-        raise Refusal(f'--backup-label must match {_BACKUP_LABEL.pattern}, got {args.backup_label!r}')
+    _check_backup_label(args.backup_label)
     roster_path = roster_file_path(os.environ)
     _entry(roster_path, args.host, args.project)
     text = roster_path.read_text()
@@ -230,6 +245,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog=f'{_PROG}.py', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     commands = parser.add_subparsers(dest='command', required=True)
+    validate_parser = commands.add_parser('validate')
+    _lane_arguments(validate_parser)
+    validate_parser.add_argument('--backup-label')
+    validate_parser.set_defaults(run=validate)
     resolve_parser = commands.add_parser('resolve')
     resolve_parser.add_argument('host')
     resolve_parser.add_argument('project')

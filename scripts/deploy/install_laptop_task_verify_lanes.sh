@@ -14,8 +14,10 @@ set -euo pipefail
 # verify host (task 10738)".
 #
 # ORDER OF OPERATIONS (each step aborts non-zero on any problem)
-#   1. Read the ssh host, the host YAML path, the project checkout and the
-#      worktree base from the roster entry (scripts/deploy/task_verify_lanes_roster.py).
+#   1. Validate the requested values (and, to apply, BACKUP_LABEL) before
+#      anything reaches the host, then read the ssh host, the host YAML path,
+#      the project checkout and the worktree base from the roster entry
+#      (scripts/deploy/task_verify_lanes_roster.py).
 #   2. The host answers ssh (BatchMode).
 #   3. On the host: the checkout exists; the lane root lies outside the
 #      worktree base; the lane root's nearest existing directory is on the
@@ -82,8 +84,12 @@ log() { echo "[install_laptop_task_verify_lanes] $*"; }
 die() { echo "[install_laptop_task_verify_lanes] ERROR: $*" >&2; exit 1; }
 
 lane_args=(--lane-root "$LANE_ROOT" --lanes "$LANE_COUNT" --min-free-gib "$LANE_MIN_FREE_GIB")
+validate_args=("${lane_args[@]}")
+[ "$MODE" = check ] || validate_args+=(--backup-label "$BACKUP_LABEL")
 
-# ── 1. the roster entry ───────────────────────────────────────────────────
+# ── 1. the request and the roster entry ───────────────────────────────────
+"$PY" "$HELPER" validate "${validate_args[@]}" >/dev/null \
+    || die "the requested values are refused; nothing was changed"
 assignments="$("$PY" "$HELPER" resolve "$ROSTER_HOST" "$ROSTER_PROJECT")" \
     || die "cannot resolve $ROSTER_PROJECT on $ROSTER_HOST from the roster"
 eval "$assignments"

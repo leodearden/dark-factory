@@ -40,6 +40,30 @@ LANE_KEYS = {
 }
 
 
+_PAYLOAD_LOGGING_SSH = """\
+import json
+import os
+import subprocess
+import sys
+
+argv = sys.argv[1:]
+payload = sys.stdin.buffer.read() if 'bash -s' in ' '.join(argv) else None
+if payload is not None:
+    with open(os.environ['SSH_PAYLOAD_LOG'], 'a') as handle:
+        handle.write(json.dumps(payload.decode()) + '\\n')
+sys.exit(subprocess.run([{fake_ssh!r}, *argv], input=payload).returncode)
+"""
+
+
+def write_payload_logging_ssh(directory: Path, fake_ssh: Path) -> Path:
+    """An ssh in front of *fake_ssh* that also logs each script a remote `bash -s` reads."""
+    path = directory / "payload-logging-ssh"
+    body = _PAYLOAD_LOGGING_SSH.format(fake_ssh=str(fake_ssh))
+    path.write_text(f"#!{sys.executable}\n{body}")
+    path.chmod(0o755)
+    return path
+
+
 @functools.cache
 def _contract() -> Any:
     spec = importlib.util.spec_from_file_location("verify_host_contract", CONTRACT)
@@ -71,6 +95,7 @@ class Scene:
         self.disk.mkdir()
         self.lane_root = self.disk / "reify-task-verify"
         self.ssh_log = tmp_path / "ssh.log"
+        self.payload_log = tmp_path / "ssh-payloads.log"
         self.roster = tmp_path / "verify-hosts.yaml"
         self.roster.write_text(f"""\
 hosts:
@@ -84,7 +109,7 @@ hosts:
         host_config: {{project_root: {self.project_root}, git: {{worktree_dir: .worktrees}}}}
 """)
         self.original_roster = self.roster.read_bytes()
-        fake_ssh = str(write_fake_ssh(tmp_path))
+        fake_ssh = str(write_payload_logging_ssh(tmp_path, write_fake_ssh(tmp_path)))
         self.env = {
             "HOME": str(tmp_path / "home"),
             "XDG_STATE_HOME": str(tmp_path / "state"),
@@ -95,6 +120,7 @@ hosts:
             "VERIFY_HOST_PYTHON": sys.executable,
             "VERIFY_HOST_WRAPPER_PATH": str(self.remote / "bin" / "orchestrator"),
             "FAKE_SSH_LOG": str(self.ssh_log),
+            "SSH_PAYLOAD_LOG": str(self.payload_log),
             "ORCH_VERIFY_HOSTS_FILE": str(self.roster),
             "ROSTER_HOST": "box",
             "ROSTER_PROJECT": "reify",
@@ -123,17 +149,22 @@ hosts:
         return sorted(self.tmp.glob(f"{self.roster.name}.bak-*"))
 
     def snapshot(self) -> dict[str, bytes | None]:
-        """Every path under tmp but the ssh log: file bytes, None for a directory."""
+        """Every path under tmp but the ssh logs: file bytes, None for a directory."""
         return {
             str(path.relative_to(self.tmp)): None if path.is_dir() else path.read_bytes()
             for path in sorted(self.tmp.rglob("*"))
-            if path != self.ssh_log
+            if path not in (self.ssh_log, self.payload_log)
         }
 
     def ssh_argvs(self) -> list[str]:
         if not self.ssh_log.exists():
             return []
         return [" ".join(json.loads(line)["argv"]) for line in self.ssh_log.read_text().splitlines()]
+
+    def ssh_payloads(self) -> list[str]:
+        if not self.payload_log.exists():
+            return []
+        return [json.loads(line) for line in self.payload_log.read_text().splitlines()]
 
     def roster_git(self) -> dict[str, Any]:
         document = yaml.safe_load(self.roster.read_text())
@@ -191,6 +222,16 @@ class TestCheck:
         assert proc.returncode != 0
         assert scene.snapshot() == before
 
+    def test_check_requires_the_marker_and_never_creates_it(self, scene: Scene) -> None:
+        assert scene.run().returncode == 0
+        scene.marker.unlink()
+        before = scene.snapshot()
+        proc = scene.run("--check")
+        assert proc.returncode != 0
+        assert MARKER in proc.stderr
+        assert not scene.marker.exists()
+        assert scene.snapshot() == before
+
     def test_check_fails_when_the_host_yaml_lags_the_roster(self, scene: Scene) -> None:
         assert scene.run().returncode == 0
         scene.config.write_text(yaml.safe_dump({"project_root": str(scene.project_root)}))
@@ -244,6 +285,26 @@ class TestRefusals:
         assert scene.roster.read_bytes() == scene.original_roster
         assert not scene.lane_root.exists()
 
+    @pytest.mark.parametrize(
+        "env",
+        [
+            {"LANE_COUNT": "0"},
+            {"LANE_COUNT": "one"},
+            {"LANE_MIN_FREE_GIB": "-1"},
+            {"LANE_ROOT": "relative/lanes"},
+            {"BACKUP_LABEL": "a/b"},
+        ],
+        ids=["no-lanes", "lanes-not-an-integer", "negative-floor", "relative-root", "bad-label"],
+    )
+    def test_a_refused_request_never_reaches_the_host(
+        self, scene: Scene, env: dict[str, str]
+    ) -> None:
+        before = scene.snapshot()
+        proc = scene.run(**env)
+        assert proc.returncode != 0
+        assert scene.ssh_argvs() == []
+        assert scene.snapshot() == before
+
     def test_an_unknown_argument_exits_2(self, scene: Scene) -> None:
         proc = scene.run("--teleport")
         assert proc.returncode == 2
@@ -251,9 +312,16 @@ class TestRefusals:
 
 
 def test_no_ssh_call_touches_a_unit(scene: Scene) -> None:
-    """The tmp path carries the test name, so this name must not say "restart"."""
+    """Neither an ssh argv nor a script piped to a remote bash names a unit action.
+
+    The tmp path carries the test name, so this name must not say "restart".
+    """
     assert scene.run().returncode == 0
     assert scene.run("--check").returncode == 0
     argvs = scene.ssh_argvs()
+    payloads = scene.ssh_payloads()
     assert argvs
-    assert not [argv for argv in argvs if "systemctl" in argv or "restart" in argv]
+    assert any(MARKER in payload for payload in payloads), "the installer's own script"
+    assert any("STEP=" in payload for payload in payloads), "provision_verify_host.sh's step"
+    sent = [*argvs, *payloads]
+    assert not [text for text in sent if "systemctl" in text or "restart" in text]

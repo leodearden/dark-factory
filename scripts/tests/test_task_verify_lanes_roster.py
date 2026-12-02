@@ -32,6 +32,11 @@ LANES_SET = {
     "task_verify_lane_min_free_gib": 150,
 }
 SET_ARGS = ("--lane-root", LANE_ROOT, "--lanes", "1", "--min-free-gib", "150")
+REFUSED_VALUES = [
+    ("--lane-root", LANE_ROOT, "--lanes", "0", "--min-free-gib", "150"),
+    ("--lane-root", LANE_ROOT, "--lanes", "1", "--min-free-gib", "-1"),
+    ("--lane-root", "relative/lanes", "--lanes", "1", "--min-free-gib", "150"),
+]
 ROSTER_MODE = 0o640
 
 
@@ -102,6 +107,30 @@ def resolved(scene: Scene, *args: str) -> dict[str, str]:
     ).stdout.splitlines()
     names = ("SSH_HOST", "CONFIG_PATH", "PROJECT_ROOT", "WORKTREE_BASE")
     return dict(zip(names, shown, strict=True))
+
+
+class TestValidate:
+    def test_valid_values_pass_without_reading_the_roster(self, scene: Scene) -> None:
+        scene.roster.unlink()
+        proc = scene.run("validate", *SET_ARGS, "--backup-label", "L")
+        assert proc.returncode == 0, proc.stderr
+
+    @pytest.mark.parametrize("args", REFUSED_VALUES)
+    def test_refused_values_exit_1(self, scene: Scene, args: tuple[str, ...]) -> None:
+        proc = scene.run("validate", *args)
+        assert proc.returncode == 1
+        assert proc.stderr
+
+    def test_a_backup_label_the_backup_name_cannot_carry_exits_1(self, scene: Scene) -> None:
+        proc = scene.run("validate", *SET_ARGS, "--backup-label", "a/b")
+        assert proc.returncode == 1
+        assert "--backup-label" in proc.stderr
+
+    def test_a_lane_count_that_is_not_an_integer_is_a_usage_error(self, scene: Scene) -> None:
+        proc = scene.run(
+            "validate", "--lane-root", LANE_ROOT, "--lanes", "one", "--min-free-gib", "1"
+        )
+        assert proc.returncode == 2
 
 
 class TestResolve:
@@ -203,14 +232,7 @@ class TestSet:
         assert "task_verify_lanes: 1 -> 2" in proc.stdout
         assert "task_verify_lane_root" not in proc.stdout
 
-    @pytest.mark.parametrize(
-        "args",
-        [
-            ("--lane-root", LANE_ROOT, "--lanes", "0", "--min-free-gib", "150"),
-            ("--lane-root", LANE_ROOT, "--lanes", "1", "--min-free-gib", "-1"),
-            ("--lane-root", "relative/lanes", "--lanes", "1", "--min-free-gib", "150"),
-        ],
-    )
+    @pytest.mark.parametrize("args", REFUSED_VALUES)
     def test_refused_values_write_nothing(self, scene: Scene, args: tuple[str, ...]) -> None:
         proc = scene.run("set", "box", "reify", *args, "--backup-label", "L")
         assert proc.returncode != 0
