@@ -4,7 +4,7 @@ signal_leaves:
 - C2
 tasks:
 - label: A1
-  task_id: null
+  task_id: 12426
   title: The value model, the planner and the store
   capabilities:
   - name: schedule-inputs-on-main
@@ -47,7 +47,7 @@ tasks:
       - orchestrator/src/orchestrator/
       expect: present
 - label: A2
-  task_id: null
+  task_id: 12427
   title: 'Record at the gate: dispatch, remote report, coverage, moves, schedule block, would-leaks'
   capabilities:
   - name: planner-and-store-upstream
@@ -87,7 +87,7 @@ tasks:
       - orchestrator/src/orchestrator/event_store.py
       expect: present
 - label: A3
-  task_id: null
+  task_id: 12429
   title: The daily fit service
   note: 'The check on the service is manual: A1 already defines fit_model and the model_fit table, so a mechanical grep would be vacuous.'
   capabilities:
@@ -110,7 +110,7 @@ tasks:
       kind: manual
       reason: the PRD fixes no module or service name, and a grep on fit_model or model_fit already matches A1 own model and store, so it would gate nothing. A reviewer confirms the service is registered in the lifecycle registry and that a model_fit row appears in production after the deploy.
 - label: A4
-  task_id: null
+  task_id: 12428
   title: The plan kind, the --ignore rendering and the subset replay
   note: The offline-lane registration of the replay command is A6, downstream. A4 signal must be observed by running the command directly (fixtures), not through the lane in production.
   capabilities:
@@ -151,7 +151,7 @@ tasks:
       - orchestrator/src/orchestrator/merge_test_schedule/replay.py
       expect: present
 - label: A5
-  task_id: null
+  task_id: 12430
   title: The readout script, including --live-check
   capabilities:
   - name: reads-a2-rows
@@ -185,7 +185,7 @@ tasks:
       - scripts/merge_test_schedule_readout.py
       expect: present
 - label: A6
-  task_id: null
+  task_id: 12432
   title: Switch record-only on for dark_factory
   note: 'The check on the block header cannot see the value log: a same-line grep cannot tie mode to its block, and merge_known_red.mode: log (B2) would satisfy a mode-only pattern.'
   capabilities:
@@ -217,7 +217,7 @@ tasks:
       - dark-factory-orchestrator.yaml
       expect: present
 - label: B1
-  task_id: null
+  task_id: 12435
   title: The known-red book, the control run and mode log
   note: 'Seven capabilities: B1 also delivers the predicate script that gate P runs. RedVerifyContext fields are split: B1 adds root_commit and book (its log-mode control needs the root), B3 adds stale_files and member_task_ids.'
   capabilities:
@@ -267,7 +267,7 @@ tasks:
       - scripts/known_red_end_to_end_check.py
       expect: present
 - label: B2
-  task_id: null
+  task_id: 12437
   title: Switch control recording on for dark_factory
   note: 'The check on the block header cannot see the value log: see the A6 note.'
   capabilities:
@@ -284,7 +284,7 @@ tasks:
       - dark-factory-orchestrator.yaml
       expect: present
 - label: B3
-  task_id: null
+  task_id: 12439
   title: The red path, the release, the cover and the pass over
   capabilities:
   - name: book-control-and-coverage-upstream
@@ -318,7 +318,7 @@ tasks:
       - orchestrator/src/orchestrator/verify.py
       expect: present
 - label: B4
-  task_id: null
+  task_id: 12440
   title: The causing landing, the leak rows and the audit hook
   capabilities:
   - name: book-control-and-state-upstream
@@ -358,7 +358,7 @@ tasks:
       - orchestrator/src/orchestrator/offline_lane_pass.py
       expect: present
 - label: B5
-  task_id: null
+  task_id: 12442
   title: 'Batching amendments: 6.12 rows 1 to 3'
   capabilities:
   - name: scan-verdict-and-probe-site
@@ -383,7 +383,7 @@ tasks:
       - orchestrator/src/orchestrator/merge_lane/
       expect: present
 - label: B6
-  task_id: null
+  task_id: 12443
   title: Switch the known-red path on for dark_factory
   note: The A5 readout script is not upstream of B6; the readout of B2 control_run rows is computed from the control_run events directly.
   capabilities:
@@ -409,7 +409,7 @@ tasks:
       - dark-factory-orchestrator.yaml
       expect: present
 - label: C0
-  task_id: null
+  task_id: 12450
   title: Leo's turn-on decision
   capabilities:
   - name: fresh-readout
@@ -425,7 +425,7 @@ tasks:
       kind: manual
       reason: 'A human decision, not a tree property: the ruling is recorded on the C0 decision task with the readout it ruled on, and the settings it chose (bound, leak price, accepted rate, guard rule) are the values C1 and the config leaves use.'
 - label: C1
-  task_id: null
+  task_id: 12446
   title: 'Leave files out at the gate: on joins the enum, remote excludes, S9, must_run, stop rule'
   capabilities:
   - name: schedule-and-book-machinery-upstream
@@ -462,7 +462,7 @@ tasks:
       - docs/task-role-pytest-floor.md
       expect: present
 - label: C2
-  task_id: null
+  task_id: 12448
   title: 'The integration gate: the boundary table end to end on a fixture repository'
   capabilities:
   - name: on-mode-stack-upstream
@@ -478,7 +478,7 @@ tasks:
       kind: manual
       reason: The test file name and the drill helpers are not fixed by the PRD. A reviewer confirms the suite runs scenarios the on half of 11, 12, 15, 16, 38, 39 and 42 against a real git fixture repository, not against faked verdicts for the planted defect.
 - label: C3
-  task_id: null
+  task_id: 12449
   title: Switch the schedule on for dark_factory
   capabilities:
   - name: on-mode-accepted-upstream
