@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
+from shared.testing_own_time import run_on_own_time
 
 from fused_memory.config.reload import RELOADABLE_FIELDS, apply_reload
 from fused_memory.config.schema import FusedMemoryConfig, PackSweepConfig
@@ -104,14 +104,15 @@ def test_a_reload_applies_the_mode_and_the_interval_with_no_restart() -> None:
     assert report['restart_required'] == {}
 
 
+_IMPORT_PROBE_BUDGET_S = 120.0
+
+
 def test_the_config_schema_loads_no_middleware_for_the_pack_bounds() -> None:
     probe = (
         'import sys, fused_memory.config.schema; '
         'print(sorted(m for m in sys.modules if m.startswith("fused_memory.middleware")))'
     )
 
-    loaded = subprocess.run(
-        [sys.executable, '-c', probe], capture_output=True, text=True, check=True, timeout=120,
-    )
+    loaded = run_on_own_time([sys.executable, '-c', probe], budget=_IMPORT_PROBE_BUDGET_S)
 
-    assert loaded.stdout.strip() == '[]'
+    assert (loaded.returncode, loaded.stdout.strip()) == (0, '[]'), loaded.stderr
