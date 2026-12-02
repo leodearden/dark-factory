@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
 import pytest
+from _git_fixtures import seed_repo
 from _review_fixtures import review_issue
 
+from orchestrator.config import GitConfig
+from orchestrator.git_ops import GitOps, GitQueryFailed
 from orchestrator.review_suggestions.not_filed import NotFiledReason, UnfiledSuggestion
 from orchestrator.review_suggestions.target import (
     CommitStanding,
     TargetPartition,
     named_commit_tokens,
     partition_by_target,
+    resolve_commit_standings,
 )
 
 
@@ -126,3 +134,83 @@ class TestPartitionByTarget:
         assert len(partition.fileable) == 2
         assert partition.fileable[0] is first
         assert partition.fileable[1] is second
+
+
+def _git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def _commit_on(repo: Path, branch: str, name: str) -> str:
+    _git(repo, 'checkout', '-q', '-b', branch, 'main')
+    (repo / name).write_text(f'{name}\n')
+    _git(repo, 'add', name)
+    _git(repo, 'commit', '-q', '-m', f'add {name}')
+    return _git(repo, 'rev-parse', 'HEAD')
+
+
+class _Branches:
+    def __init__(self, tmp_path: Path) -> None:
+        self.repo = seed_repo(tmp_path / 'repo')
+        _git(self.repo, 'config', 'user.email', 'test@test.com')
+        _git(self.repo, 'config', 'user.name', 'Test')
+        self.seed = _git(self.repo, 'rev-parse', 'main')
+        self.c1 = _commit_on(self.repo, 'task/1', 'c1.txt')
+        self.c2 = _commit_on(self.repo, 'other', 'c2.txt')
+        _git(self.repo, 'checkout', '-q', 'task/1')
+        self.git = GitOps(
+            GitConfig(
+                main_branch='main', branch_prefix='task/', remote='origin',
+                worktree_dir='.worktrees', push_after_advance=False,
+            ),
+            self.repo,
+        )
+
+
+@pytest.fixture
+def branches(tmp_path: Path) -> _Branches:
+    return _Branches(tmp_path)
+
+
+@pytest.mark.asyncio
+class TestResolveCommitStandings:
+    async def test_each_named_commit_is_placed_against_main_and_the_branch(self, branches):
+        tokens = [branches.c1[:7], branches.seed[:7], branches.c2[:7], 'deadbee']
+
+        standings = await resolve_commit_standings(
+            branches.git, tokens, branch_tip=branches.c1, main_branch='main',
+        )
+
+        assert standings == {
+            branches.c1[:7]: CommitStanding.BRANCH_ONLY,
+            branches.seed[:7]: CommitStanding.ON_MAIN,
+            branches.c2[:7]: CommitStanding.ELSEWHERE,
+        }
+
+    async def test_no_tokens_need_no_git(self, branches):
+        assert await resolve_commit_standings(
+            branches.git, [], branch_tip=branches.c1, main_branch='main',
+        ) == {}
+
+    async def test_a_branch_commit_merged_to_main_is_on_main(self, branches):
+        _git(branches.repo, 'checkout', '-q', 'main')
+        _git(branches.repo, 'merge', '-q', '--no-ff', '--no-edit', 'task/1')
+
+        standings = await resolve_commit_standings(
+            branches.git, [branches.c1[:7]], branch_tip=branches.c1, main_branch='main',
+        )
+
+        assert standings == {branches.c1[:7]: CommitStanding.ON_MAIN}
+
+    async def test_an_unanswered_ancestry_query_raises(self):
+        class _NoAncestry:
+            async def commits_named(self, tokens: Sequence[str]) -> dict[str, str]:
+                return {token: token * 5 for token in tokens}
+
+            async def is_ancestor_checked(self, ancestor: str, descendant: str) -> bool | None:
+                return None
+
+        with pytest.raises(GitQueryFailed, match='abc1234'):
+            await resolve_commit_standings(
+                _NoAncestry(), ['abc1234'], branch_tip='tip', main_branch='main',
+            )
