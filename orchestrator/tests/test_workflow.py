@@ -856,11 +856,11 @@ class TestSubmitToMergeQueueRebaseDroppedMessage:
     (the 3490 cache-buster bump), so the gate's ``base..HEAD`` read sees the
     file untouched.  The gate is handed the branch, attributes the entry to
     the dropped commit, and the block reason says so instead of listing it
-    among the files no commit touched.  Routing is unchanged.  When the
-    architect narrowing pass reports a narrowed plan, the gate runs a second
-    time, and that re-check is handed the branch too.  Since task 10102 a
-    rebase-dropped entry skips the narrowing pass, so it can never be
-    narrowed away.
+    among the files no commit touched.  Routing is unchanged.  Since task
+    10102 a rebase-dropped entry skips the architect narrowing pass, so it
+    can never be narrowed away.  When a check with no dropped entry runs the
+    pass and it reports a narrowed plan, the gate runs a second time, and
+    that re-check is handed the branch too, so a drop it finds is attributed.
     """
 
     _SHA = 'c2e8f8c14d' + '0' * 30
@@ -952,14 +952,10 @@ class TestSubmitToMergeQueueRebaseDroppedMessage:
 
         wf = _make_workflow(tmp_path=tmp_path)
         wf.plan = {'files': ['index.html']}
-        result = PlanFilesTouchedResult(
-            not_touched=['index.html'],
-            dropped_by_rebase={'index.html': (
-                DroppedCommit(sha=self._SHA, subject=self._SUBJECT, paths=('index.html',)),
-            )},
-        )
+        dropped = self._dropped_check(['index.html'])
+        first = PlanFilesTouchedResult(not_touched=['index.html']) if narrowed else dropped
         check_seq, events, mark_blocked = _wire_plan_files_gate(
-            wf, monkeypatch, [result, result], narrowed=narrowed,
+            wf, monkeypatch, [first, dropped], narrowed=narrowed,
         )
 
         outcome = await wf._submit_to_merge_queue('task/2656', pre_rebased=False)
