@@ -6,6 +6,7 @@ the judge stubbed at the LLM boundary, and reads the outcome back through the pa
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 
@@ -17,7 +18,12 @@ from shared.followup_items import FollowupItem, merge_items, task_items
 
 from fused_memory.middleware.curator_types import RewrittenTask
 from fused_memory.middleware.followup_packing import PackExclusion, member_text_fp
-from fused_memory.middleware.pack_ledger import LedgeredProposal, PackMemberImage, ProposalState
+from fused_memory.middleware.pack_ledger import (
+    LedgeredProposal,
+    PackMemberImage,
+    PackOutcome,
+    ProposalState,
+)
 
 
 @pytest_asyncio.fixture
@@ -135,3 +141,99 @@ class TestObserveTick:
 
         assert world.ledger.runs(world.project_id) == []
         world.invoke.assert_not_awaited()
+
+
+class TestNoRejudge:
+    @pytest.mark.asyncio
+    async def test_a_second_tick_over_an_unchanged_pool_judges_nothing(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        sweep = world.build_sweep()
+        await sweep.tick()
+        calls, proposals = world.invoke.await_count, world.ledger.proposals(world.project_id)
+
+        await sweep.tick()
+
+        first, second = world.ledger.runs(world.project_id)
+        assert second.tally is not None
+        assert (second.tally.judged, second.tally.candidates) == (0, 3)
+        assert world.invoke.await_count == calls
+        assert world.ledger.proposals(world.project_id) == proposals
+
+    @pytest.mark.asyncio
+    async def test_an_edited_text_is_judged_again_and_a_metadata_stamp_is_not(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        sweep = world.build_sweep()
+        await sweep.tick()
+        [first_a] = [
+            row for row in world.ledger.proposals(world.project_id)
+            if row.proposal.survivor_id == pool.pack_a[0]
+        ]
+        await world.backend.update_task(
+            str(pool.pack_a[1]), world.root, description='second a, reworded',
+        )
+        await world.backend.update_task(
+            str(pool.pack_b[0]), world.root, metadata=json.dumps({'x_note': 'stamped'}),
+        )
+        calls = world.invoke.await_count
+
+        await sweep.tick()
+
+        assert world.invoke.await_count == calls + 1
+        rows = world.ledger.proposals(world.project_id)
+        [rejudged] = rows[3:]
+        assert tuple(image.task_id for image in rejudged.proposal.members) == pool.pack_a
+        assert rejudged.proposal.pack_key != first_a.proposal.pack_key
+        assert world.ledger.known_pack_keys(world.project_id)[first_a.proposal.pack_key] is (
+            ProposalState.PROPOSED
+        )
+
+
+class TestReimage:
+    @pytest.mark.asyncio
+    async def test_a_stale_proposal_over_unchanged_members_is_reimaged_unjudged(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        sweep = world.build_sweep()
+        await sweep.tick()
+        stale = _by_members(world.ledger.proposals(world.project_id))[pool.pack_b]
+        world.ledger.record_outcome(PackOutcome(
+            proposal_id=stale.proposal_id, state=ProposalState.STALE, at=world.sweep_now,
+        ))
+        calls = world.invoke.await_count
+
+        await sweep.tick()
+
+        assert world.invoke.await_count == calls
+        assert _by_members(world.ledger.proposals(world.project_id))[pool.pack_b].state is (
+            ProposalState.PROPOSED
+        )
+        last_run = world.ledger.runs(world.project_id)[-1]
+        assert last_run.tally is not None
+        assert (last_run.tally.reimaged, last_run.tally.judged) == (1, 0)
+
+    @pytest.mark.asyncio
+    async def test_a_stale_proposal_whose_member_text_changed_stays_stale_and_is_judged_anew(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        sweep = world.build_sweep()
+        await sweep.tick()
+        stale = _by_members(world.ledger.proposals(world.project_id))[pool.pack_b]
+        world.ledger.record_outcome(PackOutcome(
+            proposal_id=stale.proposal_id, state=ProposalState.STALE, at=world.sweep_now,
+        ))
+        await world.backend.update_task(str(pool.pack_b[1]), world.root, details='now with details')
+        calls = world.invoke.await_count
+
+        await sweep.tick()
+
+        assert world.invoke.await_count == calls + 1
+        rows = {row.proposal_id: row for row in world.ledger.proposals(world.project_id)}
+        assert rows[stale.proposal_id].state is ProposalState.STALE
+        [rejudged] = [row for row in rows.values() if row.proposal_id > max(rows) - 1]
+        assert tuple(image.task_id for image in rejudged.proposal.members) == pool.pack_b
+        assert rejudged.proposal.pack_key != stale.proposal.pack_key
+        last_run = world.ledger.runs(world.project_id)[-1]
+        assert last_run.tally is not None
+        assert (last_run.tally.reimaged, last_run.tally.judged) == (0, 1)
