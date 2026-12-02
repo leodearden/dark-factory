@@ -375,20 +375,27 @@ async def test_a_gate_the_scoped_leg_already_covered_still_reports_the_tree(
 
 
 @pytest.mark.asyncio
-async def test_a_gate_outside_a_git_worktree_reports_no_tree(
-    tmp_path: Path, worktree: Path,
+async def test_a_gate_outside_a_git_worktree_reports_no_tree_and_says_why(
+    tmp_path: Path, worktree: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     config = _config(tmp_path)
 
-    passing = await _typecheck(
-        worktree, config, [_module('pkg', type_cmd='true')], block_on_timeout=True,
-    )
-    failing = await _typecheck(
-        worktree, config, [_module('pkg', type_cmd='exit 1')], block_on_timeout=True,
-    )
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+        passing = await _typecheck(
+            worktree, config, [_module('pkg', type_cmd='true')], block_on_timeout=True,
+        )
+        failing = await _typecheck(
+            worktree, config, [_module('pkg', type_cmd='exit 1')], block_on_timeout=True,
+        )
 
     assert (passing.checked_tree, passing.failing_subprojects) == (None, [])
     assert (failing.checked_tree, failing.failing_subprojects) == (None, ['pkg'])
+    unreadable = [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.merge_lane' and 'no type-gate coverage' in r.getMessage()
+    ]
+    assert len(unreadable) == 2, unreadable
+    assert all(f'HEAD in {worktree}' in m and 'rc=' in m for m in unreadable), unreadable
 
 
 # ─── Whether a landing re-runs the check (task 10998) ───────────────────────

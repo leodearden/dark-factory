@@ -37,7 +37,7 @@ from shared.storm_counter import StormCounter
 
 from orchestrator import plan_descope
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import _INDEX_LOCK_STALE_FLOOR_S, GitOps, WorktreeMissing, _run
+from orchestrator.git_ops import _INDEX_LOCK_STALE_FLOOR_S, GitOps, _run
 from orchestrator.index_lock_liveness import GitProcessScan, diagnose_index_lock
 from orchestrator.merge_lane.branch_range import (
     BranchRange,
@@ -70,6 +70,7 @@ from orchestrator.merge_lane.types import (
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.rebase_drops import DroppedCommit, RebaseDropLedger
 from orchestrator.verify import VerifyResult, rebase_docs_gate_decision, run_verification
+from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_evidence import GREEN_OUTCOMES, Leg, module_leg_name, units_from_wire
 from orchestrator.verify_plan import full_suite_type_check_modules, merge_breadth_is_full
 
@@ -138,7 +139,7 @@ async def _run_unscoped_typechecks(
         :class:`PostMergePyrightResult` with the classification of each
         module's type-check outcome, and the tree it checked.
     """
-    checked_tree = await _tree_of('HEAD', worktree)
+    checked_tree = await _tree_or_none('HEAD', worktree)
     covered = _type_covered_modules(executed, config)
     active = [
         mc for mc in module_configs
@@ -192,15 +193,17 @@ async def _run_unscoped_typechecks(
     )
 
 
-async def _tree_of(commitish: str, cwd: Path) -> str | None:
-    """The tree *commitish* names in *cwd*, or None when git cannot answer."""
+async def _tree_or_none(rev: str, cwd: Path) -> str | None:
+    """The tree *rev* names in *cwd*, or None, logged, when git cannot answer.
+
+    None leaves a landing uncovered, so its post-landing check runs; the
+    WARNING keeps a systematic read failure from silently giving the skip back.
+    """
     try:
-        rc, out, _ = await _run(['git', 'rev-parse', f'{commitish}^{{tree}}'], cwd=cwd)
-    except WorktreeMissing:
+        return await tree_objects.tree_of(cwd, rev)
+    except tree_objects.TreeReadError as exc:
+        logger.warning('no type-gate coverage: the tree of %s in %s is unreadable: %s', rev, cwd, exc)
         return None
-    if rc != 0:
-        return None
-    return out.strip() or None
 
 
 def _type_covered_modules(executed: VerifyResult | None, config: OrchestratorConfig) -> frozenset[str]:
@@ -1291,14 +1294,12 @@ async def _decide_post_landing_typecheck(
     """
     if coverage is None:
         return PostLandingTypecheck.ran
-    landed_tree = await _tree_of(advanced_sha, git_ops.project_root)
+    landed_tree = await _tree_or_none(advanced_sha, git_ops.project_root)
     gate_commit_tree: str | None = None
     landed_below_gate = False
     if landed_tree != coverage.gate_tree:
-        gate_commit_tree = await _tree_of(coverage.gate_commit, git_ops.project_root)
-        landed_below_gate = (
-            await git_ops.is_ancestor_checked(advanced_sha, coverage.gate_commit) is True
-        )
+        gate_commit_tree = await _tree_or_none(coverage.gate_commit, git_ops.project_root)
+        landed_below_gate = await git_ops.is_ancestor(advanced_sha, coverage.gate_commit)
     return post_landing_typecheck(
         coverage,
         landed_tree=landed_tree,
