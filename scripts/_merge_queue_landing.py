@@ -348,7 +348,8 @@ def _status_of(repo: Path, branch: str, main_branch: str,
                queue: Callable[[], _MergeQueue]) -> DeployStatus:
     tip = _git(repo, "rev-parse", f"refs/heads/{branch}")
     stands = functools.partial(DeployStatus, branch, tip)
-    landed_as = _landed_as(repo, main_branch, tip)
+    main = _git(repo, "rev-parse", main_branch)
+    landed_as = _landed_as(repo, main, tip)
     if landed_as is not None:
         return stands(DeployOutcome.LANDED, None, None, landed_as, None)
     reply = queue().poll(_status_handle(branch))
@@ -357,7 +358,10 @@ def _status_of(repo: Path, branch: str, main_branch: str,
     state, request_id = reply.get("state"), reply.get("request_id")
     if _may_still_land(state):
         return stands(DeployOutcome.IN_FLIGHT, state, request_id, None, None)
-    landed_as = _landed_as(repo, main_branch, tip)
+    # The queue may have landed it while it was asked; unless main moved,
+    # git's answer is the one already read.
+    main_now = _git(repo, "rev-parse", main_branch)
+    landed_as = _landed_as(repo, main_now, tip) if main_now != main else None
     if landed_as is not None:
         return stands(DeployOutcome.LANDED, state, request_id, landed_as, None)
     return stands(DeployOutcome.NOT_LANDED, state, request_id, None, reply.get("reason") or None)
@@ -670,30 +674,50 @@ class _Target:
 
 
 def _main_carries(repo: Path, main_branch: str, tip: str) -> bool:
-    return _landed_as(repo, main_branch, tip) is not None
+    """Whether *main_branch* carries the commit *tip*, as an ancestor or as an
+    equal patch, without looking up the commit that brought it in."""
+    return (_is_ancestor(repo, tip, main_branch)
+            or _equal_patch_on_main(repo, main_branch, tip) is not None)
 
 
 def _landed_as(repo: Path, main_branch: str, tip: str) -> str | None:
     """The commit *main_branch* carries the commit *tip* as, or None when it
-    carries it neither as an ancestor nor as an equal patch.
+    carries it neither as an ancestor nor as an equal patch."""
+    if _is_ancestor(repo, tip, main_branch):
+        return _merge_bringing_in(repo, main_branch, tip)
+    return _equal_patch_on_main(repo, main_branch, tip)
 
-    As an ancestor: the oldest merge on main's ancestry path from *tip* that
-    names *tip* as a merged-in parent, else *tip* itself (a fast-forward). As
-    an equal patch (the queue may land a rebased copy), once every commit of
-    *tip*'s side is one: the oldest main-side commit equal to one of them.
-    """
-    if _run_git(repo, "merge-base", "--is-ancestor", tip, main_branch).returncode == 0:
-        path = _git(repo, "rev-list", "--ancestry-path", "--parents", "--reverse",
-                    f"{tip}..{main_branch}").splitlines()
-        merges = (commit for commit, *parents in map(str.split, path) if tip in parents[1:])
-        return next(merges, tip)
-    cherry = _git(repo, "cherry", main_branch, tip).splitlines()
-    if not cherry or not all(line.startswith("-") for line in cherry):
-        return None
-    marked = _git(repo, "rev-list", "--left-only", "--cherry-mark", "--no-merges",
-                  f"{main_branch}...{tip}").splitlines()
+
+def _is_ancestor(repo: Path, commit: str, of: str) -> bool:
+    return _run_git(repo, "merge-base", "--is-ancestor", commit, of).returncode == 0
+
+
+def _merge_bringing_in(repo: Path, main_branch: str, tip: str) -> str:
+    """The oldest merge on *main_branch*'s ancestry path from its ancestor
+    *tip* that names *tip* as a merged-in parent, else *tip* itself (a
+    fast-forward)."""
+    path = _git(repo, "rev-list", "--ancestry-path", "--parents", "--reverse",
+                f"{tip}..{main_branch}").splitlines()
+    merges = (commit for commit, *parents in map(str.split, path) if tip in parents[1:])
+    return next(merges, tip)
+
+
+def _equal_patch_on_main(repo: Path, main_branch: str, tip: str) -> str | None:
+    """The oldest *main_branch*-side commit equal to a commit of *tip*'s side,
+    once every commit of *tip*'s side has an equal patch there (the queue may
+    land a rebased copy); else None.
+
+    One patch-id pass over both sides. It marks an equal commit `=` whichever
+    side it is on, so the side is read from the cheap walk of *tip*'s own
+    commits."""
+    own = set(_git(repo, "rev-list", "--no-merges", f"{main_branch}..{tip}").split())
+    marked = _git(repo, "rev-list", "--left-right", "--cherry-mark", "--no-merges",
+                  f"{main_branch}...{tip}").split()
     equal = [line.removeprefix("=") for line in marked if line.startswith("=")]
-    return equal[-1] if equal else None
+    if not own or not own.issubset(equal):
+        return None
+    on_main = [commit for commit in equal if commit not in own]
+    return on_main[-1] if on_main else None
 
 
 def _holds(on_disk: Path, content: bytes | None) -> bool:
