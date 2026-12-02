@@ -211,10 +211,10 @@ class DeployStatus:
     branch: str
     tip_sha: str
     outcome: DeployOutcome
-    state: str | None
-    request_id: str | None
-    landed_as: str | None
-    reason: str | None
+    state: str | None = None
+    request_id: str | None = None
+    landed_as: str | None = None
+    reason: str | None = None
 
 
 class DeployInFlight(LandingNotConfirmed):
@@ -347,24 +347,25 @@ def _deploy_statuses(repo: Path, label: str, main_branch: str, *,
 def _status_of(repo: Path, branch: str, main_branch: str,
                queue: Callable[[], _MergeQueue]) -> DeployStatus:
     tip = _git(repo, "rev-parse", f"refs/heads/{branch}")
-    stands = functools.partial(DeployStatus, branch, tip)
+    stands = functools.partial(DeployStatus, branch=branch, tip_sha=tip)
     main = _git(repo, "rev-parse", main_branch)
     landed_as = _landed_as(repo, main, tip)
     if landed_as is not None:
-        return stands(DeployOutcome.LANDED, None, None, landed_as, None)
+        return stands(outcome=DeployOutcome.LANDED, landed_as=landed_as)
     reply = queue().poll(_status_handle(branch))
     if reply is None:
-        return stands(DeployOutcome.IN_FLIGHT, None, None, None, None)
-    state, request_id = reply.get("state"), reply.get("request_id")
-    if _may_still_land(state):
-        return stands(DeployOutcome.IN_FLIGHT, state, request_id, None, None)
+        return stands(outcome=DeployOutcome.IN_FLIGHT)
+    asked = functools.partial(stands, state=reply.get("state"),
+                              request_id=reply.get("request_id"))
+    if _may_still_land(reply.get("state")):
+        return asked(outcome=DeployOutcome.IN_FLIGHT)
     # The queue may have landed it while it was asked; unless main moved,
     # git's answer is the one already read.
     main_now = _git(repo, "rev-parse", main_branch)
     landed_as = _landed_as(repo, main_now, tip) if main_now != main else None
     if landed_as is not None:
-        return stands(DeployOutcome.LANDED, state, request_id, landed_as, None)
-    return stands(DeployOutcome.NOT_LANDED, state, request_id, None, reply.get("reason") or None)
+        return asked(outcome=DeployOutcome.LANDED, landed_as=landed_as)
+    return asked(outcome=DeployOutcome.NOT_LANDED, reason=reply.get("reason") or None)
 
 
 def _reclaim(repo: Path, branch: str) -> None:
@@ -395,24 +396,24 @@ def _prepared(repo: str, files: Mapping[str, bytes], base_sha: str, *,
 
 def _land(queue: _MergeQueue, target: _Target, deploy: _DeployBranch, deadline: _Deadline,
           stop: _StopSignals, *, description: str) -> Landing:
-    submitted = _submit(queue, target, deploy, stop,
-                        description=description, wait_secs=SUBMIT_WAIT_SECS)
-    if isinstance(submitted, Landing):
-        return submitted
-    print(f"{_LOG_PREFIX} polling {submitted.handle} until it settles", file=sys.stderr)
+    pending = _submit(queue, target, deploy, stop,
+                      description=description, wait_secs=SUBMIT_WAIT_SECS)
+    if isinstance(pending, Landing):
+        return pending
+    print(f"{_LOG_PREFIX} polling {pending.handle} until it settles", file=sys.stderr)
     return _confirmed(target, deploy,
-                      _poll_until_landed(queue, target, deploy, submitted, deadline, stop))
+                      _poll_until_landed(queue, target, deploy, pending, deadline, stop))
 
 
 def _left_in_flight(queue: _MergeQueue, target: _Target, deploy: _DeployBranch,
                     stop: _StopSignals, *, description: str) -> Submitted | Landing:
-    submitted = _submit(queue, target, deploy, stop, description=description, wait_secs=0)
-    if isinstance(submitted, Landing):
-        return submitted
+    pending = _submit(queue, target, deploy, stop, description=description, wait_secs=0)
+    if isinstance(pending, Landing):
+        return pending
     print(f"{_LOG_PREFIX} left {deploy.branch}'s request in flight, with its deploy worktree "
           f"{deploy.worktree}; deploy_statuses reports how it settles", file=sys.stderr)
-    return Submitted(request_id=submitted.request_id, branch=deploy.branch,
-                     tip_sha=deploy.tip, state=str(submitted.state))
+    return Submitted(request_id=pending.request_id, branch=deploy.branch,
+                     tip_sha=deploy.tip, state=str(pending.state))
 
 
 def _submit(queue: _MergeQueue, target: _Target, deploy: _DeployBranch, stop: _StopSignals, *,
@@ -422,16 +423,17 @@ def _submit(queue: _MergeQueue, target: _Target, deploy: _DeployBranch, stop: _S
     request still to be polled. Raises for any other settlement."""
     stop.check()
     try:
-        submitted = queue.submit(deploy, description=description, wait_secs=wait_secs)
+        reply = queue.submit(deploy, description=description, wait_secs=wait_secs)
     except _ReplyLost as lost:
         print(f"{_LOG_PREFIX} {lost.detail}; the queue may hold it under {deploy.branch}",
               file=sys.stderr)
         return _Pending.after_lost_submit(deploy)
-    if not _submit_pending(submitted, target, deploy):
-        return _confirmed(target, deploy, submitted)
-    print(f"{_LOG_PREFIX} merge_request answered {submitted['status']} for {deploy.branch} "
-          f"(request_id={submitted.get('request_id')})", file=sys.stderr)
-    return _Pending.submitted(submitted, deploy)
+    if not _submit_pending(reply, target, deploy):
+        return _confirmed(target, deploy, reply)
+    pending = _Pending.submitted(reply, deploy)
+    print(f"{_LOG_PREFIX} merge_request answered {reply['status']} for {deploy.branch} "
+          f"(request_id={pending.request_id})", file=sys.stderr)
+    return pending
 
 
 # ---------------------------------------------------------------------------
@@ -1007,24 +1009,24 @@ def _not_importable(missing: ImportError) -> LandingNotConfirmed:
     )
 
 
-def _submit_pending(submitted: dict, target: _Target, deploy: _DeployBranch) -> bool:
-    """Whether the submitted request must now be polled. False when the submit
-    settled it and git finds the deploy commit on main, or the queue says it
-    landed (which _confirmed then holds to git). Raises for any other
-    settlement."""
-    status = submitted.get("status")
-    if "error" in submitted or (status not in SUBMIT_NON_TERMINAL and status not in SUBMIT_TERMINAL):
-        code = f" (code {submitted['code']})" if submitted.get("code") else ""
+def _submit_pending(reply: dict, target: _Target, deploy: _DeployBranch) -> bool:
+    """Whether the request merge_request's *reply* answers for must now be
+    polled. False when the submit settled it and git finds the deploy commit
+    on main, or the queue says it landed (which _confirmed then holds to
+    git). Raises for any other settlement."""
+    status = reply.get("status")
+    if "error" in reply or (status not in SUBMIT_NON_TERMINAL and status not in SUBMIT_TERMINAL):
+        code = f" (code {reply['code']})" if reply.get("code") else ""
         raise LandingNotConfirmed(
             LandingFailure.SUBMIT_REJECTED,
-            f"merge_request refused the submission: {submitted.get('error') or submitted}{code}",
-            reason=submitted.get("error") or None,
+            f"merge_request refused the submission: {reply.get('error') or reply}{code}",
+            reason=reply.get("error") or None,
         )
     if status in SUBMIT_NON_TERMINAL:
         return True
     if _submit_says_landed(status) or target.carries(deploy.tip):
         return False
-    raise _not_landed(submitted, state=status)
+    raise _not_landed(reply, state=status)
 
 
 def _submit_says_landed(status: str | None) -> bool:
@@ -1037,13 +1039,11 @@ def _submit_says_landed(status: str | None) -> bool:
 @dataclass(frozen=True)
 class _Pending:
     """A request still to be polled: the merge_status handle naming it, the
-    request id the submit's reply named (None when it named none), the state
-    it was last seen in, the queue's estimate of the wait (None when it gave
-    none), and the wait before the first poll (None: that estimate, else the
-    backoff)."""
+    state it was last seen in, the queue's estimate of the wait (None when it
+    gave none), and the wait before the first poll (None: that estimate, else
+    the backoff)."""
 
     handle: dict[str, str]
-    request_id: str | None
     state: str
     eta: float | None
     first_wait: float | None
@@ -1051,13 +1051,20 @@ class _Pending:
     @classmethod
     def submitted(cls, reply: dict, deploy: _DeployBranch) -> _Pending:
         eta = _eta(reply)
-        return cls(_poll_handle(reply, deploy), reply.get("request_id"), reply["status"], eta, eta)
+        return cls(_poll_handle(reply, deploy), reply["status"], eta, eta)
 
     @classmethod
     def after_lost_submit(cls, deploy: _DeployBranch) -> _Pending:
         """A submit whose reply was lost: asked at once, by the deploy
         branch, what the queue made of it."""
-        return cls(deploy.status_handle, None, MergeState.unknown, None, 0.0)
+        return cls(deploy.status_handle, MergeState.unknown, None, 0.0)
+
+    @property
+    def request_id(self) -> str | None:
+        """The id of the request the handle names. None when it names a task
+        or the deploy branch: an attached reply polled that way carries the
+        submitting call's own id, which the queue never enqueued."""
+        return self.handle.get("request_id")
 
 
 def _poll_until_landed(queue: _MergeQueue, target: _Target, deploy: _DeployBranch,
@@ -1066,7 +1073,7 @@ def _poll_until_landed(queue: _MergeQueue, target: _Target, deploy: _DeployBranc
     cancelling the request if the deadline, a stop signal or a git failure
     comes first."""
     handle, state, eta = pending.handle, pending.state, pending.eta
-    request_id = handle.get("request_id")
+    request_id = pending.request_id
     wait, backoff = pending.first_wait, _backoff()
     try:
         while True:
@@ -1084,16 +1091,16 @@ def _poll_until_landed(queue: _MergeQueue, target: _Target, deploy: _DeployBranc
         raise _stopped(queue, request_id, handle, state, stopped_by) from None
 
 
-def _poll_handle(submitted: dict, deploy: _DeployBranch) -> dict[str, str]:
-    """The merge_status arguments naming the submitted request, by the handle
-    an attached submit names in `poll_by`; one that names neither a request
-    nor a task is polled by the deploy branch."""
-    poll_by = submitted.get("poll_by", "request_id")
+def _poll_handle(reply: dict, deploy: _DeployBranch) -> dict[str, str]:
+    """The merge_status arguments naming the request merge_request's *reply*
+    answers for, by the handle an attached submit names in `poll_by`; one
+    that names neither a request nor a task is polled by the deploy branch."""
+    poll_by = reply.get("poll_by", "request_id")
     if poll_by == "task_id":
-        return {"task_id": submitted["inflight_task_id"]}
+        return {"task_id": reply["inflight_task_id"]}
     if poll_by == "branch":
         return deploy.status_handle
-    return {"request_id": submitted["request_id"]}
+    return {"request_id": reply["request_id"]}
 
 
 def _next_handle(reply: dict, handle: dict[str, str], target: _Target,

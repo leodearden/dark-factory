@@ -176,6 +176,22 @@ def test_a_submit_whose_reply_was_lost_is_reported_in_flight(repo, scratch, tmp_
     assert pathlib.Path(submitted["worktree"]).is_dir()
 
 
+def test_an_attached_submit_polled_by_branch_reports_no_request_id(repo, scratch, tmp_path,
+                                                                    capsys):
+    """Polled by branch, the attached reply's request_id is the submitting
+    call's own, which the queue never enqueued: not the request's id."""
+    queue = FakeMergeQueue(repo, submit={"status": "attached", "poll_by": "branch",
+                                         "inflight_request_id": None})
+
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys)
+
+    assert code == 0, answer
+    assert answer["outcome"] == "submitted"
+    assert answer["state"] == "attached"
+    assert answer["request_id"] is None, answer
+    assert _branch_exists(repo, answer["branch"])
+
+
 # ---------------------------------------------------------------------------
 # submit: refusals
 # ---------------------------------------------------------------------------
