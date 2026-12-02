@@ -586,7 +586,9 @@ _LANE_BREACHES = {
 @pytest.mark.parametrize('breach', list(_LANE_BREACHES.values()), ids=list(_LANE_BREACHES))
 def test_validate_prd_view_refuses_each_lane_breach(breach, view, tree):
     tamper, rule = breach
-    status_map = dict(lanes_inputs(tree).status_map)
+    population = lanes_inputs(tree).population.value
+    assert population is not None
+    status_map = dict(population)
     validate_prd_view(view, status_map)
     with pytest.raises(PrdViewContractError) as refused:
         validate_prd_view(tamper(view), status_map)

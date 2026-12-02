@@ -551,7 +551,10 @@ def test_an_unknown_escalations_activity_or_liveness_input_makes_an_unknown_view
 def test_open_work_keys_are_the_keys_of_the_rows_the_view_draws():
     inputs = _inputs()
     assert inputs.rows.value is not None and inputs.lineage.value is not None
-    keys = open_work_keys(ROOT, inputs.status_map, inputs.rows.value, inputs.lineage.value)
+    assert inputs.population.value is not None
+    keys = open_work_keys(
+        ROOT, inputs.population.value, inputs.rows.value, inputs.lineage.value,
+    )
     assert keys == tuple(row.key for row in _view(inputs).prds) == (PRD_A,)
 
 

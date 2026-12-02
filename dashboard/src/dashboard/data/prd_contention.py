@@ -22,7 +22,6 @@ from typing import Any
 from shared.locking import files_to_modules
 from shared.scheduler_state import SchedulerStateSnapshot
 
-from dashboard.data.census import TaskCensus
 from dashboard.data.datum import (
     Datum,
     DatumContractError,
@@ -99,13 +98,14 @@ _NO_LOCK_DEPTH = (
 class ContentionInputs:
     """What one root's contention line is built from.
 
-    ``census`` is the status map's provenance; ``status_map`` is the only
-    source of each task's status, holders' included.
+    ``population`` is the PRD view's composed task population
+    (``prd_population.py::acquire_population``) and the only source of each
+    task's status, holders' and dependencies' included; value and provenance
+    travel as one ``Datum``.
     """
 
     project_root: str
-    status_map: Mapping[int, str]
-    census: Datum[TaskCensus]
+    population: Datum[Mapping[int, str]]
     rows: Datum[list[dict]]
     activity: Datum[TaskActivity]
     scheduler: Datum[SchedulerStateSnapshot]
@@ -213,13 +213,14 @@ def build_contention(inputs: ContentionInputs, *, now: datetime) -> Datum[Conten
     value is checked by :func:`validate_contention` before return.
     """
     aged: dict[ViewInput, Datum[Any]] = {
-        ViewInput.STATUS_MAP: aged_at(inputs.census, now),
+        ViewInput.STATUS_MAP: aged_at(inputs.population, now),
         ViewInput.ACTIVE_ROWS: aged_at(inputs.rows, now),
         ViewInput.ACTIVITY: aged_at(inputs.activity, now),
         ViewInput.SCHEDULER_STATE: aged_at(inputs.scheduler, now),
     }
     snapshot, rows, activity = inputs.scheduler.value, inputs.rows.value, inputs.activity.value
-    if inputs.census.value is None or snapshot is None or rows is None or activity is None:
+    population = inputs.population.value
+    if population is None or snapshot is None or rows is None or activity is None:
         unmeasured = next(datum for datum in aged.values() if datum.value is None)
         reason = degradation_reason(aged) or 'an input has no value'
         return unknown_datum(reason, unmeasured.freshness_bound_seconds)
@@ -227,12 +228,12 @@ def build_contention(inputs: ContentionInputs, *, now: datetime) -> Datum[Conten
         cause = _SNAPSHOT_UNWRITTEN if snapshot.snapshot_at is None else _NO_LOCK_DEPTH
         reason = '; '.join(filter(None, (cause, degradation_reason(aged))))
         return unknown_datum(reason, inputs.scheduler.freshness_bound_seconds)
-    ready = [row for row in rows if is_ready(row['id'], row, inputs.status_map, now=now)]
+    ready = [row for row in rows if is_ready(row['id'], row, population, now=now)]
     wants = _wants(ready, snapshot.lock_depth, snapshot)
     contention = Contention(
         lock_depth=snapshot.lock_depth,
         snapshot_at=snapshot.snapshot_at,
-        top=_top(wants, inputs.status_map),
+        top=_top(wants, population),
         held_share=_held_share(ready, wants),
         never_started=_never_started(ready, activity),
         inputs=tuple(

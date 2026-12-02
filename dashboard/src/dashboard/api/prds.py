@@ -8,7 +8,10 @@ ready set wants and who holds them.
 
 Each root ACQUIRES its inputs inside a budgeted fan-out: its snapshot unit,
 the same cache ``/tasks`` reads, its lineage index, its scheduler state and its
-run ledger's activity together, then the documents of the PRDs it draws. The
+run ledger's activity together, then its task population
+(``prd_population.py::acquire_population``, composed from the lineage read and
+the unit with one confirmation read), then the documents of the PRDs it
+draws. The
 escalation corpus and the run-ledger connections are acquired once per
 request, each waited on at most ``REQUEST_READS_WAIT_SECONDS`` before the
 fan-out, and a read that fails or misses that wait degrades its own input,
@@ -57,6 +60,7 @@ from dashboard.data.prd_contention import (
     build_contention,
     validate_contention,
 )
+from dashboard.data.prd_population import acquire_population
 from dashboard.data.prd_signal import PRD_DOCUMENTS_REQUEST_WAIT_SECONDS, read_prd_documents
 from dashboard.data.prd_view import (
     PrdView,
@@ -202,8 +206,11 @@ async def _acquire_inputs(
             absent_reason=reads.runs_db_absent_reason,
         ),
     )
+    population = await acquire_population(
+        client, config, root, lineage=lineage, snapshot=snapshot, now=now,
+    )
     keys = open_work_keys(
-        str(root), snapshot.status_map, snapshot.rows.value or [],
+        str(root), population.value or {}, snapshot.rows.value or [],
         lineage.value.entries if lineage.value is not None else {},
     )
     documents = await read_prd_documents(
@@ -211,8 +218,7 @@ async def _acquire_inputs(
     )
     view = PrdViewInputs(
         project_root=str(root),
-        status_map=snapshot.status_map,
-        census=snapshot.census,
+        population=population,
         rows=snapshot.rows,
         lineage=map_datum(lineage, lambda value: value.entries),
         escalations=pending_level2_by_task(reads.corpus, str(root)),
@@ -222,8 +228,7 @@ async def _acquire_inputs(
     )
     contention = ContentionInputs(
         project_root=str(root),
-        status_map=snapshot.status_map,
-        census=snapshot.census,
+        population=population,
         rows=snapshot.rows,
         activity=activity,
         scheduler=scheduler_state,
@@ -345,7 +350,7 @@ def _served_view(
     return _served(
         f"project {label}'s PRD view",
         lambda: build_prd_view(view, now=served_at),
-        lambda value: validate_prd_view(value, view.status_map),
+        lambda value: validate_prd_view(value, view.population.value or {}),
         served_at,
     )
 
