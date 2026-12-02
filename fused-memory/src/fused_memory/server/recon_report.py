@@ -3152,118 +3152,36 @@ STAGE_GATED_REPORT_TOOLS: frozenset[str] = frozenset(
 
 RECON_REPORT_INSTRUCTIONS = """\
 This server provides the recon_report MCP namespace for the Dark Factory
-reconciliation pipeline.
+reconciliation pipeline: one report per (run_id, stage), the findings filed
+into it, and the citations attached to those findings.
 
-Tools: start_report, add_finding, set_stat, inc_stat, complete, delete_finding,
-       cite_entity, cite_edge, cite_task, cite_memory, cite_run,
-       write_entity_standing_decision, repair_memory_citation.
+- run_id is always YOUR current run; write_entity_standing_decision is the
+  one tool that takes no run_id.
+- Each tool's own description is its full contract: every gate, default and
+  structured error is listed there, once.
+- Your stage prompt says which of these tools you hold and when to call them.
 
-Usage pattern (per PRD §9.2):
-1. start_report — open a new report at the start of a stage run.  Idempotent:
-                  a repeat call for the same (run_id, stage) preserves the
-                  existing report untouched and returns already_started: True
-                  (with the retained report's project_id/finding_count/
-                  completed/a warning) instead of resetting it.
-2. add_finding — append a diagnostic finding (deduplicated by task_id + flag_type
-                  across ALL stages of the same run_id).  Overlength
-                  description/suggested_action are truncated with a
-                  'warnings' entry on the response, never rejected.
-                  actionable defaults to False when task_id is None or
-                  category starts with 'cross_project'; True otherwise. An
-                  explicit actionable=True/False is always honored. This is
-                  a PREFIX match, not an allowlist: if you are filing a
-                  genuinely actionable finding under a NEW category that
-                  happens to start with 'cross_project', pass
-                  actionable=True explicitly -- do not rely on the default.
-                  Also note: an actionable=False finding can be dropped
-                  from flagged_items entirely at read time under a
-                  same-run suppression rule (task-1654; see
-                  ReconReportState.add_finding's docstring for the exact
-                  trigger condition) -- pass actionable=True explicitly
-                  if a null-task_id/cross_project* finding must still
-                  surface there.
-                  supersedes=<finding_id> marks an EARLIER finding of this
-                  run historical: use it when your finding RESOLVES or
-                  refutes that claim rather than restating it.  Dedup
-                  cannot do this for you — a resolving finding carries a
-                  different flag_type, so without supersedes the claim and
-                  its refutation both stay live and a reader acts on
-                  whichever comes first.  The target is STAMPED, not
-                  removed: it stays readable with a forward pointer and
-                  stops being actionable.  Prefer it over tool 5 below,
-                  which destroys the row; and unlike tool 5 it works on a
-                  target whose stage has already completed, which is the
-                  usual case.  An unresolvable supersedes fails the whole
-                  call — nothing is filed.
-3. set_stat / inc_stat — track numeric metrics during the run.
-4. complete — stamp the summary and close the report; idempotent.
-5. delete_finding(run_id, finding_id) — IRREVERSIBLE retraction of a
-                  finding filed earlier in this run (any stage); rejected
-                  once that finding's owning stage has been completed.
+Report lifecycle:
+- start_report: the harness calls it before your stage begins; idempotent.
+- add_finding: deduplicated by task_id + flag_type across all stages of the
+  run; overlength text is truncated with a 'warnings' entry, never rejected;
+  supersedes=<finding_id> retires an earlier claim this finding resolves.
+- set_stat / inc_stat: numeric metrics for the run.
+- complete: stamp the summary and close the report; idempotent.
+- delete_finding: IRREVERSIBLE; refused once the owning stage has completed.
 
-Citation tools (call after add_finding, before or after complete):
-6. cite_entity(run_id, finding_id, name) — resolve entity by name and attach.
-7. cite_edge(run_id, finding_id, edge_uuid) — validate UUID and attach edge.
-8. cite_task(run_id, finding_id, project_id, task_id) — look up task and attach.
-9. cite_memory(run_id, finding_id, memory_id, store) — look up memory and attach.
-10. cite_run(run_id, finding_id, cited_run_id) — confirm a quoted run_id exists
-                  (via mem0 count) and attach it.  Copy cited_run_id verbatim
-                  from a fresh tool result's run_id/metadata.run_id field —
-                  never re-type or paraphrase it from memory.
+Citations (after add_finding):
+- cite_entity, cite_edge, cite_task, cite_memory, cite_run: attach a checked
+  reference to a finding. Copy cited_run_id verbatim from a fresh tool result.
 
-Ledger write (Stage 2 ONLY):
-11. write_entity_standing_decision(project_id, entity_uuid, grounds, [evidence])
-                  — record that a class of complaint about entity_uuid,
-                  identified by grounds (a closed-enum value), has been
-                  investigated and dismissed, so later stages can filter or
-                  annotate future recon flags instead of re-raising them.
-                  Stage-2 ONLY: blocked in Stage 1 and Stage 3 via
-                  DISALLOW_RECON_REPORT_LEDGER_WRITES
-                  (reconciliation/cli_stage_runner.py), because this is the
-                  first recon-report tool that writes past in-process
-                  ReconReportState — it upserts a row into the durable SQLite
-                  reconciliation ledger.  It takes NO run_id (the decision is
-                  about an entity, not scoped to a report entry) and NO
-                  authorized_by: the write is ALWAYS evidence-gated, and
-                  succeeds only if EITHER arm holds — arm 1: >=1 cited,
-                  locally-resolvable, human-authored mem0 evidence record;
-                  arm 2: >=3 investigation_outcome mem0 records for this
-                  entity with actionable=false and distinct run_ids.
-                  evidence is OPTIONAL (bracketed above, matching the
-                  generated guidance block's convention): a list of cited-ref
-                  dicts ({type, id, ...}), defaulting to none.  Omit it when
-                  relying on arm 2, which is satisfied by the mem0 record
-                  history alone and cites nothing — do NOT fabricate an
-                  evidence list to reach that path.  Supply it for arm 1: mem0
-                  refs are resolved for provenance, foreign refs
-                  (escalation/task ids) are recorded but never count toward a
-                  gate arm.  Returns {status: 'written', entity_uuid, grounds,
-                  edge_count_at_decision, expires_at, decided_at} on success,
-                  or a structured error dict: insufficient_evidence
-                  (unmet_arms + hint) when neither arm is satisfied,
-                  invalid_grounds when grounds is outside the enum, or
-                  service_not_configured when the memory service is
-                  unavailable.
-
-Cross-run repair (exceptional, evidence-gated — not part of the normal loop):
-12. repair_memory_citation(run_id, target_run_id, finding_id, memory_id, store,
-                  replacement_memory_id=None, reason='memory_not_found',
-                  justification=None) — re-point (or, with no replacement,
-                  drop) a citation that does not back its finding, on a finding
-                  owned by a PRIOR, ALREADY-COMPLETED run. The cite_* tools
-                  cannot reach such a finding at all: they require the owning
-                  run to have a live active stage, and a closed run's report
-                  state is TTL-evicted within minutes.
-                  run_id stays YOUR current run; target_run_id is the run that
-                  OWNS the finding — these are two different things, and
-                  passing the target's id as run_id will just fail with
-                  run_id_unknown.
-                  reason names the DEFECT CLASS and is CHECKED, not trusted:
-                  'memory_not_found' (the default) requires the cited memory to
-                  be CONFIRMED ABSENT, 'wrong_memory' requires it to RESOLVE
-                  and then REQUIRES a justification. Read the tool's own
-                  description for the rest — every gate and every structured
-                  error is listed there, once.
+Stage-gated (a stage that does not hold one must not try to call it):
+- write_entity_standing_decision: Stage 2 ONLY. A durable ledger write
+  recording that a class of complaint about an entity was investigated and
+  dismissed. Always evidence-gated; omit evidence when relying on the
+  record-history arm.
+- repair_memory_citation: Stage 1 and Stage 2, denied in Stage 3. Repairs a
+  citation on a PRIOR, completed run's finding: run_id is your run,
+  target_run_id is the run that owns the finding.
 """
 
 
