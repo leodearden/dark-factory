@@ -115,12 +115,14 @@ and ε's completion check cover that.
    needs no timer. Extending reify's fine-grained trim to lanes is deferred (§10).
 10. **The dispatch record is the single home of lane facts on the workstation.** The pass
     summary is not changed.
-11. **A degraded lane escalates early and keeps escalating** (ruling 5). Two consecutive
-    degraded results file an L1, deduplicated by a sentinel and resolved automatically on
-    recovery, following `merge_lane/liveness.py::_alarm_verify_host_skew`. Ten consecutive
-    raise it to a human (L2). An escalation closed while the lane is still degraded is filed
-    again. The thresholds are constants, not config keys: nobody has a reason to tune them
-    per project.
+11. **A lane fallback escalates at its first occurrence and keeps escalating** (ruling 5, as
+    aligned by Leo's 2026-11-23 cold-build ruling, task 11488). A remote result whose lane was
+    wanted and not obtained is a cold-build fallback, reported on the dispatcher through the
+    shared `cold_fallback.py::ColdFallbackReporter`, which also reports the merge lane's warm-lane
+    fallbacks. The threshold is 1. Later occurrences append to the pending record. An
+    investigation closes the record, never a healthy run, and a closed one returns at the next
+    occurrence. There is no streak and no L2 tier: the L1 watcher investigates and promotes what
+    it cannot dispose of.
 12. **Enabling on the laptop is an operator gate**, not a scripted deploy. Three reasons: the
     scripts it runs are created by γ, and `submit_task` rejects a deterministic task whose
     script does not yet exist; it needs reify's orchestrator restarted onto a dark-factory
@@ -222,38 +224,31 @@ rewritten to the local host on a cross-check or a red-confirm), and `recorded_at
 the record was written, in ISO form. `_write_sidecar` writes all five. A dispatch with no
 remote result leaves the three lane facts and `remote_runner` at their defaults.
 
-### C9. Degraded-lane alarm
+### C9. Lane fallback report
 
-A remote result is **degraded** when it is lane-configured (`host_lane` or `host_lane_note`
-non-empty) and `host_lane_kept` is false: a throwaway fallback, a dropped or recreated build
-directory, or the first run in a new lane. It is **healthy** when `host_lane_kept` is true, or
-when all three fields are at their defaults (lanes switched off). Per remote host, the
-dispatcher keeps a streak of consecutive degraded results.
+Aligned by Leo's 2026-11-23 ruling (task 11488): a verify that wanted a warm lane and built
+cold still builds cold, and escalates so its cause is investigated. The executing host has no
+escalation queue, so the dispatcher reports from each remote result it receives
+(`task_verify_lane_alarm.py::DegradedLaneAlarm`, through `cold_fallback.py::ColdFallbackReporter`).
 
-- **At 2 consecutive**, if no pending record exists for the sentinel
-  `__task_verify_lane_degraded__<host>`, file one L1 escalation: category `infra_issue`, role
-  and severity as `_alarm_verify_host_skew` uses, with the notes of the streak in its detail.
-- **Every 2 further degraded results**, if no pending record exists for the sentinel, file it
-  again. An escalation that anyone closed while the lane is still degraded therefore returns
-  within two results.
-- **At 10 consecutive**, an L2 must be pending for the sentinel: unless one already is, file
-  one born at L2, the way `deterministic_runner.py` files its born-at-L2 escalations (level 2,
-  a severity and sentinel role the server keeps at level 2), and resolve a pending L1 as
-  superseded by it. Closed while still degraded, it returns at L2 after 2 further degraded
-  results.
-- **A healthy result** resets the streak and resolves a pending record at either level.
-- The escalation queue is read only at those points: the thresholds, every second degraded
-  result past the first threshold, a healthy result that follows a streak of 2 or more, and
-  the first healthy result per host after the dispatcher starts (an alarm left open across a
-  restart must still clear). Queue calls run off the event-loop thread.
-- The streak is in memory; a dispatcher restart starts it again.
-- The queue does not exist when the dispatcher is constructed (`Harness.__init__` sets it to
-  None; `Harness._start_escalation_server` creates it). The alarm is bound late, the way that
-  method binds its other sinks, and does nothing but count while it has no queue.
+- A remote result with a non-empty `host_lane_note` and `host_lane_kept` false is reported at
+  its **first occurrence**: one L1 `cold_build_fallback` at site `task_verify_lane`, the note as
+  the reason (`task_verify_lane_alarm.py::LANE_NOTE_SHORTFALLS`) and the remote host as the
+  occurrence's host. The record is keyed by (project, site, reason), under the sentinel
+  `__cold_build_fallback__task_verify_lane__<reason>`. Later occurrences append to it: its
+  `dedupe_count` rises and its detail gains the occurrence line.
+- **Deliberate, never reported**: lanes off (all three fields at their defaults), a kept build
+  (`host_lane_kept` true), and a lane run with `host_lane` set, no note and nothing kept, which
+  is a new or reset lane's first run.
+- No streak, no L2 tier and no auto-resolve. The L1 watcher investigates the record
+  (`skills/_shared/cold-build-fallback-investigation.md`) and promotes what it cannot dispose of.
+  A closed record re-files at the next occurrence.
+- The report never changes a verdict and never benches a host. The reporter is bound late, in
+  `Harness._start_escalation_server`, and only logs while unbound.
 
-One degraded result is normal after enabling lanes, after an operator reset, and after a
-cancelled verify whose compiles had not drained; the threshold of 2 absorbs exactly one. The
-operator owns an escalation that stays open because remote results stopped arriving.
+The old C9 tolerated one degraded result after enabling lanes or after an operator reset.
+Those runs carry no note, so excluding note-less runs keeps exactly that tolerance. A
+note-bearing fault, such as `lane_prepare_failed` after an undrained cancel, now files at once.
 
 ### C10. Operator tools
 
@@ -309,7 +304,7 @@ runner's ssh seam, as `orchestrator/tests/test_task_verify_integration.py` does.
 | 17 | host | `verify-lanes status` after row 2 | JSON names the lane as existing, unlocked, with kept directories, marker valid |
 | 18 | dispatcher | remote result with lane facts, plain remote decision | the dispatch record carries the three values |
 | 19 | dispatcher | the same on a cross-checked dispatch and on a red confirmed locally | the dispatch record carries the remote run's three values in both, `remote_runner` names the remote host though `runner` is local, and `recorded_at` parses as a time |
-| 20 | dispatcher | consecutive lane-configured results with kept false | the second files one L1 under the sentinel, category `infra_issue`; the third files nothing; a kept-true result resolves it. With the L1 closed by hand and the lane still degraded, two more degraded results file it again. The tenth consecutive degraded result leaves a pending record at L2 and no pending L1 (the L1 is resolved as superseded); an all-default result resolves it. With a record pending and a freshly constructed alarm object (a restart), the first kept-true result resolves it. With no queue bound, ten degraded results file nothing and raise nothing |
+| 20 | dispatcher | remote results with a non-empty lane note and kept false (task 11488) | the first files one L1 `cold_build_fallback` at site `task_verify_lane` with the note as its reason, naming the host and commit; a second with the same note, from any host, appends (`dedupe_count` 1). Lanes off, a kept result, and a lane run with no note file nothing. A kept-true result resolves nothing. With no queue bound, ten degraded results file nothing and raise nothing |
 | 21 | both | real command behind the ssh seam, lanes = 1, two dispatches | the second dispatch record shows `host_lane_kept` true |
 
 ## 7. Pre-conditions
@@ -361,8 +356,9 @@ and β the second, and the chain is pinned so they get the lock.
   `test_task_verify_integration.py`.
   Signal: a dispatch record written by the real dispatcher for a lane run carries the lane
   facts, the remote host and a timestamp, on plain, cross-checked and red-confirmed
-  dispatches; two consecutive degraded results file one L1, ten leave it at L2, a closed one
-  returns while the lane is still degraded, and a kept-true result resolves it. Depends on α. Unlocks γ's in-service check and ε.
+  dispatches; the first lane fallback files one L1 and later ones append (C9 as aligned by
+  task 11488; as first built, two consecutive degraded results filed one L1, ten left it at L2,
+  and a kept-true result resolved it). Depends on α. Unlocks γ's in-service check and ε.
 - **γ. Host provisioning and the in-service check** (about 500 lines). The two scripts of C10
   with tests using fake ssh shims
   (`scripts/tests/test_enable_laptop_persistent_worktree.py` is the pattern) and fixture

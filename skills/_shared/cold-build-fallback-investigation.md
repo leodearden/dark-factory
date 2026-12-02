@@ -32,7 +32,9 @@ either linked to the task that owns it, filed as a fix task, or filed as a desig
   REMOTE verify host that ran the build, not the dispatcher.
 - **Pool census.** A `spec_lane` occurrence carries `census[size=… n_free=…]`, the spec pool's
   occupancy just before it went cold (`orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePoolCensus`).
-  `n_free=0` with lanes held by tasks that are no longer dispatched points at a leak.
+  `n_free=0` means every lane was held. This site cannot tell a dispatched holder from a stuck
+  one, so held lanes count as `n_unknown_dispatch`: a steady `n_free=0` with little merge traffic
+  points at a leak.
 - **The full series.** The record's window is per orchestrator process and restarts with it.
   Every occurrence is one `cold_build_fallback` event in `<project_root>/data/orchestrator/runs.db`;
   OPERATIONS.md §"5c. Cold-build fallbacks" has the per-site-per-day count.
@@ -44,10 +46,12 @@ Use the L1 rotation's read-only toolset
 
 1. `mcp__escalation__get_task_escalation_history(task_id=<the sentinel>)` — prior records of this
    key and how each was closed. A prior close names the task it cited.
-2. `mcp__fused-memory__search_tasks` (cause words from the detail, e.g. "spec lane leak",
-   "warm base absent") and `mcp__fused-memory__find_tasks_by_metadata` — is an open task already
-   on this cause? Task 11485, which owned the `_spec-` pool leak, is the shape to look for.
-3. The `cold_build_fallback` events — is this a burst, one host, one commit, or a steady rate?
+2. `mcp__fused-memory__search_tasks` with cause words from the detail (e.g. "spec lane leak",
+   "warm base absent"), then `mcp__fused-memory__get_task` on each candidate — is an open task
+   already on this cause? Task 11485, which owned the `_spec-` pool leak, is the shape to look
+   for.
+3. The `cold_build_fallback` events, read with the OPERATIONS.md §"5c. Cold-build fallbacks"
+   query — is this a burst, one host, one commit, or a steady rate?
 4. Read the code at the site the module docstring names for this `<site>`, and the cause text in
    the occurrence lines.
 5. For `task_verify_lane`, the lane state lives on the named host:

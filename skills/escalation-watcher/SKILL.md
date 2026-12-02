@@ -2510,6 +2510,17 @@ The orchestrator no longer files a per-recovery info escalation; recovery is rec
 2. Leave the escalation pending
 3. Append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while this item is pending
 
+### `cold_build_fallback` (blocking, L1/L2)
+
+`orchestrator-cold-fallback` files one L1 per (project, site, reason) under the sentinel `task_id` `__cold_build_fallback__<site>__<reason>` when a verify that wanted a warm lane built cold. The build already ran, so nothing waits on the record. Leo's ruling (2026-11-23) is that each such fallback is investigated until its cause is owned. Repeats raise `dedupe_count` on the pending record.
+
+The L1 rotation investigates first. A record reaching you is one it could not dispose of. How to read it, and the investigation steps, are in [`skills/_shared/cold-build-fallback-investigation.md`](../_shared/cold-build-fallback-investigation.md).
+
+**Handling:**
+1. Tell the human with the record's site, reason, occurrence lines and the L1's evidence.
+2. Offer: (A) link or own the cause in an existing task; (B) file a fix task; (C) file a design-discussion gate (`execution_class="decision"`).
+3. Leave the escalation pending until the human picks one, and append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while it is pending.
+
 ### `recon_*` categories
 
 `recon_failure`, `recon_backlog_overflow`, `recon_stale_run`, `recon_integrity_issue` — these are all fused-memory reconciliation problems.
