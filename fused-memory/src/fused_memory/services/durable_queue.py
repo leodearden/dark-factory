@@ -635,7 +635,8 @@ class DurableWriteQueue:
         row. All of them share the same discipline: none can send a settled
         item back through ``_handle_failure``.
         """
-        terminal: tuple[str, WriteFailure | None] | None = None
+        completed = False
+        failure: WriteFailure | None = None
         parked: ParkedWriteEvent | None = None
         landed_after_park = False
         value: QueuedWrite | None = None
@@ -676,14 +677,12 @@ class DurableWriteQueue:
                 if callback is not None and callback in self._callbacks:
                     await self._callbacks[callback](value, result)
                 await self._mark_completed(item)
-                terminal = ('completed', None)
+                completed = True
                 landed_after_park = item.status == 'parked'
             except Exception as exc:
                 decision = self._park_decision(exc, executed=executed)
                 if decision is None:
                     failure = await self._handle_failure(item, exc, executed=executed)
-                    if failure is not None:
-                        terminal = ('dead', failure)
                 else:
                     parked = await self._park(item, exc, decision)
 
@@ -691,17 +690,18 @@ class DurableWriteQueue:
             await self._notify_parked(parked)
         if landed_after_park:
             await self._release_parked(item)
-        if terminal is not None:
-            status, failure = terminal
-            error = None if failure is None else failure.reported(post_execute=executed)
-            await self._notify_terminal(item.id, write_op_id, status, error)
-            if failure is not None:
-                # AFTER the journal write-back, deliberately: the durable audit
-                # trail must land before the best-effort alarm gets a chance to
-                # misbehave.
-                await self._notify_dead_letter(
-                    item, value, write_op_id, failure, post_execute=executed
-                )
+        if completed:
+            await self._notify_terminal(item.id, write_op_id, 'completed', None)
+        elif failure is not None:
+            await self._notify_terminal(
+                item.id, write_op_id, 'dead', failure.reported(post_execute=executed)
+            )
+            # AFTER the journal write-back, deliberately: the durable audit
+            # trail must land before the best-effort alarm gets a chance to
+            # misbehave.
+            await self._notify_dead_letter(
+                item, value, write_op_id, failure, post_execute=executed
+            )
 
     @contextlib.contextmanager
     def _executing(self, item: QueueItem) -> Iterator[None]:
