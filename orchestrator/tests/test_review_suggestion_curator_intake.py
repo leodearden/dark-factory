@@ -76,6 +76,26 @@ def test_suggestion_missing_optional_keys_still_yields_arguments() -> None:
         json.loads(arguments['details'])
 
 
+@pytest.mark.parametrize('kind', ['commit_message', 'edited_task_record'])
+def test_a_suggestion_no_standalone_task_can_deliver_is_refused(kind: str) -> None:
+    suggestion = {**review_issue('alpha'), 'location_kind': kind}
+
+    with pytest.raises(ValueError) as refused:
+        _arguments(suggestion)
+
+    assert suggestion['location'] in str(refused.value)
+    assert kind in str(refused.value)
+
+
+def test_a_suggestion_declared_to_point_at_a_file_is_filed_as_without_the_field() -> None:
+    plain = review_issue('alpha')
+
+    declared = _arguments({**plain, 'location_kind': 'file'})
+
+    assert declared['metadata'] == _arguments(plain)['metadata']
+    assert declared['title'] == _arguments(plain)['title']
+
+
 def test_the_parent_reader_parses_what_the_writer_wrote() -> None:
     metadata = _arguments(review_issue('alpha'))['metadata']
 
