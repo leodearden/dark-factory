@@ -89,6 +89,7 @@ from shared.project_layout import tasks_db
 from shared.tasks_db_readonly import connect_ro
 
 from fused_memory.backends.falkor_read_only import ReadOnlyGraphReader
+from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.services.completion_claim_gate import (
     UNRESOLVABLE,
@@ -1538,8 +1539,6 @@ def _default_ticket_db_path(config_path: str | None = None) -> Path | None:
     the packaged default and report every ticket claim against the wrong data
     dir.
     """
-    from fused_memory.config.checkout_anchor import resolve_data_dir
-
     try:
         return resolve_data_dir(_load_config(config_path)) / 'tickets.db'
     except Exception:

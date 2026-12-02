@@ -94,19 +94,18 @@ class TestCuratorCapEventPersisted:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ('reconciliation_cfg', 'expected'),
-    [
-        (None, CHECKOUT_ROOT / 'data' / 'curator_events.db'),
-        (MagicMock(data_dir='/tmp/recon'), Path('/tmp/recon/curator_events.db')),
-    ],
-    ids=['fallback', 'with_data_dir'],
-)
-def test_resolve_curator_cost_store_path(reconciliation_cfg, expected):
-    """Path helper returns correct db path based on reconciliation config."""
+def test_resolve_curator_cost_store_path():
+    """Path helper returns the db path under the configured reconciliation data_dir."""
     config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
-    config.reconciliation = reconciliation_cfg
-    assert _resolve_curator_cost_store_path(config) == expected
+    config.reconciliation = MagicMock(data_dir='/tmp/recon')
+    assert _resolve_curator_cost_store_path(config) == Path('/tmp/recon/curator_events.db')
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_resolve_curator_cost_store_path_schema_default():
+    assert _resolve_curator_cost_store_path(FusedMemoryConfig()) == (
+        CHECKOUT_ROOT / 'data' / 'reconciliation' / 'curator_events.db'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -114,23 +113,26 @@ def test_resolve_curator_cost_store_path(reconciliation_cfg, expected):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ('reconciliation_cfg', 'expected'),
-    [
-        (None, CHECKOUT_ROOT / 'data' / 'curator_escalator_state.json'),
-        (MagicMock(data_dir='/tmp/recon'), Path('/tmp/recon/curator_escalator_state.json')),
-    ],
-    ids=['fallback', 'with_data_dir'],
-)
-def test_resolve_curator_escalator_state_path(reconciliation_cfg, expected):
-    """Path helper returns correct state-file path based on reconciliation config."""
+def test_resolve_curator_escalator_state_path():
+    """Path helper returns the state-file path under the configured reconciliation data_dir."""
     # Lazy import so a missing helper produces a test failure, not a module
     # import error that would break ALL tests in this file.
     from fused_memory.server.main import _resolve_curator_escalator_state_path
 
     config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
-    config.reconciliation = reconciliation_cfg
-    assert _resolve_curator_escalator_state_path(config) == expected
+    config.reconciliation = MagicMock(data_dir='/tmp/recon')
+    assert _resolve_curator_escalator_state_path(config) == Path(
+        '/tmp/recon/curator_escalator_state.json'
+    )
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_resolve_curator_escalator_state_path_schema_default():
+    from fused_memory.server.main import _resolve_curator_escalator_state_path
+
+    assert _resolve_curator_escalator_state_path(FusedMemoryConfig()) == (
+        CHECKOUT_ROOT / 'data' / 'reconciliation' / 'curator_escalator_state.json'
+    )
 
 
 # ---------------------------------------------------------------------------
