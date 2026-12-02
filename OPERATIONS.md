@@ -1761,6 +1761,63 @@ worker for the same ref. Always go through `/merge-queue`:
    genuinely unreachable (orchestrator not running) — never as a shortcut
    when the queue is merely slow.
 
+### Landing a file change from another project's script
+
+A target project's own script, such as a cadence job, lands a file change on
+its main through its own merge queue with `scripts/merge_queue_landing_cli.py`.
+The script runs under this checkout's venv:
+
+```
+uv run --no-sync --project /home/leo/src/dark-factory/shared python \
+  /home/leo/src/dark-factory/scripts/merge_queue_landing_cli.py <op> ...
+```
+
+Both operations take `--repo <target checkout>`, `--port <its escalation MCP
+port>`, `--label <label>` and `--main-branch` (default `main`).
+
+- **`submit`** `--base <sha> --message <msg> --file PATH CONTENT_FILE`
+  (`--file` repeats) commits every pair as one commit on
+  `task/deploy-<label>-<UTC stamp>`, in a worktree outside the checkout. It
+  submits that branch to the normal lane, unverified, with `wait_secs=0`, and
+  returns at once. The request is left in flight with its deploy kept; the
+  command never waits for it and never cancels it. The outcomes:
+  - `submitted`, with `request_id`, `branch`, `tip_sha` and `state`. When the
+    submit's reply was lost, `request_id` is null and `state` is `unknown`.
+  - `landed`, with `landed_as`, when the queue settled the request within the
+    call.
+  - `refused`, with a `failure` tag. The tags are `invalid_change` (an
+    unreadable content file among them), `checkout_dirty`, `submit_rejected`
+    (with the queue's `reason`), and `deploy_in_flight`. `deploy_in_flight`
+    means an earlier deploy of the label may still land: `in_flight` lists
+    those deploys' statuses, and no second request is submitted. The other
+    tags are `scripts/_merge_queue_landing.py::LandingFailure`'s.
+- **`status`** answers `{"deploys": [...]}`, one entry per deploy of the
+  label, each with `branch`, `tip_sha`, `outcome`, `state`, `request_id`,
+  `landed_as` and `reason`. The outcomes:
+  - `landed`: main carries the deploy. `landed_as` is read from git: the
+    merge that brought it in, the fast-forwarded tip, or a rebased copy.
+  - `in_flight`: the queue reports the request live, or the poll was dropped.
+    The deploy is kept.
+  - `not_landed`: the request settled without landing. It carries the
+    queue's `state` and `reason`.
+
+  `status` tears down only deploys that can no longer land.
+
+Stdout carries exactly one JSON object; stderr carries the operator
+narration. Exit 0 means the operation answered. Exit 1 means it was refused,
+and the object is `{"outcome": "refused", "failure", "state", "reason",
+"detail"}`. Exit 2 is a usage error. Branch on `outcome` and `failure`;
+`detail` is for the operator.
+
+The cadence pattern is to call `status` first. While any deploy of the label
+is `in_flight`, skip the run; a `submit` would be refused as
+`deploy_in_flight` anyway. A `landed` or `not_landed` entry is an earlier
+run's result to report.
+
+This repo's own scripts keep the waiting form,
+`scripts/_merge_queue_landing.py::land_files`. It polls the request until it
+settles and cancels it at its ceiling (see "Deploying a knob flip" below).
+
 ### Deep merge-ahead chains (`merge_deep.chain_cap`)
 
 Ordinarily one merge verify covers one item. When the queue holds **two or

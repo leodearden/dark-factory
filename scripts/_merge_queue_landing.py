@@ -60,6 +60,16 @@ one that still may is returned, so the caller can skip rather than stack a
 second request beside it. A worktree holding such a deploy's branch that
 this module did not place is never force-removed.
 
+A caller that must not wait, such as another project's script through
+scripts/merge_queue_landing_cli.py, uses the non-waiting pair. `submit_files`
+makes every refusal land_files makes, submits, and returns `Submitted` with
+the request left in flight and its deploy kept. While an earlier deploy of
+the label may still land, it refuses as DEPLOY_IN_FLIGHT instead. Later,
+`deploy_statuses` reports each deploy of a label as landed (with the commit
+main carries it as), in flight, or not landed (with the queue's reason), and
+tears down those that can no longer land. `reclaim_retained_deploys` is its
+in-flight subset.
+
 The calling heredoc's side of the contract (argv-only inputs, the script's
 directory on sys.path, the checkout venv's interpreter) is
 scripts/_config_reload_gate.py's.
